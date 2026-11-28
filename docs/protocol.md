@@ -1,0 +1,17 @@
+# Local inspector protocol
+
+The running Kajo app listens on `~/Library/Application Support/Kajo/socket`. The application directory must be user-owned and inaccessible to other users; the socket is mode `0600`. Both sides check the effective user ID using `getpeereid`. Processes running as that same user can publish inspections; this is not per-extension authentication. There is no TCP listener, command execution method, or terminal input method.
+
+Send one UTF-8 newline-delimited JSON request per connection and read one reply. The only supported protocol version is `1`; unsupported versions fail. `kind` is `commit`, `path` or `json`. `value` is a string, including when it contains JSON. Relative path and commit inspection need an explicit absolute local `directory`. A request never infers that a remote path maps to a local one.
+
+```json
+{"version":1,"kind":"json","value":"{\"runs\":[1,2]}"}
+```
+
+A successful reply follows installation of the native inspector model:
+
+```json
+{"version":1}
+```
+
+An unsuccessful request replies with `error` and leaves the current inspector intact. Unauthenticated connections are closed. Request and reply frames are capped at 1 MiB, with a 512 KiB inspection payload limit; JSON additionally has node-count and depth limits. Git output that exceeds 512 KiB is visibly truncated. The app handles requests serially, bounds its listen backlog, and applies socket I/O timeouts. The app stores no request log. A stale socket after app exit is reclaimed on the next launch under the instance lock.
