@@ -1,0 +1,4 @@
+/.build/
+/.toimija/*
+!/.toimija/repo.yaml
+/.DS_Store
