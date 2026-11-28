@@ -168,6 +168,109 @@ pub fn resolve_worktree(directory: &Path) -> Result<String> {
     Ok(path.into())
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct AgentContext {
+    pub worktree: String,
+    pub branch: String,
+}
+
+pub fn agent_context(directory: &Path) -> Result<AgentContext> {
+    let worktree = resolve_worktree(directory)?;
+    let root = Path::new(&worktree);
+    let branch = match git(root, &["symbolic-ref", "--quiet", "--short", "HEAD"]) {
+        Ok(branch) if branch.utf8 && !branch.truncated => branch.text.trim_end_matches('\n').into(),
+        Ok(_) => {
+            return Err(Error::new(
+                "Could not identify the worktree's current branch.",
+            ))
+        }
+        Err(_) => {
+            let head = git(root, &["rev-parse", "--short", "HEAD"])?;
+            format!("Detached HEAD ({})", head.text.trim_end_matches('\n'))
+        }
+    };
+    Ok(AgentContext { worktree, branch })
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum AgentTool {
+    Codex,
+    Claude,
+}
+
+impl AgentTool {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Codex => "Codex",
+            Self::Claude => "Claude Code",
+        }
+    }
+
+    pub fn launch_args(self, context: &AgentContext, task: &str) -> Result<Vec<String>> {
+        let task = task.trim();
+        if task.is_empty() || task.len() > 4096 || task.contains('\0') {
+            return Err(Error::new("Enter an agent task of 1–4096 UTF-8 bytes."));
+        }
+        Ok(vec![
+            "toimija".into(),
+            "run".into(),
+            format!("--scope={}", context.worktree),
+            format!("--intent={}", task.lines().next().unwrap_or(task)),
+            format!("--task={task}"),
+            "--".into(),
+            match self {
+                Self::Codex => "codex",
+                Self::Claude => "claude",
+            }
+            .into(),
+        ])
+    }
+}
+
+pub fn worktree_changes(directory: &Path) -> Result<ViewData> {
+    let worktree = resolve_worktree(directory)?;
+    let root = Path::new(&worktree);
+    let status = git(root, &["status", "--short", "--untracked-files=normal"])?;
+    let unstaged = git(
+        root,
+        &[
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--stat",
+            "--patch",
+            "--",
+        ],
+    )?;
+    let staged = git(
+        root,
+        &[
+            "diff",
+            "--cached",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--stat",
+            "--patch",
+            "--",
+        ],
+    )?;
+    let or_empty = |text: String| {
+        if text.is_empty() {
+            "(none)\n".into()
+        } else {
+            text
+        }
+    };
+    Ok(ViewData {
+        title: "Worktree changes".into(),
+        text: format!("Worktree: {worktree}\n\nStatus (untracked contents not read)\n{}\nUnstaged changes\n{}\nStaged changes\n{}",
+            or_empty(status.text), or_empty(unstaged.text), or_empty(staged.text)),
+        tree: None,
+    })
+}
+
 fn new_id() -> Result<String> {
     let mut bytes = [0u8; 16];
     fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;

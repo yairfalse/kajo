@@ -1,4 +1,4 @@
-.PHONY: build cli run install package test test-core test-desktop ghostty-probe-typecheck ghostty-probe
+.PHONY: build cli run install package test test-core test-desktop test-terminal ghostty-probe-typecheck ghostty-probe
 .DELETE_ON_ERROR:
 
 APP = .build/Kajo.app
@@ -44,6 +44,9 @@ test-core test:
 
 test-desktop: build
 	cargo test --locked --release --features linux-desktop --test desktop
+
+test-terminal: build
+	cargo test --locked --release --features linux-desktop --test terminal
 else
 build: $(APP_EXECUTABLE) $(CLI)
 
@@ -69,6 +72,8 @@ test-core: .build/kajo-tests
 
 test-desktop: build .build/kajo-tests
 	.build/kajo-tests --desktop $(APP_EXECUTABLE) $(CLI)
+
+test-terminal: ghostty-probe
 
 APPLICATIONS ?= $(HOME)/Applications
 install: build

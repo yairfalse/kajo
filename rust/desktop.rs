@@ -5,11 +5,16 @@ fn main() {
 }
 
 #[cfg(target_os = "linux")]
+mod terminal;
+
+#[cfg(target_os = "linux")]
 mod linux {
+    use super::terminal::Deck;
     use gtk::{gio, glib, prelude::*};
     use kajo::{
-        inspect, open_terminal, resolve_worktree, transport::Server, Error, JsonNode, Locations,
-        Request, Result, Selection, ViewData, Workspace,
+        agent_context, inspect, resolve_worktree, transport::Server, worktree_changes,
+        AgentContext, AgentTool, Error, JsonNode, Locations, Request, Result, Selection, ViewData,
+        Workspace,
     };
     use std::{
         cell::RefCell,
@@ -25,39 +30,36 @@ mod linux {
             Some("app.kajo.instrument"),
             gio::ApplicationFlags::NON_UNIQUE,
         );
-        let failed = Rc::new(std::cell::Cell::new(false));
-        let failure = failed.clone();
-        app.connect_activate(move |app| {
+        app.connect_activate(|app| {
             if let Some(window) = app.active_window() {
                 window.present();
-            } else if let Err(error) = workshop(app) {
-                eprintln!("kajo-desktop: {error}");
-                failure.set(true);
-                app.quit();
+            } else {
+                workshop(app);
             }
         });
-        let status = app.run_with_args(&["kajo-desktop"]);
-        if failed.get() {
-            glib::ExitCode::FAILURE
-        } else {
-            status
-        }
+        app.run_with_args(&["kajo-desktop"])
     }
 
+    #[derive(Default)]
     struct State {
         workspace: Workspace,
-        path: PathBuf,
+        path: Option<PathBuf>,
     }
 
     impl State {
         fn save(&mut self, next: Workspace) -> Result<()> {
-            next.save(&self.path)?;
+            let path = self
+                .path
+                .as_ref()
+                .ok_or_else(|| Error::new("Workspace is not available."))?;
+            next.save(path)?;
             self.workspace = next;
             Ok(())
         }
     }
 
     enum Event {
+        Ready(PathBuf, Workspace),
         Present(ViewData, Option<mpsc::Sender<()>>),
         Worktree(String, Result<String>),
         Status(String),
@@ -71,6 +73,92 @@ mod linux {
         let button = gtk::Button::with_label(label);
         row.append(&button);
         button
+    }
+
+    async fn git_context(path: String) -> Result<AgentContext> {
+        gio::spawn_blocking(move || agent_context(Path::new(&path)))
+            .await
+            .map_err(|_| Error::new("Could not verify the worktree."))?
+    }
+
+    async fn launch_agent(
+        window: &gtk::ApplicationWindow,
+        deck: &Deck,
+        worktree: String,
+        status: &gtk::Label,
+    ) -> Result<()> {
+        let context = git_context(worktree).await?;
+        let dialog = gtk::Dialog::builder()
+            .transient_for(window)
+            .modal(true)
+            .title("Start an agent")
+            .default_width(540)
+            .build();
+        dialog.add_button("Cancel", gtk::ResponseType::Cancel);
+        dialog.add_button("Start", gtk::ResponseType::Accept);
+        let form = dialog.content_area();
+        form.set_spacing(8);
+        form.set_margin_top(12);
+        form.set_margin_start(12);
+        form.set_margin_end(12);
+        form.set_margin_bottom(12);
+        let preview = gtk::Label::new(Some(&safe(&format!(
+            "Worktree: {}\nBranch: {}",
+            context.worktree, context.branch
+        ))));
+        preview.set_xalign(0.0);
+        preview.set_wrap(true);
+        preview.set_selectable(true);
+        form.append(&preview);
+        let tools = gtk::ComboBoxText::new();
+        tools.append_text("Codex");
+        tools.append_text("Claude Code");
+        tools.set_active(Some(0));
+        form.append(&tools);
+        let note = gtk::Label::new(Some("Enter the task. Toimija will add its current repository session packet when it launches the agent."));
+        note.set_xalign(0.0);
+        note.set_wrap(true);
+        form.append(&note);
+        let task = gtk::TextView::new();
+        task.set_wrap_mode(gtk::WrapMode::WordChar);
+        let scroll = gtk::ScrolledWindow::builder()
+            .min_content_height(100)
+            .child(&task)
+            .build();
+        form.append(&scroll);
+        let validation = gtk::Label::new(None);
+        validation.set_xalign(0.0);
+        validation.set_wrap(true);
+        form.append(&validation);
+        task.grab_focus();
+        let launch = loop {
+            if dialog.run_future().await != gtk::ResponseType::Accept {
+                break None;
+            }
+            let tool = if tools.active() == Some(1) {
+                AgentTool::Claude
+            } else {
+                AgentTool::Codex
+            };
+            let text = task.buffer();
+            let text = text
+                .text(&text.start_iter(), &text.end_iter(), true)
+                .to_string();
+            match tool.launch_args(&context, &text) {
+                Ok(_) => break Some((tool, text)),
+                Err(error) => validation.set_text(&safe(&error.to_string())),
+            }
+        };
+        dialog.close();
+        if let Some((tool, task)) = launch {
+            if git_context(context.worktree.clone()).await? != context {
+                return Err(Error::new(
+                    "The worktree or branch changed. Review the launch again.",
+                ));
+            }
+            deck.open_agent(window, &context, tool, &task, status)?;
+        }
+        Ok(())
     }
 
     fn refresh_projects(project: &gtk::ComboBoxText, state: &State, id: Option<&str>) {
@@ -178,15 +266,11 @@ mod linux {
         }
     }
 
-    fn workshop(app: &gtk::Application) -> Result<()> {
-        let paths = Locations::resolve()?;
-        let server = Server::bind(&paths.runtime)?;
-        let path = paths.workspace();
-        let workspace = Workspace::load(&path)?;
-        let state = Rc::new(RefCell::new(State { workspace, path }));
+    fn workshop(app: &gtk::Application) {
+        let state = Rc::new(RefCell::new(State::default()));
         let window = gtk::ApplicationWindow::builder()
             .application(app)
-            .title("Kajo — Workshop")
+            .title("Kajo")
             .default_width(900)
             .default_height(580)
             .build();
@@ -195,7 +279,6 @@ mod linux {
         layout.set_margin_bottom(12);
         layout.set_margin_start(12);
         layout.set_margin_end(12);
-        window.set_child(Some(&layout));
 
         let projects = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         let project = gtk::ComboBoxText::new();
@@ -215,7 +298,7 @@ mod linux {
         worktrees.append(&gtk::Label::new(Some("Worktree")));
         worktrees.append(&repo);
         let register = button("Register…", &worktrees);
-        let terminal = button("Open Terminal", &worktrees);
+        let terminal = button("New Shell", &worktrees);
         layout.append(&worktrees);
 
         let inputs = gtk::Box::new(gtk::Orientation::Horizontal, 8);
@@ -234,18 +317,77 @@ mod linux {
         let paste_button = button("Paste & Inspect", &inputs);
         layout.append(&inputs);
 
-        let inspector = Inspector::new(&layout);
+        let inspector = Rc::new(Inspector::new(&layout));
         let status = gtk::Label::new(None);
         status.set_xalign(0.0);
         status.set_wrap(true);
         status.set_selectable(true);
-        layout.append(&status);
-        refresh_projects(&project, &state.borrow(), None);
-        refresh_worktrees(&repo, &state.borrow(), project.active_id().as_deref(), None);
-
+        let (deck, panel, inspect_here, agent, review) = {
+            let deck = Deck::new();
+            let root = gtk::Box::new(gtk::Orientation::Vertical, 4);
+            let actions = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+            let new_shell = button("New Shell", &actions);
+            let inspect_here = button("Inspect Here", &actions);
+            let agent = button("Start Agent", &actions);
+            let review = button("Review Changes", &actions);
+            let toggle = gtk::ToggleButton::with_label("Workshop");
+            actions.append(&toggle);
+            root.append(&actions);
+            let panel = gtk::Paned::new(gtk::Orientation::Horizontal);
+            panel.set_start_child(Some(&deck.widget));
+            panel.set_end_child(Some(&layout));
+            panel.set_resize_start_child(true);
+            panel.set_resize_end_child(false);
+            panel.set_shrink_end_child(false);
+            panel.set_vexpand(true);
+            layout.set_visible(false);
+            toggle.connect_toggled({
+                let layout = layout.downgrade();
+                let deck = deck.clone();
+                move |toggle| {
+                    if let Some(layout) = layout.upgrade() {
+                        layout.set_visible(toggle.is_active());
+                    }
+                    if !toggle.is_active() {
+                        deck.focus();
+                    }
+                }
+            });
+            let toggle = toggle.downgrade();
+            layout.connect_visible_notify(move |layout| {
+                if let Some(toggle) = toggle.upgrade() {
+                    toggle.set_active(layout.is_visible());
+                }
+            });
+            new_shell.connect_clicked({
+                let terminal = terminal.clone();
+                move |_| terminal.emit_clicked()
+            });
+            root.append(&panel);
+            root.append(&status);
+            window.set_child(Some(&root));
+            (deck, layout.clone(), inspect_here, agent, review)
+        };
         let (sender, receiver) = mpsc::sync_channel(8);
         let publisher = sender.clone();
         thread::spawn(move || {
+            let setup = (|| {
+                let paths = Locations::resolve()?;
+                let server = Server::bind(&paths.runtime)?;
+                let path = paths.workspace();
+                let workspace = Workspace::load(&path)?;
+                Ok::<_, Error>((server, path, workspace))
+            })();
+            let (server, path, workspace) = match setup {
+                Ok(setup) => setup,
+                Err(error) => {
+                    let _ = publisher.send(Event::Status(format!("Workshop unavailable: {error}")));
+                    return;
+                }
+            };
+            if publisher.send(Event::Ready(path, workspace)).is_err() {
+                return;
+            }
             if let Err(error) = server.serve(|request| {
                 let view = inspect(&request)?;
                 let (ack, applied) = mpsc::channel();
@@ -331,16 +473,161 @@ mod linux {
         });
 
         terminal.connect_clicked({
-            let (repo, status) = (repo.clone(), status.clone());
+            let (repo, status, deck, window) = (
+                repo.clone(),
+                status.clone(),
+                deck.clone(),
+                window.downgrade(),
+            );
             move |_| {
-                let Some(path) = repo.active_id() else {
-                    status.set_text("Select a worktree first.");
+                if let Some(window) = window.upgrade() {
+                    if let Err(error) = deck.open(&window, repo.active_id().as_deref(), &status) {
+                        status.set_text(&safe(&error.to_string()));
+                    }
+                }
+            }
+        });
+        agent.connect_clicked({
+            let (repo, status, deck, window) = (
+                repo.clone(),
+                status.clone(),
+                deck.clone(),
+                window.downgrade(),
+            );
+            move |button| {
+                let Some(window) = window.upgrade() else {
                     return;
                 };
-                match open_terminal(Path::new(path.as_str())) {
-                    Ok(()) => status.set_text("Requested a terminal for the selected worktree."),
-                    Err(error) => status.set_text(&safe(&error.to_string())),
+                let Some(worktree) = repo
+                    .active_id()
+                    .or_else(|| deck.active_worktree().ok().map(|(_, path)| path.into()))
+                else {
+                    status
+                        .set_text("Choose a registered worktree in Workshop, then start an agent.");
+                    return;
+                };
+                if !button.is_sensitive() {
+                    return;
                 }
+                let (deck, status, button) = (deck.clone(), status.clone(), button.clone());
+                button.set_sensitive(false);
+                glib::spawn_future_local(async move {
+                    if let Err(error) =
+                        launch_agent(&window, &deck, worktree.to_string(), &status).await
+                    {
+                        status.set_text(&safe(&error.to_string()));
+                    }
+                    deck.focus();
+                    button.set_sensitive(true);
+                });
+            }
+        });
+        review.connect_clicked({
+            let (panel, inspector, deck, status) = (
+                panel.clone(),
+                inspector.clone(),
+                deck.clone(),
+                status.clone(),
+            );
+            move |button| {
+                let (terminal, directory) = match deck.active_worktree() {
+                    Ok(context) => context,
+                    Err(error) => {
+                        status.set_text(&safe(&error.to_string()));
+                        return;
+                    }
+                };
+                if !button.is_sensitive() {
+                    return;
+                }
+                let (panel, inspector, deck, status, button) = (
+                    panel.clone(),
+                    inspector.clone(),
+                    deck.clone(),
+                    status.clone(),
+                    button.clone(),
+                );
+                button.set_sensitive(false);
+                glib::spawn_future_local(async move {
+                    let result =
+                        gio::spawn_blocking(move || worktree_changes(Path::new(&directory))).await;
+                    if deck.is_active(&terminal) {
+                        match result {
+                            Ok(Ok(view)) => {
+                                inspector.present(&view);
+                                panel.set_visible(true);
+                                status.set_text("Showing worktree changes.");
+                            }
+                            Ok(Err(error)) => status.set_text(&safe(&error.to_string())),
+                            Err(_) => status.set_text("Could not review the worktree."),
+                        }
+                        deck.focus();
+                    }
+                    button.set_sensitive(true);
+                });
+            }
+        });
+        inspect_here.connect_clicked({
+            let (window, panel, inspector, deck, status) = (
+                window.downgrade(),
+                panel.clone(),
+                inspector.clone(),
+                deck.clone(),
+                status.clone(),
+            );
+            move |button| {
+                let Some(window) = window.upgrade() else {
+                    return;
+                };
+                let selected = match deck.selected_commit() {
+                    Ok(selected) => selected,
+                    Err(error) => {
+                        status.set_text(&safe(&error.to_string()));
+                        return;
+                    }
+                };
+                let (panel, inspector, deck, status, button) = (
+                    panel.clone(),
+                    inspector.clone(),
+                    deck.clone(),
+                    status.clone(),
+                    button.clone(),
+                );
+                button.set_sensitive(false);
+                glib::spawn_future_local(async move {
+                    let dialog = gtk::MessageDialog::builder()
+                        .transient_for(&window)
+                        .modal(true)
+                        .text(format!("Inspect commit {} locally?", selected.hash))
+                        .secondary_text(format!(
+                            "Worktree: {}\nNo terminal command will be run.",
+                            selected.worktree
+                        ))
+                        .buttons(gtk::ButtonsType::OkCancel)
+                        .build();
+                    let confirmed = dialog.run_future().await == gtk::ResponseType::Ok;
+                    dialog.close();
+                    if confirmed && deck.is_active(&selected.terminal) {
+                        let request =
+                            Request::new(Selection::Commit, selected.hash, Some(selected.worktree));
+                        let result = gio::spawn_blocking(move || inspect(&request)).await;
+                        if deck.is_active(&selected.terminal) {
+                            match result {
+                                Ok(Ok(view)) => {
+                                    panel.set_visible(true);
+                                    inspector.present(&view);
+                                    status.set_text(&safe(&format!("Inspecting {}.", view.title)));
+                                }
+                                Ok(Err(error)) => status.set_text(&safe(&error.to_string())),
+                                Err(_) => status.set_text("Inspection failed."),
+                            }
+                        }
+                    }
+                    if deck.is_active(&selected.terminal) {
+                        deck.focus();
+                    }
+                    button.set_sensitive(true);
+                });
             }
         });
         inspect_button.connect_clicked({
@@ -396,21 +683,71 @@ mod linux {
         });
         for (name, shortcut, button) in [
             ("open-terminal", "<Control><Shift>t", terminal),
-            ("paste-inspect", "<Control><Shift>i", paste_button),
+            ("inspect-here", "<Control><Shift>i", inspect_here),
+            ("start-agent", "<Control><Shift>a", agent),
+            ("review-changes", "<Control><Shift>r", review),
         ] {
             let action = gio::SimpleAction::new(name, None);
             action.connect_activate(move |_, _| button.emit_clicked());
             window.add_action(&action);
             app.set_accels_for_action(&format!("win.{name}"), &[shortcut]);
         }
+        for (name, shortcut, forward) in [
+            ("next-pane", "<Control><Shift>Page_Down", true),
+            ("previous-pane", "<Control><Shift>Page_Up", false),
+        ] {
+            let deck = deck.clone();
+            let action = gio::SimpleAction::new(name, None);
+            action.connect_activate(move |_, _| deck.cycle(forward));
+            window.add_action(&action);
+            app.set_accels_for_action(&format!("win.{name}"), &[shortcut]);
+        }
+        window.connect_close_request({
+            let deck = deck.clone();
+            let confirm = Rc::new(std::cell::Cell::new(None));
+            move |window| {
+                if confirm.get() == Some(true) || !deck.has_live_sessions() {
+                    return glib::Propagation::Proceed;
+                }
+                if confirm.replace(Some(false)).is_none() {
+                    let confirm = confirm.clone();
+                    let window = window.clone();
+                    glib::spawn_future_local(async move {
+                        let dialog = gtk::MessageDialog::builder()
+                            .transient_for(&window)
+                            .modal(true)
+                            .text("Close Kajo and its local terminal sessions?")
+                            .buttons(gtk::ButtonsType::OkCancel)
+                            .build();
+                        let accepted = dialog.run_future().await == gtk::ResponseType::Ok;
+                        dialog.close();
+                        confirm.set(accepted.then_some(true));
+                        if accepted {
+                            window.close();
+                        }
+                    });
+                }
+                glib::Propagation::Stop
+            }
+        });
 
+        let shell_status = status.clone();
         let weak_window = window.downgrade();
         glib::timeout_add_local(Duration::from_millis(25), move || {
             if weak_window.upgrade().is_none() {
                 return glib::ControlFlow::Break;
             }
             match receiver.try_recv() {
+                Ok(Event::Ready(path, workspace)) => {
+                    *state.borrow_mut() = State {
+                        workspace,
+                        path: Some(path),
+                    };
+                    refresh_projects(&project, &state.borrow(), None);
+                    refresh_worktrees(&repo, &state.borrow(), project.active_id().as_deref(), None);
+                }
                 Ok(Event::Present(view, ack)) => {
+                    panel.set_visible(true);
                     inspector.present(&view);
                     status.set_text(&safe(&format!("Inspecting {}.", view.title)));
                     if let Some(ack) = ack {
@@ -446,7 +783,9 @@ mod linux {
             glib::ControlFlow::Continue
         });
         window.present();
-        Ok(())
+        if let Err(error) = deck.open(&window, None, &shell_status) {
+            shell_status.set_text(&safe(&error.to_string()));
+        }
     }
 }
 

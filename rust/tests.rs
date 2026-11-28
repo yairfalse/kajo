@@ -1,16 +1,84 @@
 use crate::{
-    inspect,
+    agent_context, inspect,
     transport::{self, Server},
-    Request, Selection, Workspace, VERSION,
+    worktree_changes, AgentTool, Request, Selection, Workspace, VERSION,
 };
 use std::{
     fs::{self, DirBuilder},
     io::Write,
     os::unix::{fs::DirBuilderExt, net::UnixStream},
     path::PathBuf,
+    process::Command,
     sync::atomic::{AtomicUsize, Ordering},
     thread,
 };
+
+#[test]
+fn agent_launch_and_review_use_the_verified_worktree() {
+    let fixture = Fixture::new();
+    let repo = fixture.0.join("worktree with spaces");
+    fs::create_dir(&repo).unwrap();
+    let git = |args: &[&str]| {
+        let output = Command::new("/usr/bin/git")
+            .args(["-c", "core.hooksPath=/dev/null", "-C"])
+            .arg(&repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    git(&["init", "-qb", "testing"]);
+    fs::write(repo.join("checked.txt"), b"base\n").unwrap();
+    git(&["add", "checked.txt"]);
+    git(&[
+        "-c",
+        "user.name=Kajo",
+        "-c",
+        "user.email=kajo@example.invalid",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-qm",
+        "fixture",
+    ]);
+    fs::write(repo.join("checked.txt"), b"staged\n").unwrap();
+    git(&["add", "checked.txt"]);
+    fs::write(repo.join("checked.txt"), b"working\n").unwrap();
+    fs::write(repo.join("untracked.txt"), b"not retained by Kajo\n").unwrap();
+    let context = agent_context(&repo).unwrap();
+    assert_eq!(context.branch, "testing");
+    assert_eq!(
+        context.worktree,
+        repo.canonicalize().unwrap().to_str().unwrap()
+    );
+    let prompt = "--review $(literal)\nPreserve the second line.";
+    let args = AgentTool::Codex.launch_args(&context, prompt).unwrap();
+    assert_eq!(
+        args,
+        [
+            "toimija".into(),
+            "run".into(),
+            format!("--scope={}", context.worktree),
+            "--intent=--review $(literal)".into(),
+            format!("--task={prompt}"),
+            "--".into(),
+            "codex".into(),
+        ]
+    );
+    assert!(AgentTool::Claude.launch_args(&context, " ").is_err());
+    assert!(AgentTool::Claude
+        .launch_args(&context, &"x".repeat(4097))
+        .is_err());
+    let changes = worktree_changes(&repo).unwrap();
+    assert!(changes.text.contains("+staged") && changes.text.contains("+working"));
+    assert!(
+        changes.text.contains("?? untracked.txt") && !changes.text.contains("not retained by Kajo")
+    );
+}
 
 struct Fixture(PathBuf);
 

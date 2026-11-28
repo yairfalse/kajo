@@ -1,0 +1,270 @@
+#![cfg(target_os = "linux")]
+
+use kajo::Workspace;
+use std::{
+    fs::{self, DirBuilder},
+    os::unix::fs::DirBuilderExt,
+    path::{Path, PathBuf},
+    process::{Child, Command, Output, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
+
+struct Fixture(PathBuf);
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct App(Child);
+
+impl Drop for App {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn wait_for<T>(description: &str, mut check: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        if let Some(value) = check() {
+            return value;
+        }
+        assert!(Instant::now() < deadline, "Timed out: {description}");
+        thread::sleep(Duration::from_millis(35));
+    }
+}
+
+fn xdo(args: &[&str]) -> Output {
+    Command::new("xdotool")
+        .args(args)
+        .output()
+        .expect("install xdotool and use a test X11 display")
+}
+
+fn keys(args: &[&str]) {
+    let output = xdo(args);
+    assert!(
+        output.status.success(),
+        "xdotool {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn send(command: &str) {
+    keys(&["type", "--clearmodifiers", "--delay", "7", command]);
+    keys(&["key", "Return"]);
+}
+
+fn observed(fixture: &Path, marker: &str) -> String {
+    wait_for(marker, || {
+        fs::read_to_string(fixture.join(marker))
+            .ok()
+            .map(|text| text.trim().to_owned())
+            .filter(|text| !text.is_empty())
+    })
+}
+
+fn start(fixture: &Path, home: &Path, data: &Path) -> (App, String) {
+    let path = std::env::join_paths(
+        std::iter::once(fixture.join("bin"))
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let mut app = App(Command::new(env!("CARGO_BIN_EXE_kajo-desktop"))
+        .env("HOME", home)
+        .env("ZDOTDIR", home)
+        .env("SHELL", "/usr/bin/zsh")
+        .env("KAJO_DATA_DIR", data)
+        .env("KAJO_TERMINAL_TEST_STATE", fixture)
+        .env("PATH", path)
+        .stdin(Stdio::null())
+        .spawn()
+        .unwrap());
+    let pid = app.0.id().to_string();
+    let window = wait_for("Kajo window", || {
+        assert!(
+            app.0.try_wait().unwrap().is_none(),
+            "Kajo exited at startup"
+        );
+        let output = xdo(&[
+            "search",
+            "--onlyvisible",
+            "--all",
+            "--pid",
+            &pid,
+            "--name",
+            "^Kajo$",
+        ]);
+        if output.status.success() {
+            String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .next()
+                .map(str::to_owned)
+        } else {
+            None
+        }
+    });
+    keys(&["windowfocus", "--sync", &window]);
+    (app, window)
+}
+
+fn build_toimija_fixture(fixture: &Path) {
+    let bin = fixture.join("bin");
+    fs::create_dir(&bin).unwrap();
+    let source = fixture.join("fixture.rs");
+    fs::write(
+        &source,
+        r#"
+fn main() {
+    let root = std::path::PathBuf::from(std::env::var_os("KAJO_TERMINAL_TEST_STATE").unwrap());
+    let mut proof = format!("{}\n", std::env::current_dir().unwrap().display());
+    for argument in std::env::args().skip(1) {
+        proof.push_str(&argument);
+        proof.push('\n');
+    }
+    std::fs::write(root.join("agent-args"), proof).unwrap();
+}
+"#,
+    )
+    .unwrap();
+    assert!(Command::new("rustc")
+        .arg(&source)
+        .arg("-o")
+        .arg(bin.join("toimija"))
+        .status()
+        .unwrap()
+        .success());
+}
+
+#[test]
+fn real_keyboard_pty_vim_resize_and_worktree_switch() {
+    let root = PathBuf::from("/tmp").join(format!("kajo-terminal-test-{}", std::process::id()));
+    DirBuilder::new().mode(0o700).create(&root).unwrap();
+    let fixture = Fixture(root);
+    let home = fixture.0.join("home");
+    let data = fixture.0.join("data");
+    let repo = fixture.0.join("my worktree");
+    build_toimija_fixture(&fixture.0);
+    fs::create_dir(&home).unwrap();
+    fs::write(
+        home.join(".zshrc"),
+        r#"print -r -- "$PWD" >> "$KAJO_TERMINAL_TEST_STATE/ready"
+"#,
+    )
+    .unwrap();
+    DirBuilder::new().mode(0o700).create(&data).unwrap();
+    fs::create_dir(&repo).unwrap();
+    assert!(Command::new("/usr/bin/git")
+        .arg("-C")
+        .arg(&repo)
+        .args(["init", "-q"])
+        .status()
+        .unwrap()
+        .success());
+    let mut workspace = Workspace::default();
+    let project = workspace.add_project("Test project").unwrap();
+    workspace.add_worktree(&project, &repo).unwrap();
+    let workspace_file = data.join("workspace.json");
+    workspace.save(&workspace_file).unwrap();
+
+    let (app, window) = start(&fixture.0, &home, &data);
+    assert_eq!(observed(&fixture.0, "ready"), home.to_str().unwrap());
+    send(
+        r#"[[ -t 0 && -t 1 && $ZSH_NAME == zsh ]] && print -r -- "$PWD" > "$KAJO_TERMINAL_TEST_STATE/home-cwd""#,
+    );
+    assert_eq!(observed(&fixture.0, "home-cwd"), home.to_str().unwrap());
+    send(r#"stty size > "$KAJO_TERMINAL_TEST_STATE/before""#);
+    let before = observed(&fixture.0, "before");
+    keys(&["windowsize", &window, "1140", "680"]);
+    thread::sleep(Duration::from_millis(220));
+    send(r#"stty size > "$KAJO_TERMINAL_TEST_STATE/after""#);
+    let after = observed(&fixture.0, "after");
+    let cols = |grid: &str| {
+        grid.split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse::<u32>()
+            .unwrap()
+    };
+    assert!(
+        cols(&after) > cols(&before),
+        "PTY grid did not widen: {before} -> {after}"
+    );
+    println!("PASS real zsh PTY in Kajo; grid {before} -> {after}");
+
+    send(r#"vim -Nu NONE -n -c 'call writefile([&term], $KAJO_TERMINAL_TEST_STATE . "/vim")'"#);
+    let terminfo = observed(&fixture.0, "vim");
+    assert!(
+        terminfo.starts_with("xterm"),
+        "Vim saw unexpected TERM: {terminfo}"
+    );
+    keys(&["key", "Escape", "colon", "q", "exclam", "Return"]);
+
+    keys(&["key", "ctrl+shift+t"]);
+    wait_for("worktree shell ready", || {
+        fs::read_to_string(fixture.0.join("ready"))
+            .ok()
+            .filter(|text| text.lines().last() == repo.to_str())
+    });
+    send(r#"print -r -- "$PWD" > "$KAJO_TERMINAL_TEST_STATE/worktree-cwd""#);
+    assert_eq!(observed(&fixture.0, "worktree-cwd"), repo.to_str().unwrap());
+    println!("PASS Vim ran in Kajo; a second shell opened in the registered worktree");
+
+    keys(&["key", "ctrl+shift+a"]);
+    let dialog = wait_for("reviewable agent launch dialog", || {
+        let output = xdo(&["search", "--onlyvisible", "--name", "^Start an agent$"]);
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .next()
+            .map(str::to_owned)
+    });
+    keys(&["windowfocus", "--sync", &dialog]);
+    keys(&["mousemove", "--window", &dialog, "110", "155", "click", "1"]);
+    let task = "--review $(literal task)";
+    keys(&["type", "--clearmodifiers", "--delay", "7", "--", task]);
+    let bounds = xdo(&["getwindowgeometry", "--shell", &dialog]);
+    let bounds = String::from_utf8(bounds.stdout).unwrap();
+    let dimension = |name: &str| {
+        bounds
+            .lines()
+            .find_map(|line| line.strip_prefix(name))
+            .unwrap()
+            .parse::<u32>()
+            .unwrap()
+    };
+    let right = (dimension("WIDTH=") - 45).to_string();
+    let bottom = (dimension("HEIGHT=") - 20).to_string();
+    keys(&[
+        "mousemove",
+        "--window",
+        &dialog,
+        &right,
+        &bottom,
+        "click",
+        "1",
+    ]);
+    let args = observed(&fixture.0, "agent-args");
+    assert_eq!(
+        args,
+        format!(
+            "{}\nrun\n--scope={}\n--intent={task}\n--task={task}\n--\ncodex",
+            repo.display(),
+            repo.display()
+        )
+    );
+    println!("PASS agent launch handed the exact worktree and literal task to the Toimija fixture");
+    drop(app);
+
+    fs::write(&workspace_file, b"{bad workspace").unwrap();
+    fs::remove_file(fixture.0.join("ready")).unwrap();
+    let (_app, _window) = start(&fixture.0, &home, &data);
+    assert_eq!(observed(&fixture.0, "ready"), home.to_str().unwrap());
+    send(r#"print -r -- "$PWD" > "$KAJO_TERMINAL_TEST_STATE/degraded-cwd""#);
+    assert_eq!(observed(&fixture.0, "degraded-cwd"), home.to_str().unwrap());
+    assert_eq!(fs::read(&workspace_file).unwrap(), b"{bad workspace");
+    println!("PASS broken workspace storage did not prevent shell input or overwrite data");
+}

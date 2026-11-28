@@ -1,0 +1,315 @@
+use gtk::{gdk, gio, glib, prelude::*};
+use kajo::{AgentContext, AgentTool, Error, Result};
+use std::{cell::RefCell, env, path::Path, rc::Rc};
+use vte::prelude::*;
+
+const MAX_PANES: u32 = 12;
+const SCROLLBACK_LINES: i64 = 10_000;
+
+#[derive(Clone)]
+pub struct Deck {
+    pub widget: gtk::Notebook,
+    worktrees: Rc<RefCell<Vec<(vte::Terminal, String)>>>,
+}
+
+pub struct SelectedCommit {
+    pub terminal: vte::Terminal,
+    pub worktree: String,
+    pub hash: String,
+}
+
+impl Deck {
+    pub fn new() -> Self {
+        let widget = gtk::Notebook::new();
+        widget.set_vexpand(true);
+        widget.set_scrollable(true);
+        widget.connect_switch_page(|_, page, _| {
+            let page = page.downgrade();
+            glib::idle_add_local_once(move || {
+                if let Some(page) = page.upgrade().filter(|page| page.is_mapped()) {
+                    page.grab_focus();
+                }
+            });
+        });
+        Self {
+            widget,
+            worktrees: Rc::default(),
+        }
+    }
+
+    pub fn open(
+        &self,
+        window: &gtk::ApplicationWindow,
+        path: Option<&str>,
+        status: &gtk::Label,
+    ) -> Result<()> {
+        self.start(
+            window,
+            path,
+            status,
+            vec![login_shell()?, "-i".into()],
+            None,
+        )
+    }
+
+    pub fn open_agent(
+        &self,
+        window: &gtk::ApplicationWindow,
+        context: &AgentContext,
+        tool: AgentTool,
+        task: &str,
+        status: &gtk::Label,
+    ) -> Result<()> {
+        self.start(
+            window,
+            Some(&context.worktree),
+            status,
+            tool.launch_args(context, task)?,
+            Some(tool.label()),
+        )
+    }
+
+    fn start(
+        &self,
+        window: &gtk::ApplicationWindow,
+        path: Option<&str>,
+        status: &gtk::Label,
+        argv: Vec<String>,
+        title_prefix: Option<&str>,
+    ) -> Result<()> {
+        if self.widget.n_pages() >= MAX_PANES {
+            return Err(Error::new("Close a terminal before opening another."));
+        }
+        let cwd = path
+            .map(str::to_owned)
+            .or_else(|| env::var("HOME").ok())
+            .filter(|cwd| Path::new(cwd).is_absolute() && !cwd.contains('\0'))
+            .ok_or_else(|| Error::new("The shell needs an absolute starting directory."))?;
+        let title = Path::new(&cwd)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(&cwd);
+        let title = match title_prefix {
+            Some(prefix) => format!("{prefix} · {title}"),
+            None => title.to_owned(),
+        };
+        let terminal = vte::Terminal::new();
+        terminal.set_scrollback_lines(SCROLLBACK_LINES as _);
+        terminal.set_mouse_autohide(true);
+        terminal.set_scroll_on_output(false);
+        terminal.set_scroll_on_keystroke(true);
+        let keys = gtk::EventControllerKey::new();
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let native_terminal = terminal.downgrade();
+        keys.connect_key_pressed(move |_, key, _, modifiers| {
+            use gdk::ModifierType as Mods;
+            let relevant = Mods::CONTROL_MASK
+                | Mods::SHIFT_MASK
+                | Mods::ALT_MASK
+                | Mods::SUPER_MASK
+                | Mods::META_MASK;
+            if modifiers & relevant != (Mods::CONTROL_MASK | Mods::SHIFT_MASK) {
+                return glib::Propagation::Proceed;
+            }
+            let Some(terminal) = native_terminal.upgrade() else {
+                return glib::Propagation::Proceed;
+            };
+            match key {
+                gdk::Key::c | gdk::Key::C => terminal.copy_clipboard_format(vte::Format::Text),
+                gdk::Key::v | gdk::Key::V => terminal.paste_clipboard(),
+                _ => return glib::Propagation::Proceed,
+            }
+            glib::Propagation::Stop
+        });
+        terminal.add_controller(keys);
+
+        let label = gtk::Label::new(Some(&title));
+        let tab = gtk::Box::new(gtk::Orientation::Horizontal, 5);
+        tab.set_tooltip_text(Some(&cwd));
+        tab.append(&label);
+        let close = gtk::Button::from_icon_name("window-close-symbolic");
+        close.set_tooltip_text(Some("Close terminal"));
+        close.add_css_class("flat");
+        tab.append(&close);
+        if let Some(worktree) = path {
+            self.worktrees
+                .borrow_mut()
+                .push((terminal.clone(), worktree.into()));
+        }
+        let page = self.widget.append_page(&terminal, Some(&tab));
+        self.widget.set_current_page(Some(page));
+        terminal.grab_focus();
+        let in_progress = Rc::new(std::cell::Cell::new(true));
+        terminal.connect_child_exited({
+            let in_progress = in_progress.clone();
+            let label = label.downgrade();
+            let title = title.clone();
+            move |terminal, _| {
+                in_progress.set(false);
+                terminal.set_input_enabled(false);
+                if let Some(label) = label.upgrade() {
+                    label.set_text(&format!("{title} (ended)"));
+                }
+            }
+        });
+
+        close.connect_clicked({
+            let notebook = self.widget.downgrade();
+            let worktrees = self.worktrees.clone();
+            let terminal = terminal.downgrade();
+            let window = window.downgrade();
+            let in_progress = in_progress.clone();
+            move |button| {
+                let (Some(notebook), Some(terminal), Some(window)) =
+                    (notebook.upgrade(), terminal.upgrade(), window.upgrade())
+                else {
+                    return;
+                };
+                let live = in_progress.get();
+                let worktrees = worktrees.clone();
+                let button = button.clone();
+                button.set_sensitive(false);
+                glib::spawn_future_local(async move {
+                    let confirmed = if live {
+                        let dialog = gtk::MessageDialog::builder()
+                            .transient_for(&window)
+                            .modal(true)
+                            .text("Close this terminal and its local session?")
+                            .buttons(gtk::ButtonsType::OkCancel)
+                            .build();
+                        let confirmed = dialog.run_future().await == gtk::ResponseType::Ok;
+                        dialog.close();
+                        confirmed
+                    } else {
+                        true
+                    };
+                    if confirmed {
+                        worktrees
+                            .borrow_mut()
+                            .retain(|(widget, _)| widget != &terminal);
+                        if let Some(page) = notebook.page_num(&terminal) {
+                            notebook.remove_page(Some(page));
+                        }
+                    } else {
+                        button.set_sensitive(true);
+                        terminal.grab_focus();
+                    }
+                });
+            }
+        });
+        let status = status.downgrade();
+        let terminal_ref = terminal.downgrade();
+        let label = label.downgrade();
+        let program = argv[0].clone();
+        terminal.spawn_async(
+            vte::PtyFlags::DEFAULT,
+            Some(&cwd),
+            &argv.iter().map(String::as_str).collect::<Vec<_>>(),
+            &[],
+            glib::SpawnFlags::SEARCH_PATH,
+            || {},
+            5_000,
+            None::<&gio::Cancellable>,
+            move |result| {
+                if let Err(error) = result {
+                    in_progress.set(false);
+                    if let Some(terminal) = terminal_ref.upgrade() {
+                        terminal.set_input_enabled(false);
+                    }
+                    if let Some(label) = label.upgrade() {
+                        label.set_text(&format!("{title} (failed)"));
+                    }
+                    if let Some(status) = status.upgrade() {
+                        status.set_text(&format!("Could not start {program}: {error}"));
+                    }
+                }
+            },
+        );
+        Ok(())
+    }
+
+    pub fn active(&self) -> Option<vte::Terminal> {
+        self.widget
+            .nth_page(self.widget.current_page())
+            .and_downcast()
+    }
+
+    pub fn is_active(&self, terminal: &vte::Terminal) -> bool {
+        self.active().as_ref() == Some(terminal)
+    }
+
+    pub fn focus(&self) {
+        if let Some(terminal) = self.active() {
+            terminal.grab_focus();
+        }
+    }
+
+    pub fn has_live_sessions(&self) -> bool {
+        (0..self.widget.n_pages()).any(|page| {
+            self.widget
+                .nth_page(Some(page))
+                .and_downcast::<vte::Terminal>()
+                .is_some_and(|terminal| terminal.is_input_enabled())
+        })
+    }
+
+    pub fn cycle(&self, forward: bool) {
+        let count = self.widget.n_pages();
+        if let Some(current) = self.widget.current_page().filter(|_| count > 1) {
+            let next = if forward {
+                (current + 1) % count
+            } else {
+                (current + count - 1) % count
+            };
+            self.widget.set_current_page(Some(next));
+        }
+    }
+
+    pub fn active_worktree(&self) -> Result<(vte::Terminal, String)> {
+        let terminal = self
+            .active()
+            .ok_or_else(|| Error::new("Open a terminal in a registered worktree."))?;
+        let worktree = self
+            .worktrees
+            .borrow()
+            .iter()
+            .find(|(pane, _)| pane == &terminal)
+            .map(|(_, path)| path.clone())
+            .ok_or_else(|| Error::new("Open a terminal in a registered worktree first."))?;
+        Ok((terminal, worktree))
+    }
+
+    pub fn selected_commit(&self) -> Result<SelectedCommit> {
+        let (terminal, worktree) = self.active_worktree()?;
+        let selection = terminal
+            .text_selected(vte::Format::Text)
+            .ok_or_else(|| Error::new("Select a Git commit ID in the terminal first."))?;
+        let hash = selection.trim();
+        if !(7..=64).contains(&hash.len()) || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(Error::new("Select only the hexadecimal Git commit ID."));
+        }
+        Ok(SelectedCommit {
+            terminal,
+            worktree,
+            hash: hash.into(),
+        })
+    }
+}
+
+fn login_shell() -> Result<String> {
+    if let Some(shell) = env::var_os("SHELL") {
+        let shell = shell
+            .into_string()
+            .map_err(|_| Error::new("SHELL must be valid UTF-8."))?;
+        if !Path::new(&shell).is_absolute() || shell.contains('\0') {
+            return Err(Error::new("SHELL must name an absolute executable."));
+        }
+        return Ok(shell);
+    }
+    Ok(if Path::new("/usr/bin/zsh").is_file() {
+        "/usr/bin/zsh"
+    } else {
+        "/bin/sh"
+    }
+    .into())
+}

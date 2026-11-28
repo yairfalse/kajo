@@ -3,7 +3,6 @@ use std::{
     env, fs, io,
     os::unix::fs::{DirBuilderExt, MetadataExt},
     path::{Path, PathBuf},
-    process::Command,
 };
 
 pub struct Locations {
@@ -100,95 +99,26 @@ pub(crate) fn check_private_dir(path: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
 pub fn open_terminal(directory: &Path) -> Result<()> {
     let directory = directory.canonicalize()?;
     if !directory.is_dir() {
         return Err(Error::new("The selected worktree is not a directory."));
     }
-    #[cfg(target_os = "macos")]
-    {
-        let app = env::var_os("KAJO_TERMINAL").unwrap_or_else(|| "Terminal".into());
-        let mut launch = Command::new("/usr/bin/open");
-        launch.arg("-a").arg(&app);
-        if app == "Ghostty" {
-            launch
-                .arg("-n")
-                .arg("--args")
-                .arg(format!("--working-directory={}", directory.display()));
-        } else {
-            launch.arg(&directory);
-        }
-        if !launch.status()?.success() {
-            return Err(Error::new("macOS could not open the configured terminal."));
-        }
-        Ok(())
+    use std::process::Command;
+    let app = env::var_os("KAJO_TERMINAL").unwrap_or_else(|| "Terminal".into());
+    let mut launch = Command::new("/usr/bin/open");
+    launch.arg("-a").arg(&app);
+    if app == "Ghostty" {
+        launch
+            .arg("-n")
+            .arg("--args")
+            .arg(format!("--working-directory={}", directory.display()));
+    } else {
+        launch.arg(&directory);
     }
-    #[cfg(target_os = "linux")]
-    {
-        let candidates = [
-            "gnome-terminal",
-            "konsole",
-            "xfce4-terminal",
-            "kitty",
-            "alacritty",
-            "xterm",
-            "ghostty",
-        ];
-        if let Some(terminal) = env::var_os("KAJO_TERMINAL") {
-            let terminal = Path::new(&terminal);
-            if !terminal.is_absolute()
-                && (terminal.file_name().is_none() || terminal.components().count() != 1)
-            {
-                return Err(Error::new(
-                    "KAJO_TERMINAL must be an executable name or an absolute path.",
-                ));
-            }
-            return launch_linux(terminal, &directory).map_err(|error| {
-                Error::new(format!("Could not open the configured terminal: {error}"))
-            });
-        }
-        for name in candidates {
-            match launch_linux(Path::new(name), &directory) {
-                Ok(()) => return Ok(()),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error.into()),
-            }
-        }
-        Err(Error::new(
-            "No supported terminal found. Set KAJO_TERMINAL to a terminal executable.",
-        ))
+    if !launch.status()?.success() {
+        return Err(Error::new("macOS could not open the configured terminal."));
     }
-}
-
-#[cfg(target_os = "linux")]
-fn launch_linux(executable: &Path, directory: &Path) -> io::Result<()> {
-    use std::process::Stdio;
-    let mut command = Command::new(executable);
-    match executable.file_name().and_then(|name| name.to_str()) {
-        Some("gnome-terminal" | "xfce4-terminal" | "alacritty") => {
-            command.arg("--working-directory").arg(directory);
-        }
-        Some("konsole") => {
-            command.arg("--workdir").arg(directory);
-        }
-        Some("kitty") => {
-            command.arg("--directory").arg(directory);
-        }
-        Some("ghostty") => {
-            let mut argument = std::ffi::OsString::from("--working-directory=");
-            argument.push(directory);
-            command.arg(argument);
-        }
-        _ => {}
-    }
-    let mut child = command
-        .current_dir(directory)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
-    std::thread::spawn(move || {
-        let _ = child.wait();
-    });
     Ok(())
 }
