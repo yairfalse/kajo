@@ -4,7 +4,7 @@ The running Kajo app listens on `~/Library/Application Support/Kajo/socket` on m
 
 For isolated runs, set `KAJO_DATA_DIR` to the same dedicated, absolute directory for the app and CLI. Choose a short path in a trusted location; both platforms limit Unix-socket path length. Kajo creates the directory with mode `0700` if absent and rejects a symlink or a directory accessible to other users. This changes both the workspace and socket location.
 
-Send one UTF-8 newline-delimited JSON request per connection and read one reply. The only supported protocol version is `1`; unsupported versions fail. `kind` is `commit`, `path` or `json`. `value` is a string, including when it contains JSON. Relative path and commit inspection need an explicit absolute local `directory`. A request never infers that a remote path maps to a local one.
+Send one UTF-8 newline-delimited JSON request per connection and read one reply. The only supported protocol version is `1`; unsupported versions fail. For inspection, `kind` is `commit`, `path` or `json`. `value` is a string, including when it contains JSON. Relative path and commit inspection need an explicit absolute local `directory`. A request never infers that a remote path maps to a local one.
 
 ```json
 {"version":1,"kind":"json","value":"{\"runs\":[1,2]}"}
@@ -17,3 +17,5 @@ A successful reply follows installation of the native inspector model:
 ```
 
 An unsuccessful request replies with `error` and leaves the current inspector intact. Unauthenticated connections are closed. Request and reply frames are capped at 1 MiB, with a 512 KiB inspection payload limit; JSON additionally has node-count and depth limits. Git output that exceeds 512 KiB is visibly truncated. The app handles requests serially, bounds its listen backlog, and applies socket I/O timeouts. The app stores no request log. A stale socket after app exit is reclaimed on the next launch under the instance lock.
+
+On Linux, a separate `attention` request may mark one open agent tab. Its `value` is a JSON string containing `token` and `reason`, with no `directory`. A Kajo-launched agent tab gets a random, ephemeral `KAJO_ATTENTION_TOKEN`; a tool or hook in that tab can pass it via `kajo attention REASON`. Peer UID alone does not authorize marking a tab. The token routes the request; it does not isolate processes that run as the same user. One nonempty, single-line reason (up to 256 UTF-8 bytes) is pending per tab. The token stops working when the tab closes. A request cannot move focus, run a command, or update the inspector. The user decides when to jump to the next request.

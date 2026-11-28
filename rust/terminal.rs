@@ -1,4 +1,5 @@
 use gtk::{gdk, gio, glib, prelude::*};
+use kajo::attention::{issue_attention_token, AttentionSignal, ATTENTION_TOKEN_ENV};
 use kajo::{AgentContext, AgentTool, Error, Result};
 use std::{cell::RefCell, env, path::Path, rc::Rc};
 use vte::prelude::*;
@@ -10,6 +11,20 @@ const SCROLLBACK_LINES: i64 = 10_000;
 pub struct Deck {
     pub widget: gtk::Notebook,
     worktrees: Rc<RefCell<Vec<(vte::Terminal, String)>>>,
+    attention: Rc<RefCell<AttentionTabs>>,
+}
+
+#[derive(Default)]
+struct AttentionTabs {
+    sequence: u64,
+    tabs: Vec<AttentionTab>,
+}
+
+struct AttentionTab {
+    widget: glib::WeakRef<vte::Terminal>,
+    label: glib::WeakRef<gtk::Label>,
+    token: String,
+    pending: Option<(u64, String)>,
 }
 
 pub struct SelectedCommit {
@@ -34,6 +49,7 @@ impl Deck {
         Self {
             widget,
             worktrees: Rc::default(),
+            attention: Rc::default(),
         }
     }
 
@@ -124,6 +140,15 @@ impl Deck {
         terminal.add_controller(keys);
 
         let label = gtk::Label::new(Some(&title));
+        let token = title_prefix.map(|_| issue_attention_token()).transpose()?;
+        if let Some(token) = &token {
+            self.attention.borrow_mut().tabs.push(AttentionTab {
+                widget: terminal.downgrade(),
+                label: label.downgrade(),
+                token: token.clone(),
+                pending: None,
+            });
+        }
         let tab = gtk::Box::new(gtk::Orientation::Horizontal, 5);
         tab.set_tooltip_text(Some(&cwd));
         tab.append(&label);
@@ -148,7 +173,12 @@ impl Deck {
                 in_progress.set(false);
                 terminal.set_input_enabled(false);
                 if let Some(label) = label.upgrade() {
-                    label.set_text(&format!("{title} (ended)"));
+                    let mark = if label.text().starts_with("● ") {
+                        "● "
+                    } else {
+                        ""
+                    };
+                    label.set_text(&format!("{mark}{title} (ended)"));
                 }
             }
         });
@@ -156,6 +186,7 @@ impl Deck {
         close.connect_clicked({
             let notebook = self.widget.downgrade();
             let worktrees = self.worktrees.clone();
+            let attention = self.attention.clone();
             let terminal = terminal.downgrade();
             let window = window.downgrade();
             let in_progress = in_progress.clone();
@@ -167,6 +198,7 @@ impl Deck {
                 };
                 let live = in_progress.get();
                 let worktrees = worktrees.clone();
+                let attention = attention.clone();
                 let button = button.clone();
                 button.set_sensitive(false);
                 glib::spawn_future_local(async move {
@@ -187,6 +219,11 @@ impl Deck {
                         worktrees
                             .borrow_mut()
                             .retain(|(widget, _)| widget != &terminal);
+                        attention.borrow_mut().tabs.retain(|tab| {
+                            tab.widget
+                                .upgrade()
+                                .is_some_and(|widget| widget != terminal)
+                        });
                         if let Some(page) = notebook.page_num(&terminal) {
                             notebook.remove_page(Some(page));
                         }
@@ -201,11 +238,15 @@ impl Deck {
         let terminal_ref = terminal.downgrade();
         let label = label.downgrade();
         let program = argv[0].clone();
+        let token_assignment = format!(
+            "{ATTENTION_TOKEN_ENV}={}",
+            token.as_deref().unwrap_or_default()
+        );
         terminal.spawn_async(
             vte::PtyFlags::DEFAULT,
             Some(&cwd),
             &argv.iter().map(String::as_str).collect::<Vec<_>>(),
-            &[],
+            &[&token_assignment],
             glib::SpawnFlags::SEARCH_PATH,
             || {},
             5_000,
@@ -263,6 +304,52 @@ impl Deck {
             };
             self.widget.set_current_page(Some(next));
         }
+    }
+
+    pub fn note_attention(&self, signal: AttentionSignal) -> Result<()> {
+        let mut attention = self.attention.borrow_mut();
+        attention.sequence = attention.sequence.wrapping_add(1);
+        let sequence = attention.sequence;
+        let tab = attention
+            .tabs
+            .iter_mut()
+            .find(|tab| signal.matches(&tab.token))
+            .ok_or_else(|| Error::new("No open Kajo agent tab matches this attention token."))?;
+        let label = tab
+            .label
+            .upgrade()
+            .ok_or_else(|| Error::new("That agent tab has closed."))?;
+        let seen = tab
+            .pending
+            .as_ref()
+            .map(|(order, _)| *order)
+            .unwrap_or(sequence);
+        tab.pending = Some((seen, signal.reason));
+        if !label.text().starts_with("● ") {
+            label.set_text(&format!("● {}", label.text()));
+        }
+        Ok(())
+    }
+
+    pub fn next_attention(&self) -> Option<String> {
+        let (terminal, reason) = {
+            let mut attention = self.attention.borrow_mut();
+            let tab = attention
+                .tabs
+                .iter_mut()
+                .filter(|tab| tab.pending.is_some() && tab.widget.upgrade().is_some())
+                .min_by_key(|tab| tab.pending.as_ref().map(|(order, _)| *order))?;
+            let (_, reason) = tab.pending.take()?;
+            if let Some(label) = tab.label.upgrade() {
+                let text = label.text();
+                label.set_text(text.trim_start_matches("● "));
+            }
+            (tab.widget.upgrade()?, reason)
+        };
+        self.widget
+            .set_current_page(Some(self.widget.page_num(&terminal)?));
+        terminal.grab_focus();
+        Some(reason)
     }
 
     pub fn active_worktree(&self) -> Result<(vte::Terminal, String)> {

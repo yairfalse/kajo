@@ -12,6 +12,18 @@ fn publish(args: &[String]) -> Result<()> {
     let (request, name) = match args {
         [help] if help == "help" || help == "--help" => {
             println!("{USAGE}");
+            #[cfg(target_os = "linux")]
+            println!("From a Kajo agent tab: kajo attention REASON");
+            return Ok(());
+        }
+        #[cfg(target_os = "linux")]
+        [attention, reason] if attention == "attention" => {
+            use kajo::attention::{AttentionSignal, ATTENTION_TOKEN_ENV};
+            let token = env::var(ATTENTION_TOKEN_ENV)
+                .map_err(|_| Error::new("Run this command from a Kajo agent tab."))?;
+            let request = AttentionSignal::request(&token, reason)?;
+            transport::publish(&Locations::resolve()?.runtime, &request)?;
+            println!("Requested attention in Kajo.");
             return Ok(());
         }
         [view, json] if view == "view" && json == "json" => {

@@ -80,6 +80,7 @@ fn start(fixture: &Path, home: &Path, data: &Path) -> (App, String) {
         .env("SHELL", "/usr/bin/zsh")
         .env("KAJO_DATA_DIR", data)
         .env("KAJO_TERMINAL_TEST_STATE", fixture)
+        .env("KAJO_TERMINAL_TEST_CLI", env!("CARGO_BIN_EXE_kajo"))
         .env("PATH", path)
         .stdin(Stdio::null())
         .spawn()
@@ -127,6 +128,13 @@ fn main() {
         proof.push('\n');
     }
     std::fs::write(root.join("agent-args"), proof).unwrap();
+    let sent = std::process::Command::new(std::env::var_os("KAJO_TERMINAL_TEST_CLI").unwrap())
+        .args(["attention", "Review ready"]).output().unwrap();
+    assert!(sent.status.success(), "Attention request failed: {}", String::from_utf8_lossy(&sent.stderr));
+    std::fs::write(root.join("attention-sent"), sent.stdout).unwrap();
+    let mut reply = String::new();
+    std::io::stdin().read_line(&mut reply).unwrap();
+    std::fs::write(root.join("agent-reply"), reply).unwrap();
 }
 "#,
     )
@@ -257,6 +265,29 @@ fn real_keyboard_pty_vim_resize_and_worktree_switch() {
         )
     );
     println!("PASS agent launch handed the exact worktree and literal task to the Toimija fixture");
+    assert_eq!(
+        observed(&fixture.0, "attention-sent"),
+        "Requested attention in Kajo."
+    );
+    let forged = Command::new(env!("CARGO_BIN_EXE_kajo"))
+        .env("KAJO_DATA_DIR", &data)
+        .env("KAJO_ATTENTION_TOKEN", "0".repeat(32))
+        .args(["attention", "Spoofed"])
+        .output()
+        .unwrap();
+    assert!(!forged.status.success());
+    assert!(String::from_utf8_lossy(&forged.stderr).contains("No open Kajo agent tab matches"));
+    keys(&["windowfocus", "--sync", &window]);
+    keys(&["key", "ctrl+shift+Page_Up"]);
+    send(r#"print -r -- "$PWD" > "$KAJO_TERMINAL_TEST_STATE/before-attention""#);
+    assert_eq!(
+        observed(&fixture.0, "before-attention"),
+        repo.to_str().unwrap()
+    );
+    keys(&["key", "ctrl+shift+n"]);
+    send("human decision");
+    assert_eq!(observed(&fixture.0, "agent-reply"), "human decision");
+    println!("PASS scoped attention rejected a forged token and jumped to the waiting agent only on request");
     drop(app);
 
     fs::write(&workspace_file, b"{bad workspace").unwrap();

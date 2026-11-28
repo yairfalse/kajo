@@ -11,6 +11,7 @@ mod terminal;
 mod linux {
     use super::terminal::Deck;
     use gtk::{gio, glib, prelude::*};
+    use kajo::attention::AttentionSignal;
     use kajo::{
         agent_context, inspect, resolve_worktree, transport::Server, worktree_changes,
         AgentContext, AgentTool, Error, JsonNode, Locations, Request, Result, Selection, ViewData,
@@ -60,6 +61,7 @@ mod linux {
 
     enum Event {
         Ready(PathBuf, Workspace),
+        Attention(AttentionSignal, mpsc::Sender<Result<()>>),
         Present(ViewData, Option<mpsc::Sender<()>>),
         Worktree(String, Result<String>),
         Status(String),
@@ -322,7 +324,7 @@ mod linux {
         status.set_xalign(0.0);
         status.set_wrap(true);
         status.set_selectable(true);
-        let (deck, panel, inspect_here, agent, review) = {
+        let (deck, panel, inspect_here, agent, review, next_attention) = {
             let deck = Deck::new();
             let root = gtk::Box::new(gtk::Orientation::Vertical, 4);
             let actions = gtk::Box::new(gtk::Orientation::Horizontal, 4);
@@ -330,6 +332,7 @@ mod linux {
             let inspect_here = button("Inspect Here", &actions);
             let agent = button("Start Agent", &actions);
             let review = button("Review Changes", &actions);
+            let next_attention = button("Next Attention", &actions);
             let toggle = gtk::ToggleButton::with_label("Workshop");
             actions.append(&toggle);
             root.append(&actions);
@@ -366,7 +369,14 @@ mod linux {
             root.append(&panel);
             root.append(&status);
             window.set_child(Some(&root));
-            (deck, layout.clone(), inspect_here, agent, review)
+            (
+                deck,
+                layout.clone(),
+                inspect_here,
+                agent,
+                review,
+                next_attention,
+            )
         };
         let (sender, receiver) = mpsc::sync_channel(8);
         let publisher = sender.clone();
@@ -389,6 +399,16 @@ mod linux {
                 return;
             }
             if let Err(error) = server.serve(|request| {
+                if matches!(request.kind, Selection::Attention) {
+                    let signal = AttentionSignal::read(request)?;
+                    let (ack, applied) = mpsc::channel();
+                    publisher
+                        .send(Event::Attention(signal, ack))
+                        .map_err(|_| Error::new("Kajo is closing."))?;
+                    return applied
+                        .recv()
+                        .map_err(|_| Error::new("Kajo did not accept the attention request."))?;
+                }
                 let view = inspect(&request)?;
                 let (ack, applied) = mpsc::channel();
                 publisher
@@ -488,8 +508,9 @@ mod linux {
             }
         });
         agent.connect_clicked({
-            let (repo, status, deck, window) = (
+            let (repo, panel, status, deck, window) = (
                 repo.clone(),
+                panel.clone(),
                 status.clone(),
                 deck.clone(),
                 window.downgrade(),
@@ -498,10 +519,12 @@ mod linux {
                 let Some(window) = window.upgrade() else {
                     return;
                 };
-                let Some(worktree) = repo
-                    .active_id()
-                    .or_else(|| deck.active_worktree().ok().map(|(_, path)| path.into()))
-                else {
+                let active = || deck.active_worktree().ok().map(|(_, path)| path.into());
+                let Some(worktree) = (if panel.is_visible() {
+                    repo.active_id().or_else(active)
+                } else {
+                    active().or_else(|| repo.active_id())
+                }) else {
                     status
                         .set_text("Choose a registered worktree in Workshop, then start an agent.");
                     return;
@@ -520,6 +543,16 @@ mod linux {
                     deck.focus();
                     button.set_sensitive(true);
                 });
+            }
+        });
+        next_attention.connect_clicked({
+            let (deck, status) = (deck.clone(), status.clone());
+            move |_| {
+                match deck.next_attention() {
+                    Some(reason) => status.set_text(&format!("Attention: {reason}")),
+                    None => status.set_text("No tabs have requested attention."),
+                }
+                deck.focus();
             }
         });
         review.connect_clicked({
@@ -686,6 +719,7 @@ mod linux {
             ("inspect-here", "<Control><Shift>i", inspect_here),
             ("start-agent", "<Control><Shift>a", agent),
             ("review-changes", "<Control><Shift>r", review),
+            ("next-attention", "<Control><Shift>n", next_attention),
         ] {
             let action = gio::SimpleAction::new(name, None);
             action.connect_activate(move |_, _| button.emit_clicked());
@@ -733,6 +767,7 @@ mod linux {
 
         let shell_status = status.clone();
         let weak_window = window.downgrade();
+        let attention_deck = deck.clone();
         glib::timeout_add_local(Duration::from_millis(25), move || {
             if weak_window.upgrade().is_none() {
                 return glib::ControlFlow::Break;
@@ -745,6 +780,15 @@ mod linux {
                     };
                     refresh_projects(&project, &state.borrow(), None);
                     refresh_worktrees(&repo, &state.borrow(), project.active_id().as_deref(), None);
+                }
+                Ok(Event::Attention(signal, ack)) => {
+                    let result = attention_deck.note_attention(signal);
+                    if result.is_ok() {
+                        status.set_text(
+                            "An agent requested attention. Press Ctrl+Shift+N to go there.",
+                        );
+                    }
+                    let _ = ack.send(result);
                 }
                 Ok(Event::Present(view, ack)) => {
                     panel.set_visible(true);

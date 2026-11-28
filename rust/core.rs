@@ -293,6 +293,8 @@ pub enum Selection {
     Commit,
     Path,
     Json,
+    #[cfg(target_os = "linux")]
+    Attention,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -393,6 +395,8 @@ pub fn inspect(request: &Request) -> Result<ViewData> {
         }),
         Selection::Commit => inspect_commit(request),
         Selection::Path => inspect_path(request),
+        #[cfg(target_os = "linux")]
+        Selection::Attention => Err(Error::new("Attention is separate from inspection.")),
     }
 }
 
