@@ -1,4 +1,8 @@
-use crate::{inspect, open_terminal, resolve_worktree, Error, Request, Result, Workspace};
+use crate::attention::{issue_attention_token, AttentionSignal};
+use crate::{
+    agent_context, inspect, resolve_worktree, worktree_changes, AgentContext, AgentTool, Error,
+    Request, Result, Workspace,
+};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
@@ -31,8 +35,20 @@ enum Call {
         project: String,
         root: String,
     },
-    OpenTerminal {
+    AgentContext {
         path: String,
+    },
+    AgentArgs {
+        context: AgentContext,
+        tool: AgentTool,
+        task: String,
+    },
+    WorktreeChanges {
+        path: String,
+    },
+    AttentionToken,
+    AttentionSignal {
+        request: Request,
     },
 }
 
@@ -60,10 +76,17 @@ fn dispatch(call: Call) -> Result<Value> {
             workspace.register_worktree(&project, &root)?;
             serde_json::to_value(workspace)?
         }
-        Call::OpenTerminal { path } => {
-            open_terminal(Path::new(&path))?;
-            json!(true)
+        Call::AgentContext { path } => serde_json::to_value(agent_context(Path::new(&path))?)?,
+        Call::AgentArgs {
+            context,
+            tool,
+            task,
+        } => json!(tool.launch_args(&context, &task)?),
+        Call::WorktreeChanges { path } => {
+            serde_json::to_value(worktree_changes(Path::new(&path))?)?
         }
+        Call::AttentionToken => json!(issue_attention_token()?),
+        Call::AttentionSignal { request } => serde_json::to_value(AttentionSignal::read(request)?)?,
     })
 }
 

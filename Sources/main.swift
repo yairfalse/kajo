@@ -1,6 +1,8 @@
 import AppKit
 import SwiftUI
+import SwiftTerm
 
+@MainActor
 final class Workshop: ObservableObject {
     @Published var newProjectName = ""
     @Published var workspace = Workspace()
@@ -11,23 +13,41 @@ final class Workshop: ObservableObject {
     @Published var inspector: ViewData?
     @Published var status = ""
     @Published var busy = false
+    @Published var visible = false
+    let terminals = TerminalDeck()
     private var directory: URL?
     private var server: LocalServer?
 
     func start() {
-        do {
-            let directory = try LocalTransport.directory()
-            let server = try LocalServer(directory: directory)
-            workspace = try Workspace.load(from: directory.appendingPathComponent("workspace.json"))
-            self.directory = directory
-            self.server = server
-            project = workspace.projects.first?.id
-            repository = repositories.first
-            server.serve { [weak self] request in
-                let view = try Inspector.inspect(request)
-                DispatchQueue.main.sync { self?.show(view) }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            do {
+                let directory = try LocalTransport.directory()
+                let server = try LocalServer(directory: directory)
+                let workspace = try Workspace.load(from: directory.appendingPathComponent("workspace.json"))
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.directory = directory
+                    self.server = server
+                    self.workspace = workspace
+                    self.project = workspace.projects.first?.id
+                    self.repository = self.repositories.first
+                    server.serve { [weak self] request in
+                        if request.kind == .attention {
+                            let signal = try AttentionSignal.read(request)
+                            try DispatchQueue.main.sync {
+                                guard let self else { throw KajoError("Kajo is closing.") }
+                                try self.terminals.note(signal)
+                            }
+                        } else {
+                            let view = try Inspector.inspect(request)
+                            DispatchQueue.main.sync { self?.show(view) }
+                        }
+                    }
+                }
+            } catch {
+                DispatchQueue.main.async { self?.status = "Workshop unavailable: \(error.localizedDescription)" }
             }
-        } catch { status = error.localizedDescription }
+        }
     }
 
     var repositories: [String] { workspace.projects.first { $0.id == project }?.repositories ?? [] }
@@ -73,14 +93,109 @@ final class Workshop: ObservableObject {
     }
 
     func terminal() {
-        guard let repository else { status = "Select a repository first."; return }
+        let worktree = visible ? repository ?? terminals.active?.worktree : terminals.active?.worktree ?? repository
+        do { try terminals.openShell(worktree: worktree) }
+        catch { status = error.localizedDescription }
+    }
+
+    func toggleWorkshop() {
+        visible.toggle()
+        if !visible { terminals.focus() }
+    }
+
+    func inspectSelection() {
+        guard let session = terminals.active, let worktree = session.worktree else {
+            status = "Open a shell in a registered worktree first."
+            return
+        }
+        let hash = session.terminal.getSelection()?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard (7...64).contains(hash.utf8.count), hash.utf8.allSatisfy({
+            (48...57).contains($0) || (65...70).contains($0) || (97...102).contains($0)
+        }) else { status = "Select only the hexadecimal Git commit ID."; return }
+        let alert = NSAlert()
+        alert.messageText = "Inspect commit \(hash) locally?"
+        alert.informativeText = "Worktree: \(worktree)\nNo terminal command will be run."
+        alert.addButton(withTitle: "Inspect")
+        alert.addButton(withTitle: "Cancel")
+        if alert.runModal() == .alertFirstButtonReturn {
+            present(from: session) { try Inspector.inspect(Request(kind: .commit, value: hash, directory: worktree)) }
+        } else { terminals.focus() }
+    }
+
+    func review() {
+        guard let session = terminals.active, let worktree = session.worktree else {
+            status = "Open a shell in a registered worktree first."
+            return
+        }
+        present(from: session) { try Inspector.changes(worktree) }
+    }
+
+    private func present(from session: TerminalSession, _ resolve: @escaping () throws -> ViewData) {
+        guard !busy else { return }
+        busy = true
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let result = Result { try Workspace.openTerminal(in: repository) }
+            let result = Result { try resolve() }
             DispatchQueue.main.async {
+                guard let self else { return }
+                self.busy = false
+                guard self.terminals.active === session else { return }
                 switch result {
-                case .success: self?.status = "Requested a terminal for \(repository)."
-                case let .failure(error): self?.status = error.localizedDescription
+                case let .success(view): self.show(view)
+                case let .failure(error): self.status = error.localizedDescription
                 }
+                self.terminals.focus()
+            }
+        }
+    }
+
+    func startAgent() {
+        let target = visible ? repository ?? terminals.active?.worktree : terminals.active?.worktree ?? repository
+        guard let target else { status = "Choose a registered worktree in Workshop first."; return }
+        guard !busy else { return }
+        busy = true
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let result = Result { try AgentContext.load(target) }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                switch result {
+                case let .success(context): self.previewAgent(context)
+                case let .failure(error): self.busy = false; self.status = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    private func previewAgent(_ context: AgentContext) {
+        let alert = NSAlert()
+        alert.messageText = "Start an agent"
+        alert.informativeText = "Worktree: \(context.worktree)\nBranch: \(context.branch)\nToimija adds its current repository packet at launch."
+        let tool = NSPopUpButton(frame: NSRect(x: 0, y: 32, width: 400, height: 26))
+        tool.addItems(withTitles: ["Codex", "Claude Code"])
+        let task = NSTextField(frame: NSRect(x: 0, y: 0, width: 400, height: 24))
+        task.placeholderString = "What should the agent do?"
+        let form = NSView(frame: NSRect(x: 0, y: 0, width: 400, height: 60))
+        form.addSubview(tool)
+        form.addSubview(task)
+        alert.accessoryView = form
+        alert.window.initialFirstResponder = task
+        alert.addButton(withTitle: "Start")
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else { busy = false; terminals.focus(); return }
+        let name = tool.indexOfSelectedItem == 1 ? "claude" : "codex"
+        let prompt = task.stringValue
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let command = Result {
+                guard try AgentContext.load(context.worktree) == context else {
+                    throw KajoError("The worktree or branch changed. Review the launch again.")
+                }
+                return try context.arguments(tool: name, task: prompt)
+            }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.busy = false
+                do { try self.terminals.openAgent(context: context, tool: name, command: command.get()) }
+                catch { self.status = error.localizedDescription }
+                self.terminals.focus()
             }
         }
     }
@@ -104,6 +219,7 @@ final class Workshop: ObservableObject {
 
     private func show(_ view: ViewData) {
         inspector = view
+        visible = true
         status = "Inspecting \(view.title)."
     }
 }
@@ -117,8 +233,6 @@ struct WorkshopView: View {
                 TextField("New project name", text: $model.newProjectName).onSubmit(addProject)
                 Button("Add Project", action: addProject)
                 Spacer()
-                Button("Open Terminal", action: model.terminal)
-                    .keyboardShortcut("t", modifiers: [.command, .shift]).disabled(model.repository == nil)
             }
             HStack {
                 Picker("Project", selection: $model.project) {
@@ -145,7 +259,7 @@ struct WorkshopView: View {
                     guard let text = NSPasteboard.general.string(forType: .string) else { return }
                     model.selection = text
                     model.inspect()
-                }.keyboardShortcut("i", modifiers: [.command, .shift]).disabled(model.busy)
+                }.disabled(model.busy)
                 Button("Inspect", action: model.inspect).disabled(model.busy)
             }
             if let inspector = model.inspector {
@@ -172,7 +286,7 @@ struct WorkshopView: View {
             Divider()
             Text(model.status.isEmpty ? "⌘⇧T  Open Terminal    ⌘⇧I  Paste & Inspect" : model.status)
                 .font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
-        }.padding(12).frame(minWidth: 660, minHeight: 350)
+        }.padding(12).frame(minWidth: 380, minHeight: 350)
     }
 
     private func addProject() { model.addProject(model.newProjectName); model.newProjectName = "" }
@@ -182,39 +296,205 @@ extension JSONNode {
     var branches: [JSONNode]? { children.isEmpty ? nil : children }
 }
 
-final class KajoApp: NSObject, NSApplicationDelegate {
+struct TerminalTab: View {
+    @ObservedObject var session: TerminalSession
+    let selected: Bool
+    let activate: () -> Void
+    let close: () -> Void
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Button(action: activate) {
+                Text("\(session.pending == nil ? "" : "● ")\(session.title)\(session.finished ? " (ended)" : "")")
+                    .fontWeight(selected ? .semibold : .regular)
+            }
+            .help(session.worktree ?? "Home shell")
+            Button(action: close) { Image(systemName: "xmark") }
+                .accessibilityLabel("Close terminal")
+        }.buttonStyle(.borderless)
+    }
+}
+
+struct KajoView: View {
+    @ObservedObject var model: Workshop
+    @ObservedObject var deck: TerminalDeck
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Button("New Shell", action: model.terminal)
+                Button("Inspect Here", action: model.inspectSelection)
+                Button("Start Agent", action: model.startAgent)
+                Button("Review Changes", action: model.review)
+                Button("Next Attention", action: deck.nextAttention)
+                Spacer()
+                Button(model.visible ? "Hide Workshop" : "Workshop", action: model.toggleWorkshop)
+            }.padding(8)
+            ScrollView(.horizontal) {
+                HStack(spacing: 12) {
+                    ForEach(deck.sessions) { session in
+                        TerminalTab(session: session, selected: deck.active === session,
+                                    activate: { deck.activate(session); deck.focus() },
+                                    close: { close(session) })
+                    }
+                }.padding(.horizontal, 8)
+            }
+            HSplitView {
+                if let active = deck.active {
+                    TerminalSurface(session: active).id(active.id).frame(minWidth: 300, minHeight: 220)
+                } else {
+                    Button("New Shell", action: model.terminal)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+                if model.visible { WorkshopView(model: model).frame(idealWidth: 440) }
+            }
+            if let status = deck.active?.failure ?? (deck.status.isEmpty ? nil : deck.status)
+                ?? (model.status.isEmpty ? nil : model.status) {
+                Text(status).font(.callout).frame(maxWidth: .infinity, alignment: .leading).padding(5)
+            }
+        }.frame(minWidth: 650, minHeight: 320)
+    }
+
+    private func close(_ session: TerminalSession) {
+        if !session.finished {
+            let alert = NSAlert()
+            alert.messageText = "Close this terminal and its local session?"
+            alert.addButton(withTitle: "Cancel")
+            alert.addButton(withTitle: "Close Terminal")
+            guard alert.runModal() == .alertSecondButtonReturn else { deck.focus(); return }
+        }
+        deck.close(session)
+    }
+}
+
+@MainActor
+final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var window: NSWindow?
     private let model = Workshop()
+    private let probe = CommandLine.arguments.dropFirst() == ["--terminal-probe"]
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        model.start()
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 580),
                               styleMask: [.titled, .closable, .resizable, .miniaturizable], backing: .buffered, defer: false)
-        window.title = "Kajo — Workshop"
-        window.contentView = NSHostingView(rootView: WorkshopView(model: model))
+        window.title = "Kajo"
+        window.delegate = self
+        do { try model.terminals.openShell(probe: probe) }
+        catch { model.status = error.localizedDescription }
+        window.contentView = NSHostingView(rootView: KajoView(model: model, deck: model.terminals))
         window.center()
         window.makeKeyAndOrderFront(nil)
         self.window = window
-        NSApplication.shared.activate(ignoringOtherApps: true)
+        if probe {
+            runProbe(window)
+        } else {
+            model.start()
+            NSApplication.shared.activate(ignoringOtherApps: true)
+        }
+    }
+
+    @objc func newShell() { model.terminal() }
+    @objc func workshop() { model.toggleWorkshop() }
+    @objc func inspectHere() { model.inspectSelection() }
+    @objc func startAgent() { model.startAgent() }
+    @objc func nextAttention() { model.terminals.nextAttention() }
+    @objc func review() { model.review() }
+    @objc func nextPane() { model.terminals.cycle(1) }
+    @objc func previousPane() { model.terminals.cycle(-1) }
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool { confirmClose() }
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        confirmClose() ? .terminateNow : .terminateCancel
+    }
+
+    private func confirmClose() -> Bool {
+        guard model.terminals.hasLiveSessions else { return true }
+        let alert = NSAlert()
+        alert.messageText = "Close Kajo and its local terminal sessions?"
+        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: "Close Kajo")
+        guard alert.runModal() == .alertSecondButtonReturn else { return false }
+        model.terminals.stopAll()
+        return true
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+
+    @MainActor
+    private func runProbe(_ window: NSWindow) {
+        Task { @MainActor in
+            guard let view = model.terminals.active?.terminal else { exit(1) }
+            let deadline = ContinuousClock.now.advanced(by: .seconds(8))
+            func waitFor(_ predicate: () -> Bool) async -> Bool {
+                while ContinuousClock.now < deadline {
+                    if predicate() { return true }
+                    try? await Task.sleep(for: .milliseconds(25))
+                }
+                return false
+            }
+            func buffer() -> String { String(decoding: view.getBufferAsData(), as: UTF8.self) }
+            try? await Task.sleep(for: .milliseconds(400))
+            view.send(txt: "[[ -t 0 && -t 1 && $PWD == /private/tmp ]] && print -r -- KAJO_${ZSH_NAME}_PTY_OK\r")
+            guard await waitFor({ buffer().contains("KAJO_zsh_PTY_OK") }) else {
+                fputs("FAIL: Kajo did not render interactive zsh output.\n", stderr)
+                model.terminals.stopAll()
+                exit(1)
+            }
+            let before = view.terminalStateSnapshot().dimensions.cols
+            let size = window.contentView?.bounds.size ?? .zero
+            window.setContentSize(NSSize(width: size.width + 180, height: size.height))
+            guard await waitFor({ view.terminalStateSnapshot().dimensions.cols > before }) else {
+                fputs("FAIL: Kajo did not resize the terminal grid.\n", stderr)
+                model.terminals.stopAll()
+                exit(1)
+            }
+            let grid = view.terminalStateSnapshot().dimensions
+            view.send(txt: "print -r -- GRID_$(stty size)_OK\r")
+            let passed = await waitFor { buffer().contains("GRID_\(grid.rows) \(grid.cols)_OK") }
+            print(passed ? "PASS Kajo.app: interactive zsh PTY; shell saw the resize from \(before) to \(grid.cols) columns."
+                         : "FAIL: app grid resized but the shell did not see it.")
+            model.terminals.stopAll()
+            exit(passed ? 0 : 1)
+        }
+    }
 }
 
-let app = NSApplication.shared
-_ = app.setActivationPolicy(.regular)
-let menu = NSMenu()
-let application = NSMenuItem()
-application.submenu = NSMenu()
-application.submenu?.addItem(withTitle: "Quit Kajo", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
-menu.addItem(application)
-let edit = NSMenuItem()
-edit.submenu = NSMenu(title: "Edit")
-edit.submenu?.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
-edit.submenu?.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
-edit.submenu?.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
-menu.addItem(edit)
-app.mainMenu = menu
-let delegate = KajoApp()
-app.delegate = delegate
-app.run()
+@MainActor
+func runKajo() {
+    let app = NSApplication.shared
+    _ = app.setActivationPolicy(CommandLine.arguments.dropFirst() == ["--terminal-probe"] ? .accessory : .regular)
+    let menu = NSMenu()
+    let application = NSMenuItem()
+    application.submenu = NSMenu()
+    application.submenu?.addItem(withTitle: "Quit Kajo", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+    menu.addItem(application)
+    let edit = NSMenuItem()
+    edit.submenu = NSMenu(title: "Edit")
+    edit.submenu?.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+    edit.submenu?.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+    edit.submenu?.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+    let delegate = KajoApp()
+    menu.addItem(edit)
+    let terminalMenu = NSMenuItem()
+    terminalMenu.submenu = NSMenu(title: "Terminal")
+    for (title, action, key) in [
+        ("New Shell", #selector(KajoApp.newShell), "t"),
+        ("Workshop", #selector(KajoApp.workshop), "k"),
+        ("Inspect Here", #selector(KajoApp.inspectHere), "i"),
+        ("Start Agent", #selector(KajoApp.startAgent), "a"),
+        ("Next Attention", #selector(KajoApp.nextAttention), "n"),
+        ("Review Changes", #selector(KajoApp.review), "r"),
+        ("Next Pane", #selector(KajoApp.nextPane), "]"),
+        ("Previous Pane", #selector(KajoApp.previousPane), "[")
+    ] {
+        let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
+        item.keyEquivalentModifierMask = [.command, .shift]
+        item.target = delegate
+        terminalMenu.submenu?.addItem(item)
+    }
+    menu.addItem(terminalMenu)
+    app.mainMenu = menu
+    app.delegate = delegate
+    app.run()
+}
+
+MainActor.assumeIsolated { runKajo() }

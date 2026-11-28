@@ -1,4 +1,3 @@
-#[cfg(target_os = "linux")]
 pub mod attention;
 mod core;
 mod paths;

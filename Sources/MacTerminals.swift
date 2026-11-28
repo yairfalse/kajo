@@ -1,0 +1,171 @@
+import AppKit
+import SwiftUI
+import SwiftTerm
+
+private enum TerminalEnvironment {
+    static func inherited() -> [String: String] {
+        var environment = ProcessInfo.processInfo.environment
+        let home = NSHomeDirectory()
+        var seen = Set<String>()
+        let path = (environment["PATH"] ?? "").split(separator: ":").map(String.init)
+            + ["\(home)/.local/bin", "\(home)/.cargo/bin", "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"]
+        environment["PATH"] = path.filter { seen.insert($0).inserted }.joined(separator: ":")
+        return environment
+    }
+}
+
+final class MountedTerminal: LocalProcessTerminalView {
+    var onMount: (() -> Void)?
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        guard window != nil else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, let window = self.window, !self.isHiddenOrHasHiddenAncestor else { return }
+            window.makeFirstResponder(self)
+            self.onMount?()
+        }
+    }
+}
+
+final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProcessTerminalViewDelegate {
+    let id = UUID()
+    let terminal = MountedTerminal(frame: NSRect(x: 0, y: 0, width: 560, height: 350))
+    let title: String
+    let worktree: String?
+    let token: String?
+    @Published var finished = false
+    @Published var pending: String?
+    @Published var failure: String?
+    private lazy var boundary = TerminalBoundary(terminal)
+    private var started = false
+
+    init(title: String, directory: String, worktree: String?, executable: String,
+         arguments: [String], token: String?) {
+        self.title = title
+        self.worktree = worktree
+        self.token = token
+        super.init()
+        terminal.terminalDelegate = boundary
+        terminal.processDelegate = self
+        terminal.onMount = { [weak self] in
+            guard let self, !self.started else { return }
+            self.started = true
+            var environment = TerminalEnvironment.inherited()
+            environment["TERM"] = "xterm-256color"
+            environment["COLORTERM"] = "truecolor"
+            environment["KAJO_ATTENTION_TOKEN"] = token
+            self.terminal.startProcess(executable: executable, args: arguments,
+                                       environment: environment.map { "\($0.key)=\($0.value)" },
+                                       currentDirectory: directory)
+        }
+    }
+
+    func stop() { if started && !finished { terminal.terminate() } }
+
+    func sizeChanged(source: LocalProcessTerminalView, newCols: Int, newRows: Int) {}
+    func setTerminalTitle(source: LocalProcessTerminalView, title: String) {}
+    func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) {}
+    func processTerminated(source: TerminalView, exitCode: Int32?) { finished = true }
+    func processFailedToStart(source: TerminalView, error: LocalProcessError) {
+        failure = "Could not start terminal process: \(error)"
+        finished = true
+    }
+}
+
+struct TerminalSurface: NSViewRepresentable {
+    let session: TerminalSession
+    func makeNSView(context: Context) -> MountedTerminal { session.terminal }
+    func updateNSView(_ view: MountedTerminal, context: Context) {}
+}
+
+@MainActor
+final class TerminalDeck: ObservableObject {
+    @Published private(set) var sessions: [TerminalSession] = []
+    @Published private(set) var active: TerminalSession?
+    @Published var status = ""
+    private var pending: [UUID] = []
+
+    func openShell(worktree: String? = nil, probe: Bool = false) throws {
+        let directory = probe ? "/private/tmp" : (worktree ?? NSHomeDirectory())
+        let candidate = ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh"
+        let shell = candidate.hasPrefix("/") && FileManager.default.isExecutableFile(atPath: candidate)
+            ? candidate : "/bin/zsh"
+        try open(directory: directory, worktree: worktree, titlePrefix: nil,
+                 executable: probe ? "/bin/zsh" : shell, arguments: probe ? ["-dfi"] : ["-il"], token: nil)
+    }
+
+    func openAgent(context: AgentContext, tool: String, command: [String]) throws {
+        guard let program = command.first,
+              let path = TerminalEnvironment.inherited()["PATH"]?.split(separator: ":")
+                .map({ "\($0)/\(program)" }).first(where: { $0.hasPrefix("/") && FileManager.default.isExecutableFile(atPath: $0) })
+        else { throw KajoError("Toimija is not on Kajo’s PATH. Launch Kajo from an environment that includes it.") }
+        try open(directory: context.worktree, worktree: context.worktree,
+                 titlePrefix: tool == "claude" ? "Claude Code" : "Codex",
+                 executable: path, arguments: Array(command.dropFirst()), token: AttentionSignal.issue())
+    }
+
+    private func open(directory: String, worktree: String?, titlePrefix: String?,
+                      executable: String, arguments: [String], token: String?) throws {
+        guard sessions.count < 12 else { throw KajoError("Close a terminal before opening another.") }
+        var isDirectory: ObjCBool = false
+        guard directory.hasPrefix("/"),
+              FileManager.default.fileExists(atPath: directory, isDirectory: &isDirectory),
+              isDirectory.boolValue else { throw KajoError("The terminal starting directory is unavailable.") }
+        let name = URL(fileURLWithPath: directory).lastPathComponent
+        let title = titlePrefix.map { "\($0) · \(name)" } ?? name
+        let session = TerminalSession(title: title, directory: directory, worktree: worktree,
+                                      executable: executable, arguments: arguments, token: token)
+        sessions.append(session)
+        active = session
+        status = ""
+    }
+
+    func activate(_ session: TerminalSession) { active = session }
+
+    func cycle(_ direction: Int) {
+        guard let active, let index = sessions.firstIndex(where: { $0 === active }) else { return }
+        activate(sessions[(index + direction + sessions.count) % sessions.count])
+    }
+
+    func focus() { if let view = active?.terminal { view.window?.makeFirstResponder(view) } }
+
+    func note(_ signal: AttentionSignal) throws {
+        guard let session = sessions.first(where: { $0.token == signal.token }) else {
+            throw KajoError("No open Kajo agent tab matches this attention token.")
+        }
+        if session.pending == nil { pending.append(session.id) }
+        session.pending = signal.reason
+        status = "An agent requested attention. Press ⌘⇧N to go there."
+    }
+
+    func nextAttention() {
+        while !pending.isEmpty {
+            let id = pending.removeFirst()
+            guard let session = sessions.first(where: { $0.id == id }), let reason = session.pending else { continue }
+            session.pending = nil
+            activate(session)
+            focus()
+            status = "Attention: \(reason)"
+            return
+        }
+        status = "No tabs have requested attention."
+    }
+
+    var hasLiveSessions: Bool { sessions.contains { !$0.finished } }
+
+    func close(_ session: TerminalSession) {
+        guard let index = sessions.firstIndex(where: { $0 === session }) else { return }
+        session.stop()
+        pending.removeAll { $0 == session.id }
+        sessions.remove(at: index)
+        if active === session { active = sessions.isEmpty ? nil : sessions[min(index, sessions.count - 1)] }
+    }
+
+    func stopAll() {
+        sessions.forEach { $0.stop() }
+        sessions.removeAll()
+        pending.removeAll()
+        active = nil
+    }
+}

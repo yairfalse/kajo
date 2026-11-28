@@ -12,11 +12,9 @@ fn publish(args: &[String]) -> Result<()> {
     let (request, name) = match args {
         [help] if help == "help" || help == "--help" => {
             println!("{USAGE}");
-            #[cfg(target_os = "linux")]
             println!("From a Kajo agent tab: kajo attention REASON");
             return Ok(());
         }
-        #[cfg(target_os = "linux")]
         [attention, reason] if attention == "attention" => {
             use kajo::attention::{AttentionSignal, ATTENTION_TOKEN_ENV};
             let token = env::var(ATTENTION_TOKEN_ENV)

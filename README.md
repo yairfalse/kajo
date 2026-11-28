@@ -1,6 +1,6 @@
 # Kajo
 
-Kajo is a Linux desktop terminal with a worktree workshop and a read-only inspector for Git commits, paths, and JSON. The macOS build shares the Rust workspace and inspector core but still opens a separate terminal until its embedded surface is ready. Neither build requires an installed Ghostty.
+Kajo opens into a local shell on macOS and Linux, with optional worktree, inspection, and agent controls. It uses SwiftTerm on macOS and VTE GTK 4 on Linux. Neither build requires an installed Ghostty.
 
 ## Install
 
@@ -11,7 +11,7 @@ Use the package built for your operating system and CPU architecture. The packag
 
 ## Build from source
 
-Use the pinned Rust toolchain from `rust-toolchain.toml`. On macOS, install the Xcode Command Line Tools with a macOS SDK. On Linux, install GTK 4 and VTE GTK 4 development files and `pkg-config` (`gtk4-devel` and `vte291-gtk4-devel` on Fedora; `libgtk-4-dev` and `libvte-2.91-gtk4-dev` on Ubuntu 24.04).
+Use the pinned Rust toolchain from `rust-toolchain.toml`. On macOS, install Command Line Tools providing Swift 6.2 or newer. The first Mac build fetches the dependencies pinned in `Package.resolved`. On Linux, install GTK 4 and VTE GTK 4 development files and `pkg-config` (`gtk4-devel` and `vte291-gtk4-devel` on Fedora; `libgtk-4-dev` and `libvte-2.91-gtk4-dev` on Ubuntu 24.04).
 
 ```sh
 make build      # .build/Kajo.app (macOS) or .build/kajo-desktop (Linux), plus .build/kajo
@@ -24,11 +24,11 @@ make install    # user-local installation from this checkout
 
 ## Use the terminal and workshop
 
-1. On Linux, Kajo opens a live shell immediately. It uses an absolute `SHELL` if set, otherwise zsh if available or `/bin/sh`. **Workshop** opens the workspace controls. Add a project and **Register…** a Git worktree.
-2. Choose a worktree and press **Ctrl+Shift+T** to start a shell there. Use **Ctrl+Shift+Page Up/Down** to switch tabs and **Ctrl+Shift+C/V** to deliberately copy or paste. Local shells are owned by the app; closing a running tab or quitting asks for confirmation and does not detach the shell.
-3. In a registered worktree terminal, run `git log --oneline`, select the hash, and press **Ctrl+Shift+I**. Confirm the displayed local worktree to inspect the commit. **Ctrl+Shift+R** reviews the active worktree's staged and unstaged changes. On macOS, **Open Terminal** still launches Terminal.app by default, or the macOS app named by `KAJO_TERMINAL`.
-4. On Linux, **Ctrl+Shift+A** opens **Start Agent**. Review the worktree and branch, pick Codex or Claude Code, and enter the task. Kajo launches the optional `toimija` executable from your `PATH` in a dedicated terminal tab; the chosen agent must also be installed. Toimija adds its own repository session packet at launch.
-5. A tool or hook in a Kajo-launched agent tab can run `kajo attention 'Review ready'` when it has inherited that tab's token. The request marks its tab without moving focus. **Ctrl+Shift+N** jumps to and acknowledges the oldest pending request. Kajo neither scrapes terminal output to infer attention nor records prompts or terminal I/O, and it does not claim to resume an ended agent.
+1. Kajo opens a live shell in your home directory. It uses your `SHELL`, otherwise zsh (or `/bin/sh` on Linux if zsh is unavailable). Click **Workshop** to add a project and **Register…** a Git worktree.
+2. Choose a worktree and press **⌘⇧T** on Mac or **Ctrl+Shift+T** on Linux to start a shell there. Switch tabs with **⌘⇧[/]** on Mac or **Ctrl+Shift+Page Up/Down** on Linux. Local shells are owned by the app; closing a running tab or quitting asks for confirmation and does not detach the shell.
+3. In a worktree tab, run `git log --oneline`, select the hash, and choose **Inspect Here** (**⌘⇧I** / **Ctrl+Shift+I**). Confirm the displayed worktree to inspect the commit. **Review Changes** (**⌘⇧R** / **Ctrl+Shift+R**) shows the active tab's staged and unstaged changes.
+4. **Start Agent** (**⌘⇧A** / **Ctrl+Shift+A**) previews the worktree and branch. Choose Codex or Claude Code and enter the task. Kajo launches optional `toimija` from its `PATH`; the chosen agent must also be installed. On Mac, if Finder's environment cannot find Toimija, run `.build/Kajo.app/Contents/MacOS/kajo` from a shell that can. Toimija adds its own repository session packet at launch.
+5. An agent hook can run `kajo attention 'Review ready'` if it inherited the tab's token. This marks the tab without moving focus. **Next Attention** (**⌘⇧N** / **Ctrl+Shift+N**) jumps to and acknowledges the oldest request. Kajo does not infer attention from terminal output, record prompts or terminal I/O, or resume an ended agent.
 
 Enter a commit ID, path, or JSON in the inspector, or publish from a terminal while the desktop app is open:
 
@@ -47,6 +47,7 @@ Workspace metadata is restored from `~/Library/Application Support/Kajo/workspac
 ```sh
 make test
 make test-desktop      # run in a graphical session
+make test-terminal     # Mac: signed application, live zsh and PTY resize
 xvfb-run -a make test-terminal  # Linux: requires xdotool, zsh, Vim, and Xvfb
 ```
 

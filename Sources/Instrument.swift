@@ -15,6 +15,9 @@ private struct CoreCall: Encodable {
     var name: String? = nil
     var project: UUID? = nil
     var root: String? = nil
+    var context: AgentContext? = nil
+    var tool: String? = nil
+    var task: String? = nil
 }
 
 private struct CoreReply<Value: Decodable>: Decodable {
@@ -64,12 +67,32 @@ struct Workspace: Codable, Equatable {
         try call(CoreCall(operation: "resolve_worktree", path: directory.path))
     }
 
-    static func openTerminal(in directory: String) throws {
-        let _: Bool = try call(CoreCall(operation: "open_terminal", path: directory))
+}
+
+enum Selection: String, Codable { case commit, path, json, attention }
+
+struct AgentContext: Codable, Equatable {
+    let worktree: String
+    let branch: String
+
+    static func load(_ path: String) throws -> Self {
+        try call(CoreCall(operation: "agent_context", path: path))
+    }
+
+    func arguments(tool: String, task: String) throws -> [String] {
+        try call(CoreCall(operation: "agent_args", context: self, tool: tool, task: task))
     }
 }
 
-enum Selection: String, Codable { case commit, path, json }
+struct AttentionSignal: Decodable {
+    let token: String
+    let reason: String
+
+    static func issue() throws -> String { try call(CoreCall(operation: "attention_token")) }
+    static func read(_ request: Request) throws -> Self {
+        try call(CoreCall(operation: "attention_signal", request: request))
+    }
+}
 
 struct Request: Codable {
     var version = 1
@@ -95,5 +118,9 @@ final class JSONNode: Decodable {
 enum Inspector {
     static func inspect(_ request: Request) throws -> ViewData {
         try call(CoreCall(operation: "inspect", request: request))
+    }
+
+    static func changes(_ path: String) throws -> ViewData {
+        try call(CoreCall(operation: "worktree_changes", path: path))
     }
 }

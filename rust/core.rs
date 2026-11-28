@@ -168,7 +168,7 @@ pub fn resolve_worktree(directory: &Path) -> Result<String> {
     Ok(path.into())
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentContext {
     pub worktree: String,
     pub branch: String,
@@ -192,7 +192,8 @@ pub fn agent_context(directory: &Path) -> Result<AgentContext> {
     Ok(AgentContext { worktree, branch })
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum AgentTool {
     Codex,
     Claude,
@@ -293,7 +294,6 @@ pub enum Selection {
     Commit,
     Path,
     Json,
-    #[cfg(target_os = "linux")]
     Attention,
 }
 
@@ -395,7 +395,6 @@ pub fn inspect(request: &Request) -> Result<ViewData> {
         }),
         Selection::Commit => inspect_commit(request),
         Selection::Path => inspect_path(request),
-        #[cfg(target_os = "linux")]
         Selection::Attention => Err(Error::new("Attention is separate from inspection.")),
     }
 }

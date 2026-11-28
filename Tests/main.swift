@@ -140,6 +140,13 @@ func verifyDesktop(appExecutable: URL, cliExecutable: URL, in dir: URL) throws {
     let oid = try makeRepository(in: dir)
     var environment = ProcessInfo.processInfo.environment
     environment["KAJO_DATA_DIR"] = dir.path
+    environment["KAJO_ATTENTION_TOKEN"] = String(repeating: "0", count: 32)
+    environment["ZDOTDIR"] = dir.path
+    environment["SHELL"] = "/bin/zsh"
+    let shellMarker = dir.appendingPathComponent("shell-ready")
+    environment["KAJO_DESKTOP_TEST_SHELL_MARKER"] = shellMarker.path
+    let startup = #"[[ -t 0 && -t 1 ]] && print -r -- "$PWD" > "$KAJO_DESKTOP_TEST_SHELL_MARKER""#
+    try Data((startup + "\n").utf8).write(to: dir.appendingPathComponent(".zshrc"))
 
     func launch(_ executable: URL, _ args: [String], input: FileHandle = .nullDevice) throws -> Process {
         let process = Process()
@@ -182,6 +189,10 @@ func verifyDesktop(appExecutable: URL, cliExecutable: URL, in dir: URL) throws {
         throw KajoError("Kajo exited before opening its socket (\(kind) \(app.terminationStatus)). Run this check from a macOS desktop terminal.")
     }
     try require(ready, "Kajo did not acknowledge a request on the isolated socket")
+    try require(wait(upTo: 8) {
+        guard let text = try? String(contentsOf: shellMarker, encoding: .utf8) else { return false }
+        return text.trimmingCharacters(in: .newlines) == NSHomeDirectory()
+    }, "Normal Kajo launch did not open an interactive shell in the home directory")
 
     func publish(_ args: [String], input: String = "", expectedStatus: Int32 = 0) throws {
         let file = dir.appendingPathComponent("stdin")
@@ -198,7 +209,8 @@ func verifyDesktop(appExecutable: URL, cliExecutable: URL, in dir: URL) throws {
     try publish(["view", "json"], input: #"{"source":"desktop-smoke","runs":[1,2]}"#)
     try publish(["view", "json"], input: "{", expectedStatus: 1)
     try publish(["inspect", "commit", String(oid.prefix(8)), dir.path])
-    print("PASS built app acknowledged JSON and real Git publications and rejected malformed JSON")
+    try publish(["attention", "Synthetic forged attention"], expectedStatus: 1)
+    print("PASS built app acknowledged JSON and Git and rejected malformed JSON and forged attention")
 }
 
 do {

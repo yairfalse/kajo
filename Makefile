@@ -12,6 +12,8 @@ export CARGO_TARGET_DIR
 RUST_SOURCES = $(wildcard rust/*.rs) Cargo.toml Cargo.lock
 RUST_CORE = $(CARGO_TARGET_DIR)/release/libkajo.a
 CORE_SOURCES = Sources/Instrument.swift Sources/Transport.swift
+MAC_SOURCES = $(wildcard Sources/*.swift)
+SWIFT_BUILD = $(abspath .build/swiftpm)
 TARGET = $(shell uname -m)-apple-macosx14.0
 GHOSTTY_SRC ?= .build/ghostty-src
 GHOSTTY_COMMIT = 83fb95624b0439ee660c2679b43b38c8b63769cd
@@ -53,11 +55,13 @@ build: $(APP_EXECUTABLE) $(CLI)
 $(RUST_CORE): $(RUST_SOURCES) Makefile
 	cargo build --locked --release --lib
 
-$(APP_EXECUTABLE): Sources/main.swift $(CORE_SOURCES) include/kajo.h include/module.modulemap $(RUST_CORE) Info.plist LICENSE Makefile
+$(APP_EXECUTABLE): $(MAC_SOURCES) Package.swift Package.resolved include/kajo.h include/module.modulemap $(RUST_CORE) Info.plist LICENSE Makefile
+	KAJO_RUST_CORE="$(abspath $(RUST_CORE))" xcrun swift build --scratch-path "$(SWIFT_BUILD)" --disable-automatic-resolution --jobs 4 --configuration release --product kajo-macos
 	mkdir -p $(APP)/Contents/MacOS $(APP)/Contents/Resources
 	cp Info.plist $(APP)/Contents/Info.plist
 	cp LICENSE $(APP)/Contents/Resources/
-	xcrun swiftc -target $(TARGET) -warnings-as-errors -O -I include $(CORE_SOURCES) Sources/main.swift "$(RUST_CORE)" -o $@
+	cp "$(SWIFT_BUILD)/checkouts/SwiftTerm/LICENSE" $(APP)/Contents/Resources/SwiftTerm-LICENSE
+	install -m 755 "$(SWIFT_BUILD)/release/kajo-macos" $@
 	codesign --force --sign - $(APP)
 
 run: $(APP_EXECUTABLE)
@@ -73,7 +77,8 @@ test-core: .build/kajo-tests
 test-desktop: build .build/kajo-tests
 	.build/kajo-tests --desktop $(APP_EXECUTABLE) $(CLI)
 
-test-terminal: ghostty-probe
+test-terminal: build
+	$(APP_EXECUTABLE) --terminal-probe
 
 APPLICATIONS ?= $(HOME)/Applications
 install: build

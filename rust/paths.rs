@@ -98,27 +98,3 @@ pub(crate) fn check_private_dir(path: &Path) -> Result<()> {
     }
     Ok(())
 }
-
-#[cfg(target_os = "macos")]
-pub fn open_terminal(directory: &Path) -> Result<()> {
-    let directory = directory.canonicalize()?;
-    if !directory.is_dir() {
-        return Err(Error::new("The selected worktree is not a directory."));
-    }
-    use std::process::Command;
-    let app = env::var_os("KAJO_TERMINAL").unwrap_or_else(|| "Terminal".into());
-    let mut launch = Command::new("/usr/bin/open");
-    launch.arg("-a").arg(&app);
-    if app == "Ghostty" {
-        launch
-            .arg("-n")
-            .arg("--args")
-            .arg(format!("--working-directory={}", directory.display()));
-    } else {
-        launch.arg(&directory);
-    }
-    if !launch.status()?.success() {
-        return Err(Error::new("macOS could not open the configured terminal."));
-    }
-    Ok(())
-}
