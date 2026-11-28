@@ -1,0 +1,38 @@
+[package]
+name = "kajo"
+edition = "2021"
+publish = false
+
+[lib]
+path = "rust/lib.rs"
+crate-type = ["rlib", "staticlib"]
+
+[[bin]]
+name = "kajo"
+path = "rust/cli.rs"
+
+[[bin]]
+name = "kajo-desktop"
+path = "rust/desktop.rs"
+required-features = ["linux-desktop"]
+
+[[test]]
+name = "desktop"
+path = "Tests/desktop.rs"
+required-features = ["linux-desktop"]
+
+[features]
+linux-desktop = ["dep:gtk"]
+
+[dependencies]
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = { package = "gtk4", version = "0.9", optional = true }
+
+# Keep host-side procedural macros loadable by macOS dyld; the shipped
+# executables are still built with the normal optimized release profile.
+[profile.release.build-override]
+debug = 1

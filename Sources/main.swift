@@ -33,12 +33,10 @@ final class Workshop: ObservableObject {
     var repositories: [String] { workspace.projects.first { $0.id == project }?.repositories ?? [] }
 
     func addProject(_ name: String) {
-        let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !name.isEmpty else { return }
-        var next = workspace
-        let new = Project(name: name)
-        next.projects.append(new)
-        if save(next) { project = new.id; repository = nil }
+        do {
+            let next = try workspace.addingProject(name)
+            if save(next) { project = next.projects.last?.id; repository = nil }
+        } catch { status = error.localizedDescription }
     }
 
     func addRepository() {
@@ -50,12 +48,7 @@ final class Workshop: ObservableObject {
         panel.begin { [weak self] result in
             guard result == .OK, let url = panel.url, let self else { return }
             DispatchQueue.global(qos: .userInitiated).async {
-                let result = Result {
-                    let git = try Git.read(in: url.path, ["rev-parse", "--show-toplevel"])
-                    let path = String(git.text.dropLast()) // rev-parse appends exactly one newline.
-                    guard !git.truncated, path.hasPrefix("/") else { throw KajoError("Git did not identify a worktree.") }
-                    return path
-                }
+                let result = Result { try Workspace.resolveWorktree(url) }
                 DispatchQueue.main.async { self.register(result, in: project) }
             }
         }
@@ -64,9 +57,7 @@ final class Workshop: ObservableObject {
     private func register(_ result: Result<String, Error>, in project: UUID) {
         do {
             let path = try result.get()
-            var next = workspace
-            guard let index = next.projects.firstIndex(where: { $0.id == project }) else { return }
-            if !next.projects[index].repositories.contains(path) { next.projects[index].repositories.append(path) }
+            let next = try workspace.registering(path, in: project)
             if save(next) { self.project = project; repository = path }
         } catch { status = error.localizedDescription }
     }
@@ -83,17 +74,14 @@ final class Workshop: ObservableObject {
 
     func terminal() {
         guard let repository else { status = "Select a repository first."; return }
-        guard FileManager.default.fileExists(atPath: repository) else { status = "Repository directory is unavailable."; return }
-        guard let ghostty = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.mitchellh.ghostty") else {
-            status = "Install Ghostty to open a terminal from Kajo."
-            return
-        }
-        let configuration = NSWorkspace.OpenConfiguration()
-        configuration.createsNewApplicationInstance = true
-        configuration.arguments = ["--working-directory=\(repository)", "--initial-window=true",
-                                   "--quit-after-last-window-closed=true"]
-        NSWorkspace.shared.openApplication(at: ghostty, configuration: configuration) { [weak self] _, error in
-            DispatchQueue.main.async { self?.status = error?.localizedDescription ?? "Opened Ghostty for \(repository)." }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let result = Result { try Workspace.openTerminal(in: repository) }
+            DispatchQueue.main.async {
+                switch result {
+                case .success: self?.status = "Requested a terminal for \(repository)."
+                case let .failure(error): self?.status = error.localizedDescription
+                }
+            }
         }
     }
 
@@ -129,7 +117,7 @@ struct WorkshopView: View {
                 TextField("New project name", text: $model.newProjectName).onSubmit(addProject)
                 Button("Add Project", action: addProject)
                 Spacer()
-                Button("Open in Ghostty", action: model.terminal)
+                Button("Open Terminal", action: model.terminal)
                     .keyboardShortcut("t", modifiers: [.command, .shift]).disabled(model.repository == nil)
             }
             HStack {
@@ -182,7 +170,7 @@ struct WorkshopView: View {
                 Spacer()
             }
             Divider()
-            Text(model.status.isEmpty ? "⌘⇧T  Ghostty    ⌘⇧I  Paste & Inspect" : model.status)
+            Text(model.status.isEmpty ? "⌘⇧T  Open Terminal    ⌘⇧I  Paste & Inspect" : model.status)
                 .font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
         }.padding(12).frame(minWidth: 660, minHeight: 350)
     }
@@ -213,60 +201,20 @@ final class KajoApp: NSObject, NSApplicationDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 }
 
-func cli(_ args: [String]) throws {
-    let usage = """
-    Usage: kajo view json < file.json
-           kajo inspect commit HEX [DIRECTORY]
-           kajo inspect path PATH [DIRECTORY]
-    Run Kajo.app before publishing. Inspection is local and read-only.
-    """
-    if args == ["--help"] || args == ["help"] { print(usage); return }
-    let request: Request
-    switch args.first {
-    case "view" where args == ["view", "json"]:
-        let data = try readBounded(.standardInput, limit: Inspector.outputLimit)
-        guard data.count <= Inspector.outputLimit, let text = String(data: data, encoding: .utf8) else {
-            throw KajoError("Expected at most 512 KiB of UTF-8 JSON.")
-        }
-        request = Request(kind: .json, value: text)
-    case "inspect" where (3...4).contains(args.count):
-        guard let kind = Selection(rawValue: args[1]), kind != .json else { throw KajoError(usage) }
-        let directory = URL(fileURLWithPath: args.count == 4 ? args[3] : FileManager.default.currentDirectoryPath).path
-        request = Request(kind: kind, value: args[2], directory: directory)
-    default: throw KajoError(usage)
-    }
-    let reply = try LocalTransport.call(request, directory: LocalTransport.directory())
-    guard reply.version == 1 else { throw KajoError("Unsupported reply version.") }
-    if let error = reply.error { throw KajoError(error) }
-    print("Opened \(request.kind.rawValue) in Kajo.")
-}
-
-if CommandLine.arguments.count > 1 {
-    do { try cli(Array(CommandLine.arguments.dropFirst())) }
-    catch {
-        // Error text can contain untrusted Git output; don't re-emit terminal control characters.
-        let message = error.localizedDescription.unicodeScalars.map {
-            CharacterSet.controlCharacters.contains($0) && $0 != "\n" && $0 != "\t" ? "�" : String($0)
-        }.joined()
-        FileHandle.standardError.write(Data("kajo: \(message)\n".utf8))
-        exit(1)
-    }
-} else {
-    let app = NSApplication.shared
-    _ = app.setActivationPolicy(.regular)
-    let menu = NSMenu()
-    let application = NSMenuItem()
-    application.submenu = NSMenu()
-    application.submenu?.addItem(withTitle: "Quit Kajo", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
-    menu.addItem(application)
-    let edit = NSMenuItem()
-    edit.submenu = NSMenu(title: "Edit")
-    edit.submenu?.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
-    edit.submenu?.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
-    edit.submenu?.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
-    menu.addItem(edit)
-    app.mainMenu = menu
-    let delegate = KajoApp()
-    app.delegate = delegate
-    app.run()
-}
+let app = NSApplication.shared
+_ = app.setActivationPolicy(.regular)
+let menu = NSMenu()
+let application = NSMenuItem()
+application.submenu = NSMenu()
+application.submenu?.addItem(withTitle: "Quit Kajo", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+menu.addItem(application)
+let edit = NSMenuItem()
+edit.submenu = NSMenu(title: "Edit")
+edit.submenu?.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+edit.submenu?.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+edit.submenu?.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+menu.addItem(edit)
+app.mainMenu = menu
+let delegate = KajoApp()
+app.delegate = delegate
+app.run()

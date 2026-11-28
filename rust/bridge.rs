@@ -1,0 +1,92 @@
+use crate::{inspect, open_terminal, resolve_worktree, Error, Request, Result, Workspace};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::{
+    ffi::{c_char, CStr, CString},
+    path::Path,
+};
+
+#[derive(Deserialize)]
+#[serde(tag = "operation", rename_all = "snake_case")]
+enum Call {
+    Inspect {
+        request: Request,
+    },
+    Load {
+        path: String,
+    },
+    Save {
+        path: String,
+        workspace: Workspace,
+    },
+    AddProject {
+        workspace: Workspace,
+        name: String,
+    },
+    ResolveWorktree {
+        path: String,
+    },
+    RegisterWorktree {
+        workspace: Workspace,
+        project: String,
+        root: String,
+    },
+    OpenTerminal {
+        path: String,
+    },
+}
+
+fn dispatch(call: Call) -> Result<Value> {
+    Ok(match call {
+        Call::Inspect { request } => serde_json::to_value(inspect(&request)?)?,
+        Call::Load { path } => serde_json::to_value(Workspace::load(Path::new(&path))?)?,
+        Call::Save { path, workspace } => {
+            workspace.save(Path::new(&path))?;
+            json!(true)
+        }
+        Call::AddProject {
+            mut workspace,
+            name,
+        } => {
+            workspace.add_project(&name)?;
+            serde_json::to_value(workspace)?
+        }
+        Call::ResolveWorktree { path } => json!(resolve_worktree(Path::new(&path))?),
+        Call::RegisterWorktree {
+            mut workspace,
+            project,
+            root,
+        } => {
+            workspace.register_worktree(&project, &root)?;
+            serde_json::to_value(workspace)?
+        }
+        Call::OpenTerminal { path } => {
+            open_terminal(Path::new(&path))?;
+            json!(true)
+        }
+    })
+}
+
+#[no_mangle]
+unsafe extern "C" fn kajo_call(input: *const c_char) -> *mut c_char {
+    if input.is_null() {
+        return std::ptr::null_mut();
+    }
+    // Input is a NUL-terminated JSON string borrowed for this call only.
+    let result = serde_json::from_slice(CStr::from_ptr(input).to_bytes())
+        .map_err(Error::from)
+        .and_then(dispatch);
+    let reply = match result {
+        Ok(value) => json!({ "value": value }),
+        Err(error) => json!({ "error": error.to_string() }),
+    };
+    CString::new(reply.to_string()).map_or(std::ptr::null_mut(), CString::into_raw)
+}
+
+#[no_mangle]
+unsafe extern "C" fn kajo_free(output: *mut c_char) {
+    if !output.is_null() {
+        // The interface returns ownership only via CString::into_raw in kajo_call.
+        drop(CString::from_raw(output));
+    }
+}

@@ -1,0 +1,217 @@
+use crate::{paths::check_private_dir, paths::uid, Error, Request, Result, VERSION};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{self, BufRead, BufReader, Write},
+    os::fd::AsRawFd,
+    os::unix::{
+        fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+        net::{UnixListener, UnixStream},
+    },
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+
+const FRAME_LIMIT: usize = 1024 * 1024;
+const TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Serialize, Deserialize)]
+struct Reply {
+    version: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+fn peer(stream: &UnixStream) -> Result<()> {
+    let fd = stream.as_raw_fd();
+    // Both OSes provide kernel-authenticated peer credentials for connected Unix sockets.
+    let user = unsafe {
+        #[cfg(target_os = "macos")]
+        {
+            let (mut user, mut group) = (0, 0);
+            (libc::getpeereid(fd, &mut user, &mut group) == 0).then_some(user)
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let mut credential = std::mem::MaybeUninit::<libc::ucred>::uninit();
+            let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+            if libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                credential.as_mut_ptr().cast(),
+                &mut len,
+            ) == 0
+                && len as usize == std::mem::size_of::<libc::ucred>()
+            {
+                Some(credential.assume_init().uid)
+            } else {
+                None
+            }
+        }
+    };
+    if user == Some(uid()) {
+        Ok(())
+    } else {
+        Err(Error::new(
+            "Kajo only accepts connections from the current user.",
+        ))
+    }
+}
+
+fn remaining(deadline: Instant) -> Result<Duration> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|time| !time.is_zero())
+        .ok_or_else(|| Error::new("Kajo protocol frame timed out."))
+}
+
+fn read_frame<T: DeserializeOwned>(stream: &UnixStream) -> Result<T> {
+    let deadline = Instant::now() + TIMEOUT;
+    let mut frame = Vec::new();
+    let mut input = BufReader::new(stream);
+    loop {
+        stream.set_read_timeout(Some(remaining(deadline)?))?;
+        let data = input.fill_buf()?;
+        if data.is_empty() {
+            return Err(Error::new("Incomplete protocol frame."));
+        }
+        let newline = data.iter().position(|byte| *byte == b'\n');
+        let size = newline.unwrap_or(data.len());
+        if size > FRAME_LIMIT - frame.len() {
+            return Err(Error::new("Protocol frame exceeds its limit."));
+        }
+        frame.extend_from_slice(&data[..size]);
+        if newline.is_some() {
+            return Ok(serde_json::from_slice(&frame)?);
+        }
+        input.consume(size);
+    }
+}
+
+fn write_frame<T: Serialize>(mut stream: &UnixStream, value: &T) -> Result<()> {
+    let mut data = serde_json::to_vec(value)?;
+    if data.len() > FRAME_LIMIT {
+        return Err(Error::new("Protocol frame exceeds its limit."));
+    }
+    data.push(b'\n');
+    let deadline = Instant::now() + TIMEOUT;
+    let mut data = data.as_slice();
+    while !data.is_empty() {
+        stream.set_write_timeout(Some(remaining(deadline)?))?;
+        match stream.write(data) {
+            Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero).into()),
+            Ok(size) => data = &data[size..],
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
+pub fn publish(directory: &Path, request: &Request) -> Result<()> {
+    check_private_dir(directory)?;
+    let stream = UnixStream::connect(directory.join("socket")).map_err(|error| {
+        Error::new(format!(
+            "Connect to Kajo (is the desktop app running?): {error}"
+        ))
+    })?;
+    peer(&stream)?;
+    write_frame(&stream, request)?;
+    let reply: Reply = read_frame(&stream)?;
+    if reply.version != VERSION {
+        return Err(Error::new("Unsupported reply version."));
+    }
+    match reply.error {
+        Some(error) => Err(Error::new(error)),
+        None => Ok(()),
+    }
+}
+
+pub struct Server {
+    listener: UnixListener,
+    path: PathBuf,
+    _lock: File,
+}
+
+impl Server {
+    pub fn bind(directory: &Path) -> Result<Self> {
+        check_private_dir(directory)?;
+        let lock = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(directory.join("socket.lock"))?;
+        let meta = lock.metadata()?;
+        if !meta.is_file() || meta.uid() != uid() || meta.mode() & 0o077 != 0 {
+            return Err(Error::new("Kajo needs an owner-only instance lock."));
+        }
+        // Keep the lock alive for the actual lifetime of the socket.
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err(Error::new(
+                "Kajo is already running or its instance lock is unavailable.",
+            ));
+        }
+        let path = directory.join("socket");
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_socket() && meta.uid() == uid() => {
+                fs::remove_file(&path)?
+            }
+            Ok(_) => {
+                return Err(Error::new(
+                    "Unexpected file at Kajo's socket path; leaving it unchanged.",
+                ))
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        let listener = UnixListener::bind(&path)?;
+        let server = Self {
+            listener,
+            path,
+            _lock: lock,
+        };
+        fs::set_permissions(&server.path, fs::Permissions::from_mode(0o600))?;
+        // std configures the listener first; tighten its backlog to the protocol's bound.
+        if unsafe { libc::listen(server.listener.as_raw_fd(), 4) } != 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        Ok(server)
+    }
+
+    pub fn serve(&self, mut perform: impl FnMut(Request) -> Result<()>) -> Result<()> {
+        for connection in self.listener.incoming() {
+            match connection {
+                Ok(stream) => {
+                    let _ = handle(stream, &mut perform);
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn handle(stream: UnixStream, perform: impl FnOnce(Request) -> Result<()>) -> Result<()> {
+    peer(&stream)?;
+    let error = read_frame(&stream)
+        .and_then(perform)
+        .err()
+        .map(|error| error.to_string().chars().take(4096).collect());
+    write_frame(
+        &stream,
+        &Reply {
+            version: VERSION,
+            error,
+        },
+    )
+}

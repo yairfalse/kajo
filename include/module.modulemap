@@ -1,0 +1,4 @@
+module KajoCore {
+    header "kajo.h"
+    export *
+}

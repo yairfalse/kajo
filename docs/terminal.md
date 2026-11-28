@@ -1,5 +1,7 @@
 # Terminal integration decision
 
+Kajo now launches an external terminal on macOS and Linux, with no required Ghostty installation. The notes below describe the original macOS companion and the separate, optional GhosttyKit experiment.
+
 Keep the terminal in the installed Ghostty app for the first executable slice. Use Swift and the system AppKit/SwiftUI frameworks for the Kajo UI; keep inspection and protocol logic free of UI imports. This avoids a second language, dependency tree, fork, renderer, or background service in a slice that does not need them.
 
 ## Machine evidence

@@ -16,14 +16,30 @@ func withTestDirectory(_ body: (URL) throws -> Void) throws {
     try body(dir)
 }
 
+func gitFixture(in dir: URL, _ arguments: [String]) throws -> String {
+    let task = Process()
+    let pipe = Pipe()
+    task.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+    task.arguments = ["-c", "core.hooksPath=/dev/null", "-C", dir.path] + arguments
+    task.environment = ProcessInfo.processInfo.environment.filter { !$0.key.hasPrefix("GIT_") }
+    task.standardOutput = pipe
+    task.standardError = pipe
+    try task.run()
+    let data = pipe.fileHandleForReading.readDataToEndOfFile()
+    task.waitUntilExit()
+    let text = String(decoding: data, as: UTF8.self)
+    try require(task.terminationStatus == 0, "Could not prepare Git fixture: \(text)")
+    return text
+}
+
 func makeRepository(in dir: URL) throws -> String {
-    _ = try Git.read(in: dir.path, ["init", "-q"])
+    _ = try gitFixture(in: dir, ["init", "-q"])
     let source = dir.appendingPathComponent("hello.txt")
     try Data("Hello from a real worktree.\n".utf8).write(to: source)
-    _ = try Git.read(in: dir.path, ["add", "--", source.lastPathComponent])
-    _ = try Git.read(in: dir.path, ["-c", "user.name=Workshop", "-c", "user.email=workshop@example.invalid",
+    _ = try gitFixture(in: dir, ["add", "--", source.lastPathComponent])
+    _ = try gitFixture(in: dir, ["-c", "user.name=Workshop", "-c", "user.email=workshop@example.invalid",
                                     "-c", "commit.gpgsign=false", "commit", "-m", "Test the instrument"])
-    return try Git.read(in: dir.path, ["rev-parse", "HEAD"]).text.trimmingCharacters(in: .newlines)
+    return try gitFixture(in: dir, ["rev-parse", "HEAD"]).trimmingCharacters(in: .newlines)
 }
 
 func verify(in dir: URL, coreOnly: Bool) throws {
@@ -65,7 +81,7 @@ func verify(in dir: URL, coreOnly: Bool) throws {
     try rejects("A commit without a repository was accepted") {
         _ = try Inspector.inspect(Request(kind: .commit, value: oid))
     }
-    _ = try Git.read(in: dir.path, ["branch", "deadbee"])
+    _ = try gitFixture(in: dir, ["branch", "deadbee"])
     try rejects("A hexadecimal branch name was mistaken for a commit ID") {
         _ = try Inspector.inspect(Request(kind: .commit, value: "deadbee", directory: dir.path))
     }
@@ -120,12 +136,12 @@ func verify(in dir: URL, coreOnly: Bool) throws {
     print("PASS real Unix socket publication, invalid data, and instance exclusion")
 }
 
-func verifyDesktop(executable: URL, in dir: URL) throws {
+func verifyDesktop(appExecutable: URL, cliExecutable: URL, in dir: URL) throws {
     let oid = try makeRepository(in: dir)
     var environment = ProcessInfo.processInfo.environment
     environment["KAJO_DATA_DIR"] = dir.path
 
-    func launch(_ args: [String], input: FileHandle = .nullDevice) throws -> Process {
+    func launch(_ executable: URL, _ args: [String], input: FileHandle = .nullDevice) throws -> Process {
         let process = Process()
         process.executableURL = executable
         process.arguments = args
@@ -150,7 +166,7 @@ func verifyDesktop(executable: URL, in dir: URL) throws {
         process.waitUntilExit()
     }
 
-    let app = try launch([])
+    let app = try launch(appExecutable, [])
     defer { stop(app) }
     let socket = dir.appendingPathComponent("socket").path
     let ready = wait(upTo: 10) {
@@ -172,7 +188,7 @@ func verifyDesktop(executable: URL, in dir: URL) throws {
         try Data(input.utf8).write(to: file)
         let stdin = try FileHandle(forReadingFrom: file)
         defer { try? stdin.close() }
-        let publisher = try launch(args, input: stdin)
+        let publisher = try launch(cliExecutable, args, input: stdin)
         defer { stop(publisher) }
         try require(wait(upTo: 8, for: { !publisher.isRunning }), "CLI timed out: \(args.joined(separator: " "))")
         try require(publisher.terminationReason == .exit && publisher.terminationStatus == expectedStatus,
@@ -190,9 +206,10 @@ do {
     switch args.first {
     case nil: try withTestDirectory { try verify(in: $0, coreOnly: false) }
     case "--core-only" where args.count == 1: try withTestDirectory { try verify(in: $0, coreOnly: true) }
-    case "--desktop" where args.count == 2:
-        try withTestDirectory { try verifyDesktop(executable: URL(fileURLWithPath: args[1]), in: $0) }
-    default: throw KajoError("Usage: kajo-tests [--core-only | --desktop APP_EXECUTABLE]")
+    case "--desktop" where args.count == 3:
+        try withTestDirectory { try verifyDesktop(appExecutable: URL(fileURLWithPath: args[1]),
+                                                  cliExecutable: URL(fileURLWithPath: args[2]), in: $0) }
+    default: throw KajoError("Usage: kajo-tests [--core-only | --desktop APP_EXECUTABLE CLI_EXECUTABLE]")
     }
 }
 catch {

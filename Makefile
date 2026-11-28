@@ -1,8 +1,17 @@
-.PHONY: build run test test-core test-desktop ghostty-probe-typecheck ghostty-probe
+.PHONY: build cli run install package test test-core test-desktop ghostty-probe-typecheck ghostty-probe
 .DELETE_ON_ERROR:
 
 APP = .build/Kajo.app
-SOURCES = $(wildcard Sources/*.swift)
+APP_EXECUTABLE = $(APP)/Contents/MacOS/kajo
+CLI = .build/kajo
+OS = $(shell uname -s)
+ARCH = $(shell uname -m)
+PREFIX ?= $(HOME)/.local
+CARGO_TARGET_DIR ?= $(abspath .build/cargo)
+export CARGO_TARGET_DIR
+RUST_SOURCES = $(wildcard rust/*.rs) Cargo.toml Cargo.lock
+RUST_CORE = $(CARGO_TARGET_DIR)/release/libkajo.a
+CORE_SOURCES = Sources/Instrument.swift Sources/Transport.swift
 TARGET = $(shell uname -m)-apple-macosx14.0
 GHOSTTY_SRC ?= .build/ghostty-src
 GHOSTTY_COMMIT = 83fb95624b0439ee660c2679b43b38c8b63769cd
@@ -10,25 +19,77 @@ GHOSTTY_SLICE ?= $(GHOSTTY_SRC)/macos/GhosttyKit.xcframework/macos-$(shell uname
 GHOSTTY_RESOURCES ?= $(abspath $(GHOSTTY_SRC)/zig-out/share/ghostty)
 GHOSTTY_PROBE = Experiments/GhosttySurface/main.swift
 
-build: $(APP)/Contents/MacOS/kajo
+ifeq ($(OS),Linux)
+build: $(CLI) .build/kajo-desktop
 
-$(APP)/Contents/MacOS/kajo: $(SOURCES) Info.plist Makefile
-	mkdir -p $(APP)/Contents/MacOS
+.build/kajo-desktop: $(RUST_SOURCES) Makefile
+	cargo build --locked --release --features linux-desktop --bin kajo-desktop
+	install -m 755 "$(CARGO_TARGET_DIR)/release/kajo-desktop" $@
+
+run: .build/kajo-desktop
+	.build/kajo-desktop
+
+install: build
+	install -d "$(PREFIX)/bin" "$(PREFIX)/share/applications" "$(PREFIX)/share/doc/kajo"
+	install -m 755 $(CLI) .build/kajo-desktop "$(PREFIX)/bin/"
+	install -m 644 packaging/app.kajo.instrument.desktop "$(PREFIX)/share/applications/"
+	install -m 644 LICENSE "$(PREFIX)/share/doc/kajo/"
+
+package: build
+	$(MAKE) install PREFIX="$(abspath .build/linux-package)"
+	tar -czf .build/kajo-linux-$(ARCH).tar.gz -C .build/linux-package bin share
+
+test-core test:
+	cargo test --locked --lib
+
+test-desktop: build
+	cargo test --locked --release --features linux-desktop --test desktop
+else
+build: $(APP_EXECUTABLE) $(CLI)
+
+$(RUST_CORE): $(RUST_SOURCES) Makefile
+	cargo build --locked --release --lib
+
+$(APP_EXECUTABLE): Sources/main.swift $(CORE_SOURCES) include/kajo.h include/module.modulemap $(RUST_CORE) Info.plist LICENSE Makefile
+	mkdir -p $(APP)/Contents/MacOS $(APP)/Contents/Resources
 	cp Info.plist $(APP)/Contents/Info.plist
-	xcrun swiftc -target $(TARGET) -warnings-as-errors -O $(SOURCES) -o $@
+	cp LICENSE $(APP)/Contents/Resources/
+	xcrun swiftc -target $(TARGET) -warnings-as-errors -O -I include $(CORE_SOURCES) Sources/main.swift "$(RUST_CORE)" -o $@
 	codesign --force --sign - $(APP)
 
-run: build
+run: $(APP_EXECUTABLE)
 	open $(APP)
 
 test: .build/kajo-tests
+	cargo test --locked --lib
 	.build/kajo-tests
 
 test-core: .build/kajo-tests
 	.build/kajo-tests --core-only
 
 test-desktop: build .build/kajo-tests
-	.build/kajo-tests --desktop $(APP)/Contents/MacOS/kajo
+	.build/kajo-tests --desktop $(APP_EXECUTABLE) $(CLI)
+
+APPLICATIONS ?= $(HOME)/Applications
+install: build
+	install -d "$(APPLICATIONS)" "$(PREFIX)/bin"
+	ditto $(APP) "$(APPLICATIONS)/Kajo.app"
+	install -m 755 $(CLI) "$(PREFIX)/bin/kajo"
+
+package: build
+	tar -czf .build/kajo-macos-$(ARCH).tar.gz -C .build Kajo.app kajo
+
+.build/kajo-tests: $(CORE_SOURCES) Tests/main.swift include/kajo.h include/module.modulemap $(RUST_CORE) Makefile
+	mkdir -p .build
+	xcrun swiftc -target $(TARGET) -warnings-as-errors -I include $(CORE_SOURCES) Tests/main.swift "$(RUST_CORE)" -o $@
+endif
+
+cli: $(CLI)
+
+$(CLI): $(RUST_SOURCES) Makefile
+	mkdir -p .build
+	cargo build --locked --release --bin kajo
+	install -m 755 "$(CARGO_TARGET_DIR)/release/kajo" $@
 
 ghostty-probe-typecheck:
 	@test "$$(git -C "$(GHOSTTY_SRC)" rev-parse HEAD)" = "$(GHOSTTY_COMMIT)" || { echo 'Expected a Ghostty v1.4.0 checkout; see docs/terminal.md.' >&2; exit 1; }
@@ -44,7 +105,3 @@ ghostty-probe: ghostty-probe-typecheck
 		-framework CoreText -framework CoreVideo -framework QuartzCore -framework IOSurface \
 		-framework Metal -framework IOKit -o .build/ghostty-surface-probe
 	GHOSTTY_RESOURCES_DIR="$(GHOSTTY_RESOURCES)" .build/ghostty-surface-probe
-
-.build/kajo-tests: Sources/Instrument.swift Sources/Transport.swift Tests/main.swift Makefile
-	mkdir -p .build
-	xcrun swiftc -target $(TARGET) -warnings-as-errors Sources/Instrument.swift Sources/Transport.swift Tests/main.swift -o .build/kajo-tests

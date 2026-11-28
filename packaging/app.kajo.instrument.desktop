@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Kajo
+Comment=Inspect Git commits, local paths, and JSON
+Exec=kajo-desktop
+Terminal=false
+Categories=Development;

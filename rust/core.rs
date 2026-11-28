@@ -1,0 +1,454 @@
+use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
+use std::{
+    collections::BTreeMap,
+    fmt,
+    fs::{self, OpenOptions},
+    io::{self, Read, Write},
+    os::unix::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+};
+
+pub const OUTPUT_LIMIT: usize = 512 * 1024;
+pub const VERSION: u32 = 1;
+
+#[derive(Debug)]
+pub struct Error(String);
+
+impl Error {
+    pub fn new(message: impl Into<String>) -> Self {
+        Self(message.into())
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl From<io::Error> for Error {
+    fn from(error: io::Error) -> Self {
+        Self(error.to_string())
+    }
+}
+
+impl From<serde_json::Error> for Error {
+    fn from(error: serde_json::Error) -> Self {
+        Self(error.to_string())
+    }
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Project {
+    pub id: String,
+    pub name: String,
+    pub repositories: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Workspace {
+    pub version: u32,
+    pub projects: Vec<Project>,
+}
+
+impl Default for Workspace {
+    fn default() -> Self {
+        Self {
+            version: VERSION,
+            projects: Vec::new(),
+        }
+    }
+}
+
+impl Workspace {
+    pub fn load(path: &Path) -> Result<Self> {
+        match fs::read(path) {
+            Ok(data) => {
+                let workspace: Self = serde_json::from_slice(&data)?;
+                workspace.validate()?;
+                Ok(workspace)
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn validate(&self) -> Result<()> {
+        if self.version != VERSION {
+            return Err(Error::new("Unsupported workspace version."));
+        }
+        for project in &self.projects {
+            if project.id.len() != 36
+                || !project.id.bytes().enumerate().all(|(index, byte)| {
+                    if [8, 13, 18, 23].contains(&index) {
+                        byte == b'-'
+                    } else {
+                        byte.is_ascii_hexdigit()
+                    }
+                })
+            {
+                return Err(Error::new("Invalid project ID in workspace."));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn save(&self, path: &Path) -> Result<()> {
+        self.validate()?;
+        let temp = path.with_file_name(format!(".workspace-{}.tmp", new_id()?));
+        let mut output = OpenOptions::new()
+            .mode(0o600)
+            .write(true)
+            .create_new(true)
+            .open(&temp)?;
+        let result = (|| {
+            serde_json::to_writer_pretty(&mut output, self)?;
+            output.write_all(b"\n")?;
+            output.sync_all()?;
+            fs::rename(&temp, path)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(temp);
+        }
+        result
+    }
+
+    pub fn add_project(&mut self, name: &str) -> Result<String> {
+        let name = name.trim();
+        if name.is_empty() || name.contains('\0') {
+            return Err(Error::new("Enter a valid project name."));
+        }
+        let id = new_id()?;
+        self.projects.push(Project {
+            id: id.clone(),
+            name: name.into(),
+            repositories: Vec::new(),
+        });
+        Ok(id)
+    }
+
+    pub fn add_worktree(&mut self, project: &str, directory: &Path) -> Result<String> {
+        let root = resolve_worktree(directory)?;
+        self.register_worktree(project, &root)?;
+        Ok(root)
+    }
+
+    pub fn register_worktree(&mut self, project: &str, path: &str) -> Result<()> {
+        if !Path::new(path).is_absolute() || path.contains('\0') {
+            return Err(Error::new("Choose an absolute, local worktree path."));
+        }
+        let project = self
+            .projects
+            .iter_mut()
+            .find(|item| item.id.eq_ignore_ascii_case(project))
+            .ok_or_else(|| Error::new("Select an existing project."))?;
+        if !project.repositories.iter().any(|item| item == path) {
+            project.repositories.push(path.into());
+        }
+        Ok(())
+    }
+}
+
+pub fn resolve_worktree(directory: &Path) -> Result<String> {
+    let root = git(directory, &["rev-parse", "--show-toplevel"])?;
+    let path = root
+        .text
+        .strip_suffix('\n')
+        .ok_or_else(|| Error::new("Git did not identify a worktree."))?;
+    if root.truncated || !Path::new(path).is_absolute() || !root.utf8 {
+        return Err(Error::new("Git did not identify a UTF-8 worktree path."));
+    }
+    Ok(path.into())
+}
+
+fn new_id() -> Result<String> {
+    let mut bytes = [0u8; 16];
+    fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let mut id = String::with_capacity(36);
+    for (index, byte) in bytes.iter().enumerate() {
+        use std::fmt::Write;
+        if [4, 6, 8, 10].contains(&index) {
+            id.push('-');
+        }
+        write!(id, "{byte:02X}").expect("writing to a String cannot fail");
+    }
+    Ok(id)
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Selection {
+    Commit,
+    Path,
+    Json,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Request {
+    pub version: u32,
+    pub kind: Selection,
+    pub value: String,
+    pub directory: Option<String>,
+}
+
+impl Request {
+    pub fn new(kind: Selection, value: String, directory: Option<String>) -> Self {
+        Self {
+            version: VERSION,
+            kind,
+            value,
+            directory,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ViewData {
+    pub title: String,
+    pub text: String,
+    pub tree: Option<JsonNode>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct JsonNode {
+    pub key: String,
+    pub value: String,
+    pub children: Vec<JsonNode>,
+}
+
+impl JsonNode {
+    fn build(key: String, value: &RawValue, budget: &mut usize, depth: usize) -> Result<Self> {
+        if depth > 64 || *budget == 0 {
+            return Err(Error::new(
+                "JSON exceeds the inspector's size or depth limit.",
+            ));
+        }
+        *budget -= 1;
+        // Use validated source tokens for scalars so large numbers keep their
+        // exact spelling without reserving any user-visible object key.
+        let raw = value.get();
+        let (value, children) = match raw.as_bytes().first() {
+            Some(b'{') => {
+                let map: BTreeMap<String, &RawValue> = serde_json::from_str(raw)?;
+                (
+                    format!("Object ({})", map.len()),
+                    map.into_iter()
+                        .map(|(key, value)| Self::build(key, value, budget, depth + 1))
+                        .collect::<Result<_>>()?,
+                )
+            }
+            Some(b'[') => {
+                let array: Vec<&RawValue> = serde_json::from_str(raw)?;
+                (
+                    format!("Array ({})", array.len()),
+                    array
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, value)| {
+                            Self::build(index.to_string(), value, budget, depth + 1)
+                        })
+                        .collect::<Result<_>>()?,
+                )
+            }
+            Some(b'"') => (serde_json::from_str(raw)?, Vec::new()),
+            _ => (raw.into(), Vec::new()),
+        };
+        Ok(Self {
+            key,
+            value,
+            children,
+        })
+    }
+}
+
+pub fn inspect(request: &Request) -> Result<ViewData> {
+    if request.version != VERSION {
+        return Err(Error::new("Unsupported protocol version."));
+    }
+    if request.value.len() > OUTPUT_LIMIT {
+        return Err(Error::new("Selection is too large."));
+    }
+    match request.kind {
+        Selection::Json => Ok(ViewData {
+            title: "JSON".into(),
+            text: String::new(),
+            tree: Some(JsonNode::build(
+                "$".into(),
+                serde_json::from_str(&request.value)?,
+                &mut 10_000,
+                0,
+            )?),
+        }),
+        Selection::Commit => inspect_commit(request),
+        Selection::Path => inspect_path(request),
+    }
+}
+
+fn directory(request: &Request, message: &str) -> Result<PathBuf> {
+    request
+        .directory
+        .as_deref()
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .ok_or_else(|| Error::new(message))
+}
+
+fn inspect_commit(request: &Request) -> Result<ViewData> {
+    let dir = directory(request, "Choose the repository containing the commit.")?;
+    let hash = request.value.trim();
+    if !(7..=64).contains(&hash.len()) || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(Error::new(
+            "Select a hexadecimal commit ID (at least seven digits).",
+        ));
+    }
+    let result = git(
+        &dir,
+        &[
+            "rev-parse",
+            &format!("--disambiguate={}", hash.to_ascii_lowercase()),
+        ],
+    )?;
+    let oid = result.text.trim_end_matches('\n');
+    if ![40, 64].contains(&oid.len()) || !oid.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(Error::new(
+            "No unique Git object matches this ID in the selected repository.",
+        ));
+    }
+    if git(&dir, &["cat-file", "-t", oid])?.text != "commit\n" {
+        return Err(Error::new("The selected object is not a Git commit."));
+    }
+    let show = git(
+        &dir,
+        &[
+            "show",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-notes",
+            "--decorate=short",
+            "--format=%H%d%nAuthor: %an <%ae>%nDate: %aI%nParents: %P%n%n%s%n%b",
+            "--diff-merges=first-parent",
+            "--stat",
+            "--patch",
+            oid,
+            "--",
+        ],
+    )?;
+    Ok(ViewData {
+        title: format!("Commit {oid}"),
+        text: format!("Repository context: {}\n\n{}", dir.display(), show.text),
+        tree: None,
+    })
+}
+
+fn inspect_path(request: &Request) -> Result<ViewData> {
+    let value = request.value.trim_matches(['\r', '\n']);
+    if value.is_empty() || value.contains('\0') {
+        return Err(Error::new("Select a valid path."));
+    }
+    let path = Path::new(value);
+    let resolved = if path.is_absolute() {
+        path.canonicalize()?
+    } else {
+        directory(request, "Relative paths need an explicit local directory.")?
+            .join(path)
+            .canonicalize()?
+    };
+    let meta = resolved.metadata()?;
+    let kind = if meta.is_file() {
+        "Regular file"
+    } else if meta.is_dir() {
+        "Directory"
+    } else {
+        "Other"
+    };
+    Ok(ViewData {
+        title: "Path".into(),
+        text: format!(
+            "{}\n\nType: {kind}\nSize in bytes: {}",
+            resolved.display(),
+            meta.len()
+        ),
+        tree: None,
+    })
+}
+
+struct GitOutput {
+    text: String,
+    truncated: bool,
+    utf8: bool,
+}
+
+fn git(directory: &Path, args: &[&str]) -> Result<GitOutput> {
+    if !directory.is_absolute() {
+        return Err(Error::new("Git needs an absolute worktree path."));
+    }
+    // Merge both streams into a pipe so an error cannot block on unread stderr.
+    let (input, output) = io::pipe()?;
+    let mut command = Command::new("/usr/bin/git");
+    command
+        .args([
+            "--no-pager",
+            "--no-replace-objects",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-C",
+        ])
+        .arg(directory)
+        .args(args);
+    for (name, _) in std::env::vars_os() {
+        if name.as_encoded_bytes().starts_with(b"GIT_") {
+            command.env_remove(name);
+        }
+    }
+    let mut child = command
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .stdin(Stdio::null())
+        .stderr(output.try_clone()?)
+        .stdout(output)
+        .spawn()
+        .map_err(|error| Error::new(format!("Could not start Git: {error}")))?;
+    drop(command);
+    let mut data = Vec::new();
+    let read = input.take((OUTPUT_LIMIT + 1) as u64).read_to_end(&mut data);
+    let truncated = data.len() > OUTPUT_LIMIT;
+    if truncated || read.is_err() {
+        let _ = child.kill();
+    }
+    let status = child.wait()?;
+    read?;
+    data.truncate(OUTPUT_LIMIT);
+    let text = String::from_utf8_lossy(&data);
+    let utf8 = matches!(text, std::borrow::Cow::Borrowed(_));
+    let mut text = text.into_owned();
+    if !truncated && !status.success() {
+        return Err(Error::new(if text.is_empty() {
+            "Git could not resolve the selection.".into()
+        } else {
+            text
+        }));
+    }
+    if truncated {
+        text.push_str("\n\n[Output truncated]\n");
+    }
+    Ok(GitOutput {
+        text,
+        truncated,
+        utf8,
+    })
+}

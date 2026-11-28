@@ -1,48 +1,50 @@
 # Kajo
 
-**Computing as a craft.** Kajo is a native macOS instrument for organizing Unix work and inspecting real objects. This first build is a **Ghostty companion**, not the terminal-hosting alpha described in [the founding directive](FOUNDING.md). Ghostty runs in a separate app; Kajo doesn't emulate a terminal or read its output in the background.
+Kajo is a local desktop workshop for Git worktrees and a read-only inspector for commits, local paths, and JSON. The macOS and Linux apps share the same Rust workspace and inspector core. Terminals run separately; Ghostty is optional.
 
-## Build and open
+## Install
 
-Use macOS 14 or later and Swift command-line tools with a macOS SDK. Ghostty 1.4.0 is the reference installation for **Open in Ghostty**. No package downloads, runtime daemon, or account are required.
+Use the package built for your operating system and CPU architecture. The packages include a standalone `kajo` CLI. Neither platform needs a compiler to run them. Git is required to register worktrees and inspect commits; path and JSON inspection do not require it.
+
+- **macOS 14 or later:** Extract the macOS archive, move `Kajo.app` to `~/Applications` (create the folder if needed), and put `kajo` in a directory on your `PATH`, such as `~/.local/bin`. The app is ad hoc signed, not notarized.
+- **Linux:** Requires a graphical session and the GTK 4 runtime (on Ubuntu 24.04, `libgtk-4-1`). Extract the archive into `~/.local`. Add `~/.local/bin` to your desktop session's `PATH` for the application menu entry, or directly launch `~/.local/bin/kajo-desktop`.
+
+## Build from source
+
+Use the pinned Rust toolchain from `rust-toolchain.toml`. On macOS, also install the Xcode Command Line Tools with a macOS SDK. On Linux, install GTK 4 development files and `pkg-config` (on Ubuntu 24.04: `libgtk-4-dev` and `pkg-config`).
 
 ```sh
-make build
+make build      # .build/Kajo.app (macOS) or .build/kajo-desktop (Linux), plus .build/kajo
 make run
+make package    # archive in .build/ for the current OS and architecture
+make install    # user-local installation from this checkout
 ```
 
-The ad hoc signed bundle is at `.build/Kajo.app`. Open it with `make run`; an installer isn't required. The arm64 build was verified on macOS 27.0.1, including the automated desktop test from a normal macOS Terminal.
+`make cli` builds only the CLI without GTK or Swift. Build and package on the operating system you are targeting.
 
 ## Use the workshop
 
-1. Add a project, then **Register…** one or more Git worktrees. Use the project and repository pickers to choose the active context.
-2. Choose **Open in Ghostty** (`⌘⇧T`) to launch a separate Ghostty instance in that directory. Kajo leaves Ghostty and shell configuration alone. It doesn't own or reattach these sessions.
-3. Run `git log --oneline` there. Copy a hash, return to Kajo, select **Git commit**, and press `⌘⇧I` (**Paste & Inspect**). The selected **local** repository is the resolution context. A path can be inspected the same way using **Local path**.
-4. With Kajo open, run these commands from the Kajo checkout:
+1. Add a project, then choose **Register…** and select a Git worktree. Use the project and worktree pickers to choose a context.
+2. **Open Terminal** requests a terminal in that worktree. macOS uses Terminal by default. Linux checks for GNOME Terminal, Konsole, Xfce Terminal, Kitty, Alacritty, xterm, or Ghostty. Set `KAJO_TERMINAL` in the app's launch environment to choose a macOS app name or Linux executable (one value, not a shell command). If no terminal is available, the workshop and inspector still work.
+3. Enter a commit ID, path, or JSON in the inspector, or publish from a terminal while the desktop app is open:
 
    ```sh
-   KAJO="$PWD/.build/Kajo.app/Contents/MacOS/kajo"
-   printf '%s\n' '{"revisions":[1,2],"verified":true}' | "$KAJO" view json
-   "$KAJO" inspect commit "$(git rev-parse --short HEAD)" "$PWD"
-   "$KAJO" inspect path README.md "$PWD"
+   printf '%s\n' '{"revisions":[1,2],"verified":true}' | kajo view json
+   kajo inspect commit "$(git rev-parse --short HEAD)" "$PWD"
+   kajo inspect path README.md "$PWD"
    ```
 
-   Each successful CLI request replaces the current inspector. JSON uses an expandable native tree. Git reports commit identity, author, time, parents, refs, changed files and a bounded diff. Paths show metadata, not contents. Run `"$KAJO" --help` for the built-in command reference.
+The app must be open to receive CLI publications. Each successful request replaces the current inspector. Invalid requests leave it alone. The path inspector shows metadata, not contents. `kajo --help` lists the client commands.
 
-Workspace metadata lives at `~/Library/Application Support/Kajo/workspace.json` and is restored on launch. The app does not record terminal I/O, keystrokes, history or inspector payloads. It stores local worktree paths. There are no background observers or automatic routes.
+Workspace metadata is restored from `~/Library/Application Support/Kajo/workspace.json` on macOS and `${XDG_DATA_HOME:-$HOME/.local/share}/kajo/workspace.json` on Linux. Paths are local to the machine. Kajo has no account, network listener, daemon, terminal recording, or automatic routing.
 
 ## Verify
 
 ```sh
-make test-core  # real Git workspace, JSON and socket-pair checks
-make test       # all of the above, plus binding and connecting a named Unix socket
-make test-desktop  # launch the built app and exercise its CLI from a macOS desktop terminal
+make test
+make test-desktop      # run in a graphical session
 ```
 
-The desktop test opens and closes an isolated Kajo instance, publishes JSON and a real Git commit from a second process, and expects malformed JSON to fail. It neither starts Ghostty nor checks pixels. To verify the UI and Ghostty launch, use the workshop steps above. Quit and reopen to verify the project list survives. While Kajo is running, `printf '{' | "$KAJO" view json` must fail without replacing the current inspector.
+On Linux, `xvfb-run -a make test-desktop` can exercise the built GTK app in a virtual display. Desktop tests publish valid JSON and a real Git commit from a separate CLI, and verify that malformed JSON fails. For interactive verification, use the steps above, quit and reopen to confirm the project is restored, and run `pwd` in the launched terminal.
 
-- **Demonstrated:** arm64 AppKit/SwiftUI build, ad hoc signing, Git commit and diff inspection, path metadata, on-disk workspace round-trip, JSON tree and bounds, and the request/reply handler over a connected socket pair. In the desktop test the built app accepted separate-process JSON and real Git publications over its named socket and rejected malformed JSON.
-- **Still to verify:** interactive rendering and keyboard use, Launch Services launch via `make run`, and Ghostty window and zsh lifecycle via Kajo. In the restricted runner, AppKit registration aborts and named socket binding is denied; use a normal macOS login session for those checks.
-- **Not implemented:** embedded terminal, live selection or terminal working directory capture, layout/session restoration, command history, subscriptions, automatic routing, attention, work graph, tmux reattachment, optional integrations and performance comparisons.
-
-The [terminal integration decision](docs/terminal.md) and [local protocol](docs/protocol.md) describe the current boundaries. Kajo source is MIT licensed. Ghostty is a separately installed upstream program; the build includes no Ghostty code or binary.
+See the [local protocol](docs/protocol.md) and [terminal experiment](docs/terminal.md). The optional GhosttyKit probe is not part of the default build or the installed app. Kajo source is MIT licensed.
