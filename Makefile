@@ -1,4 +1,4 @@
-.PHONY: build run test test-core
+.PHONY: build run test test-core test-desktop
 .DELETE_ON_ERROR:
 
 APP = .build/Kajo.app
@@ -21,6 +21,9 @@ test: .build/kajo-tests
 
 test-core: .build/kajo-tests
 	.build/kajo-tests --core-only
+
+test-desktop: build .build/kajo-tests
+	.build/kajo-tests --desktop $(APP)/Contents/MacOS/kajo
 
 .build/kajo-tests: Sources/Instrument.swift Sources/Transport.swift Tests/main.swift Makefile
 	mkdir -p .build

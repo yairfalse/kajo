@@ -10,11 +10,39 @@ func rejects(_ message: String, _ body: () throws -> Void) throws {
     throw KajoError(message)
 }
 
-func verify() throws {
-    let dir = URL(fileURLWithPath: "/tmp/kajo-test-\(UUID().uuidString)")
-    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false,
-                                            attributes: [.posixPermissions: 0o700])
+func withTestDirectory(_ body: (URL) throws -> Void) throws {
+    let dir = try LocalTransport.directory(environment: ["KAJO_DATA_DIR": "/tmp/kajo-test-\(UUID().uuidString)"])
     defer { try? FileManager.default.removeItem(at: dir) }
+    try body(dir)
+}
+
+func makeRepository(in dir: URL) throws -> String {
+    _ = try Git.read(in: dir.path, ["init", "-q"])
+    let source = dir.appendingPathComponent("hello.txt")
+    try Data("Hello from a real worktree.\n".utf8).write(to: source)
+    _ = try Git.read(in: dir.path, ["add", "--", source.lastPathComponent])
+    _ = try Git.read(in: dir.path, ["-c", "user.name=Workshop", "-c", "user.email=workshop@example.invalid",
+                                    "-c", "commit.gpgsign=false", "commit", "-m", "Test the instrument"])
+    return try Git.read(in: dir.path, ["rev-parse", "HEAD"]).text.trimmingCharacters(in: .newlines)
+}
+
+func verify(in dir: URL, coreOnly: Bool) throws {
+    try rejects("A relative data directory was accepted") {
+        _ = try LocalTransport.directory(environment: ["KAJO_DATA_DIR": "relative"])
+    }
+    let unsafe = dir.appendingPathComponent("unsafe", isDirectory: true)
+    try FileManager.default.createDirectory(at: unsafe, withIntermediateDirectories: false)
+    try require(chmod(unsafe.path, 0o755) == 0, "Could not prepare unsafe directory test")
+    try rejects("A data directory accessible by others was accepted") {
+        _ = try LocalTransport.directory(environment: ["KAJO_DATA_DIR": unsafe.path])
+    }
+    let linked = dir.appendingPathComponent("link", isDirectory: true)
+    try FileManager.default.createSymbolicLink(at: linked, withDestinationURL: dir)
+    try rejects("A symlink was accepted as the data directory") {
+        _ = try LocalTransport.directory(environment: ["KAJO_DATA_DIR": linked.path])
+    }
+    print("PASS explicit, owner-only data directory")
+
     let storage = dir.appendingPathComponent("workspace.json")
     var workspace = try Workspace.load(from: storage)
     try require(workspace.projects.isEmpty, "Missing workspace should start empty")
@@ -26,13 +54,7 @@ func verify() throws {
     try rejects("A corrupt workspace must not become empty") { _ = try Workspace.load(from: storage) }
     print("PASS workspace round-trip and corruption")
 
-    _ = try Git.read(in: dir.path, ["init", "-q"])
-    let source = dir.appendingPathComponent("hello.txt")
-    try Data("Hello from a real worktree.\n".utf8).write(to: source)
-    _ = try Git.read(in: dir.path, ["add", "--", source.lastPathComponent])
-    _ = try Git.read(in: dir.path, ["-c", "user.name=Workshop", "-c", "user.email=workshop@example.invalid",
-                                    "-c", "commit.gpgsign=false", "commit", "-m", "Test the instrument"])
-    let oid = try Git.read(in: dir.path, ["rev-parse", "HEAD"]).text.trimmingCharacters(in: .newlines)
+    let oid = try makeRepository(in: dir)
     let request = Request(kind: .commit, value: String(oid.prefix(8)), directory: dir.path)
     let commit = try Inspector.inspect(request)
     try require(commit.title.contains(oid) && commit.text.contains("Workshop") &&
@@ -86,7 +108,7 @@ func verify() throws {
     try require(invalid.error != nil, "Server accepted invalid publisher data")
     print("PASS handler validates and acknowledges real requests")
 
-    if CommandLine.arguments.contains("--core-only") { return }
+    if coreOnly { return }
 
     let server = try LocalServer(directory: dir)
     server.serve { _ = try Inspector.inspect($0) }
@@ -98,7 +120,81 @@ func verify() throws {
     print("PASS real Unix socket publication, invalid data, and instance exclusion")
 }
 
-do { try verify() }
+func verifyDesktop(executable: URL, in dir: URL) throws {
+    let oid = try makeRepository(in: dir)
+    var environment = ProcessInfo.processInfo.environment
+    environment["KAJO_DATA_DIR"] = dir.path
+
+    func launch(_ args: [String], input: FileHandle = .nullDevice) throws -> Process {
+        let process = Process()
+        process.executableURL = executable
+        process.arguments = args
+        process.environment = environment
+        process.standardInput = input
+        try process.run()
+        return process
+    }
+
+    func wait(upTo seconds: Double, for predicate: () -> Bool) -> Bool {
+        let deadline = ProcessInfo.processInfo.systemUptime + seconds
+        while !predicate() {
+            if ProcessInfo.processInfo.systemUptime >= deadline { return false }
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+        return true
+    }
+
+    func stop(_ process: Process) {
+        if process.isRunning { process.terminate() }
+        if !wait(upTo: 2, for: { !process.isRunning }) { kill(process.processIdentifier, SIGKILL) }
+        process.waitUntilExit()
+    }
+
+    let app = try launch([])
+    defer { stop(app) }
+    let socket = dir.appendingPathComponent("socket").path
+    let ready = wait(upTo: 10) {
+        if !app.isRunning { return true }
+        guard FileManager.default.fileExists(atPath: socket),
+              let reply = try? LocalTransport.call(Request(kind: .json, value: "null"), directory: dir) else {
+            return false
+        }
+        return reply.version == 1 && reply.error == nil
+    }
+    guard app.isRunning else {
+        let kind = app.terminationReason == .uncaughtSignal ? "signal" : "status"
+        throw KajoError("Kajo exited before opening its socket (\(kind) \(app.terminationStatus)). Run this check from a macOS desktop terminal.")
+    }
+    try require(ready, "Kajo did not acknowledge a request on the isolated socket")
+
+    func publish(_ args: [String], input: String = "", expectedStatus: Int32 = 0) throws {
+        let file = dir.appendingPathComponent("stdin")
+        try Data(input.utf8).write(to: file)
+        let stdin = try FileHandle(forReadingFrom: file)
+        defer { try? stdin.close() }
+        let publisher = try launch(args, input: stdin)
+        defer { stop(publisher) }
+        try require(wait(upTo: 8, for: { !publisher.isRunning }), "CLI timed out: \(args.joined(separator: " "))")
+        try require(publisher.terminationReason == .exit && publisher.terminationStatus == expectedStatus,
+                    "CLI did not return exit \(expectedStatus): \(args.joined(separator: " "))")
+    }
+
+    try publish(["view", "json"], input: #"{"source":"desktop-smoke","runs":[1,2]}"#)
+    try publish(["view", "json"], input: "{", expectedStatus: 1)
+    try publish(["inspect", "commit", String(oid.prefix(8)), dir.path])
+    print("PASS built app acknowledged JSON and real Git publications and rejected malformed JSON")
+}
+
+do {
+    let args = Array(CommandLine.arguments.dropFirst())
+    switch args.first {
+    case nil: try withTestDirectory { try verify(in: $0, coreOnly: false) }
+    case "--core-only" where args.count == 1: try withTestDirectory { try verify(in: $0, coreOnly: true) }
+    case "--desktop" where args.count == 2:
+        try withTestDirectory { try verifyDesktop(executable: URL(fileURLWithPath: args[1]), in: $0) }
+    default: throw KajoError("Usage: kajo-tests [--core-only | --desktop APP_EXECUTABLE]")
+    }
+}
 catch {
     FileHandle.standardError.write(Data("FAIL: \(error.localizedDescription)\n".utf8))
     exit(1)

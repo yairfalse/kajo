@@ -9,10 +9,18 @@ struct Reply: Codable {
 enum LocalTransport {
     static let frameLimit = 1024 * 1024
 
-    static func directory() throws -> URL {
-        let parent = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
-                                                 appropriateFor: nil, create: true)
-        let dir = parent.appendingPathComponent("Kajo", isDirectory: true)
+    static func directory(environment: [String: String] = ProcessInfo.processInfo.environment) throws -> URL {
+        let dir: URL
+        if let path = environment["KAJO_DATA_DIR"] {
+            guard path.hasPrefix("/"), !path.contains("\0") else {
+                throw KajoError("KAJO_DATA_DIR must be an absolute path.")
+            }
+            dir = URL(fileURLWithPath: path, isDirectory: true)
+        } else {
+            let parent = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
+                                                     appropriateFor: nil, create: true)
+            dir = parent.appendingPathComponent("Kajo", isDirectory: true)
+        }
         if mkdir(dir.path, 0o700) != 0 && errno != EEXIST { throw failure("Create Kajo directory") }
         var info = stat()
         guard lstat(dir.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR,

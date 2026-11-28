@@ -11,7 +11,7 @@ make build
 make run
 ```
 
-The ad hoc signed bundle is at `.build/Kajo.app`. Open it again with `make run`; an installer isn't required. The arm64 build was verified on macOS 27.0.1. Interactive launch and named-socket integration still need verification in a normal macOS login session.
+The ad hoc signed bundle is at `.build/Kajo.app`. Open it with `make run`; an installer isn't required. The arm64 build was verified on macOS 27.0.1, including the automated desktop test from a normal macOS Terminal.
 
 ## Use the workshop
 
@@ -36,12 +36,13 @@ Workspace metadata lives at `~/Library/Application Support/Kajo/workspace.json` 
 ```sh
 make test-core  # real Git workspace, JSON and socket-pair checks
 make test       # all of the above, plus binding and connecting a named Unix socket
+make test-desktop  # launch the built app and exercise its CLI from a macOS desktop terminal
 ```
 
-After the full suite, use the workshop steps above for a desktop smoke check. Quit and reopen to verify the project list survives. While Kajo is running, `printf '{' | "$KAJO" view json` must fail without replacing the current inspector.
+The desktop test opens and closes an isolated Kajo instance, publishes JSON and a real Git commit from a second process, and expects malformed JSON to fail. It neither starts Ghostty nor checks pixels. To verify the UI and Ghostty launch, use the workshop steps above. Quit and reopen to verify the project list survives. While Kajo is running, `printf '{' | "$KAJO" view json` must fail without replacing the current inspector.
 
-- **Demonstrated:** arm64 AppKit/SwiftUI build, ad hoc signing, real Git commit and diff inspection, path metadata, on-disk workspace round-trip, JSON tree and bounds, and the request/reply handler over a connected socket pair.
-- **Not demonstrated in this session:** desktop launch, Ghostty window and zsh lifecycle via Kajo, and CLI-to-window publication. The sandbox denied named socket bind, Launch Services returned `kLSNoExecutableErr`, and direct launch aborted in AppKit process registration before Kajo could create a window.
+- **Demonstrated:** arm64 AppKit/SwiftUI build, ad hoc signing, Git commit and diff inspection, path metadata, on-disk workspace round-trip, JSON tree and bounds, and the request/reply handler over a connected socket pair. In the desktop test the built app accepted separate-process JSON and real Git publications over its named socket and rejected malformed JSON.
+- **Still to verify:** interactive rendering and keyboard use, Launch Services launch via `make run`, and Ghostty window and zsh lifecycle via Kajo. In the restricted runner, AppKit registration aborts and named socket binding is denied; use a normal macOS login session for those checks.
 - **Not implemented:** embedded terminal, live selection or terminal working directory capture, layout/session restoration, command history, subscriptions, automatic routing, attention, work graph, tmux reattachment, optional integrations and performance comparisons.
 
 The [terminal integration decision](docs/terminal.md) and [local protocol](docs/protocol.md) describe the current boundaries. Kajo source is MIT licensed. Ghostty is a separately installed upstream program; the build includes no Ghostty code or binary.
