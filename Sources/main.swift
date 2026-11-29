@@ -389,6 +389,7 @@ final class Workshop: ObservableObject {
     }
 
     private func show(_ view: ViewData) {
+        if pluginVisible { discardPlugin() }
         inspector = view
         previewURL = nil
         visible = false
@@ -695,6 +696,7 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let model = Workshop()
     private let probe = CommandLine.arguments.dropFirst() == ["--terminal-probe"]
     private let typingProbe = CommandLine.arguments.dropFirst() == ["--typing-probe"]
+    private let gitReviewProbe = CommandLine.arguments.dropFirst() == ["--git-review-probe"]
     private var shortcutMonitor: Any?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -707,7 +709,7 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         window.titlebarAppearsTransparent = true
         window.titleVisibility = .hidden
         window.delegate = self
-        do { try model.terminals.openShell(probe: probe || typingProbe) }
+        do { try model.terminals.openShell(probe: probe || typingProbe || gitReviewProbe) }
         catch { model.status = error.localizedDescription }
         window.contentView = NSHostingView(rootView: KajoView(model: model, deck: model.terminals))
         window.center()
@@ -722,7 +724,9 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             if !event.isARepeat { command.action() }
             return nil
         }
-        if typingProbe {
+        if gitReviewProbe {
+            runGitReviewProbe()
+        } else if typingProbe {
             runTypingProbe()
         } else if probe {
             runProbe(window)
@@ -926,6 +930,49 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
+    private func runGitReviewProbe() {
+        Task { @MainActor in
+            guard let root = ProcessInfo.processInfo.environment["KAJO_GIT_PROBE_ROOT"] else { exit(2) }
+            do {
+                try await verifyGitReviewVisibility(root)
+                model.terminals.stopAll()
+                exit(0)
+            } catch {
+                fputs("FAIL: \(error.localizedDescription)\n", stderr)
+                model.terminals.stopAll()
+                exit(1)
+            }
+        }
+    }
+
+    private func verifyGitReviewVisibility(_ root: String) async throws {
+        let origin = model.terminals.active
+        model.repository = root
+        guard let provider = try Plugins.load().first(where: { $0.id == "kajo.git" }),
+              let history = provider.commands.first(where: { $0.id == "history" }) else {
+            throw KajoError("The bundled Git History command is missing.")
+        }
+        model.openPlugin(provider, command: history)
+        let deadline = ContinuousClock.now.advanced(by: .seconds(8))
+        while model.pluginPages.isEmpty && model.pluginError == nil && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        guard model.pluginVisible, model.pluginPages.last?.reply.title == "Git: History" else {
+            throw KajoError("Git History did not open: \(model.pluginError ?? "no plugin result").")
+        }
+        model.review()
+        while model.busy && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        guard model.resultVisible, model.inspector?.title == "Worktree changes", !model.pluginVisible else {
+            throw KajoError("Review Changes completed but did not replace the Git History pane.")
+        }
+        guard model.terminals.active === origin else {
+            throw KajoError("Review Changes moved the active terminal.")
+        }
+        print("PASS Kajo.app: Git History opened; Review Changes replaced it without changing tabs.")
+    }
+
     private func verifyAgentSessionJump(_ root: String, window: NSWindow) async throws {
         let deck = model.terminals
         let context = try AgentContext.load(root)
@@ -969,7 +1016,8 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
 @MainActor
 func runKajo() {
     let app = NSApplication.shared
-    let probe = CommandLine.arguments.count == 2 && ["--terminal-probe", "--typing-probe"].contains(CommandLine.arguments[1])
+    let probe = CommandLine.arguments.count == 2 &&
+        ["--terminal-probe", "--typing-probe", "--git-review-probe"].contains(CommandLine.arguments[1])
     _ = app.setActivationPolicy(probe ? .accessory : .regular)
     let menu = NSMenu()
     let application = NSMenuItem()

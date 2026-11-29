@@ -277,12 +277,18 @@ extension Workshop {
     }
 
     func closePlugin() {
+        let origin = terminals.sessions.first(where: { $0.id == pluginOrigin })
+        discardPlugin()
+        if let origin { terminals.activate(origin) }
+        terminals.focus()
+    }
+
+    func discardPlugin() {
         stopPlugin()
         pluginVisible = false
         pluginPages = []
-        if let origin = terminals.sessions.first(where: { $0.id == pluginOrigin }) { terminals.activate(origin) }
+        pluginError = nil
         pluginOrigin = nil
-        terminals.focus()
     }
 
     func backPlugin() {
