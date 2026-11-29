@@ -1,9 +1,11 @@
 # Kajo · Computing as craft
 
-Kajo is a native instrument for a working shell. It belongs to False Systems,
-but it has its own character: exacting, off-centre, and quietly funny. Think of
-a Bell Labs service manual that fell into the hands of a Dada typesetter. The
-geometry does the explaining; the oddness has one place to land.
+Kajo is an open, pluggable terminal designed for agentic workflows. Lead with
+that purpose; macOS and Linux are platforms, and Git is one of the tools Kajo
+can bring into the shell. Kajo belongs to False Systems, but it has its own
+character: exacting, off-centre, and quietly funny. Think of a Bell Labs service
+manual that fell into the hands of a Dada typesetter. The geometry does the
+explaining; the oddness has one place to land.
 
 ## The Speaking Machine
 
@@ -75,8 +77,10 @@ room for longer labels.
 - `assets/branding/screenshots/`: real app captures. Keep the workflow,
   platform, and disposable data source in the accompanying captions.
 
-To replace the GitHub social preview, open **Settings → General → Social
-preview** in the Kajo repository and upload
-[`social-preview.png`](assets/branding/github/social-preview.png). The PNG
-is 1280 × 640; storing it in Git does not change the repository preview.
-Do not replace the False Systems organisation avatar.
+The [1280 × 640 social preview](assets/branding/github/social-preview.png)
+is the share image. [GitHub's social preview rules](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/customizing-your-repositorys-social-media-preview)
+allow uploads only for public repositories or private repositories that
+previously had a social image. Previews can only be shared from a public
+repository. Kajo is private and has no previous image, so keep the asset
+in Git and leave visibility and the False Systems avatar unchanged. The
+README masthead does not depend on this setting.

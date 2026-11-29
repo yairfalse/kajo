@@ -1,12 +1,13 @@
 <svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1120" height="440" viewBox="0 0 1120 440" role="img" aria-labelledby="title desc">
   <title id="title">kajo — Computing as craft.</title>
-  <desc id="desc">A native terminal and Git workbench. A black terminal field holds The Speaking Machine over a red cursor block.</desc>
+  <desc id="desc">An open, pluggable terminal designed for agentic workflows. A black terminal field holds The Speaking Machine over a red cursor block.</desc>
   <path fill="#F2E8D5" d="M0 0h1120v440H0z"/>
   <path fill="#171717" d="M0 0h1120v8H0zM642 24h454v392H642z"/>
   <g fill="#171717" font-family="IBM Plex Mono,Menlo,monospace">
     <text x="47" y="66" font-size="19" letter-spacing="1.8">False Systems / Kajo</text>
     <path fill="none" stroke="#171717" stroke-width="2" d="M48 86h547M48 376h547"/>
-    <text x="46" y="329" font-size="21">Native terminal / Git workbench</text>
+    <text x="46" y="319" font-size="21">An open, pluggable terminal</text>
+    <text x="46" y="347" font-size="21">designed for agentic workflows.</text>
     <text x="46" y="407" font-size="20">macOS and Linux</text>
   </g>
   <g transform="translate(49 110)" fill="none" stroke="#171717" stroke-width="16" stroke-linecap="square" stroke-linejoin="round" aria-hidden="true">
