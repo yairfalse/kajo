@@ -102,6 +102,18 @@ final class Workshop: ObservableObject {
         catch { status = error.localizedDescription }
     }
 
+    func closeTerminal(_ session: TerminalSession) {
+        if !session.finished {
+            let alert = NSAlert()
+            alert.messageText = "Close this terminal and its local session?"
+            alert.addButton(withTitle: "Cancel")
+            alert.addButton(withTitle: "Close Terminal")
+            guard alert.runModal() == .alertSecondButtonReturn else { terminals.focus(); return }
+        }
+        terminals.close(session)
+        terminals.focus()
+    }
+
     func toggleWorkshop() {
         visible.toggle()
         if visible { resultVisible = false }
@@ -384,39 +396,47 @@ struct TerminalTab: View {
     let close: () -> Void
 
     var body: some View {
-        HStack(spacing: 4) {
+        HStack(spacing: 0) {
             Button(action: activate) {
-                HStack(spacing: 5) {
-                    Capsule().fill(Color(nsColor: session.pending != nil ? InstrumentStyle.attention :
-                        selected ? InstrumentStyle.cursor : InstrumentStyle.divider)).frame(width: 3, height: 12)
+                HStack(spacing: 6) {
+                    if session.pending != nil {
+                        Circle().fill(Color(nsColor: InstrumentStyle.attention)).frame(width: 6, height: 6)
+                            .accessibilityHidden(true)
+                    }
                     Text("\(session.title)\(session.finished ? " (ended)" : "")")
                         .fontWeight(selected ? .semibold : .regular).lineLimit(1)
-                }
+                }.padding(.leading, 10).padding(.trailing, 5).frame(height: 28)
+                    .contentShape(Rectangle())
             }
             .help(session.worktree ?? "Home shell")
-            Button(action: close) { Image(systemName: "xmark") }
+            .accessibilityAddTraits(selected ? .isSelected : [])
+            .accessibilityValue(session.pending == nil ? "" : "Needs attention")
+            Button(action: close) {
+                Image(systemName: "xmark").font(.system(size: 9, weight: .semibold))
+                    .frame(width: 26, height: 28).contentShape(Rectangle())
+            }
                 .accessibilityLabel("Close terminal")
         }.buttonStyle(.plain)
             .foregroundStyle(Color(nsColor: selected ? InstrumentStyle.paper : InstrumentStyle.detail))
+            .background(selected ? Color(nsColor: InstrumentStyle.field) : .clear)
     }
 }
 
-struct TerminalSignal: View {
+struct TerminalNotice: View {
     @ObservedObject var session: TerminalSession
+    let openShell: () -> Void
 
-    private var indicator: (label: String, color: NSColor) {
-        if session.failure != nil { return ("Failed", InstrumentStyle.attention) }
-        if session.pending != nil { return ("Attention", InstrumentStyle.attention) }
-        if session.finished { return ("Ended", InstrumentStyle.detail) }
-        if session.hasOutput { return ("Live", InstrumentStyle.live) }
-        return ("Waiting for output", InstrumentStyle.detail)
-    }
-
+    @ViewBuilder
     var body: some View {
-        HStack(spacing: 5) {
-            Circle().fill(Color(nsColor: indicator.color)).frame(width: 6, height: 6)
-                .accessibilityHidden(true)
-            Text(indicator.label).foregroundStyle(Color(nsColor: indicator.color))
+        if let failure = session.failure {
+            Text(failure).foregroundStyle(Color(nsColor: InstrumentStyle.attention))
+        } else if session.pending != nil {
+            Text("Agent needs attention · ⌘⇧N").foregroundStyle(Color(nsColor: InstrumentStyle.attention))
+        } else if session.finished {
+            HStack(spacing: 12) {
+                Text("Session ended")
+                Button("New Shell", action: openShell)
+            }.foregroundStyle(Color(nsColor: InstrumentStyle.detail))
         }
     }
 }
@@ -427,7 +447,7 @@ struct KajoView: View {
 
     private var commands: [KajoCommand] {
         [
-            .init(title: "New Shell", detail: "Open another terminal", action: model.terminal),
+            .init(title: "New Shell", detail: "Open another terminal · ⌘T", action: model.terminal),
             .init(title: "Open Worktree Shell", detail: "Choose a Git worktree", action: model.openWorktreeShell),
             .init(title: "Start Agent", detail: "Codex or Claude Code via Toimija", action: model.startAgent),
             .init(title: "Next Attention", detail: "Jump to a marked agent", action: deck.nextAttention),
@@ -448,6 +468,7 @@ struct KajoView: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            if deck.sessions.count > 1 { tabStrip }
             HSplitView {
                 if let active = deck.active {
                     TerminalSurface(session: active).id(active.id)
@@ -461,41 +482,25 @@ struct KajoView: View {
                 if model.visible { WorkshopView(model: model).frame(idealWidth: 440) }
                 if model.resultVisible, let inspector = model.inspector { resultPane(inspector) }
             }
-            Rectangle().fill(Color(nsColor: InstrumentStyle.divider)).frame(height: 1)
-                .accessibilityHidden(true)
-            HStack(spacing: 12) {
-                Text("kajo").font(.system(size: 15, weight: .semibold)).tracking(-0.7)
-                    .foregroundStyle(Color(nsColor: InstrumentStyle.paper))
-                if let active = deck.active { TerminalSignal(session: active) }
-                if deck.sessions.count > 1 {
-                    ScrollView(.horizontal) {
-                        HStack(spacing: 10) {
-                            ForEach(deck.sessions) { session in
-                                TerminalTab(session: session, selected: deck.active === session,
-                                            activate: { deck.activate(session); deck.focus() },
-                                            close: { close(session) })
-                            }
-                        }
-                    }.fixedSize(horizontal: false, vertical: true)
-                } else if let active = deck.active {
-                    Text(active.title).lineLimit(1).foregroundStyle(Color(nsColor: InstrumentStyle.detail))
-                }
-                if let message = deck.active?.failure ?? (!deck.status.isEmpty ? deck.status :
-                    (!model.status.isEmpty ? model.status : nil)) {
+            if let active = deck.active {
+                TerminalNotice(session: active, openShell: model.terminal)
+                    .font(.caption).padding(.horizontal, 12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color(nsColor: InstrumentStyle.field))
+            }
+            let message = deck.status.isEmpty ? model.status : deck.status
+            if !message.isEmpty {
+                HStack {
                     Text(message).lineLimit(1).help(message)
-                        .foregroundStyle(Color(nsColor: InstrumentStyle.detail))
-                }
-                Spacer(minLength: 8)
-                Button(action: model.showCommands) {
-                    HStack(spacing: 5) {
-                        Text("Commands")
-                        Text("⌘K").font(.system(size: 11, weight: .medium, design: .monospaced))
-                            .padding(.horizontal, 5).padding(.vertical, 2)
-                            .background(Color(nsColor: InstrumentStyle.field), in: RoundedRectangle(cornerRadius: 3))
-                    }.foregroundStyle(Color(nsColor: InstrumentStyle.cursor))
-                }.buttonStyle(.plain)
-            }.font(.system(size: 12)).padding(.horizontal, 12).frame(minHeight: 31)
-                .background(Color(nsColor: InstrumentStyle.rail))
+                    Spacer()
+                    Button("Dismiss", systemImage: "xmark") {
+                        deck.status = ""
+                        model.status = ""
+                    }.labelStyle(.iconOnly).buttonStyle(.plain)
+                }.font(.caption).foregroundStyle(Color(nsColor: InstrumentStyle.detail))
+                    .padding(.horizontal, 12).padding(.vertical, 5)
+                    .background(Color(nsColor: InstrumentStyle.rail))
+            }
         }.frame(minWidth: 650, minHeight: 320)
             .sheet(isPresented: $model.paletteVisible, onDismiss: {
                 if let action = model.palette.pending {
@@ -508,6 +513,31 @@ struct KajoView: View {
                     model.paletteVisible = false
                 }, state: model.palette)
             }
+    }
+
+    private var tabStrip: some View {
+        HStack(spacing: 0) {
+            ScrollViewReader { scroll in
+                ScrollView(.horizontal) {
+                    HStack(spacing: 1) {
+                        ForEach(deck.sessions) { session in
+                            TerminalTab(session: session, selected: deck.active === session,
+                                        activate: { deck.activate(session); deck.focus() },
+                                        close: { model.closeTerminal(session) })
+                                .id(session.id)
+                        }
+                    }
+                }.scrollIndicators(.hidden)
+                    .onChange(of: deck.active?.id, initial: true) { _, id in
+                        if let id { scroll.scrollTo(id) }
+                    }
+            }
+            Button(action: model.terminal) {
+                Image(systemName: "plus").frame(width: 32, height: 28).contentShape(Rectangle())
+            }.buttonStyle(.plain).accessibilityLabel("New Shell").help("New Shell (⌘T)")
+        }.font(.system(size: 12))
+            .foregroundStyle(Color(nsColor: InstrumentStyle.detail))
+            .background(Color(nsColor: InstrumentStyle.rail))
     }
 
     private func resultPane(_ inspector: ViewData) -> some View {
@@ -544,16 +574,6 @@ struct KajoView: View {
         }.padding(12).frame(minWidth: 300, idealWidth: 420, maxHeight: .infinity, alignment: .topLeading)
     }
 
-    private func close(_ session: TerminalSession) {
-        if !session.finished {
-            let alert = NSAlert()
-            alert.messageText = "Close this terminal and its local session?"
-            alert.addButton(withTitle: "Cancel")
-            alert.addButton(withTitle: "Close Terminal")
-            guard alert.runModal() == .alertSecondButtonReturn else { deck.focus(); return }
-        }
-        deck.close(session)
-    }
 }
 
 @MainActor
@@ -584,7 +604,20 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    @objc func newShell() { model.terminal() }
+    @objc func newShell() {
+        if probe { try? model.terminals.openShell(probe: true) }
+        else { model.terminal() }
+    }
+    @objc func closeTab() {
+        if let active = model.terminals.active { model.closeTerminal(active) }
+        else { window?.performClose(nil) }
+    }
+    @objc func selectTab(_ sender: NSMenuItem) {
+        let sessions = model.terminals.sessions
+        if sender.tag == 9, let last = sessions.last { model.terminals.activate(last) }
+        else if sessions.indices.contains(sender.tag - 1) { model.terminals.activate(sessions[sender.tag - 1]) }
+        model.terminals.focus()
+    }
     @objc func commands() { model.showCommands() }
     @objc func openFile() { model.openFile() }
     @objc func workshop() { model.toggleWorkshop() }
@@ -618,13 +651,15 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         Task { @MainActor in
             guard let session = model.terminals.active else { exit(1) }
             let view = session.terminal
-            guard let command = NSEvent.keyEvent(with: .keyDown, location: .zero,
+            func pressCommand(_ key: String, code: UInt16) -> Bool {
+                guard let command = NSEvent.keyEvent(with: .keyDown, location: .zero,
                                                 modifierFlags: .command, timestamp: 0,
                                                 windowNumber: window.windowNumber, context: nil,
-                                                characters: "k", charactersIgnoringModifiers: "k",
-                                                isARepeat: false, keyCode: 40),
-                  NSApp.mainMenu?.performKeyEquivalent(with: command) == true,
-                  model.paletteVisible else {
+                                                characters: key, charactersIgnoringModifiers: key,
+                                                isARepeat: false, keyCode: code) else { return false }
+                return NSApp.mainMenu?.performKeyEquivalent(with: command) == true
+            }
+            guard pressCommand("k", code: 40), model.paletteVisible else {
                 fputs("FAIL: ⌘K did not reach the command palette.\n", stderr)
                 model.terminals.stopAll()
                 exit(1)
@@ -661,11 +696,32 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
             let grid = view.terminalStateSnapshot().dimensions
             view.send(txt: "print -r -- GRID_$(stty size)_OK\r")
-            let passed = await waitFor { buffer().contains("GRID_\(grid.rows) \(grid.cols)_OK") }
-            print(passed ? "PASS Kajo.app: ⌘K command dispatch; live status and terminal color; interactive zsh PTY resized from \(before) to \(grid.cols) columns."
-                         : "FAIL: app grid resized but the shell did not see it.")
+            guard await waitFor({ buffer().contains("GRID_\(grid.rows) \(grid.cols)_OK") }) else {
+                fputs("FAIL: app grid resized but the shell did not see it.\n", stderr)
+                model.terminals.stopAll()
+                exit(1)
+            }
+            guard pressCommand("t", code: 17), let second = model.terminals.active, second !== session,
+                  await waitFor({ second.hasOutput && window.firstResponder === second.terminal }),
+                  pressCommand("1", code: 18), await waitFor({ window.firstResponder === view }),
+                  model.terminals.active === session,
+                  pressCommand("9", code: 25), await waitFor({ window.firstResponder === second.terminal }),
+                  model.terminals.active === second else {
+                fputs("FAIL: tab shortcuts did not open, select, and focus the expected shells.\n", stderr)
+                model.terminals.stopAll()
+                exit(1)
+            }
+            second.terminal.send(txt: "exit\r")
+            guard await waitFor({ second.finished }), pressCommand("w", code: 13),
+                  model.terminals.sessions.count == 1, model.terminals.active === session,
+                  await waitFor({ window.firstResponder === view }) else {
+                fputs("FAIL: ⌘W did not close the ended tab and refocus the original terminal.\n", stderr)
+                model.terminals.stopAll()
+                exit(1)
+            }
+            print("PASS Kajo.app: ⌘K; ⌘T, ⌘1, ⌘9 and ⌘W with shell focus; terminal color; zsh PTY resized from \(before) to \(grid.cols) columns.")
             model.terminals.stopAll()
-            exit(passed ? 0 : 1)
+            exit(0)
         }
     }
 }
@@ -689,6 +745,8 @@ func runKajo() {
     let terminalMenu = NSMenuItem()
     terminalMenu.submenu = NSMenu(title: "Terminal")
     for (title, action, key) in [
+        ("New Shell", #selector(KajoApp.newShell), "t"),
+        ("Close Tab", #selector(KajoApp.closeTab), "w"),
         ("Commands", #selector(KajoApp.commands), "k"),
         ("Open File", #selector(KajoApp.openFile), "p")
     ] {
@@ -703,14 +761,24 @@ func runKajo() {
         ("Start Agent", #selector(KajoApp.startAgent), "a"),
         ("Next Attention", #selector(KajoApp.nextAttention), "n"),
         ("Review Changes", #selector(KajoApp.review), "r"),
-        ("Next Pane", #selector(KajoApp.nextPane), "]"),
-        ("Previous Pane", #selector(KajoApp.previousPane), "[")
+        ("Next Tab", #selector(KajoApp.nextPane), "]"),
+        ("Previous Tab", #selector(KajoApp.previousPane), "[")
     ] {
         let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
         item.keyEquivalentModifierMask = [.command, .shift]
         item.target = delegate
         terminalMenu.submenu?.addItem(item)
     }
+    let tabs = NSMenuItem(title: "Go to Tab", action: nil, keyEquivalent: "")
+    tabs.submenu = NSMenu(title: "Go to Tab")
+    for number in 1...9 {
+        let item = NSMenuItem(title: number == 9 ? "Last Tab" : "Tab \(number)",
+                              action: #selector(KajoApp.selectTab(_:)), keyEquivalent: "\(number)")
+        item.target = delegate
+        item.tag = number
+        tabs.submenu?.addItem(item)
+    }
+    terminalMenu.submenu?.addItem(tabs)
     menu.addItem(terminalMenu)
     app.mainMenu = menu
     app.delegate = delegate

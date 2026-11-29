@@ -9,8 +9,6 @@ enum InstrumentStyle {
     static let detail = color(0xB5C2D1)
     static let cursor = color(0xC0D5F4)
     static let attention = color(0xEBC182)
-    static let live = color(0x9DD4BC)
-    static let divider = color(0x42536A)
 
     private static func color(_ rgb: UInt32) -> NSColor {
         NSColor(srgbRed: CGFloat((rgb >> 16) & 255) / 255,
