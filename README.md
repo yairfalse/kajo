@@ -38,11 +38,12 @@ an archive built for your OS and CPU with `make package`. The standalone
 
 - **macOS 14 or later:** Extract the archive. Move `Kajo.app` into
   `~/Applications` and put `kajo` on your `PATH`, for example in
-  `~/.local/bin`. The bundle is ad hoc signed, not notarized.
+  `~/.local/bin`. Drag `Kajo.app` to the Dock to keep it there, or type
+  `kajo` in a shell. The bundle is ad hoc signed, not notarized.
 - **Linux:** Install GTK 4 and VTE GTK 4 (0.76 or later). On Ubuntu 24.04 the
   VTE runtime package is `libvte-2.91-gtk4-0`; on Fedora it is
   `vte291-gtk4`. Extract the archive under `~/.local` and launch Kajo
-  from your application menu or run `~/.local/bin/kajo-desktop`.
+  from your application menu or type `kajo` in a shell.
   Keep `~/.local/bin` on the desktop session's `PATH` for the menu entry.
 
 Git is required for worktree registration and commit inspection. Path metadata
@@ -50,7 +51,9 @@ and JSON inspection do not require it.
 
 ## Quick start
 
-1. **Open Kajo.** The first tab starts a local shell in your home directory.
+1. **Open Kajo.** Click the Dock icon on macOS, use the application menu on
+   Linux, or run `kajo` (also `kajo open`). The first tab starts a local
+   shell in your home directory.
 2. **Open the palette.** Press **⌘K** on macOS or **Ctrl+Shift+K** on Linux.
    Choose **Open Worktree Shell** for a checkout, or **Workshop** to register it.
 3. **Start an agent if you need one.** From a worktree tab, choose
@@ -87,8 +90,10 @@ kajo plugin add short-status "Short Git Status" --worktree -- /usr/bin/git statu
 kajo plugin list
 ```
 
-The list shows user plugin IDs and labels, not bundled Git. Restart Kajo
-after adding or removing a plugin. Plain commands return text.
+Click **Plugins** at the top of the window to browse and run enabled plugin
+commands or set their shortcuts. `kajo plugin list` shows user plugin IDs and
+labels, not bundled Git. Restart Kajo after adding or removing a plugin.
+Plain commands return text.
 Interactive providers can use the [JSON plugin contract](docs/git-plugin.md#public-plugin-contract)
 to provide tables, trees, graphs, inspections, and follow-up actions.
 
@@ -108,11 +113,11 @@ file preview use the palette's **Open File Reference** from a worktree tab.
 
 ### Review a checkout with the Git plugin
 
-Open the command palette (**⌘K** on Mac, **Ctrl+Shift+K** on Linux) and type
-`Git`. Choose **Git: History** to see commits and branch lanes, or
-**Git: Review Worktree** to see staged, unstaged, conflicted, and untracked
-paths. From a home shell with no checkout selected, Kajo asks which folder
-to use. The results open beside the terminal.
+Click **Git Graph** at the top of the window to see commits and branch lanes.
+Select a commit in the graph to open its details. For staged, unstaged,
+conflicted, and untracked paths, click **Plugins** and choose
+**Git: Review Worktree**. From a home shell with no checkout selected, Kajo
+asks which folder to use.
 
 Stage and unstage operate on one file after confirmation. Kajo does not fetch,
 commit, or push from the workbench.

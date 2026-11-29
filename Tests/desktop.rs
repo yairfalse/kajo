@@ -100,7 +100,7 @@ fn desktop_accepts_publications_then_restores_workspace() {
     workspace.save(&workspace_file).unwrap();
 
     for _ in 0..2 {
-        let mut app = App(Command::new(env!("CARGO_BIN_EXE_kajo-desktop"))
+        let mut app = App(Command::new(env!("CARGO_BIN_EXE_kajo"))
             .env("KAJO_DATA_DIR", &fixture.0)
             .spawn()
             .unwrap());
