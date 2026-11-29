@@ -6,7 +6,7 @@ use std::{
     process::ExitCode,
 };
 
-const USAGE: &str = "Usage: kajo view json < file.json\n       kajo inspect commit HEX [DIRECTORY]\n       kajo inspect path PATH [DIRECTORY]\n       kajo plugin add ID LABEL [--worktree|--selection|--worktree-selection] [--confirm] -- EXECUTABLE [ARG ...]\n       kajo plugin remove ID\nRun the Kajo desktop app before publishing. Inspection is local and read-only.";
+const USAGE: &str = "Usage: kajo view json < file.json\n       kajo inspect commit HEX [DIRECTORY]\n       kajo inspect path PATH [DIRECTORY]\n       kajo plugin add ID LABEL [--worktree|--selection|--worktree-selection] [--confirm] -- EXECUTABLE [ARG ...]\n       kajo plugin list\n       kajo plugin remove ID\nRun the Kajo desktop app before publishing. Inspection is local and read-only.";
 
 fn publish(args: &[String]) -> Result<()> {
     let (request, name) = match args {
@@ -66,6 +66,15 @@ fn publish(args: &[String]) -> Result<()> {
 fn manage_plugin(action: &str, args: &[String]) -> Result<()> {
     use kajo::plugin::{self, Context};
     match (action, args) {
+        ("list", []) => {
+            let plugins = plugin::registered_plugins(&Locations::resolve()?.data)?;
+            if plugins.is_empty() {
+                println!("No user plugins registered.");
+            }
+            for manifest in plugins {
+                println!("{}\t{}", manifest.id, manifest.label);
+            }
+        }
         ("remove", [id]) => {
             plugin::remove_plugin(&Locations::resolve()?.data, id)?;
             println!("Removed {id}. Restart Kajo to update the palette.");
