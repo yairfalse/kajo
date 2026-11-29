@@ -3,6 +3,7 @@
 <plist version="1.0"><dict>
   <key>CFBundleExecutable</key><string>kajo</string>
   <key>CFBundleIdentifier</key><string>app.kajo.instrument</string>
+  <key>CFBundleIconFile</key><string>kajo.icns</string>
   <key>CFBundleName</key><string>Kajo</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleVersion</key><string>1</string>

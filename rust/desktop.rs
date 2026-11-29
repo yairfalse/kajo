@@ -38,11 +38,10 @@ mod linux {
     };
     use vte::prelude::*;
 
+    const APP_ID: &str = "app.kajo.instrument";
+
     pub fn run() -> glib::ExitCode {
-        let app = gtk::Application::new(
-            Some("app.kajo.instrument"),
-            gio::ApplicationFlags::NON_UNIQUE,
-        );
+        let app = gtk::Application::new(Some(APP_ID), gio::ApplicationFlags::NON_UNIQUE);
         app.connect_activate(|app| {
             if let Some(window) = app.active_window() {
                 window.present();
@@ -347,6 +346,7 @@ mod linux {
             .default_width(900)
             .default_height(580)
             .build();
+        window.set_icon_name(Some(APP_ID));
         style_window(&window);
         let layout = gtk::Box::new(gtk::Orientation::Vertical, 8);
         layout.set_margin_top(12);

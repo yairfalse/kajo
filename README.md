@@ -1,5 +1,9 @@
 # Kajo
 
+<p align="center">
+  <img src="assets/branding/kajo-256.png" alt="Kajo terminal icon" width="128" height="128">
+</p>
+
 Kajo opens into a local shell on macOS and Linux, with optional worktree, inspection, and agent controls. It uses SwiftTerm on macOS and VTE GTK 4 on Linux. Neither build requires an installed Ghostty.
 
 The terminal uses Ghostty’s stock dark and ANSI colors. It uses JetBrains Mono when installed and falls back to the platform’s monospace font. Tabs only appear when you open a second terminal.

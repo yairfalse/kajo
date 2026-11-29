@@ -5,6 +5,7 @@ APP = .build/Kajo.app
 APP_EXECUTABLE = $(APP)/Contents/MacOS/kajo
 CLI = .build/kajo
 GIT_PLUGIN = .build/kajo-git
+BRANDING = assets/branding
 OS = $(shell uname -s)
 ARCH = $(shell uname -m)
 PREFIX ?= $(HOME)/.local
@@ -15,6 +16,7 @@ RUST_CORE = $(CARGO_TARGET_DIR)/release/libkajo.a
 CORE_SOURCES = Sources/Instrument.swift Sources/Transport.swift
 MAC_SOURCES = $(wildcard Sources/*.swift)
 SWIFT_BUILD = $(abspath .build/swiftpm)
+SWIFT_EXECUTABLE = $(SWIFT_BUILD)/release/kajo-macos
 TARGET = $(shell uname -m)-apple-macosx14.0
 GHOSTTY_SRC ?= .build/ghostty-src
 GHOSTTY_COMMIT = 83fb95624b0439ee660c2679b43b38c8b63769cd
@@ -36,6 +38,11 @@ install: build
 	install -d "$(PREFIX)/bin" "$(PREFIX)/share/applications" "$(PREFIX)/share/doc/kajo"
 	install -m 755 $(CLI) $(GIT_PLUGIN) .build/kajo-desktop "$(PREFIX)/bin/"
 	install -m 644 packaging/app.kajo.instrument.desktop "$(PREFIX)/share/applications/"
+	set -e; for size in 16 32 48 64 128 256 512; do \
+		dir="$(PREFIX)/share/icons/hicolor/$${size}x$${size}/apps"; \
+		install -d "$$dir"; \
+		install -m 644 "$(BRANDING)/kajo-$$size.png" "$$dir/app.kajo.instrument.png"; \
+	done
 	install -m 644 LICENSE "$(PREFIX)/share/doc/kajo/"
 
 package: build
@@ -56,13 +63,16 @@ build: $(APP_EXECUTABLE) $(CLI)
 $(RUST_CORE): $(RUST_SOURCES) Makefile
 	cargo build --locked --release --lib
 
-$(APP_EXECUTABLE): $(MAC_SOURCES) Package.swift Package.resolved include/kajo.h include/module.modulemap $(RUST_CORE) $(GIT_PLUGIN) Info.plist LICENSE Makefile
+$(SWIFT_EXECUTABLE): $(MAC_SOURCES) Package.swift Package.resolved include/kajo.h include/module.modulemap $(RUST_CORE) Makefile
 	KAJO_RUST_CORE="$(abspath $(RUST_CORE))" xcrun swift build --scratch-path "$(SWIFT_BUILD)" --disable-automatic-resolution --jobs 4 --configuration release --product kajo-macos
+
+$(APP_EXECUTABLE): $(SWIFT_EXECUTABLE) $(GIT_PLUGIN) Info.plist $(BRANDING)/kajo.icns LICENSE Makefile
 	mkdir -p $(APP)/Contents/MacOS $(APP)/Contents/Resources
 	cp Info.plist $(APP)/Contents/Info.plist
+	install -m 644 $(BRANDING)/kajo.icns $(APP)/Contents/Resources/kajo.icns
 	cp LICENSE $(APP)/Contents/Resources/
 	install -m 644 "$(SWIFT_BUILD)/checkouts/SwiftTerm/LICENSE" $(APP)/Contents/Resources/SwiftTerm-LICENSE
-	install -m 755 "$(SWIFT_BUILD)/release/kajo-macos" $@
+	install -m 755 "$(SWIFT_EXECUTABLE)" $@
 	install -m 755 $(GIT_PLUGIN) $(APP)/Contents/MacOS/kajo-git
 	codesign --force --sign - $(APP)
 

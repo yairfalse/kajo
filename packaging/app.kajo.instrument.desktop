@@ -3,5 +3,6 @@ Type=Application
 Name=Kajo
 Comment=Inspect Git commits, local paths, and JSON
 Exec=kajo-desktop
+Icon=app.kajo.instrument
 Terminal=false
 Categories=Development;
