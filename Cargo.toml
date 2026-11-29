@@ -12,9 +12,17 @@ name = "kajo"
 path = "rust/cli.rs"
 
 [[bin]]
+name = "kajo-git"
+path = "rust/git_plugin_main.rs"
+
+[[bin]]
 name = "kajo-desktop"
 path = "rust/desktop.rs"
 required-features = ["linux-desktop"]
+
+[[test]]
+name = "git_plugin"
+path = "Tests/git_plugin.rs"
 
 [[test]]
 name = "desktop"

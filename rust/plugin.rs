@@ -1,0 +1,385 @@
+use crate::{process, resolve_worktree, Error, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{
+    collections::{BTreeMap, HashSet},
+    fs::{self, File},
+    io::{self, Read},
+    path::{Path, PathBuf},
+    process::Command,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, OnceLock,
+    },
+    time::Duration,
+};
+
+pub const VERSION: u32 = 1;
+pub const INPUT_LIMIT: usize = 32 * 1024;
+const REPLY_LIMIT: usize = 1024 * 1024;
+const BUNDLED_GIT: &str = "kajo.git";
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PluginCommand {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub context: Context,
+    #[serde(default)]
+    pub hidden: bool,
+    #[serde(default)]
+    pub confirm: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Context {
+    #[default]
+    None,
+    Worktree,
+    Selection,
+    WorktreeSelection,
+}
+
+impl Context {
+    pub fn needs_worktree(self) -> bool {
+        matches!(self, Self::Worktree | Self::WorktreeSelection)
+    }
+    pub fn needs_selection(self) -> bool {
+        matches!(self, Self::Selection | Self::WorktreeSelection)
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Manifest {
+    pub version: u32,
+    pub id: String,
+    pub label: String,
+    pub executable: PathBuf,
+    pub commands: Vec<PluginCommand>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Invocation {
+    pub version: u32,
+    pub command: String,
+    pub worktree: Option<String>,
+    #[serde(default)]
+    pub input: Value,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Action {
+    pub command: String,
+    pub label: String,
+    #[serde(default)]
+    pub input: Value,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Row {
+    #[serde(default)]
+    pub group: String,
+    pub label: String,
+    #[serde(default)]
+    pub detail: String,
+    #[serde(default)]
+    pub actions: Vec<Action>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct View {
+    pub title: String,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub rows: Vec<Row>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Reply {
+    pub version: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub view: Option<View>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Config {
+    version: u32,
+    #[serde(default)]
+    disable_bundled_git: bool,
+    #[serde(default)]
+    plugins: Vec<Manifest>,
+}
+
+pub fn manifests(directory: &Path, bundled: &Path) -> Result<Vec<Manifest>> {
+    let path = directory.join("plugins.json");
+    let mut config: Config = match File::open(path) {
+        Ok(file) => {
+            let mut bytes = Vec::new();
+            file.take(65537).read_to_end(&mut bytes)?;
+            if bytes.len() > 65536 {
+                return Err(Error::new("Plugin configuration is too large."));
+            }
+            serde_json::from_slice(&bytes)?
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Config {
+            version: VERSION,
+            ..Config::default()
+        },
+        Err(error) => return Err(error.into()),
+    };
+    if config.version != VERSION || config.plugins.len() > 32 {
+        return Err(Error::new("Unsupported plugin configuration."));
+    }
+    let mut seen = HashSet::from([BUNDLED_GIT.to_string()]);
+    for manifest in &config.plugins {
+        manifest.validate()?;
+        if manifest.id == "builtin"
+            || manifest.id.starts_with("builtin.")
+            || !seen.insert(manifest.id.clone())
+        {
+            return Err(Error::new("Duplicate or reserved plugin ID."));
+        }
+    }
+    if !config.disable_bundled_git && bundled.is_file() {
+        config
+            .plugins
+            .insert(0, crate::git_workbench::manifest(bundled));
+    }
+    Ok(config.plugins)
+}
+
+impl Manifest {
+    pub fn command(&self, id: &str) -> Result<&PluginCommand> {
+        self.commands
+            .iter()
+            .find(|cmd| cmd.id == id)
+            .ok_or_else(|| Error::new("Plugin command is not registered."))
+    }
+
+    fn validate(&self) -> Result<()> {
+        let mut seen = HashSet::new();
+        if self.version != VERSION
+            || !identifier(&self.id)
+            || !label(&self.label)
+            || !self.executable.is_absolute()
+            || self.commands.is_empty()
+            || self.commands.len() > 64
+            || !self.commands.iter().all(|cmd| {
+                identifier(&cmd.id)
+                    && !cmd.id.contains('.')
+                    && label(&cmd.label)
+                    && seen.insert(&cmd.id)
+            })
+        {
+            return Err(Error::new("Invalid plugin manifest."));
+        }
+        Ok(())
+    }
+
+    pub fn invoke(
+        &self,
+        operation: &str,
+        worktree: Option<&str>,
+        input: Value,
+        confirmed: bool,
+        ticket: &str,
+    ) -> Result<View> {
+        self.validate()?;
+        let spec = self.command(operation)?;
+        if spec.confirm && !confirmed {
+            return Err(Error::new("Confirm this plugin action first."));
+        }
+        if spec.context.needs_selection()
+            && !input.as_str().is_some_and(|text| !text.trim().is_empty())
+        {
+            return Err(Error::new("Select text in the active terminal first."));
+        }
+        let guard = Running::start(ticket)?;
+        let worktree = if !spec.context.needs_worktree() {
+            None
+        } else {
+            let path = worktree.ok_or_else(|| Error::new("Choose a local Git worktree first."))?;
+            Some(resolve_worktree(Path::new(path))?)
+        };
+        let packet = Invocation {
+            version: VERSION,
+            command: operation.into(),
+            worktree,
+            input,
+        };
+        let mut bytes = serde_json::to_vec(&packet)?;
+        bytes.push(b'\n');
+        if bytes.len() > INPUT_LIMIT {
+            return Err(Error::new("Plugin input is too large."));
+        }
+        let mut command = Command::new(&self.executable);
+        command
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin");
+        for key in ["HOME", "LANG", "LC_ALL", "TMPDIR"] {
+            if let Some(value) = std::env::var_os(key) {
+                command.env(key, value);
+            }
+        }
+        command.current_dir("/");
+        let output = process::run(
+            &mut command,
+            &bytes,
+            REPLY_LIMIT,
+            Duration::from_secs(8),
+            (!spec.confirm).then_some(guard.flag.as_ref()),
+            true,
+        )?;
+        if output.truncated {
+            return Err(Error::new("Plugin reply exceeded the limit."));
+        }
+        if !output.status.success() {
+            return Err(Error::new(format!(
+                "{} exited with {}: {}",
+                self.label,
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
+        }
+        let reply: Reply = serde_json::from_slice(&output.stdout)?;
+        match (reply.version, reply.view, reply.error) {
+            (VERSION, Some(view), None) => {
+                self.validate_view(&view)?;
+                Ok(view)
+            }
+            (VERSION, None, Some(error)) => Err(Error::new(error)),
+            _ => Err(Error::new("Invalid plugin reply.")),
+        }
+    }
+
+    fn validate_view(&self, view: &View) -> Result<()> {
+        if !label(&view.title)
+            || view.rows.len() > 1000
+            || view.rows.iter().any(|row| {
+                row.actions.len() > 6
+                    || row.label.len() > 4096
+                    || row.group.len() > 160
+                    || row.detail.len() > 8192
+                    || row.actions.iter().any(|action| {
+                        !label(&action.label)
+                            || self.command(&action.command).is_err()
+                            || serde_json::to_vec(&action.input)
+                                .map_or(true, |bytes| bytes.len() > INPUT_LIMIT / 2)
+                    })
+            })
+        {
+            return Err(Error::new("Invalid plugin view."));
+        }
+        Ok(())
+    }
+}
+
+fn identifier(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 80
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b".-".contains(&b))
+}
+
+fn label(value: &str) -> bool {
+    !value.trim().is_empty() && value.len() <= 160 && !value.chars().any(char::is_control)
+}
+
+type RunningMap = Mutex<BTreeMap<String, Arc<AtomicBool>>>;
+fn running() -> &'static RunningMap {
+    static REGISTRY: OnceLock<RunningMap> = OnceLock::new();
+    REGISTRY.get_or_init(RunningMap::default)
+}
+
+struct Running<'a> {
+    ticket: &'a str,
+    flag: Arc<AtomicBool>,
+}
+impl<'a> Running<'a> {
+    fn start(ticket: &'a str) -> Result<Self> {
+        let mut map = running().lock().expect("plugin registry");
+        if ticket.is_empty() || ticket.len() > 80 || map.len() >= 4 || map.contains_key(ticket) {
+            return Err(Error::new(
+                "Too many plugin requests or invalid invocation ID.",
+            ));
+        }
+        let flag = Arc::new(AtomicBool::new(false));
+        map.insert(ticket.into(), flag.clone());
+        Ok(Self { ticket, flag })
+    }
+}
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        running()
+            .lock()
+            .expect("plugin registry")
+            .remove(self.ticket);
+    }
+}
+
+pub fn cancel(ticket: &str) {
+    if let Some(flag) = running().lock().expect("plugin registry").get(ticket) {
+        flag.store(true, Ordering::Relaxed);
+    }
+}
+
+pub fn bundled_next_to(executable: &Path) -> PathBuf {
+    executable.with_file_name("kajo-git")
+}
+
+pub fn load_current() -> Result<Vec<Manifest>> {
+    let dir = crate::Locations::resolve()?.data;
+    manifests(
+        &dir,
+        &bundled_next_to(&fs::canonicalize(std::env::current_exe()?)?),
+    )
+}
+
+pub type Bindings = BTreeMap<String, String>;
+
+pub fn load_bindings(directory: &Path) -> Result<Bindings> {
+    let path = directory.join("shortcuts.json");
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Bindings::new()),
+        Err(error) => return Err(error.into()),
+    };
+    let mut bytes = Vec::new();
+    file.take(65537).read_to_end(&mut bytes)?;
+    if bytes.len() > 65536 {
+        return Err(Error::new("Shortcut configuration is too large."));
+    }
+    let bindings = serde_json::from_slice(&bytes)?;
+    validate_bindings(&bindings)?;
+    Ok(bindings)
+}
+
+pub fn save_bindings(directory: &Path, bindings: &Bindings) -> Result<()> {
+    validate_bindings(bindings)?;
+    crate::core::save_json(&directory.join("shortcuts.json"), bindings)
+}
+
+fn validate_bindings(bindings: &Bindings) -> Result<()> {
+    let mut seen = HashSet::new();
+    if bindings.len() > 256
+        || bindings.iter().any(|(id, key)| {
+            !identifier(id) || (!key.is_empty() && (!label(key) || !seen.insert(key)))
+        })
+    {
+        return Err(Error::new("Invalid or duplicate shortcut."));
+    }
+    Ok(())
+}

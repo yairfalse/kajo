@@ -21,6 +21,94 @@ private struct CoreCall: Encodable {
     var reference: String? = nil
     var executable: String? = nil
     var worktrees: [String]? = nil
+    var provider: String? = nil
+    var command: String? = nil
+    var input: PluginValue? = nil
+    var confirmed: Bool? = nil
+    var ticket: String? = nil
+    var bindings: [String: String]? = nil
+}
+
+enum PluginValue: Codable {
+    case null, boolean(Bool), signed(Int64), unsigned(UInt64), number(Double), string(String)
+    case array([Self]), object([String: Self])
+
+    init(from decoder: Decoder) throws {
+        let value = try decoder.singleValueContainer()
+        if value.decodeNil() { self = .null }
+        else if let item = try? value.decode(Bool.self) { self = .boolean(item) }
+        else if let item = try? value.decode(Int64.self) { self = .signed(item) }
+        else if let item = try? value.decode(UInt64.self) { self = .unsigned(item) }
+        else if let item = try? value.decode(Double.self) { self = .number(item) }
+        else if let item = try? value.decode(String.self) { self = .string(item) }
+        else if let item = try? value.decode([Self].self) { self = .array(item) }
+        else { self = .object(try value.decode([String: Self].self)) }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var out = encoder.singleValueContainer()
+        switch self {
+        case .null: try out.encodeNil()
+        case let .boolean(value): try out.encode(value)
+        case let .signed(value): try out.encode(value)
+        case let .unsigned(value): try out.encode(value)
+        case let .number(value): try out.encode(value)
+        case let .string(value): try out.encode(value)
+        case let .array(value): try out.encode(value)
+        case let .object(value): try out.encode(value)
+        }
+    }
+}
+
+struct PluginManifest: Decodable {
+    let id: String
+    let label: String
+    let commands: [PluginCommand]
+}
+
+struct PluginCommand: Decodable {
+    enum Context: String, Decodable {
+        case none, worktree, selection, worktreeSelection = "worktree_selection"
+        var needsWorktree: Bool { self == .worktree || self == .worktreeSelection }
+        var needsSelection: Bool { self == .selection || self == .worktreeSelection }
+    }
+    let id: String
+    let label: String
+    let context: Context
+    let hidden: Bool
+    let confirm: Bool
+}
+
+struct PluginReply: Decodable {
+    struct Row: Decodable {
+        struct Action: Decodable {
+            let command: String
+            let label: String
+            let input: PluginValue
+        }
+        let group: String
+        let label: String
+        let detail: String
+        let actions: [Action]
+    }
+    let title: String
+    let text: String
+    let rows: [Row]
+}
+
+enum Plugins {
+    static func load() throws -> [PluginManifest] { try call(CoreCall(operation: "plugins")) }
+    static func bindings() throws -> [String: String] { try call(CoreCall(operation: "load_bindings")) }
+    static func save(_ bindings: [String: String]) throws {
+        let _: Bool = try call(CoreCall(operation: "save_bindings", bindings: bindings))
+    }
+    static func run(_ provider: String, _ command: String, path: String?, input: PluginValue, confirmed: Bool, ticket: String) throws -> PluginReply {
+        try call(CoreCall(operation: "plugin_invoke", path: path, provider: provider, command: command,
+                          input: input, confirmed: confirmed, ticket: ticket))
+    }
+    static func cancel(_ ticket: String) {
+        let _: Bool? = try? call(CoreCall(operation: "plugin_cancel", ticket: ticket))
+    }
 }
 
 private struct CoreReply<Value: Decodable>: Decodable {

@@ -3,9 +3,11 @@ use std::{cell::RefCell, rc::Rc};
 
 #[derive(Clone)]
 pub struct Entry {
-    title: String,
+    pub title: String,
     detail: String,
-    action: Rc<dyn Fn()>,
+    pub id: String,
+    pub shortcut: Option<String>,
+    pub action: Rc<dyn Fn()>,
 }
 
 impl Entry {
@@ -13,8 +15,23 @@ impl Entry {
         Self {
             title: title.into(),
             detail: detail.into(),
+            id: format!(
+                "builtin.{}",
+                title
+                    .to_ascii_lowercase()
+                    .split(|c: char| !c.is_ascii_alphanumeric())
+                    .filter(|word| !word.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("-")
+            ),
+            shortcut: None,
             action: Rc::new(action),
         }
+    }
+
+    pub fn plugin(mut self, provider: &str, command: &str) -> Self {
+        self.id = format!("{provider}.{command}");
+        self
     }
 }
 
@@ -43,7 +60,13 @@ fn populate(list: &gtk::ListBox, entries: &[Entry], query: &str) -> Vec<Entry> {
         detail.set_xalign(0.0);
         detail.add_css_class("dim-label");
         content.append(&detail);
-        list.append(&content);
+        let line = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        content.set_hexpand(true);
+        line.append(&content);
+        if let Some(shortcut) = &entry.shortcut {
+            line.append(&gtk::Label::new(Some(shortcut)));
+        }
+        list.append(&line);
     }
     list.select_row(list.row_at_index(0).as_ref());
     shown
@@ -52,6 +75,7 @@ fn populate(list: &gtk::ListBox, entries: &[Entry], query: &str) -> Vec<Entry> {
 pub fn open(
     window: &gtk::ApplicationWindow,
     entries: Vec<Entry>,
+    set_shortcut: impl Fn(Entry) + 'static,
     cancelled: impl FnOnce() + 'static,
 ) {
     let dialog = gtk::Dialog::builder()
@@ -62,6 +86,7 @@ pub fn open(
         .default_height(410)
         .build();
     dialog.add_button("Cancel", gtk::ResponseType::Cancel);
+    dialog.add_button("Set Shortcut", gtk::ResponseType::Other(1));
     let content = dialog.content_area();
     content.set_spacing(8);
     content.set_margin_start(10);
@@ -105,6 +130,7 @@ pub fn open(
     let keys = gtk::EventControllerKey::new();
     keys.connect_key_pressed({
         let dialog = dialog.downgrade();
+        let list = list.clone();
         move |_, key, _, _| {
             let direction = match key {
                 gdk::Key::Up => -1,
@@ -127,12 +153,73 @@ pub fn open(
     search.add_controller(keys);
     gtk::prelude::GtkWindowExt::set_focus(&dialog, Some(&search));
     glib::spawn_future_local(async move {
-        let accept = dialog.run_future().await == gtk::ResponseType::Accept;
+        let result = dialog.run_future().await;
+        let binding = list
+            .selected_row()
+            .and_then(|row| shown.borrow().get(row.index() as usize).cloned());
         dialog.close();
-        if let Some(action) = selection.borrow_mut().take().filter(|_| accept) {
+        if let Some(entry) = binding.filter(|_| result == gtk::ResponseType::Other(1)) {
+            set_shortcut(entry);
+        } else if let Some(action) = selection
+            .borrow_mut()
+            .take()
+            .filter(|_| result == gtk::ResponseType::Accept)
+        {
             action();
         } else {
             cancelled();
         }
     });
+}
+
+pub fn chord(key: gdk::Key, mods: gdk::ModifierType) -> Option<String> {
+    let mods = mods & gtk::accelerator_get_default_mod_mask();
+    if !mods.contains(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::SHIFT_MASK) {
+        return None;
+    }
+    let key = key.to_lower();
+    if !key
+        .to_unicode()
+        .is_some_and(|letter| letter.is_ascii_alphabetic())
+    {
+        return None;
+    }
+    Some(gtk::accelerator_name(key, mods).into())
+}
+
+pub async fn record(window: &gtk::ApplicationWindow, title: &str) -> Option<Option<String>> {
+    let dialog = gtk::MessageDialog::builder()
+        .transient_for(window)
+        .modal(true)
+        .title("Set Shortcut")
+        .text(format!("Set shortcut for {title}"))
+        .secondary_text("Press Ctrl+Shift and a letter. You may also hold Alt.")
+        .build();
+    dialog.add_button("Cancel", gtk::ResponseType::Cancel);
+    dialog.add_button("Clear Shortcut", gtk::ResponseType::Other(1));
+    dialog.add_button("Use Default", gtk::ResponseType::Other(2));
+    let captured = Rc::new(RefCell::new(None));
+    let keys = gtk::EventControllerKey::new();
+    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+    keys.connect_key_pressed({
+        let (dialog, captured) = (dialog.downgrade(), captured.clone());
+        move |_, key, _, mods| {
+            if let (Some(value), Some(dialog)) = (chord(key, mods), dialog.upgrade()) {
+                captured.replace(Some(value));
+                dialog.response(gtk::ResponseType::Accept);
+                glib::Propagation::Stop
+            } else {
+                glib::Propagation::Proceed
+            }
+        }
+    });
+    dialog.add_controller(keys);
+    let response = dialog.run_future().await;
+    dialog.close();
+    match response {
+        gtk::ResponseType::Accept => Some(captured.take()),
+        gtk::ResponseType::Other(1) => Some(Some(String::new())),
+        gtk::ResponseType::Other(2) => Some(None),
+        _ => None,
+    }
 }

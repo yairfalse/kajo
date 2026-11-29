@@ -42,6 +42,25 @@ func makeRepository(in dir: URL) throws -> String {
     return try gitFixture(in: dir, ["rev-parse", "HEAD"]).trimmingCharacters(in: .newlines)
 }
 
+func verifyPluginBridge(in dir: URL, commit: String) throws {
+    let previous = ProcessInfo.processInfo.environment["KAJO_DATA_DIR"]
+    setenv("KAJO_DATA_DIR", dir.path, 1)
+    defer {
+        if let previous { setenv("KAJO_DATA_DIR", previous, 1) }
+        else { unsetenv("KAJO_DATA_DIR") }
+    }
+    let providers = try Plugins.load()
+    try require(providers.contains(where: { $0.id == "kajo.git" }), "Could not load the bundled Git provider")
+    let history = try Plugins.run("kajo.git", "history", path: dir.path, input: .null, confirmed: false, ticket: "mac-history")
+    guard let action = history.rows.first?.actions.first else { throw KajoError("Git history did not produce a commit action") }
+    let view = try Plugins.run("kajo.git", action.command, path: dir.path, input: action.input, confirmed: false, ticket: "mac-commit")
+    try require(view.title.contains(commit) && view.text.contains("+Hello from a real worktree."), "Git plugin bridge lost the commit or patch")
+    try Plugins.save(["kajo.git.history": "⌘J"])
+    let restored = try Plugins.bindings()
+    try require(restored["kajo.git.history"] == "⌘J", "The Git shortcut was not restored")
+    print("PASS Swift-to-Rust plugin bridge, real Git history and diff, and shortcut persistence")
+}
+
 func verify(in dir: URL, coreOnly: Bool) throws {
     try rejects("A relative data directory was accepted") {
         _ = try LocalTransport.directory(environment: ["KAJO_DATA_DIR": "relative"])
@@ -88,6 +107,7 @@ func verify(in dir: URL, coreOnly: Bool) throws {
     let file = try Inspector.inspect(Request(kind: .path, value: "hello.txt", directory: dir.path))
     try require(file.text.contains("hello.txt") && file.text.contains("Size in bytes: 28"), "Path inspector missed file metadata")
     print("PASS real Git commit, context, and file inspection")
+    try verifyPluginBridge(in: dir, commit: oid)
 
     let tree = try Inspector.inspect(Request(kind: .json, value: #"{"payload":[42,true,null]}"#))
     try require(tree.tree?.children.first?.children.map(\.value) == ["42", "true", "null"], "Structured view lost JSON types")

@@ -64,6 +64,22 @@ enum Call {
     AttentionSignal {
         request: Request,
     },
+    Plugins,
+    PluginInvoke {
+        provider: String,
+        command: String,
+        path: Option<String>,
+        input: Option<Value>,
+        confirmed: bool,
+        ticket: String,
+    },
+    PluginCancel {
+        ticket: String,
+    },
+    LoadBindings,
+    SaveBindings {
+        bindings: crate::plugin::Bindings,
+    },
 }
 
 fn dispatch(call: Call) -> Result<Value> {
@@ -113,6 +129,38 @@ fn dispatch(call: Call) -> Result<Value> {
         } => serde_json::to_value(work_sessions(Path::new(&executable), &worktrees)?)?,
         Call::AttentionToken => json!(issue_attention_token()?),
         Call::AttentionSignal { request } => serde_json::to_value(AttentionSignal::read(request)?)?,
+        Call::Plugins => serde_json::to_value(crate::plugin::load_current()?)?,
+        Call::PluginInvoke {
+            provider,
+            command,
+            path,
+            input,
+            confirmed,
+            ticket,
+        } => {
+            let manifest = crate::plugin::load_current()?
+                .into_iter()
+                .find(|manifest| manifest.id == provider)
+                .ok_or_else(|| Error::new("Plugin is no longer enabled."))?;
+            serde_json::to_value(manifest.invoke(
+                &command,
+                path.as_deref(),
+                input.unwrap_or(Value::Null),
+                confirmed,
+                &ticket,
+            )?)?
+        }
+        Call::PluginCancel { ticket } => {
+            crate::plugin::cancel(&ticket);
+            json!(true)
+        }
+        Call::LoadBindings => serde_json::to_value(crate::plugin::load_bindings(
+            &crate::Locations::resolve()?.data,
+        )?)?,
+        Call::SaveBindings { bindings } => {
+            crate::plugin::save_bindings(&crate::Locations::resolve()?.data, &bindings)?;
+            json!(true)
+        }
     })
 }
 

@@ -305,27 +305,36 @@ pub fn work_sessions(executable: &Path, worktrees: &[String]) -> Result<WorkSess
 }
 
 pub fn preview_file(path: &Path, reference: Option<&str>) -> Result<ViewData> {
+    match reference {
+        None => preview(path, None, None),
+        Some(reference) => {
+            let (name, line) = reference_parts(reference)?;
+            if Path::new(name).is_absolute() {
+                return Err(Error::new("Select a path relative to the tab’s worktree."));
+            }
+            preview(&path.join(name), Some(path), line)
+        }
+    }
+}
+
+pub(crate) fn preview_path(path: &Path, root: Option<&Path>) -> Result<ViewData> {
+    preview(path, root, None)
+}
+
+fn preview(path: &Path, root: Option<&Path>, line: Option<usize>) -> Result<ViewData> {
     if !path.is_absolute() {
         return Err(Error::new("Choose an absolute local path."));
     }
-    let (resolved, line) = match reference {
-        None => (path.canonicalize()?, None),
-        Some(reference) => {
-            let (name, line) = reference_parts(reference)?;
-            let root = path.canonicalize()?;
-            let relative = Path::new(name);
-            if relative.is_absolute() {
-                return Err(Error::new("Select a path relative to the tab’s worktree."));
-            }
-            let resolved = root.join(relative).canonicalize()?;
-            if !resolved.starts_with(&root) {
-                return Err(Error::new(
-                    "This reference resolves outside the tab’s worktree.",
-                ));
-            }
-            (resolved, line)
-        }
-    };
+    let root = root.map(Path::canonicalize).transpose()?;
+    let resolved = path.canonicalize()?;
+    if root
+        .as_ref()
+        .is_some_and(|root| !resolved.starts_with(root))
+    {
+        return Err(Error::new(
+            "This reference resolves outside the tab’s worktree.",
+        ));
+    }
     if !fs::symlink_metadata(&resolved)?.is_file() {
         return Err(Error::new("Choose a regular text file."));
     }
@@ -339,8 +348,7 @@ pub fn preview_file(path: &Path, reference: Option<&str>) -> Result<ViewData> {
             "Preview needs a regular file of at most 128 KiB. Open it in your editor instead.",
         ));
     }
-    if reference.is_some() {
-        let root = path.canonicalize()?;
+    if let Some(root) = root {
         let opened = opened_path(&input)?;
         if !opened.starts_with(root) || opened != resolved {
             return Err(Error::new(

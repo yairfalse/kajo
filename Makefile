@@ -4,6 +4,7 @@
 APP = .build/Kajo.app
 APP_EXECUTABLE = $(APP)/Contents/MacOS/kajo
 CLI = .build/kajo
+GIT_PLUGIN = .build/kajo-git
 OS = $(shell uname -s)
 ARCH = $(shell uname -m)
 PREFIX ?= $(HOME)/.local
@@ -22,18 +23,18 @@ GHOSTTY_RESOURCES ?= $(abspath $(GHOSTTY_SRC)/zig-out/share/ghostty)
 GHOSTTY_PROBE = Experiments/GhosttySurface/main.swift
 
 ifeq ($(OS),Linux)
-build: $(CLI) .build/kajo-desktop
+build: $(CLI) $(GIT_PLUGIN) .build/kajo-desktop
 
 .build/kajo-desktop: $(RUST_SOURCES) Makefile
 	cargo build --locked --release --features linux-desktop --bin kajo-desktop
 	install -m 755 "$(CARGO_TARGET_DIR)/release/kajo-desktop" $@
 
-run: .build/kajo-desktop
+run: build
 	.build/kajo-desktop
 
 install: build
 	install -d "$(PREFIX)/bin" "$(PREFIX)/share/applications" "$(PREFIX)/share/doc/kajo"
-	install -m 755 $(CLI) .build/kajo-desktop "$(PREFIX)/bin/"
+	install -m 755 $(CLI) $(GIT_PLUGIN) .build/kajo-desktop "$(PREFIX)/bin/"
 	install -m 644 packaging/app.kajo.instrument.desktop "$(PREFIX)/share/applications/"
 	install -m 644 LICENSE "$(PREFIX)/share/doc/kajo/"
 
@@ -42,7 +43,7 @@ package: build
 	tar -czf .build/kajo-linux-$(ARCH).tar.gz -C .build/linux-package bin share
 
 test-core test:
-	cargo test --locked --lib
+	cargo test --locked --lib --test git_plugin
 
 test-desktop: build
 	cargo test --locked --release --features linux-desktop --test desktop
@@ -55,20 +56,21 @@ build: $(APP_EXECUTABLE) $(CLI)
 $(RUST_CORE): $(RUST_SOURCES) Makefile
 	cargo build --locked --release --lib
 
-$(APP_EXECUTABLE): $(MAC_SOURCES) Package.swift Package.resolved include/kajo.h include/module.modulemap $(RUST_CORE) Info.plist LICENSE Makefile
+$(APP_EXECUTABLE): $(MAC_SOURCES) Package.swift Package.resolved include/kajo.h include/module.modulemap $(RUST_CORE) $(GIT_PLUGIN) Info.plist LICENSE Makefile
 	KAJO_RUST_CORE="$(abspath $(RUST_CORE))" xcrun swift build --scratch-path "$(SWIFT_BUILD)" --disable-automatic-resolution --jobs 4 --configuration release --product kajo-macos
 	mkdir -p $(APP)/Contents/MacOS $(APP)/Contents/Resources
 	cp Info.plist $(APP)/Contents/Info.plist
 	cp LICENSE $(APP)/Contents/Resources/
 	install -m 644 "$(SWIFT_BUILD)/checkouts/SwiftTerm/LICENSE" $(APP)/Contents/Resources/SwiftTerm-LICENSE
 	install -m 755 "$(SWIFT_BUILD)/release/kajo-macos" $@
+	install -m 755 $(GIT_PLUGIN) $(APP)/Contents/MacOS/kajo-git
 	codesign --force --sign - $(APP)
 
 run: $(APP_EXECUTABLE)
 	open $(APP)
 
 test: .build/kajo-tests
-	cargo test --locked --lib
+	cargo test --locked --lib --test git_plugin
 	.build/kajo-tests
 
 test-core: .build/kajo-tests
@@ -89,7 +91,7 @@ install: build
 package: build
 	tar -czf .build/kajo-macos-$(ARCH).tar.gz -C .build Kajo.app kajo
 
-.build/kajo-tests: $(CORE_SOURCES) Tests/main.swift include/kajo.h include/module.modulemap $(RUST_CORE) Makefile
+.build/kajo-tests: $(CORE_SOURCES) Tests/main.swift include/kajo.h include/module.modulemap $(RUST_CORE) $(GIT_PLUGIN) Makefile
 	mkdir -p .build
 	xcrun swiftc -target $(TARGET) -warnings-as-errors -I include $(CORE_SOURCES) Tests/main.swift "$(RUST_CORE)" -o $@
 endif
@@ -100,6 +102,11 @@ $(CLI): $(RUST_SOURCES) Makefile
 	mkdir -p .build
 	cargo build --locked --release --bin kajo
 	install -m 755 "$(CARGO_TARGET_DIR)/release/kajo" $@
+
+$(GIT_PLUGIN): $(RUST_SOURCES) Makefile
+	mkdir -p .build
+	cargo build --locked --release --bin kajo-git
+	install -m 755 "$(CARGO_TARGET_DIR)/release/kajo-git" $@
 
 ghostty-probe-typecheck:
 	@test "$$(git -C "$(GHOSTTY_SRC)" rev-parse HEAD)" = "$(GHOSTTY_COMMIT)" || { echo 'Expected a Ghostty v1.4.0 checkout; see docs/terminal.md.' >&2; exit 1; }

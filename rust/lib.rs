@@ -1,6 +1,9 @@
 pub mod attention;
 mod core;
+pub mod git_workbench;
 mod paths;
+pub mod plugin;
+mod process;
 pub mod transport;
 pub mod workbench;
 

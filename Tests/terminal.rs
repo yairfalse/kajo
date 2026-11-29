@@ -287,6 +287,81 @@ fn real_keyboard_pty_vim_resize_and_worktree_switch() {
     assert_eq!(observed(&fixture.0, "worktree-cwd"), repo.to_str().unwrap());
     println!("PASS Vim ran in Kajo; a second shell opened in the registered worktree");
 
+    fs::write(
+        repo.join("plugin-probe.txt"),
+        "fixture for the Git workbench\n",
+    )
+    .unwrap();
+    let staged = Command::new("/usr/bin/git")
+        .arg("-C")
+        .arg(&repo)
+        .args(["add", "--", "plugin-probe.txt"])
+        .status()
+        .unwrap();
+    assert!(staged.success());
+    keys(&["key", "ctrl+shift+k"]);
+    let visible_window = |title: &str| {
+        let output = xdo(&["search", "--onlyvisible", "--name", title]);
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .next()
+            .map(str::to_owned)
+    };
+    let workbench_palette = wait_for("Git command palette", || visible_window("^Kajo Commands$"));
+    keys(&["windowfocus", "--sync", &workbench_palette]);
+    keys(&["type", "--clearmodifiers", "Git: Review Worktree"]);
+    let geometry = xdo(&["getwindowgeometry", "--shell", &workbench_palette]);
+    let geometry = String::from_utf8(geometry.stdout).unwrap();
+    let dimension = |name: &str| {
+        geometry
+            .lines()
+            .find_map(|line| line.strip_prefix(name))
+            .unwrap()
+            .parse::<u32>()
+            .unwrap()
+    };
+    keys(&[
+        "mousemove",
+        "--window",
+        &workbench_palette,
+        &(dimension("WIDTH=") - 62).to_string(),
+        &(dimension("HEIGHT=") - 20).to_string(),
+        "click",
+        "1",
+    ]);
+    let record = wait_for("shortcut recording dialog", || {
+        visible_window("^Set Shortcut$")
+    });
+    keys(&["windowfocus", "--sync", &record]);
+    keys(&["key", "ctrl+shift+j"]);
+    wait_for(
+        "new Git shortcut persisted under the plugin command ID",
+        || {
+            kajo::plugin::load_bindings(&data).ok().filter(|bindings| {
+                bindings
+                    .get("kajo.git.review")
+                    .is_some_and(|chord| chord.ends_with('j'))
+            })
+        },
+    );
+    keys(&["windowfocus", "--sync", &window]);
+    keys(&["key", "ctrl+shift+j"]);
+    let workbench = wait_for("native Git status returned by plugin", || {
+        visible_window("^Kajo Workbench — Git: Review Worktree$")
+    });
+    keys(&["windowfocus", "--sync", &workbench]);
+    keys(&["key", "Return"]);
+    wait_for("native Git diff returned by row action", || {
+        visible_window("^Kajo Workbench — Git: Staged Diff$")
+    });
+    keys(&["key", "Escape"]);
+    wait_for("Escape closes Git workbench", || {
+        visible_window("^Kajo Workbench").is_none().then_some(())
+    });
+    send(r#"print -r -- "$PWD" > "$KAJO_TERMINAL_TEST_STATE/after-git""#);
+    assert_eq!(observed(&fixture.0, "after-git"), repo.to_str().unwrap());
+    println!("PASS recorded Git shortcut opened the native staged diff and Escape focused the originating shell");
+
     keys(&["key", "ctrl+shift+a"]);
     let dialog = wait_for("reviewable agent launch dialog", || {
         let output = xdo(&["search", "--onlyvisible", "--name", "^Start an agent$"]);

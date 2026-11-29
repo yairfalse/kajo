@@ -4,8 +4,10 @@ struct KajoCommand: Identifiable {
     let title: String
     let detail: String
     var identity: String? = nil
+    var shortcut: String? = nil
     let action: () -> Void
     var id: String { identity ?? title + detail }
+    var isBindable: Bool { identity?.contains(".") == true }
 }
 
 final class PaletteState: ObservableObject {
@@ -17,6 +19,7 @@ final class PaletteState: ObservableObject {
 struct CommandPalette: View {
     let commands: [KajoCommand]
     let choose: (KajoCommand) -> Void
+    let setShortcut: (KajoCommand) -> Void
     @ObservedObject var state: PaletteState
     @FocusState private var focused: Bool
     @Environment(\.dismiss) private var dismiss
@@ -40,14 +43,17 @@ struct CommandPalette: View {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 2) {
                         ForEach(Array(matches.enumerated()), id: \.element.id) { index, command in
-                            Button { choose(command) } label: {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(command.title)
-                                    Text(command.detail).font(.caption).foregroundStyle(.secondary)
-                                }.frame(maxWidth: .infinity, alignment: .leading).padding(7)
-                                    .background(index == state.selected ? Color.accentColor.opacity(0.15) : .clear,
-                                                in: RoundedRectangle(cornerRadius: 6))
-                            }.buttonStyle(.plain).id(index)
+                            HStack {
+                                Button { choose(command) } label: {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(command.title)
+                                        Text(command.detail).font(.caption).foregroundStyle(.secondary)
+                                    }.frame(maxWidth: .infinity, alignment: .leading)
+                                }.buttonStyle(.plain)
+                                if let shortcut = command.shortcut { Text(shortcut).font(.caption.monospaced()) }
+                                if command.isBindable { Button("Set Shortcut") { setShortcut(command) }.controlSize(.small) }
+                            }.padding(7).background(index == state.selected ? Color.accentColor.opacity(0.15) : .clear,
+                                                     in: RoundedRectangle(cornerRadius: 6)).id(index)
                         }
                     }
                 }.onChange(of: state.selected) { scroll.scrollTo(state.selected) }

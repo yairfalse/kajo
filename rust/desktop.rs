@@ -7,6 +7,8 @@ fn main() {
 #[cfg(target_os = "linux")]
 mod palette;
 #[cfg(target_os = "linux")]
+mod plugin_ui;
+#[cfg(target_os = "linux")]
 mod terminal;
 #[cfg(target_os = "linux")]
 mod terminal_find;
@@ -14,10 +16,12 @@ mod terminal_find;
 #[cfg(target_os = "linux")]
 mod linux {
     use super::palette;
+    use super::plugin_ui;
     use super::terminal::Deck;
     use super::terminal_find::FindBar;
     use gtk::{gio, glib, prelude::*};
     use kajo::attention::AttentionSignal;
+    use kajo::plugin::{self, Bindings, Manifest, PluginCommand};
     use kajo::workbench::{preview_file, work_sessions, ToolView, WorkSessions};
     use kajo::{
         agent_context, inspect, resolve_worktree, transport::Server, worktree_changes,
@@ -1151,17 +1155,8 @@ mod linux {
                 });
             }));
         }
-        commands_button.connect_clicked({
-            let (window, deck) = (window.downgrade(), deck.clone());
-            move |_| {
-                if let Some(window) = window.upgrade() {
-                    let deck = deck.clone();
-                    palette::open(&window, entries.clone(), move || deck.focus());
-                }
-            }
-        });
         for (name, shortcut, button) in [
-            ("commands", "<Control><Shift>k", commands_button),
+            ("commands", "<Control><Shift>k", commands_button.clone()),
             ("open-file", "<Control><Shift>p", open_file),
             ("open-terminal", "<Control><Shift>t", terminal),
             ("inspect-here", "<Control><Shift>i", inspect_here),
@@ -1184,6 +1179,15 @@ mod linux {
             window.add_action(&action);
             app.set_accels_for_action(&format!("win.{name}"), &[shortcut]);
         }
+        wire_plugins(
+            app,
+            &window,
+            &commands_button,
+            &repo,
+            &deck,
+            &status,
+            entries,
+        );
         window.connect_close_request({
             let deck = deck.clone();
             let confirm = Rc::new(std::cell::Cell::new(None));
@@ -1278,6 +1282,305 @@ mod linux {
         if let Err(error) = deck.open(&window, None, &shell_status) {
             shell_status.set_text(&safe(&error.to_string()));
         }
+    }
+
+    struct DefaultShortcut {
+        id: &'static str,
+        action: &'static str,
+        keys: Vec<glib::GString>,
+    }
+
+    fn wire_plugins(
+        app: &gtk::Application,
+        window: &gtk::ApplicationWindow,
+        button: &gtk::Button,
+        repo: &gtk::ComboBoxText,
+        deck: &Deck,
+        status: &gtk::Label,
+        builtins: Vec<palette::Entry>,
+    ) {
+        let defaults: Rc<Vec<_>> = Rc::new(
+            [
+                ("builtin.agent-sessions", "win.agent-sessions"),
+                ("builtin.find-in-terminal", "win.find-terminal"),
+                ("builtin.next-match", "win.next-match"),
+                ("builtin.previous-match", "win.previous-match"),
+                ("builtin.increase-text-size", "win.increase-text"),
+                ("builtin.decrease-text-size", "win.decrease-text"),
+                ("builtin.reset-text-size", "win.reset-text"),
+                ("builtin.open-file", "win.open-file"),
+                ("builtin.new-shell", "win.open-terminal"),
+                ("builtin.inspect-commit", "win.inspect-here"),
+                ("builtin.start-agent", "win.start-agent"),
+                ("builtin.review-changes", "win.review-changes"),
+                ("builtin.next-attention", "win.next-attention"),
+                ("builtin.next-tab", "win.next-pane"),
+                ("builtin.previous-tab", "win.previous-pane"),
+            ]
+            .into_iter()
+            .map(|(id, action)| DefaultShortcut {
+                id,
+                action,
+                keys: app.accels_for_action(action),
+            })
+            .collect(),
+        );
+        let entries = Rc::new(RefCell::new(builtins));
+        let bindings = Rc::new(RefCell::new(Bindings::new()));
+        let keys = gtk::EventControllerKey::new();
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        keys.connect_key_pressed({
+            let (entries, bindings) = (entries.clone(), bindings.clone());
+            move |_, key, _, mods| {
+                let Some(chord) = palette::chord(key, mods) else {
+                    return glib::Propagation::Proceed;
+                };
+                let bindings = bindings.borrow();
+                let action = bindings
+                    .iter()
+                    .find(|(_, value)| **value == chord)
+                    .and_then(|(id, _)| {
+                        entries
+                            .borrow()
+                            .iter()
+                            .find(|entry| &entry.id == id)
+                            .map(|entry| entry.action.clone())
+                    });
+                if let Some(action) = action {
+                    action();
+                    glib::Propagation::Stop
+                } else {
+                    glib::Propagation::Proceed
+                }
+            }
+        });
+        window.add_controller(keys);
+        button.connect_clicked({
+            let (app, window, deck, status) = (app.downgrade(), window.downgrade(), deck.clone(), status.clone());
+            let (entries, bindings, defaults) = (entries.clone(), bindings.clone(), defaults.clone());
+            move |_| {
+                let (Some(window), Some(app)) = (window.upgrade(), app.upgrade()) else { return; };
+                let commands: Vec<_> = entries.borrow().iter().cloned().map(|mut item| {
+                    let current = bindings.borrow();
+                    let key = match current.get(&item.id) {
+                        Some(key) if key.is_empty() => None,
+                        Some(key) => Some(key.clone()),
+                        None => defaults.iter().find(|entry| entry.id == item.id)
+                            .and_then(|entry| app.accels_for_action(entry.action).first().map(ToString::to_string)),
+                    };
+                    item.shortcut = key.and_then(|key| gtk::accelerator_parse(&key).map(|(key, mods)| gtk::accelerator_get_label(key, mods).to_string()));
+                    item
+                }).collect();
+                let (entries, bindings, defaults, deck, status, parent) = (entries.clone(), bindings.clone(), defaults.clone(), deck.clone(), status.clone(), window.clone());
+                let cancel = deck.clone();
+                palette::open(&window, commands, move |command| {
+                    let (app, entries, bindings, defaults, deck, status, parent) = (app.clone(), entries.clone(), bindings.clone(), defaults.clone(), deck.clone(), status.clone(), parent.clone());
+                    glib::spawn_future_local(async move {
+                        if let Some(choice) = palette::record(&parent, &command.title).await {
+                            let current = bindings.borrow().clone();
+                            let mut next = current.clone();
+                            if let Some(chord) = choice {
+                                if !chord.is_empty() {
+                                    let existing = current.iter().find(|(id, key)| **id != command.id && **key == chord).map(|(id, _)| id.clone());
+                                    let native = app.actions_for_accel(&chord);
+                                    let other = existing.or_else(|| native.iter().find_map(|action| defaults.iter().find(|entry| entry.action == action.as_str() && entry.id != command.id).map(|entry| entry.id.to_owned())));
+                                    if native.iter().any(|action| !defaults.iter().any(|entry| entry.action == action.as_str())) {
+                                        status.set_text("This shortcut is reserved for opening the command palette.");
+                                        deck.focus(); return;
+                                    }
+                                    if let Some(other) = other {
+                                        let name = entries.borrow().iter().find(|entry| entry.id == other).map(|entry| entry.title.clone()).unwrap_or_else(|| other.clone());
+                                        let dialog = gtk::MessageDialog::builder().transient_for(&parent).modal(true)
+                                            .text("Replace shortcut?").secondary_text(format!("This shortcut belongs to {name}.")).build();
+                                        dialog.add_button("Cancel", gtk::ResponseType::Cancel);
+                                        dialog.add_button("Replace", gtk::ResponseType::Accept);
+                                        let response = dialog.run_future().await;
+                                        dialog.close();
+                                        if response != gtk::ResponseType::Accept { deck.focus(); return; }
+                                        next.insert(other, String::new());
+                                    }
+                                }
+                                next.insert(command.id, chord);
+                            } else { next.remove(&command.id); }
+                            let saved = next.clone();
+                            match gio::spawn_blocking(move || plugin::save_bindings(&Locations::resolve()?.data, &saved)).await {
+                                Ok(Ok(())) => { apply_shortcuts(&app, &defaults, &entries.borrow(), &next); bindings.replace(next); }
+                                Ok(Err(error)) => status.set_text(&safe(&error.to_string())),
+                                Err(_) => status.set_text("Could not save shortcuts."),
+                            }
+                        }
+                        deck.focus();
+                    });
+                }, move || cancel.focus());
+            }
+        });
+        let (app, window, repo, deck, status) = (
+            app.downgrade(),
+            window.downgrade(),
+            repo.clone(),
+            deck.clone(),
+            status.clone(),
+        );
+        glib::spawn_future_local(async move {
+            let result = gio::spawn_blocking(|| {
+                (
+                    plugin::load_current(),
+                    Locations::resolve().and_then(|paths| plugin::load_bindings(&paths.data)),
+                )
+            })
+            .await;
+            let (Some(app), Some(window), Ok((providers, saved))) =
+                (app.upgrade(), window.upgrade(), result)
+            else {
+                return;
+            };
+            match providers {
+                Ok(providers) => {
+                    for provider in providers {
+                        for command in provider.commands.iter().filter(|command| !command.hidden) {
+                            let (id, key) = (provider.id.clone(), command.id.clone());
+                            let title = command.label.clone();
+                            let detail = format!("{} · Plugin", provider.label);
+                            let (provider, command, window, repo, deck, status) = (
+                                provider.clone(),
+                                command.clone(),
+                                window.downgrade(),
+                                repo.clone(),
+                                deck.clone(),
+                                status.clone(),
+                            );
+                            entries.borrow_mut().push(
+                                palette::Entry::new(&title, &detail, move || {
+                                    if let Some(window) = window.upgrade() {
+                                        open_plugin(
+                                            window,
+                                            provider.clone(),
+                                            command.clone(),
+                                            repo.clone(),
+                                            deck.clone(),
+                                            status.clone(),
+                                        );
+                                    }
+                                })
+                                .plugin(&id, &key),
+                            );
+                        }
+                    }
+                }
+                Err(error) => status.set_text(&format!("Plugins: {}", safe(&error.to_string()))),
+            }
+            match saved {
+                Ok(saved) => {
+                    apply_shortcuts(&app, &defaults, &entries.borrow(), &saved);
+                    bindings.replace(saved);
+                }
+                Err(error) => status.set_text(&format!("Shortcuts: {}", safe(&error.to_string()))),
+            }
+        });
+    }
+
+    fn apply_shortcuts(
+        app: &gtk::Application,
+        defaults: &[DefaultShortcut],
+        entries: &[palette::Entry],
+        bindings: &Bindings,
+    ) {
+        for default in defaults {
+            let keys: Vec<_> = default
+                .keys
+                .iter()
+                .filter(|key| {
+                    !bindings.contains_key(default.id)
+                        && !bindings.iter().any(|(id, value)| {
+                            value == key.as_str() && entries.iter().any(|entry| &entry.id == id)
+                        })
+                })
+                .map(|key| key.as_str())
+                .collect();
+            app.set_accels_for_action(default.action, &keys);
+        }
+    }
+
+    fn open_plugin(
+        window: gtk::ApplicationWindow,
+        provider: Manifest,
+        command: PluginCommand,
+        repo: gtk::ComboBoxText,
+        deck: Deck,
+        status: gtk::Label,
+    ) {
+        let origin = deck.active();
+        let input = if command.context.needs_selection() {
+            match origin
+                .as_ref()
+                .and_then(|terminal| terminal.text_selected(vte::Format::Text))
+            {
+                Some(text) if !text.trim().is_empty() => serde_json::Value::String(text.into()),
+                _ => {
+                    status.set_text("Select text in the active terminal first.");
+                    deck.focus();
+                    return;
+                }
+            }
+        } else {
+            serde_json::Value::Null
+        };
+        let path = deck
+            .active_worktree()
+            .ok()
+            .map(|(_, worktree)| PathBuf::from(worktree))
+            .or_else(|| {
+                if command.context.needs_selection() {
+                    return None;
+                }
+                repo.active_id()
+                    .map(|worktree| PathBuf::from(worktree.as_str()))
+            });
+        glib::spawn_future_local(async move {
+            let worktree = if command.context.needs_worktree() {
+                let path = if let Some(path) = path {
+                    Some(path)
+                } else if command.context.needs_selection() {
+                    status.set_text("Open a terminal in the commit’s Git worktree first.");
+                    None
+                } else {
+                    choose_path(&window, true).await
+                };
+                let Some(path) = path else {
+                    deck.focus();
+                    return;
+                };
+                match gio::spawn_blocking(move || resolve_worktree(&path)).await {
+                    Ok(Ok(path)) => Some(path),
+                    Ok(Err(error)) => {
+                        status.set_text(&safe(&error.to_string()));
+                        deck.focus();
+                        return;
+                    }
+                    Err(_) => {
+                        status.set_text("Could not resolve the worktree.");
+                        deck.focus();
+                        return;
+                    }
+                }
+            } else {
+                None
+            };
+            plugin_ui::open(&window, provider, command, worktree, input, {
+                let window = window.downgrade();
+                move || {
+                    if let Some(window) = window.upgrade() {
+                        window.present();
+                    }
+                    if let Some(origin) = origin {
+                        if let Some(page) = deck.widget.page_num(&origin) {
+                            deck.widget.set_current_page(Some(page));
+                        }
+                    }
+                    deck.focus();
+                }
+            });
+        });
     }
 
     fn local_tool(program: &str) -> Option<PathBuf> {

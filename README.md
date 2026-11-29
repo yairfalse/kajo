@@ -54,6 +54,26 @@ The app must be open to receive CLI publications. Each successful request replac
 
 Workspace metadata is restored from `~/Library/Application Support/Kajo/workspace.json` on macOS and `${XDG_DATA_HOME:-$HOME/.local/share}/kajo/workspace.json` on Linux. Paths are local to the machine. Kajo has no account, network listener, daemon, terminal recording, or automatic routing.
 
+## Git workbench and shortcuts
+
+From a worktree terminal, open the palette and choose **Git: Review Worktree**.
+Select a staged, unstaged, conflicted, or untracked path; press **Enter** to open
+its first action, or choose an action below the list. Stage and unstage act on
+one file after confirmation. **Git: History** opens the branch graph;
+**Git: Inspect Selected Commit** opens a hash selected in its worktree terminal.
+Use **Back** to return to the list and **Esc** to return to the originating
+terminal. Kajo does not fetch, commit, or push from this workbench.
+
+To change a shortcut, highlight a command in the palette and choose
+**Set Shortcut**. On macOS, press **⌘** plus a letter or number; on Linux,
+press **Ctrl+Shift** plus a letter. The palette names any existing command
+before replacing its shortcut. **Clear Shortcut** removes the binding;
+**Use Default** restores the built-in binding if it is available.
+
+Git ships as an optional external provider. [The plugin contract](docs/git-plugin.md#public-plugin-contract)
+explains how to register another local executable and give it palette commands
+and native result views without modifying Kajo.
+
 ## Planned features
 
 Kajo should bring Emacs-style extensibility to agent work without making the
@@ -92,14 +112,9 @@ what ships today.
   third-party tools. Pass only the context each command needs, such as the
   selection and active worktree; don't grant the whole terminal stream or the
   ability to send keystrokes by default. A plugin failure must not affect the
-  shell or other tabs. The [Git workbench design](docs/git-plugin.md) is the
-  first planned use of this interface.
-- **Set shortcuts from the palette.** Find any built-in or plugin command,
-  choose **Set Shortcut**, and press the desired keys. Show the resulting
-  shortcut next to the command. If it conflicts, name the existing command and
-  ask before replacing it. Keep ordinary shell and TUI shortcuts such as
-  `Ctrl+C` and `Ctrl+R` with the terminal by default. No modes, sequences, or
-  config edits required; exporting bindings for version control is optional.
+  shell or other tabs. The Git workbench uses the command and result interface;
+  publishing and requesting attention outside a command remain separate local
+  protocol operations.
 
 ## Verify
 

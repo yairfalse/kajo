@@ -1,7 +1,8 @@
 # Kajo Git: design for the first plugin
 
-**Status: proposed.** Ship an optional Git workbench that feels like part of
-Kajo, without giving it a private interface. Borrow GitKraken's readable branch
+Kajo ships an optional Git workbench through its public plugin interface.
+The interface gives other tools the same place in Kajo. The workbench borrows
+GitKraken's readable branch
 graph and Magit's keyboard-first review flow. The shell remains useful without
 the plugin, and an operator can choose a different provider for the same work.
 
@@ -42,7 +43,7 @@ old display text. The macOS Rust bridge and Linux desktop can share validation
 and invocation logic; only widget rendering and focus behavior belong in the
 native hosts.
 
-## A small public contract
+## Public plugin contract
 
 - **Registration:** Start with a versioned manifest and an executable the user
   explicitly enables (or disables for a bundled plugin). Declare a unique
@@ -57,13 +58,13 @@ native hosts.
   selected text. No transcript, terminal-input API, or implicit remote path
   mapping. Keep this separate from the current Unix socket: that socket accepts
   inspection and attention publications, not command execution requests.
-- **Replies:** Start with native list and text views, plus explicit row actions.
-  A row action can invoke a registered command with typed row data or open a
-  host-validated file reference. It cannot embed shell, HTML, or arbitrary app
+- **Replies:** Native list and text views have explicit row actions.
+  A row action invokes a registered command with typed row data. The Git
+  provider uses Kajo's shared worktree-contained file preview. Replies cannot
+  embed shell, HTML, or arbitrary app
   code. Keep the originating checkout in host-owned view context; neither tab
-  switching nor row data can retarget it. Add graph rendering only after the
-  basic list and detail flow works. The plugin sends IDs and parent edges, not
-  drawing instructions.
+  switching nor row data can retarget it. The Git history graph is a native
+  monospaced list of Git topology lanes, not plugin-supplied drawing code.
 - **Execution and trust:** Run off the UI thread with a deadline, request and
   output limits, and bounded concurrency. Kill and reap abandoned work and
   discard late results after a view closes or another request supersedes them.
@@ -77,9 +78,60 @@ native hosts.
   plugins use the same flow; shell keys stay with the terminal by default.
   Remember a disabled provider's bindings without silently redirecting them.
 
+On launch Kajo reads `plugins.json` from its data directory, alongside
+`workspace.json`. An absent file enables only bundled Git (if the executable is
+present). Add providers explicitly; to switch off the bundled provider, use
+`"disable_bundled_git": true`. Restart Kajo after changing this file. Install
+only executables you trust to run with your user permissions.
+
+```json
+{
+  "version": 1,
+  "disable_bundled_git": false,
+  "plugins": [{
+    "version": 1,
+    "id": "example.reviewer",
+    "label": "Example Review",
+    "executable": "/absolute/path/to/reviewer",
+    "commands": [{"id": "show", "label": "Show Review", "context": "worktree"}]
+  }]
+}
+```
+
+Context is `none` (default), `worktree`, `selection`, or `worktree_selection`.
+For a selection command `input` is the selected text. Otherwise the first call
+has null input; row actions may pass JSON data to another command in the same
+manifest. `hidden: true` omits a command from the palette without disabling row
+actions. `confirm: true` requires an operator confirmation before invocation.
+Bindings are persisted in `shortcuts.json`, keyed by plugin ID and command ID
+joined with a dot. Command IDs are ASCII lowercase names without dots; provider
+IDs can contain dots. The `builtin` namespace and `kajo.git` are reserved.
+
+The executable reads one request to EOF, for example:
+
+```json
+{"version":1,"command":"show","worktree":"/local/checkout","input":null}
+```
+
+It prints one JSON object and exits, with either a `view` or an `error`:
+
+```json
+{"version":1,"view":{"title":"Review","text":"One result","rows":[{"group":"Checks","label":"Local check","detail":"Passed"}]}}
+```
+
+Rows can contain `actions` with `command`, `label`, and `input`. The named
+command must appear in that provider's manifest. The host keeps the originating
+checkout rather than trusting a replacement from row data. The request limit
+is 32 KiB, the reply limit is 1 MiB, and the process deadline is eight seconds.
+Closing a view cancels read requests; confirmed writes are not interrupted
+just because their view closes. Command output cannot move terminal focus or
+send keystrokes. Plugin registration and invocation do not change the existing
+[local publication and attention socket](protocol.md).
+
 ## Git details that keep the workbench honest
 
-Use `git status --porcelain=v2 -z --branch` for structured status. Reuse the
+Use `git status --porcelain=v2 -z --branch` for structured status. Untracked
+directories are expanded to files; submodule changes are excluded. Reuse the
 existing read-only guardrails (no pager, external diff, textconv, interactive
 prompts, or lazy fetch). Verify that each supported read does not invoke
 repository-configured helpers, including worktree filters, or do network I/O.
@@ -99,7 +151,7 @@ not a lock on the checkout; concurrent shell or agent edits are normal. Refresh
 explicitly in the first release, rather than watching every checkout in the
 background.
 
-## Build it in slices
+## Implementation slices and follow-ups
 
 1. **Review one worktree.** Add one public manifest, the bundled Git executable,
    the shared command runner, and the native list/text renderer. Wire Git status
@@ -111,10 +163,10 @@ background.
    the same manifest, runner, renderer, and shortcut editor without adding a
    plugin-specific path to either desktop. Have a hanging provider time out while
    the operator continues typing and switching tabs.
-3. **Make history worth opening.** Add bounded history, branch labels and a
-   keyboard-navigable commit graph. Open the same commit details from a graph
-   node and a selected terminal hash. Compare the visible IDs and parent edges
-   with real Git, including a merge and an off-screen parent.
+3. **Make history worth opening.** The native list shows Git's graph lanes for
+   up to 80 commits reachable from local refs or HEAD. It uses the same commit
+   details for a graph row and a selected terminal hash. Parents outside the
+   window are labeled. There is no remote fetch or commit pagination yet.
 4. **Add explicit writes only after review feels right.** Start with Stage File
    and Unstage File. Confirm the checkout and target when needed, revalidate the
    intended operation against current state, let Git handle locking, and refresh

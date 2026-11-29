@@ -7,7 +7,8 @@ use std::{
     io::{self, Read, Write},
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Command,
+    time::Duration,
 };
 
 pub const OUTPUT_LIMIT: usize = 512 * 1024;
@@ -101,25 +102,31 @@ impl Workspace {
 
     pub fn save(&self, path: &Path) -> Result<()> {
         self.validate()?;
-        let temp = path.with_file_name(format!(".workspace-{}.tmp", new_id()?));
-        let mut output = OpenOptions::new()
-            .mode(0o600)
-            .write(true)
-            .create_new(true)
-            .open(&temp)?;
-        let result = (|| {
-            serde_json::to_writer_pretty(&mut output, self)?;
-            output.write_all(b"\n")?;
-            output.sync_all()?;
-            fs::rename(&temp, path)?;
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(temp);
-        }
-        result
+        save_json(path, self)
     }
+}
 
+pub(crate) fn save_json(path: &Path, value: &impl Serialize) -> Result<()> {
+    let temp = path.with_file_name(format!(".kajo-{}.tmp", new_id()?));
+    let mut output = OpenOptions::new()
+        .mode(0o600)
+        .write(true)
+        .create_new(true)
+        .open(&temp)?;
+    let result = (|| {
+        serde_json::to_writer_pretty(&mut output, value)?;
+        output.write_all(b"\n")?;
+        output.sync_all()?;
+        fs::rename(&temp, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(temp);
+    }
+    result
+}
+
+impl Workspace {
     pub fn add_project(&mut self, name: &str) -> Result<String> {
         let name = name.trim();
         if name.is_empty() || name.contains('\0') {
@@ -440,6 +447,7 @@ fn inspect_commit(request: &Request) -> Result<ViewData> {
             "--no-ext-diff",
             "--no-textconv",
             "--no-notes",
+            "--no-show-signature",
             "--decorate=short",
             "--format=%H%d%nAuthor: %an <%ae>%nDate: %aI%nParents: %P%n%n%s%n%b",
             "--diff-merges=first-parent",
@@ -494,67 +502,67 @@ struct GitOutput {
     utf8: bool,
 }
 
-fn git(directory: &Path, args: &[&str]) -> Result<GitOutput> {
+pub(crate) fn git_command(directory: &Path) -> Result<Command> {
     if !directory.is_absolute() {
         return Err(Error::new("Git needs an absolute worktree path."));
     }
-    // Merge both streams into a pipe so an error cannot block on unread stderr.
-    let (input, output) = io::pipe()?;
     let mut command = Command::new("/usr/bin/git");
     command
         .args([
             "--no-pager",
             "--no-replace-objects",
+            "--literal-pathspecs",
             "-c",
             "core.fsmonitor=false",
             "-c",
             "core.hooksPath=/dev/null",
             "-C",
         ])
-        .arg(directory)
-        .args(args);
+        .arg(directory);
     for (name, _) in std::env::vars_os() {
         if name.as_encoded_bytes().starts_with(b"GIT_") {
             command.env_remove(name);
         }
     }
-    let mut child = command
+    command
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .stdin(Stdio::null())
-        .stderr(output.try_clone()?)
-        .stdout(output)
-        .spawn()
-        .map_err(|error| Error::new(format!("Could not start Git: {error}")))?;
-    drop(command);
-    let mut data = Vec::new();
-    let read = input.take((OUTPUT_LIMIT + 1) as u64).read_to_end(&mut data);
-    let truncated = data.len() > OUTPUT_LIMIT;
-    if truncated || read.is_err() {
-        let _ = child.kill();
-    }
-    let status = child.wait()?;
-    read?;
-    data.truncate(OUTPUT_LIMIT);
-    let text = String::from_utf8_lossy(&data);
+        .env("GIT_CONFIG_NOSYSTEM", "1");
+    Ok(command)
+}
+
+fn git(directory: &Path, args: &[&str]) -> Result<GitOutput> {
+    let mut command = git_command(directory)?;
+    let output = crate::process::run(
+        command.args(args),
+        &[],
+        OUTPUT_LIMIT,
+        Duration::from_secs(5),
+        None,
+        false,
+    )
+    .map_err(|error| Error::new(format!("Git: {error}")))?;
+    let text = String::from_utf8_lossy(&output.stdout);
     let utf8 = matches!(text, std::borrow::Cow::Borrowed(_));
     let mut text = text.into_owned();
-    if !truncated && !status.success() {
-        return Err(Error::new(if text.is_empty() {
+    if !output.truncated && !output.status.success() {
+        let diagnostic = String::from_utf8_lossy(&output.stderr);
+        return Err(Error::new(if !diagnostic.trim().is_empty() {
+            diagnostic.trim().into()
+        } else if text.is_empty() {
             "Git could not resolve the selection.".into()
         } else {
             text
         }));
     }
-    if truncated {
+    if output.truncated {
         text.push_str("\n\n[Output truncated]\n");
     }
     Ok(GitOutput {
         text,
-        truncated,
+        truncated: output.truncated,
         utf8,
     })
 }

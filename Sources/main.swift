@@ -21,6 +21,17 @@ final class Workshop: ObservableObject {
     @Published private(set) var sessionReport: WorkSessionReport?
     @Published private(set) var sessionError: String?
     @Published var previewURL: URL?
+    @Published var pluginManifests: [PluginManifest] = []
+    @Published var pluginPages: [PluginPage] = []
+    @Published var pluginVisible = false
+    @Published var pluginRevision = 0
+    @Published var pluginSelection: Int?
+    @Published var pluginTicket: String?
+    @Published var pluginError: String?
+    @Published var bindings: [String: String] = [:]
+    var defaultShortcuts: [MenuShortcut] = []
+    var recordingShortcut = false
+    var pluginOrigin: UUID?
     let palette = PaletteState()
     let terminals = TerminalDeck()
     private var directory: URL?
@@ -40,6 +51,7 @@ final class Workshop: ObservableObject {
                     self.workspace = workspace
                     self.project = workspace.projects.first?.id
                     self.repository = self.repositories.first
+                    self.loadPlugins()
                     server.serve { [weak self] request in
                         if request.kind == .attention {
                             let signal = try AttentionSignal.read(request)
@@ -121,7 +133,7 @@ final class Workshop: ObservableObject {
 
     func toggleWorkshop() {
         visible.toggle()
-        if visible { resultVisible = false }
+        if visible { resultVisible = false; if pluginVisible { closePlugin() } }
         if !visible { terminals.focus() }
     }
 
@@ -510,8 +522,8 @@ struct KajoView: View {
     @ObservedObject var model: Workshop
     @ObservedObject var deck: TerminalDeck
 
-    private var commands: [KajoCommand] {
-        [
+    var commands: [KajoCommand] {
+        let builtins: [KajoCommand] = [
             .init(title: "New Shell", detail: "Open another terminal · ⌘T", action: model.terminal),
             .init(title: "Find in Terminal", detail: "Search the active tab’s scrollback · ⌘F", action: deck.showFind),
             .init(title: "Increase Text Size", detail: "Active terminal · ⌘+", action: { deck.zoom(1) }),
@@ -529,7 +541,8 @@ struct KajoView: View {
             .init(title: "Agent Sessions", detail: "Toimija · Who’s working, why, and where · ⌘⇧S", action: model.openSessions),
             .init(title: "Vessa · Token Usage", detail: "Local recorded usage by UTC day", action: { model.tool("vessa") }),
             .init(title: "Sykli · Proof Status", detail: "Read local proof and review status", action: { model.tool("sykli") }),
-        ] + deck.sessions.map { session in
+        ]
+        return model.customize(builtins) + model.pluginCommands + deck.sessions.map { session in
             .init(title: "Switch to \(session.title)", detail: session.worktree ?? "Home shell", identity: session.id.uuidString,
                   action: { deck.activate(session); deck.focus() })
         }
@@ -552,7 +565,8 @@ struct KajoView: View {
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
                 if model.visible { WorkshopView(model: model).frame(idealWidth: 440) }
-                if model.resultVisible, let inspector = model.inspector { resultPane(inspector) }
+                if model.pluginVisible { PluginPane(model: model) }
+                else if model.resultVisible, let inspector = model.inspector { resultPane(inspector) }
             }
             if let active = deck.active {
                 TerminalNotice(session: active, openShell: model.terminal)
@@ -584,6 +598,9 @@ struct KajoView: View {
             }) {
                 CommandPalette(commands: commands, choose: { command in
                     model.palette.pending = command.action
+                    model.paletteVisible = false
+                }, setShortcut: { command in
+                    model.palette.pending = { model.setShortcut(command) }
                     model.paletteVisible = false
                 }, state: model.palette)
             }
@@ -677,6 +694,7 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var window: NSWindow?
     private let model = Workshop()
     private let probe = CommandLine.arguments.dropFirst() == ["--terminal-probe"]
+    private var shortcutMonitor: Any?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 580),
@@ -694,6 +712,15 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         window.center()
         window.makeKeyAndOrderFront(nil)
         self.window = window
+        if let menu = NSApplication.shared.mainMenu { model.defaultShortcuts = MenuShortcut.all(menu) }
+        shortcutMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self, event.window === self.window, !self.model.recordingShortcut, !self.model.paletteVisible,
+                  NSApplication.shared.modalWindow == nil, let chord = MenuShortcut.chord(event),
+                  let key = self.model.bindings.first(where: { $0.value == chord })?.key,
+                  let command = KajoView(model: self.model, deck: self.model.terminals).commands.first(where: { $0.identity == key }) else { return event }
+            if !event.isARepeat { command.action() }
+            return nil
+        }
         if probe {
             runProbe(window)
         } else {
@@ -756,7 +783,7 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         Task { @MainActor in
             guard let session = model.terminals.active else { exit(1) }
             let view = session.terminal
-            func pressCommand(_ key: String, code: UInt16) -> Bool {
+            @MainActor func pressCommand(_ key: String, code: UInt16) -> Bool {
                 guard let command = NSEvent.keyEvent(with: .keyDown, location: .zero,
                                                 modifierFlags: .command, timestamp: 0,
                                                 windowNumber: window.windowNumber, context: nil,

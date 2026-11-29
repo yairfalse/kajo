@@ -1,0 +1,284 @@
+use serde_json::{json, Value};
+use std::{
+    fs,
+    io::Write,
+    path::PathBuf,
+    process::{Command, Stdio},
+    sync::atomic::{AtomicUsize, Ordering},
+};
+
+struct Repository(PathBuf);
+
+impl Repository {
+    fn new() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "kajo-git-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&path).unwrap();
+        let repo = Self(path.canonicalize().unwrap());
+        repo.git(&["init", "-q", "-b", "main"]);
+        repo
+    }
+
+    fn git(&self, args: &[&str]) -> String {
+        let result = Command::new("/usr/bin/git")
+            .current_dir(&self.0)
+            .args([
+                "-c",
+                "user.name=Kajo",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        String::from_utf8(result.stdout).unwrap()
+    }
+
+    fn run(&self, command: &str, input: Value) -> Value {
+        let reply = self.reply(command, input);
+        assert!(reply.get("error").is_none(), "{reply}");
+        reply["view"].clone()
+    }
+
+    fn reply(&self, command: &str, input: Value) -> Value {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_kajo-git"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("start bundled Git plugin");
+        writeln!(
+            child.stdin.take().unwrap(),
+            "{}",
+            json!({"version":1,"command":command,"worktree":self.0,"input":input})
+        )
+        .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        serde_json::from_slice(&out.stdout).unwrap()
+    }
+}
+
+#[test]
+fn unborn_worktree_stages_one_nested_file_and_rejects_filters() {
+    let repo = Repository::new();
+    fs::create_dir(repo.0.join("new")).unwrap();
+    fs::write(repo.0.join("new/one"), "one").unwrap();
+    fs::write(repo.0.join("new/two"), "two").unwrap();
+    assert!(repo.run("history", Value::Null)["rows"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    let review = repo.run("review", Value::Null);
+    let first = review["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["label"] == "new/one")
+        .unwrap();
+    let stage = &first["actions"][1];
+    let staged = repo.run("stage", stage["input"].clone());
+    assert_eq!(repo.git(&["diff", "--cached", "--name-only"]), "new/one\n");
+    fs::write(repo.0.join("new/one"), "working version").unwrap();
+    let unstage = &staged["rows"][0]["actions"][1];
+    repo.run("unstage", unstage["input"].clone());
+    assert!(repo.git(&["diff", "--cached", "--name-only"]).is_empty());
+    assert_eq!(
+        fs::read_to_string(repo.0.join("new/one")).unwrap(),
+        "working version"
+    );
+    fs::write(repo.0.join(".gitattributes"), "new/one filter=driver\n").unwrap();
+    assert!(repo.reply("stage", stage["input"].clone())["error"]
+        .as_str()
+        .unwrap()
+        .contains("uses a Git filter"));
+    repo.git(&["config", "filter.driver.clean", "false"]);
+    assert!(repo.reply("review", Value::Null)["error"]
+        .as_str()
+        .unwrap()
+        .contains("external Git filters"));
+}
+
+#[test]
+fn history_uses_real_merge_connectors_and_detached_commit_ids() {
+    let repo = Repository::new();
+    repo.git(&["commit", "--allow-empty", "-qm", "root"]);
+    repo.git(&["switch", "-qc", "topic"]);
+    repo.git(&["commit", "--allow-empty", "-qm", "topic"]);
+    repo.git(&["switch", "-q", "main"]);
+    repo.git(&["commit", "--allow-empty", "-qm", "main"]);
+    repo.git(&["merge", "--no-ff", "-qm", "merge", "topic"]);
+    let head = repo.git(&["rev-parse", "HEAD"]);
+    let parents = repo.git(&["show", "-s", "--format=%P", "HEAD"]);
+    repo.git(&["switch", "-q", "--detach", "HEAD"]);
+    let history = repo.run("history", Value::Null);
+    let merge = &history["rows"][0];
+    assert_eq!(merge["actions"][0]["input"], head.trim());
+    assert!(merge["label"].as_str().unwrap().contains('╲'));
+    for parent in parents.split_ascii_whitespace() {
+        assert!(merge["detail"].as_str().unwrap().contains(&parent[..12]));
+    }
+    assert!(repo.run("review", Value::Null)["text"]
+        .as_str()
+        .unwrap()
+        .contains("(detached)"));
+}
+
+#[test]
+fn independent_manifest_runs_without_git_context_and_can_be_cancelled() {
+    use kajo::plugin::{self, Context, Manifest, PluginCommand};
+    use std::{
+        thread,
+        time::{Duration, Instant},
+    };
+
+    let repo = Repository::new();
+    let source = repo.0.join("provider.rs");
+    let executable = repo.0.join("provider");
+    fs::write(&source, r#"
+use std::io::Read;
+fn main() {
+    let mut request = String::new();
+    std::io::stdin().read_to_string(&mut request).unwrap();
+    assert!(request.contains("\"worktree\":null"));
+    if request.contains("\"command\":\"slow\"") {
+        std::fs::write(std::env::current_exe().unwrap().with_extension("started"), "started").unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(30));
+    }
+    println!("{{\"version\":1,\"view\":{{\"title\":\"Independent tool\",\"text\":\"Provider reply\"}}}}");
+}
+"#).unwrap();
+    let compilation = Command::new("rustc")
+        .arg(&source)
+        .arg("-o")
+        .arg(&executable)
+        .output()
+        .unwrap();
+    assert!(
+        compilation.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compilation.stderr)
+    );
+    let manifest = Manifest {
+        version: 1,
+        id: "test.independent".into(),
+        label: "Independent provider".into(),
+        executable: executable.clone(),
+        commands: ["show", "slow"]
+            .into_iter()
+            .map(|id| PluginCommand {
+                id: id.into(),
+                label: id.into(),
+                context: Context::None,
+                hidden: false,
+                confirm: false,
+            })
+            .collect(),
+    };
+    fs::write(
+        repo.0.join("plugins.json"),
+        serde_json::to_vec(&json!({"version":1,"plugins":[manifest]})).unwrap(),
+    )
+    .unwrap();
+    let providers = plugin::manifests(&repo.0, &repo.0.join("missing")).unwrap();
+    assert_eq!(
+        providers[0]
+            .invoke("show", Some("/irrelevant"), Value::Null, false, "show-test")
+            .unwrap()
+            .text,
+        "Provider reply"
+    );
+    let provider = providers[0].clone();
+    let worker =
+        thread::spawn(move || provider.invoke("slow", None, Value::Null, false, "cancel-test"));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !executable.with_extension("started").exists() {
+        assert!(Instant::now() < deadline, "Provider did not start");
+        thread::sleep(Duration::from_millis(10));
+    }
+    plugin::cancel("cancel-test");
+    assert!(worker
+        .join()
+        .unwrap()
+        .unwrap_err()
+        .to_string()
+        .contains("cancelled"));
+    assert!(
+        Instant::now() < deadline,
+        "Cancellation waited for the plugin deadline"
+    );
+}
+
+impl Drop for Repository {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+#[test]
+fn public_plugin_keeps_index_worktree_and_commit_views_distinct() {
+    let repo = Repository::new();
+    let path = ":(glob)*.txt";
+    fs::write(repo.0.join(path), "original\n").unwrap();
+    repo.git(&["--literal-pathspecs", "add", "--", path]);
+    repo.git(&["commit", "-qm", "baseline"]);
+    fs::write(repo.0.join(path), "index only\n").unwrap();
+    repo.git(&["--literal-pathspecs", "add", "--", path]);
+    fs::write(repo.0.join(path), "worktree only\n").unwrap();
+    fs::write(repo.0.join("other.txt"), "do not stage\n").unwrap();
+    let view = repo.run("review", Value::Null);
+    let rows = view["rows"].as_array().unwrap();
+    for (side, expected, forbidden) in [
+        ("Staged", "+index only", "+worktree only"),
+        ("Unstaged", "+worktree only", "+index only"),
+    ] {
+        let row = rows
+            .iter()
+            .find(|r| r["group"] == side && r["label"] == path)
+            .unwrap();
+        let action = &row["actions"][0];
+        let diff = repo.run(action["command"].as_str().unwrap(), action["input"].clone());
+        let patch = diff["text"].as_str().unwrap();
+        assert!(
+            patch.contains(expected) && !patch.contains(forbidden),
+            "{patch}"
+        );
+    }
+    let stage = rows.iter().find(|r| r["group"] == "Unstaged").unwrap()["actions"][1].clone();
+    repo.run(stage["command"].as_str().unwrap(), stage["input"].clone());
+    assert_eq!(
+        repo.git(&["diff", "--cached", "--name-only"]),
+        format!("{path}\n")
+    );
+    let view = repo.run("review", Value::Null);
+    let row = view["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["group"] == "Staged")
+        .unwrap();
+    let unstage = &row["actions"][1];
+    repo.run(
+        unstage["command"].as_str().unwrap(),
+        unstage["input"].clone(),
+    );
+    assert!(repo.git(&["diff", "--cached", "--name-only"]).is_empty());
+    assert_eq!(
+        fs::read_to_string(repo.0.join(path)).unwrap(),
+        "worktree only\n"
+    );
+    let history = repo.run("history", Value::Null);
+    let action = &history["rows"][0]["actions"][0];
+    let detail = repo.run(action["command"].as_str().unwrap(), action["input"].clone());
+    assert!(detail["text"].as_str().unwrap().contains("baseline"));
+}
