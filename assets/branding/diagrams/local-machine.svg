@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="375" viewBox="0 0 1000 375" role="img" aria-labelledby="t d">
+  <title id="t">The local machine</title>
+  <desc id="d">A native desktop shows a terminal connected by a PTY to a shell. The shell can run tools and agents in an explicitly chosen Git worktree. The CLI publishes inspections to the common Rust core over a local socket; the core returns an inspector model to the desktop.</desc>
+  <path fill="#F2E8D5" d="M0 0h1000v375H0z"/>
+  <path fill="#171717" d="M0 0h1000v8H0zM36 68h270v104H36z"/>
+  <path d="M343 69h270v102H343zM650 69h312v102H650zM36 246h270v101H36zM650 246h312v101H650z" fill="none" stroke="#171717" stroke-width="2"/>
+  <path d="M306 120h31m276 0h31M800 171v67m-150 57H315m-144-49v-65" fill="none" stroke="#17469E" stroke-width="3"/>
+  <path fill="#17469E" d="M342 120l-11-6v12zm307 0-11-6v12zm151 125-6-11h12zm-493 50 11-6v12zm-136-123-6 11h12z"/>
+  <g font-family="IBM Plex Mono,Menlo,monospace" font-size="20" fill="#171717">
+    <text x="36" y="46">The local machine</text>
+    <text x="55" y="110" fill="#F2E8D5">Native Kajo</text>
+    <text x="55" y="141" font-size="15" fill="#F2E8D5">terminal + inspector</text>
+    <text x="363" y="110">PTY → shell</text>
+    <text x="363" y="141" font-size="15">app-owned local process</text>
+    <text x="670" y="110">Selected worktree</text>
+    <text x="670" y="141" font-size="15">Git, Unix tools, optional agent</text>
+    <text x="812" y="209" font-size="15">run explicitly</text>
+    <text x="55" y="286">Rust core</text>
+    <text x="55" y="317" font-size="15">workspace + inspector model</text>
+    <text x="670" y="286">kajo CLI</text>
+    <text x="670" y="317" font-size="15">commit, path, or JSON</text>
+    <text x="393" y="283" font-size="16">local Unix socket</text>
+  </g>
+  <path fill="#E83B18" d="M274 87h14v22h-14z"/>
+</svg>
