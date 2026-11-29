@@ -14,6 +14,31 @@ use vte::prelude::*;
 const MAX_PANES: u32 = 12;
 const SCROLLBACK_LINES: i64 = 10_000;
 
+fn style_terminal(terminal: &vte::Terminal) {
+    fn color(rgb: u32) -> gdk::RGBA {
+        let channel = |shift: u32| ((rgb >> shift) & 255u32) as f32 / 255.0;
+        gdk::RGBA::new(channel(16), channel(8), channel(0), 1.0)
+    }
+    // Ghostty's stock named ANSI colors; VTE supplies the rest of the cube.
+    let ansi = [
+        0x1D1F21, 0xCC6666, 0xB5BD68, 0xF0C674, 0x81A2BE, 0xB294BB, 0x8ABEB7, 0xC5C8C6, 0x666666,
+        0xD54E53, 0xB9CA4A, 0xE7C547, 0x7AA6DA, 0xC397D8, 0x70C0B1, 0xEAEAEA,
+    ]
+    .map(color);
+    let background = color(0x282C34);
+    let foreground = color(0xFFFFFF);
+    terminal.set_colors(Some(&foreground), Some(&background), &ansi.each_ref());
+    terminal.set_color_cursor(Some(&foreground));
+    terminal.set_color_cursor_foreground(Some(&background));
+    terminal.set_color_highlight(Some(&color(0x4A5D78)));
+    terminal.set_color_highlight_foreground(Some(&foreground));
+    terminal.set_font(Some(&gtk::pango::FontDescription::from_string(
+        "JetBrains Mono, monospace 12",
+    )));
+    terminal.set_cursor_shape(vte::CursorShape::Block);
+    terminal.add_css_class("kajo-screen");
+}
+
 #[derive(Clone)]
 pub struct Deck {
     pub widget: gtk::Notebook,
@@ -46,6 +71,9 @@ impl Deck {
         let widget = gtk::Notebook::new();
         widget.set_vexpand(true);
         widget.set_scrollable(true);
+        widget.set_show_border(false);
+        widget.set_show_tabs(false);
+        widget.add_css_class("kajo-tabs");
         widget.connect_switch_page(|_, page, _| {
             let page = page.downgrade();
             glib::idle_add_local_once(move || {
@@ -118,6 +146,7 @@ impl Deck {
             None => title.to_owned(),
         };
         let terminal = vte::Terminal::new();
+        style_terminal(&terminal);
         terminal.set_scrollback_lines(SCROLLBACK_LINES as _);
         terminal.set_mouse_autohide(true);
         terminal.set_scroll_on_output(false);
@@ -172,6 +201,7 @@ impl Deck {
                 .push((terminal.clone(), worktree.into()));
         }
         let page = self.widget.append_page(&terminal, Some(&tab));
+        self.widget.set_show_tabs(self.widget.n_pages() > 1);
         self.widget.set_current_page(Some(page));
         gtk::prelude::GtkWindowExt::set_focus(window, Some(&terminal));
         terminal.grab_focus();
@@ -239,6 +269,7 @@ impl Deck {
                         });
                         if let Some(page) = notebook.page_num(&terminal) {
                             notebook.remove_page(Some(page));
+                            notebook.set_show_tabs(notebook.n_pages() > 1);
                         }
                     } else {
                         button.set_sensitive(true);

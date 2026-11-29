@@ -465,8 +465,20 @@ struct TerminalTab: View {
                 .accessibilityLabel("Close terminal")
         }.buttonStyle(.plain)
             .foregroundStyle(Color(nsColor: selected ? InstrumentStyle.paper : InstrumentStyle.detail))
-            .background(selected ? Color(nsColor: InstrumentStyle.field) : .clear)
+            .background(selected ? Color(nsColor: InstrumentStyle.rail) : .clear,
+                        in: RoundedRectangle(cornerRadius: 6))
     }
+}
+
+private struct TitlebarDragRegion: NSViewRepresentable {
+    final class DragView: NSView {
+        override func mouseDown(with event: NSEvent) {
+            window?.performDrag(with: event)
+        }
+    }
+
+    func makeNSView(context: Context) -> DragView { DragView() }
+    func updateNSView(_ view: DragView, context: Context) {}
 }
 
 struct TerminalNotice: View {
@@ -515,11 +527,11 @@ struct KajoView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if deck.sessions.count > 1 { tabStrip }
+            titlebar
             HSplitView {
                 if let active = deck.active {
                     TerminalSurface(session: active).id(active.id)
-                        .padding(.leading, 12).padding(.top, 10).padding(.bottom, 4)
+                        .padding(.horizontal, 8).padding(.vertical, 4)
                         .frame(minWidth: 300, minHeight: 220)
                         .background(Color(nsColor: InstrumentStyle.field))
                 } else {
@@ -549,6 +561,8 @@ struct KajoView: View {
                     .background(Color(nsColor: InstrumentStyle.rail))
             }
         }.frame(minWidth: 650, minHeight: 320)
+            .background(Color(nsColor: InstrumentStyle.field))
+            .ignoresSafeArea(.container, edges: .top)
             .sheet(isPresented: $model.paletteVisible, onDismiss: {
                 if let action = model.palette.pending {
                     model.palette.pending = nil
@@ -565,11 +579,29 @@ struct KajoView: View {
             }
     }
 
+    private var titlebar: some View {
+        HStack(spacing: 0) {
+            TitlebarDragRegion().frame(width: 82)
+            if deck.sessions.count > 1 {
+                tabStrip
+            } else {
+                ZStack(alignment: .leading) {
+                    TitlebarDragRegion()
+                    Text(deck.active?.worktree == nil ? "Shell" : deck.active?.title ?? "Shell")
+                        .lineLimit(1).font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(Color(nsColor: InstrumentStyle.detail))
+                        .padding(.trailing, 10).allowsHitTesting(false)
+                }
+            }
+        }.frame(height: 36)
+            .background(Color(nsColor: InstrumentStyle.field))
+    }
+
     private var tabStrip: some View {
         HStack(spacing: 0) {
             ScrollViewReader { scroll in
                 ScrollView(.horizontal) {
-                    HStack(spacing: 1) {
+                    HStack(spacing: 4) {
                         ForEach(deck.sessions) { session in
                             TerminalTab(session: session, selected: deck.active === session,
                                         activate: { deck.activate(session); deck.focus() },
@@ -585,9 +617,8 @@ struct KajoView: View {
             Button(action: model.terminal) {
                 Image(systemName: "plus").frame(width: 32, height: 28).contentShape(Rectangle())
             }.buttonStyle(.plain).accessibilityLabel("New Shell").help("New Shell (⌘T)")
-        }.font(.system(size: 12))
+        }.padding(.trailing, 6).font(.system(size: 12))
             .foregroundStyle(Color(nsColor: InstrumentStyle.detail))
-            .background(Color(nsColor: InstrumentStyle.rail))
     }
 
     private func resultPane(_ inspector: ViewData) -> some View {
@@ -634,11 +665,13 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 580),
-                              styleMask: [.titled, .closable, .resizable, .miniaturizable], backing: .buffered, defer: false)
+                              styleMask: [.titled, .closable, .resizable, .miniaturizable, .fullSizeContentView],
+                              backing: .buffered, defer: false)
         window.title = "Kajo"
         window.appearance = NSAppearance(named: .darkAqua)
         window.backgroundColor = InstrumentStyle.field
         window.titlebarAppearsTransparent = true
+        window.titleVisibility = .hidden
         window.delegate = self
         do { try model.terminals.openShell(probe: probe) }
         catch { model.status = error.localizedDescription }
@@ -737,6 +770,14 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 model.terminals.stopAll()
                 exit(1)
             }
+            let frame = view.convert(view.bounds, to: nil)
+            let topInset = window.frame.height - frame.maxY
+            guard (39...41).contains(topInset),
+                  window.standardWindowButton(.closeButton)?.isHidden == false else {
+                fputs("FAIL: Terminal does not sit below the native controls (top inset: \(topInset)).\n", stderr)
+                model.terminals.stopAll()
+                exit(1)
+            }
             let before = view.terminalStateSnapshot().dimensions.cols
             let size = window.contentView?.bounds.size ?? .zero
             window.setContentSize(NSSize(width: size.width + 180, height: size.height))
@@ -778,7 +819,7 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     exit(1)
                 }
             }
-            print("PASS Kajo.app: ⌘K; ⌘T, ⌘1, ⌘9 and ⌘W with shell focus; terminal color; zsh PTY resized from \(before) to \(grid.cols) columns.")
+            print("PASS Kajo.app: graphite terminal under native window controls; ⌘K; ⌘T, ⌘1, ⌘9 and ⌘W with shell focus; zsh PTY resized from \(before) to \(grid.cols) columns.")
             model.terminals.stopAll()
             exit(0)
         }

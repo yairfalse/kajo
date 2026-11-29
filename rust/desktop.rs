@@ -76,6 +76,41 @@ mod linux {
         text.replace('\0', "�")
     }
 
+    fn style_window(window: &gtk::ApplicationWindow) {
+        let css = gtk::CssProvider::new();
+        css.load_from_data(
+            "
+            .kajo-window, .kajo-window .kajo-header, .kajo-window .kajo-tabs > header {
+                background: #282c34;
+                color: #ffffff;
+                box-shadow: none;
+            }
+            .kajo-window .kajo-header { border: none; }
+            .kajo-window .kajo-header button, .kajo-window .kajo-tabs > header button {
+                color: #b8bfcc;
+            }
+            .kajo-window .kajo-header button:hover, .kajo-window .kajo-tabs > header button:hover {
+                background: #323845;
+                color: #ffffff;
+            }
+            .kajo-window .kajo-tabs > header tab { color: #b8bfcc; }
+            .kajo-window .kajo-tabs > header tab:checked {
+                background: #323845;
+                color: #ffffff;
+                border-radius: 6px;
+            }
+            .kajo-window .kajo-screen { padding: 4px 8px; }
+            .kajo-window .kajo-status { background: #323845; color: #ffffff; padding: 4px 8px; }
+            ",
+        );
+        gtk::style_context_add_provider_for_display(
+            &gtk::prelude::WidgetExt::display(window),
+            &css,
+            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+        window.add_css_class("kajo-window");
+    }
+
     fn button(label: &str, row: &gtk::Box) -> gtk::Button {
         let button = gtk::Button::with_label(label);
         row.append(&button);
@@ -303,6 +338,7 @@ mod linux {
             .default_width(900)
             .default_height(580)
             .build();
+        style_window(&window);
         let layout = gtk::Box::new(gtk::Orientation::Vertical, 8);
         layout.set_margin_top(12);
         layout.set_margin_bottom(12);
@@ -351,9 +387,12 @@ mod linux {
         status.set_xalign(0.0);
         status.set_wrap(true);
         status.set_selectable(true);
+        status.add_css_class("kajo-status");
+        status.set_visible(false);
+        status.connect_label_notify(|label| label.set_visible(!label.label().is_empty()));
         let (deck, panel, inspect_here, agent, review, next_attention, commands_button) = {
             let deck = Deck::new();
-            let root = gtk::Box::new(gtk::Orientation::Vertical, 4);
+            let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
             let inspect_here = gtk::Button::with_label("Inspect Here");
             let agent = gtk::Button::with_label("Start Agent");
             let review = gtk::Button::with_label("Review Changes");
@@ -367,11 +406,16 @@ mod linux {
             panel.set_vexpand(true);
             layout.set_visible(false);
             root.append(&panel);
-            let footer = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-            status.set_hexpand(true);
-            footer.append(&status);
-            let commands_button = button("Commands  Ctrl+Shift+K", &footer);
-            root.append(&footer);
+            let header = gtk::HeaderBar::new();
+            header.add_css_class("kajo-header");
+            header.set_title_widget(Some(&gtk::Label::new(None)));
+            let commands_button = gtk::Button::from_icon_name("system-run-symbolic");
+            commands_button.add_css_class("flat");
+            commands_button.set_tooltip_text(Some("Commands (Ctrl+Shift+K)"));
+            commands_button.update_property(&[gtk::accessible::Property::Label("Commands")]);
+            header.pack_end(&commands_button);
+            window.set_titlebar(Some(&header));
+            root.append(&status);
             window.set_child(Some(&root));
             (
                 deck,
