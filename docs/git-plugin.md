@@ -63,8 +63,8 @@ native hosts.
   provider uses Kajo's shared worktree-contained file preview. Replies cannot
   embed shell, HTML, or arbitrary app
   code. Keep the originating checkout in host-owned view context; neither tab
-  switching nor row data can retarget it. The Git history graph is a native
-  monospaced list of Git topology lanes, not plugin-supplied drawing code.
+  switching nor row data can retarget it. For a history view the host can draw
+  native colored lanes from bounded topology data, not plugin-supplied code.
 - **Execution and trust:** Run off the UI thread with a deadline, request and
   output limits, and bounded concurrency. Kill and reap abandoned work and
   discard late results after a view closes or another request supersedes them.
@@ -83,6 +83,21 @@ On launch Kajo reads `plugins.json` from its data directory, alongside
 present). Add providers explicitly; to switch off the bundled provider, use
 `"disable_bundled_git": true`. Restart Kajo after changing this file. Install
 only executables you trust to run with your user permissions.
+
+To define a simple plugin, register an ordinary program and argument list:
+
+```sh
+kajo plugin add short-status "Short Git Status" --worktree -- /usr/bin/git status --short
+kajo plugin remove short-status
+```
+
+This writes the user manifest without running the program. `--worktree` sets
+its current directory to the verified checkout, `--selection` sends the selected
+text unchanged on stdin, and `--worktree-selection` does both. With no context
+flag, the command has no selected input or checkout. Use `--confirm` if the
+command should prompt before running. A simple plugin renders stdout as plain
+UTF-8; a nonzero exit and stderr are shown as an error. Pass an absolute
+executable and separate arguments. No shell expands those arguments.
 
 ```json
 {
@@ -127,6 +142,12 @@ Closing a view cancels read requests; confirmed writes are not interrupted
 just because their view closes. Command output cannot move terminal focus or
 send keystrokes. Plugin registration and invocation do not change the existing
 [local publication and attention socket](protocol.md).
+
+A row can also include `lanes`, a list of graph topology lines using spaces,
+`*`, `|`, `/`, `\`, `-`, `_`, and `.`. The host draws them in an aligned gutter
+beside the row labels. Each row can have up to 128 lines, each up to 160 bytes.
+The Git plugin gets the topology from `git log --graph`; selecting a node
+opens that row's commit action, just like selecting a normal list item.
 
 ## Git details that keep the workbench honest
 

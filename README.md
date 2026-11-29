@@ -59,7 +59,8 @@ Workspace metadata is restored from `~/Library/Application Support/Kajo/workspac
 From a worktree terminal, open the palette and choose **Git: Review Worktree**.
 Select a staged, unstaged, conflicted, or untracked path; press **Enter** to open
 its first action, or choose an action below the list. Stage and unstage act on
-one file after confirmation. **Git: History** opens the branch graph;
+one file after confirmation. **Git: History** draws the colored branch and
+merge graph alongside the commits;
 **Git: Inspect Selected Commit** opens a hash selected in its worktree terminal.
 Use **Back** to return to the list and **Esc** to return to the originating
 terminal. Kajo does not fetch, commit, or push from this workbench.
@@ -70,9 +71,19 @@ press **Ctrl+Shift** plus a letter. The palette names any existing command
 before replacing its shortcut. **Clear Shortcut** removes the binding;
 **Use Default** restores the built-in binding if it is available.
 
-Git ships as an optional external provider. [The plugin contract](docs/git-plugin.md#public-plugin-contract)
-explains how to register another local executable and give it palette commands
-and native result views without modifying Kajo.
+Git ships as an optional external provider. To turn an existing command into
+a palette action without writing an adapter:
+
+```sh
+kajo plugin add short-status "Short Git Status" --worktree -- /usr/bin/git status --short
+```
+
+Restart Kajo after adding or removing a plugin. Interactive providers can use
+the [JSON plugin contract](docs/git-plugin.md#public-plugin-contract).
+
+On macOS Kajo uses SwiftTerm's Metal renderer when available. For a renderer
+comparison from a normal desktop terminal, run the app executable with
+`--typing-probe`; set `KAJO_RENDERER=cpu` to repeat it with Core Graphics.
 
 ## Planned features
 

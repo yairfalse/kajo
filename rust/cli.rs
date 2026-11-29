@@ -6,10 +6,11 @@ use std::{
     process::ExitCode,
 };
 
-const USAGE: &str = "Usage: kajo view json < file.json\n       kajo inspect commit HEX [DIRECTORY]\n       kajo inspect path PATH [DIRECTORY]\nRun the Kajo desktop app before publishing. Inspection is local and read-only.";
+const USAGE: &str = "Usage: kajo view json < file.json\n       kajo inspect commit HEX [DIRECTORY]\n       kajo inspect path PATH [DIRECTORY]\n       kajo plugin add ID LABEL [--worktree|--selection|--worktree-selection] [--confirm] -- EXECUTABLE [ARG ...]\n       kajo plugin remove ID\nRun the Kajo desktop app before publishing. Inspection is local and read-only.";
 
 fn publish(args: &[String]) -> Result<()> {
     let (request, name) = match args {
+        [plugin, action, rest @ ..] if plugin == "plugin" => return manage_plugin(action, rest),
         [help] if help == "help" || help == "--help" => {
             println!("{USAGE}");
             println!("From a Kajo agent tab: kajo attention REASON");
@@ -59,6 +60,55 @@ fn publish(args: &[String]) -> Result<()> {
     };
     transport::publish(&Locations::resolve()?.runtime, &request)?;
     println!("Opened {name} in Kajo.");
+    Ok(())
+}
+
+fn manage_plugin(action: &str, args: &[String]) -> Result<()> {
+    use kajo::plugin::{self, Context};
+    match (action, args) {
+        ("remove", [id]) => {
+            plugin::remove_plugin(&Locations::resolve()?.data, id)?;
+            println!("Removed {id}. Restart Kajo to update the palette.");
+        }
+        ("add", [id, label, options @ ..]) => {
+            let split = options
+                .iter()
+                .position(|arg| arg == "--")
+                .ok_or_else(|| Error::new(USAGE))?;
+            let (flags, command) = options.split_at(split);
+            let [_, program, argv @ ..] = command else {
+                return Err(Error::new(USAGE));
+            };
+            let mut context = Context::None;
+            let mut confirm = false;
+            for flag in flags {
+                match flag.as_str() {
+                    "--confirm" if !confirm => confirm = true,
+                    "--worktree" if context == Context::None => context = Context::Worktree,
+                    "--selection" if context == Context::None => context = Context::Selection,
+                    "--worktree-selection" if context == Context::None => {
+                        context = Context::WorktreeSelection
+                    }
+                    _ => return Err(Error::new(USAGE)),
+                }
+            }
+            let program = PathBuf::from(program);
+            if !program.is_absolute() {
+                return Err(Error::new("Use an absolute path to the plugin executable."));
+            }
+            plugin::add_text_plugin(
+                &Locations::resolve()?.data,
+                id,
+                label,
+                program,
+                argv.to_vec(),
+                context,
+                confirm,
+            )?;
+            println!("Added {label}. Restart Kajo to see it in the palette.");
+        }
+        _ => return Err(Error::new(USAGE)),
+    }
     Ok(())
 }
 

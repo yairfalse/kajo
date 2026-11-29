@@ -20,6 +20,8 @@ pub(crate) fn manifest(executable: &Path) -> Manifest {
         id: "kajo.git".into(),
         label: "Git".into(),
         executable: executable.into(),
+        arguments: vec![],
+        output: plugin::OutputFormat::Json,
         commands: [
             (
                 "review",
@@ -332,9 +334,9 @@ fn review(root: &Path) -> Result<View> {
                 group: side.label().into(),
                 label,
                 detail,
+                lanes: vec![],
                 actions,
             });
-                lanes: vec![],
         }
     }
     let state_label = if rows.is_empty() {
@@ -610,9 +612,9 @@ fn history(root: &Path) -> Result<View> {
                 &id[..12],
                 subject.chars().take(240).collect::<String>()
             ),
+            lanes: vec![lane_line(graph)?],
             detail: format!(
                 "{}{}{}",
-            lanes: vec![lane_line(graph)?],
                 refs.chars().take(800).collect::<String>(),
                 if refs.is_empty() { "" } else { " · " },
                 if parents.is_empty() {

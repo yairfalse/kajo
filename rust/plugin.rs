@@ -3,8 +3,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, HashSet},
-    fs::{self, File},
+    fs::{self, File, OpenOptions},
     io::{self, Read},
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     process::Command,
     sync::{
@@ -58,7 +59,25 @@ pub struct Manifest {
     pub id: String,
     pub label: String,
     pub executable: PathBuf,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub arguments: Vec<String>,
+    #[serde(default, skip_serializing_if = "OutputFormat::is_json")]
+    pub output: OutputFormat,
     pub commands: Vec<PluginCommand>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutputFormat {
+    #[default]
+    Json,
+    Text,
+}
+
+impl OutputFormat {
+    fn is_json(&self) -> bool {
+        matches!(self, Self::Json)
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -88,6 +107,8 @@ pub struct Row {
     pub label: String,
     #[serde(default)]
     pub detail: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lanes: Vec<String>,
     #[serde(default)]
     pub actions: Vec<Action>,
 }
@@ -107,14 +128,12 @@ pub struct View {
 pub struct Reply {
     pub version: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub lanes: Vec<String>,
     pub view: Option<View>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Config {
     version: u32,
@@ -125,8 +144,18 @@ struct Config {
 }
 
 pub fn manifests(directory: &Path, bundled: &Path) -> Result<Vec<Manifest>> {
+    let mut config = load_config(directory)?;
+    if !config.disable_bundled_git && bundled.is_file() {
+        config
+            .plugins
+            .insert(0, crate::git_workbench::manifest(bundled));
+    }
+    Ok(config.plugins)
+}
+
+fn load_config(directory: &Path) -> Result<Config> {
     let path = directory.join("plugins.json");
-    let mut config: Config = match File::open(path) {
+    let config: Config = match File::open(path) {
         Ok(file) => {
             let mut bytes = Vec::new();
             file.take(65537).read_to_end(&mut bytes)?;
@@ -154,12 +183,80 @@ pub fn manifests(directory: &Path, bundled: &Path) -> Result<Vec<Manifest>> {
             return Err(Error::new("Duplicate or reserved plugin ID."));
         }
     }
-    if !config.disable_bundled_git && bundled.is_file() {
-        config
-            .plugins
-            .insert(0, crate::git_workbench::manifest(bundled));
+    Ok(config)
+}
+
+pub fn add_text_plugin(
+    directory: &Path,
+    id: &str,
+    label: &str,
+    executable: PathBuf,
+    arguments: Vec<String>,
+    context: Context,
+    confirm: bool,
+) -> Result<()> {
+    let _lock = lock_config(directory)?;
+    let mut config = load_config(directory)?;
+    if config.plugins.len() >= 32
+        || id == BUNDLED_GIT
+        || id == "builtin"
+        || id.starts_with("builtin.")
+        || config.plugins.iter().any(|plugin| plugin.id == id)
+    {
+        return Err(Error::new(
+            "Plugin ID is reserved or already registered, or there are too many plugins.",
+        ));
     }
-    Ok(config.plugins)
+    if !fs::metadata(&executable)
+        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+    {
+        return Err(Error::new("Choose an installed executable file."));
+    }
+    let manifest = Manifest {
+        version: VERSION,
+        id: id.into(),
+        label: label.into(),
+        executable,
+        arguments,
+        output: OutputFormat::Text,
+        commands: vec![PluginCommand {
+            id: "run".into(),
+            label: label.into(),
+            context,
+            hidden: false,
+            confirm,
+        }],
+    };
+    manifest.validate()?;
+    config.plugins.push(manifest);
+    if serde_json::to_vec_pretty(&config)?.len() >= 65536 {
+        return Err(Error::new("Plugin configuration is too large."));
+    }
+    crate::core::save_json(&directory.join("plugins.json"), &config)
+}
+
+pub fn remove_plugin(directory: &Path, id: &str) -> Result<()> {
+    let _lock = lock_config(directory)?;
+    let mut config = load_config(directory)?;
+    let index = config
+        .plugins
+        .iter()
+        .position(|plugin| plugin.id == id)
+        .ok_or_else(|| Error::new("No user plugin has that ID."))?;
+    config.plugins.remove(index);
+    crate::core::save_json(&directory.join("plugins.json"), &config)
+}
+
+fn lock_config(directory: &Path) -> Result<File> {
+    let file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(directory.join(".plugins.lock"))?;
+    file.lock()?;
+    Ok(file)
 }
 
 impl Manifest {
@@ -176,6 +273,11 @@ impl Manifest {
             || !identifier(&self.id)
             || !label(&self.label)
             || !self.executable.is_absolute()
+            || self.arguments.len() > 64
+            || self
+                .arguments
+                .iter()
+                .any(|arg| arg.len() > 4096 || arg.contains('\0'))
             || self.commands.is_empty()
             || self.commands.len() > 64
             || !self.commands.iter().all(|cmd| {
@@ -221,12 +323,22 @@ impl Manifest {
             worktree,
             input,
         };
-        let mut bytes = serde_json::to_vec(&packet)?;
-        bytes.push(b'\n');
+        let mut bytes = match self.output {
+            OutputFormat::Json => serde_json::to_vec(&packet)?,
+            OutputFormat::Text => packet
+                .input
+                .as_str()
+                .filter(|_| spec.context.needs_selection())
+                .map_or_else(Vec::new, |text| text.as_bytes().to_vec()),
+        };
+        if self.output.is_json() {
+            bytes.push(b'\n');
+        }
         if bytes.len() > INPUT_LIMIT {
             return Err(Error::new("Plugin input is too large."));
         }
         let mut command = Command::new(&self.executable);
+        command.args(&self.arguments);
         command
             .env_clear()
             .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin");
@@ -235,7 +347,10 @@ impl Manifest {
                 command.env(key, value);
             }
         }
-        command.current_dir("/");
+        command.current_dir(match self.output {
+            OutputFormat::Text => packet.worktree.as_deref().unwrap_or("/"),
+            OutputFormat::Json => "/",
+        });
         let output = process::run(
             &mut command,
             &bytes,
@@ -254,6 +369,17 @@ impl Manifest {
                 output.status,
                 String::from_utf8_lossy(&output.stderr).trim()
             )));
+        }
+        if matches!(self.output, OutputFormat::Text) {
+            let text = String::from_utf8(output.stdout)
+                .map_err(|_| Error::new("Plugin output is not UTF-8 text."))?;
+            let view = View {
+                title: spec.label.clone(),
+                text,
+                rows: vec![],
+            };
+            self.validate_view(&view)?;
+            return Ok(view);
         }
         let reply: Reply = serde_json::from_slice(&output.stdout)?;
         match (reply.version, reply.view, reply.error) {
@@ -274,6 +400,10 @@ impl Manifest {
                     || row.label.len() > 4096
                     || row.group.len() > 160
                     || row.detail.len() > 8192
+                    || row.lanes.len() > 128
+                    || row.lanes.iter().any(|line| {
+                        line.len() > 160 || !line.bytes().all(|byte| b" *|/\\-_.".contains(&byte))
+                    })
                     || row.actions.iter().any(|action| {
                         !label(&action.label)
                             || self.command(&action.command).is_err()
@@ -385,7 +515,3 @@ fn validate_bindings(bindings: &Bindings) -> Result<()> {
     }
     Ok(())
 }
-                    || row.lanes.len() > 128
-                    || row.lanes.iter().any(|line| {
-                        line.len() > 160 || !line.bytes().all(|byte| b" *|/\\-_.".contains(&byte))
-                    })

@@ -162,6 +162,7 @@ fn main() {
     }
     println!("{{\"version\":1,\"view\":{{\"title\":\"Independent tool\",\"text\":\"Provider reply\"}}}}");
 }
+
 "#).unwrap();
     let compilation = Command::new("rustc")
         .arg(&source)
@@ -179,6 +180,8 @@ fn main() {
         id: "test.independent".into(),
         label: "Independent provider".into(),
         executable: executable.clone(),
+        arguments: vec![],
+        output: plugin::OutputFormat::Json,
         commands: ["show", "slow"]
             .into_iter()
             .map(|id| PluginCommand {
@@ -228,6 +231,83 @@ impl Drop for Repository {
     fn drop(&mut self) {
         fs::remove_dir_all(&self.0).unwrap();
     }
+}
+
+#[test]
+fn cli_registers_ordinary_commands_without_a_json_adapter() {
+    use std::os::unix::fs::DirBuilderExt;
+    let repo = Repository::new();
+    let directory = repo.0.join("settings");
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&directory)
+        .unwrap();
+    let cli = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_kajo"))
+            .env("KAJO_DATA_DIR", &directory)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let add = [
+        "plugin",
+        "add",
+        "example.selection",
+        "Selected text",
+        "--selection",
+        "--",
+        "/bin/cat",
+    ];
+    let added = cli(&add);
+    assert!(
+        added.status.success(),
+        "{}",
+        String::from_utf8_lossy(&added.stderr)
+    );
+    assert!(
+        !cli(&add).status.success(),
+        "Registration silently overwrote a provider"
+    );
+    let providers = kajo::plugin::manifests(&directory, &repo.0.join("no-bundle")).unwrap();
+    let input = "literal $HOME and spaces\n";
+    let view = providers[0]
+        .invoke("run", None, json!(input), false, "text-provider-cli")
+        .unwrap();
+    assert_eq!(view.text, input);
+    let added = cli(&[
+        "plugin",
+        "add",
+        "example.status",
+        "Short Git status",
+        "--worktree",
+        "--",
+        "/usr/bin/git",
+        "status",
+        "--short",
+    ]);
+    assert!(added.status.success());
+    let providers = kajo::plugin::manifests(&directory, &repo.0.join("no-bundle")).unwrap();
+    let status = providers[1]
+        .invoke(
+            "run",
+            repo.0.to_str(),
+            Value::Null,
+            false,
+            "text-command-worktree",
+        )
+        .unwrap();
+    assert_eq!(status.text, repo.git(&["status", "--short"]));
+    assert!(cli(&["plugin", "remove", "example.selection"])
+        .status
+        .success());
+    let remaining = kajo::plugin::manifests(&directory, &repo.0.join("no-bundle")).unwrap();
+    assert_eq!(
+        remaining
+            .iter()
+            .map(|manifest| manifest.id.as_str())
+            .collect::<Vec<_>>(),
+        ["example.status"]
+    );
 }
 
 #[test]
