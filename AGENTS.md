@@ -2,7 +2,7 @@
 
 ## Project Structure
 
-Kajo is a native terminal and Git workbench for macOS and Linux. Start with
+Kajo is an open, pluggable terminal designed for agentic workflows. Start with
 `README.md` and read [`DESIGN.md`](DESIGN.md) before changing the interface,
 editorial assets, or documentation. Consult `docs/protocol.md`,
 `docs/terminal.md`, and `docs/git-plugin.md` before changing those contracts.

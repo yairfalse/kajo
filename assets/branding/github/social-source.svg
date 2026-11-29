@@ -15,8 +15,8 @@
   <path fill="#171717" d="M377 183h24v24h-24z"/>
   <g fill="#171717" font-family="IBM Plex Mono,Menlo,monospace">
     <text x="84" y="101" font-size="26" letter-spacing="2">False Systems</text>
-    <text x="84" y="437" font-size="29">Native terminal</text>
-    <text x="84" y="476" font-size="29">and Git workbench</text>
+    <text x="84" y="437" font-size="29">An open, pluggable terminal</text>
+    <text x="84" y="476" font-size="29">designed for agentic workflows.</text>
     <text x="84" y="557" font-size="24">Computing as craft.</text>
   </g>
   <path d="M84 124h574M84 510h574" stroke="#171717" stroke-width="2"/>

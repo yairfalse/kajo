@@ -1,7 +1,7 @@
 [Desktop Entry]
 Type=Application
 Name=Kajo
-Comment=Inspect Git commits, local paths, and JSON
+Comment=Open, pluggable terminal designed for agentic workflows
 Exec=kajo-desktop
 Icon=app.kajo.instrument
 Terminal=false

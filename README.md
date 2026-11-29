@@ -1,39 +1,34 @@
-![kajo — native terminal and Git workbench for macOS and Linux. The Speaking Machine above a red cursor block. Computing as craft.](assets/branding/github/readme-header.svg)
+![kajo — an open, pluggable terminal designed for agentic workflows. The Speaking Machine above a red cursor block. Computing as craft.](assets/branding/github/readme-header.svg)
 
 # Kajo
 
-Kajo is a native terminal and Git workbench for macOS and Linux. It opens
-straight into your shell. When something in that shell needs a closer look,
-you can inspect it in the app without copying it to another tool.
+Kajo is an open, pluggable terminal designed for agentic workflows.
+On macOS and Linux, it opens straight into your shell. Start an agent in the
+checkout you choose, see when its tab needs attention, and bring the tools
+you use into the command palette. An agent is optional; the shell works on
+its own.
 
 **Computing as craft.**
 
 [Install](#install) · [Quick start](#quick-start) · [Workflows](#workflows) ·
 [Architecture](#architecture) · [Build and contribute](#build-and-contribute)
 
-## A shell with an instrument panel
+## Bring your own tools
 
-Git already knows the history. Your shell already knows how to run the tools.
-Kajo lets those tools keep their jobs. It adds native views for commits,
-changes, paths, and structured output, and ties commands to the worktree
-you selected rather than guessing from what scrolled past.
+Run agents and Unix tools in the same checkout. Register a command in the
+palette, or send structured output from the shell to the inspector. Worktree
+commands use the checkout you select rather than guessing from terminal output.
 
+- **Agents.** Optionally start Codex or Claude Code through Toimija.
+  A hook can mark a tab for attention without taking focus.
+- **Plugins.** Register an external command as a palette action. It can
+  return text or a native structured view. Git uses the same plugin interface.
 - **Terminal.** Local shell tabs, live titles, text zoom, and literal
   scrollback search. The first tab works without a project or an agent.
 - **Worktrees.** Register local checkouts in Workshop and open a shell in the
   one you mean to use. Review a worktree's changes or browse its commit graph.
 - **Inspection.** Select a hash or relative path in a worktree tab, or publish
   a commit, path, or JSON from the CLI. The app renders a native view.
-- **Agents and tools.** Optionally start Codex or Claude Code through Toimija.
-  A hook can mark a tab for attention without taking focus. External commands
-  can add palette actions and return text or native structured views.
-
-## In use
-
-![Kajo on Linux showing a Git commit and the real diff from a local demo worktree.](assets/branding/screenshots/linux-commit-inspector.png)
-
-*Commit inspection in the GTK application. A local `kajo inspect commit`
-request opened the commit from a disposable Git worktree.*
 
 ## Install
 
@@ -58,9 +53,9 @@ and JSON inspection do not require it.
 1. **Open Kajo.** The first tab starts a local shell in your home directory.
 2. **Open the palette.** Press **⌘K** on macOS or **Ctrl+Shift+K** on Linux.
    Choose **Open Worktree Shell** for a checkout, or **Workshop** to register it.
-3. **Inspect a commit.** Run `git log --oneline`, select a hash in the
-   worktree tab and choose **Inspect Here**. Check the worktree in the
-   confirmation before proceeding.
+3. **Start an agent if you need one.** From a worktree tab, choose
+   **Start Agent**, verify the checkout and branch, then pick an installed
+   agent. Kajo uses Toimija to start it in that worktree.
 
 | In the terminal | macOS | Linux |
 | --- | --- | --- |
@@ -75,16 +70,25 @@ Find searches the active tab's in-memory scrollback. **Enter** and
 
 ## Workflows
 
-### Follow changes without leaving the checkout
+### Put an agent in the right worktree
 
-Use **Git: Review Worktree** to inspect staged, unstaged, conflicted, and
-untracked paths. Stage and unstage operate on one file after confirmation.
-Use **Git: History** to follow branch and merge lanes; Kajo does not fetch,
-commit, or push from the workbench.
+Choose **Start Agent** from a worktree tab, review the branch and worktree,
+and choose Codex or Claude Code. This requires Toimija and the selected agent
+on Kajo's `PATH`. **Agent Sessions** shows Toimija's reported state; agents
+started elsewhere cannot be attached to Kajo. A hook in a supported tab can
+call `kajo attention 'Review ready'`; **Next Attention** jumps to that tab
+only when you ask. The palette also exposes optional Ohjaa, Sykli, and Vessa
+views; missing tools are reported rather than installed.
 
-![Kajo's Git History panel showing four commits, two lanes, and a merge.](assets/branding/screenshots/linux-git-history.png)
+### Put a shell tool on the palette
 
-*Native history for the same demo repository, showing a real merge.*
+```sh
+kajo plugin add short-status "Short Git Status" --worktree -- /usr/bin/git status --short
+```
+
+Restart Kajo after adding or removing a plugin. Plain commands return text.
+Interactive providers can use the [JSON plugin contract](docs/git-plugin.md#public-plugin-contract)
+to provide tables, trees, graphs, inspections, and follow-up actions.
 
 ### Give structured output a native view
 
@@ -100,25 +104,25 @@ A successful publication replaces the inspector. Invalid requests leave the
 current view alone. The path inspector shows metadata; for a bounded UTF-8
 file preview use the palette's **Open File Reference** from a worktree tab.
 
-### Put a shell tool on the palette
+### Review a checkout with the Git plugin
 
-```sh
-kajo plugin add short-status "Short Git Status" --worktree -- /usr/bin/git status --short
-```
+Follow a checkout's branch and merge lanes with **Git: History**. Use
+**Git: Review Worktree** to inspect staged, unstaged, conflicted, and untracked
+paths. Stage and unstage operate on one file after confirmation. Kajo does not
+fetch, commit, or push from the workbench.
 
-Restart Kajo after adding or removing a plugin. Plain commands return text.
-Interactive providers can use the [JSON plugin contract](docs/git-plugin.md#public-plugin-contract)
-to provide tables, trees, graphs, inspections, and follow-up actions.
+To inspect a commit from a worktree tab, run `git log --oneline`, select a hash,
+and choose **Inspect Here**. Check the worktree in the confirmation before
+proceeding.
 
-### Put an agent in the right worktree
+![Kajo on Linux showing a Git commit and the real diff from a local demo worktree.](assets/branding/screenshots/linux-commit-inspector.png)
 
-Choose **Start Agent** from a worktree tab, review the branch and worktree,
-and choose Codex or Claude Code. This requires Toimija and the selected agent
-on Kajo's `PATH`. **Agent Sessions** shows Toimija's reported state; agents
-started elsewhere cannot be attached to Kajo. A hook in a supported tab can
-call `kajo attention 'Review ready'`; **Next Attention** jumps to that tab
-only when you ask. The palette also exposes optional Ohjaa, Sykli, and Vessa
-views; missing tools are reported rather than installed.
+*Commit inspection in the GTK application. A local `kajo inspect commit`
+request opened the commit from a disposable Git worktree.*
+
+![Kajo's Git History panel showing four commits, two lanes, and a merge.](assets/branding/screenshots/linux-git-history.png)
+
+*Native history for the same demo repository, showing a real merge.*
 
 ## Architecture
 
