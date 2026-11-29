@@ -451,11 +451,13 @@ mod linux {
             header.pack_end(&commands_button);
             let plugins = gtk::Button::with_label("Plugins");
             plugins.add_css_class("flat");
-            plugins.set_tooltip_text(Some("Browse and run plugin commands"));
+            plugins.set_sensitive(false);
+            plugins.set_tooltip_text(Some("Loading plugins…"));
             header.pack_start(&plugins);
             let graph = gtk::Button::with_label("Git Graph");
             graph.add_css_class("flat");
-            graph.set_tooltip_text(Some("Show commit history and branch lanes"));
+            graph.set_sensitive(false);
+            graph.set_tooltip_text(Some("Loading plugins…"));
             header.pack_start(&graph);
             window.set_titlebar(Some(&header));
             root.append(&status);
@@ -1523,6 +1525,7 @@ mod linux {
                 }
             }
         });
+        let (plugins_button, graph_button) = (controls[1].clone(), controls[2].clone());
         let (app, window, repo, deck, status) = (
             app.downgrade(),
             window.downgrade(),
@@ -1538,9 +1541,11 @@ mod linux {
                 )
             })
             .await;
-            let (Some(app), Some(window), Ok((providers, saved))) =
-                (app.upgrade(), window.upgrade(), result)
-            else {
+            let (Some(app), Some(window)) = (app.upgrade(), window.upgrade()) else {
+                return;
+            };
+            let Ok((providers, saved)) = result else {
+                status.set_text("Could not load plugins.");
                 return;
             };
             match providers {
@@ -1575,8 +1580,17 @@ mod linux {
                             );
                         }
                     }
+                    plugins_button.set_tooltip_text(Some("Browse and run plugin commands"));
+                    graph_button.set_tooltip_text(Some("Show commit history and branch lanes"));
+                    plugins_button.set_sensitive(true);
+                    graph_button.set_sensitive(true);
                 }
-                Err(error) => status.set_text(&format!("Plugins: {}", safe(&error.to_string()))),
+                Err(error) => {
+                    let message = format!("Plugins: {}", safe(&error.to_string()));
+                    plugins_button.set_tooltip_text(Some(&message));
+                    graph_button.set_tooltip_text(Some(&message));
+                    status.set_text(&message);
+                }
             }
             match saved {
                 Ok(saved) => {

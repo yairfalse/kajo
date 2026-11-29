@@ -28,10 +28,12 @@ fn open_desktop() -> Result<()> {
     } else {
         open.args(["-b", "app.kajo.instrument"]);
     }
-    if let Some(directory) = env::var_os("KAJO_DATA_DIR") {
+    if env::var_os("KAJO_DATA_DIR").is_some() {
+        let directory = Locations::resolve()?.runtime;
+        check_workshop_available(&directory)?;
         let mut setting = std::ffi::OsString::from("KAJO_DATA_DIR=");
         setting.push(directory);
-        open.arg("--env").arg(setting);
+        open.args(["-n", "--env"]).arg(setting);
     }
     if open.status()?.success() {
         return Ok(());
@@ -42,6 +44,34 @@ fn open_desktop() -> Result<()> {
             "Could not open Kajo. Put Kajo.app in ~/Applications or next to the kajo binary.".into()
         }
     }))
+}
+
+#[cfg(target_os = "macos")]
+fn check_workshop_available(directory: &std::path::Path) -> Result<()> {
+    use std::{
+        fs::{OpenOptions, TryLockError},
+        os::unix::fs::OpenOptionsExt,
+    };
+    let lock = match OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(directory.join("socket.lock"))
+    {
+        Ok(lock) => lock,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    if !lock.metadata()?.is_file() {
+        return Err(Error::new("Kajo's instance lock is not a regular file."));
+    }
+    match lock.try_lock() {
+        Ok(()) => Ok(()),
+        Err(TryLockError::WouldBlock) => Err(Error::new(format!(
+            "Kajo is already using {}. Switch to its window or choose another KAJO_DATA_DIR.",
+            directory.display()
+        ))),
+        Err(TryLockError::Error(error)) => Err(error.into()),
+    }
 }
 
 #[cfg(target_os = "linux")]
