@@ -1,6 +1,7 @@
 import AppKit
 import SwiftUI
 import SwiftTerm
+import os
 
 enum TerminalEnvironment {
     static func inherited() -> [String: String] {
@@ -42,6 +43,7 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProc
     @Published var finished = false
     @Published var pending: String?
     @Published var failure: String?
+    @Published private(set) var hasOutput = false
     private lazy var boundary = TerminalBoundary(terminal)
     private var started = false
 
@@ -51,8 +53,23 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProc
         self.worktree = worktree
         self.token = token
         super.init()
+        InstrumentStyle.apply(to: terminal)
         terminal.terminalDelegate = boundary
         terminal.processDelegate = self
+        let firstOutput = OSAllocatedUnfairLock(initialState: false)
+        terminal.setProcessOutputHandler { [weak self] in
+            let first = firstOutput.withLock { seen in
+                if seen { return false }
+                seen = true
+                return true
+            }
+            guard first else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.hasOutput = true
+                self.terminal.setProcessOutputHandler(nil)
+            }
+        }
         terminal.onMount = { [weak self] in
             guard let self, !self.started else { return }
             self.started = true

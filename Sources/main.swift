@@ -386,13 +386,38 @@ struct TerminalTab: View {
     var body: some View {
         HStack(spacing: 4) {
             Button(action: activate) {
-                Text("\(session.pending == nil ? "" : "● ")\(session.title)\(session.finished ? " (ended)" : "")")
-                    .fontWeight(selected ? .semibold : .regular)
+                HStack(spacing: 5) {
+                    Capsule().fill(Color(nsColor: session.pending != nil ? InstrumentStyle.attention :
+                        selected ? InstrumentStyle.cursor : InstrumentStyle.divider)).frame(width: 3, height: 12)
+                    Text("\(session.title)\(session.finished ? " (ended)" : "")")
+                        .fontWeight(selected ? .semibold : .regular).lineLimit(1)
+                }
             }
             .help(session.worktree ?? "Home shell")
             Button(action: close) { Image(systemName: "xmark") }
                 .accessibilityLabel("Close terminal")
-        }.buttonStyle(.borderless)
+        }.buttonStyle(.plain)
+            .foregroundStyle(Color(nsColor: selected ? InstrumentStyle.paper : InstrumentStyle.detail))
+    }
+}
+
+struct TerminalSignal: View {
+    @ObservedObject var session: TerminalSession
+
+    private var indicator: (label: String, color: NSColor) {
+        if session.failure != nil { return ("Failed", InstrumentStyle.attention) }
+        if session.pending != nil { return ("Attention", InstrumentStyle.attention) }
+        if session.finished { return ("Ended", InstrumentStyle.detail) }
+        if session.hasOutput { return ("Live", InstrumentStyle.live) }
+        return ("Waiting for output", InstrumentStyle.detail)
+    }
+
+    var body: some View {
+        HStack(spacing: 5) {
+            Circle().fill(Color(nsColor: indicator.color)).frame(width: 6, height: 6)
+                .accessibilityHidden(true)
+            Text(indicator.label).foregroundStyle(Color(nsColor: indicator.color))
+        }
     }
 }
 
@@ -425,7 +450,10 @@ struct KajoView: View {
         VStack(spacing: 0) {
             HSplitView {
                 if let active = deck.active {
-                    TerminalSurface(session: active).id(active.id).frame(minWidth: 300, minHeight: 220)
+                    TerminalSurface(session: active).id(active.id)
+                        .padding(.leading, 12).padding(.top, 10).padding(.bottom, 4)
+                        .frame(minWidth: 300, minHeight: 220)
+                        .background(Color(nsColor: InstrumentStyle.field))
                 } else {
                     Button("New Shell", action: model.terminal)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -433,8 +461,12 @@ struct KajoView: View {
                 if model.visible { WorkshopView(model: model).frame(idealWidth: 440) }
                 if model.resultVisible, let inspector = model.inspector { resultPane(inspector) }
             }
-            Divider()
-            HStack {
+            Rectangle().fill(Color(nsColor: InstrumentStyle.divider)).frame(height: 1)
+                .accessibilityHidden(true)
+            HStack(spacing: 12) {
+                Text("kajo").font(.system(size: 15, weight: .semibold)).tracking(-0.7)
+                    .foregroundStyle(Color(nsColor: InstrumentStyle.paper))
+                if let active = deck.active { TerminalSignal(session: active) }
                 if deck.sessions.count > 1 {
                     ScrollView(.horizontal) {
                         HStack(spacing: 10) {
@@ -445,13 +477,25 @@ struct KajoView: View {
                             }
                         }
                     }.fixedSize(horizontal: false, vertical: true)
+                } else if let active = deck.active {
+                    Text(active.title).lineLimit(1).foregroundStyle(Color(nsColor: InstrumentStyle.detail))
                 }
-                Text(deck.active?.failure ?? (!deck.status.isEmpty ? deck.status :
-                    (!model.status.isEmpty ? model.status : deck.active?.title ?? "Kajo")))
-                    .lineLimit(1).foregroundStyle(.secondary)
+                if let message = deck.active?.failure ?? (!deck.status.isEmpty ? deck.status :
+                    (!model.status.isEmpty ? model.status : nil)) {
+                    Text(message).lineLimit(1).help(message)
+                        .foregroundStyle(Color(nsColor: InstrumentStyle.detail))
+                }
                 Spacer(minLength: 8)
-                Button("⌘K Commands", action: model.showCommands).buttonStyle(.plain)
-            }.font(.caption).padding(.horizontal, 8).padding(.vertical, 5)
+                Button(action: model.showCommands) {
+                    HStack(spacing: 5) {
+                        Text("Commands")
+                        Text("⌘K").font(.system(size: 11, weight: .medium, design: .monospaced))
+                            .padding(.horizontal, 5).padding(.vertical, 2)
+                            .background(Color(nsColor: InstrumentStyle.field), in: RoundedRectangle(cornerRadius: 3))
+                    }.foregroundStyle(Color(nsColor: InstrumentStyle.cursor))
+                }.buttonStyle(.plain)
+            }.font(.system(size: 12)).padding(.horizontal, 12).frame(minHeight: 31)
+                .background(Color(nsColor: InstrumentStyle.rail))
         }.frame(minWidth: 650, minHeight: 320)
             .sheet(isPresented: $model.paletteVisible, onDismiss: {
                 if let action = model.palette.pending {
@@ -522,6 +566,9 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 580),
                               styleMask: [.titled, .closable, .resizable, .miniaturizable], backing: .buffered, defer: false)
         window.title = "Kajo"
+        window.appearance = NSAppearance(named: .darkAqua)
+        window.backgroundColor = InstrumentStyle.field
+        window.titlebarAppearsTransparent = true
         window.delegate = self
         do { try model.terminals.openShell(probe: probe) }
         catch { model.status = error.localizedDescription }
@@ -569,7 +616,8 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @MainActor
     private func runProbe(_ window: NSWindow) {
         Task { @MainActor in
-            guard let view = model.terminals.active?.terminal else { exit(1) }
+            guard let session = model.terminals.active else { exit(1) }
+            let view = session.terminal
             guard let command = NSEvent.keyEvent(with: .keyDown, location: .zero,
                                                 modifierFlags: .command, timestamp: 0,
                                                 windowNumber: window.windowNumber, context: nil,
@@ -593,8 +641,13 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             func buffer() -> String { String(decoding: view.getBufferAsData(), as: UTF8.self) }
             try? await Task.sleep(for: .milliseconds(400))
             view.send(txt: "[[ -t 0 && -t 1 && $PWD == /private/tmp ]] && print -r -- KAJO_${ZSH_NAME}_PTY_OK\r")
-            guard await waitFor({ buffer().contains("KAJO_zsh_PTY_OK") }) else {
-                fputs("FAIL: Kajo did not render interactive zsh output.\n", stderr)
+            guard await waitFor({ session.hasOutput && buffer().contains("KAJO_zsh_PTY_OK") }) else {
+                fputs("FAIL: Kajo did not report and render interactive zsh output.\n", stderr)
+                model.terminals.stopAll()
+                exit(1)
+            }
+            guard view.layer?.backgroundColor == InstrumentStyle.field.cgColor else {
+                fputs("FAIL: Kajo did not apply the terminal background.\n", stderr)
                 model.terminals.stopAll()
                 exit(1)
             }
@@ -609,7 +662,7 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let grid = view.terminalStateSnapshot().dimensions
             view.send(txt: "print -r -- GRID_$(stty size)_OK\r")
             let passed = await waitFor { buffer().contains("GRID_\(grid.rows) \(grid.cols)_OK") }
-            print(passed ? "PASS Kajo.app: ⌘K command dispatch; interactive zsh PTY resized from \(before) to \(grid.cols) columns."
+            print(passed ? "PASS Kajo.app: ⌘K command dispatch; live status and terminal color; interactive zsh PTY resized from \(before) to \(grid.cols) columns."
                          : "FAIL: app grid resized but the shell did not see it.")
             model.terminals.stopAll()
             exit(passed ? 0 : 1)
