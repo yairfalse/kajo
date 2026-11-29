@@ -4,6 +4,8 @@ Kajo opens into a local shell on macOS and Linux, with optional worktree, inspec
 
 The terminal uses Ghostty’s stock dark and ANSI colors. It uses JetBrains Mono when installed and falls back to the platform’s monospace font. Tabs only appear when you open a second terminal.
 
+Shells and terminal apps can set a live tab title. Use **⌘+/−/0** on Mac or **Ctrl++/−/0** on Linux to zoom or reset text in the active terminal.
+
 ## Install
 
 Use the package built for your operating system and CPU architecture. The packages include a standalone `kajo` CLI. Neither platform needs a compiler to run them. Git is required to register worktrees and inspect commits; path and JSON inspection do not require it.

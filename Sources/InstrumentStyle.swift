@@ -2,6 +2,7 @@ import AppKit
 import SwiftTerm
 
 enum InstrumentStyle {
+    static let fontSize: CGFloat = 13
     static let field = color(0x282C34)
     static let rail = color(0x323845)
     static let paper = color(0xFFFFFF)
@@ -24,9 +25,9 @@ enum InstrumentStyle {
 
     @MainActor
     static func apply(to terminal: LocalProcessTerminalView) {
-        terminal.font = NSFont(name: "JetBrainsMono-Regular", size: 13)
-            ?? NSFont(name: "Menlo-Regular", size: 13)
-            ?? NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
+        terminal.font = NSFont(name: "JetBrainsMono-Regular", size: fontSize)
+            ?? NSFont(name: "Menlo-Regular", size: fontSize)
+            ?? NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
         terminal.nativeBackgroundColor = field
         terminal.nativeForegroundColor = paper
         terminal.caretColor = cursor

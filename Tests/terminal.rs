@@ -98,7 +98,7 @@ fn start(fixture: &Path, home: &Path, data: &Path) -> (App, String) {
             "--pid",
             &pid,
             "--name",
-            "^Kajo$",
+            "^Kajo( — .*)?$",
         ]);
         if output.status.success() {
             String::from_utf8_lossy(&output.stdout)
@@ -219,10 +219,11 @@ fn real_keyboard_pty_vim_resize_and_worktree_switch() {
     assert_eq!(observed(&fixture.0, "home-cwd"), home.to_str().unwrap());
     send(r#"stty size > "$KAJO_TERMINAL_TEST_STATE/before""#);
     let before = observed(&fixture.0, "before");
-    keys(&["windowsize", &window, "1140", "680"]);
-    thread::sleep(Duration::from_millis(220));
-    send(r#"stty size > "$KAJO_TERMINAL_TEST_STATE/after""#);
-    let after = observed(&fixture.0, "after");
+    send(r#"print -n -- $'\e]2;Kajo live title\a'"#);
+    wait_for("shell title reaches the app window", || {
+        let output = xdo(&["getwindowname", &window]);
+        (String::from_utf8_lossy(&output.stdout).trim() == "Kajo — Kajo live title").then_some(())
+    });
     let cols = |grid: &str| {
         grid.split_whitespace()
             .nth(1)
@@ -230,6 +231,28 @@ fn real_keyboard_pty_vim_resize_and_worktree_switch() {
             .parse::<u32>()
             .unwrap()
     };
+    let rows = |grid: &str| {
+        grid.split_whitespace()
+            .next()
+            .unwrap()
+            .parse::<u32>()
+            .unwrap()
+    };
+    keys(&["key", "ctrl+equal"]);
+    send(r#"stty size > "$KAJO_TERMINAL_TEST_STATE/zoomed""#);
+    let zoomed = observed(&fixture.0, "zoomed");
+    assert!(
+        rows(&zoomed) < rows(&before) && cols(&zoomed) <= cols(&before),
+        "Zoom did not shrink the grid: {before} -> {zoomed}"
+    );
+    keys(&["key", "ctrl+0"]);
+    send(r#"stty size > "$KAJO_TERMINAL_TEST_STATE/reset""#);
+    assert_eq!(observed(&fixture.0, "reset"), before);
+    println!("PASS live shell title and keyboard zoom propagated to the real PTY grid");
+    keys(&["windowsize", &window, "1140", "680"]);
+    thread::sleep(Duration::from_millis(220));
+    send(r#"stty size > "$KAJO_TERMINAL_TEST_STATE/after""#);
+    let after = observed(&fixture.0, "after");
     assert!(
         cols(&after) > cols(&before),
         "PTY grid did not widen: {before} -> {after}"

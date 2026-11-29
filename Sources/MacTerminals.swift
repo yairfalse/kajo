@@ -44,6 +44,7 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProc
     @Published var pending: String?
     @Published var failure: String?
     @Published private(set) var hasOutput = false
+    @Published private(set) var programTitle: String?
     private lazy var boundary = TerminalBoundary(terminal)
     private var started = false
     private(set) var launchedAt: UInt64?
@@ -88,7 +89,19 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProc
     func stop() { if started && !finished { terminal.terminate() } }
 
     func sizeChanged(source: LocalProcessTerminalView, newCols: Int, newRows: Int) {}
-    func setTerminalTitle(source: LocalProcessTerminalView, title: String) {}
+    func setTerminalTitle(source: LocalProcessTerminalView, title: String) {
+        let raw = String.UnicodeScalarView(title.unicodeScalars.prefix(256).filter {
+            !CharacterSet.controlCharacters.contains($0) && !CharacterSet.newlines.contains($0)
+        })
+        let cleaned = String(String(raw).trimmingCharacters(in: .whitespaces).prefix(80))
+        let next = cleaned.isEmpty ? nil : cleaned
+        if programTitle != next { programTitle = next }
+    }
+
+    var displayTitle: String {
+        guard let programTitle else { return worktree == nil ? "Shell" : title }
+        return token == nil ? programTitle : "\(title) — \(programTitle)"
+    }
     func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) {}
     func processTerminated(source: TerminalView, exitCode: Int32?) { finished = true }
     func processFailedToStart(source: TerminalView, error: LocalProcessError) {
@@ -166,6 +179,15 @@ final class TerminalDeck: ObservableObject {
     }
 
     func focus() { if let view = active?.terminal { view.window?.makeFirstResponder(view) } }
+
+    func zoom(_ step: Int?) {
+        guard let terminal = active?.terminal else { return }
+        let font = terminal.font
+        let size = step.map { min(max(font.pointSize + CGFloat($0), 8), 32) } ?? InstrumentStyle.fontSize
+        guard size != font.pointSize,
+              let resized = NSFont(descriptor: font.fontDescriptor, size: size) else { return }
+        terminal.font = resized
+    }
 
     func note(_ signal: AttentionSignal) throws {
         guard let session = sessions.first(where: { $0.token == signal.token }) else {

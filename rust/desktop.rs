@@ -391,7 +391,24 @@ mod linux {
         status.set_visible(false);
         status.connect_label_notify(|label| label.set_visible(!label.label().is_empty()));
         let (deck, panel, inspect_here, agent, review, next_attention, commands_button) = {
-            let deck = Deck::new();
+            let heading = gtk::Label::new(None);
+            heading.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            heading.set_max_width_chars(52);
+            heading.connect_label_notify({
+                let window = window.downgrade();
+                move |label| {
+                    if let Some(window) = window.upgrade() {
+                        let heading = label.text();
+                        let title = if heading.is_empty() {
+                            "Kajo".into()
+                        } else {
+                            format!("Kajo — {heading}")
+                        };
+                        window.set_title(Some(&title));
+                    }
+                }
+            });
+            let deck = Deck::new(&heading);
             let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
             let inspect_here = gtk::Button::with_label("Inspect Here");
             let agent = gtk::Button::with_label("Start Agent");
@@ -408,7 +425,7 @@ mod linux {
             root.append(&panel);
             let header = gtk::HeaderBar::new();
             header.add_css_class("kajo-header");
-            header.set_title_widget(Some(&gtk::Label::new(None)));
+            header.set_title_widget(Some(&heading));
             let commands_button = gtk::Button::from_icon_name("system-run-symbolic");
             commands_button.add_css_class("flat");
             commands_button.set_tooltip_text(Some("Commands (Ctrl+Shift+K)"));
@@ -908,6 +925,34 @@ mod linux {
                 title,
                 "Switch live terminal tabs",
                 move || deck.cycle(forward),
+            ));
+        }
+        for (name, title, shortcuts, step) in [
+            (
+                "increase-text",
+                "Increase Text Size",
+                &["<Control>plus", "<Control>equal"][..],
+                Some(1),
+            ),
+            (
+                "decrease-text",
+                "Decrease Text Size",
+                &["<Control>minus"][..],
+                Some(-1),
+            ),
+            ("reset-text", "Reset Text Size", &["<Control>0"][..], None),
+        ] {
+            let action = gio::SimpleAction::new(name, None);
+            action.connect_activate({
+                let deck = deck.clone();
+                move |_, _| deck.zoom(step)
+            });
+            window.add_action(&action);
+            app.set_accels_for_action(&format!("win.{name}"), shortcuts);
+            entries.push(palette::Entry::new(
+                title,
+                "Change text size in the active terminal",
+                move || action.activate(None),
             ));
         }
         entries.push(palette::Entry::new(

@@ -450,12 +450,12 @@ struct TerminalTab: View {
                         Circle().fill(Color(nsColor: InstrumentStyle.attention)).frame(width: 6, height: 6)
                             .accessibilityHidden(true)
                     }
-                    Text("\(session.title)\(session.finished ? " (ended)" : "")")
+                    Text("\(session.displayTitle)\(session.finished ? " (ended)" : "")")
                         .fontWeight(selected ? .semibold : .regular).lineLimit(1)
                 }.padding(.leading, 10).padding(.trailing, 5).frame(height: 28)
                     .contentShape(Rectangle())
             }
-            .help(session.worktree ?? "Home shell")
+            .help(session.worktree.map { "\(session.displayTitle)\n\($0)" } ?? session.displayTitle)
             .accessibilityAddTraits(selected ? .isSelected : [])
             .accessibilityValue(session.pending == nil ? "" : "Needs attention")
             Button(action: close) {
@@ -467,7 +467,13 @@ struct TerminalTab: View {
             .foregroundStyle(Color(nsColor: selected ? InstrumentStyle.paper : InstrumentStyle.detail))
             .background(selected ? Color(nsColor: InstrumentStyle.rail) : .clear,
                         in: RoundedRectangle(cornerRadius: 6))
+            .frame(maxWidth: 260)
     }
+}
+
+private struct SingleTerminalTitle: View {
+    @ObservedObject var session: TerminalSession
+    var body: some View { Text(session.displayTitle) }
 }
 
 private struct TitlebarDragRegion: NSViewRepresentable {
@@ -507,6 +513,9 @@ struct KajoView: View {
     private var commands: [KajoCommand] {
         [
             .init(title: "New Shell", detail: "Open another terminal · ⌘T", action: model.terminal),
+            .init(title: "Increase Text Size", detail: "Active terminal · ⌘+", action: { deck.zoom(1) }),
+            .init(title: "Decrease Text Size", detail: "Active terminal · ⌘−", action: { deck.zoom(-1) }),
+            .init(title: "Reset Text Size", detail: "Active terminal · ⌘0", action: { deck.zoom(nil) }),
             .init(title: "Open Worktree Shell", detail: "Choose a Git worktree", action: model.openWorktreeShell),
             .init(title: "Start Agent", detail: "Codex or Claude Code via Toimija", action: model.startAgent),
             .init(title: "Next Attention", detail: "Jump to a marked agent", action: deck.nextAttention),
@@ -587,10 +596,12 @@ struct KajoView: View {
             } else {
                 ZStack(alignment: .leading) {
                     TitlebarDragRegion()
-                    Text(deck.active?.worktree == nil ? "Shell" : deck.active?.title ?? "Shell")
-                        .lineLimit(1).font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(Color(nsColor: InstrumentStyle.detail))
-                        .padding(.trailing, 10).allowsHitTesting(false)
+                    if let active = deck.active {
+                        SingleTerminalTitle(session: active)
+                            .lineLimit(1).font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(Color(nsColor: InstrumentStyle.detail))
+                            .padding(.trailing, 10).allowsHitTesting(false)
+                    }
                 }
             }
         }.frame(height: 36)
@@ -711,6 +722,9 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc func review() { model.review() }
     @objc func nextPane() { model.terminals.cycle(1) }
     @objc func previousPane() { model.terminals.cycle(-1) }
+    @objc func increaseText() { model.terminals.zoom(1) }
+    @objc func decreaseText() { model.terminals.zoom(-1) }
+    @objc func resetText() { model.terminals.zoom(nil) }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool { confirmClose() }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -778,6 +792,21 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 model.terminals.stopAll()
                 exit(1)
             }
+            view.send(txt: "print -n -- $'\\e]2;Kajo live title\\a'\r")
+            guard await waitFor({ session.displayTitle == "Kajo live title" }) else {
+                fputs("FAIL: The shell's title did not reach the tab.\n", stderr)
+                model.terminals.stopAll()
+                exit(1)
+            }
+            let normalColumns = view.terminalStateSnapshot().dimensions.cols
+            guard pressCommand("=", code: 24),
+                  await waitFor({ view.terminalStateSnapshot().dimensions.cols < normalColumns }),
+                  pressCommand("0", code: 29),
+                  await waitFor({ view.terminalStateSnapshot().dimensions.cols == normalColumns }) else {
+                fputs("FAIL: Terminal zoom did not resize and reset the grid.\n", stderr)
+                model.terminals.stopAll()
+                exit(1)
+            }
             let before = view.terminalStateSnapshot().dimensions.cols
             let size = window.contentView?.bounds.size ?? .zero
             window.setContentSize(NSSize(width: size.width + 180, height: size.height))
@@ -819,7 +848,7 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     exit(1)
                 }
             }
-            print("PASS Kajo.app: graphite terminal under native window controls; ⌘K; ⌘T, ⌘1, ⌘9 and ⌘W with shell focus; zsh PTY resized from \(before) to \(grid.cols) columns.")
+            print("PASS Kajo.app: live shell title, zoom and reset, native window controls; ⌘K, ⌘T, ⌘1, ⌘9 and ⌘W; zsh PTY resized from \(before) to \(grid.cols) columns.")
             model.terminals.stopAll()
             exit(0)
         }
@@ -920,6 +949,23 @@ func runKajo() {
     }
     terminalMenu.submenu?.addItem(tabs)
     menu.addItem(terminalMenu)
+    let viewMenu = NSMenuItem()
+    viewMenu.submenu = NSMenu(title: "View")
+    for (title, action, key) in [
+        ("Increase Text Size", #selector(KajoApp.increaseText), "+"),
+        ("Increase Text Size", #selector(KajoApp.increaseText), "="),
+        ("Decrease Text Size", #selector(KajoApp.decreaseText), "-"),
+        ("Reset Text Size", #selector(KajoApp.resetText), "0")
+    ] {
+        let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
+        item.target = delegate
+        if key == "=" {
+            item.isHidden = true
+            item.allowsKeyEquivalentWhenHidden = true
+        }
+        viewMenu.submenu?.addItem(item)
+    }
+    menu.addItem(viewMenu)
     app.mainMenu = menu
     app.delegate = delegate
     app.run()

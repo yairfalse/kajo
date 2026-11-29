@@ -10,7 +10,7 @@ final class TerminalBoundary: TerminalViewDelegate {
         terminal?.sizeChanged(source: source, newCols: newCols, newRows: newRows)
     }
     func send(source: TerminalView, data: ArraySlice<UInt8>) { terminal?.send(source: source, data: data) }
-    func setTerminalTitle(source: TerminalView, title: String) {}
+    func setTerminalTitle(source: TerminalView, title: String) { terminal?.setTerminalTitle(source: source, title: title) }
     func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) {}
     func scrolled(source: TerminalView, position: Double) {}
     func requestOpenLink(source: TerminalView, request: TerminalLinkRequest) {}

@@ -13,6 +13,14 @@ use vte::prelude::*;
 
 const MAX_PANES: u32 = 12;
 const SCROLLBACK_LINES: i64 = 10_000;
+const FONT_SIZE: f64 = 12.0;
+
+fn program_title(title: &str) -> String {
+    title.chars().take(256).filter(|ch| {
+        !ch.is_control()
+            && !matches!(ch, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    }).collect::<String>().trim().chars().take(80).collect()
+}
 
 fn style_terminal(terminal: &vte::Terminal) {
     fn color(rgb: u32) -> gdk::RGBA {
@@ -32,9 +40,9 @@ fn style_terminal(terminal: &vte::Terminal) {
     terminal.set_color_cursor_foreground(Some(&background));
     terminal.set_color_highlight(Some(&color(0x4A5D78)));
     terminal.set_color_highlight_foreground(Some(&foreground));
-    terminal.set_font(Some(&gtk::pango::FontDescription::from_string(
-        "JetBrains Mono, monospace 12",
-    )));
+    terminal.set_font(Some(&gtk::pango::FontDescription::from_string(&format!(
+        "JetBrains Mono, monospace {FONT_SIZE}"
+    ))));
     terminal.set_cursor_shape(vte::CursorShape::Block);
     terminal.add_css_class("kajo-screen");
 }
@@ -42,6 +50,7 @@ fn style_terminal(terminal: &vte::Terminal) {
 #[derive(Clone)]
 pub struct Deck {
     pub widget: gtk::Notebook,
+    heading: gtk::Label,
     worktrees: Rc<RefCell<Vec<(vte::Terminal, String)>>>,
     attention: Rc<RefCell<AttentionTabs>>,
 }
@@ -54,7 +63,7 @@ struct AttentionTabs {
 
 struct AttentionTab {
     widget: glib::WeakRef<vte::Terminal>,
-    label: glib::WeakRef<gtk::Label>,
+    mark: glib::WeakRef<gtk::Label>,
     token: String,
     launcher: Rc<Cell<Option<(i32, u64)>>>,
     pending: Option<(u64, String)>,
@@ -67,14 +76,24 @@ pub struct SelectedCommit {
 }
 
 impl Deck {
-    pub fn new() -> Self {
+    pub fn new(heading: &gtk::Label) -> Self {
         let widget = gtk::Notebook::new();
         widget.set_vexpand(true);
         widget.set_scrollable(true);
         widget.set_show_border(false);
         widget.set_show_tabs(false);
         widget.add_css_class("kajo-tabs");
-        widget.connect_switch_page(|_, page, _| {
+        let header = heading.downgrade();
+        widget.connect_switch_page(move |notebook, page, _| {
+            if let Some(header) = header.upgrade() {
+                let title = notebook
+                    .tab_label(page)
+                    .and_then(|tab| tab.first_child())
+                    .and_downcast::<gtk::Label>()
+                    .map(|label| label.text())
+                    .unwrap_or_default();
+                header.set_text(&title);
+            }
             let page = page.downgrade();
             glib::idle_add_local_once(move || {
                 if let Some(page) = page.upgrade().filter(|page| page.is_mapped()) {
@@ -84,6 +103,7 @@ impl Deck {
         });
         Self {
             widget,
+            heading: heading.clone(),
             worktrees: Rc::default(),
             attention: Rc::default(),
         }
@@ -143,7 +163,8 @@ impl Deck {
             .unwrap_or(&cwd);
         let title = match title_prefix {
             Some(prefix) => format!("{prefix} · {title}"),
-            None => title.to_owned(),
+            None if path.is_some() => title.to_owned(),
+            None => "Shell".into(),
         };
         let terminal = vte::Terminal::new();
         style_terminal(&terminal);
@@ -177,12 +198,16 @@ impl Deck {
         terminal.add_controller(keys);
 
         let label = gtk::Label::new(Some(&title));
+        label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        label.set_max_width_chars(30);
+        let mark = gtk::Label::new(Some("●"));
+        mark.set_visible(false);
         let token = title_prefix.map(|_| issue_attention_token()).transpose()?;
         let launcher = Rc::new(Cell::new(None));
         if let Some(token) = &token {
             self.attention.borrow_mut().tabs.push(AttentionTab {
                 widget: terminal.downgrade(),
-                label: label.downgrade(),
+                mark: mark.downgrade(),
                 token: token.clone(),
                 launcher: launcher.clone(),
                 pending: None,
@@ -191,6 +216,7 @@ impl Deck {
         let tab = gtk::Box::new(gtk::Orientation::Horizontal, 5);
         tab.set_tooltip_text(Some(&cwd));
         tab.append(&label);
+        tab.append(&mark);
         let close = gtk::Button::from_icon_name("window-close-symbolic");
         close.set_tooltip_text(Some("Close terminal"));
         close.add_css_class("flat");
@@ -202,26 +228,62 @@ impl Deck {
         }
         let page = self.widget.append_page(&terminal, Some(&tab));
         self.widget.set_show_tabs(self.widget.n_pages() > 1);
+        self.heading.set_visible(self.widget.n_pages() < 2);
         self.widget.set_current_page(Some(page));
+        self.heading.set_text(&title);
         gtk::prelude::GtkWindowExt::set_focus(window, Some(&terminal));
         terminal.grab_focus();
         let in_progress = Rc::new(std::cell::Cell::new(true));
+        label.connect_label_notify({
+            let (notebook, terminal, heading) = (
+                self.widget.downgrade(),
+                terminal.downgrade(),
+                self.heading.downgrade(),
+            );
+            move |label| {
+                if let (Some(notebook), Some(terminal), Some(heading)) =
+                    (notebook.upgrade(), terminal.upgrade(), heading.upgrade())
+                {
+                    if notebook.page_num(&terminal) == notebook.current_page() {
+                        heading.set_text(&label.text());
+                    }
+                }
+            }
+        });
+        terminal.connect_window_title_changed({
+            let (label, tab, in_progress) =
+                (label.downgrade(), tab.downgrade(), in_progress.clone());
+            let (base, cwd, agent) = (title.clone(), cwd.clone(), title_prefix.is_some());
+            move |terminal| {
+                if !in_progress.get() {
+                    return;
+                }
+                let Some((label, tab)) = label.upgrade().zip(tab.upgrade()) else {
+                    return;
+                };
+                let reported = terminal
+                    .window_title()
+                    .map(|text| program_title(&text))
+                    .unwrap_or_default();
+                let text = match (reported.is_empty(), agent) {
+                    (true, _) => base.clone(),
+                    (false, true) => format!("{base} — {reported}"),
+                    (false, false) => reported,
+                };
+                label.set_text(&text);
+                tab.set_tooltip_text(Some(&format!("{text}\n{cwd}")));
+            }
+        });
         terminal.connect_child_exited({
             let in_progress = in_progress.clone();
             let launcher = launcher.clone();
             let label = label.downgrade();
-            let title = title.clone();
             move |terminal, _| {
                 in_progress.set(false);
                 launcher.set(None);
                 terminal.set_input_enabled(false);
                 if let Some(label) = label.upgrade() {
-                    let mark = if label.text().starts_with("● ") {
-                        "● "
-                    } else {
-                        ""
-                    };
-                    label.set_text(&format!("{mark}{title} (ended)"));
+                    label.set_text(&format!("{} (ended)", label.text()));
                 }
             }
         });
@@ -231,6 +293,7 @@ impl Deck {
             let worktrees = self.worktrees.clone();
             let attention = self.attention.clone();
             let terminal = terminal.downgrade();
+            let heading = self.heading.downgrade();
             let window = window.downgrade();
             let in_progress = in_progress.clone();
             move |button| {
@@ -242,6 +305,7 @@ impl Deck {
                 let live = in_progress.get();
                 let worktrees = worktrees.clone();
                 let attention = attention.clone();
+                let heading = heading.clone();
                 let button = button.clone();
                 button.set_sensitive(false);
                 glib::spawn_future_local(async move {
@@ -270,6 +334,12 @@ impl Deck {
                         if let Some(page) = notebook.page_num(&terminal) {
                             notebook.remove_page(Some(page));
                             notebook.set_show_tabs(notebook.n_pages() > 1);
+                            if let Some(heading) = heading.upgrade() {
+                                heading.set_visible(notebook.n_pages() < 2);
+                                if notebook.n_pages() == 0 {
+                                    heading.set_text("");
+                                }
+                            }
                         }
                     } else {
                         button.set_sensitive(true);
@@ -359,6 +429,16 @@ impl Deck {
         }
     }
 
+    pub fn zoom(&self, step: Option<i32>) {
+        if let Some(terminal) = self.active() {
+            let scale = step.map_or(1.0, |step| {
+                (((terminal.font_scale() * FONT_SIZE).round() + f64::from(step)).clamp(8.0, 32.0))
+                    / FONT_SIZE
+            });
+            terminal.set_font_scale(scale);
+        }
+    }
+
     pub fn note_attention(&self, signal: AttentionSignal) -> Result<()> {
         let mut attention = self.attention.borrow_mut();
         attention.sequence = attention.sequence.wrapping_add(1);
@@ -368,8 +448,8 @@ impl Deck {
             .iter_mut()
             .find(|tab| signal.matches(&tab.token))
             .ok_or_else(|| Error::new("No open Kajo agent tab matches this attention token."))?;
-        let label = tab
-            .label
+        let mark = tab
+            .mark
             .upgrade()
             .ok_or_else(|| Error::new("That agent tab has closed."))?;
         let seen = tab
@@ -378,9 +458,7 @@ impl Deck {
             .map(|(order, _)| *order)
             .unwrap_or(sequence);
         tab.pending = Some((seen, signal.reason));
-        if !label.text().starts_with("● ") {
-            label.set_text(&format!("● {}", label.text()));
-        }
+        mark.set_visible(true);
         Ok(())
     }
 
@@ -393,9 +471,8 @@ impl Deck {
                 .filter(|tab| tab.pending.is_some() && tab.widget.upgrade().is_some())
                 .min_by_key(|tab| tab.pending.as_ref().map(|(order, _)| *order))?;
             let (_, reason) = tab.pending.take()?;
-            if let Some(label) = tab.label.upgrade() {
-                let text = label.text();
-                label.set_text(text.trim_start_matches("● "));
+            if let Some(mark) = tab.mark.upgrade() {
+                mark.set_visible(false);
             }
             (tab.widget.upgrade()?, reason)
         };
