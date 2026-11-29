@@ -106,10 +106,14 @@ file preview use the palette's **Open File Reference** from a worktree tab.
 
 ### Review a checkout with the Git plugin
 
-Follow a checkout's branch and merge lanes with **Git: History**. Use
-**Git: Review Worktree** to inspect staged, unstaged, conflicted, and untracked
-paths. Stage and unstage operate on one file after confirmation. Kajo does not
-fetch, commit, or push from the workbench.
+Open the command palette (**⌘K** on Mac, **Ctrl+Shift+K** on Linux) and type
+`Git`. Choose **Git: History** to see commits and branch lanes, or
+**Git: Review Worktree** to see staged, unstaged, conflicted, and untracked
+paths. From a home shell with no checkout selected, Kajo asks which folder
+to use. The results open beside the terminal.
+
+Stage and unstage operate on one file after confirmation. Kajo does not fetch,
+commit, or push from the workbench.
 
 To inspect a commit from a worktree tab, run `git log --oneline`, select a hash,
 and choose **Inspect Here**. Check the worktree in the confirmation before

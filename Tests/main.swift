@@ -194,6 +194,13 @@ func verifyDesktop(appExecutable: URL, cliExecutable: URL, in dir: URL) throws {
         process.waitUntilExit()
     }
 
+    environment["KAJO_GIT_PROBE_ROOT"] = dir.path
+    let gitProbe = try launch(appExecutable, ["--git-review-probe"])
+    environment.removeValue(forKey: "KAJO_GIT_PROBE_ROOT")
+    defer { stop(gitProbe) }
+    try require(wait(upTo: 25, for: { !gitProbe.isRunning }), "Git review probe timed out")
+    try require(gitProbe.terminationReason == .exit && gitProbe.terminationStatus == 0, "Git review probe failed")
+
     let app = try launch(appExecutable, [])
     defer { stop(app) }
     let socket = dir.appendingPathComponent("socket").path
