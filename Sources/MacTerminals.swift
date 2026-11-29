@@ -23,6 +23,41 @@ enum TerminalEnvironment {
 final class MountedTerminal: LocalProcessTerminalView {
     var onMount: (() -> Void)?
 
+    func enableFastRenderer() {
+        guard ProcessInfo.processInfo.environment["KAJO_RENDERER"] != "cpu" else { return }
+        do { try setUseMetal(true) }
+        catch { Logger(subsystem: "app.kajo.instrument", category: "terminal").info("Metal unavailable; using Core Graphics") }
+    }
+
+    @MainActor
+    func measureEcho() async throws -> [Double] {
+        struct Measurement { var start: UInt64?; var parsed = false; var milliseconds: Double? }
+        let sample = OSAllocatedUnfairLock(initialState: Measurement())
+        setCursorStyle(.steadyBlock)
+        setProcessOutputHandler { sample.withLock { $0.parsed = $0.start != nil } }
+        TerminalView.onFramePresented = {
+            let now = DispatchTime.now().uptimeNanoseconds
+            sample.withLock { state in
+                guard let start = state.start, state.parsed, state.milliseconds == nil, now >= start else { return }
+                state.milliseconds = Double(now - start) / 1_000_000
+            }
+        }
+        defer { TerminalView.onFramePresented = nil; setProcessOutputHandler(nil) }
+        var measurements: [Double] = []
+        for _ in 0..<20 {
+            try await Task.sleep(for: .milliseconds(240))
+            sample.withLock { $0 = Measurement(start: DispatchTime.now().uptimeNanoseconds) }
+            send(txt: "x")
+            let deadline = ContinuousClock.now.advanced(by: .seconds(1))
+            while sample.withLock({ $0.milliseconds == nil }) && ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(2))
+            }
+            guard let elapsed = sample.withLock({ $0.milliseconds }) else { throw KajoError("No rendered frame after PTY echo.") }
+            measurements.append(elapsed)
+        }
+        return measurements.sorted()
+    }
+
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         guard window != nil else { return }
@@ -75,6 +110,7 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProc
         terminal.onMount = { [weak self] in
             guard let self, !self.started else { return }
             self.started = true
+            self.terminal.enableFastRenderer()
             self.launchedAt = UInt64(Date().timeIntervalSince1970)
             var environment = TerminalEnvironment.inherited()
             environment["TERM"] = "xterm-256color"

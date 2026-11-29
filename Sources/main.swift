@@ -694,6 +694,7 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var window: NSWindow?
     private let model = Workshop()
     private let probe = CommandLine.arguments.dropFirst() == ["--terminal-probe"]
+    private let typingProbe = CommandLine.arguments.dropFirst() == ["--typing-probe"]
     private var shortcutMonitor: Any?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -706,7 +707,7 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         window.titlebarAppearsTransparent = true
         window.titleVisibility = .hidden
         window.delegate = self
-        do { try model.terminals.openShell(probe: probe) }
+        do { try model.terminals.openShell(probe: probe || typingProbe) }
         catch { model.status = error.localizedDescription }
         window.contentView = NSHostingView(rootView: KajoView(model: model, deck: model.terminals))
         window.center()
@@ -721,7 +722,9 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             if !event.isARepeat { command.action() }
             return nil
         }
-        if probe {
+        if typingProbe {
+            runTypingProbe()
+        } else if probe {
             runProbe(window)
         } else {
             model.start()
@@ -777,6 +780,25 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+
+    @MainActor
+    private func runTypingProbe() {
+        Task { @MainActor in
+            guard let session = model.terminals.active else { exit(1) }
+            let deadline = ContinuousClock.now.advanced(by: .seconds(4))
+            while !session.hasOutput && ContinuousClock.now < deadline { try? await Task.sleep(for: .milliseconds(20)) }
+            var status: Int32 = 0
+            do {
+                guard session.hasOutput else { throw KajoError("The probe shell did not start.") }
+                let times = try await session.terminal.measureEcho()
+                print(String(format: "PTY input to rendered echo (%@): %d samples, median %.2f ms, max %.2f ms",
+                             session.terminal.isUsingMetalRenderer ? "Metal" : "Core Graphics", times.count,
+                             times[times.count / 2], times.last ?? 0))
+            } catch { fputs("FAIL: \(error.localizedDescription)\n", stderr); status = 1 }
+            model.terminals.stopAll()
+            exit(status)
+        }
+    }
 
     @MainActor
     private func runProbe(_ window: NSWindow) {
@@ -947,7 +969,8 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
 @MainActor
 func runKajo() {
     let app = NSApplication.shared
-    _ = app.setActivationPolicy(CommandLine.arguments.dropFirst() == ["--terminal-probe"] ? .accessory : .regular)
+    let probe = CommandLine.arguments.count == 2 && ["--terminal-probe", "--typing-probe"].contains(CommandLine.arguments[1])
+    _ = app.setActivationPolicy(probe ? .accessory : .regular)
     let menu = NSMenu()
     let application = NSMenuItem()
     application.submenu = NSMenu()
