@@ -153,6 +153,10 @@ pub fn manifests(directory: &Path, bundled: &Path) -> Result<Vec<Manifest>> {
     Ok(config.plugins)
 }
 
+pub fn registered_plugins(directory: &Path) -> Result<Vec<Manifest>> {
+    Ok(load_config(directory)?.plugins)
+}
+
 fn load_config(directory: &Path) -> Result<Config> {
     let path = directory.join("plugins.json");
     let config: Config = match File::open(path) {

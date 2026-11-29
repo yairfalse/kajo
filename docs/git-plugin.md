@@ -88,6 +88,7 @@ To define a simple plugin, register an ordinary program and argument list:
 
 ```sh
 kajo plugin add short-status "Short Git Status" --worktree -- /usr/bin/git status --short
+kajo plugin list
 kajo plugin remove short-status
 ```
 
@@ -98,6 +99,10 @@ flag, the command has no selected input or checkout. Use `--confirm` if the
 command should prompt before running. A simple plugin renders stdout as plain
 UTF-8; a nonzero exit and stderr are shown as an error. Pass an absolute
 executable and separate arguments. No shell expands those arguments.
+
+`kajo plugin list` reads the user manifest without running any plugin. It
+prints IDs and labels for user registrations, including JSON providers, but
+does not report bundled Git or which configuration the running app has loaded.
 
 ```json
 {

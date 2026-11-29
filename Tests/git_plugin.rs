@@ -249,6 +249,19 @@ fn cli_registers_ordinary_commands_without_a_json_adapter() {
             .output()
             .unwrap()
     };
+    let list = || {
+        let result = cli(&["plugin", "list"]);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        String::from_utf8(result.stdout).unwrap()
+    };
+    let config = directory.join("plugins.json");
+    assert_eq!(list(), "No user plugins registered.\n");
+    assert!(!config.exists(), "listing should not write configuration");
+
     let add = [
         "plugin",
         "add",
@@ -286,6 +299,12 @@ fn cli_registers_ordinary_commands_without_a_json_adapter() {
         "--short",
     ]);
     assert!(added.status.success());
+    let before_list = fs::read(&config).unwrap();
+    assert_eq!(
+        list(),
+        "example.selection\tSelected text\nexample.status\tShort Git status\n"
+    );
+    assert_eq!(fs::read(&config).unwrap(), before_list);
     let providers = kajo::plugin::manifests(&directory, &repo.0.join("no-bundle")).unwrap();
     let status = providers[1]
         .invoke(
@@ -300,6 +319,7 @@ fn cli_registers_ordinary_commands_without_a_json_adapter() {
     assert!(cli(&["plugin", "remove", "example.selection"])
         .status
         .success());
+    assert_eq!(list(), "example.status\tShort Git status\n");
     let remaining = kajo::plugin::manifests(&directory, &repo.0.join("no-bundle")).unwrap();
     assert_eq!(
         remaining
@@ -308,6 +328,10 @@ fn cli_registers_ordinary_commands_without_a_json_adapter() {
             .collect::<Vec<_>>(),
         ["example.status"]
     );
+    fs::write(&config, "{").unwrap();
+    let invalid = cli(&["plugin", "list"]);
+    assert!(!invalid.status.success());
+    assert!(invalid.stdout.is_empty());
 }
 
 #[test]

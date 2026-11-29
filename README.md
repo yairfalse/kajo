@@ -84,9 +84,11 @@ views; missing tools are reported rather than installed.
 
 ```sh
 kajo plugin add short-status "Short Git Status" --worktree -- /usr/bin/git status --short
+kajo plugin list
 ```
 
-Restart Kajo after adding or removing a plugin. Plain commands return text.
+The list shows user plugin IDs and labels, not bundled Git. Restart Kajo
+after adding or removing a plugin. Plain commands return text.
 Interactive providers can use the [JSON plugin contract](docs/git-plugin.md#public-plugin-contract)
 to provide tables, trees, graphs, inspections, and follow-up actions.
 
