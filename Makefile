@@ -48,7 +48,7 @@ test-desktop: build
 	cargo test --locked --release --features linux-desktop --test desktop
 
 test-terminal: build
-	cargo test --locked --release --features linux-desktop --test terminal
+	cargo test --locked --release --features linux-desktop --bin kajo-desktop --test terminal
 else
 build: $(APP_EXECUTABLE) $(CLI)
 

@@ -249,6 +249,16 @@ fn real_keyboard_pty_vim_resize_and_worktree_switch() {
     send(r#"stty size > "$KAJO_TERMINAL_TEST_STATE/reset""#);
     assert_eq!(observed(&fixture.0, "reset"), before);
     println!("PASS live shell title and keyboard zoom propagated to the real PTY grid");
+    keys(&["key", "ctrl+shift+f"]);
+    send(r#"print -r escaped > "$KAJO_TERMINAL_TEST_STATE/find-escaped""#);
+    keys(&["key", "Escape"]);
+    send(r#"stty size > "$KAJO_TERMINAL_TEST_STATE/find-closed""#);
+    assert_eq!(observed(&fixture.0, "find-closed"), before);
+    assert!(
+        !fixture.0.join("find-escaped").exists(),
+        "The Find query reached the shell"
+    );
+    println!("PASS the Find shortcut took keyboard focus and Escape returned it without resizing the PTY");
     keys(&["windowsize", &window, "1140", "680"]);
     thread::sleep(Duration::from_millis(220));
     send(r#"stty size > "$KAJO_TERMINAL_TEST_STATE/after""#);

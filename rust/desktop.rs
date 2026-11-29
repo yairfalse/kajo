@@ -8,11 +8,14 @@ fn main() {
 mod palette;
 #[cfg(target_os = "linux")]
 mod terminal;
+#[cfg(target_os = "linux")]
+mod terminal_find;
 
 #[cfg(target_os = "linux")]
 mod linux {
     use super::palette;
     use super::terminal::Deck;
+    use super::terminal_find::FindBar;
     use gtk::{gio, glib, prelude::*};
     use kajo::attention::AttentionSignal;
     use kajo::workbench::{preview_file, work_sessions, ToolView, WorkSessions};
@@ -101,6 +104,8 @@ mod linux {
             }
             .kajo-window .kajo-screen { padding: 4px 8px; }
             .kajo-window .kajo-status { background: #323845; color: #ffffff; padding: 4px 8px; }
+            .kajo-window .kajo-find { background: #323845; color: #ffffff; border-radius: 8px; padding: 5px; }
+            .kajo-window .kajo-find entry, .kajo-window .kajo-find button { color: #ffffff; background: #282c34; }
             ",
         );
         gtk::style_context_add_provider_for_display(
@@ -390,7 +395,7 @@ mod linux {
         status.add_css_class("kajo-status");
         status.set_visible(false);
         status.connect_label_notify(|label| label.set_visible(!label.label().is_empty()));
-        let (deck, panel, inspect_here, agent, review, next_attention, commands_button) = {
+        let (deck, panel, inspect_here, agent, review, next_attention, commands_button, find_bar) = {
             let heading = gtk::Label::new(None);
             heading.set_ellipsize(gtk::pango::EllipsizeMode::End);
             heading.set_max_width_chars(52);
@@ -415,7 +420,10 @@ mod linux {
             let review = gtk::Button::with_label("Review Changes");
             let next_attention = gtk::Button::with_label("Next Attention");
             let panel = gtk::Paned::new(gtk::Orientation::Horizontal);
-            panel.set_start_child(Some(&deck.widget));
+            let surface = gtk::Overlay::new();
+            surface.set_child(Some(&deck.widget));
+            let find_bar = FindBar::install(&surface, &deck.widget);
+            panel.set_start_child(Some(&surface));
             panel.set_end_child(Some(&layout));
             panel.set_resize_start_child(true);
             panel.set_resize_end_child(false);
@@ -442,6 +450,7 @@ mod linux {
                 review,
                 next_attention,
                 commands_button,
+                find_bar,
             )
         };
         let (sender, receiver) = mpsc::sync_channel(8);
@@ -925,6 +934,41 @@ mod linux {
                 title,
                 "Switch live terminal tabs",
                 move || deck.cycle(forward),
+            ));
+        }
+        for (name, title, shortcut, direction) in [
+            (
+                "find-terminal",
+                "Find in Terminal",
+                "<Control><Shift>f",
+                None,
+            ),
+            ("next-match", "Next Match", "<Control><Shift>g", Some(true)),
+            (
+                "previous-match",
+                "Previous Match",
+                "<Control><Shift><Alt>g",
+                Some(false),
+            ),
+        ] {
+            let action = gio::SimpleAction::new(name, None);
+            action.connect_activate({
+                let (deck, bar) = (deck.clone(), find_bar.clone());
+                move |_, _| match direction {
+                    Some(forward) if bar.is_open() => bar.find(forward),
+                    _ => {
+                        if let Some(terminal) = deck.active() {
+                            bar.open(terminal);
+                        }
+                    }
+                }
+            });
+            window.add_action(&action);
+            app.set_accels_for_action(&format!("win.{name}"), &[shortcut]);
+            entries.push(palette::Entry::new(
+                title,
+                "Search the active tab’s scrollback",
+                move || action.activate(None),
             ));
         }
         for (name, title, shortcuts, step) in [

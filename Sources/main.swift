@@ -513,6 +513,7 @@ struct KajoView: View {
     private var commands: [KajoCommand] {
         [
             .init(title: "New Shell", detail: "Open another terminal · ⌘T", action: model.terminal),
+            .init(title: "Find in Terminal", detail: "Search the active tab’s scrollback · ⌘F", action: deck.showFind),
             .init(title: "Increase Text Size", detail: "Active terminal · ⌘+", action: { deck.zoom(1) }),
             .init(title: "Decrease Text Size", detail: "Active terminal · ⌘−", action: { deck.zoom(-1) }),
             .init(title: "Reset Text Size", detail: "Active terminal · ⌘0", action: { deck.zoom(nil) }),
@@ -543,6 +544,9 @@ struct KajoView: View {
                         .padding(.horizontal, 8).padding(.vertical, 4)
                         .frame(minWidth: 300, minHeight: 220)
                         .background(Color(nsColor: InstrumentStyle.field))
+                        .overlay(alignment: .topTrailing) {
+                            if deck.findVisible { TerminalFind(deck: deck) }
+                        }
                 } else {
                     Button("New Shell", action: model.terminal)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -725,6 +729,9 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc func increaseText() { model.terminals.zoom(1) }
     @objc func decreaseText() { model.terminals.zoom(-1) }
     @objc func resetText() { model.terminals.zoom(nil) }
+    @objc func findInTerminal() { model.terminals.showFind() }
+    @objc func nextMatch() { model.terminals.find(forward: true) }
+    @objc func previousMatch() { model.terminals.find(forward: false) }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool { confirmClose() }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -822,7 +829,23 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 model.terminals.stopAll()
                 exit(1)
             }
+            view.send(txt: "print -r -- '[''a+b'']'; repeat 90 print -r -- filler; print -r -- KAJO_SEARCH_$((1+2))\r")
+            let deck = model.terminals
+            guard await waitFor({ buffer().contains("KAJO_SEARCH_3") }),
+                  pressCommand("f", code: 3), deck.findVisible,
+                  await waitFor({ window.firstResponder is NSTextView }) else {
+                fputs("FAIL: Terminal Find did not open with keyboard focus.\n", stderr)
+                model.terminals.stopAll()
+                exit(1)
+            }
+            deck.findQuery = "[A+B]"
+            guard pressCommand("g", code: 5), view.getSelection() == "[a+b]" else {
+                fputs("FAIL: Terminal Find did not select the literal scrollback match.\n", stderr)
+                model.terminals.stopAll()
+                exit(1)
+            }
             guard pressCommand("t", code: 17), let second = model.terminals.active, second !== session,
+                  !deck.findVisible, deck.findQuery.isEmpty,
                   await waitFor({ second.hasOutput && window.firstResponder === second.terminal }),
                   pressCommand("1", code: 18), await waitFor({ window.firstResponder === view }),
                   model.terminals.active === session,
@@ -848,7 +871,7 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     exit(1)
                 }
             }
-            print("PASS Kajo.app: live shell title, zoom and reset, native window controls; ⌘K, ⌘T, ⌘1, ⌘9 and ⌘W; zsh PTY resized from \(before) to \(grid.cols) columns.")
+            print("PASS Kajo.app: literal scrollback find with keyboard focus and tab isolation; title, zoom, native controls and tab shortcuts; zsh PTY resized from \(before) to \(grid.cols) columns.")
             model.terminals.stopAll()
             exit(0)
         }
@@ -909,6 +932,20 @@ func runKajo() {
     edit.submenu?.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
     edit.submenu?.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
     let delegate = KajoApp()
+    let find = NSMenuItem(title: "Find", action: nil, keyEquivalent: "")
+    find.submenu = NSMenu(title: "Find")
+    let findShortcuts: [(String, Selector, String, NSEvent.ModifierFlags)] = [
+        ("Find in Terminal", #selector(KajoApp.findInTerminal), "f", .command),
+        ("Next Match", #selector(KajoApp.nextMatch), "g", .command),
+        ("Previous Match", #selector(KajoApp.previousMatch), "g", [.command, .shift])
+    ]
+    for (title, action, key, modifiers) in findShortcuts {
+        let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
+        item.target = delegate
+        item.keyEquivalentModifierMask = modifiers
+        find.submenu?.addItem(item)
+    }
+    edit.submenu?.addItem(find)
     menu.addItem(edit)
     let terminalMenu = NSMenuItem()
     terminalMenu.submenu = NSMenu(title: "Terminal")

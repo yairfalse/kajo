@@ -6,6 +6,8 @@ The terminal uses Ghostty’s stock dark and ANSI colors. It uses JetBrains Mono
 
 Shells and terminal apps can set a live tab title. Use **⌘+/−/0** on Mac or **Ctrl++/−/0** on Linux to zoom or reset text in the active terminal.
 
+Find literal text in the active tab’s scrollback with **⌘F** on Mac or **Ctrl+Shift+F** on Linux. Use **Enter** for the next match, **Shift+Enter** for the previous match, and **Esc** to return to the terminal. Search uses the in-memory scrollback only and clears when you switch tabs.
+
 ## Install
 
 Use the package built for your operating system and CPU architecture. The packages include a standalone `kajo` CLI. Neither platform needs a compiler to run them. Git is required to register worktrees and inspect commits; path and JSON inspection do not require it.

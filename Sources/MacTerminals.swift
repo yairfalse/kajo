@@ -121,6 +121,18 @@ final class TerminalDeck: ObservableObject {
     @Published private(set) var sessions: [TerminalSession] = []
     @Published private(set) var active: TerminalSession?
     @Published var status = ""
+    @Published private(set) var findVisible = false
+    @Published private(set) var findFocus = 0
+    @Published private(set) var findStatus = ""
+    @Published var findQuery = "" {
+        didSet {
+            if findQuery != oldValue {
+                clearFindMatch()
+                findStatus = ""
+            }
+        }
+    }
+    private var selectedFindMatch = false
     private var pending: [UUID] = []
 
     func openShell(worktree: String? = nil, probe: Bool = false) throws {
@@ -152,11 +164,47 @@ final class TerminalDeck: ObservableObject {
         let session = TerminalSession(title: title, directory: directory, worktree: worktree,
                                       executable: executable, arguments: arguments, token: token)
         sessions.append(session)
-        active = session
+        activate(session)
         status = ""
     }
 
-    func activate(_ session: TerminalSession) { active = session }
+    func activate(_ session: TerminalSession) {
+        guard active !== session else { return }
+        dismissFind(restoreFocus: false)
+        active = session
+    }
+
+    func showFind() {
+        guard active != nil else { return }
+        findVisible = true
+        findFocus &+= 1
+    }
+
+    func find(forward: Bool) {
+        guard findVisible else { showFind(); return }
+        guard !findQuery.isEmpty, let terminal = active?.terminal else { return }
+        guard findQuery.utf8.count <= 512 else {
+            findStatus = "Use 512 UTF-8 bytes or fewer."
+            return
+        }
+        let found = forward ? terminal.findNext(findQuery) : terminal.findPrevious(findQuery)
+        selectedFindMatch = selectedFindMatch || found
+        findStatus = found ? "Match" : "No matches"
+    }
+
+    func dismissFind(restoreFocus: Bool = true) {
+        guard findVisible else { return }
+        clearFindMatch()
+        findQuery = ""
+        findStatus = ""
+        findVisible = false
+        if restoreFocus { focus() }
+    }
+
+    private func clearFindMatch() {
+        if selectedFindMatch { active?.terminal.clearSearch() }
+        selectedFindMatch = false
+    }
 
     func tab(for row: WorkSessionRow) -> TerminalSession? {
         guard row.pid > 0, row.liveness == "active", row.pid_check == "alive" else { return nil }
@@ -215,6 +263,7 @@ final class TerminalDeck: ObservableObject {
 
     func close(_ session: TerminalSession) {
         guard let index = sessions.firstIndex(where: { $0 === session }) else { return }
+        if active === session { dismissFind(restoreFocus: false) }
         session.stop()
         pending.removeAll { $0 == session.id }
         sessions.remove(at: index)
@@ -222,6 +271,7 @@ final class TerminalDeck: ObservableObject {
     }
 
     func stopAll() {
+        dismissFind(restoreFocus: false)
         sessions.forEach { $0.stop() }
         sessions.removeAll()
         pending.removeAll()
