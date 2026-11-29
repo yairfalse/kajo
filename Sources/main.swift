@@ -858,12 +858,30 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 model.terminals.stopAll()
                 exit(1)
             }
-            let normalColumns = view.terminalStateSnapshot().dimensions.cols
-            guard pressCommand("=", code: 24),
-                  await waitFor({ view.terminalStateSnapshot().dimensions.cols < normalColumns }),
-                  pressCommand("0", code: 29),
-                  await waitFor({ view.terminalStateSnapshot().dimensions.cols == normalColumns }) else {
-                fputs("FAIL: Terminal zoom did not resize and reset the grid.\n", stderr)
+            let normalGrid = view.terminalStateSnapshot().dimensions
+            let normalFont = view.font.pointSize
+            guard pressCommand("=", code: 24), await waitFor({
+                let grid = view.terminalStateSnapshot().dimensions
+                return view.font.pointSize == normalFont + 1 && grid.rows < normalGrid.rows && grid.cols <= normalGrid.cols
+            }) else {
+                fputs("FAIL: Terminal zoom did not enlarge the font and reduce the grid.\n", stderr)
+                model.terminals.stopAll()
+                exit(1)
+            }
+            let zoomedGrid = view.terminalStateSnapshot().dimensions
+            view.send(txt: "print -r -- ZOOM_$(stty size)_OK\r")
+            guard await waitFor({ buffer().contains("ZOOM_\(zoomedGrid.rows) \(zoomedGrid.cols)_OK") }),
+                  pressCommand("0", code: 29), await waitFor({
+                      let grid = view.terminalStateSnapshot().dimensions
+                      return view.font.pointSize == normalFont && grid.rows == normalGrid.rows && grid.cols == normalGrid.cols
+                  }) else {
+                fputs("FAIL: The PTY did not follow zoom or reset did not restore the original grid.\n", stderr)
+                model.terminals.stopAll()
+                exit(1)
+            }
+            view.send(txt: "print -r -- RESET_$(stty size)_OK\r")
+            guard await waitFor({ buffer().contains("RESET_\(normalGrid.rows) \(normalGrid.cols)_OK") }) else {
+                fputs("FAIL: The PTY did not restore the original grid after zoom reset.\n", stderr)
                 model.terminals.stopAll()
                 exit(1)
             }
