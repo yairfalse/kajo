@@ -107,6 +107,8 @@ pub struct View {
 pub struct Reply {
     pub version: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lanes: Vec<String>,
     pub view: Option<View>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -383,3 +385,7 @@ fn validate_bindings(bindings: &Bindings) -> Result<()> {
     }
     Ok(())
 }
+                    || row.lanes.len() > 128
+                    || row.lanes.iter().any(|line| {
+                        line.len() > 160 || !line.bytes().all(|byte| b" *|/\\-_.".contains(&byte))
+                    })

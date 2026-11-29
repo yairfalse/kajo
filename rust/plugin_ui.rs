@@ -323,10 +323,18 @@ impl Pane {
         self.text.buffer().set_text(&plain(&page.content.text));
         self.text_scroll.set_vexpand(page.content.rows.is_empty());
         self.list_scroll.set_visible(!page.content.rows.is_empty());
+        let graph_columns = page
+            .content
+            .rows
+            .iter()
+            .flat_map(|row| row.lanes.iter())
+            .map(String::len)
+            .max()
+            .unwrap_or(0);
         let mut group = "";
         for row in &page.content.rows {
             let item = gtk::Box::new(gtk::Orientation::Vertical, 2);
-            if row.group != group {
+            if graph_columns == 0 && row.group != group {
                 let heading = gtk::Label::builder()
                     .label(plain(&row.group))
                     .xalign(0.0)
@@ -351,7 +359,15 @@ impl Pane {
                 detail.add_css_class("dim-label");
                 item.append(&detail);
             }
-            self.rows.append(&item);
+            if graph_columns == 0 {
+                self.rows.append(&item);
+            } else {
+                let line = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+                line.append(&graph_lane(row.lanes.clone(), graph_columns));
+                item.set_hexpand(true);
+                line.append(&item);
+                self.rows.append(&line);
+            }
         }
         drop(pages);
         self.changing_rows.set(false);
@@ -431,4 +447,48 @@ fn plain(text: &str) -> String {
     text.chars()
         .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
         .collect()
+}
+
+fn graph_lane(lines: Vec<String>, columns: usize) -> gtk::DrawingArea {
+    const COLOR: [(f64, f64, f64); 6] = [
+        (0.35, 0.76, 0.90),
+        (0.87, 0.58, 0.29),
+        (0.34, 0.73, 0.58),
+        (0.67, 0.54, 0.88),
+        (0.86, 0.46, 0.65),
+        (0.43, 0.57, 0.91),
+    ];
+    let area = gtk::DrawingArea::builder()
+        .content_width((columns * 7 + 10) as i32)
+        .content_height((lines.len() * 17).max(36) as i32)
+        .build();
+    area.set_draw_func(move |_, ctx, _, height| {
+        let width = 7.0;
+        let height = f64::from(height) / lines.len().max(1) as f64;
+        ctx.set_line_width(1.4);
+        for (row, line) in lines.iter().enumerate() {
+            let top = row as f64 * height;
+            let middle = top + height / 2.0;
+            for (column, glyph) in line.bytes().enumerate() {
+                let x = column as f64 * width + 5.0;
+                let (r, g, b) = COLOR[(column / 2) % COLOR.len()];
+                ctx.set_source_rgb(r, g, b);
+                let ((x1, y1), (x2, y2)) = match glyph {
+                    b'*' | b'|' => ((x, top), (x, top + height)),
+                    b'/' => ((x - width, top + height), (x + width, top)),
+                    b'\\' => ((x - width, top), (x + width, top + height)),
+                    b'-' | b'_' | b'.' => ((x - width / 2.0, middle), (x + width / 2.0, middle)),
+                    _ => continue,
+                };
+                ctx.move_to(x1, y1);
+                ctx.line_to(x2, y2);
+                let _ = ctx.stroke();
+                if glyph == b'*' {
+                    ctx.arc(x, middle, 3.5, 0.0, std::f64::consts::TAU);
+                    let _ = ctx.fill();
+                }
+            }
+        }
+    });
+    area
 }

@@ -334,6 +334,7 @@ fn review(root: &Path) -> Result<View> {
                 detail,
                 actions,
             });
+                lanes: vec![],
         }
     }
     let state_label = if rows.is_empty() {
@@ -569,12 +570,8 @@ fn history(root: &Path) -> Result<View> {
             if !line.iter().copied().all(graph_byte) {
                 return Err(Error::new("Unexpected output in the Git graph."));
             }
-            if let Some(row) = rows
-                .last_mut()
-                .filter(|row| row.label.len() + line.len() * 3 < 4096)
-            {
-                row.label.push('\n');
-                row.label.push_str(&graph_label(line));
+            if let Some(row) = rows.last_mut() {
+                row.lanes.push(lane_line(line)?);
             }
             continue;
         };
@@ -609,13 +606,13 @@ fn history(root: &Path) -> Result<View> {
         rows.push(Row {
             group: "Commits".into(),
             label: format!(
-                "{} {}  {}",
-                graph_label(graph),
+                "{}  {}",
                 &id[..12],
                 subject.chars().take(240).collect::<String>()
             ),
             detail: format!(
                 "{}{}{}",
+            lanes: vec![lane_line(graph)?],
                 refs.chars().take(800).collect::<String>(),
                 if refs.is_empty() { "" } else { " · " },
                 if parents.is_empty() {
@@ -652,19 +649,13 @@ fn graph_byte(byte: u8) -> bool {
     b" *|/\\-_.".contains(&byte)
 }
 
-fn graph_label(bytes: &[u8]) -> String {
-    bytes
-        .iter()
-        .take(120)
-        .map(|byte| match byte {
-            b'*' => '●',
-            b'|' => '│',
-            b'/' => '╱',
-            b'\\' => '╲',
-            b'-' => '─',
-            _ => char::from(*byte),
-        })
-        .collect()
+fn lane_line(bytes: &[u8]) -> Result<String> {
+    if bytes.len() > 160 {
+        return Err(Error::new(
+            "Git graph is too wide. Use git log --graph in the terminal for this history.",
+        ));
+    }
+    String::from_utf8(bytes.to_vec()).map_err(|_| Error::new("Invalid graph lane."))
 }
 
 fn oid(value: &str) -> bool {

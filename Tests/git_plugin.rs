@@ -124,7 +124,12 @@ fn history_uses_real_merge_connectors_and_detached_commit_ids() {
     let history = repo.run("history", Value::Null);
     let merge = &history["rows"][0];
     assert_eq!(merge["actions"][0]["input"], head.trim());
-    assert!(merge["label"].as_str().unwrap().contains('╲'));
+    assert!(merge["label"].as_str().unwrap().contains("merge"));
+    assert!(!merge["label"].as_str().unwrap().contains('●'));
+    let lanes = merge["lanes"].as_array().expect("native graph data");
+    assert!(lanes
+        .iter()
+        .any(|line| line.as_str().unwrap().contains('\\')));
     for parent in parents.split_ascii_whitespace() {
         assert!(merge["detail"].as_str().unwrap().contains(&parent[..12]));
     }

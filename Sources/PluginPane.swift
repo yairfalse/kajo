@@ -36,16 +36,24 @@ struct PluginPane: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }.frame(maxHeight: reply.rows.isEmpty ? .infinity : 105)
                 if !reply.rows.isEmpty {
+                    let graphWidth = reply.rows.reduce(0) { width, row in
+                        max(width, row.lanes?.map(\.utf8.count).max() ?? 0)
+                    }
                     List(selection: $model.pluginSelection) {
                         ForEach(reply.rows.indices, id: \.self) { index in
                             let row = reply.rows[index]
-                            VStack(alignment: .leading, spacing: 2) {
-                                if index == 0 || reply.rows[index - 1].group != row.group, !row.group.isEmpty {
-                                    Text(row.group).font(.caption.bold()).foregroundStyle(.secondary)
+                            HStack(alignment: .top, spacing: 8) {
+                                if graphWidth > 0 {
+                                    PluginGraphLane(lines: row.lanes ?? [], columns: graphWidth)
                                 }
-                                Text(row.label).font(.system(.body, design: .monospaced))
-                                if !row.detail.isEmpty { Text(row.detail).font(.caption).foregroundStyle(.secondary) }
-                            }.tag(index)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    if graphWidth == 0, (index == 0 || reply.rows[index - 1].group != row.group), !row.group.isEmpty {
+                                        Text(row.group).font(.caption.bold()).foregroundStyle(.secondary)
+                                    }
+                                    Text(row.label).font(.system(.body, design: .monospaced)).lineLimit(graphWidth > 0 ? 1 : nil).help(row.label)
+                                    if !row.detail.isEmpty { Text(row.detail).font(.caption).foregroundStyle(.secondary).lineLimit(graphWidth > 0 ? 1 : nil).help(row.detail) }
+                                }
+                            }.tag(index).listRowInsets(graphWidth > 0 ? EdgeInsets(top: 0, leading: 8, bottom: 0, trailing: 8) : nil)
                         }
                     }.focused($rowsFocused).onKeyPress(.return) {
                         guard let row = selectedRow(reply), let action = row.actions.first, model.pluginTicket == nil else { return .ignored }
@@ -73,6 +81,40 @@ struct PluginPane: View {
     private func selectedRow(_ reply: PluginReply) -> PluginReply.Row? {
         guard let selected = model.pluginSelection, reply.rows.indices.contains(selected) else { return nil }
         return reply.rows[selected]
+    }
+}
+
+private struct PluginGraphLane: View {
+    let lines: [String]
+    let columns: Int
+    private let colors: [Color] = [.cyan, .orange, .mint, .purple, .pink, .blue]
+
+    var body: some View {
+        Canvas { context, size in
+            let width: CGFloat = 7
+            let height = size.height / CGFloat(max(1, lines.count))
+            for (row, line) in lines.enumerated() {
+                let top = CGFloat(row) * height
+                for (column, glyph) in line.utf8.enumerated() where glyph != 32 {
+                    let x = CGFloat(column) * width + 5
+                    let tint = colors[(column / 2) % colors.count]
+                    let middle = top + height / 2
+                    var path = Path()
+                    switch glyph {
+                    case 42, 124: path.move(to: CGPoint(x: x, y: top)); path.addLine(to: CGPoint(x: x, y: top + height))
+                    case 47: path.move(to: CGPoint(x: x - width, y: top + height)); path.addLine(to: CGPoint(x: x + width, y: top))
+                    case 92: path.move(to: CGPoint(x: x - width, y: top)); path.addLine(to: CGPoint(x: x + width, y: top + height))
+                    case 45, 95, 46: path.move(to: CGPoint(x: x - width / 2, y: middle)); path.addLine(to: CGPoint(x: x + width / 2, y: middle))
+                    default: continue
+                    }
+                    context.stroke(path, with: .color(tint), lineWidth: 1.4)
+                    if glyph == 42 {
+                        context.fill(Path(ellipseIn: CGRect(x: x - 3.5, y: middle - 3.5, width: 7, height: 7)), with: .color(tint))
+                    }
+                }
+            }
+        }.frame(width: CGFloat(columns * 7 + 10), height: CGFloat(max(36, lines.count * 17)))
+            .accessibilityHidden(true)
     }
 }
 

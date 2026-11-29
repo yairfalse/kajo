@@ -89,6 +89,7 @@ struct PluginReply: Decodable {
         let group: String
         let label: String
         let detail: String
+        let lanes: [String]?
         let actions: [Action]
     }
     let title: String

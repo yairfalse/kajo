@@ -362,6 +362,43 @@ fn real_keyboard_pty_vim_resize_and_worktree_switch() {
     assert_eq!(observed(&fixture.0, "after-git"), repo.to_str().unwrap());
     println!("PASS recorded Git shortcut opened the native staged diff and Escape focused the originating shell");
 
+    let commit = Command::new("/usr/bin/git")
+        .arg("-C")
+        .arg(&repo)
+        .args([
+            "-c",
+            "user.name=Kajo",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "Workbench graph fixture",
+        ])
+        .status()
+        .unwrap();
+    assert!(commit.success());
+    keys(&["key", "ctrl+shift+k"]);
+    let history_palette = wait_for("history command palette", || {
+        visible_window("^Kajo Commands$")
+    });
+    keys(&["windowfocus", "--sync", &history_palette]);
+    send("Git: History");
+    let history = wait_for("native history view", || {
+        visible_window("^Kajo Workbench — Git: History$")
+    });
+    keys(&["windowfocus", "--sync", &history]);
+    keys(&["key", "Return"]);
+    wait_for("history opens the selected commit", || {
+        visible_window("^Kajo Workbench — Commit [a-f0-9]+$")
+    });
+    keys(&["key", "Escape"]);
+    wait_for("Escape closes history", || {
+        visible_window("^Kajo Workbench").is_none().then_some(())
+    });
+    println!("PASS native history opened the commit from its graph row");
+
     keys(&["key", "ctrl+shift+a"]);
     let dialog = wait_for("reviewable agent launch dialog", || {
         let output = xdo(&["search", "--onlyvisible", "--name", "^Start an agent$"]);
