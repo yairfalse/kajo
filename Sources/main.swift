@@ -718,15 +718,7 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if let menu = NSApplication.shared.mainMenu { model.defaultShortcuts = MenuShortcut.all(menu) }
         shortcutMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self, event.window === self.window, !self.model.recordingShortcut, !self.model.paletteVisible,
-                  self.window?.attachedSheet == nil, NSApplication.shared.modalWindow == nil else { return event }
-            // The graph's list can consume Escape before SwiftUI's cancel action sees it.
-            if self.model.pluginVisible, event.keyCode == 53,
-               event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty,
-               self.window?.firstResponder !== self.model.terminals.active?.terminal {
-                if !event.isARepeat { self.model.closePlugin() }
-                return nil
-            }
-            guard let chord = MenuShortcut.chord(event),
+                  NSApplication.shared.modalWindow == nil, let chord = MenuShortcut.chord(event),
                   let key = self.model.bindings.first(where: { $0.value == chord })?.key,
                   let command = KajoView(model: self.model, deck: self.model.terminals).commands.first(where: { $0.identity == key }) else { return event }
             if !event.isARepeat { command.action() }
@@ -993,8 +985,8 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 throw KajoError("Git History did not open: \(model.pluginError ?? "no plugin result").")
             }
         }
-        func postKey(_ key: String, code: UInt16) throws {
-            guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+        func postKey(_ key: String, code: UInt16, modifiers: NSEvent.ModifierFlags = []) throws {
+            guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers,
                                                timestamp: ProcessInfo.processInfo.systemUptime,
                                                windowNumber: window.windowNumber, context: nil,
                                                characters: key, charactersIgnoringModifiers: key,
@@ -1028,6 +1020,21 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         print("PASS Kajo.app: Escape closed the focused Git graph and Return reached its original zsh PTY.")
         try await openHistory()
+        try postKey("f", code: 3, modifiers: .command)
+        guard try await waitFor({ model.terminals.findVisible && window.firstResponder is NSTextView }) else {
+            throw KajoError("⌘F did not open Terminal Find over Git History.")
+        }
+        try postKey("x", code: 7)
+        guard try await waitFor({ model.terminals.findQuery == "x" }) else {
+            throw KajoError("Terminal Find did not receive keyboard input over Git History.")
+        }
+        try postKey("\u{1b}", code: 53)
+        guard try await waitFor({ !model.terminals.findVisible || !model.pluginVisible }),
+              !model.terminals.findVisible, model.pluginVisible,
+              window.firstResponder === origin.terminal else {
+            throw KajoError("Escape did not dismiss Terminal Find and refocus the shell without closing Git History.")
+        }
+        print("PASS Kajo.app: Escape dismissed Terminal Find and left Git History open.")
         model.review()
         guard try await waitFor({ !model.busy }),
               model.resultVisible, model.inspector?.title == "Worktree changes", !model.pluginVisible else {

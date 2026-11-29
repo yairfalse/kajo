@@ -58,6 +58,9 @@ struct PluginPane: View {
                     }.focused($rowsFocused).onKeyPress(.return) {
                         guard let row = selectedRow(reply), let action = row.actions.first, model.pluginTicket == nil else { return .ignored }
                         model.runPluginAction(action, row: row.label); return .handled
+                    }.onKeyPress(.escape) {
+                        model.closePlugin()
+                        return .handled
                     }
                     if let row = selectedRow(reply) {
                         HStack {
@@ -75,6 +78,7 @@ struct PluginPane: View {
                 model.pluginSelection = rows.isEmpty ? nil : 0
                 rowsFocused = !rows.isEmpty
             }
+            .onExitCommand(perform: model.closePlugin)
     }
 
     private func selectedRow(_ reply: PluginReply) -> PluginReply.Row? {
