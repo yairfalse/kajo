@@ -718,7 +718,15 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if let menu = NSApplication.shared.mainMenu { model.defaultShortcuts = MenuShortcut.all(menu) }
         shortcutMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self, event.window === self.window, !self.model.recordingShortcut, !self.model.paletteVisible,
-                  NSApplication.shared.modalWindow == nil, let chord = MenuShortcut.chord(event),
+                  self.window?.attachedSheet == nil, NSApplication.shared.modalWindow == nil else { return event }
+            // The graph's list can consume Escape before SwiftUI's cancel action sees it.
+            if self.model.pluginVisible, event.keyCode == 53,
+               event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty,
+               self.window?.firstResponder !== self.model.terminals.active?.terminal {
+                if !event.isARepeat { self.model.closePlugin() }
+                return nil
+            }
+            guard let chord = MenuShortcut.chord(event),
                   let key = self.model.bindings.first(where: { $0.value == chord })?.key,
                   let command = KajoView(model: self.model, deck: self.model.terminals).commands.first(where: { $0.identity == key }) else { return event }
             if !event.isARepeat { command.action() }
@@ -952,7 +960,8 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         Task { @MainActor in
             guard let root = ProcessInfo.processInfo.environment["KAJO_GIT_PROBE_ROOT"] else { exit(2) }
             do {
-                try await verifyGitReviewVisibility(root)
+                guard let window else { throw KajoError("Kajo did not open a window.") }
+                try await verifyGitReviewVisibility(root, window: window)
                 model.terminals.stopAll()
                 exit(0)
             } catch {
@@ -963,26 +972,65 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    private func verifyGitReviewVisibility(_ root: String) async throws {
-        let origin = model.terminals.active
+    private func verifyGitReviewVisibility(_ root: String, window: NSWindow) async throws {
+        guard let origin = model.terminals.active else { throw KajoError("The probe shell did not open.") }
         model.repository = root
         guard let provider = try Plugins.load().first(where: { $0.id == "kajo.git" }),
               let history = provider.commands.first(where: { $0.id == "history" }) else {
             throw KajoError("The bundled Git History command is missing.")
         }
-        model.openPlugin(provider, command: history)
-        let deadline = ContinuousClock.now.advanced(by: .seconds(8))
-        while model.pluginPages.isEmpty && model.pluginError == nil && ContinuousClock.now < deadline {
-            try await Task.sleep(for: .milliseconds(25))
+        func waitFor(_ condition: () -> Bool) async throws -> Bool {
+            let deadline = ContinuousClock.now.advanced(by: .seconds(4))
+            while !condition() && ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            return condition()
         }
-        guard model.pluginVisible, model.pluginPages.last?.reply.title == "Git: History" else {
-            throw KajoError("Git History did not open: \(model.pluginError ?? "no plugin result").")
+        func openHistory() async throws {
+            model.openPlugin(provider, command: history)
+            guard try await waitFor({ model.pluginPages.last?.reply.title == "Git: History" || model.pluginError != nil }),
+                  model.pluginVisible, model.pluginPages.last?.reply.title == "Git: History" else {
+                throw KajoError("Git History did not open: \(model.pluginError ?? "no plugin result").")
+            }
         }
+        func postKey(_ key: String, code: UInt16) throws {
+            guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                                               timestamp: ProcessInfo.processInfo.systemUptime,
+                                               windowNumber: window.windowNumber, context: nil,
+                                               characters: key, charactersIgnoringModifiers: key,
+                                               isARepeat: false, keyCode: code) else {
+                throw KajoError("Could not create a key event for the Git History probe.")
+            }
+            NSApp.postEvent(event, atStart: false)
+        }
+        guard try await waitFor({ origin.hasOutput && window.firstResponder === origin.terminal }) else {
+            throw KajoError("The probe shell did not start and take focus.")
+        }
+        try await openHistory()
+        guard try await waitFor({ model.pluginSelection != nil && window.firstResponder !== origin.terminal }) else {
+            throw KajoError("Git History did not take keyboard focus.")
+        }
+        try postKey("\u{1b}", code: 53)
+        guard try await waitFor({ !model.pluginVisible }) else {
+            throw KajoError("Escape did not dismiss the focused Git History pane.")
+        }
+        guard try await waitFor({ window.firstResponder === origin.terminal }),
+              model.terminals.active === origin else {
+            throw KajoError("Closing Git History did not refocus its originating shell.")
+        }
+        // Execute a command already at the prompt; Return must go through AppKit to reach the shell.
+        origin.terminal.send(txt: "print -r -- KAJO_${ZSH_NAME}_HISTORY_RETURN")
+        try postKey("\r", code: 36)
+        guard try await waitFor({
+            String(decoding: origin.terminal.getBufferAsData(), as: UTF8.self).contains("KAJO_zsh_HISTORY_RETURN")
+        }) else {
+            throw KajoError("The originating shell did not receive keyboard input after closing Git History.")
+        }
+        print("PASS Kajo.app: Escape closed the focused Git graph and Return reached its original zsh PTY.")
+        try await openHistory()
         model.review()
-        while model.busy && ContinuousClock.now < deadline {
-            try await Task.sleep(for: .milliseconds(25))
-        }
-        guard model.resultVisible, model.inspector?.title == "Worktree changes", !model.pluginVisible else {
+        guard try await waitFor({ !model.busy }),
+              model.resultVisible, model.inspector?.title == "Worktree changes", !model.pluginVisible else {
             throw KajoError("Review Changes completed but did not replace the Git History pane.")
         }
         guard model.terminals.active === origin else {
