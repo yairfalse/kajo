@@ -65,6 +65,21 @@ what ships today.
   macOS and Linux with the same workload, including a busy agent tab, large
   diff inspection, and plugin work. Slow or stuck integrations must not make
   typing, scrolling, or switching tabs hitch.
+- **First-class agent and harness sessions.** Give an agent session an identity
+  beyond its terminal tab: show the harness, task, worktree, branch, and state.
+  Let harnesses report when they are waiting for input, ready for review, or
+  finished, with links to the relevant diff, failed check, or artifact. Keep
+  unknown state visible rather than guessing from terminal output. Let the
+  operator jump to the live session or open the result without stealing focus.
+  Offer reconnection only when the harness supports it, and make clear what
+  survives closing the tab or quitting Kajo.
+- **A real shell for shared work.** Launch the harness with the selected
+  worktree, branch, and task as explicit context. The agent can use ordinary
+  Unix tools to build, test, and inspect changes in that checkout. The operator
+  can watch live output, interrupt a runaway command, or inspect the same
+  checkout in a second shell. When the agent asks for a decision, the operator
+  can jump to the relevant evidence, respond, and continue in the same session.
+  Ordinary shell tabs remain usable without an agent or harness installed.
 - **One keyboard-driven review loop.** Jump to an agent that asked for
   attention, see its exact Git worktree and diff, check whether Sykli proved the
   commit under review, then return to the live agent tab. Keep Git and Toimija
