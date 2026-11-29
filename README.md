@@ -113,6 +113,8 @@ Open the command palette (**⌘K** on Mac, **Ctrl+Shift+K** on Linux) and type
 **Git: Review Worktree** to see staged, unstaged, conflicted, and untracked
 paths. From a home shell with no checkout selected, Kajo asks which folder
 to use. The results open beside the terminal.
+Press **Esc** in the Git view to close it and return to the shell. On macOS,
+you can also click **Back to Terminal**.
 
 Stage and unstage operate on one file after confirmation. Kajo does not fetch,
 commit, or push from the workbench.
