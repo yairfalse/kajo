@@ -54,6 +54,37 @@ The app must be open to receive CLI publications. Each successful request replac
 
 Workspace metadata is restored from `~/Library/Application Support/Kajo/workspace.json` on macOS and `${XDG_DATA_HOME:-$HOME/.local/share}/kajo/workspace.json` on Linux. Paths are local to the machine. Kajo has no account, network listener, daemon, terminal recording, or automatic routing.
 
+## Planned features
+
+Kajo should bring Emacs-style extensibility to agent work without making the
+terminal slower or harder to learn. These are requirements, not claims about
+what ships today.
+
+- **Fast with the extras on.** Aim to beat comparable terminals on time to the
+  first usable prompt, input latency, scrolling, and tab switching. Measure on
+  macOS and Linux with the same workload, including a busy agent tab, large
+  diff inspection, and plugin work. Slow or stuck integrations must not make
+  typing, scrolling, or switching tabs hitch.
+- **One keyboard-driven review loop.** Jump to an agent that asked for
+  attention, see its exact Git worktree and diff, check whether Sykli proved the
+  commit under review, then return to the live agent tab. Keep Git and Toimija
+  as the authorities for changes and sessions, and Sykli for proof. Show
+  missing context or proof explicitly. Make Ohjaa briefings and Vessa token
+  usage available as commands without making either a terminal dependency.
+- **One plugin interface for any tool.** Let external programs, regardless of
+  language, register palette commands, publish native views, and request
+  attention. Use the same public interface for Kajo's own integrations and
+  third-party tools. Pass only the context each command needs, such as the
+  selection and active worktree; don't grant the whole terminal stream or the
+  ability to send keystrokes by default. A plugin failure must not affect the
+  shell or other tabs.
+- **Set shortcuts from the palette.** Find any built-in or plugin command,
+  choose **Set Shortcut**, and press the desired keys. Show the resulting
+  shortcut next to the command. If it conflicts, name the existing command and
+  ask before replacing it. Keep ordinary shell and TUI shortcuts such as
+  `Ctrl+C` and `Ctrl+R` with the terminal by default. No modes, sequences, or
+  config edits required; exporting bindings for version control is optional.
+
 ## Verify
 
 ```sh
