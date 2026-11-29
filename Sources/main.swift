@@ -14,6 +14,10 @@ final class Workshop: ObservableObject {
     @Published var status = ""
     @Published var busy = false
     @Published var visible = false
+    @Published var resultVisible = false
+    @Published var paletteVisible = false
+    @Published var previewURL: URL?
+    let palette = PaletteState()
     let terminals = TerminalDeck()
     private var directory: URL?
     private var server: LocalServer?
@@ -100,7 +104,97 @@ final class Workshop: ObservableObject {
 
     func toggleWorkshop() {
         visible.toggle()
+        if visible { resultVisible = false }
         if !visible { terminals.focus() }
+    }
+
+    func hideResult() {
+        resultVisible = false
+        terminals.focus()
+    }
+
+    func showCommands() {
+        guard !paletteVisible else { return }
+        palette.query = ""
+        palette.selected = 0
+        paletteVisible = true
+    }
+
+    private var chosenWorktree: String? {
+        visible ? repository ?? terminals.active?.worktree : terminals.active?.worktree ?? repository
+    }
+
+    func chooseWorktree(_ completion: @escaping (String) -> Void) {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.prompt = "Choose Worktree"
+        panel.message = "Select a directory inside a local Git worktree."
+        panel.begin { [weak self] result in
+            if result == .OK, let path = panel.url?.path { completion(path) }
+            else { self?.terminals.focus() }
+        }
+    }
+
+    func openWorktreeShell() {
+        chooseWorktree { [weak self] path in
+            guard let self else { return }
+            DispatchQueue.global(qos: .userInitiated).async {
+                let root = Result { try Workspace.resolveWorktree(URL(fileURLWithPath: path)) }
+                DispatchQueue.main.async {
+                    do { try self.terminals.openShell(worktree: root.get()) }
+                    catch { self.status = error.localizedDescription }
+                }
+            }
+        }
+    }
+
+    func openFile() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = false
+        panel.canChooseFiles = true
+        panel.prompt = "Preview"
+        if let root = chosenWorktree { panel.directoryURL = URL(fileURLWithPath: root) }
+        let session = terminals.active
+        panel.begin { [weak self] response in
+            guard let self else { return }
+            guard response == .OK, let url = panel.url else { self.terminals.focus(); return }
+            self.present(from: session, preview: url) { try Inspector.preview(url.path) }
+        }
+    }
+
+    func openReference() {
+        guard let session = terminals.active, let worktree = session.worktree else {
+            status = "Open a worktree shell before resolving a terminal reference."
+            return
+        }
+        guard let selection = session.terminal.getSelection(), !selection.isEmpty,
+              selection.utf8.count <= 4096 else {
+            status = "Select a file path or path:line in the terminal first."
+            return
+        }
+        let alert = NSAlert()
+        alert.messageText = "Open a local file reference?"
+        alert.informativeText = "\(selection)\n\nResolve inside: \(worktree)"
+        alert.addButton(withTitle: "Preview")
+        alert.addButton(withTitle: "Cancel")
+        if alert.runModal() == .alertFirstButtonReturn {
+            present(from: session) { try Inspector.preview(worktree, reference: selection) }
+        } else { terminals.focus() }
+    }
+
+    func tool(_ name: String) {
+        guard let executable = TerminalEnvironment.executable(name) else {
+            status = "\(name) isn’t installed or isn’t on Kajo’s PATH."
+            return
+        }
+        let session = terminals.active
+        let run: (String) -> Void = { [weak self] directory in
+            self?.present(from: session) { try Inspector.tool(name, executable: executable, directory: directory) }
+        }
+        if name == "vessa" { run(NSHomeDirectory()) }
+        else if let path = chosenWorktree { run(path) }
+        else { chooseWorktree(run) }
     }
 
     func inspectSelection() {
@@ -123,16 +217,19 @@ final class Workshop: ObservableObject {
     }
 
     func review() {
-        guard let session = terminals.active, let worktree = session.worktree else {
-            status = "Open a shell in a registered worktree first."
-            return
+        let session = terminals.active
+        if let worktree = session?.worktree ?? repository {
+            present(from: session) { try Inspector.changes(worktree) }
+        } else {
+            chooseWorktree { [weak self] path in self?.present(from: session) { try Inspector.changes(path) } }
         }
-        present(from: session) { try Inspector.changes(worktree) }
     }
 
-    private func present(from session: TerminalSession, _ resolve: @escaping () throws -> ViewData) {
-        guard !busy else { return }
+    private func present(from session: TerminalSession?, preview: URL? = nil, _ resolve: @escaping () throws -> ViewData) {
+        guard !busy else { status = "Wait for the current command to finish."; return }
+        terminals.status = ""
         busy = true
+        status = "Working…"
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let result = Result { try resolve() }
             DispatchQueue.main.async {
@@ -140,7 +237,7 @@ final class Workshop: ObservableObject {
                 self.busy = false
                 guard self.terminals.active === session else { return }
                 switch result {
-                case let .success(view): self.show(view)
+                case let .success(view): self.show(view); self.previewURL = preview
                 case let .failure(error): self.status = error.localizedDescription
                 }
                 self.terminals.focus()
@@ -149,8 +246,11 @@ final class Workshop: ObservableObject {
     }
 
     func startAgent() {
-        let target = visible ? repository ?? terminals.active?.worktree : terminals.active?.worktree ?? repository
-        guard let target else { status = "Choose a registered worktree in Workshop first."; return }
+        if let target = chosenWorktree { startAgent(in: target) }
+        else { chooseWorktree { [weak self] path in self?.startAgent(in: path) } }
+    }
+
+    private func startAgent(in target: String) {
         guard !busy else { return }
         busy = true
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -219,7 +319,9 @@ final class Workshop: ObservableObject {
 
     private func show(_ view: ViewData) {
         inspector = view
-        visible = true
+        previewURL = nil
+        visible = false
+        resultVisible = true
         status = "Inspecting \(view.title)."
     }
 }
@@ -262,27 +364,6 @@ struct WorkshopView: View {
                 }.disabled(model.busy)
                 Button("Inspect", action: model.inspect).disabled(model.busy)
             }
-            if let inspector = model.inspector {
-                Text(inspector.title).font(.headline).textSelection(.enabled)
-                if let tree = inspector.tree {
-                    ScrollView { OutlineGroup([tree], id: \.id, children: \.branches) { node in
-                        HStack(alignment: .top) {
-                            Text(node.key).fontWeight(.semibold)
-                            Text(node.value).foregroundStyle(.secondary)
-                        }.font(.system(.body, design: .monospaced)).textSelection(.enabled)
-                    }.padding(8) }
-                } else {
-                    ScrollView([.vertical, .horizontal]) {
-                        Text(inspector.text).font(.system(.body, design: .monospaced)).textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading).padding(8)
-                    }
-                }
-            } else {
-                Spacer()
-                Text("Register a Git worktree, open its terminal, then inspect a selected commit or pipe in JSON.")
-                    .foregroundStyle(.secondary)
-                Spacer()
-            }
             Divider()
             Text(model.status.isEmpty ? "⌘⇧T  Open Terminal    ⌘⇧I  Paste & Inspect" : model.status)
                 .font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
@@ -319,26 +400,29 @@ struct KajoView: View {
     @ObservedObject var model: Workshop
     @ObservedObject var deck: TerminalDeck
 
+    private var commands: [KajoCommand] {
+        [
+            .init(title: "New Shell", detail: "Open another terminal", action: model.terminal),
+            .init(title: "Open Worktree Shell", detail: "Choose a Git worktree", action: model.openWorktreeShell),
+            .init(title: "Start Agent", detail: "Codex or Claude Code via Toimija", action: model.startAgent),
+            .init(title: "Next Attention", detail: "Jump to a marked agent", action: deck.nextAttention),
+            .init(title: "Review Changes", detail: "Staged and unstaged Git diff", action: model.review),
+            .init(title: "Open File", detail: "Read-only preview · ⌘P", action: model.openFile),
+            .init(title: "Open File Reference", detail: "Resolve selected path:line in this tab", action: model.openReference),
+            .init(title: "Inspect Commit", detail: "Resolve selected Git hash in this tab", action: model.inspectSelection),
+            .init(title: "Workshop", detail: "Projects and registered worktrees", action: model.toggleWorkshop),
+            .init(title: "Ohjaa · Briefing", detail: "Accepted knowledge for a worktree", action: { model.tool("ohjaa") }),
+            .init(title: "Toimija · Sessions", detail: "See who is working here", action: { model.tool("toimija") }),
+            .init(title: "Vessa · Token Usage", detail: "Local recorded usage by UTC day", action: { model.tool("vessa") }),
+            .init(title: "Sykli · Proof Status", detail: "Read local proof and review status", action: { model.tool("sykli") }),
+        ] + deck.sessions.map { session in
+            .init(title: "Switch to \(session.title)", detail: session.worktree ?? "Home shell", identity: session.id.uuidString,
+                  action: { deck.activate(session); deck.focus() })
+        }
+    }
+
     var body: some View {
         VStack(spacing: 0) {
-            HStack {
-                Button("New Shell", action: model.terminal)
-                Button("Inspect Here", action: model.inspectSelection)
-                Button("Start Agent", action: model.startAgent)
-                Button("Review Changes", action: model.review)
-                Button("Next Attention", action: deck.nextAttention)
-                Spacer()
-                Button(model.visible ? "Hide Workshop" : "Workshop", action: model.toggleWorkshop)
-            }.padding(8)
-            ScrollView(.horizontal) {
-                HStack(spacing: 12) {
-                    ForEach(deck.sessions) { session in
-                        TerminalTab(session: session, selected: deck.active === session,
-                                    activate: { deck.activate(session); deck.focus() },
-                                    close: { close(session) })
-                    }
-                }.padding(.horizontal, 8)
-            }
             HSplitView {
                 if let active = deck.active {
                     TerminalSurface(session: active).id(active.id).frame(minWidth: 300, minHeight: 220)
@@ -347,12 +431,73 @@ struct KajoView: View {
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
                 if model.visible { WorkshopView(model: model).frame(idealWidth: 440) }
+                if model.resultVisible, let inspector = model.inspector { resultPane(inspector) }
             }
-            if let status = deck.active?.failure ?? (deck.status.isEmpty ? nil : deck.status)
-                ?? (model.status.isEmpty ? nil : model.status) {
-                Text(status).font(.callout).frame(maxWidth: .infinity, alignment: .leading).padding(5)
-            }
+            Divider()
+            HStack {
+                if deck.sessions.count > 1 {
+                    ScrollView(.horizontal) {
+                        HStack(spacing: 10) {
+                            ForEach(deck.sessions) { session in
+                                TerminalTab(session: session, selected: deck.active === session,
+                                            activate: { deck.activate(session); deck.focus() },
+                                            close: { close(session) })
+                            }
+                        }
+                    }.fixedSize(horizontal: false, vertical: true)
+                }
+                Text(deck.active?.failure ?? (!deck.status.isEmpty ? deck.status :
+                    (!model.status.isEmpty ? model.status : deck.active?.title ?? "Kajo")))
+                    .lineLimit(1).foregroundStyle(.secondary)
+                Spacer(minLength: 8)
+                Button("⌘K Commands", action: model.showCommands).buttonStyle(.plain)
+            }.font(.caption).padding(.horizontal, 8).padding(.vertical, 5)
         }.frame(minWidth: 650, minHeight: 320)
+            .sheet(isPresented: $model.paletteVisible, onDismiss: {
+                if let action = model.palette.pending {
+                    model.palette.pending = nil
+                    action()
+                } else { deck.focus() }
+            }) {
+                CommandPalette(commands: commands, choose: { command in
+                    model.palette.pending = command.action
+                    model.paletteVisible = false
+                }, state: model.palette)
+            }
+    }
+
+    private func resultPane(_ inspector: ViewData) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text(inspector.title).font(.headline).lineLimit(2).textSelection(.enabled)
+                Spacer()
+                if let url = model.previewURL {
+                    Button("Open in TextEdit") {
+                        guard let editor = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.TextEdit") else {
+                            model.status = "TextEdit is unavailable."
+                            return
+                        }
+                        NSWorkspace.shared.open([url], withApplicationAt: editor,
+                                                configuration: NSWorkspace.OpenConfiguration())
+                    }
+                }
+                Button(action: model.hideResult) { Image(systemName: "xmark") }
+                    .accessibilityLabel("Close preview")
+            }
+            if let tree = inspector.tree {
+                ScrollView { OutlineGroup([tree], id: \.id, children: \.branches) { node in
+                    HStack(alignment: .top) {
+                        Text(node.key).fontWeight(.semibold)
+                        Text(node.value).foregroundStyle(.secondary)
+                    }.font(.system(.body, design: .monospaced)).textSelection(.enabled)
+                } }
+            } else {
+                ScrollView([.vertical, .horizontal]) {
+                    Text(inspector.text).font(.system(.body, design: .monospaced)).textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+        }.padding(12).frame(minWidth: 300, idealWidth: 420, maxHeight: .infinity, alignment: .topLeading)
     }
 
     private func close(_ session: TerminalSession) {
@@ -393,6 +538,8 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     @objc func newShell() { model.terminal() }
+    @objc func commands() { model.showCommands() }
+    @objc func openFile() { model.openFile() }
     @objc func workshop() { model.toggleWorkshop() }
     @objc func inspectHere() { model.inspectSelection() }
     @objc func startAgent() { model.startAgent() }
@@ -423,6 +570,18 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func runProbe(_ window: NSWindow) {
         Task { @MainActor in
             guard let view = model.terminals.active?.terminal else { exit(1) }
+            guard let command = NSEvent.keyEvent(with: .keyDown, location: .zero,
+                                                modifierFlags: .command, timestamp: 0,
+                                                windowNumber: window.windowNumber, context: nil,
+                                                characters: "k", charactersIgnoringModifiers: "k",
+                                                isARepeat: false, keyCode: 40),
+                  NSApp.mainMenu?.performKeyEquivalent(with: command) == true,
+                  model.paletteVisible else {
+                fputs("FAIL: ⌘K did not reach the command palette.\n", stderr)
+                model.terminals.stopAll()
+                exit(1)
+            }
+            model.paletteVisible = false
             let deadline = ContinuousClock.now.advanced(by: .seconds(8))
             func waitFor(_ predicate: () -> Bool) async -> Bool {
                 while ContinuousClock.now < deadline {
@@ -450,7 +609,7 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let grid = view.terminalStateSnapshot().dimensions
             view.send(txt: "print -r -- GRID_$(stty size)_OK\r")
             let passed = await waitFor { buffer().contains("GRID_\(grid.rows) \(grid.cols)_OK") }
-            print(passed ? "PASS Kajo.app: interactive zsh PTY; shell saw the resize from \(before) to \(grid.cols) columns."
+            print(passed ? "PASS Kajo.app: ⌘K command dispatch; interactive zsh PTY resized from \(before) to \(grid.cols) columns."
                          : "FAIL: app grid resized but the shell did not see it.")
             model.terminals.stopAll()
             exit(passed ? 0 : 1)
@@ -476,6 +635,14 @@ func runKajo() {
     menu.addItem(edit)
     let terminalMenu = NSMenuItem()
     terminalMenu.submenu = NSMenu(title: "Terminal")
+    for (title, action, key) in [
+        ("Commands", #selector(KajoApp.commands), "k"),
+        ("Open File", #selector(KajoApp.openFile), "p")
+    ] {
+        let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
+        item.target = delegate
+        terminalMenu.submenu?.addItem(item)
+    }
     for (title, action, key) in [
         ("New Shell", #selector(KajoApp.newShell), "t"),
         ("Workshop", #selector(KajoApp.workshop), "k"),

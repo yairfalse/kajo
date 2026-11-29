@@ -163,6 +163,7 @@ impl Deck {
         }
         let page = self.widget.append_page(&terminal, Some(&tab));
         self.widget.set_current_page(Some(page));
+        gtk::prelude::GtkWindowExt::set_focus(window, Some(&terminal));
         terminal.grab_focus();
         let in_progress = Rc::new(std::cell::Cell::new(true));
         terminal.connect_child_exited({

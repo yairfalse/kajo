@@ -2,6 +2,7 @@ pub mod attention;
 mod core;
 mod paths;
 pub mod transport;
+pub mod workbench;
 
 pub use core::*;
 pub use paths::*;

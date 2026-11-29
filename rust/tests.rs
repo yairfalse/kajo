@@ -14,6 +14,52 @@ use std::{
 };
 
 #[test]
+fn file_reference_reads_only_bounded_text_inside_its_worktree() {
+    use crate::workbench::preview_file;
+    use std::os::unix::fs::symlink;
+    let fixture = Fixture::new();
+    let tree = fixture.0.join("worktree");
+    fs::create_dir(&tree).unwrap();
+    let text = tree.join("code.txt");
+    fs::write(&text, "first\nsecond\nthird\n").unwrap();
+    let view = preview_file(&tree, Some("code.txt:2")).unwrap();
+    assert!(view.title.ends_with("code.txt:2") && view.text.contains(">     2  second"));
+    assert!(preview_file(&tree, Some("code.txt:900")).is_err());
+    fs::write(fixture.0.join("outside"), "do not preview").unwrap();
+    symlink(fixture.0.join("outside"), tree.join("link")).unwrap();
+    assert!(preview_file(&tree, Some("link")).is_err());
+    assert!(preview_file(&tree, Some("../outside")).is_err());
+    fs::write(tree.join("binary"), [0, 1]).unwrap();
+    assert!(preview_file(&tree, Some("binary")).is_err());
+    fs::write(tree.join("large"), vec![b'x'; 128 * 1024 + 1]).unwrap();
+    assert!(preview_file(&tree, Some("large")).is_err());
+    assert_eq!(
+        preview_file(&text, None).unwrap().text,
+        "first\nsecond\nthird\n"
+    );
+}
+
+#[test]
+fn workbench_tool_preserves_nonzero_exit_and_explicit_worktree() {
+    use crate::workbench::ToolView;
+    use std::os::unix::fs::symlink;
+    let fixture = Fixture::new();
+    assert!(Command::new("/usr/bin/git")
+        .arg("-C")
+        .arg(&fixture.0)
+        .args(["init", "-q"])
+        .status()
+        .unwrap()
+        .success());
+    let command = fixture.0.join("sykli");
+    symlink("/usr/bin/false", &command).unwrap();
+    let view = ToolView::Sykli.read(&command, &fixture.0).unwrap();
+    assert_eq!(view.title, "sykli status");
+    assert!(view.text.contains("Exit: 1") && view.text.contains("Worktree: "));
+    assert!(ToolView::Vessa.read(&command, &fixture.0).is_err());
+}
+
+#[test]
 fn agent_launch_and_review_use_the_verified_worktree() {
     let fixture = Fixture::new();
     let repo = fixture.0.join("worktree with spaces");

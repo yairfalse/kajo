@@ -18,6 +18,8 @@ private struct CoreCall: Encodable {
     var context: AgentContext? = nil
     var tool: String? = nil
     var task: String? = nil
+    var reference: String? = nil
+    var executable: String? = nil
 }
 
 private struct CoreReply<Value: Decodable>: Decodable {
@@ -116,6 +118,13 @@ final class JSONNode: Decodable {
 }
 
 enum Inspector {
+    static func preview(_ path: String, reference: String? = nil) throws -> ViewData {
+        try call(CoreCall(operation: "preview_file", path: path, reference: reference))
+    }
+
+    static func tool(_ name: String, executable: String, directory: String) throws -> ViewData {
+        try call(CoreCall(operation: "tool_view", path: directory, tool: name, executable: executable))
+    }
     static func inspect(_ request: Request) throws -> ViewData {
         try call(CoreCall(operation: "inspect", request: request))
     }

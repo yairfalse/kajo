@@ -60,7 +60,7 @@ $(APP_EXECUTABLE): $(MAC_SOURCES) Package.swift Package.resolved include/kajo.h 
 	mkdir -p $(APP)/Contents/MacOS $(APP)/Contents/Resources
 	cp Info.plist $(APP)/Contents/Info.plist
 	cp LICENSE $(APP)/Contents/Resources/
-	cp "$(SWIFT_BUILD)/checkouts/SwiftTerm/LICENSE" $(APP)/Contents/Resources/SwiftTerm-LICENSE
+	install -m 644 "$(SWIFT_BUILD)/checkouts/SwiftTerm/LICENSE" $(APP)/Contents/Resources/SwiftTerm-LICENSE
 	install -m 755 "$(SWIFT_BUILD)/release/kajo-macos" $@
 	codesign --force --sign - $(APP)
 

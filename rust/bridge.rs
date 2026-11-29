@@ -1,4 +1,5 @@
 use crate::attention::{issue_attention_token, AttentionSignal};
+use crate::workbench::{preview_file, ToolView};
 use crate::{
     agent_context, inspect, resolve_worktree, worktree_changes, AgentContext, AgentTool, Error,
     Request, Result, Workspace,
@@ -46,6 +47,15 @@ enum Call {
     WorktreeChanges {
         path: String,
     },
+    PreviewFile {
+        path: String,
+        reference: Option<String>,
+    },
+    ToolView {
+        tool: ToolView,
+        executable: String,
+        path: String,
+    },
     AttentionToken,
     AttentionSignal {
         request: Request,
@@ -85,6 +95,14 @@ fn dispatch(call: Call) -> Result<Value> {
         Call::WorktreeChanges { path } => {
             serde_json::to_value(worktree_changes(Path::new(&path))?)?
         }
+        Call::PreviewFile { path, reference } => {
+            serde_json::to_value(preview_file(Path::new(&path), reference.as_deref())?)?
+        }
+        Call::ToolView {
+            tool,
+            executable,
+            path,
+        } => serde_json::to_value(tool.read(Path::new(&executable), Path::new(&path))?)?,
         Call::AttentionToken => json!(issue_attention_token()?),
         Call::AttentionSignal { request } => serde_json::to_value(AttentionSignal::read(request)?)?,
     })

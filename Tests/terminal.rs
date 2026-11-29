@@ -181,6 +181,23 @@ fn real_keyboard_pty_vim_resize_and_worktree_switch() {
 
     let (app, window) = start(&fixture.0, &home, &data);
     assert_eq!(observed(&fixture.0, "ready"), home.to_str().unwrap());
+    keys(&["key", "ctrl+shift+k"]);
+    let palette = wait_for("command palette shortcut", || {
+        let output = xdo(&["search", "--onlyvisible", "--name", "^Kajo Commands$"]);
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .next()
+            .map(str::to_owned)
+    });
+    keys(&["windowfocus", "--sync", &palette]);
+    send("Next Attention");
+    wait_for("filtered command executes and closes the palette", || {
+        (!xdo(&["search", "--onlyvisible", "--name", "^Kajo Commands$"])
+            .status
+            .success())
+        .then_some(())
+    });
+    keys(&["windowfocus", "--sync", &window]);
     send(
         r#"[[ -t 0 && -t 1 && $ZSH_NAME == zsh ]] && print -r -- "$PWD" > "$KAJO_TERMINAL_TEST_STATE/home-cwd""#,
     );

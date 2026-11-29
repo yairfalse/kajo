@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 import SwiftTerm
 
-private enum TerminalEnvironment {
+enum TerminalEnvironment {
     static func inherited() -> [String: String] {
         var environment = ProcessInfo.processInfo.environment
         let home = NSHomeDirectory()
@@ -11,6 +11,11 @@ private enum TerminalEnvironment {
             + ["\(home)/.local/bin", "\(home)/.cargo/bin", "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"]
         environment["PATH"] = path.filter { seen.insert($0).inserted }.joined(separator: ":")
         return environment
+    }
+
+    static func executable(_ name: String) -> String? {
+        inherited()["PATH"]?.split(separator: ":").map { "\($0)/\(name)" }
+            .first { $0.hasPrefix("/") && FileManager.default.isExecutableFile(atPath: $0) }
     }
 }
 
@@ -96,9 +101,7 @@ final class TerminalDeck: ObservableObject {
     }
 
     func openAgent(context: AgentContext, tool: String, command: [String]) throws {
-        guard let program = command.first,
-              let path = TerminalEnvironment.inherited()["PATH"]?.split(separator: ":")
-                .map({ "\($0)/\(program)" }).first(where: { $0.hasPrefix("/") && FileManager.default.isExecutableFile(atPath: $0) })
+        guard let program = command.first, let path = TerminalEnvironment.executable(program)
         else { throw KajoError("Toimija is not on Kajo’s PATH. Launch Kajo from an environment that includes it.") }
         try open(directory: context.worktree, worktree: context.worktree,
                  titlePrefix: tool == "claude" ? "Claude Code" : "Codex",

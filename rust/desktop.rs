@@ -5,13 +5,17 @@ fn main() {
 }
 
 #[cfg(target_os = "linux")]
+mod palette;
+#[cfg(target_os = "linux")]
 mod terminal;
 
 #[cfg(target_os = "linux")]
 mod linux {
+    use super::palette;
     use super::terminal::Deck;
     use gtk::{gio, glib, prelude::*};
     use kajo::attention::AttentionSignal;
+    use kajo::workbench::{preview_file, ToolView};
     use kajo::{
         agent_context, inspect, resolve_worktree, transport::Server, worktree_changes,
         AgentContext, AgentTool, Error, JsonNode, Locations, Request, Result, Selection, ViewData,
@@ -25,6 +29,7 @@ mod linux {
         thread,
         time::Duration,
     };
+    use vte::prelude::*;
 
     pub fn run() -> glib::ExitCode {
         let app = gtk::Application::new(
@@ -75,6 +80,28 @@ mod linux {
         let button = gtk::Button::with_label(label);
         row.append(&button);
         button
+    }
+
+    async fn choose_path(window: &gtk::ApplicationWindow, folder: bool) -> Option<PathBuf> {
+        let (title, action) = if folder {
+            ("Choose Git Worktree", gtk::FileChooserAction::SelectFolder)
+        } else {
+            ("Preview a File", gtk::FileChooserAction::Open)
+        };
+        let dialog = gtk::FileChooserNative::new(
+            Some(title),
+            Some(window),
+            action,
+            Some("Open"),
+            Some("Cancel"),
+        );
+        let result = if dialog.run_future().await == gtk::ResponseType::Accept {
+            dialog.file().and_then(|file| file.path())
+        } else {
+            None
+        };
+        dialog.destroy();
+        result
     }
 
     async fn git_context(path: String) -> Result<AgentContext> {
@@ -324,18 +351,13 @@ mod linux {
         status.set_xalign(0.0);
         status.set_wrap(true);
         status.set_selectable(true);
-        let (deck, panel, inspect_here, agent, review, next_attention) = {
+        let (deck, panel, inspect_here, agent, review, next_attention, commands_button) = {
             let deck = Deck::new();
             let root = gtk::Box::new(gtk::Orientation::Vertical, 4);
-            let actions = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-            let new_shell = button("New Shell", &actions);
-            let inspect_here = button("Inspect Here", &actions);
-            let agent = button("Start Agent", &actions);
-            let review = button("Review Changes", &actions);
-            let next_attention = button("Next Attention", &actions);
-            let toggle = gtk::ToggleButton::with_label("Workshop");
-            actions.append(&toggle);
-            root.append(&actions);
+            let inspect_here = gtk::Button::with_label("Inspect Here");
+            let agent = gtk::Button::with_label("Start Agent");
+            let review = gtk::Button::with_label("Review Changes");
+            let next_attention = gtk::Button::with_label("Next Attention");
             let panel = gtk::Paned::new(gtk::Orientation::Horizontal);
             panel.set_start_child(Some(&deck.widget));
             panel.set_end_child(Some(&layout));
@@ -344,30 +366,12 @@ mod linux {
             panel.set_shrink_end_child(false);
             panel.set_vexpand(true);
             layout.set_visible(false);
-            toggle.connect_toggled({
-                let layout = layout.downgrade();
-                let deck = deck.clone();
-                move |toggle| {
-                    if let Some(layout) = layout.upgrade() {
-                        layout.set_visible(toggle.is_active());
-                    }
-                    if !toggle.is_active() {
-                        deck.focus();
-                    }
-                }
-            });
-            let toggle = toggle.downgrade();
-            layout.connect_visible_notify(move |layout| {
-                if let Some(toggle) = toggle.upgrade() {
-                    toggle.set_active(layout.is_visible());
-                }
-            });
-            new_shell.connect_clicked({
-                let terminal = terminal.clone();
-                move |_| terminal.emit_clicked()
-            });
             root.append(&panel);
-            root.append(&status);
+            let footer = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            status.set_hexpand(true);
+            footer.append(&status);
+            let commands_button = button("Commands  Ctrl+Shift+K", &footer);
+            root.append(&footer);
             window.set_child(Some(&root));
             (
                 deck,
@@ -376,6 +380,7 @@ mod linux {
                 agent,
                 review,
                 next_attention,
+                commands_button,
             )
         };
         let (sender, receiver) = mpsc::sync_channel(8);
@@ -520,14 +525,10 @@ mod linux {
                     return;
                 };
                 let active = || deck.active_worktree().ok().map(|(_, path)| path.into());
-                let Some(worktree) = (if panel.is_visible() {
+                let worktree = if panel.is_visible() {
                     repo.active_id().or_else(active)
                 } else {
                     active().or_else(|| repo.active_id())
-                }) else {
-                    status
-                        .set_text("Choose a registered worktree in Workshop, then start an agent.");
-                    return;
                 };
                 if !button.is_sensitive() {
                     return;
@@ -535,10 +536,16 @@ mod linux {
                 let (deck, status, button) = (deck.clone(), status.clone(), button.clone());
                 button.set_sensitive(false);
                 glib::spawn_future_local(async move {
-                    if let Err(error) =
-                        launch_agent(&window, &deck, worktree.to_string(), &status).await
-                    {
-                        status.set_text(&safe(&error.to_string()));
+                    let worktree = match worktree {
+                        Some(path) => Some(path.to_string()),
+                        None => choose_path(&window, true)
+                            .await
+                            .and_then(|path| path.into_os_string().into_string().ok()),
+                    };
+                    if let Some(worktree) = worktree {
+                        if let Err(error) = launch_agent(&window, &deck, worktree, &status).await {
+                            status.set_text(&safe(&error.to_string()));
+                        }
                     }
                     deck.focus();
                     button.set_sensitive(true);
@@ -556,20 +563,22 @@ mod linux {
             }
         });
         review.connect_clicked({
-            let (panel, inspector, deck, status) = (
+            let (window, panel, inspector, deck, status) = (
+                window.downgrade(),
                 panel.clone(),
                 inspector.clone(),
                 deck.clone(),
                 status.clone(),
             );
             move |button| {
-                let (terminal, directory) = match deck.active_worktree() {
-                    Ok(context) => context,
-                    Err(error) => {
-                        status.set_text(&safe(&error.to_string()));
-                        return;
-                    }
+                let Some(window) = window.upgrade() else {
+                    return;
                 };
+                let terminal = deck.active();
+                let directory = deck
+                    .active_worktree()
+                    .ok()
+                    .map(|(_, path)| PathBuf::from(path));
                 if !button.is_sensitive() {
                     return;
                 }
@@ -582,20 +591,19 @@ mod linux {
                 );
                 button.set_sensitive(false);
                 glib::spawn_future_local(async move {
-                    let result =
-                        gio::spawn_blocking(move || worktree_changes(Path::new(&directory))).await;
-                    if deck.is_active(&terminal) {
-                        match result {
-                            Ok(Ok(view)) => {
-                                inspector.present(&view);
-                                panel.set_visible(true);
-                                status.set_text("Showing worktree changes.");
-                            }
-                            Ok(Err(error)) => status.set_text(&safe(&error.to_string())),
-                            Err(_) => status.set_text("Could not review the worktree."),
+                    let directory = if directory.is_some() {
+                        directory
+                    } else {
+                        choose_path(&window, true).await
+                    };
+                    if let Some(directory) = directory {
+                        let result =
+                            gio::spawn_blocking(move || worktree_changes(&directory)).await;
+                        if deck.active() == terminal {
+                            show_workbench(result, &panel, &inspector, &status);
                         }
-                        deck.focus();
                     }
+                    deck.focus();
                     button.set_sensitive(true);
                 });
             }
@@ -714,7 +722,246 @@ mod linux {
                     });
             }
         });
+        let open_file = gtk::Button::with_label("Open File");
+        open_file.connect_clicked({
+            let (window, panel, inspector, deck, status) = (
+                window.downgrade(),
+                panel.clone(),
+                inspector.clone(),
+                deck.clone(),
+                status.clone(),
+            );
+            move |_| {
+                let Some(window) = window.upgrade() else {
+                    return;
+                };
+                let (panel, inspector, deck, status) = (
+                    panel.clone(),
+                    inspector.clone(),
+                    deck.clone(),
+                    status.clone(),
+                );
+                glib::spawn_future_local(async move {
+                    if let Some(path) = choose_path(&window, false).await {
+                        let result = gio::spawn_blocking(move || preview_file(&path, None)).await;
+                        show_workbench(result, &panel, &inspector, &status);
+                    }
+                    deck.focus();
+                });
+            }
+        });
+        let mut entries = Vec::new();
+        for (title, detail, target) in [
+            ("New Shell", "Open another terminal", &terminal),
+            ("Start Agent", "Codex or Claude Code via Toimija", &agent),
+            ("Next Attention", "Jump to a marked agent", &next_attention),
+            ("Review Changes", "Staged and unstaged Git diff", &review),
+            ("Open File", "Preview a local UTF-8 file", &open_file),
+            (
+                "Inspect Commit",
+                "Resolve the selected Git commit",
+                &inspect_here,
+            ),
+        ] {
+            let target = target.clone();
+            entries.push(palette::Entry::new(title, detail, move || {
+                target.emit_clicked()
+            }));
+        }
+        entries.push(palette::Entry::new(
+            "Workshop",
+            "Projects and registered worktrees",
+            {
+                let (panel, deck) = (panel.clone(), deck.clone());
+                move || {
+                    panel.set_visible(!panel.is_visible());
+                    deck.focus();
+                }
+            },
+        ));
+        for (title, forward) in [("Next Session", true), ("Previous Session", false)] {
+            let deck = deck.clone();
+            entries.push(palette::Entry::new(
+                title,
+                "Switch live terminal tabs",
+                move || deck.cycle(forward),
+            ));
+        }
+        entries.push(palette::Entry::new(
+            "Open Worktree Shell",
+            "Choose a Git worktree",
+            {
+                let (window, deck, status) = (window.downgrade(), deck.clone(), status.clone());
+                move || {
+                    let Some(window) = window.upgrade() else {
+                        return;
+                    };
+                    let (deck, status) = (deck.clone(), status.clone());
+                    glib::spawn_future_local(async move {
+                        if let Some(path) = choose_path(&window, true).await {
+                            match gio::spawn_blocking(move || resolve_worktree(&path)).await {
+                                Ok(Ok(root)) => {
+                                    if let Err(error) = deck.open(&window, Some(&root), &status) {
+                                        status.set_text(&safe(&error.to_string()));
+                                    }
+                                }
+                                Ok(Err(error)) => status.set_text(&safe(&error.to_string())),
+                                Err(_) => status.set_text("Could not resolve the worktree."),
+                            }
+                        }
+                        deck.focus();
+                    });
+                }
+            },
+        ));
+        entries.push(palette::Entry::new(
+            "Open File Reference",
+            "Resolve selected path:line in this tab",
+            {
+                let (window, panel, inspector, deck, status) = (
+                    window.downgrade(),
+                    panel.clone(),
+                    inspector.clone(),
+                    deck.clone(),
+                    status.clone(),
+                );
+                move || {
+                    let Ok((terminal, root)) = deck.active_worktree() else {
+                        status.set_text(
+                            "Open a worktree shell before resolving a terminal reference.",
+                        );
+                        return;
+                    };
+                    let Some(reference) = terminal
+                        .text_selected(vte::Format::Text)
+                        .filter(|text| !text.is_empty() && text.len() <= 4096)
+                    else {
+                        status.set_text("Select a file path or path:line in the terminal first.");
+                        return;
+                    };
+                    let Some(window) = window.upgrade() else {
+                        return;
+                    };
+                    let (panel, inspector, deck, status) = (
+                        panel.clone(),
+                        inspector.clone(),
+                        deck.clone(),
+                        status.clone(),
+                    );
+                    let reference = reference.to_string();
+                    glib::spawn_future_local(async move {
+                        let dialog = gtk::MessageDialog::builder()
+                            .transient_for(&window)
+                            .modal(true)
+                            .text("Open a local file reference?")
+                            .secondary_text(format!("{reference}\n\nResolve inside: {root}"))
+                            .buttons(gtk::ButtonsType::OkCancel)
+                            .build();
+                        let accept = dialog.run_future().await == gtk::ResponseType::Ok;
+                        dialog.close();
+                        if accept && deck.is_active(&terminal) {
+                            let result = gio::spawn_blocking(move || {
+                                preview_file(Path::new(&root), Some(&reference))
+                            })
+                            .await;
+                            if deck.is_active(&terminal) {
+                                show_workbench(result, &panel, &inspector, &status);
+                            }
+                        }
+                        deck.focus();
+                    });
+                }
+            },
+        ));
+        for (name, detail, tool) in [
+            (
+                "Ohjaa · Briefing",
+                "Accepted knowledge for a worktree",
+                ToolView::Ohjaa,
+            ),
+            (
+                "Toimija · Sessions",
+                "See who is working here",
+                ToolView::Toimija,
+            ),
+            (
+                "Vessa · Token Usage",
+                "Local recorded usage by UTC day",
+                ToolView::Vessa,
+            ),
+            (
+                "Sykli · Proof Status",
+                "Read local proof and review status",
+                ToolView::Sykli,
+            ),
+        ] {
+            let (window, panel, repo, inspector, deck, status) = (
+                window.downgrade(),
+                panel.clone(),
+                repo.clone(),
+                inspector.clone(),
+                deck.clone(),
+                status.clone(),
+            );
+            entries.push(palette::Entry::new(name, detail, move || {
+                let Some(window) = window.upgrade() else {
+                    return;
+                };
+                let (program, _) = tool.command();
+                let executable = glib::find_program_in_path(program).or_else(|| {
+                    let home = std::env::var_os("HOME").map(PathBuf::from)?;
+                    [home.join(".local/bin"), home.join(".cargo/bin")]
+                        .into_iter()
+                        .map(|path| path.join(program))
+                        .find(|path| path.is_file())
+                });
+                let Some(executable) = executable else {
+                    status.set_text(&format!(
+                        "{program} isn’t installed or isn’t on Kajo’s PATH."
+                    ));
+                    return;
+                };
+                let path = deck
+                    .active_worktree()
+                    .ok()
+                    .map(|(_, path)| PathBuf::from(path))
+                    .or_else(|| repo.active_id().map(|id| PathBuf::from(id.as_str())));
+                let (panel, inspector, deck, status) = (
+                    panel.clone(),
+                    inspector.clone(),
+                    deck.clone(),
+                    status.clone(),
+                );
+                glib::spawn_future_local(async move {
+                    let directory = if matches!(tool, ToolView::Vessa) {
+                        std::env::var_os("HOME").map(PathBuf::from)
+                    } else if path.is_some() {
+                        path
+                    } else {
+                        choose_path(&window, true).await
+                    };
+                    if let Some(directory) = directory {
+                        status.set_text("Working…");
+                        let result =
+                            gio::spawn_blocking(move || tool.read(&executable, &directory)).await;
+                        show_workbench(result, &panel, &inspector, &status);
+                    }
+                    deck.focus();
+                });
+            }));
+        }
+        commands_button.connect_clicked({
+            let (window, deck) = (window.downgrade(), deck.clone());
+            move |_| {
+                if let Some(window) = window.upgrade() {
+                    let deck = deck.clone();
+                    palette::open(&window, entries.clone(), move || deck.focus());
+                }
+            }
+        });
         for (name, shortcut, button) in [
+            ("commands", "<Control><Shift>k", commands_button),
+            ("open-file", "<Control><Shift>p", open_file),
             ("open-terminal", "<Control><Shift>t", terminal),
             ("inspect-here", "<Control><Shift>i", inspect_here),
             ("start-agent", "<Control><Shift>a", agent),
@@ -829,6 +1076,23 @@ mod linux {
         window.present();
         if let Err(error) = deck.open(&window, None, &shell_status) {
             shell_status.set_text(&safe(&error.to_string()));
+        }
+    }
+
+    fn show_workbench(
+        result: std::thread::Result<Result<ViewData>>,
+        panel: &gtk::Box,
+        inspector: &Inspector,
+        status: &gtk::Label,
+    ) {
+        match result {
+            Ok(Ok(view)) => {
+                status.set_text(&safe(&view.title));
+                inspector.present(&view);
+                panel.set_visible(true);
+            }
+            Ok(Err(error)) => status.set_text(&safe(&error.to_string())),
+            Err(_) => status.set_text("The command could not finish."),
         }
     }
 }

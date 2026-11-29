@@ -24,11 +24,15 @@ make install    # user-local installation from this checkout
 
 ## Use the terminal and workshop
 
-1. Kajo opens a live shell in your home directory. It uses your `SHELL`, otherwise zsh (or `/bin/sh` on Linux if zsh is unavailable). Click **Workshop** to add a project and **Register…** a Git worktree.
+1. Kajo opens a live shell in your home directory. It uses your `SHELL`, otherwise zsh (or `/bin/sh` on Linux if zsh is unavailable). Press **⌘K** on Mac or **Ctrl+Shift+K** on Linux to search commands. Choose **Open Worktree Shell** to pick a worktree directly, or **Workshop** to register one.
 2. Choose a worktree and press **⌘⇧T** on Mac or **Ctrl+Shift+T** on Linux to start a shell there. Switch tabs with **⌘⇧[/]** on Mac or **Ctrl+Shift+Page Up/Down** on Linux. Local shells are owned by the app; closing a running tab or quitting asks for confirmation and does not detach the shell.
 3. In a worktree tab, run `git log --oneline`, select the hash, and choose **Inspect Here** (**⌘⇧I** / **Ctrl+Shift+I**). Confirm the displayed worktree to inspect the commit. **Review Changes** (**⌘⇧R** / **Ctrl+Shift+R**) shows the active tab's staged and unstaged changes.
 4. **Start Agent** (**⌘⇧A** / **Ctrl+Shift+A**) previews the worktree and branch. Choose Codex or Claude Code and enter the task. Kajo launches optional `toimija` from its `PATH`; the chosen agent must also be installed. On Mac, if Finder's environment cannot find Toimija, run `.build/Kajo.app/Contents/MacOS/kajo` from a shell that can. Toimija adds its own repository session packet at launch.
 5. An agent hook can run `kajo attention 'Review ready'` if it inherited the tab's token. This marks the tab without moving focus. **Next Attention** (**⌘⇧N** / **Ctrl+Shift+N**) jumps to and acknowledges the oldest request. Kajo does not infer attention from terminal output, record prompts or terminal I/O, or resume an ended agent.
+
+Use **⌘P** on Mac or **Ctrl+Shift+P** on Linux for a read-only UTF-8 file preview (up to 128 KiB). To resolve a terminal reference, select text such as `src/store.rs:84` in a worktree tab and choose **Open File Reference**. Kajo asks before opening it and refuses paths outside that worktree.
+
+The palette includes **Ohjaa · Briefing**, **Toimija · Sessions**, **Vessa · Token Usage**, and **Sykli · Proof Status**. The views run the installed local tools on request. Ohjaa, Toimija, and Sykli take a worktree; Vessa shows local recorded usage by UTC day, not a per-worktree total. Missing executables and reported errors are shown explicitly. Kajo does not install any of these tools, apply knowledge, start verification, or collect transcript text with these views.
 
 Enter a commit ID, path, or JSON in the inspector, or publish from a terminal while the desktop app is open:
 
