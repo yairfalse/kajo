@@ -20,6 +20,7 @@ private struct CoreCall: Encodable {
     var task: String? = nil
     var reference: String? = nil
     var executable: String? = nil
+    var worktrees: [String]? = nil
 }
 
 private struct CoreReply<Value: Decodable>: Decodable {
@@ -109,6 +110,31 @@ struct ViewData: Decodable {
     let tree: JSONNode?
 }
 
+struct WorkSessionRow: Decodable, Identifiable {
+    let id: String
+    let pid: Int32
+    let agent: [String]
+    let worktree: String
+    let branch: String?
+    let intent: String?
+    let scope: [String]
+    let started_at: UInt64
+    let liveness: String
+    let pid_check: String
+
+    var state: String {
+        if liveness == "stale" { return "Stale" }
+        if liveness == "active" && pid_check == "alive" { return "Live" }
+        return "Unverified"
+    }
+}
+
+struct WorkSessionReport: Decodable {
+    let sessions: [WorkSessionRow]
+    let notices: [String]
+    let partial: Bool
+}
+
 final class JSONNode: Decodable {
     private enum CodingKeys: String, CodingKey { case key, value, children }
     let id = UUID()
@@ -118,6 +144,10 @@ final class JSONNode: Decodable {
 }
 
 enum Inspector {
+    static func workSessions(_ executable: String, worktrees: [String]) throws -> WorkSessionReport {
+        try call(CoreCall(operation: "work_sessions", executable: executable, worktrees: worktrees))
+    }
+
     static func preview(_ path: String, reference: String? = nil) throws -> ViewData {
         try call(CoreCall(operation: "preview_file", path: path, reference: reference))
     }

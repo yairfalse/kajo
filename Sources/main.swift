@@ -16,11 +16,16 @@ final class Workshop: ObservableObject {
     @Published var visible = false
     @Published var resultVisible = false
     @Published var paletteVisible = false
+    @Published var sessionsVisible = false
+    @Published private(set) var loadingSessions = false
+    @Published private(set) var sessionReport: WorkSessionReport?
+    @Published private(set) var sessionError: String?
     @Published var previewURL: URL?
     let palette = PaletteState()
     let terminals = TerminalDeck()
     private var directory: URL?
     private var server: LocalServer?
+    private var extraSessionRoot: String?
 
     func start() {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -207,6 +212,48 @@ final class Workshop: ObservableObject {
         if name == "vessa" { run(NSHomeDirectory()) }
         else if let path = chosenWorktree { run(path) }
         else { chooseWorktree(run) }
+    }
+
+    func openSessions() {
+        guard !loadingSessions else { return }
+        if sessionRoots.isEmpty {
+            chooseWorktree { [weak self] path in
+                self?.extraSessionRoot = path
+                self?.refreshSessions()
+                self?.sessionsVisible = true
+            }
+        } else {
+            refreshSessions()
+            sessionsVisible = true
+        }
+    }
+
+    private var sessionRoots: [String] {
+        [terminals.active?.worktree, repository, extraSessionRoot].compactMap { $0 }
+            + terminals.sessions.compactMap(\.worktree) + workspace.projects.flatMap(\.repositories)
+    }
+
+    func refreshSessions() {
+        guard !loadingSessions else { return }
+        sessionReport = nil
+        sessionError = nil
+        guard let executable = TerminalEnvironment.executable("toimija") else {
+            sessionError = "Toimija isn’t installed or isn’t on Kajo’s PATH."
+            return
+        }
+        let roots = sessionRoots
+        loadingSessions = true
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let result = Result { try Inspector.workSessions(executable, worktrees: roots) }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.loadingSessions = false
+                switch result {
+                case let .success(report): self.sessionReport = report
+                case let .failure(error): self.sessionError = error.localizedDescription
+                }
+            }
+        }
     }
 
     func inspectSelection() {
@@ -457,7 +504,7 @@ struct KajoView: View {
             .init(title: "Inspect Commit", detail: "Resolve selected Git hash in this tab", action: model.inspectSelection),
             .init(title: "Workshop", detail: "Projects and registered worktrees", action: model.toggleWorkshop),
             .init(title: "Ohjaa · Briefing", detail: "Accepted knowledge for a worktree", action: { model.tool("ohjaa") }),
-            .init(title: "Toimija · Sessions", detail: "See who is working here", action: { model.tool("toimija") }),
+            .init(title: "Agent Sessions", detail: "Toimija · Who’s working, why, and where · ⌘⇧S", action: model.openSessions),
             .init(title: "Vessa · Token Usage", detail: "Local recorded usage by UTC day", action: { model.tool("vessa") }),
             .init(title: "Sykli · Proof Status", detail: "Read local proof and review status", action: { model.tool("sykli") }),
         ] + deck.sessions.map { session in
@@ -512,6 +559,9 @@ struct KajoView: View {
                     model.palette.pending = command.action
                     model.paletteVisible = false
                 }, state: model.palette)
+            }
+            .sheet(isPresented: $model.sessionsVisible, onDismiss: { deck.focus() }) {
+                WorkSessionsView(model: model, deck: deck)
             }
     }
 
@@ -623,6 +673,7 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc func workshop() { model.toggleWorkshop() }
     @objc func inspectHere() { model.inspectSelection() }
     @objc func startAgent() { model.startAgent() }
+    @objc func agentSessions() { model.openSessions() }
     @objc func nextAttention() { model.terminals.nextAttention() }
     @objc func review() { model.review() }
     @objc func nextPane() { model.terminals.cycle(1) }
@@ -719,10 +770,57 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 model.terminals.stopAll()
                 exit(1)
             }
+            if let root = ProcessInfo.processInfo.environment["KAJO_SESSION_PROBE_ROOT"] {
+                do { try await verifyAgentSessionJump(root, window: window) }
+                catch {
+                    fputs("FAIL: \(error.localizedDescription)\n", stderr)
+                    model.terminals.stopAll()
+                    exit(1)
+                }
+            }
             print("PASS Kajo.app: ⌘K; ⌘T, ⌘1, ⌘9 and ⌘W with shell focus; terminal color; zsh PTY resized from \(before) to \(grid.cols) columns.")
             model.terminals.stopAll()
             exit(0)
         }
+    }
+
+    private func verifyAgentSessionJump(_ root: String, window: NSWindow) async throws {
+        let deck = model.terminals
+        let context = try AgentContext.load(root)
+        guard let executable = TerminalEnvironment.executable("toimija") else {
+            throw KajoError("The agent session probe needs Toimija on PATH.")
+        }
+        func launch(_ intent: String) throws -> TerminalSession {
+            try deck.openAgent(context: context, tool: "codex",
+                               command: ["toimija", "run", "--intent=\(intent)", "--", "/bin/sleep", "15"])
+            guard let tab = deck.active else { throw KajoError("The agent probe tab did not open.") }
+            return tab
+        }
+        let first = try launch("Probe first tab")
+        let deadline = ContinuousClock.now.advanced(by: .seconds(8))
+        while first.terminal.process.shellPid == 0 && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        guard first.terminal.process.shellPid > 0 else { throw KajoError("First wrapper did not start.") }
+        let second = try launch("Probe second tab")
+        while ContinuousClock.now < deadline {
+            let report = try Inspector.workSessions(executable, worktrees: [context.worktree, context.worktree])
+            if let a = report.sessions.first(where: { $0.intent == "Probe first tab" }),
+               let b = report.sessions.first(where: { $0.intent == "Probe second tab" }) {
+                guard !report.partial, a.id != b.id, deck.tab(for: a) === first, deck.tab(for: b) === second,
+                      deck.jump(to: a) else {
+                    throw KajoError("The real Toimija report did not map both wrappers to the right tabs.")
+                }
+                while window.firstResponder !== first.terminal && ContinuousClock.now < deadline {
+                    try await Task.sleep(for: .milliseconds(25))
+                }
+                guard window.firstResponder === first.terminal else { throw KajoError("The jump did not focus the first agent tab.") }
+                print("PASS Kajo.app: two real Toimija wrappers in one worktree resolve to separate tabs; jump focuses the intended terminal.")
+                return
+            }
+            try await Task.sleep(for: .milliseconds(60))
+        }
+        throw KajoError("Toimija did not report both probe sessions.")
     }
 }
 
@@ -759,6 +857,7 @@ func runKajo() {
         ("Workshop", #selector(KajoApp.workshop), "k"),
         ("Inspect Here", #selector(KajoApp.inspectHere), "i"),
         ("Start Agent", #selector(KajoApp.startAgent), "a"),
+        ("Agent Sessions", #selector(KajoApp.agentSessions), "s"),
         ("Next Attention", #selector(KajoApp.nextAttention), "n"),
         ("Review Changes", #selector(KajoApp.review), "r"),
         ("Next Tab", #selector(KajoApp.nextPane), "]"),

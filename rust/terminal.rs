@@ -1,7 +1,14 @@
 use gtk::{gdk, gio, glib, prelude::*};
 use kajo::attention::{issue_attention_token, AttentionSignal, ATTENTION_TOKEN_ENV};
+use kajo::workbench::WorkSession;
 use kajo::{AgentContext, AgentTool, Error, Result};
-use std::{cell::RefCell, env, path::Path, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    env,
+    path::Path,
+    rc::Rc,
+    time::{SystemTime, UNIX_EPOCH},
+};
 use vte::prelude::*;
 
 const MAX_PANES: u32 = 12;
@@ -24,6 +31,7 @@ struct AttentionTab {
     widget: glib::WeakRef<vte::Terminal>,
     label: glib::WeakRef<gtk::Label>,
     token: String,
+    launcher: Rc<Cell<Option<(i32, u64)>>>,
     pending: Option<(u64, String)>,
 }
 
@@ -141,11 +149,13 @@ impl Deck {
 
         let label = gtk::Label::new(Some(&title));
         let token = title_prefix.map(|_| issue_attention_token()).transpose()?;
+        let launcher = Rc::new(Cell::new(None));
         if let Some(token) = &token {
             self.attention.borrow_mut().tabs.push(AttentionTab {
                 widget: terminal.downgrade(),
                 label: label.downgrade(),
                 token: token.clone(),
+                launcher: launcher.clone(),
                 pending: None,
             });
         }
@@ -168,10 +178,12 @@ impl Deck {
         let in_progress = Rc::new(std::cell::Cell::new(true));
         terminal.connect_child_exited({
             let in_progress = in_progress.clone();
+            let launcher = launcher.clone();
             let label = label.downgrade();
             let title = title.clone();
             move |terminal, _| {
                 in_progress.set(false);
+                launcher.set(None);
                 terminal.set_input_enabled(false);
                 if let Some(label) = label.upgrade() {
                     let mark = if label.text().starts_with("● ") {
@@ -243,6 +255,10 @@ impl Deck {
             "{ATTENTION_TOKEN_ENV}={}",
             token.as_deref().unwrap_or_default()
         );
+        let launched_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .map(|now| now.as_secs());
         terminal.spawn_async(
             vte::PtyFlags::DEFAULT,
             Some(&cwd),
@@ -253,6 +269,11 @@ impl Deck {
             5_000,
             None::<&gio::Cancellable>,
             move |result| {
+                if let Ok(pid) = result.as_ref() {
+                    if token.is_some() && in_progress.get() {
+                        launcher.set(launched_at.map(|time| (pid.0, time)));
+                    }
+                }
                 if let Err(error) = result {
                     in_progress.set(false);
                     if let Some(terminal) = terminal_ref.upgrade() {
@@ -351,6 +372,45 @@ impl Deck {
             .set_current_page(Some(self.widget.page_num(&terminal)?));
         terminal.grab_focus();
         Some(reason)
+    }
+
+    pub fn worktree_paths(&self) -> Vec<String> {
+        self.worktrees
+            .borrow()
+            .iter()
+            .map(|(_, path)| path.clone())
+            .collect()
+    }
+
+    pub fn session_tab(&self, row: &WorkSession) -> Option<vte::Terminal> {
+        if row.pid <= 0 || row.liveness != "active" || row.pid_check != "alive" {
+            return None;
+        }
+        let attention = self.attention.borrow();
+        let worktrees = self.worktrees.borrow();
+        attention.tabs.iter().find_map(|tab| {
+            let (pid, launched_at) = tab.launcher.get()?;
+            let terminal = tab.widget.upgrade()?;
+            (pid == row.pid
+                && launched_at <= row.started_at
+                && worktrees
+                    .iter()
+                    .any(|(widget, path)| widget == &terminal && path == &row.worktree)
+                && self.widget.page_num(&terminal).is_some())
+            .then_some(terminal)
+        })
+    }
+
+    pub fn jump_to_session(&self, row: &WorkSession) -> bool {
+        let Some(page) = self
+            .session_tab(row)
+            .and_then(|terminal| self.widget.page_num(&terminal))
+        else {
+            return false;
+        };
+        self.widget.set_current_page(Some(page));
+        self.focus();
+        true
     }
 
     pub fn active_worktree(&self) -> Result<(vte::Terminal, String)> {

@@ -60,6 +60,34 @@ fn workbench_tool_preserves_nonzero_exit_and_explicit_worktree() {
 }
 
 #[test]
+fn failed_toimija_lookup_does_not_report_an_empty_complete_roster() {
+    use crate::workbench::work_sessions;
+    use std::os::unix::fs::symlink;
+    let fixture = Fixture::new();
+    assert!(Command::new("/usr/bin/git")
+        .arg("-C")
+        .arg(&fixture.0)
+        .args(["init", "-q"])
+        .status()
+        .unwrap()
+        .success());
+    let command = fixture.0.join("toimija");
+    symlink("/usr/bin/false", &command).unwrap();
+    let report = work_sessions(
+        &command,
+        &[
+            fixture.0.to_string_lossy().into_owned(),
+            fixture.0.join("missing").to_string_lossy().into_owned(),
+        ],
+    )
+    .unwrap();
+    assert!(report.partial && report.sessions.is_empty());
+    assert_eq!(report.notices.len(), 2);
+    assert!(report.notices[0].contains("Toimija exited with 1"));
+    assert!(report.notices[1].contains("/missing:"));
+}
+
+#[test]
 fn agent_launch_and_review_use_the_verified_worktree() {
     let fixture = Fixture::new();
     let repo = fixture.0.join("worktree with spaces");

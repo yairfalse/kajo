@@ -15,7 +15,7 @@ mod linux {
     use super::terminal::Deck;
     use gtk::{gio, glib, prelude::*};
     use kajo::attention::AttentionSignal;
-    use kajo::workbench::{preview_file, ToolView};
+    use kajo::workbench::{preview_file, work_sessions, ToolView, WorkSessions};
     use kajo::{
         agent_context, inspect, resolve_worktree, transport::Server, worktree_changes,
         AgentContext, AgentTool, Error, JsonNode, Locations, Request, Result, Selection, ViewData,
@@ -779,6 +779,85 @@ mod linux {
                 }
             },
         ));
+        let agent_sessions = gio::SimpleAction::new("agent-sessions", None);
+        agent_sessions.connect_activate({
+            let (window, deck, state, status, repo) = (
+                window.downgrade(),
+                deck.clone(),
+                state.clone(),
+                status.clone(),
+                repo.clone(),
+            );
+            move |action, _| {
+                let Some(window) = window.upgrade() else {
+                    return;
+                };
+                let Some(executable) = local_tool("toimija") else {
+                    status.set_text("Toimija isn’t installed or isn’t on Kajo’s PATH.");
+                    return;
+                };
+                let mut roots: Vec<String> = deck
+                    .active_worktree()
+                    .ok()
+                    .map(|(_, path)| path)
+                    .into_iter()
+                    .chain(repo.active_id().map(|id| id.to_string()))
+                    .collect();
+                roots.extend(deck.worktree_paths());
+                roots.extend(
+                    state
+                        .borrow()
+                        .workspace
+                        .projects
+                        .iter()
+                        .flat_map(|project| project.repositories.iter().cloned()),
+                );
+                let (deck, status, action) = (deck.clone(), status.clone(), action.clone());
+                action.set_enabled(false);
+                glib::spawn_future_local(async move {
+                    if roots.is_empty() {
+                        roots.extend(
+                            choose_path(&window, true)
+                                .await
+                                .and_then(|path| path.into_os_string().into_string().ok()),
+                        );
+                    }
+                    if !roots.is_empty() {
+                        loop {
+                            status.set_text("Looking up Toimija sessions…");
+                            let (paths, path) = (roots.clone(), executable.clone());
+                            match gio::spawn_blocking(move || work_sessions(&path, &paths)).await {
+                                Ok(Ok(report)) => {
+                                    status.set_text("");
+                                    if !show_sessions(&window, &deck, &report).await {
+                                        break;
+                                    }
+                                }
+                                Ok(Err(error)) => {
+                                    status.set_text(&safe(&error.to_string()));
+                                    break;
+                                }
+                                Err(_) => {
+                                    status.set_text("The session lookup could not finish.");
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    deck.focus();
+                    action.set_enabled(true);
+                });
+            }
+        });
+        window.add_action(&agent_sessions);
+        app.set_accels_for_action("win.agent-sessions", &["<Control><Shift>s"]);
+        entries.push(palette::Entry::new(
+            "Agent Sessions",
+            "Toimija · Who’s working, why, and where",
+            move || {
+                agent_sessions.activate(None);
+            },
+        ));
         for (title, forward) in [("Next Session", true), ("Previous Session", false)] {
             let deck = deck.clone();
             entries.push(palette::Entry::new(
@@ -880,11 +959,6 @@ mod linux {
                 ToolView::Ohjaa,
             ),
             (
-                "Toimija · Sessions",
-                "See who is working here",
-                ToolView::Toimija,
-            ),
-            (
                 "Vessa · Token Usage",
                 "Local recorded usage by UTC day",
                 ToolView::Vessa,
@@ -908,13 +982,7 @@ mod linux {
                     return;
                 };
                 let (program, _) = tool.command();
-                let executable = glib::find_program_in_path(program).or_else(|| {
-                    let home = std::env::var_os("HOME").map(PathBuf::from)?;
-                    [home.join(".local/bin"), home.join(".cargo/bin")]
-                        .into_iter()
-                        .map(|path| path.join(program))
-                        .find(|path| path.is_file())
-                });
+                let executable = local_tool(program);
                 let Some(executable) = executable else {
                     status.set_text(&format!(
                         "{program} isn’t installed or isn’t on Kajo’s PATH."
@@ -1076,6 +1144,133 @@ mod linux {
         window.present();
         if let Err(error) = deck.open(&window, None, &shell_status) {
             shell_status.set_text(&safe(&error.to_string()));
+        }
+    }
+
+    fn local_tool(program: &str) -> Option<PathBuf> {
+        glib::find_program_in_path(program).or_else(|| {
+            let home = std::env::var_os("HOME").map(PathBuf::from)?;
+            [home.join(".local/bin"), home.join(".cargo/bin")]
+                .into_iter()
+                .map(|path| path.join(program))
+                .find(|path| path.is_file())
+        })
+    }
+
+    async fn show_sessions(
+        window: &gtk::ApplicationWindow,
+        deck: &Deck,
+        report: &WorkSessions,
+    ) -> bool {
+        fn line(parent: &gtk::Box, text: &str, dim: bool) {
+            let label = gtk::Label::new(Some(&safe(text)));
+            label.set_xalign(0.0);
+            label.set_wrap(true);
+            label.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+            label.set_selectable(true);
+            if dim {
+                label.add_css_class("dim-label");
+            }
+            parent.append(&label);
+        }
+        let dialog = gtk::Dialog::builder()
+            .transient_for(window)
+            .modal(true)
+            .title("Agent Sessions")
+            .default_width(680)
+            .default_height(425)
+            .build();
+        dialog.add_button("Refresh", gtk::ResponseType::Apply);
+        dialog.add_button("Done", gtk::ResponseType::Close);
+        let list = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        list.set_margin_top(12);
+        list.set_margin_bottom(12);
+        list.set_margin_start(12);
+        list.set_margin_end(12);
+        line(&list, "Toimija · open and registered worktrees", true);
+        if report.partial {
+            line(&list, "Some sessions may be missing.", false);
+        }
+        for notice in &report.notices {
+            line(&list, notice, true);
+        }
+        if report.sessions.is_empty() && !report.partial {
+            line(&list, "No Toimija sessions in these worktrees.", true);
+        }
+        let mut first_jump = None;
+        for (index, row) in report.sessions.iter().enumerate() {
+            list.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+            let summary = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            let live = row.liveness == "active" && row.pid_check == "alive";
+            let state = if row.liveness == "stale" {
+                "Stale"
+            } else if live {
+                "Live"
+            } else {
+                "Unverified"
+            };
+            let agent = row
+                .agent
+                .first()
+                .map(String::as_str)
+                .unwrap_or("Unknown agent");
+            line(&summary, &format!("{agent} · {state}"), false);
+            if deck.session_tab(row).is_some() {
+                let jump = gtk::Button::with_label("Jump to Tab");
+                let dialog = dialog.downgrade();
+                jump.connect_clicked(move |_| {
+                    if let Some(dialog) = dialog.upgrade() {
+                        dialog.response(gtk::ResponseType::Other(index as u16));
+                    }
+                });
+                if first_jump.is_none() {
+                    first_jump = Some(jump.clone());
+                }
+                summary.append(&jump);
+            } else {
+                line(
+                    &summary,
+                    if live { "Outside Kajo" } else { "Not jumpable" },
+                    true,
+                );
+            }
+            list.append(&summary);
+            line(
+                &list,
+                row.intent.as_deref().unwrap_or("No intent declared"),
+                false,
+            );
+            line(
+                &list,
+                &format!(
+                    "{} · {}",
+                    row.branch.as_deref().unwrap_or("No branch"),
+                    row.worktree
+                ),
+                true,
+            );
+            if !row.scope.is_empty() {
+                line(&list, &format!("Scope: {}", row.scope.join(", ")), true);
+            }
+        }
+        dialog.content_area().append(
+            &gtk::ScrolledWindow::builder()
+                .vexpand(true)
+                .child(&list)
+                .build(),
+        );
+        if let Some(button) = first_jump.as_ref() {
+            gtk::prelude::GtkWindowExt::set_focus(&dialog, Some(button));
+        }
+        let response = dialog.run_future().await;
+        dialog.close();
+        match response {
+            gtk::ResponseType::Apply => true,
+            gtk::ResponseType::Other(index) => report
+                .sessions
+                .get(index as usize)
+                .is_some_and(|row| !deck.jump_to_session(row)),
+            _ => false,
         }
     }
 

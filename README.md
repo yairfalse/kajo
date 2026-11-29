@@ -32,7 +32,9 @@ make install    # user-local installation from this checkout
 
 Use **⌘P** on Mac or **Ctrl+Shift+P** on Linux for a read-only UTF-8 file preview (up to 128 KiB). To resolve a terminal reference, select text such as `src/store.rs:84` in a worktree tab and choose **Open File Reference**. Kajo asks before opening it and refuses paths outside that worktree.
 
-The palette includes **Ohjaa · Briefing**, **Toimija · Sessions**, **Vessa · Token Usage**, and **Sykli · Proof Status**. The views run the installed local tools on request. Ohjaa, Toimija, and Sykli take a worktree; Vessa shows local recorded usage by UTC day, not a per-worktree total. Missing executables and reported errors are shown explicitly. Kajo does not install any of these tools, apply knowledge, start verification, or collect transcript text with these views.
+**Agent Sessions** (**⌘⇧S** / **Ctrl+Shift+S**) asks Toimija who is working across open and registered worktrees. It shows the agent, declared intent and scope, branch, worktree, and reported status. Use **Jump to Tab** for a verified session launched by Kajo, or **Refresh** to check for changes. Sessions started elsewhere are visible but cannot be attached from Kajo. Unregistered worktrees without an open tab are not scanned.
+
+The palette also includes **Ohjaa · Briefing**, **Vessa · Token Usage**, and **Sykli · Proof Status**. The views run the installed local tools on request. Ohjaa and Sykli take a worktree; Vessa shows local recorded usage by UTC day, not a per-worktree total. Missing executables and reported errors are shown explicitly. Kajo does not install any of these tools, apply knowledge, start verification, or collect transcript text with these views.
 
 Enter a commit ID, path, or JSON in the inspector, or publish from a terminal while the desktop app is open:
 

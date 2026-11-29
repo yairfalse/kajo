@@ -119,11 +119,23 @@ fn build_toimija_fixture(fixture: &Path) {
     let source = fixture.join("fixture.rs");
     fs::write(
         &source,
-        r#"
+        r##"
 fn main() {
     let root = std::path::PathBuf::from(std::env::var_os("KAJO_TERMINAL_TEST_STATE").unwrap());
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    if args == ["sessions", "--json"] {
+        print!("{}", std::fs::read_to_string(root.join("session-report")).unwrap());
+        return;
+    }
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let pid = std::process::id();
+    let cwd = std::env::current_dir().unwrap();
+    std::fs::write(root.join("session-report"), format!(
+        r#"{{"sessions":[{{"id":"{now}-{pid}","pid":{pid},"agent":["codex"],"worktree":{:?},"branch":"test","intent":"Review fixture","scope":[],"started_at":{now},"liveness":"active","pid_check":"alive"}}],"warnings":[],"coverage":{{"status":"available"}}}}"#,
+        cwd.to_str().unwrap()
+    )).unwrap();
     let mut proof = format!("{}\n", std::env::current_dir().unwrap().display());
-    for argument in std::env::args().skip(1) {
+    for argument in args {
         proof.push_str(&argument);
         proof.push('\n');
     }
@@ -134,9 +146,12 @@ fn main() {
     std::fs::write(root.join("attention-sent"), sent.stdout).unwrap();
     let mut reply = String::new();
     std::io::stdin().read_line(&mut reply).unwrap();
+    std::fs::write(root.join("agent-session-jump"), reply.trim()).unwrap();
+    reply.clear();
+    std::io::stdin().read_line(&mut reply).unwrap();
     std::fs::write(root.join("agent-reply"), reply).unwrap();
 }
-"#,
+"##,
     )
     .unwrap();
     assert!(Command::new("rustc")
@@ -301,6 +316,30 @@ fn real_keyboard_pty_vim_resize_and_worktree_switch() {
         observed(&fixture.0, "before-attention"),
         repo.to_str().unwrap()
     );
+    keys(&["key", "ctrl+shift+s"]);
+    let sessions = wait_for("Agent Sessions dialog", || {
+        let output = xdo(&["search", "--onlyvisible", "--name", "^Agent Sessions$"]);
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .next()
+            .map(str::to_owned)
+    });
+    keys(&["windowfocus", "--sync", &sessions]);
+    keys(&["key", "Return"]);
+    wait_for("jump closes the Agent Sessions dialog", || {
+        (!xdo(&["search", "--onlyvisible", "--name", "^Agent Sessions$"])
+            .status
+            .success())
+        .then_some(())
+    });
+    keys(&["windowfocus", "--sync", &window]);
+    send("session picker jump");
+    assert_eq!(
+        observed(&fixture.0, "agent-session-jump"),
+        "session picker jump"
+    );
+    println!("PASS Agent Sessions resolved the reported launcher and focused its terminal");
+    keys(&["key", "ctrl+shift+Page_Up"]);
     keys(&["key", "ctrl+shift+n"]);
     send("human decision");
     assert_eq!(observed(&fixture.0, "agent-reply"), "human decision");

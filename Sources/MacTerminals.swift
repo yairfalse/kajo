@@ -46,6 +46,7 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProc
     @Published private(set) var hasOutput = false
     private lazy var boundary = TerminalBoundary(terminal)
     private var started = false
+    private(set) var launchedAt: UInt64?
 
     init(title: String, directory: String, worktree: String?, executable: String,
          arguments: [String], token: String?) {
@@ -73,6 +74,7 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProc
         terminal.onMount = { [weak self] in
             guard let self, !self.started else { return }
             self.started = true
+            self.launchedAt = UInt64(Date().timeIntervalSince1970)
             var environment = TerminalEnvironment.inherited()
             environment["TERM"] = "xterm-256color"
             environment["COLORTERM"] = "truecolor"
@@ -142,6 +144,21 @@ final class TerminalDeck: ObservableObject {
     }
 
     func activate(_ session: TerminalSession) { active = session }
+
+    func tab(for row: WorkSessionRow) -> TerminalSession? {
+        guard row.pid > 0, row.liveness == "active", row.pid_check == "alive" else { return nil }
+        return sessions.first { session in
+            session.token != nil && !session.finished && session.worktree == row.worktree
+                && session.launchedAt.map { $0 <= row.started_at } == true
+                && session.terminal.process.shellPid == row.pid
+        }
+    }
+
+    func jump(to row: WorkSessionRow) -> Bool {
+        guard let session = tab(for: row) else { return false }
+        activate(session)
+        return true
+    }
 
     func cycle(_ direction: Int) {
         guard let active, let index = sessions.firstIndex(where: { $0 === active }) else { return }

@@ -1,6 +1,7 @@
 use crate::{resolve_worktree, Error, Result, ViewData};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashSet,
     fs::{self, OpenOptions},
     io::{self, Read},
     os::fd::AsRawFd,
@@ -42,103 +43,265 @@ impl ToolView {
             Self::Vessa => directory.canonicalize()?,
             _ => PathBuf::from(resolve_worktree(directory)?),
         };
-        let (mut input, output) = io::pipe()?;
-        let mut command = Command::new(executable);
-        command
-            .args(args)
-            .current_dir(&directory)
-            .env("NO_COLOR", "1")
-            .env("TERM", "dumb")
-            .stdin(Stdio::null())
-            .stdout(output.try_clone()?)
-            .stderr(output);
-        let mut child = command.spawn()?;
-        drop(command);
         let timeout = if matches!(self, Self::Vessa) { 45 } else { 10 };
-        let deadline = Instant::now() + Duration::from_secs(timeout);
-        let result = (|| {
-            let mut bytes = Vec::new();
-            let mut chunk = [0; 8192];
-            let mut truncated = false;
-            loop {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    return Err(Error::new("The tool timed out."));
+        let output = capture(
+            executable,
+            args,
+            &directory,
+            Instant::now() + Duration::from_secs(timeout),
+        )?;
+        let code = exit_label(output.code);
+        let heading = if matches!(self, Self::Vessa) && output.code == Some(4) {
+            "Partial coverage (exit 4)".into()
+        } else {
+            format!("Exit: {code}")
+        };
+        let scope = if matches!(self, Self::Vessa) {
+            "Local recorded usage, grouped by UTC day".into()
+        } else {
+            format!("Worktree: {}", directory.display())
+        };
+        Ok(ViewData {
+            title: format!("{name} {}", args.join(" ")),
+            text: format!(
+                "{scope}\n{heading}\n\n{}{}",
+                plain_output(&output.bytes),
+                if output.truncated {
+                    "\n[Output truncated]"
+                } else {
+                    ""
                 }
-                let mut descriptor = libc::pollfd {
-                    fd: input.as_raw_fd(),
-                    events: libc::POLLIN,
-                    revents: 0,
-                };
-                // Poll only the read end of the pipe owned by this invocation.
-                let ready =
-                    unsafe { libc::poll(&mut descriptor, 1, remaining.as_millis().max(1) as i32) };
-                if ready == 0 {
-                    return Err(Error::new("The tool timed out."));
-                }
-                if ready < 0 {
-                    let error = io::Error::last_os_error();
-                    if error.kind() == io::ErrorKind::Interrupted {
-                        continue;
-                    }
-                    return Err(error.into());
-                }
-                let count = input.read(&mut chunk)?;
-                if count == 0 {
-                    break;
-                }
-                let keep = count.min(PREVIEW_LIMIT - bytes.len());
-                bytes.extend_from_slice(&chunk[..keep]);
-                if keep < count {
-                    truncated = true;
-                }
-            }
-            let exit = loop {
-                if let Some(exit) = child.try_wait()? {
-                    break exit;
-                }
-                if Instant::now() >= deadline {
-                    return Err(Error::new("The tool timed out."));
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            };
-            let code = exit
-                .code()
-                .map(|code| code.to_string())
-                .unwrap_or_else(|| "signal".into());
-            let heading = if matches!(self, Self::Vessa) && exit.code() == Some(4) {
-                "Partial coverage (exit 4)".into()
-            } else {
-                format!("Exit: {code}")
-            };
-            let text: String = String::from_utf8_lossy(&bytes)
-                .chars()
-                .filter(|ch| !ch.is_control() || matches!(ch, '\n' | '\t'))
-                .collect();
-            let scope = if matches!(self, Self::Vessa) {
-                "Local recorded usage, grouped by UTC day".into()
-            } else {
-                format!("Worktree: {}", directory.display())
-            };
-            Ok(ViewData {
-                title: format!("{name} {}", args.join(" ")),
-                text: format!(
-                    "{scope}\n{heading}\n\n{text}{}",
-                    if truncated {
-                        "\n[Output truncated]"
-                    } else {
-                        ""
-                    }
-                ),
-                tree: None,
-            })
-        })();
-        if result.is_err() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-        result
+            ),
+            tree: None,
+        })
     }
+}
+
+fn exit_label(code: Option<i32>) -> String {
+    code.map_or_else(|| "signal".into(), |code| code.to_string())
+}
+
+fn plain_output(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes)
+        .chars()
+        .filter(|ch| !ch.is_control() || matches!(ch, '\n' | '\t'))
+        .collect()
+}
+
+struct ToolOutput {
+    bytes: Vec<u8>,
+    truncated: bool,
+    code: Option<i32>,
+}
+
+fn capture(
+    executable: &Path,
+    args: &[&str],
+    directory: &Path,
+    deadline: Instant,
+) -> Result<ToolOutput> {
+    let (mut input, output) = io::pipe()?;
+    let mut command = Command::new(executable);
+    command
+        .args(args)
+        .current_dir(directory)
+        .env("NO_COLOR", "1")
+        .env("TERM", "dumb")
+        .stdin(Stdio::null())
+        .stdout(output.try_clone()?)
+        .stderr(output);
+    let mut child = command.spawn()?;
+    drop(command);
+    let result = (|| {
+        let mut bytes = Vec::new();
+        let mut chunk = [0; 8192];
+        let mut truncated = false;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(Error::new("The tool timed out."));
+            }
+            let mut descriptor = libc::pollfd {
+                fd: input.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // Poll only the read end of the pipe owned by this invocation.
+            let ready =
+                unsafe { libc::poll(&mut descriptor, 1, remaining.as_millis().max(1) as i32) };
+            if ready == 0 {
+                return Err(Error::new("The tool timed out."));
+            }
+            if ready < 0 {
+                let error = io::Error::last_os_error();
+                if error.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(error.into());
+            }
+            let count = input.read(&mut chunk)?;
+            if count == 0 {
+                break;
+            }
+            let keep = count.min(PREVIEW_LIMIT - bytes.len());
+            bytes.extend_from_slice(&chunk[..keep]);
+            if keep < count {
+                truncated = true;
+            }
+        }
+        let exit = loop {
+            if let Some(exit) = child.try_wait()? {
+                break exit;
+            }
+            if Instant::now() >= deadline {
+                return Err(Error::new("The tool timed out."));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        Ok(ToolOutput {
+            bytes,
+            truncated,
+            code: exit.code(),
+        })
+    })();
+    if result.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    result
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct WorkSession {
+    pub id: String,
+    pub pid: i32,
+    pub agent: Vec<String>,
+    pub worktree: String,
+    pub branch: Option<String>,
+    pub intent: Option<String>,
+    pub scope: Vec<String>,
+    pub started_at: u64,
+    pub liveness: String,
+    pub pid_check: String,
+}
+
+#[derive(Default, Serialize)]
+pub struct WorkSessions {
+    pub sessions: Vec<WorkSession>,
+    pub notices: Vec<String>,
+    pub partial: bool,
+}
+
+#[derive(Deserialize)]
+struct SourceSessions {
+    sessions: Vec<WorkSession>,
+    warnings: Vec<SourceWarning>,
+    coverage: SourceCoverage,
+}
+
+#[derive(Deserialize)]
+struct SourceWarning {
+    message: String,
+}
+
+#[derive(Deserialize)]
+struct SourceCoverage {
+    status: String,
+    reason: Option<String>,
+}
+
+pub fn work_sessions(executable: &Path, worktrees: &[String]) -> Result<WorkSessions> {
+    if !executable.is_absolute()
+        || executable.file_name().and_then(|name| name.to_str()) != Some("toimija")
+    {
+        return Err(Error::new(
+            "Could not identify the local Toimija executable.",
+        ));
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut result = WorkSessions::default();
+    let mut scanned = HashSet::new();
+    let mut seen = HashSet::new();
+    for worktree in worktrees {
+        if Instant::now() >= deadline {
+            result.partial = true;
+            result.notices.push(
+                "Other worktrees were not checked before the session lookup timed out.".into(),
+            );
+            break;
+        }
+        let report = (|| {
+            let directory = resolve_worktree(Path::new(worktree))?;
+            if !scanned.insert(directory.clone()) {
+                return Ok(None);
+            }
+            let output = capture(
+                executable,
+                &["sessions", "--json"],
+                Path::new(&directory),
+                deadline,
+            )?;
+            if output.truncated {
+                return Err(Error::new(
+                    "Toimija output exceeded the session report limit.",
+                ));
+            }
+            if !matches!(output.code, Some(0 | 4)) {
+                return Err(Error::new(format!(
+                    "Toimija exited with {}: {}",
+                    exit_label(output.code),
+                    plain_output(&output.bytes).trim()
+                )));
+            }
+            let report: SourceSessions =
+                serde_json::from_slice(&output.bytes).map_err(|error| {
+                    Error::new(format!(
+                        "Toimija returned an invalid session report (exit {}): {error}",
+                        exit_label(output.code)
+                    ))
+                })?;
+            Ok(Some((report, output.code)))
+        })();
+        match report {
+            Ok(Some((report, code))) => {
+                if report.coverage.status != "available" || code == Some(4) {
+                    result.partial = true;
+                    let reason = report
+                        .coverage
+                        .reason
+                        .as_deref()
+                        .unwrap_or("Coverage may be incomplete.");
+                    result
+                        .notices
+                        .push(format!("{worktree}: {reason} (exit {})", exit_label(code)));
+                }
+                result.notices.extend(
+                    report
+                        .warnings
+                        .into_iter()
+                        .map(|warning| format!("{worktree}: {}", warning.message)),
+                );
+                result
+                    .sessions
+                    .extend(report.sessions.into_iter().filter_map(|mut row| {
+                        // The launcher name is enough; do not forward its arguments.
+                        row.agent.truncate(1);
+                        seen.insert(row.id.clone()).then_some(row)
+                    }));
+            }
+            Ok(None) => {}
+            Err(error) => {
+                result.partial = true;
+                result.notices.push(format!("{worktree}: {error}"));
+            }
+        }
+    }
+    result.sessions.sort_by(|a, b| {
+        b.started_at
+            .cmp(&a.started_at)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    Ok(result)
 }
 
 pub fn preview_file(path: &Path, reference: Option<&str>) -> Result<ViewData> {
