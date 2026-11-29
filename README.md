@@ -92,7 +92,8 @@ what ships today.
   third-party tools. Pass only the context each command needs, such as the
   selection and active worktree; don't grant the whole terminal stream or the
   ability to send keystrokes by default. A plugin failure must not affect the
-  shell or other tabs.
+  shell or other tabs. The [Git workbench design](docs/git-plugin.md) is the
+  first planned use of this interface.
 - **Set shortcuts from the palette.** Find any built-in or plugin command,
   choose **Set Shortcut**, and press the desired keys. Show the resulting
   shortcut next to the command. If it conflicts, name the existing command and
