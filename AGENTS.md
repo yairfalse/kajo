@@ -3,8 +3,9 @@
 ## Project Structure
 
 Kajo is a native terminal and Git workbench for macOS and Linux. Start with
-`README.md`; consult `docs/protocol.md`, `docs/terminal.md`, and
-`docs/git-plugin.md` before changing those contracts.
+`README.md` and read [`DESIGN.md`](DESIGN.md) before changing the interface,
+editorial assets, or documentation. Consult `docs/protocol.md`,
+`docs/terminal.md`, and `docs/git-plugin.md` before changing those contracts.
 
 - `rust/` contains the shared core, CLI, Git plugin, and GTK 4/VTE desktop.
 - `Sources/` contains the macOS app and SwiftTerm integration. `include/`

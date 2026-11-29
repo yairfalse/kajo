@@ -1,0 +1,82 @@
+# Kajo · Computing as craft
+
+Kajo is a native instrument for a working shell. It belongs to False Systems,
+but it has its own character: exacting, off-centre, and quietly funny. Think of
+a Bell Labs service manual that fell into the hands of a Dada typesetter. The
+geometry does the explaining; the oddness has one place to land.
+
+## The Speaking Machine
+
+[`kajo-master.png`](assets/branding/kajo-master.png) is the approved transparent
+raster original. Preserve its eye, circle, prompt, cursor, beam, paper, and
+transparent exterior. Do not trace it, redraw it, recolour it, crop it, or
+stretch it. The supplied square derivatives are the production icons. If a
+small icon needs optical work, propose a separate variant for review.
+
+The identity should survive without the logo. Use asymmetrical composition
+on a strict left-aligned grid, solid planes, purposeful spacing, and one
+unexpected geometric gesture. A cursor block denotes focus or action; a
+parallel line denotes a path; a wedge indicates direction. If the geometry
+does no work, remove it.
+
+## Colour and type
+
+| Token | Value | Job |
+| --- | --- | --- |
+| Paper | `#F2E8D5` | Editorial ground |
+| Ink | `#171717` | Type, rules, and contrast |
+| Signal | `#E83B18` | A deliberate interruption |
+| Sun | `#F4C300` | Emphasis and active focus |
+| Machine | `#17469E` | Optional accent, usually a data path |
+| Neutral | `#A49E91` | Secondary marks and low-priority structure |
+
+Paper and Ink carry the page. Use one strong accent before reaching for
+another. Pair accent and neutral marks with words or shapes; never make hue
+the only indicator. These editorial tokens do not replace terminal ANSI
+colours or the platform's focus and accessibility behaviours.
+
+Use Space Grotesk for display, IBM Plex Mono for technical labels, and IBM
+Plex Sans for prose where those fonts are controlled. Prefer portable system
+fallbacks for hosted media and native app controls. Do not ship a font just
+to make a panel look like the README. Use a real heading hierarchy and allow
+room for longer labels.
+
+## Interfaces and writing
+
+- Leave the terminal unobstructed and let it keep its conventional keys.
+  Make commands discoverable and return focus to the originating tab when
+  leaving a temporary panel.
+- Show observable state, the worktree a command acts on, and what went
+  wrong. Do not infer session state from terminal bytes or present missing
+  evidence as success.
+- Write like a systems manual: start with the operation, use verbs, and give
+  working examples. Put the humour in the composition, not in error messages.
+- Use actual Kajo windows and disposable demo repositories for screenshots.
+  Keep captions factual and do not capture personal paths or transcripts.
+- Avoid gradients, glass, hacker pastiche, dashboard cards, decorative
+  badges, and claims the application cannot demonstrate. Subtle paper
+  texture or halftone can belong in editorial work, never in a small icon.
+
+## Asset map and upkeep
+
+- `assets/branding/kajo-master.png`: immutable source artwork. The supplied
+  `kajo-{16,32,48,64,128,256,512,1024}.png` are approved raster sizes;
+  `kajo.icns` is the macOS bundle asset. Linux installs the supported
+  hicolor sizes under the application ID. There is no Windows target.
+- `assets/branding/github/`: README masthead and the independent 2:1
+  social composition. Both carry their own background and use a supplied
+  derivative; linked SVG images are self-contained. Do not add a stock
+  illustration or a second master. To regenerate the social PNG, render
+  `social-source.svg` at its native 1280 × 640 size with the relative icon
+  path resolved. For a renderer that blocks file references, embed the
+  unmodified 512 px PNG as a data URI in a temporary copy before export.
+- `assets/branding/diagrams/`: diagrams of running behaviour; update them
+  if the depicted contracts change.
+- `assets/branding/screenshots/`: real app captures. Keep the workflow,
+  platform, and disposable data source in the accompanying captions.
+
+To replace the GitHub social preview, open **Settings → General → Social
+preview** in the Kajo repository and upload
+[`social-preview.png`](assets/branding/github/social-preview.png). The PNG
+is 1280 × 640; storing it in Git does not change the repository preview.
+Do not replace the False Systems organisation avatar.
