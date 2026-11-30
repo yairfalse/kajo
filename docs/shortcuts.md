@@ -1,0 +1,44 @@
+# Keyboard shortcuts
+
+These are Kajo’s default shortcuts. **⌘** means Command, **⌥** means Option,
+and **⇧** means Shift. A dash means there is no default shortcut for that
+platform.
+
+| Action | macOS | Linux |
+| --- | --- | --- |
+| Open the command palette | **⌘K** | **Ctrl+Shift+K** |
+| Open Workshop | **⌘⇧K** | — |
+| Open a shell in a new tab | **⌘T** or **⌘⇧T** | **Ctrl+Shift+T** |
+| Go to the next / previous tab | **⌘⇧]** / **⌘⇧[** | **Ctrl+Shift+Page Down** / **Ctrl+Shift+Page Up** |
+| Go to a numbered tab (1–8) or the last tab (9) | **⌘1–9** | — |
+| Split the current tab | **⌘D** | **Ctrl+Shift+D** |
+| Focus the other pane | **⌘⌥O** | **Ctrl+Shift+O** |
+| Widen / narrow the active pane | **⌘⌥=** / **⌘⌥−** | **Ctrl+Alt+=** / **Ctrl+Alt+−** |
+| Close the active pane | **⌘W** | **Ctrl+Shift+W** |
+| Find text in scrollback | **⌘F** | **Ctrl+Shift+F** |
+| Next / previous match | **⌘G** / **⌘⇧G** | **Ctrl+Shift+G** / **Ctrl+Alt+Shift+G** |
+| Increase / decrease text size | **⌘+** or **⌘=** / **⌘−** | **Ctrl++** or **Ctrl+=** / **Ctrl+−** |
+| Reset text size | **⌘0** | **Ctrl+0** |
+| Copy / paste in the terminal | **⌘C** / **⌘V** | **Ctrl+Shift+C** / **Ctrl+Shift+V** |
+| Open a file preview | **⌘P** | **Ctrl+Shift+P** |
+| Inspect the selected commit | **⌘⇧I** | **Ctrl+Shift+I** |
+| Review working changes | **⌘⇧R** | **Ctrl+Shift+R** |
+| Start an agent | **⌘⇧A** | **Ctrl+Shift+A** |
+| Open Agent Sessions | **⌘⇧S** | **Ctrl+Shift+S** |
+| Jump to the next attention request | **⌘⇧N** | **Ctrl+Shift+N** |
+
+**Find** searches the active pane’s in-memory scrollback. In the search
+field, **Enter** and **Shift+Enter** move through matches. **Esc** returns
+focus to the shell.
+
+**Split Terminal** opens a second shell in the tab’s worktree. Each pane
+has its own process and scrollback. Drag the divider or use the pane
+shortcuts to resize; closing one pane leaves its sibling running.
+
+**Rename Tab** is in the command palette. A name covers both panes and
+overrides shell titles while the tab is open. Save it blank to restore
+the automatic title.
+
+To change a binding, highlight a command in the palette and use **Set
+Shortcut**. Use **Clear Shortcut** to remove a binding or **Use Default**
+to restore the built-in key.
