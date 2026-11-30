@@ -205,9 +205,10 @@ struct NavigationTab: Codable, Sendable {
     let title: String?
     let directory: String
     let splitDirectory: String?
+    var stacked: Bool? = nil
 
     private enum CodingKeys: String, CodingKey {
-        case title, directory, splitDirectory = "split_directory"
+        case title, directory, stacked, splitDirectory = "split_directory"
     }
 }
 

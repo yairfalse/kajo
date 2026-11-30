@@ -29,6 +29,8 @@ layout into fresh shells. Forgetting a workspace removes only the
 navigator entry. See [Workspaces](workspaces.md). Native settings also
 apply cursor shape, line spacing and optional file-defined colors to
 existing panes. Palette abbreviations are a fallback below literal matches.
+The desktops can stack panes or put them side by side, and can reorder tabs
+without disturbing the shells in those tabs.
 
 ## Measurements
 
@@ -59,6 +61,18 @@ the platform defaults (500 on SwiftTerm, 10,000 on VTE); explicit limits
 are portable. The final timing ranges overlap and the baseline has a
 startup outlier. These samples do not establish a startup or rendering
 speedup.
+
+A repeat after adding Workspaces and custom appearance controls found
+168.2 vs. 176.9 ms median to PTY readiness (baseline vs. candidate), and
+134.8 vs. 135.2 MiB median after output. The ranges overlap and this small
+sample does not establish a startup regression.
+
+The final packaged candidate, including both split directions and tab
+reordering, measured 173.2 ms to PTY readiness (baseline 182.0 ms),
+11.1 ms to write and drain the workload (baseline 12.0 ms), and 135.1 MiB
+after output (baseline 135.0 MiB). Both builds measured 132.0 MiB idle
+and 0.01% idle CPU. Each timing range overlapped the corresponding
+baseline range.
 
 Linux: arm64 Lima guest on the same host, kernel 6.8.0-151-generic,
 four guest CPUs, GTK 4.14.5, VTE 0.76, Xvfb. Three fresh runs of each
@@ -105,6 +119,8 @@ or resource claim is made for those operations.
   No external release was published.
 - Additional macOS and Linux/X11 probes checked live workspace reuse,
   on-demand saved layout restoration, missing directories and Forget.
+  They exercised real stacked PTY geometry and tab reordering while
+  the shell was live.
   The macOS probe exercised bash and live custom color, cursor and
   line-spacing changes; GTK tests checked that settings update and reset
   the existing terminal widget.

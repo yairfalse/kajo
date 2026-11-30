@@ -10,7 +10,8 @@ yet, choose **Open Directory Shell** in the palette.
 - **Previous Workspace** switches to the last different workspace that
   still has a live pane. It does not create a new shell.
 - Use **Save Workspace** to name the active workspace and record the
-  current tab names, starting directories, and split layout. Save it
+  current tab order and names, directories, and whether a split is
+  alongside or below another pane. Save it
   again when you want to update the name or layout.
 
 If there are no live shells for a saved workspace, opening it creates fresh
@@ -29,4 +30,5 @@ Workspace navigation is stored in `navigation.json` in Kajo's private
 [data directory](configuration.md), separate from portable preferences,
 Git registrations in Workshop, and Return. Kajo keeps up to 12 unnamed
 recent directories and 32 named workspaces, with at most 24 tabs per saved
-layout. It does not record ordinary directory changes in the recent list.
+layout, subject to the desktop's live-pane limit. It does not record
+ordinary directory changes in the recent list.

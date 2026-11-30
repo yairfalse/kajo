@@ -220,6 +220,7 @@ final class TerminalDeck: ObservableObject {
     @Published private(set) var active: TerminalSession?
     @Published private var tabNames: [UUID: String] = [:]
     @Published private var splits: [UUID: UUID] = [:]
+    @Published private var stackedTabs: Set<UUID> = []
     private var lastFocused: [UUID: UUID] = [:]
     private var workspaceFocus: [TerminalSession.ID] = []
     @Published var status = ""
@@ -240,7 +241,8 @@ final class TerminalDeck: ObservableObject {
 
     func openShell(worktree: String? = nil, directory explicitDirectory: String? = nil,
                    probe: Bool = false, split: Bool = false,
-                   inheritDirectory: Bool = false, workspaceKey: String? = nil) throws {
+                   inheritDirectory: Bool = false, workspaceKey: String? = nil,
+                   stacked: Bool = false) throws {
         let splitOwner: UUID?
         if split {
             guard let active else { throw KajoError("Open a shell before splitting.") }
@@ -259,7 +261,7 @@ final class TerminalDeck: ObservableObject {
             .first(where: Self.canLaunch) ?? "/bin/zsh"
         try open(directory: directory, worktree: root, workspaceKey: workspaceKey ?? source?.workspaceKey, titlePrefix: nil,
                  executable: shell, arguments: probe ? ["-dfi"] : ["-il"],
-                 splitOwner: splitOwner)
+                 splitOwner: splitOwner, stacked: stacked)
     }
 
     func applyPreferences(_ settings: TerminalPreferences) {
@@ -303,7 +305,8 @@ final class TerminalDeck: ObservableObject {
     }
 
     private func open(directory: String, worktree: String?, workspaceKey: String? = nil, titlePrefix: String?,
-                      executable: String, arguments: [String], splitOwner: UUID? = nil) throws {
+                      executable: String, arguments: [String], splitOwner: UUID? = nil,
+                      stacked: Bool = false) throws {
         guard sessions.count < Self.paneLimit else { throw KajoError("Close a terminal before opening another.") }
         guard Self.isDirectory(directory) else { throw KajoError("The terminal starting directory is unavailable.") }
         let name = URL(fileURLWithPath: directory).lastPathComponent
@@ -321,7 +324,10 @@ final class TerminalDeck: ObservableObject {
             self.activate(session)
         }
         sessions.append(session)
-        if let splitOwner { splits[splitOwner] = session.id }
+        if let splitOwner {
+            if stacked { stackedTabs.insert(splitOwner) }
+            splits[splitOwner] = session.id
+        }
         activate(session)
         status = ""
     }
@@ -364,7 +370,8 @@ final class TerminalDeck: ObservableObject {
             let peer = splits[tab.id].flatMap { id in sessions.first { $0.id == id } }
             return NavigationTab(title: customTabName(for: tab),
                                  directory: tab.childDirectory ?? tab.startingDirectory,
-                                 splitDirectory: peer.map { $0.childDirectory ?? $0.startingDirectory })
+                                 splitDirectory: peer.map { $0.childDirectory ?? $0.startingDirectory },
+                                 stacked: stackedTabs.contains(tab.id))
         }
     }
 
@@ -380,7 +387,8 @@ final class TerminalDeck: ObservableObject {
             }
             if let first = directories.first {
                 layout.append(NavigationTab(title: tab.title, directory: first,
-                                            splitDirectory: directories.dropFirst().first))
+                                            splitDirectory: directories.dropFirst().first,
+                                            stacked: directories.count == 2 && tab.stacked == true))
             }
         }
         if layout.isEmpty {
@@ -395,10 +403,10 @@ final class TerminalDeck: ObservableObject {
         }
         let original = active
         let previous = Set(sessions.map(\.id))
-        func openPane(_ directory: String, split: Bool) throws {
+        func openPane(_ directory: String, split: Bool, stacked: Bool = false) throws {
             let checkout = worktree.flatMap { Self.belongs(directory, to: $0) ? $0 : nil }
             try openShell(worktree: checkout, directory: directory, probe: probe,
-                          split: split, workspaceKey: entry.root)
+                          split: split, workspaceKey: entry.root, stacked: stacked)
         }
         do {
             var first: TerminalSession?
@@ -407,7 +415,7 @@ final class TerminalDeck: ObservableObject {
                 guard let owner = active else { continue }
                 if first == nil { first = owner }
                 if let title = tab.title { setTabName(title, for: owner) }
-                if let peer = tab.splitDirectory { try openPane(peer, split: true) }
+                if let peer = tab.splitDirectory { try openPane(peer, split: true, stacked: tab.stacked == true) }
             }
             if let first { activate(first) }
         } catch {
@@ -443,6 +451,22 @@ final class TerminalDeck: ObservableObject {
         sessions.filter { tabID(for: $0) == $0.id }
     }
 
+    var activeSplitIsStacked: Bool { active.map { stackedTabs.contains(tabID(for: $0)) } ?? false }
+
+    func moveTab(_ offset: Int) {
+        guard let active else { return }
+        var ordered = tabs
+        guard let from = ordered.firstIndex(where: { $0.id == tabID(for: active) }),
+              ordered.indices.contains(from + offset) else { return }
+        ordered.swapAt(from, from + offset)
+        let byID = Dictionary(uniqueKeysWithValues: sessions.map { ($0.id, $0) })
+        sessions = ordered.flatMap { tab in
+            if let peer = splits[tab.id].flatMap({ byID[$0] }) { return [tab, peer] }
+            return [tab]
+        }
+        focus()
+    }
+
     var visiblePanes: [TerminalSession] {
         guard let active else { return [] }
         let owner = tabID(for: active)
@@ -472,7 +496,8 @@ final class TerminalDeck: ObservableObject {
             if let split = view as? NSSplitView, split.arrangedSubviews.count == 2,
                first.isDescendant(of: split.arrangedSubviews[0]),
                second.isDescendant(of: split.arrangedSubviews[1]) {
-                let divider = split.arrangedSubviews[0].frame.maxX
+                let frame = split.arrangedSubviews[0].frame
+                let divider = split.isVertical ? frame.maxX : frame.maxY
                 let direction: CGFloat = active === panes[0] ? 1 : -1
                 let next = divider + direction * amount
                 split.setPosition(min(max(next, split.minPossiblePositionOfDivider(at: 0)),
@@ -585,6 +610,7 @@ final class TerminalDeck: ObservableObject {
         workspaceFocus.removeAll { $0 == session.id }
         pending.removeAll { $0 == session.id }
         splits.removeValue(forKey: owner)
+        stackedTabs.remove(owner)
         lastFocused.removeValue(forKey: owner)
         if owner == session.id, let name = tabNames.removeValue(forKey: owner), let sibling {
             tabNames[sibling.id] = name
@@ -607,6 +633,7 @@ final class TerminalDeck: ObservableObject {
         sessions.removeAll()
         pending.removeAll()
         splits.removeAll()
+        stackedTabs.removeAll()
         lastFocused.removeAll()
         workspaceFocus.removeAll()
         tabNames.removeAll()

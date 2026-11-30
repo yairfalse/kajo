@@ -80,6 +80,7 @@ struct WorkspaceTab {
     title: Option<String>,
     directory: ShellDirectory,
     split: Option<ShellDirectory>,
+    stacked: bool,
 }
 
 impl WorkspaceLayout {
@@ -101,28 +102,40 @@ impl WorkspaceLayout {
                 title: None,
                 directory: entry.root.clone(),
                 split_directory: None,
+                stacked: false,
             }]
         } else {
             entry.tabs
         };
         for tab in saved {
             let title = tab.title;
+            let stacked = tab.stacked;
             match (keep(tab.directory), tab.split_directory.and_then(&mut keep)) {
                 (Some(directory), split) => tabs.push(WorkspaceTab {
                     title,
                     directory,
                     split,
+                    stacked,
                 }),
                 (None, Some(directory)) => tabs.push(WorkspaceTab {
                     title,
                     directory,
                     split: None,
+                    stacked: false,
                 }),
                 (None, None) => {}
             }
         }
         if tabs.is_empty() {
-            return Err(Error::new("No workspace directories are available."));
+            if !Path::new(&entry.root).is_dir() {
+                return Err(Error::new("No workspace directories are available."));
+            }
+            tabs.push(WorkspaceTab {
+                title: None,
+                directory: ShellDirectory::restored(&entry.root, entry.root.clone()),
+                split: None,
+                stacked: false,
+            });
         }
         Ok(Self { tabs, skipped })
     }
@@ -353,12 +366,15 @@ impl Deck {
             }
             let mut directories = directories.into_iter();
             if let Some(directory) = directories.next() {
+                let split_directory = directories.next();
                 tabs.push(Tab {
                     title: tab_name(&self.widget, page.upcast_ref())
                         .map(|label| label.text().to_string())
                         .filter(|title| !title.is_empty()),
                     directory,
-                    split_directory: directories.next(),
+                    stacked: split_directory.is_some()
+                        && page.orientation() == gtk::Orientation::Vertical,
+                    split_directory,
                 });
             }
         }
@@ -389,9 +405,10 @@ impl Deck {
             title,
             directory,
             split,
+            stacked,
         } in layout.tabs
         {
-            let page = gtk::Paned::new(gtk::Orientation::Horizontal);
+            let page = gtk::Paned::new(pane_orientation(stacked));
             page.set_resize_start_child(true);
             page.set_resize_end_child(true);
             self.start(
@@ -419,7 +436,12 @@ impl Deck {
         Ok(layout.skipped)
     }
 
-    pub fn split(&self, window: &gtk::ApplicationWindow, status: &gtk::Label) -> Result<()> {
+    pub fn split(
+        &self,
+        window: &gtk::ApplicationWindow,
+        status: &gtk::Label,
+        stacked: bool,
+    ) -> Result<()> {
         let page = self
             .widget
             .nth_page(self.widget.current_page())
@@ -428,6 +450,7 @@ impl Deck {
         if page.start_child().is_some() && page.end_child().is_some() {
             return Err(Error::new("This tab already has two panes."));
         }
+        page.set_orientation(pane_orientation(stacked));
         self.start(
             window,
             self.inherited_directory(),
@@ -627,7 +650,9 @@ impl Deck {
             bind_tab_title(&name, &label);
             tabs.append(&name);
             tabs.append(&tab);
-            self.widget.append_page(&split_page, Some(&tabs))
+            let index = self.widget.append_page(&split_page, Some(&tabs));
+            self.widget.set_tab_reorderable(&split_page, true);
+            index
         };
         terminal.connect_has_focus_notify({
             let (panes, heading, on_focus, label, notebook) = (
@@ -1046,6 +1071,22 @@ impl Deck {
         }
     }
 
+    pub fn move_tab(&self, offset: i32) {
+        let Some(current) = self.widget.current_page() else {
+            return;
+        };
+        let Some(destination) = current.checked_add_signed(offset) else {
+            return;
+        };
+        if destination >= self.widget.n_pages() {
+            return;
+        }
+        if let Some(page) = self.widget.nth_page(Some(current)) {
+            self.widget.reorder_child(&page, Some(destination));
+            self.focus();
+        }
+    }
+
     pub fn zoom(&self, step: Option<i32>) {
         if let Some(terminal) = self.active() {
             let size = self.preferences.borrow().font_size;
@@ -1202,6 +1243,14 @@ impl Deck {
             worktree,
             hash: hash.into(),
         })
+    }
+}
+
+fn pane_orientation(stacked: bool) -> gtk::Orientation {
+    if stacked {
+        gtk::Orientation::Vertical
+    } else {
+        gtk::Orientation::Horizontal
     }
 }
 

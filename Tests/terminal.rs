@@ -1055,7 +1055,9 @@ fn native_workspaces_reuse_live_shells_restore_layout_and_forget_without_closing
             .ok()
             .filter(|text| text.lines().nth(2) == outside.to_str())
     });
-    keys(&["key", "ctrl+shift+d"]);
+    send(r#"stty size > "$KAJO_TERMINAL_TEST_STATE/unsplit-layout-grid""#);
+    let unsplit = observed(&fixture.0, "unsplit-layout-grid");
+    command(&window, "Split Terminal Below");
     wait_for("split workspace tab", || {
         fs::read_to_string(fixture.0.join("ready"))
             .ok()
@@ -1069,6 +1071,36 @@ fn native_workspaces_reuse_live_shells_restore_layout_and_forget_without_closing
         shell_state("before-save"),
         format!("{}|live", split.display())
     );
+    send(r#"stty size > "$KAJO_TERMINAL_TEST_STATE/stacked-layout-grid""#);
+    let dimension = |grid: &str, axis| {
+        grid.split_whitespace()
+            .nth(axis)
+            .unwrap()
+            .parse::<u32>()
+            .unwrap()
+    };
+    let stacked = observed(&fixture.0, "stacked-layout-grid");
+    assert!(
+        dimension(&stacked, 0) < dimension(&unsplit, 0),
+        "Stacked split did not reduce rows"
+    );
+    assert_eq!(
+        dimension(&stacked, 1),
+        dimension(&unsplit, 1),
+        "Stacked split should not split columns"
+    );
+    command(&window, "Move Tab Left");
+    keys(&["key", "ctrl+shift+Page_Down"]);
+    assert_eq!(
+        shell_state("after-move"),
+        format!("{}|unset", outside.display())
+    );
+    keys(&["key", "ctrl+shift+Page_Up"]);
+    assert_eq!(
+        shell_state("before-move-back"),
+        format!("{}|live", split.display())
+    );
+    command(&window, "Move Tab Right");
     command(&window, "Save Workspace");
     dialog("Save Workspace");
     let recent: serde_json::Value =
@@ -1088,6 +1120,7 @@ fn native_workspaces_reuse_live_shells_restore_layout_and_forget_without_closing
         layout["entries"][0]["tabs"][1]["split_directory"],
         split.to_str().unwrap()
     );
+    assert_eq!(layout["entries"][0]["tabs"][1]["stacked"], true);
     keys(&["key", "ctrl+shift+Page_Down"]);
     assert_eq!(shell_state("away"), format!("{}|unset", home.display()));
     open_named(&window);

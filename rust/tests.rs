@@ -22,6 +22,7 @@ fn workspace_directory_keeps_named_layout_when_recency_changes() {
         title: Some("Build".into()),
         directory: "/project/subdir".into(),
         split_directory: Some("/elsewhere".into()),
+        stacked: true,
     };
     navigation::remember(&fixture.0, "/project").unwrap();
     navigation::save(&fixture.0, "/project", "  Project A  ", vec![tab.clone()]).unwrap();

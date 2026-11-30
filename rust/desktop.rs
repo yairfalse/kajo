@@ -1487,24 +1487,45 @@ mod linux {
             window.add_action(&action);
             app.set_accels_for_action(&format!("win.{name}"), &[shortcut]);
         }
-        let split = gio::SimpleAction::new("split-terminal", None);
-        split.connect_activate({
-            let (window, deck, status) = (window.downgrade(), deck.clone(), status.clone());
-            move |_, _| {
-                if let Some(window) = window.upgrade() {
-                    if let Err(error) = deck.split(&window, &status) {
-                        status.set_text(&safe(&error.to_string()));
+        for (name, title, detail, stacked) in [
+            (
+                "split-terminal",
+                "Split Terminal",
+                "Open a second shell alongside the active pane",
+                false,
+            ),
+            (
+                "split-terminal-below",
+                "Split Terminal Below",
+                "Open a second shell below the active pane",
+                true,
+            ),
+        ] {
+            let split = gio::SimpleAction::new(name, None);
+            split.connect_activate({
+                let (window, deck, status) = (window.downgrade(), deck.clone(), status.clone());
+                move |_, _| {
+                    if let Some(window) = window.upgrade() {
+                        if let Err(error) = deck.split(&window, &status, stacked) {
+                            status.set_text(&safe(&error.to_string()));
+                        }
                     }
                 }
-            }
-        });
-        window.add_action(&split);
+            });
+            window.add_action(&split);
+            entries.push(palette::Entry::new(title, detail, move || {
+                split.activate(None)
+            }));
+        }
         app.set_accels_for_action("win.split-terminal", &["<Control><Shift>d"]);
-        entries.push(palette::Entry::new(
-            "Split Terminal",
-            "Open a second shell in this tab",
-            move || split.activate(None),
-        ));
+        for (title, offset) in [("Move Tab Left", -1), ("Move Tab Right", 1)] {
+            let deck = deck.clone();
+            entries.push(palette::Entry::new(
+                title,
+                "Move the active tab without restarting its shells",
+                move || deck.move_tab(offset),
+            ));
+        }
         for (name, title, shortcut, run) in [
             (
                 "focus-other-pane",

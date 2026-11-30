@@ -24,6 +24,8 @@ pub struct Tab {
     pub title: Option<String>,
     pub directory: String,
     pub split_directory: Option<String>,
+    #[serde(default)]
+    pub stacked: bool,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -95,6 +97,8 @@ impl Store {
                 }
                 if let Some(split) = &tab.split_directory {
                     directory(split)?;
+                } else if tab.stacked {
+                    return Err(Error::new("A stacked split needs a second directory."));
                 }
             }
         }

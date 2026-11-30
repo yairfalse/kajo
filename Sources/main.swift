@@ -160,8 +160,8 @@ final class Workshop: ObservableObject {
         catch { status = error.localizedDescription }
     }
 
-    func splitTerminal(probe: Bool = false) {
-        do { try terminals.openShell(probe: probe, split: true, inheritDirectory: true) }
+    func splitTerminal(probe: Bool = false, stacked: Bool = false) {
+        do { try terminals.openShell(probe: probe, split: true, inheritDirectory: true, stacked: stacked) }
         catch { status = error.localizedDescription }
     }
 
@@ -744,8 +744,14 @@ struct KajoView: View {
                   shortcut: "⌘T", action: model.terminal),
             .init(title: "Rename Tab", detail: "Name the active tab; leave it blank to use the shell title",
                   action: { if let active = deck.active { model.renameTab(active) } }),
-            .init(title: "Split Terminal", detail: "Open a second shell in this tab",
+            .init(title: "Move Tab Left", detail: "Move the active tab without restarting its shells",
+                  action: { deck.moveTab(-1) }),
+            .init(title: "Move Tab Right", detail: "Move the active tab without restarting its shells",
+                  action: { deck.moveTab(1) }),
+            .init(title: "Split Terminal", detail: "Open a second shell alongside the active pane",
                   shortcut: "⌘D", action: { model.splitTerminal() }),
+            .init(title: "Split Terminal Below", detail: "Open a second shell below the active pane",
+                  action: { model.splitTerminal(stacked: true) }),
             .init(title: "Focus Other Pane", detail: "Switch terminals within this tab", action: deck.focusOtherPane),
             .init(title: "Widen Pane", detail: "Move the terminal divider", action: { deck.resizePane(48) }),
             .init(title: "Narrow Pane", detail: "Move the terminal divider", action: { deck.resizePane(-48) }),
@@ -796,22 +802,10 @@ struct KajoView: View {
             titlebar
             HSplitView {
                 if let active = deck.active {
-                    HSplitView {
-                        ForEach(deck.visiblePanes) { pane in
-                            TerminalSurface(session: pane).id(pane.id)
-                                .padding(.horizontal, 8).padding(.vertical, 4)
-                                .frame(minWidth: deck.visiblePanes.count > 1 ? 160 : 300, minHeight: 220)
-                                .background(Color(nsColor: deck.preferences.background))
-                                .overlay(alignment: .top) {
-                                    if deck.visiblePanes.count > 1 && active === pane {
-                                        Rectangle().fill(Color(nsColor: InstrumentStyle.detail))
-                                            .frame(height: 1).allowsHitTesting(false)
-                                    }
-                                }
-                                .overlay(alignment: .topTrailing) {
-                                    if deck.findVisible && active === pane { TerminalFind(deck: deck) }
-                                }
-                        }
+                    if deck.activeSplitIsStacked {
+                        VSplitView { paneViews(active, stacked: true) }
+                    } else {
+                        HSplitView { paneViews(active, stacked: false) }
                     }
                 } else {
                     Button("New Shell", action: model.terminal)
@@ -881,6 +875,25 @@ struct KajoView: View {
             }) { mode in
                 PluginSetupView(model: model, mode: mode)
             }
+    }
+
+    private func paneViews(_ active: TerminalSession, stacked: Bool) -> some View {
+        ForEach(deck.visiblePanes) { pane in
+            TerminalSurface(session: pane).id(pane.id)
+                .padding(.horizontal, 8).padding(.vertical, 4)
+                .frame(minWidth: !stacked && deck.visiblePanes.count > 1 ? 160 : 300,
+                       minHeight: stacked ? 110 : 220)
+                .background(Color(nsColor: deck.preferences.background))
+                .overlay(alignment: .top) {
+                    if deck.visiblePanes.count > 1 && active === pane {
+                        Rectangle().fill(Color(nsColor: InstrumentStyle.detail))
+                            .frame(height: 1).allowsHitTesting(false)
+                    }
+                }
+                .overlay(alignment: .topTrailing) {
+                    if deck.findVisible && active === pane { TerminalFind(deck: deck) }
+                }
+        }
     }
 
     private var titlebar: some View {
@@ -1067,6 +1080,9 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc func nextPane() { model.terminals.cycle(1) }
     @objc func previousPane() { model.terminals.cycle(-1) }
     @objc func splitTerminal() { model.splitTerminal(probe: probe || gitReviewProbe) }
+    @objc func splitTerminalBelow() { model.splitTerminal(probe: probe || gitReviewProbe, stacked: true) }
+    @objc func moveTabLeft() { model.terminals.moveTab(-1) }
+    @objc func moveTabRight() { model.terminals.moveTab(1) }
     @objc func focusOtherPane() { model.terminals.focusOtherPane() }
     @objc func widenPane() { model.terminals.resizePane(48) }
     @objc func narrowPane() { model.terminals.resizePane(-48) }
@@ -1499,6 +1515,7 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: false)
             return path
         }
+        @MainActor
         func waitFor(_ description: String, _ condition: () -> Bool) async throws {
             let deadline = ContinuousClock.now.advanced(by: .seconds(5))
             while !condition() {
@@ -1524,9 +1541,14 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let oldPID = first.terminal.process.shellPid
         first.terminal.send(txt: "cd ../elsewhere\r")
         try await waitFor("The real shell did not enter the external directory.") { first.childDirectory == outside }
-        try deck.openShell(directory: split, probe: true, split: true, workspaceKey: root)
+        try deck.openShell(directory: split, probe: true, split: true, workspaceKey: root, stacked: true)
         guard let peer = deck.active else { throw KajoError("Could not open a live split.") }
         try await waitFor("The split shell did not start in its directory.") { peer.childDirectory == split }
+        try await waitFor("Split Below did not place both live panes on the vertical axis.") {
+            let top = first.terminal.convert(first.terminal.bounds, to: nil)
+            let bottom = peer.terminal.convert(peer.terminal.bounds, to: nil)
+            return top.midY > bottom.midY + 50 && abs(top.midX - bottom.midX) < 20
+        }
         deck.setTabName("Primary", for: peer)
         try deck.openShell(directory: additional, probe: true, workspaceKey: root)
         guard let second = deck.active else { throw KajoError("Could not open the second workspace tab.") }
@@ -1534,11 +1556,22 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         try await waitFor("The second tab did not start.") { second.hasOutput }
         try deck.openShell(directory: missing, probe: true, workspaceKey: root)
         guard let unavailable = deck.active else { throw KajoError("Could not open the unavailable-directory fixture tab.") }
+        deck.activate(second)
+        guard let moveLeft = commands.first(where: { $0.title == "Move Tab Left" }),
+              let moveRight = commands.first(where: { $0.title == "Move Tab Right" }) else {
+            throw KajoError("The palette does not offer tab reordering.")
+        }
+        moveLeft.action()
+        guard deck.tabs.filter({ $0.workspaceKey == root }).map(\.id) == [second.id, first.id, unavailable.id],
+              deck.active === second, first.terminal.process.shellPid == oldPID else {
+            throw KajoError("Moving the active tab reordered panes or replaced a running shell.")
+        }
+        moveRight.action()
         deck.activate(peer)
         save.action()
         guard let request = model.workspaceSaveRequest, request.root == root,
               request.tabs.count == 3, request.tabs[0].title == "Primary",
-              request.tabs[0].directory == outside, request.tabs[0].splitDirectory == split,
+              request.tabs[0].directory == outside, request.tabs[0].splitDirectory == split, request.tabs[0].stacked == true,
               request.tabs[1].directory == additional, request.tabs[2].directory == missing else {
             throw KajoError("Save did not capture the tab names and real local directories.")
         }
@@ -1573,7 +1606,7 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         try FileManager.default.removeItem(atPath: missing)
         try await model.openWorkspace(entry, probe: true)
         let restoredTabs = deck.tabs.filter { $0.workspaceKey == root }
-        guard let restored = deck.active, restored !== first, deck.visiblePanes.count == 2,
+        guard let restored = deck.active, restored !== first, deck.visiblePanes.count == 2, deck.activeSplitIsStacked,
               let restoredPeer = deck.visiblePanes.last, restoredPeer !== peer,
               restored.id != restoredPeer.id,
               deck.visiblePanes.allSatisfy({ $0.workspaceKey == root }),
@@ -1610,7 +1643,7 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
               context.records.contains(where: { $0.text == reason && $0.outstanding }) else {
             throw KajoError("Forgetting a saved layout changed Return history, unrelated recents or live terminals.")
         }
-        print("PASS Kajo.app: fresh PTYs restore named tabs and a split, skip missing directories, and keep live terminals and Return history after Forget.")
+        print("PASS Kajo.app: tab reordering preserves the live PTY; fresh restore preserves the stacked split and skips missing directories. Forget preserves Return history.")
     }
 
     private func verifyGitReviewVisibility(_ root: String, window: NSWindow) async throws {
@@ -1884,8 +1917,11 @@ func runKajo() {
         ("New Shell", #selector(KajoApp.newShell), "t"),
         ("Open Directory Shell…", #selector(KajoApp.openDirectoryShell), ""),
         ("Rename Tab", #selector(KajoApp.renameTab), ""),
+        ("Move Tab Left", #selector(KajoApp.moveTabLeft), ""),
+        ("Move Tab Right", #selector(KajoApp.moveTabRight), ""),
         ("Close Pane", #selector(KajoApp.closeTab), "w"),
         ("Split Terminal", #selector(KajoApp.splitTerminal), "d"),
+        ("Split Terminal Below", #selector(KajoApp.splitTerminalBelow), ""),
         ("Commands", #selector(KajoApp.commands), "k"),
         ("Open File", #selector(KajoApp.openFile), "p")
     ] {
