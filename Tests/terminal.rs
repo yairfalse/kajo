@@ -6,9 +6,13 @@ use std::{
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
+    sync::Mutex,
     thread,
     time::{Duration, Instant},
 };
+
+// These probes interact with the same X11 display and must not race for focus.
+static DISPLAY: Mutex<()> = Mutex::new(());
 
 struct Fixture(PathBuf);
 
@@ -43,6 +47,14 @@ fn xdo(args: &[&str]) -> Output {
         .args(args)
         .output()
         .expect("install xdotool and use a test X11 display")
+}
+
+fn visible_window(title: &str) -> Option<String> {
+    let output = xdo(&["search", "--onlyvisible", "--name", title]);
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .next()
+        .map(str::to_owned)
 }
 
 fn keys(args: &[&str]) {
@@ -165,6 +177,7 @@ fn main() {
 
 #[test]
 fn real_keyboard_pty_vim_resize_and_worktree_switch() {
+    let _display = DISPLAY.lock().unwrap_or_else(|error| error.into_inner());
     let root = PathBuf::from("/tmp").join(format!("kajo-terminal-test-{}", std::process::id()));
     DirBuilder::new().mode(0o700).create(&root).unwrap();
     let fixture = Fixture(root);
@@ -302,7 +315,12 @@ fn real_keyboard_pty_vim_resize_and_worktree_switch() {
     );
     keys(&["key", "Escape", "colon", "q", "exclam", "Return"]);
 
-    keys(&["key", "ctrl+shift+t"]);
+    keys(&["key", "ctrl+shift+k"]);
+    let palette = wait_for("open selected worktree palette", || {
+        visible_window("^Kajo Commands$")
+    });
+    keys(&["windowfocus", "--sync", &palette]);
+    send("Open Selected Worktree");
     wait_for("worktree shell ready", || {
         fs::read_to_string(fixture.0.join("ready"))
             .ok()
@@ -324,13 +342,6 @@ fn real_keyboard_pty_vim_resize_and_worktree_switch() {
         .status()
         .unwrap();
     assert!(staged.success());
-    let visible_window = |title: &str| {
-        let output = xdo(&["search", "--onlyvisible", "--name", title]);
-        String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .next()
-            .map(str::to_owned)
-    };
     let cli = |args: &[&str]| {
         let result = Command::new(env!("CARGO_BIN_EXE_kajo"))
             .env("KAJO_DATA_DIR", &data)
@@ -784,7 +795,7 @@ fn real_keyboard_pty_vim_resize_and_worktree_switch() {
         .output()
         .unwrap();
     assert!(!forged.status.success());
-    assert!(String::from_utf8_lossy(&forged.stderr).contains("No open Kajo agent tab matches"));
+    assert!(String::from_utf8_lossy(&forged.stderr).contains("No open Kajo terminal matches"));
     keys(&["windowfocus", "--sync", &window]);
     keys(&["key", "ctrl+shift+Page_Up"]);
     send(r#"print -r -- "$PWD" > "$KAJO_TERMINAL_TEST_STATE/before-attention""#);
@@ -832,4 +843,113 @@ fn real_keyboard_pty_vim_resize_and_worktree_switch() {
     assert_eq!(observed(&fixture.0, "degraded-cwd"), home.to_str().unwrap());
     assert_eq!(fs::read(&workspace_file).unwrap(), b"{bad workspace");
     println!("PASS broken workspace storage did not prevent shell input or overwrite data");
+}
+
+#[test]
+fn native_return_preserves_the_starting_workspace_after_cd_and_split() {
+    use kajo::context::{snapshot, RecordKind};
+    let _display = DISPLAY.lock().unwrap_or_else(|error| error.into_inner());
+
+    let root = PathBuf::from("/tmp").join(format!("kajo-gtk-return-{}", std::process::id()));
+    DirBuilder::new().mode(0o700).create(&root).unwrap();
+    let fixture = Fixture(root);
+    let home = fixture.0.join("home");
+    let data = fixture.0.join("data");
+    let first = fixture.0.join("current dir");
+    let second = fixture.0.join("split dir");
+    for path in [&home, &first, &second] {
+        fs::create_dir(path).unwrap();
+    }
+    DirBuilder::new().mode(0o700).create(&data).unwrap();
+    fs::write(
+        home.join(".zshrc"),
+        r#"print -r -- "$PWD" >> "$KAJO_TERMINAL_TEST_STATE/ready""#,
+    )
+    .unwrap();
+    let (_app, window) = start(&fixture.0, &home, &data);
+    assert_eq!(observed(&fixture.0, "ready"), home.to_str().unwrap());
+    send(&format!("cd '{}'", first.display()));
+    keys(&["key", "ctrl+shift+t"]);
+    wait_for("new tab inherits live cwd", || {
+        fs::read_to_string(fixture.0.join("ready"))
+            .ok()
+            .filter(|s| s.lines().last() == first.to_str())
+    });
+    send(&format!("cd '{}'", second.display()));
+    keys(&["key", "ctrl+shift+d"]);
+    wait_for("split inherits live cwd", || {
+        fs::read_to_string(fixture.0.join("ready"))
+            .ok()
+            .filter(|s| s.lines().last() == second.to_str())
+    });
+    send(
+        r#"printf '{"round":"gtk"}\n' | "$KAJO_TERMINAL_TEST_CLI" view json && "$KAJO_TERMINAL_TEST_CLI" attention 'GTK review ready' && pwd > "$KAJO_TERMINAL_TEST_STATE/returned""#,
+    );
+    assert_eq!(observed(&fixture.0, "returned"), second.to_str().unwrap());
+    let report = snapshot(&data, home.to_str().unwrap()).unwrap();
+    assert_eq!(report.records.len(), 2);
+    assert_eq!(report.records[0].kind, RecordKind::Attention);
+    assert!(report.records[0].outstanding);
+    assert_eq!(report.records[1].kind, RecordKind::Publication);
+    assert!(report.records[1].has_evidence);
+    for unexpected in [&first, &second] {
+        assert!(snapshot(&data, unexpected.to_str().unwrap())
+            .unwrap()
+            .records
+            .is_empty());
+    }
+    println!("PASS new tab and split each inherited the live cwd, and socket publications and attention used the original workspace");
+
+    let outside = fixture.0.join("outside.json");
+    fs::write(&outside, r#"{ "unattributed": true }"#).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_kajo"))
+        .env("KAJO_DATA_DIR", &data)
+        .env_remove("KAJO_PANE_TOKEN")
+        .args(["view", "json"])
+        .stdin(fs::File::open(outside).unwrap())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        snapshot(&data, home.to_str().unwrap())
+            .unwrap()
+            .records
+            .len(),
+        2
+    );
+    println!("PASS a publication without a pane token displayed without being attributed to the active workspace");
+
+    let command = |title: &str| {
+        keys(&["windowfocus", "--sync", &window]);
+        keys(&["key", "ctrl+shift+k"]);
+        let palette = wait_for("palette", || visible_window("^Kajo Commands$"));
+        keys(&["windowfocus", "--sync", &palette]);
+        send(title);
+    };
+    command("Return");
+    let return_window = wait_for("native Return window", || visible_window("^Return$"));
+    keys(&["windowfocus", "--sync", &return_window]);
+    keys(&["key", "Escape"]);
+    wait_for("Escape closes Return", || {
+        visible_window("^Return$").is_none().then_some(())
+    });
+    keys(&["windowfocus", "--sync", &window]);
+    send(r#"pwd > "$KAJO_TERMINAL_TEST_STATE/focus""#);
+    assert_eq!(observed(&fixture.0, "focus"), second.to_str().unwrap());
+    command("Terminal Settings");
+    let settings = wait_for("native settings dialog", || {
+        visible_window("^Terminal Settings$")
+    });
+    keys(&["windowfocus", "--sync", &settings]);
+    keys(&["key", "Escape"]);
+    wait_for("Escape closes settings", || {
+        visible_window("^Terminal Settings$")
+            .is_none()
+            .then_some(())
+    });
+    println!("PASS keyboard opened and closed native Return and settings, and Return restored its originating split");
 }

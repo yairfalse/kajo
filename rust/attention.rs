@@ -20,7 +20,7 @@ impl AttentionSignal {
     fn new(token: &str, reason: &str) -> Result<Self> {
         if token.len() != 32 || !token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             return Err(Error::new(
-                "Attention requests need a token from a Kajo agent tab.",
+                "Attention requests need a token from a Kajo terminal.",
             ));
         }
         if reason.is_empty() || reason.len() > 256 || reason.chars().any(char::is_control) {

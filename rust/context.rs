@@ -5,7 +5,7 @@ use serde_json::value::RawValue;
 use std::{
     collections::BTreeMap,
     fs::OpenOptions,
-    io,
+    io::Write,
     os::unix::fs::OpenOptionsExt,
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
@@ -166,8 +166,11 @@ fn update(data: &Path, edit: impl FnOnce(&mut Store) -> Result<()>) -> Result<()
             "Context storage is full. Clear an old workspace's context.",
         ));
     }
-    let value = RawValue::from_string(String::from_utf8(bytes).map_err(io::Error::other)?)?;
-    core::save_json(&store_path(data), &value)
+    core::save_atomic(&store_path(data), |output| {
+        output.write_all(&bytes)?;
+        output.write_all(b"\n")?;
+        Ok(())
+    })
 }
 
 pub fn snapshot(data: &Path, workspace: &str) -> Result<Snapshot> {

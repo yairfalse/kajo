@@ -1,50 +1,25 @@
+use crate::terminal_settings;
 use gtk::{gdk, gio, glib, prelude::*};
 use kajo::attention::{issue_attention_token, AttentionSignal, ATTENTION_TOKEN_ENV};
+use kajo::preferences::Preferences;
 use kajo::workbench::WorkSession;
 use kajo::{AgentContext, AgentTool, Error, Result, PANE_TOKEN_ENV};
 use std::{
     cell::{Cell, RefCell},
     env,
-    path::Path,
+    path::{Path, PathBuf},
     rc::Rc,
     time::{SystemTime, UNIX_EPOCH},
 };
 use vte::prelude::*;
 
 const MAX_PANES: u32 = 12;
-const SCROLLBACK_LINES: i64 = 10_000;
-const FONT_SIZE: f64 = 12.0;
 
 fn program_title(title: &str) -> String {
     title.chars().take(256).filter(|ch| {
         !ch.is_control()
             && !matches!(ch, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
     }).collect::<String>().trim().chars().take(80).collect()
-}
-
-fn style_terminal(terminal: &vte::Terminal) {
-    fn color(rgb: u32) -> gdk::RGBA {
-        let channel = |shift: u32| ((rgb >> shift) & 255u32) as f32 / 255.0;
-        gdk::RGBA::new(channel(16), channel(8), channel(0), 1.0)
-    }
-    // Ghostty's stock named ANSI colors; VTE supplies the rest of the cube.
-    let ansi = [
-        0x1D1F21, 0xCC6666, 0xB5BD68, 0xF0C674, 0x81A2BE, 0xB294BB, 0x8ABEB7, 0xC5C8C6, 0x666666,
-        0xD54E53, 0xB9CA4A, 0xE7C547, 0x7AA6DA, 0xC397D8, 0x70C0B1, 0xEAEAEA,
-    ]
-    .map(color);
-    let background = color(0x282C34);
-    let foreground = color(0xFFFFFF);
-    terminal.set_colors(Some(&foreground), Some(&background), &ansi.each_ref());
-    terminal.set_color_cursor(Some(&foreground));
-    terminal.set_color_cursor_foreground(Some(&background));
-    terminal.set_color_highlight(Some(&color(0x4A5D78)));
-    terminal.set_color_highlight_foreground(Some(&foreground));
-    terminal.set_font(Some(&gtk::pango::FontDescription::from_string(&format!(
-        "JetBrains Mono, monospace {FONT_SIZE}"
-    ))));
-    terminal.set_cursor_shape(vte::CursorShape::Block);
-    terminal.add_css_class("kajo-screen");
 }
 
 #[derive(Clone)]
@@ -55,6 +30,7 @@ pub struct Deck {
     attention: Rc<RefCell<AttentionTabs>>,
     panes: Panes,
     on_focus: PaneFocus,
+    preferences: Rc<RefCell<Preferences>>,
 }
 
 type Panes = Rc<RefCell<Vec<Pane>>>;
@@ -66,6 +42,24 @@ struct Pane {
     close: glib::WeakRef<gtk::Button>,
     token: String,
     child_pid: Rc<Cell<Option<i32>>>,
+    workspace: String,
+}
+
+#[derive(Default)]
+struct ShellDirectory {
+    cwd: Option<String>,
+    worktree: Option<String>,
+    workspace: Option<String>,
+}
+
+impl ShellDirectory {
+    fn worktree(path: Option<&str>) -> Self {
+        Self {
+            cwd: path.map(str::to_owned),
+            worktree: path.map(str::to_owned),
+            workspace: None,
+        }
+    }
 }
 
 fn active_in(panes: &Panes, page: &gtk::Widget) -> Option<(vte::Terminal, Option<gtk::Label>)> {
@@ -136,7 +130,7 @@ pub struct SelectedCommit {
 }
 
 impl Deck {
-    pub fn new(heading: &gtk::Label) -> Self {
+    pub fn new(heading: &gtk::Label, preferences: Preferences) -> Self {
         let widget = gtk::Notebook::new();
         widget.set_vexpand(true);
         widget.set_scrollable(true);
@@ -180,6 +174,7 @@ impl Deck {
             attention: Rc::default(),
             panes,
             on_focus: Rc::default(),
+            preferences: Rc::new(RefCell::new(preferences)),
         }
     }
 
@@ -191,9 +186,43 @@ impl Deck {
     ) -> Result<()> {
         self.start(
             window,
-            path,
+            ShellDirectory::worktree(path),
             status,
-            vec![login_shell()?, "-i".into()],
+            self.shell_args()?,
+            None,
+            None,
+        )
+    }
+
+    pub fn open_here(&self, window: &gtk::ApplicationWindow, status: &gtk::Label) -> Result<()> {
+        self.start(
+            window,
+            self.inherited_directory(),
+            status,
+            self.shell_args()?,
+            None,
+            None,
+        )
+    }
+
+    pub fn open_folder(
+        &self,
+        window: &gtk::ApplicationWindow,
+        path: &Path,
+        status: &gtk::Label,
+    ) -> Result<()> {
+        let cwd = path
+            .to_str()
+            .filter(|_| path.is_absolute() && path.is_dir())
+            .ok_or_else(|| Error::new("Choose an accessible local folder with a UTF-8 path."))?;
+        self.start(
+            window,
+            ShellDirectory {
+                cwd: Some(cwd.into()),
+                ..ShellDirectory::default()
+            },
+            status,
+            self.shell_args()?,
             None,
             None,
         )
@@ -208,12 +237,11 @@ impl Deck {
         if page.start_child().is_some() && page.end_child().is_some() {
             return Err(Error::new("This tab already has two panes."));
         }
-        let worktree = self.active_worktree().ok().map(|(_, path)| path);
         self.start(
             window,
-            worktree.as_deref(),
+            self.inherited_directory(),
             status,
-            vec![login_shell()?, "-i".into()],
+            self.shell_args()?,
             None,
             Some(page),
         )
@@ -229,7 +257,7 @@ impl Deck {
     ) -> Result<()> {
         self.start(
             window,
-            Some(&context.worktree),
+            ShellDirectory::worktree(Some(&context.worktree)),
             status,
             tool.launch_args(context, task)?,
             Some(tool.label()),
@@ -237,10 +265,46 @@ impl Deck {
         )
     }
 
+    fn shell_args(&self) -> Result<Vec<String>> {
+        let settings = self.preferences.borrow();
+        let shell = match &settings.shell {
+            Some(shell) if settings.validate_shell().is_ok() => shell.clone(),
+            _ => login_shell()?,
+        };
+        Ok(vec![shell, "-i".into()])
+    }
+
+    fn inherited_directory(&self) -> ShellDirectory {
+        let Some(terminal) = self.active() else {
+            return ShellDirectory::default();
+        };
+        let cwd = self
+            .child_directory(&terminal)
+            .and_then(|path| path.into_os_string().into_string().ok());
+        let worktree = self
+            .active_worktree()
+            .ok()
+            .map(|(_, path)| path)
+            .filter(|path| Path::new(path).is_dir())
+            .filter(|path| {
+                cwd.as_ref()
+                    .is_none_or(|cwd| Path::new(cwd).starts_with(path))
+            });
+        let cwd = cwd.or_else(|| worktree.clone());
+        let workspace = cwd
+            .as_ref()
+            .and_then(|_| self.workspace_for(&terminal, false));
+        ShellDirectory {
+            cwd,
+            worktree,
+            workspace,
+        }
+    }
+
     fn start(
         &self,
         window: &gtk::ApplicationWindow,
-        path: Option<&str>,
+        directory: ShellDirectory,
         status: &gtk::Label,
         argv: Vec<String>,
         title_prefix: Option<&str>,
@@ -249,8 +313,13 @@ impl Deck {
         if self.panes.borrow().len() >= MAX_PANES as usize {
             return Err(Error::new("Close a terminal before opening another."));
         }
-        let cwd = path
-            .map(str::to_owned)
+        let ShellDirectory {
+            cwd,
+            worktree,
+            workspace,
+        } = directory;
+        let has_directory = cwd.is_some();
+        let cwd = cwd
             .or_else(|| env::var("HOME").ok())
             .filter(|cwd| Path::new(cwd).is_absolute() && !cwd.contains('\0'))
             .ok_or_else(|| Error::new("The shell needs an absolute starting directory."))?;
@@ -260,12 +329,13 @@ impl Deck {
             .unwrap_or(&cwd);
         let title = match title_prefix {
             Some(prefix) => format!("{prefix} · {title}"),
-            None if path.is_some() => title.to_owned(),
+            None if has_directory => title.to_owned(),
             None => "Shell".into(),
         };
         let terminal = vte::Terminal::new();
-        style_terminal(&terminal);
-        terminal.set_scrollback_lines(SCROLLBACK_LINES as _);
+        terminal_settings::apply(&terminal, &self.preferences.borrow());
+        terminal.set_cursor_shape(vte::CursorShape::Block);
+        terminal.add_css_class("kajo-screen");
         terminal.set_mouse_autohide(true);
         terminal.set_scroll_on_output(false);
         terminal.set_scroll_on_keystroke(true);
@@ -299,19 +369,17 @@ impl Deck {
         label.set_max_width_chars(30);
         let mark = gtk::Label::new(Some("●"));
         mark.set_visible(false);
-        let token = title_prefix.map(|_| issue_attention_token()).transpose()?;
+        let token = issue_attention_token()?;
         let pane_token = issue_attention_token()?;
         let launcher = Rc::new(Cell::new(None));
         let child_pid = Rc::new(Cell::new(None));
-        if let Some(token) = &token {
-            self.attention.borrow_mut().tabs.push(AttentionTab {
-                widget: terminal.downgrade(),
-                mark: mark.downgrade(),
-                token: token.clone(),
-                launcher: launcher.clone(),
-                pending: None,
-            });
-        }
+        self.attention.borrow_mut().tabs.push(AttentionTab {
+            widget: terminal.downgrade(),
+            mark: mark.downgrade(),
+            token: token.clone(),
+            launcher: launcher.clone(),
+            pending: None,
+        });
         let tab = gtk::Box::new(gtk::Orientation::Horizontal, 5);
         tab.set_tooltip_text(Some(&cwd));
         tab.append(&label);
@@ -320,10 +388,13 @@ impl Deck {
         close.set_tooltip_text(Some("Close terminal"));
         close.add_css_class("flat");
         tab.append(&close);
-        if let Some(worktree) = path {
+        // New Shell and Split reuse the source workspace, even after cd.
+        // Explicit folder or worktree launches begin a new workspace.
+        let workspace = workspace.unwrap_or_else(|| cwd.clone());
+        if let Some(worktree) = worktree {
             self.worktrees
                 .borrow_mut()
-                .push((terminal.clone(), worktree.into()));
+                .push((terminal.clone(), worktree));
         }
         let split_page = split.unwrap_or_else(|| {
             let page = gtk::Paned::new(gtk::Orientation::Horizontal);
@@ -343,6 +414,7 @@ impl Deck {
             close: close.downgrade(),
             token: pane_token.clone(),
             child_pid: child_pid.clone(),
+            workspace,
         });
         let index = if let Some(index) = self.widget.page_num(&split_page) {
             if let Some(tabs) = self
@@ -550,15 +622,13 @@ impl Deck {
         let terminal_ref = terminal.downgrade();
         let label = label.downgrade();
         let program = argv[0].clone();
-        let token_assignment = format!(
-            "{ATTENTION_TOKEN_ENV}={}",
-            token.as_deref().unwrap_or_default()
-        );
+        let token_assignment = format!("{ATTENTION_TOKEN_ENV}={token}");
         let pane_assignment = format!("{PANE_TOKEN_ENV}={pane_token}");
         let launched_at = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .ok()
             .map(|now| now.as_secs());
+        let is_agent = title_prefix.is_some();
         terminal.spawn_async(
             vte::PtyFlags::DEFAULT,
             Some(&cwd),
@@ -572,7 +642,7 @@ impl Deck {
                 if let Ok(pid) = result.as_ref() {
                     if in_progress.get() {
                         child_pid.set(Some(pid.0));
-                        if token.is_some() {
+                        if is_agent {
                             launcher.set(launched_at.map(|time| (pid.0, time)));
                         }
                     }
@@ -781,15 +851,28 @@ impl Deck {
 
     pub fn zoom(&self, step: Option<i32>) {
         if let Some(terminal) = self.active() {
+            let size = self.preferences.borrow().font_size;
             let scale = step.map_or(1.0, |step| {
-                (((terminal.font_scale() * FONT_SIZE).round() + f64::from(step)).clamp(8.0, 32.0))
-                    / FONT_SIZE
+                (terminal.font_scale() * size + f64::from(step)).clamp(8.0, 48.0) / size
             });
             terminal.set_font_scale(scale);
         }
     }
 
-    pub fn note_attention(&self, signal: AttentionSignal) -> Result<()> {
+    pub fn preferences(&self) -> Preferences {
+        self.preferences.borrow().clone()
+    }
+
+    pub fn set_preferences(&self, preferences: Preferences) {
+        for pane in self.panes.borrow().iter() {
+            if let Some(terminal) = pane.terminal.upgrade() {
+                terminal_settings::apply(&terminal, &preferences);
+            }
+        }
+        self.preferences.replace(preferences);
+    }
+
+    pub fn note_attention(&self, signal: AttentionSignal) -> Result<Option<String>> {
         let mut attention = self.attention.borrow_mut();
         attention.sequence = attention.sequence.wrapping_add(1);
         let sequence = attention.sequence;
@@ -797,11 +880,15 @@ impl Deck {
             .tabs
             .iter_mut()
             .find(|tab| signal.matches(&tab.token))
-            .ok_or_else(|| Error::new("No open Kajo agent tab matches this attention token."))?;
+            .ok_or_else(|| Error::new("No open Kajo terminal matches this attention token."))?;
+        let terminal = tab
+            .widget
+            .upgrade()
+            .ok_or_else(|| Error::new("That terminal has closed."))?;
         let mark = tab
             .mark
             .upgrade()
-            .ok_or_else(|| Error::new("That agent tab has closed."))?;
+            .ok_or_else(|| Error::new("That terminal has closed."))?;
         let seen = tab
             .pending
             .as_ref()
@@ -809,7 +896,7 @@ impl Deck {
             .unwrap_or(sequence);
         tab.pending = Some((seen, signal.reason));
         mark.set_visible(true);
-        Ok(())
+        Ok(self.workspace_for(&terminal, true))
     }
 
     pub fn next_attention(&self) -> Option<String> {
@@ -875,7 +962,24 @@ impl Deck {
         Ok((terminal, worktree))
     }
 
-    pub fn child_directory(&self, terminal: &vte::Terminal) -> Option<std::path::PathBuf> {
+    pub fn active_workspace(&self) -> Option<String> {
+        self.workspace_for(&self.active()?, false)
+    }
+
+    pub fn publication_workspace(&self, token: &str) -> Option<String> {
+        let terminal = self.pane(token)?;
+        self.workspace_for(&terminal, true)
+    }
+
+    fn workspace_for(&self, terminal: &vte::Terminal, live: bool) -> Option<String> {
+        self.panes.borrow().iter().find_map(|pane| {
+            (pane.terminal.upgrade().as_ref() == Some(terminal)
+                && (!live || pane.child_pid.get().is_some()))
+            .then(|| pane.workspace.clone())
+        })
+    }
+
+    pub fn child_directory(&self, terminal: &vte::Terminal) -> Option<PathBuf> {
         let pid = self.panes.borrow().iter().find_map(|pane| {
             (pane.terminal.upgrade().as_ref() == Some(terminal))
                 .then(|| pane.child_pid.get())
@@ -884,7 +988,7 @@ impl Deck {
         // Use the local PTY child, not an OSC directory supplied by terminal output.
         std::fs::read_link(format!("/proc/{pid}/cwd"))
             .ok()
-            .filter(|path| path.is_absolute())
+            .filter(|path| path.is_absolute() && path.is_dir())
     }
 
     pub fn selected_commit(&self) -> Result<SelectedCommit> {

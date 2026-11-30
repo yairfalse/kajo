@@ -1,6 +1,6 @@
 #![cfg(target_os = "linux")]
 
-use kajo::Workspace;
+use kajo::{context, Workspace};
 use std::{
     fs::{self, DirBuilder},
     io::Write,
@@ -46,6 +46,7 @@ fn git(path: &Path, args: &[&str]) -> String {
 fn publish(directory: &Path, args: &[&str], input: &[u8]) -> Output {
     let mut process = Command::new(env!("CARGO_BIN_EXE_kajo"))
         .env("KAJO_DATA_DIR", directory)
+        .env_remove(kajo::PANE_TOKEN_ENV)
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -98,10 +99,27 @@ fn desktop_accepts_publications_then_restores_workspace() {
     workspace.add_worktree(&id, &repo).unwrap();
     let workspace_file = fixture.0.join("workspace.json");
     workspace.save(&workspace_file).unwrap();
+    fs::write(
+        fixture.0.join(".zshrc"),
+        r#"if [[ -t 0 && -t 1 ]]; then
+    print -r -- '{"source":"real-pty"}' | "$KAJO_TEST_CLI" view json &&
+        "$KAJO_TEST_CLI" attention 'Review from zsh' &&
+        print -r -- "$PWD" > "$KAJO_DATA_DIR/return-ready"
+fi
+"#,
+    )
+    .unwrap();
 
-    for _ in 0..2 {
+    for run in 1..=2 {
+        let ready = fixture.0.join("return-ready");
+        if ready.exists() {
+            fs::remove_file(&ready).unwrap();
+        }
         let mut app = App(Command::new(env!("CARGO_BIN_EXE_kajo"))
             .env("KAJO_DATA_DIR", &fixture.0)
+            .env("SHELL", "/usr/bin/zsh")
+            .env("ZDOTDIR", &fixture.0)
+            .env("KAJO_TEST_CLI", env!("CARGO_BIN_EXE_kajo"))
             .spawn()
             .unwrap());
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -157,6 +175,44 @@ fn desktop_accepts_publications_then_restores_workspace() {
             ),
             "path",
         );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let directory = loop {
+            if let Ok(value) = fs::read_to_string(&ready) {
+                if !value.trim().is_empty() {
+                    break value.trim().to_owned();
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "The real shell did not publish to Return"
+            );
+            thread::sleep(Duration::from_millis(25));
+        };
+        let returned = context::snapshot(&fixture.0, &directory).unwrap();
+        assert_eq!(
+            returned.records.len(),
+            run * 2,
+            "Only matching live panes should file results"
+        );
+        assert_eq!(
+            returned
+                .records
+                .iter()
+                .filter(|record| record.outstanding)
+                .count(),
+            run,
+            "Requests from the previous launch must remain outstanding"
+        );
+        let item = returned
+            .records
+            .iter()
+            .find(|record| record.has_evidence)
+            .unwrap();
+        let view = context::evidence(&fixture.0, &directory, item.id).unwrap();
+        let tree = view.tree.unwrap();
+        assert_eq!(tree.children.len(), 1);
+        assert_eq!(tree.children[0].key, "source");
+        assert_eq!(tree.children[0].value, "real-pty");
     }
     assert_eq!(
         Workspace::load(&workspace_file).unwrap().projects[0].repositories,

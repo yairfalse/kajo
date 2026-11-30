@@ -1,6 +1,7 @@
 import AppKit
 import SwiftUI
 import SwiftTerm
+import os
 
 @MainActor
 final class Workshop: ObservableObject {
@@ -13,9 +14,13 @@ final class Workshop: ObservableObject {
     @Published var inspector: ViewData?
     @Published var status = ""
     @Published var busy = false
-    @Published var visible = false
+    @Published var visible = false {
+        didSet { if visible { returnTarget = nil } }
+    }
     @Published var resultVisible = false
     @Published var paletteVisible = false
+    @Published var terminalSettingsVisible = false
+    @Published private(set) var returnTarget: ReturnTarget?
     @Published var sessionsVisible = false
     @Published private(set) var loadingSessions = false
     @Published private(set) var sessionReport: WorkSessionReport?
@@ -23,7 +28,9 @@ final class Workshop: ObservableObject {
     @Published var previewURL: URL?
     @Published var pluginManifests: [PluginManifest] = []
     @Published var pluginPages: [PluginPage] = []
-    @Published var pluginVisible = false
+    @Published var pluginVisible = false {
+        didSet { if pluginVisible { returnTarget = nil } }
+    }
     @Published var pluginRevision = 0
     @Published var pluginSelection: Int?
     @Published var pluginTicket: String?
@@ -42,34 +49,45 @@ final class Workshop: ObservableObject {
     private var directory: URL?
     private var server: LocalServer?
     private var extraSessionRoot: String?
+    private nonisolated static let contextLog = Logger(subsystem: "app.kajo.instrument", category: "return")
 
     func start() {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             do {
                 let directory = try LocalTransport.directory()
                 let server = try LocalServer(directory: directory)
-                let workspace = try Workspace.load(from: directory.appendingPathComponent("workspace.json"))
+                let loaded = Result { try Workspace.load(from: directory.appendingPathComponent("workspace.json")) }
                 DispatchQueue.main.async {
                     guard let self else { return }
-                    self.directory = directory
                     self.server = server
-                    self.workspace = workspace
-                    self.project = workspace.projects.first?.id
-                    self.repository = self.repositories.first
+                    switch loaded {
+                    case let .success(workspace):
+                        self.directory = directory
+                        self.workspace = workspace
+                        self.project = workspace.projects.first?.id
+                        self.repository = self.repositories.first
+                    case let .failure(error):
+                        self.status = "Workshop unavailable: \(error.localizedDescription)"
+                    }
                     self.loadPlugins()
                     server.serve { [weak self] request in
                         if request.kind == .attention {
                             let signal = try AttentionSignal.read(request)
-                            try DispatchQueue.main.sync {
+                            let workspace = try DispatchQueue.main.sync {
                                 guard let self else { throw KajoError("Kajo is closing.") }
-                                try self.terminals.note(signal)
+                                return try self.terminals.note(signal)
                             }
+                            self?.recordContext { try ContextSnapshot.recordAttention(workspace: workspace, reason: signal.reason) }
                         } else {
                             let view = try Inspector.inspect(request)
-                            DispatchQueue.main.sync {
-                                guard let self else { return }
-                                let origin = request.pane.flatMap(self.terminals.pane) ?? self.terminals.active
-                                self.showPublication(view, from: origin)
+                            let workspace: String? = DispatchQueue.main.sync {
+                                guard let self else { return nil }
+                                let origin = request.pane.flatMap(self.terminals.pane)
+                                self.showPublication(view, from: origin ?? self.terminals.active)
+                                return origin.flatMap { $0.finished ? nil : $0.workspaceKey }
+                            }
+                            if let workspace {
+                                self?.recordContext { try ContextSnapshot.recordPublication(workspace: workspace, view: view) }
                             }
                         }
                     }
@@ -77,6 +95,15 @@ final class Workshop: ObservableObject {
             } catch {
                 DispatchQueue.main.async { self?.status = "Workshop unavailable: \(error.localizedDescription)" }
             }
+        }
+    }
+
+    private nonisolated func recordContext(_ record: () throws -> Void) {
+        do { try record() }
+        catch {
+            let message = error.localizedDescription
+            Self.contextLog.error("Could not save a Return entry: \(message, privacy: .private)")
+            DispatchQueue.main.async { [weak self] in self?.status = "Return entry not saved: \(message)" }
         }
     }
 
@@ -123,13 +150,16 @@ final class Workshop: ObservableObject {
     }
 
     func terminal() {
-        let worktree = visible ? repository ?? terminals.active?.worktree : terminals.active?.worktree ?? repository
-        do { try terminals.openShell(worktree: worktree) }
+        do {
+            if visible, let repository { try terminals.openShell(worktree: repository) }
+            else if terminals.active != nil { try terminals.openShell(inheritDirectory: true) }
+            else { try terminals.openShell(worktree: repository) }
+        }
         catch { status = error.localizedDescription }
     }
 
     func splitTerminal(probe: Bool = false) {
-        do { try terminals.openShell(worktree: terminals.active?.worktree, probe: probe, split: true) }
+        do { try terminals.openShell(probe: probe, split: true, inheritDirectory: true) }
         catch { status = error.localizedDescription }
     }
 
@@ -180,7 +210,33 @@ final class Workshop: ObservableObject {
             terminals.activate(origin)
         }
         resultOrigin = nil
+        showDeferredPublication()
         terminals.focus()
+    }
+
+    func toggleReturn() {
+        if returnTarget != nil { closeReturn(); return }
+        guard let session = terminals.active else { status = "Open a terminal to see its Return history."; return }
+        if pluginVisible { discardPlugin() }
+        visible = false
+        resultVisible = false
+        resultOrigin = nil
+        returnTarget = ReturnTarget(workspace: session.workspaceKey, pane: session.id)
+        terminals.focus()
+    }
+
+    func closeReturn() {
+        guard let target = returnTarget else { return }
+        returnTarget = nil
+        if let origin = terminals.sessions.first(where: { $0.id == target.pane }) { terminals.activate(origin) }
+        showDeferredPublication()
+        terminals.focus()
+    }
+
+    func openReturnEvidence(_ view: ViewData, target: ReturnTarget) {
+        guard returnTarget == target else { return }
+        let origin = terminals.sessions.first { $0.id == target.pane }
+        show(view, from: origin, clearDeferred: false)
     }
 
     func showCommands(pluginsOnly: Bool = false) {
@@ -188,7 +244,7 @@ final class Workshop: ObservableObject {
         loadPlugins()
         palette.pluginsOnly = pluginsOnly
         palette.query = ""
-        palette.selected = 0
+        palette.selected = nil
         paletteVisible = true
     }
 
@@ -218,6 +274,24 @@ final class Workshop: ObservableObject {
                     catch { self.status = error.localizedDescription }
                 }
             }
+        }
+    }
+
+    func openDirectoryShell() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = false
+        panel.prompt = "Open Shell"
+        panel.message = "Choose a local folder to open in a new terminal tab."
+        if let session = terminals.active {
+            panel.directoryURL = URL(fileURLWithPath: session.childDirectory ?? session.startingDirectory, isDirectory: true)
+        }
+        panel.begin { [weak self] response in
+            guard let self else { return }
+            guard response == .OK, let url = panel.url else { self.terminals.focus(); return }
+            do { try self.terminals.openShell(directory: url.path) }
+            catch { self.status = error.localizedDescription; self.terminals.focus() }
         }
     }
 
@@ -436,7 +510,7 @@ final class Workshop: ObservableObject {
     }
 
     private func showPublication(_ view: ViewData, from origin: TerminalSession?) {
-        guard !pluginVisible && !visible else {
+        guard !pluginVisible && !visible && returnTarget == nil else {
             deferredPublication = (view, origin?.id)
             status = "\(view.title) received. Close the current view to see it."
             return
@@ -445,13 +519,14 @@ final class Workshop: ObservableObject {
     }
 
     func showDeferredPublication() {
-        guard !pluginVisible && !visible, let publication = deferredPublication else { return }
+        guard !pluginVisible && !visible && returnTarget == nil, let publication = deferredPublication else { return }
         let origin = terminals.sessions.first { $0.id == publication.origin }
         show(publication.view, from: origin)
     }
 
-    private func show(_ view: ViewData, from origin: TerminalSession?) {
-        deferredPublication = nil
+    private func show(_ view: ViewData, from origin: TerminalSession?, clearDeferred: Bool = true) {
+        if clearDeferred { deferredPublication = nil }
+        returnTarget = nil
         if pluginVisible { discardPlugin() }
         inspector = view
         resultOrigin = origin?.id
@@ -579,7 +654,7 @@ struct TerminalNotice: View {
         if let failure = session.failure {
             Text(failure).foregroundStyle(Color(nsColor: InstrumentStyle.attention))
         } else if session.pending != nil {
-            Text("Agent needs attention · ⌘⇧N").foregroundStyle(Color(nsColor: InstrumentStyle.attention))
+            Text("Terminal needs attention · ⌘⇧N").foregroundStyle(Color(nsColor: InstrumentStyle.attention))
         } else if session.finished {
             HStack(spacing: 12) {
                 Text("Session ended")
@@ -595,34 +670,48 @@ struct KajoView: View {
 
     var commands: [KajoCommand] {
         let builtins: [KajoCommand] = [
-            .init(title: "New Shell", detail: "Open another terminal · ⌘T", action: model.terminal),
+            .init(title: "New Shell", detail: "Open another terminal in the current local directory",
+                  shortcut: "⌘T", action: model.terminal),
             .init(title: "Rename Tab", detail: "Name the active tab; leave it blank to use the shell title",
                   action: { if let active = deck.active { model.renameTab(active) } }),
-            .init(title: "Split Terminal", detail: "Open a second shell in this tab", action: { model.splitTerminal() }),
+            .init(title: "Split Terminal", detail: "Open a second shell in this tab",
+                  shortcut: "⌘D", action: { model.splitTerminal() }),
             .init(title: "Focus Other Pane", detail: "Switch terminals within this tab", action: deck.focusOtherPane),
             .init(title: "Widen Pane", detail: "Move the terminal divider", action: { deck.resizePane(48) }),
             .init(title: "Narrow Pane", detail: "Move the terminal divider", action: { deck.resizePane(-48) }),
-            .init(title: "Back to Terminal", detail: "Dismiss inspection and return to its pane",
-                  action: { if model.pluginVisible { model.closePlugin() } else { model.hideResult() } }),
-            .init(title: "Find in Terminal", detail: "Search the active tab’s scrollback · ⌘F", action: deck.showFind),
-            .init(title: "Increase Text Size", detail: "Active terminal · ⌘+", action: { deck.zoom(1) }),
-            .init(title: "Decrease Text Size", detail: "Active terminal · ⌘−", action: { deck.zoom(-1) }),
-            .init(title: "Reset Text Size", detail: "Active terminal · ⌘0", action: { deck.zoom(nil) }),
+            .init(title: "Back to Terminal", detail: "Dismiss the current instrument and return to its pane",
+                  action: {
+                      if model.returnTarget != nil { model.closeReturn() }
+                      else if model.pluginVisible { model.closePlugin() }
+                      else { model.hideResult() }
+                  }),
+            .init(title: "Return", detail: "See what changed and pick up notes for this workspace",
+                  action: model.toggleReturn),
+            .init(title: "Terminal Settings", detail: "Font, theme, scrollback, and shell",
+                  shortcut: "⌘,", action: { model.terminalSettingsVisible = true }),
+            .init(title: "Find in Terminal", detail: "Search the active pane’s scrollback", shortcut: "⌘F", action: deck.showFind),
+            .init(title: "Increase Text Size", detail: "Active terminal", shortcut: "⌘+", action: { deck.zoom(1) }),
+            .init(title: "Decrease Text Size", detail: "Active terminal", shortcut: "⌘−", action: { deck.zoom(-1) }),
+            .init(title: "Reset Text Size", detail: "Restore the configured terminal font size",
+                  shortcut: "⌘0", action: { deck.zoom(nil) }),
             .init(title: "Open Worktree Shell", detail: "Choose a Git worktree", action: model.openWorktreeShell),
+            .init(title: "Open Directory Shell", detail: "Choose a local folder without requiring Git",
+                  action: model.openDirectoryShell),
             .init(title: "Start Agent", detail: "Codex or Claude Code via Toimija", action: model.startAgent),
-            .init(title: "Next Attention", detail: "Jump to a marked agent", action: deck.nextAttention),
+            .init(title: "Next Attention", detail: "Jump to a marked terminal", shortcut: "⌘⇧N", action: deck.nextAttention),
             .init(title: "Review Changes", detail: "Staged and unstaged Git diff", action: model.review),
-            .init(title: "Open File", detail: "Read-only preview · ⌘P", action: model.openFile),
+            .init(title: "Open File", detail: "Read-only preview", shortcut: "⌘P", action: model.openFile),
             .init(title: "Open File Reference", detail: "Resolve selected path:line in this tab", action: model.openReference),
             .init(title: "Inspect Commit", detail: "Resolve selected Git hash in this tab", action: model.inspectSelection),
             .init(title: "Workshop", detail: "Projects and registered worktrees", action: model.toggleWorkshop),
             .init(title: "Ohjaa · Briefing", detail: "Accepted knowledge for a worktree", action: { model.tool("ohjaa") }),
-            .init(title: "Agent Sessions", detail: "Toimija · Who’s working, why, and where · ⌘⇧S", action: model.openSessions),
+            .init(title: "Agent Sessions", detail: "Toimija · Who’s working, why, and where", shortcut: "⌘⇧S", action: model.openSessions),
             .init(title: "Vessa · Token Usage", detail: "Local recorded usage by UTC day", action: { model.tool("vessa") }),
             .init(title: "Sykli · Proof Status", detail: "Read local proof and review status", action: { model.tool("sykli") }),
         ]
         return model.customize(builtins) + model.pluginCommands + deck.tabs.map { session in
-            .init(title: "Switch to \(deck.customTabName(for: session) ?? session.title)", detail: session.worktree ?? "Home shell", identity: session.id.uuidString,
+            .init(title: "Switch to \(deck.customTabName(for: session) ?? session.displayTitle)", detail: session.startingDirectory,
+                  identity: session.id.uuidString,
                   action: { deck.activate(deck.preferredPane(in: session)); deck.focus() })
         }
     }
@@ -637,7 +726,7 @@ struct KajoView: View {
                             TerminalSurface(session: pane).id(pane.id)
                                 .padding(.horizontal, 8).padding(.vertical, 4)
                                 .frame(minWidth: deck.visiblePanes.count > 1 ? 160 : 300, minHeight: 220)
-                                .background(Color(nsColor: InstrumentStyle.field))
+                                .background(Color(nsColor: deck.preferences.theme.background))
                                 .overlay(alignment: .top) {
                                     if deck.visiblePanes.count > 1 && active === pane {
                                         Rectangle().fill(Color(nsColor: InstrumentStyle.detail))
@@ -655,6 +744,10 @@ struct KajoView: View {
                 }
                 if model.visible { WorkshopView(model: model).frame(idealWidth: 440) }
                 if model.pluginVisible { PluginPane(model: model) }
+                else if let target = model.returnTarget {
+                    ReturnPane(target: target, close: model.closeReturn,
+                               showEvidence: { model.openReturnEvidence($0, target: target) }).id(target.id)
+                }
                 else if model.resultVisible, let inspector = model.inspector { resultPane(inspector) }
             }
             if let active = deck.active {
@@ -696,6 +789,9 @@ struct KajoView: View {
             .sheet(isPresented: $model.sessionsVisible, onDismiss: { deck.focus() }) {
                 WorkSessionsView(model: model, deck: deck)
             }
+            .sheet(isPresented: $model.terminalSettingsVisible, onDismiss: { deck.focus() }) {
+                TerminalSettings(apply: deck.applyPreferences)
+            }
             .sheet(item: $model.pluginSetup, onDismiss: {
                 if model.pluginSetupChanged {
                     model.pluginSetupChanged = false
@@ -725,6 +821,9 @@ struct KajoView: View {
             }
             Button("Plugins") { model.showCommands(pluginsOnly: true) }
                 .help("Browse and run plugin commands")
+            Button("Return", action: model.toggleReturn)
+                .help("See what changed in the focused terminal’s starting workspace")
+                .accessibilityAddTraits(model.returnTarget != nil ? .isSelected : [])
             Button("Git Graph", action: model.openGitGraph)
                 .help("Show commit history and branch lanes")
         }.frame(height: 36)
@@ -814,6 +913,16 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         window.titlebarAppearsTransparent = true
         window.titleVisibility = .hidden
         window.delegate = self
+        if !probe && !typingProbe && !gitReviewProbe {
+            do {
+                let settings = try TerminalPreferences.load()
+                model.terminals.applyPreferences(settings)
+                if let shell = settings.shell, !TerminalDeck.canLaunch(shell) {
+                    model.status = "The configured shell is unavailable. Using the default shell."
+                }
+            }
+            catch { model.status = "Terminal settings could not be loaded: \(error.localizedDescription)" }
+        }
         do { try model.terminals.openShell(probe: probe || typingProbe || gitReviewProbe) }
         catch { model.status = error.localizedDescription }
         window.contentView = NSHostingView(rootView: KajoView(model: model, deck: model.terminals))
@@ -822,7 +931,8 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         self.window = window
         if let menu = NSApplication.shared.mainMenu { model.defaultShortcuts = MenuShortcut.all(menu) }
         shortcutMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard let self, event.window === self.window, !self.model.recordingShortcut, !self.model.paletteVisible,
+            guard let self, event.window === self.window, self.window?.attachedSheet == nil,
+                  !self.model.recordingShortcut, !self.model.paletteVisible,
                   NSApplication.shared.modalWindow == nil, let chord = MenuShortcut.chord(event),
                   let key = self.model.bindings.first(where: { $0.value == chord })?.key,
                   let command = KajoView(model: self.model, deck: self.model.terminals).commands.first(where: { $0.identity == key }) else { return event }
@@ -843,7 +953,7 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     @objc func newShell() {
-        if probe { try? model.terminals.openShell(probe: true) }
+        if probe { try? model.terminals.openShell(probe: true, inheritDirectory: true) }
         else { model.terminal() }
     }
     @objc func renameTab() {
@@ -860,7 +970,10 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         model.terminals.focus()
     }
     @objc func commands() { model.showCommands() }
+    @objc func terminalSettings() { model.terminalSettingsVisible = true }
+    @objc func showReturn() { model.toggleReturn() }
     @objc func openFile() { model.openFile() }
+    @objc func openDirectoryShell() { model.openDirectoryShell() }
     @objc func workshop() { model.toggleWorkshop() }
     @objc func inspectHere() { model.inspectSelection() }
     @objc func startAgent() { model.startAgent() }
@@ -943,6 +1056,14 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 model.terminals.stopAll()
                 exit(1)
             }
+            let commands = KajoView(model: model, deck: model.terminals).commands
+            guard KajoCommand.matching("return", in: commands).first?.title == "Return",
+                  KajoCommand.matching("directory shell", in: commands).first?.title == "Open Directory Shell",
+                  KajoCommand.matching("no matching operation here", in: commands).isEmpty else {
+                fputs("FAIL: Palette search did not prefer command titles over help text.\n", stderr)
+                model.terminals.stopAll()
+                exit(1)
+            }
             model.paletteVisible = false
             let deadline = ContinuousClock.now.advanced(by: .seconds(8))
             func waitFor(_ predicate: () -> Bool) async -> Bool {
@@ -1006,6 +1127,30 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 model.terminals.stopAll()
                 exit(1)
             }
+            let pid = view.process.shellPid
+            var settings = TerminalPreferences.defaults
+            settings.fontSize = 22
+            settings.theme = .light
+            settings.scrollbackLines = 200
+            model.terminals.applyPreferences(settings)
+            guard await waitFor({
+                view.font.pointSize == 22 && view.nativeBackgroundColor == TerminalTheme.light.background
+                    && view.process.shellPid == pid && view.terminalStateSnapshot().dimensions.rows < normalGrid.rows
+            }), pressCommand("=", code: 24), pressCommand("0", code: 29), view.font.pointSize == 22 else {
+                fputs("FAIL: Applying appearance did not update the live terminal or set its zoom baseline.\n", stderr)
+                model.terminals.stopAll()
+                exit(1)
+            }
+            model.terminals.applyPreferences(.defaults)
+            guard await waitFor({
+                view.font.pointSize == normalFont && view.nativeBackgroundColor == InstrumentStyle.field
+                    && view.terminalStateSnapshot().dimensions.rows == normalGrid.rows
+            }) else {
+                fputs("FAIL: Reapplying default appearance did not restore the live terminal.\n", stderr)
+                model.terminals.stopAll()
+                exit(1)
+            }
+            print("PASS Kajo.app: changing appearance updates the existing PTY and its zoom baseline.")
             let before = view.terminalStateSnapshot().dimensions.cols
             let size = window.contentView?.bounds.size ?? .zero
             window.setContentSize(NSSize(width: size.width + 180, height: size.height))
@@ -1036,6 +1181,12 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 model.terminals.stopAll()
                 exit(1)
             }
+            view.send(txt: "cd /private/var/tmp\r")
+            guard await waitFor({ session.childDirectory == "/private/var/tmp" }) else {
+                fputs("FAIL: Could not change the original shell’s local directory.\n", stderr)
+                deck.stopAll()
+                exit(1)
+            }
             guard pressCommand("t", code: 17), let second = model.terminals.active, second !== session,
                   !deck.findVisible, deck.findQuery.isEmpty,
                   await waitFor({ second.hasOutput && window.firstResponder === second.terminal }),
@@ -1045,6 +1196,11 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
                   model.terminals.active === second else {
                 fputs("FAIL: tab shortcuts did not open, select, and focus the expected shells.\n", stderr)
                 model.terminals.stopAll()
+                exit(1)
+            }
+            guard second.childDirectory == "/private/var/tmp", second.workspaceKey == session.workspaceKey else {
+                fputs("FAIL: New tab did not inherit the focused shell’s local directory and Return workspace.\n", stderr)
+                deck.stopAll()
                 exit(1)
             }
             second.terminal.send(txt: "exit\r")
@@ -1066,6 +1222,12 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
             let originalPID = view.process.shellPid
             let peerColumns = peer.terminal.terminalStateSnapshot().dimensions.cols
+            guard peer.childDirectory == "/private/var/tmp", peer.workspaceKey == session.workspaceKey else {
+                fputs("FAIL: Split did not inherit the focused shell’s local directory and Return workspace.\n", stderr)
+                deck.stopAll()
+                exit(1)
+            }
+            print("PASS Kajo.app: new tabs and splits inherit the focused shell's local directory and Return workspace.")
             guard originalPID > 0, peer.terminal.process.shellPid > 0,
                   peer.terminal.process.shellPid != originalPID else {
                 fputs("FAIL: The panes did not have distinct PTYs.\n", stderr)
@@ -1158,6 +1320,18 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 exit(1)
             }
             print("PASS Kajo.app: tab naming survives split and owner-pane close; clearing restores the shell title.")
+            do {
+                try deck.openShell(directory: "/private/var/tmp", probe: true)
+                guard let folder = deck.active, folder.worktree == nil, folder.workspaceKey != session.workspaceKey,
+                      await waitFor({ folder.hasOutput && folder.childDirectory == "/private/var/tmp" }) else {
+                    throw KajoError("Opening a plain folder did not create a shell with its own Return workspace.")
+                }
+                print("PASS Kajo.app: Command Palette ranks titles first; a plain local folder opens its own workspace.")
+            } catch {
+                fputs("FAIL: \(error.localizedDescription)\n", stderr)
+                deck.stopAll()
+                exit(1)
+            }
             if let root = ProcessInfo.processInfo.environment["KAJO_SESSION_PROBE_ROOT"] {
                 do { try await verifyAgentSessionJump(root, window: window) }
                 catch {
@@ -1310,6 +1484,7 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         print("PASS Kajo.app: Git History and review retain their originating pane inside a live split.")
         print("PASS Kajo.app: Git History opened; Review Changes replaced it without changing tabs.")
+        try await verifyReturn(origin: origin, linked: linked, directory: directory, window: window)
         try Plugins.add(id: "setup-echo", name: "Setup Echo", executable: "/bin/echo",
                         arguments: ["literal $HOME"], context: .none, confirm: false)
         model.showCommands(pluginsOnly: true)
@@ -1331,6 +1506,50 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             throw KajoError("The open macOS app did not remove a deleted registration.")
         }
         print("PASS Kajo.app: the Plugins picker refreshed added and removed commands without a restart.")
+    }
+
+    private func verifyReturn(origin: TerminalSession, linked: String, directory: URL, window: NSWindow) async throws {
+        let workspace = origin.workspaceKey
+        let token = origin.token
+        model.toggleReturn()
+        guard let target = model.returnTarget, target.workspace == workspace,
+              origin.childDirectory == linked, window.firstResponder === origin.terminal else {
+            throw KajoError("Return did not open on the starting workspace while preserving shell focus.")
+        }
+        let snapshot = try await Task.detached {
+            let before = try ContextSnapshot.load(workspace: workspace)
+            guard let recorded = before.records.first(where: { $0.kind == .publication && $0.hasEvidence }),
+                  try ContextSnapshot.evidence(workspace: workspace, id: recorded.id).tree != nil else {
+                throw KajoError("A tagged socket publication was not stored as evidence.")
+            }
+            let untagged = try LocalTransport.call(Request(kind: .json, value: "null"), directory: directory)
+            let reason = try JSONSerialization.data(withJSONObject: ["token": token, "reason": "Return probe"])
+            let attention = try LocalTransport.call(Request(kind: .attention, value: String(decoding: reason, as: UTF8.self)),
+                                                    directory: directory)
+            let after = try ContextSnapshot.load(workspace: workspace)
+            guard untagged.error == nil, attention.error == nil,
+                  after.records.filter({ $0.kind == .publication }).count == before.records.filter({ $0.kind == .publication }).count,
+                  after.records.contains(where: { $0.kind == .attention && $0.outstanding }),
+                  try ContextSnapshot.load(workspace: linked).records.isEmpty else {
+                throw KajoError("Return stored an unattributed publication or lost an authorized attention request.")
+            }
+            return after
+        }.value
+        guard model.returnTarget == target, window.firstResponder === origin.terminal,
+              let attention = snapshot.records.first(where: { $0.kind == .attention }) else {
+            throw KajoError("A background publication or attention request displaced Return or stole focus.")
+        }
+        model.terminals.nextAttention()
+        let stillOutstanding = try await Task.detached {
+            try ContextSnapshot.load(workspace: workspace).records.contains { $0.id == attention.id && $0.outstanding }
+        }.value
+        guard stillOutstanding else { throw KajoError("Jumping to attention dismissed it from Return.") }
+        model.closeReturn()
+        guard model.returnTarget == nil, window.firstResponder === origin.terminal else {
+            throw KajoError("Closing Return did not restore its terminal focus.")
+        }
+        model.hideResult()
+        print("PASS Kajo.app: Return uses the stable workspace, stores tagged publications and attention only, and leaves keyboard focus with the shell.")
     }
 
     private func verifyAgentSessionJump(_ root: String, window: NSWindow) async throws {
@@ -1380,8 +1599,12 @@ func runKajo() {
         ["--terminal-probe", "--typing-probe", "--git-review-probe"].contains(CommandLine.arguments[1])
     _ = app.setActivationPolicy(probe ? .accessory : .regular)
     let menu = NSMenu()
+    let delegate = KajoApp()
     let application = NSMenuItem()
     application.submenu = NSMenu()
+    application.submenu?.addItem(withTitle: "Terminal Settings…", action: #selector(KajoApp.terminalSettings),
+                                 keyEquivalent: ",").target = delegate
+    application.submenu?.addItem(.separator())
     application.submenu?.addItem(withTitle: "Quit Kajo", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
     menu.addItem(application)
     let edit = NSMenuItem()
@@ -1389,7 +1612,6 @@ func runKajo() {
     edit.submenu?.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
     edit.submenu?.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
     edit.submenu?.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
-    let delegate = KajoApp()
     let find = NSMenuItem(title: "Find", action: nil, keyEquivalent: "")
     find.submenu = NSMenu(title: "Find")
     let findShortcuts: [(String, Selector, String, NSEvent.ModifierFlags)] = [
@@ -1409,6 +1631,7 @@ func runKajo() {
     terminalMenu.submenu = NSMenu(title: "Terminal")
     for (title, action, key) in [
         ("New Shell", #selector(KajoApp.newShell), "t"),
+        ("Open Directory Shell…", #selector(KajoApp.openDirectoryShell), ""),
         ("Rename Tab", #selector(KajoApp.renameTab), ""),
         ("Close Pane", #selector(KajoApp.closeTab), "w"),
         ("Split Terminal", #selector(KajoApp.splitTerminal), "d"),
@@ -1459,6 +1682,7 @@ func runKajo() {
     let viewMenu = NSMenuItem()
     viewMenu.submenu = NSMenu(title: "View")
     for (title, action, key) in [
+        ("Return", #selector(KajoApp.showReturn), ""),
         ("Increase Text Size", #selector(KajoApp.increaseText), "+"),
         ("Increase Text Size", #selector(KajoApp.increaseText), "="),
         ("Decrease Text Size", #selector(KajoApp.decreaseText), "-"),

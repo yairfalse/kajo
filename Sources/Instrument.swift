@@ -336,7 +336,7 @@ struct TerminalPreferences: Codable, Equatable, Sendable {
     var scrollbackLines: UInt32
     var shell: String?
 
-    static let defaults = Self(fontFamily: nil, fontSize: 13, theme: .kajo, scrollbackLines: 10_000, shell: nil)
+    static let defaults = Self(fontFamily: nil, fontSize: 13, theme: .kajo, scrollbackLines: 500, shell: nil)
 
     private enum CodingKeys: String, CodingKey {
         case theme, shell

@@ -81,12 +81,16 @@ final class MountedTerminal: LocalProcessTerminalView {
 }
 
 final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProcessTerminalViewDelegate {
+    static let fontLimits: ClosedRange<CGFloat> = 8...48
     let id = UUID()
     var paneToken: String { id.uuidString.replacingOccurrences(of: "-", with: "").lowercased() }
     let terminal = MountedTerminal(frame: NSRect(x: 0, y: 0, width: 560, height: 350))
     let title: String
+    let startingDirectory: String
     let worktree: String?
-    let token: String?
+    let workspaceKey: String
+    let token: String
+    let isAgent: Bool
     @Published var finished = false
     @Published var pending: String?
     @Published var failure: String?
@@ -96,13 +100,17 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProc
     private var started = false
     private(set) var launchedAt: UInt64?
 
-    init(title: String, directory: String, worktree: String?, executable: String,
-         arguments: [String], token: String?) {
+    init(title: String, directory: String, worktree: String?, workspaceKey: String, executable: String,
+         arguments: [String], isAgent: Bool, token: String, preferences: TerminalPreferences) {
         self.title = title
+        self.startingDirectory = directory
         self.worktree = worktree
+        self.workspaceKey = workspaceKey
+        self.isAgent = isAgent
         self.token = token
         super.init()
         InstrumentStyle.apply(to: terminal)
+        apply(preferences)
         terminal.terminalDelegate = boundary
         terminal.processDelegate = self
         let firstOutput = OSAllocatedUnfairLock(initialState: false)
@@ -137,6 +145,26 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProc
 
     func stop() { if started && !finished { terminal.terminate() } }
 
+    @MainActor
+    func apply(_ preferences: TerminalPreferences, replacing previous: TerminalPreferences? = nil) {
+        if preferences.theme != previous?.theme, previous != nil || preferences.theme != .kajo {
+            preferences.theme.apply(to: terminal)
+        }
+        let baseline = previous ?? .defaults
+        if preferences.fontSize != baseline.fontSize || preferences.fontFamily != baseline.fontFamily {
+            let offset = previous.map { terminal.font.pointSize - CGFloat($0.fontSize) } ?? 0
+            let size = Self.clampedFontSize(CGFloat(preferences.fontSize) + offset)
+            terminal.font = preferences.font(at: size)
+        }
+        if preferences.scrollbackLines != baseline.scrollbackLines {
+            terminal.changeScrollback(preferences.scrollbackLines == 0 ? nil : Int(preferences.scrollbackLines))
+        }
+    }
+
+    static func clampedFontSize(_ size: CGFloat) -> CGFloat {
+        min(max(size, fontLimits.lowerBound), fontLimits.upperBound)
+    }
+
     var childDirectory: String? {
         guard let pid = terminal.process?.shellPid, pid > 0, !finished else { return nil }
         var info = proc_vnodepathinfo()
@@ -161,7 +189,7 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProc
 
     var displayTitle: String {
         guard let programTitle else { return worktree == nil ? "Shell" : title }
-        return token == nil ? programTitle : "\(title) — \(programTitle)"
+        return isAgent ? "\(title) — \(programTitle)" : programTitle
     }
     func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) {}
     func processTerminated(source: TerminalView, exitCode: Int32?) { finished = true }
@@ -179,6 +207,7 @@ struct TerminalSurface: NSViewRepresentable {
 
 @MainActor
 final class TerminalDeck: ObservableObject {
+    @Published private(set) var preferences = TerminalPreferences.defaults
     @Published private(set) var sessions: [TerminalSession] = []
     @Published private(set) var active: TerminalSession?
     @Published private var tabNames: [UUID: String] = [:]
@@ -199,7 +228,9 @@ final class TerminalDeck: ObservableObject {
     private var selectedFindMatch = false
     private var pending: [UUID] = []
 
-    func openShell(worktree: String? = nil, probe: Bool = false, split: Bool = false) throws {
+    func openShell(worktree: String? = nil, directory explicitDirectory: String? = nil,
+                   probe: Bool = false, split: Bool = false,
+                   inheritDirectory: Bool = false) throws {
         let splitOwner: UUID?
         if split {
             guard let active else { throw KajoError("Open a shell before splitting.") }
@@ -209,13 +240,44 @@ final class TerminalDeck: ObservableObject {
         } else {
             splitOwner = nil
         }
-        let directory = worktree ?? (probe ? "/private/tmp" : NSHomeDirectory())
-        let candidate = ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh"
-        let shell = candidate.hasPrefix("/") && FileManager.default.isExecutableFile(atPath: candidate)
-            ? candidate : "/bin/zsh"
-        try open(directory: directory, worktree: worktree, titlePrefix: nil,
-                 executable: probe ? "/bin/zsh" : shell, arguments: probe ? ["-dfi"] : ["-il"], token: nil,
+        let source = inheritDirectory && explicitDirectory == nil && worktree == nil ? active : nil
+        let directory = explicitDirectory ?? worktree ?? [source?.childDirectory, source?.startingDirectory].compactMap { $0 }
+            .first(where: Self.isDirectory) ?? (probe ? "/private/tmp" : NSHomeDirectory())
+        let root = source == nil ? worktree : source?.worktree.flatMap { Self.belongs(directory, to: $0) ? $0 : nil }
+        let inherited = ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh"
+        let shell = probe ? "/bin/zsh" : [preferences.shell, inherited].compactMap { $0 }
+            .first(where: Self.canLaunch) ?? "/bin/zsh"
+        try open(directory: directory, worktree: root, workspaceKey: source?.workspaceKey, titlePrefix: nil,
+                 executable: shell, arguments: probe ? ["-dfi"] : ["-il"],
                  splitOwner: splitOwner)
+    }
+
+    func applyPreferences(_ settings: TerminalPreferences) {
+        guard settings != preferences else { return }
+        for session in sessions { session.apply(settings, replacing: preferences) }
+        preferences = settings
+    }
+
+    static func canLaunch(_ path: String) -> Bool {
+        path.hasPrefix("/") && !isDirectory(path) && FileManager.default.isExecutableFile(atPath: path)
+    }
+
+    private static func isDirectory(_ path: String) -> Bool {
+        var directory: ObjCBool = false
+        return path.hasPrefix("/") && FileManager.default.fileExists(atPath: path, isDirectory: &directory)
+            && directory.boolValue
+    }
+
+    private static func belongs(_ path: String, to root: String) -> Bool {
+        var directory = URL(fileURLWithPath: path, isDirectory: true).resolvingSymlinksInPath()
+        let worktree = URL(fileURLWithPath: root, isDirectory: true).resolvingSymlinksInPath()
+        guard directory.pathComponents.starts(with: worktree.pathComponents) else { return false }
+        while directory.path != worktree.path {
+            // A nested checkout or linked worktree is not the original checkout.
+            if FileManager.default.fileExists(atPath: directory.appendingPathComponent(".git").path) { return false }
+            directory.deleteLastPathComponent()
+        }
+        return true
     }
 
     func openAgent(context: AgentContext, tool: String, command: [String]) throws {
@@ -223,20 +285,20 @@ final class TerminalDeck: ObservableObject {
         else { throw KajoError("Toimija is not on Kajo’s PATH. Launch Kajo from an environment that includes it.") }
         try open(directory: context.worktree, worktree: context.worktree,
                  titlePrefix: tool == "claude" ? "Claude Code" : "Codex",
-                 executable: path, arguments: Array(command.dropFirst()), token: AttentionSignal.issue())
+                 executable: path, arguments: Array(command.dropFirst()))
     }
 
-    private func open(directory: String, worktree: String?, titlePrefix: String?,
-                      executable: String, arguments: [String], token: String?, splitOwner: UUID? = nil) throws {
+    private func open(directory: String, worktree: String?, workspaceKey: String? = nil, titlePrefix: String?,
+                      executable: String, arguments: [String], splitOwner: UUID? = nil) throws {
         guard sessions.count < 12 else { throw KajoError("Close a terminal before opening another.") }
-        var isDirectory: ObjCBool = false
-        guard directory.hasPrefix("/"),
-              FileManager.default.fileExists(atPath: directory, isDirectory: &isDirectory),
-              isDirectory.boolValue else { throw KajoError("The terminal starting directory is unavailable.") }
+        guard Self.isDirectory(directory) else { throw KajoError("The terminal starting directory is unavailable.") }
         let name = URL(fileURLWithPath: directory).lastPathComponent
         let title = titlePrefix.map { "\($0) · \(name)" } ?? name
+        let key = workspaceKey ?? URL(fileURLWithPath: worktree ?? directory).resolvingSymlinksInPath().path
         let session = TerminalSession(title: title, directory: directory, worktree: worktree,
-                                      executable: executable, arguments: arguments, token: token)
+                                      workspaceKey: key,
+                                      executable: executable, arguments: arguments, isAgent: titlePrefix != nil,
+                                      token: try AttentionSignal.issue(), preferences: preferences)
         session.terminal.shouldFocusOnMount = { [weak self, weak session] in
             self?.active === session
         }
@@ -358,7 +420,7 @@ final class TerminalDeck: ObservableObject {
     func tab(for row: WorkSessionRow) -> TerminalSession? {
         guard row.pid > 0, row.liveness == "active", row.pid_check == "alive" else { return nil }
         return sessions.first { session in
-            session.token != nil && !session.finished && session.worktree == row.worktree
+            session.isAgent && !session.finished && session.worktree == row.worktree
                 && session.launchedAt.map { $0 <= row.started_at } == true
                 && session.terminal.process.shellPid == row.pid
         }
@@ -382,19 +444,21 @@ final class TerminalDeck: ObservableObject {
     func zoom(_ step: Int?) {
         guard let terminal = active?.terminal else { return }
         let font = terminal.font
-        let size = step.map { min(max(font.pointSize + CGFloat($0), 8), 32) } ?? InstrumentStyle.fontSize
+        let size = step.map { TerminalSession.clampedFontSize(font.pointSize + CGFloat($0)) }
+            ?? CGFloat(preferences.fontSize)
         guard size != font.pointSize,
               let resized = NSFont(descriptor: font.fontDescriptor, size: size) else { return }
         terminal.font = resized
     }
 
-    func note(_ signal: AttentionSignal) throws {
+    func note(_ signal: AttentionSignal) throws -> String {
         guard let session = sessions.first(where: { $0.token == signal.token }) else {
-            throw KajoError("No open Kajo agent tab matches this attention token.")
+            throw KajoError("No open Kajo terminal matches this attention token.")
         }
         if session.pending == nil { pending.append(session.id) }
         session.pending = signal.reason
-        status = "An agent requested attention. Press ⌘⇧N to go there."
+        status = "A terminal requested attention. Press ⌘⇧N to go there."
+        return session.workspaceKey
     }
 
     func nextAttention() {
@@ -407,7 +471,7 @@ final class TerminalDeck: ObservableObject {
             status = "Attention: \(reason)"
             return
         }
-        status = "No tabs have requested attention."
+        status = "No terminals have requested attention."
     }
 
     var hasLiveSessions: Bool { sessions.contains { !$0.finished } }

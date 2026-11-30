@@ -5,6 +5,11 @@ use std::{ffi::CString, path::Path};
 pub const FILE: &str = "preferences.json";
 const VERSION: u32 = 1;
 const MAX_BYTES: usize = 16 * 1024;
+const DEFAULT_SCROLLBACK: u32 = if cfg!(target_os = "macos") {
+    500
+} else {
+    10_000
+};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -38,7 +43,7 @@ impl Default for Preferences {
             font_family: None,
             font_size: 13.0,
             theme: Theme::Kajo,
-            scrollback_lines: 10_000,
+            scrollback_lines: DEFAULT_SCROLLBACK,
             shell: None,
         }
     }
