@@ -4,7 +4,7 @@ The running Kajo app listens on `~/Library/Application Support/Kajo/socket` on m
 
 For isolated runs, set `KAJO_DATA_DIR` to the same dedicated, absolute directory for the app and CLI. Choose a short path in a trusted location; both platforms limit Unix-socket path length. Kajo creates the directory with mode `0700` if absent and rejects a symlink or a directory accessible to other users. This changes both the workspace and socket location.
 
-On macOS, `KAJO_DATA_DIR=/your/private/directory kajo open` starts a separate
+On either desktop, `KAJO_DATA_DIR=/your/private/directory kajo open` starts a separate
 instance rather than activating the default window. If that directory is
 already locked by a running Kajo, switch to its window or choose another
 directory.

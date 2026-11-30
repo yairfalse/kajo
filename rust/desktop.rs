@@ -29,7 +29,7 @@ mod linux {
         Workspace,
     };
     use std::{
-        cell::RefCell,
+        cell::{Cell, RefCell},
         path::{Path, PathBuf},
         rc::Rc,
         sync::mpsc,
@@ -48,14 +48,35 @@ mod linux {
             gio::ApplicationFlags::empty()
         };
         let app = gtk::Application::new(Some(APP_ID), flags);
-        app.connect_activate(|app| {
-            if let Some(window) = app.active_window() {
-                window.present();
-            } else {
-                workshop(app);
+        let failed = Rc::new(Cell::new(false));
+        app.connect_activate({
+            let failed = failed.clone();
+            move |app| {
+                if let Some(window) = app.active_window() {
+                    window.present();
+                    return;
+                }
+                // A new window must own the profile before starting its shell.
+                // A remote default activation never reaches this branch.
+                match Locations::resolve().and_then(|paths| {
+                    let server = Server::bind(&paths.runtime)?;
+                    Ok((server, paths.workspace()))
+                }) {
+                    Ok((server, workspace)) => workshop(app, server, workspace),
+                    Err(error) => {
+                        eprintln!("kajo: Workshop unavailable: {error}");
+                        failed.set(true);
+                        app.quit();
+                    }
+                }
             }
         });
-        app.run_with_args(&["kajo-desktop"])
+        let status = app.run_with_args(&["kajo-desktop"]);
+        if failed.get() {
+            glib::ExitCode::FAILURE
+        } else {
+            status
+        }
     }
 
     #[derive(Default)]
@@ -344,7 +365,7 @@ mod linux {
         }
     }
 
-    fn workshop(app: &gtk::Application) {
+    fn workshop(app: &gtk::Application, server: Server, path: PathBuf) {
         let state = Rc::new(RefCell::new(State::default()));
         let window = gtk::ApplicationWindow::builder()
             .application(app)
@@ -476,21 +497,11 @@ mod linux {
         let (sender, receiver) = mpsc::sync_channel(8);
         let publisher = sender.clone();
         thread::spawn(move || {
-            let setup = (|| {
-                let paths = Locations::resolve()?;
-                let server = Server::bind(&paths.runtime)?;
-                let path = paths.workspace();
-                let workspace = Workspace::load(&path)?;
-                Ok::<_, Error>((server, path, workspace))
-            })();
-            let (server, path, workspace) = match setup {
-                Ok(setup) => setup,
-                Err(error) => {
-                    let _ = publisher.send(Event::Status(format!("Workshop unavailable: {error}")));
-                    return;
-                }
+            let event = match Workspace::load(&path) {
+                Ok(workspace) => Event::Ready(path, workspace),
+                Err(error) => Event::Status(format!("Workshop unavailable: {error}")),
             };
-            if publisher.send(Event::Ready(path, workspace)).is_err() {
+            if publisher.send(event).is_err() {
                 return;
             }
             if let Err(error) = server.serve(|request| {
