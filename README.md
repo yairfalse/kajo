@@ -75,7 +75,9 @@ Find searches the active pane's in-memory scrollback. **Enter** and
 **Shift+Enter** move through matches; **Esc** returns to the shell.
 
 Drag the divider or use the pane shortcuts. Closing one pane leaves the
-other shell running.
+other shell running. To label a live tab, choose **Rename Tab** from the
+command palette. Its name covers both panes and overrides shell titles.
+Clear the name to return to the automatic title.
 
 ## Workflows
 

@@ -537,6 +537,22 @@ fn real_keyboard_pty_vim_resize_and_worktree_switch() {
 
     keys(&["windowfocus", "--sync", &window]);
     send(r#"cd - >/dev/null"#);
+    let rename_tab = || {
+        keys(&["key", "ctrl+shift+k"]);
+        let palette = wait_for("open the palette to name the active tab", || {
+            visible_window("^Kajo Commands$")
+        });
+        keys(&["windowfocus", "--sync", &palette]);
+        send("Rename Tab");
+        let rename = wait_for("Rename Tab dialog", || visible_window("^Rename Tab$"));
+        keys(&["windowfocus", "--sync", &rename]);
+    };
+    rename_tab();
+    send("Release notes");
+    wait_for("the active tab uses its custom name", || {
+        visible_window("^Kajo — Release notes$")
+    });
+    send(r#"printf '\033]2;Shell task running\007'"#);
     send(
         r#"pane_side=left; print -r -- "$$:${PWD}:$KAJO_PANE_TOKEN" > "$KAJO_TERMINAL_TEST_STATE/left-pane""#,
     );
@@ -557,6 +573,9 @@ fn real_keyboard_pty_vim_resize_and_worktree_switch() {
     let right = identity(&right);
     assert_ne!(left.0, right.0);
     assert_ne!(left.1, right.1);
+    wait_for("custom name still labels the split tab", || {
+        visible_window("^Kajo — Release notes$")
+    });
     let columns = |size: &str| {
         size.split_whitespace()
             .nth(1)
@@ -646,6 +665,15 @@ fn real_keyboard_pty_vim_resize_and_worktree_switch() {
         observed(&fixture.0, "after-close-pane"),
         format!("left:{}", left.0)
     );
+    wait_for("custom name survives closing one pane", || {
+        visible_window("^Kajo — Release notes$")
+    });
+    rename_tab();
+    keys(&["key", "ctrl+a", "BackSpace", "Return"]);
+    wait_for("clearing the name restores the shell title", || {
+        visible_window("^Kajo — Shell task running$")
+    });
+    println!("PASS tab name survives a shell title update, split and pane close; clearing restores the automatic title");
     println!("PASS split PTYs share the worktree but have distinct state, resize by keyboard, and restore the publishing pane without stealing focus");
     println!("PASS closing a live pane hangs up its shell even with its Git result open; the other shell survives");
 

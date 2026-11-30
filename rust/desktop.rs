@@ -1034,6 +1034,18 @@ mod linux {
                 move || deck.cycle(forward),
             ));
         }
+        entries.push(palette::Entry::new(
+            "Rename Tab",
+            "Name the active tab; leave it blank to use the shell title",
+            {
+                let (window, deck) = (window.downgrade(), deck.clone());
+                move || {
+                    if let Some(window) = window.upgrade() {
+                        deck.rename_tab(&window);
+                    }
+                }
+            },
+        ));
         for (name, title, shortcut, direction) in [
             (
                 "find-terminal",

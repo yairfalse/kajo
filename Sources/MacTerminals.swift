@@ -181,6 +181,7 @@ struct TerminalSurface: NSViewRepresentable {
 final class TerminalDeck: ObservableObject {
     @Published private(set) var sessions: [TerminalSession] = []
     @Published private(set) var active: TerminalSession?
+    @Published private var tabNames: [UUID: String] = [:]
     @Published private var splits: [UUID: UUID] = [:]
     private var lastFocused: [UUID: UUID] = [:]
     @Published var status = ""
@@ -258,6 +259,19 @@ final class TerminalDeck: ObservableObject {
 
     func tabID(for session: TerminalSession) -> UUID {
         splits.first { $0.value == session.id }?.key ?? session.id
+    }
+
+    func customTabName(for session: TerminalSession) -> String? {
+        tabNames[tabID(for: session)]
+    }
+
+    func setTabName(_ name: String, for session: TerminalSession) {
+        guard sessions.contains(where: { $0 === session }) else { return }
+        let plain = name.unicodeScalars.filter {
+            !CharacterSet.controlCharacters.contains($0) && !CharacterSet.newlines.contains($0)
+        }
+        let trimmed = String(String.UnicodeScalarView(plain)).trimmingCharacters(in: .whitespacesAndNewlines)
+        tabNames[tabID(for: session)] = trimmed.isEmpty ? nil : String(trimmed.prefix(80))
     }
 
     func pane(_ token: String) -> TerminalSession? {
@@ -408,6 +422,9 @@ final class TerminalDeck: ObservableObject {
         pending.removeAll { $0 == session.id }
         splits.removeValue(forKey: owner)
         lastFocused.removeValue(forKey: owner)
+        if owner == session.id, let name = tabNames.removeValue(forKey: owner), let sibling {
+            tabNames[sibling.id] = name
+        }
         sessions.remove(at: index)
         if owner == session.id, let sibling, let peerIndex = sessions.firstIndex(where: { $0 === sibling }) {
             // Closing the left pane promotes its sibling without moving the tab.
@@ -427,6 +444,7 @@ final class TerminalDeck: ObservableObject {
         pending.removeAll()
         splits.removeAll()
         lastFocused.removeAll()
+        tabNames.removeAll()
         active = nil
     }
 }
