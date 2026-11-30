@@ -77,8 +77,12 @@ fn keys(args: &[&str]) {
     );
 }
 
+/// Type text and press Return. Not `--clearmodifiers`: it restores the
+/// modifiers it saw held, and right after a chord such as Ctrl+Shift+K it
+/// can still see the chord's own keys and press them again, turning Return
+/// into Ctrl+Shift+Return. Each chord here releases its own modifiers.
 fn send(command: &str) {
-    keys(&["type", "--clearmodifiers", "--delay", "7", command]);
+    keys(&["type", "--delay", "7", command]);
     keys(&["key", "Return"]);
 }
 
@@ -227,30 +231,31 @@ fn real_keyboard_pty_vim_resize_and_worktree_switch() {
         .success());
     let (mut app, window) = start(&fixture.0, &home, &data);
     assert_eq!(observed(&fixture.0, "ready"), home.to_str().unwrap());
+    // Plugins stays unavailable while providers load: the click must leave
+    // the shell with the keyboard instead of opening the palette.
     keys(&["mousemove", "--window", &window, "42", "23", "click", "1"]);
-    keys(&["key", "ctrl+shift+k"]);
-    let palette = wait_for("command palette shortcut", || {
-        let output = xdo(&["search", "--onlyvisible", "--name", "^Kajo Commands$"]);
-        String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .next()
-            .map(str::to_owned)
-    });
-    keys(&["windowfocus", "--sync", &palette]);
-    send("Next Attention");
-    wait_for("filtered command executes and closes the palette", || {
-        (!xdo(&["search", "--onlyvisible", "--name", "^Kajo Commands$"])
-            .status
-            .success())
-        .then_some(())
-    });
-    keys(&["windowfocus", "--sync", &window]);
-    assert!(
-        !xdo(&["search", "--onlyvisible", "--name", "^Kajo Plugins$"])
-            .status
-            .success(),
+    send(r#"print -r -- shell > "$KAJO_TERMINAL_TEST_STATE/plugins-loading""#);
+    assert_eq!(
+        observed(&fixture.0, "plugins-loading"),
+        "shell",
         "Plugins opened before the provider load finished"
     );
+    // The palette lives in the window: it takes the next key at once, and
+    // Escape hands focus back to the shell without leaking the query.
+    keys(&["key", "ctrl+shift+k"]);
+    keys(&["type", "--delay", "7", "palette query "]);
+    keys(&["key", "Escape"]);
+    send(r#"print -r -- "$PWD" > "$KAJO_TERMINAL_TEST_STATE/palette-escaped""#);
+    assert_eq!(
+        observed(&fixture.0, "palette-escaped"),
+        home.to_str().unwrap(),
+        "Escape did not return focus to the shell"
+    );
+    println!(
+        "PASS the in-window palette took the keyboard at once and Escape returned it to the shell"
+    );
+    keys(&["key", "ctrl+shift+k"]);
+    send("Next Attention");
     let mut config_writer = wait_for("plugin loader opened its manifest", || {
         fs::OpenOptions::new()
             .write(true)
@@ -327,10 +332,6 @@ fn real_keyboard_pty_vim_resize_and_worktree_switch() {
     keys(&["key", "Escape", "colon", "q", "exclam", "Return"]);
 
     keys(&["key", "ctrl+shift+k"]);
-    let palette = wait_for("open selected worktree palette", || {
-        visible_window("^Kajo Commands$")
-    });
-    keys(&["windowfocus", "--sync", &palette]);
     send("Open Selected Worktree");
     wait_for("worktree shell ready", || {
         fs::read_to_string(fixture.0.join("ready"))
@@ -362,23 +363,12 @@ fn real_keyboard_pty_vim_resize_and_worktree_switch() {
         assert!(result.status.success(), "{result:?}");
     };
     keys(&["mousemove", "--window", &window, "42", "23", "click", "1"]);
-    let setup_picker = wait_for("open Plugins to add a command", || {
-        visible_window("^Kajo Plugins$")
-    });
-    keys(&[
-        "mousemove",
-        "--window",
-        &setup_picker,
-        "72",
-        "25",
-        "click",
-        "1",
-    ]);
+    send("Add Command");
     let add_command = wait_for("open the Add Command form", || {
         visible_window("^Add Command$")
     });
     keys(&["windowfocus", "--sync", &add_command]);
-    keys(&["type", "--clearmodifiers", "Setup Echo"]);
+    keys(&["type", "Setup Echo"]);
     keys(&["key", "Tab"]);
     keys(&["type", "--clearmodifiers", "/bin/echo"]);
     keys(&["key", "Return"]);
@@ -392,11 +382,9 @@ fn real_keyboard_pty_vim_resize_and_worktree_switch() {
     wait_for("close the Add Command form", || {
         visible_window("^Add Command$").is_none().then_some(())
     });
-    let setup_picker = wait_for("return to Plugins after native registration", || {
-        visible_window("^Kajo Plugins$")
-    });
-    keys(&["windowfocus", "--sync", &setup_picker]);
-    keys(&["type", "--clearmodifiers", "Setup Echo"]);
+    // Kajo reopens Plugins after a registration; typing goes straight to it.
+    keys(&["windowfocus", "--sync", &window]);
+    keys(&["type", "Setup Echo"]);
     keys(&["key", "Return"]);
     wait_for(
         "run a newly registered command without restarting Kajo",
@@ -409,47 +397,33 @@ fn real_keyboard_pty_vim_resize_and_worktree_switch() {
     cli(&["plugin", "remove", "setup-echo"]);
     keys(&["windowfocus", "--sync", &window]);
     keys(&["mousemove", "--window", &window, "42", "23", "click", "1"]);
-    let workbench_palette = wait_for("plugins button opened its palette", || {
-        visible_window("^Kajo Plugins$")
-    });
-    keys(&["windowfocus", "--sync", &workbench_palette]);
-    keys(&["type", "--clearmodifiers", "Setup Echo"]);
+    keys(&["type", "Setup Echo"]);
     keys(&["key", "Return"]);
+    thread::sleep(Duration::from_millis(600));
     assert!(
-        visible_window("^Kajo Plugins$").is_some(),
+        visible_window("^Kajo Workbench").is_none(),
         "removed plugin remained runnable"
     );
     keys(&["key", "ctrl+a", "BackSpace"]);
     println!(
         "PASS registered a command from Plugins and picked up CLI removal without restarting Kajo"
     );
-    keys(&["type", "--clearmodifiers", "New Shell"]);
-    keys(&["key", "Return"]);
-    assert!(
-        visible_window("^Kajo Plugins$").is_some(),
-        "plugin browser ran a built-in command"
-    );
-    keys(&["key", "ctrl+a", "BackSpace"]);
-    keys(&["type", "--clearmodifiers", "Git: Review Worktree"]);
-    let geometry = xdo(&["getwindowgeometry", "--shell", &workbench_palette]);
-    let geometry = String::from_utf8(geometry.stdout).unwrap();
-    let dimension = |name: &str| {
-        geometry
+    let shells = || {
+        fs::read_to_string(fixture.0.join("ready"))
+            .unwrap()
             .lines()
-            .find_map(|line| line.strip_prefix(name))
-            .unwrap()
-            .parse::<u32>()
-            .unwrap()
+            .count()
     };
-    keys(&[
-        "mousemove",
-        "--window",
-        &workbench_palette,
-        &(dimension("WIDTH=") - 62).to_string(),
-        &(dimension("HEIGHT=") - 20).to_string(),
-        "click",
-        "1",
-    ]);
+    let before = shells();
+    keys(&["type", "New Shell"]);
+    keys(&["key", "Return"]);
+    thread::sleep(Duration::from_millis(600));
+    assert_eq!(shells(), before, "plugin browser ran a built-in command");
+    keys(&["key", "ctrl+a", "BackSpace"]);
+    keys(&["type", "Git: Review Worktree"]);
+    // Set Shortcut appears on the selected row only; Alt+S presses it. The
+    // palette must still be open with this query for the dialog to appear.
+    keys(&["key", "alt+s"]);
     let record = wait_for("shortcut recording dialog", || {
         visible_window("^Set Shortcut$")
     });
@@ -561,10 +535,6 @@ fn real_keyboard_pty_vim_resize_and_worktree_switch() {
     send(r#"cd - >/dev/null"#);
     let rename_tab = || {
         keys(&["key", "ctrl+shift+k"]);
-        let palette = wait_for("open the palette to name the active tab", || {
-            visible_window("^Kajo Commands$")
-        });
-        keys(&["windowfocus", "--sync", &palette]);
         send("Rename Tab");
         let rename = wait_for("Rename Tab dialog", || visible_window("^Rename Tab$"));
         keys(&["windowfocus", "--sync", &rename]);
@@ -624,14 +594,7 @@ fn real_keyboard_pty_vim_resize_and_worktree_switch() {
     send(r#"print -r -- "$pane_side" > "$KAJO_TERMINAL_TEST_STATE/after-publish""#);
     assert_eq!(observed(&fixture.0, "after-publish"), "left");
     keys(&["key", "ctrl+shift+k"]);
-    let back_palette = wait_for("open the palette over published JSON", || {
-        visible_window("^Kajo Commands$")
-    });
-    keys(&["windowfocus", "--sync", &back_palette]);
     send("Back to Terminal");
-    wait_for("dismiss published JSON", || {
-        visible_window("^Kajo Commands$").is_none().then_some(())
-    });
     send(r#"print -r -- "$pane_side" > "$KAJO_TERMINAL_TEST_STATE/after-inspector""#);
     assert_eq!(observed(&fixture.0, "after-inspector"), "right");
 
@@ -941,8 +904,6 @@ fn native_return_preserves_the_starting_workspace_after_cd_and_split() {
     let command = |title: &str| {
         keys(&["windowfocus", "--sync", &window]);
         keys(&["key", "ctrl+shift+k"]);
-        let palette = wait_for("palette", || visible_window("^Kajo Commands$"));
-        keys(&["windowfocus", "--sync", &palette]);
         send(title);
     };
     command("Return");
@@ -1014,8 +975,6 @@ fn native_workspaces_reuse_live_shells_restore_layout_and_forget_without_closing
     let command = |window: &str, title: &str| {
         keys(&["windowfocus", "--sync", window]);
         keys(&["key", "ctrl+shift+k"]);
-        let palette = wait_for("palette", || visible_window("^Kajo Commands$"));
-        keys(&["windowfocus", "--sync", &palette]);
         send(title);
     };
     let dialog = |title: &str| {
@@ -1153,9 +1112,6 @@ fn native_workspaces_reuse_live_shells_restore_layout_and_forget_without_closing
     open_named(&window);
     assert_eq!(shell_state("reused"), format!("{}|live", split.display()));
     command(&window, "Previous Workspace");
-    wait_for("Previous Workspace closed the palette", || {
-        visible_window("^Kajo Commands$").is_none().then_some(())
-    });
     keys(&["windowfocus", "--sync", &window]);
     assert_eq!(shell_state("previous"), format!("{}|unset", home.display()));
     assert_eq!(observed(&fixture.0, "ready").lines().count(), 4);
@@ -1165,10 +1121,6 @@ fn native_workspaces_reuse_live_shells_restore_layout_and_forget_without_closing
         visible_window("^Return$")
     });
     command(&window, "Previous Workspace");
-    wait_for(
-        "Previous Workspace closed the palette while Return is open",
-        || visible_window("^Kajo Commands$").is_none().then_some(()),
-    );
     keys(&["windowfocus", "--sync", &window]);
     assert_eq!(
         shell_state("other-with-return"),
@@ -1282,9 +1234,6 @@ fn native_workspaces_reuse_live_shells_restore_layout_and_forget_without_closing
     let corrupt = b"invalid navigation";
     fs::write(&navigation_file, corrupt).unwrap();
     command(&window, "Previous Workspace");
-    wait_for("Previous Workspace closed the palette", || {
-        visible_window("^Kajo Commands$").is_none().then_some(())
-    });
     keys(&["windowfocus", "--sync", &window]);
     assert_eq!(
         shell_state("before-corrupt-picker"),

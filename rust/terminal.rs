@@ -700,8 +700,10 @@ impl Deck {
         update_tabs(&self.widget, &self.heading);
         self.widget.set_current_page(Some(index));
         set_heading(&self.widget, split_page.upcast_ref(), &self.heading, &title);
-        gtk::prelude::GtkWindowExt::set_focus(window, Some(&terminal));
-        terminal.grab_focus();
+        if !palette_has_focus(window.upcast_ref()) {
+            gtk::prelude::GtkWindowExt::set_focus(window, Some(&terminal));
+            terminal.grab_focus();
+        }
         let in_progress = Rc::new(std::cell::Cell::new(true));
         label.connect_label_notify({
             let (notebook, terminal, heading, panes) = (
@@ -1082,6 +1084,14 @@ impl Deck {
     }
 
     pub fn focus(&self) {
+        if self
+            .widget
+            .root()
+            .and_downcast::<gtk::Window>()
+            .is_some_and(|window| palette_has_focus(&window))
+        {
+            return;
+        }
         if let Some(terminal) = self.active() {
             terminal.grab_focus();
         }
@@ -1414,6 +1424,20 @@ fn show_attention(mark: &gtk::Box, pending: bool) {
     }
 }
 
+/// The command palette keeps the keyboard while it is open: work that
+/// finishes in the background (a shell starting, a workspace opening) must
+/// not pull typing out of it. The palette is the widget styled `kajo-palette`.
+fn palette_has_focus(window: &gtk::Window) -> bool {
+    let mut widget = gtk::prelude::GtkWindowExt::focus(window);
+    while let Some(current) = widget {
+        if current.has_css_class("kajo-palette") {
+            return current.is_visible();
+        }
+        widget = current.parent();
+    }
+    false
+}
+
 fn pane_orientation(stacked: bool) -> gtk::Orientation {
     if stacked {
         gtk::Orientation::Vertical
@@ -1465,6 +1489,59 @@ fn login_shell() -> Result<String> {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn background_focus_requests_leave_an_open_palette_alone() {
+        gtk::test_synced(|| {
+            let deck = Deck::new(&gtk::Label::new(None), Preferences::default());
+            let overlay = gtk::Overlay::new();
+            overlay.set_child(Some(&deck.widget));
+            let window = gtk::ApplicationWindow::builder().child(&overlay).build();
+            window.present();
+            let shell = vec!["/bin/sh".into(), "-c".into(), "sleep 5".into()];
+            let status = gtk::Label::new(None);
+            deck.start(
+                &window,
+                ShellDirectory::default(),
+                &status,
+                shell.clone(),
+                None,
+                None,
+            )
+            .unwrap();
+            let palette = crate::palette::Palette::install(&overlay, {
+                let deck = deck.clone();
+                move || deck.focus()
+            });
+            palette.show(crate::palette::Mode::Commands, Vec::new(), None);
+            let in_palette = || palette_has_focus(window.upcast_ref());
+            assert!(in_palette());
+
+            // A workspace finishing in the background asks the deck for focus,
+            // and a shell started meanwhile would take it too.
+            deck.focus();
+            deck.start(
+                &window,
+                ShellDirectory::default(),
+                &status,
+                shell,
+                None,
+                None,
+            )
+            .unwrap();
+            assert!(in_palette(), "background work took the keyboard");
+
+            // The first shell's tab is hidden now, so closing the palette
+            // falls back to the active shell instead of staying in it.
+            palette.dismiss();
+            let focus = gtk::prelude::GtkWindowExt::focus(&window);
+            assert!(focus
+                .as_ref()
+                .is_some_and(|widget| widget.is::<vte::Terminal>()));
+            assert_eq!(focus, deck.active().map(|terminal| terminal.upcast()));
+            window.close();
+        });
+    }
 
     #[test]
     fn early_attention_routes_before_the_pty_pid_and_dismisses_only_the_matching_badge() {

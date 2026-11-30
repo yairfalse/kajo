@@ -585,6 +585,7 @@ mod linux {
             find_bar,
             return_button,
             pane_bar,
+            palette,
         ) = {
             let heading = gtk::Label::new(None);
             heading.add_css_class("kajo-heading");
@@ -675,7 +676,13 @@ mod linux {
             header.pack_end(&commands_button);
             window.set_titlebar(Some(&header));
             root.append(&status);
-            window.set_child(Some(&root));
+            let shell = gtk::Overlay::new();
+            shell.set_child(Some(&root));
+            window.set_child(Some(&shell));
+            let palette = palette::Palette::install(&shell, {
+                let deck = deck.clone();
+                move || deck.focus()
+            });
             (
                 deck,
                 layout.clone(),
@@ -687,6 +694,7 @@ mod linux {
                 find_bar,
                 return_button,
                 pane_bar,
+                palette,
             )
         };
         deck.on_pane_focus({
@@ -1756,7 +1764,7 @@ mod linux {
                 move || action.activate(None),
             ));
         }
-        wire_plugins(app, &window, &controls, &repo, &deck, &status, entries);
+        wire_plugins(&window, &controls, &repo, &deck, &status, &palette, entries);
         window.connect_close_request({
             let deck = deck.clone();
             let confirm = Rc::new(std::cell::Cell::new(None));
@@ -1886,14 +1894,18 @@ mod linux {
     }
 
     fn wire_plugins(
-        app: &gtk::Application,
         window: &gtk::ApplicationWindow,
         controls: &[gtk::Button; 3],
         repo: &gtk::ComboBoxText,
         deck: &Deck,
         status: &gtk::Label,
+        palette: &Rc<palette::Palette>,
         builtins: Vec<palette::Entry>,
     ) {
+        let Some(app) = window.application() else {
+            return;
+        };
+        let app = &app;
         let defaults: Rc<Vec<_>> = Rc::new(
             [
                 ("builtin.agent-sessions", "win.agent-sessions"),
@@ -1991,6 +2003,7 @@ mod linux {
                     };
                     let Ok((providers, saved)) = result else {
                         status.set_text("Could not load plugins.");
+                        after();
                         return;
                     };
                     entries
@@ -2058,21 +2071,19 @@ mod linux {
             }
         };
         refresh(Box::new(|| {}));
-        let open_palette = {
-            let (app, window, deck, status) = (
+        // The palette lists builtins and plugin commands with their current keys.
+        let commands = {
+            let (app, entries, bindings, defaults) = (
                 app.downgrade(),
-                window.downgrade(),
-                deck.clone(),
-                status.clone(),
+                entries.clone(),
+                bindings.clone(),
+                defaults.clone(),
             );
-            let (entries, bindings, defaults) =
-                (entries.clone(), bindings.clone(), defaults.clone());
-            let plugin_button = controls[1].downgrade();
-            move |plugins_only: bool| {
-                let (Some(window), Some(app)) = (window.upgrade(), app.upgrade()) else {
-                    return;
+            move |plugins_only: bool| -> Vec<palette::Entry> {
+                let Some(app) = app.upgrade() else {
+                    return Vec::new();
                 };
-                let commands: Vec<_> = entries
+                entries
                     .borrow()
                     .iter()
                     .filter(|item| !plugins_only || !item.id.starts_with("builtin."))
@@ -2097,165 +2108,183 @@ mod linux {
                         });
                         item
                     })
-                    .collect();
-                let (entries, bindings, defaults, deck, status, parent) = (
+                    .collect()
+            }
+        };
+        let set_shortcut: Rc<dyn Fn(palette::Entry)> = Rc::new({
+            let (app, window, deck, status) = (
+                app.downgrade(),
+                window.downgrade(),
+                deck.clone(),
+                status.clone(),
+            );
+            let (entries, bindings, defaults) =
+                (entries.clone(), bindings.clone(), defaults.clone());
+            move |command: palette::Entry| {
+                let (Some(app), Some(parent)) = (app.upgrade(), window.upgrade()) else {
+                    return;
+                };
+                let (entries, bindings, defaults, deck, status) = (
                     entries.clone(),
                     bindings.clone(),
                     defaults.clone(),
                     deck.clone(),
                     status.clone(),
-                    window.clone(),
                 );
-                let cancel = deck.clone();
-                let origin =
-                    gtk::prelude::GtkWindowExt::focus(&window).map(|widget| widget.downgrade());
-                let (setup_window, setup_status, setup_deck, setup_button) = (
-                    window.clone(),
-                    status.clone(),
-                    deck.clone(),
-                    plugin_button.clone(),
-                );
-                palette::open(
-                    &window,
-                    commands,
-                    plugins_only,
-                    move |command| {
-                        let (app, entries, bindings, defaults, deck, status, parent) = (
-                            app.clone(),
-                            entries.clone(),
-                            bindings.clone(),
-                            defaults.clone(),
-                            deck.clone(),
-                            status.clone(),
-                            parent.clone(),
-                        );
-                        glib::spawn_future_local(async move {
-                            if let Some(choice) = palette::record(&parent, &command.title).await {
-                                let current = bindings.borrow().clone();
-                                let mut next = current.clone();
-                                if let Some(chord) = choice {
-                                    if !chord.is_empty() {
-                                        let existing = current
+                glib::spawn_future_local(async move {
+                    if let Some(choice) = palette::record(&parent, &command.title).await {
+                        let current = bindings.borrow().clone();
+                        let mut next = current.clone();
+                        if let Some(chord) = choice {
+                            if !chord.is_empty() {
+                                let existing = current
+                                    .iter()
+                                    .find(|(id, key)| **id != command.id && **key == chord)
+                                    .map(|(id, _)| id.clone());
+                                let native = app.actions_for_accel(&chord);
+                                let other = existing.or_else(|| {
+                                    native.iter().find_map(|action| {
+                                        defaults
                                             .iter()
-                                            .find(|(id, key)| **id != command.id && **key == chord)
-                                            .map(|(id, _)| id.clone());
-                                        let native = app.actions_for_accel(&chord);
-                                        let other = existing.or_else(|| {
-                                            native.iter().find_map(|action| {
-                                                defaults
-                                                    .iter()
-                                                    .find(|entry| {
-                                                        entry.action == action.as_str()
-                                                            && entry.id != command.id
-                                                    })
-                                                    .map(|entry| entry.id.to_owned())
+                                            .find(|entry| {
+                                                entry.action == action.as_str()
+                                                    && entry.id != command.id
                                             })
-                                        });
-                                        if native.iter().any(|action| {
-                                            !defaults
-                                                .iter()
-                                                .any(|entry| entry.action == action.as_str())
-                                        }) {
-                                            status.set_text("This shortcut is reserved for opening the command palette.");
-                                            deck.focus();
-                                            return;
-                                        }
-                                        if let Some(other) = other {
-                                            let name = entries
-                                                .borrow()
-                                                .iter()
-                                                .find(|entry| entry.id == other)
-                                                .map(|entry| entry.title.clone())
-                                                .unwrap_or_else(|| other.clone());
-                                            let dialog = gtk::MessageDialog::builder()
-                                                .transient_for(&parent)
-                                                .modal(true)
-                                                .text("Replace shortcut?")
-                                                .secondary_text(format!(
-                                                    "This shortcut belongs to {name}."
-                                                ))
-                                                .build();
-                                            dialog.add_button("Cancel", gtk::ResponseType::Cancel);
-                                            dialog.add_button("Replace", gtk::ResponseType::Accept);
-                                            let response = dialog.run_future().await;
-                                            dialog.close();
-                                            if response != gtk::ResponseType::Accept {
-                                                deck.focus();
-                                                return;
-                                            }
-                                            next.insert(other, String::new());
-                                        }
-                                    }
-                                    next.insert(command.id, chord);
-                                } else {
-                                    next.remove(&command.id);
+                                            .map(|entry| entry.id.to_owned())
+                                    })
+                                });
+                                if native.iter().any(|action| {
+                                    !defaults.iter().any(|entry| entry.action == action.as_str())
+                                }) {
+                                    status.set_text("This shortcut is reserved for opening the command palette.");
+                                    deck.focus();
+                                    return;
                                 }
-                                let saved = next.clone();
-                                match gio::spawn_blocking(move || {
-                                    plugin::save_bindings(&Locations::resolve()?.data, &saved)
-                                })
-                                .await
-                                {
-                                    Ok(Ok(())) => {
-                                        apply_shortcuts(&app, &defaults, &entries.borrow(), &next);
-                                        bindings.replace(next);
-                                    }
-                                    Ok(Err(error)) => status.set_text(&safe(&error.to_string())),
-                                    Err(_) => status.set_text("Could not save shortcuts."),
-                                }
-                            }
-                            deck.focus();
-                        });
-                    },
-                    move |mode| {
-                        let (window, status, deck, button) = (
-                            setup_window.clone(),
-                            setup_status.clone(),
-                            setup_deck.clone(),
-                            setup_button.clone(),
-                        );
-                        glib::spawn_future_local(async move {
-                            match plugin_setup::open(&window, mode).await {
-                                Ok(Some(message)) => {
-                                    status.set_text(&safe(&message));
-                                    if let Some(button) = button.upgrade() {
-                                        button.emit_clicked();
+                                if let Some(other) = other {
+                                    let name = entries
+                                        .borrow()
+                                        .iter()
+                                        .find(|entry| entry.id == other)
+                                        .map(|entry| entry.title.clone())
+                                        .unwrap_or_else(|| other.clone());
+                                    let dialog = gtk::MessageDialog::builder()
+                                        .transient_for(&parent)
+                                        .modal(true)
+                                        .text("Replace shortcut?")
+                                        .secondary_text(format!("This shortcut belongs to {name}."))
+                                        .build();
+                                    dialog.add_button("Cancel", gtk::ResponseType::Cancel);
+                                    dialog.add_button("Replace", gtk::ResponseType::Accept);
+                                    let response = dialog.run_future().await;
+                                    dialog.close();
+                                    if response != gtk::ResponseType::Accept {
+                                        deck.focus();
                                         return;
                                     }
-                                }
-                                Ok(None) => {}
-                                Err(error) => {
-                                    let dialog = gtk::MessageDialog::builder()
-                                        .transient_for(&window)
-                                        .modal(true)
-                                        .text("Could not configure plugin")
-                                        .secondary_text(safe(&error.to_string()))
-                                        .buttons(gtk::ButtonsType::Close)
-                                        .build();
-                                    dialog.run_future().await;
-                                    dialog.close();
+                                    next.insert(other, String::new());
                                 }
                             }
-                            deck.focus();
-                        });
-                    },
-                    move || {
-                        if !origin
-                            .and_then(|widget| widget.upgrade())
-                            .filter(gtk::prelude::WidgetExt::is_mapped)
-                            .is_some_and(|widget| widget.grab_focus())
-                        {
-                            cancel.focus();
+                            next.insert(command.id, chord);
+                        } else {
+                            next.remove(&command.id);
                         }
-                    },
-                );
+                        let saved = next.clone();
+                        match gio::spawn_blocking(move || {
+                            plugin::save_bindings(&Locations::resolve()?.data, &saved)
+                        })
+                        .await
+                        {
+                            Ok(Ok(())) => {
+                                apply_shortcuts(&app, &defaults, &entries.borrow(), &next);
+                                bindings.replace(next);
+                            }
+                            Ok(Err(error)) => status.set_text(&safe(&error.to_string())),
+                            Err(_) => status.set_text("Could not save shortcuts."),
+                        }
+                    }
+                    deck.focus();
+                });
             }
+        });
+        let setup = Rc::new({
+            let (window, status, deck, button) = (
+                window.downgrade(),
+                status.clone(),
+                deck.clone(),
+                controls[1].downgrade(),
+            );
+            move |mode: plugin_setup::Mode| {
+                let Some(window) = window.upgrade() else {
+                    return;
+                };
+                let (status, deck, button) = (status.clone(), deck.clone(), button.clone());
+                glib::spawn_future_local(async move {
+                    match plugin_setup::open(&window, mode).await {
+                        Ok(Some(message)) => {
+                            status.set_text(&safe(&message));
+                            if let Some(button) = button.upgrade() {
+                                button.emit_clicked();
+                                return;
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            let dialog = gtk::MessageDialog::builder()
+                                .transient_for(&window)
+                                .modal(true)
+                                .text("Could not configure plugin")
+                                .secondary_text(safe(&error.to_string()))
+                                .buttons(gtk::ButtonsType::Close)
+                                .build();
+                            dialog.run_future().await;
+                            dialog.close();
+                        }
+                    }
+                    deck.focus();
+                });
+            }
+        });
+        // Plugin setup sits under the plugin commands as rows of its own.
+        let setup_rows = move || -> Vec<palette::Entry> {
+            plugin_setup::Mode::ALL
+                .into_iter()
+                .map(|mode| {
+                    let setup = setup.clone();
+                    palette::Entry::new(mode.label(), mode.detail(), move || setup(mode))
+                        .choice(&format!("setup.{}", mode.label()))
+                })
+                .collect()
         };
-        let open_plugins = open_palette.clone();
-        controls[0].connect_clicked(move |_| open_palette(false));
-        controls[1].connect_clicked(move |_| {
-            let open = open_plugins.clone();
-            refresh(Box::new(move || open(true)));
+        controls[0].connect_clicked({
+            let (palette, commands, set_shortcut) =
+                (palette.clone(), commands.clone(), set_shortcut.clone());
+            move |_| {
+                palette.show(
+                    palette::Mode::Commands,
+                    commands(false),
+                    Some(set_shortcut.clone()),
+                )
+            }
+        });
+        controls[1].connect_clicked({
+            let palette = palette.clone();
+            move |_| {
+                // Open now and fill once providers reload, so new or removed
+                // plugins show without restarting Kajo.
+                let token = palette.show_loading(
+                    palette::Mode::Plugins,
+                    setup_rows(),
+                    Some(set_shortcut.clone()),
+                    "Loading plugin commands…",
+                );
+                let (palette, commands, setup_rows) =
+                    (palette.clone(), commands.clone(), setup_rows.clone());
+                refresh(Box::new(move || {
+                    let mut entries = commands(true);
+                    entries.extend(setup_rows());
+                    palette.fill(token, entries);
+                }));
+            }
         });
         controls[2].connect_clicked({
             let (entries, status) = (entries.clone(), status.clone());

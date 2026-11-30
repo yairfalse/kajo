@@ -104,6 +104,7 @@ notebook.kajo-tabs > stack {{ background: {ground}; }}
 .kajo-palette row {{ background: none; padding: 6px 14px 6px 12px; box-shadow: none; }}
 .kajo-palette row:selected {{ background: {selected}; box-shadow: inset 2px 0 {focus}; color: {text}; }}
 .kajo-palette .kajo-detail, .kajo-palette .kajo-footer {{ color: {detail}; }}
+.kajo-palette .kajo-detail {{ font-size: 0.9em; }}
 .kajo-palette .kajo-footer {{ font-family: monospace; font-size: 0.85em; }}
 .kajo-palette separator {{ background: {rule}; min-height: 1px; }}
 .kajo-palette button {{ background: none; border: none; box-shadow: none; color: {detail}; }}
