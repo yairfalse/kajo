@@ -44,7 +44,7 @@ extension KajoApp {
             let deadline = ContinuousClock.now.advanced(by: .seconds(8))
             while !condition() {
                 guard ContinuousClock.now < deadline else { throw KajoError("Timed out waiting for \(description).") }
-                try await Task.sleep(for: .milliseconds(20))
+                try await Task.sleep(for: .milliseconds(5))
             }
         }
         func repository(_ name: String) throws -> String {
@@ -134,15 +134,29 @@ extension KajoApp {
         print("PASS Kajo.app: Git Graph switches repositories in place and Esc returns to the originating shell.")
 
         // The palette is an overlay: it takes focus at once and gives it back on close.
+        let paletteStart = ContinuousClock.now
         model.showCommands()
         try await waitFor("the command palette") { model.paletteVisible && window.firstResponder is NSTextView }
+        let paletteFocus = ContinuousClock.now - paletteStart
         guard window.attachedSheet == nil else { throw KajoError("The palette opened as a sheet.") }
         model.palette.query = "graph"
         try await Task.sleep(for: .milliseconds(50))
         await snapshot("palette")
         model.paletteVisible = false
         try await waitFor("focus back in the shell after the palette") { window.firstResponder === origin.terminal }
-        print("PASS Kajo.app: the command palette overlays the terminal without a sheet and restores shell focus.")
+        let workspacesStart = ContinuousClock.now
+        model.showWorkspaces()
+        try await waitFor("the Workspaces picker") {
+            model.workspaceNavigatorVisible && window.firstResponder is NSTextView && window.attachedSheet == nil
+        }
+        let workspacesFocus = ContinuousClock.now - workspacesStart
+        await snapshot("workspaces")
+        model.workspaceNavigatorVisible = false
+        try await waitFor("focus back in the shell after Workspaces") { window.firstResponder === origin.terminal }
+        print("PASS Kajo.app: the command palette and Workspaces overlay the terminal without a sheet and restore shell focus.")
+        print(String(format: "Palette search focused %.1f ms after ⌘K; Workspaces search focused %.1f ms after opening.",
+                     Double(paletteFocus.components.attoseconds) / 1e15 + Double(paletteFocus.components.seconds) * 1000,
+                     Double(workspacesFocus.components.attoseconds) / 1e15 + Double(workspacesFocus.components.seconds) * 1000))
 
         // The frame follows the terminal theme.
         var paper = deck.preferences

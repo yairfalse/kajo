@@ -1020,7 +1020,20 @@ struct KajoView: View {
                            state: model.palette)
                             .padding(.top, 52)
                     }
+                } else if model.workspaceNavigatorVisible {
+                    ZStack(alignment: .top) {
+                        Color.black.opacity(0.16).contentShape(Rectangle())
+                            .onTapGesture { model.workspaceNavigatorVisible = false }
+                            .accessibilityHidden(true)
+                        WorkspaceNavigator(liveRoots: deck.liveWorkspaceRoots,
+                                           open: { try await model.openWorkspace($0) },
+                                           dismiss: { model.workspaceNavigatorVisible = false })
+                            .padding(.top, 52)
+                    }
                 }
+            }
+            .onChange(of: model.workspaceNavigatorVisible) { _, visible in
+                if !visible { deck.focus() }
             }
             .onChange(of: model.paletteVisible) { _, visible in
                 // Let the overlay leave first so a chosen action can present its own UI.
@@ -1028,9 +1041,6 @@ struct KajoView: View {
             }
             .sheet(isPresented: $model.sessionsVisible, onDismiss: { deck.focus() }) {
                 WorkSessionsView(model: model, deck: deck)
-            }
-            .sheet(isPresented: $model.workspaceNavigatorVisible, onDismiss: { deck.focus() }) {
-                WorkspaceNavigator(liveRoots: deck.liveWorkspaceRoots) { try await model.openWorkspace($0) }
             }
             .sheet(item: $model.workspaceSaveRequest, onDismiss: { deck.focus() }) { request in
                 SaveWorkspaceSheet(request: request) { model.workspaceStatus("Saved workspace “\($0)”.") }
