@@ -1951,7 +1951,8 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
               destination.terminal.process.shellPid == shellPid else {
             throw KajoError("Choosing a live terminal from Return did not focus its existing PTY.")
         }
-        guard model.resultVisible, model.inspector?.text.contains("return-jump-publication") == true else {
+        guard model.resultVisible,
+              model.inspector?.tree?.children.first(where: { $0.key == "marker" })?.value == "return-jump-publication" else {
             throw KajoError("Jumping from Return stranded a deferred untagged publication.")
         }
         destination.terminal.send(txt: "exit 37\r")
