@@ -1076,6 +1076,37 @@ fn persists_project_identity_and_rejects_corruption() {
     assert!(Workspace::load(&path).is_err());
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn bridge_refuses_unknown_keys_and_reports_a_panic_as_an_error() {
+    use crate::bridge::{dispatch, respond};
+    let call = |input: &str| respond(input.as_bytes(), dispatch);
+    let error = |reply: serde_json::Value| reply["error"].as_str().unwrap_or_default().to_owned();
+    assert_eq!(
+        call(r#"{"operation":"plugin_cancel","ticket":"bridge-test"}"#),
+        serde_json::json!({"value": true})
+    );
+    // A renamed Swift key must fail instead of being dropped.
+    for input in [
+        r#"{"operation":"plugin_cancel","ticket":"bridge-test","tickett":"x"}"#,
+        r#"{"operation":"preview_file","path":"/tmp","referenc":"a.txt:2"}"#,
+        r#"{"operation":"context_terminal_exit","root":"/tmp","exitCode":3}"#,
+        r#"{"operation":"plugins","path":"/tmp"}"#,
+    ] {
+        let message = error(call(input));
+        assert!(message.contains("unknown field"), "{input}: {message}");
+    }
+    let message = error(respond(
+        br#"{"operation":"plugin_cancel","ticket":"bridge-test"}"#,
+        |_| panic!("synthetic bridge panic"),
+    ));
+    assert!(message.contains("synthetic bridge panic"), "{message}");
+    assert_eq!(
+        call(r#"{"operation":"plugin_cancel","ticket":"after-panic"}"#),
+        serde_json::json!({"value": true})
+    );
+}
+
 #[test]
 fn json_inspector_keeps_member_order_and_shows_every_duplicate_key() {
     let tree = |json: &str| {

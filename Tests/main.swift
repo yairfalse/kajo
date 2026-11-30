@@ -131,6 +131,51 @@ func verifyPluginBridge(in dir: URL, commit: String) throws {
     try Plugins.remove("preview-test")
     print("PASS Swift import registered the reviewed snapshot, not the edited file")
     print("PASS Removed or replaced plugin registrations cannot run from a stale action")
+    try verifyRemainingBridgeCalls(in: dir)
+}
+
+/// The core refuses unknown request keys, so every operation the app sends
+/// must decode exactly. These are the ones not exercised above.
+func verifyRemainingBridgeCalls(in dir: URL) throws {
+    let workspace = try Workspace().addingProject("Bridge")
+    guard let project = workspace.projects.first?.id else { throw KajoError("Adding a project lost it across the bridge") }
+    let root = try Workspace.resolveWorktree(dir)
+    let registered = try workspace.registering(root, in: project)
+    try require(registered.projects.first?.repositories == [root], "Registering a worktree lost it across the bridge")
+    let agent = try AgentContext.load(dir.path)
+    let arguments = try agent.arguments(tool: "codex", task: "Check the bridge")
+    try require(agent.worktree == root && arguments.last == "codex", "Agent context or arguments were lost across the bridge")
+    let changes = try Inspector.changes(dir.path)
+    try require(changes.text.contains("Worktree: \(root)"), "Review Changes was lost across the bridge")
+    let preview = try Inspector.preview(dir.appendingPathComponent("hello.txt").path)
+    try require(preview.text.contains("Hello from a real worktree."), "File preview was lost across the bridge")
+    let tools = dir.appendingPathComponent("bridge-tools", isDirectory: true)
+    try FileManager.default.createDirectory(at: tools, withIntermediateDirectories: false)
+    for name in ["sykli", "toimija"] {
+        try FileManager.default.createSymbolicLink(atPath: tools.appendingPathComponent(name).path,
+                                                   withDestinationPath: "/usr/bin/false")
+    }
+    let tool = try Inspector.tool("sykli", executable: tools.appendingPathComponent("sykli").path, directory: dir.path)
+    try require(tool.text.contains("Exit: 1"), "A tool view was lost across the bridge")
+    let sessions = try Inspector.workSessions(tools.appendingPathComponent("toimija").path, worktrees: [dir.path])
+    try require(sessions.partial && sessions.sessions.isEmpty, "Work sessions were lost across the bridge")
+    let token = try AttentionSignal.issue()
+    let payload = try JSONSerialization.data(withJSONObject: ["token": token, "reason": "Bridge check"])
+    let signal = try AttentionSignal.read(Request(kind: .attention, value: String(decoding: payload, as: UTF8.self), directory: nil))
+    try require(signal.reason == "Bridge check", "An attention signal was lost across the bridge")
+    try ContextSnapshot.recordAttention(workspace: dir.path, reason: "Bridge check")
+    try ContextSnapshot.recordTerminalExit(workspace: dir.path, code: 3)
+    let roots = try WorkspaceNavigation.attentionRoots()
+    let recorded = try ContextSnapshot.load(workspace: dir.path)
+    try require(roots.contains(dir.path) && recorded.records.contains { $0.kind == .terminalExit && $0.text.contains("status 3") },
+                "Attention or a terminal exit was lost across the bridge")
+    try Plugins.add(id: "bridge-check", name: "Bridge Check", executable: "/bin/echo", arguments: ["checked"],
+                    context: .none, confirm: false)
+    let added = try Plugins.load()
+    try require(added.contains { $0.id == "bridge-check" }, "A plugin added across the bridge was not saved")
+    try Plugins.remove("bridge-check")
+    Plugins.cancel("bridge-check-ticket")
+    print("PASS every remaining Swift bridge call decodes under the core's strict request keys")
 }
 
 func verify(in dir: URL, coreOnly: Bool) throws {
