@@ -1,6 +1,6 @@
 use gtk::{gdk, gio, glib, pango, prelude::*};
 use kajo::{
-    context::{self, Action, NoteKind, Record, RecordKind, Snapshot, WorktreeChanges},
+    context::{self, Action, NoteKind, Record, RecordKind, Snapshot, Source, WorktreeChanges},
     ViewData,
 };
 use std::{
@@ -10,9 +10,12 @@ use std::{
 };
 
 pub struct LiveShell {
+    pub source_id: String,
     pub title: String,
     pub focus: Rc<dyn Fn() -> bool>,
 }
+
+type Dismissed = Rc<dyn Fn(&Source)>;
 
 struct Pane {
     window: glib::WeakRef<gtk::Window>,
@@ -24,6 +27,7 @@ struct Pane {
     workspace: String,
     show_evidence: Box<dyn Fn(ViewData)>,
     live_shells: Box<dyn Fn() -> Vec<LiveShell>>,
+    dismissed: Dismissed,
     focus_after_close: RefCell<Option<Rc<dyn Fn() -> bool>>>,
     busy: Cell<bool>,
 }
@@ -34,6 +38,7 @@ pub fn open(
     workspace: String,
     show_evidence: impl Fn(ViewData) + 'static,
     live_shells: impl Fn() -> Vec<LiveShell> + 'static,
+    dismissed: impl Fn(&Source) + 'static,
     closed: impl Fn() + 'static,
 ) -> gtk::Window {
     let window = gtk::Window::builder()
@@ -84,6 +89,7 @@ pub fn open(
         workspace,
         show_evidence: Box::new(show_evidence),
         live_shells: Box::new(live_shells),
+        dismissed: Rc::new(dismissed),
         focus_after_close: RefCell::default(),
         busy: Cell::new(false),
     });
@@ -159,6 +165,10 @@ impl Pane {
     }
 
     fn reload(self: &Rc<Self>, action: Option<Action>) {
+        self.reload_after(action, None);
+    }
+
+    fn reload_after(self: &Rc<Self>, action: Option<Action>, source: Option<Source>) {
         if self.busy.get() {
             return;
         }
@@ -169,14 +179,28 @@ impl Pane {
             self.workspace.clone(),
             Rc::downgrade(self),
         );
+        let dismissed = self.dismissed.clone();
         glib::spawn_future_local(async move {
-            let result = gio::spawn_blocking(move || {
-                if let Some(action) = action {
-                    context::change(&data, &workspace, action)?;
+            let result = if let Some(action) = action {
+                let (data, workspace) = (data.clone(), workspace.clone());
+                match gio::spawn_blocking(move || context::change(&data, &workspace, action)).await
+                {
+                    Ok(Ok(())) => {
+                        if let Some(source) = source {
+                            dismissed(&source);
+                        }
+                        None
+                    }
+                    Ok(Err(error)) => Some(Ok(Err(error))),
+                    Err(error) => Some(Err(error)),
                 }
-                context::snapshot(&data, &workspace)
-            })
-            .await;
+            } else {
+                None
+            };
+            let result = match result {
+                Some(error) => error,
+                None => gio::spawn_blocking(move || context::snapshot(&data, &workspace)).await,
+            };
             if let Some(pane) = pane.upgrade() {
                 pane.set_busy(false);
                 match result {
@@ -255,25 +279,31 @@ impl Pane {
         summary.append(&actions);
 
         let cutoff = checkpoint.as_ref().map_or(0, |point| point.through);
-        let mut groups = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+        let mut groups = [Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+        let shells = (self.live_shells)();
         for record in &snapshot.records {
             let group = match record.kind {
                 RecordKind::Attention if record.outstanding => 0,
                 RecordKind::Publication if record.id > cutoff => 1,
-                RecordKind::Publication | RecordKind::Attention => 3,
-                _ => 2,
+                RecordKind::TerminalExit if record.id > cutoff => 2,
+                RecordKind::Publication | RecordKind::Attention | RecordKind::TerminalExit => 4,
+                _ => 3,
             };
             groups[group].push(record);
         }
         for (title, records) in [
             "Outstanding Attention",
             "New Tool Publications",
+            "Observed Terminal Exits",
             "Notes",
             "Earlier Activity",
         ]
         .into_iter()
         .zip(groups)
         {
+            if title == "Observed Terminal Exits" && records.is_empty() {
+                continue;
+            }
             let group = section(&self.content, title);
             if records.is_empty() {
                 let empty = label("None");
@@ -281,34 +311,38 @@ impl Pane {
                 group.append(&empty);
             }
             for record in records {
-                self.record_row(&group, record);
+                self.record_row(&group, record, &shells);
             }
             if title == "Outstanding Attention" {
-                self.render_live_shells();
+                self.render_live_shells(&shells);
             }
         }
     }
 
-    fn render_live_shells(self: &Rc<Self>) {
+    fn focus_button(self: &Rc<Self>, title: &str, shell: &LiveShell) -> gtk::Button {
+        let focus = shell.focus.clone();
+        action_button(title, self, move |pane| {
+            if let Some(window) = pane.window.upgrade() {
+                pane.focus_after_close.replace(Some(focus.clone()));
+                window.close();
+            }
+        })
+    }
+
+    fn render_live_shells(self: &Rc<Self>, shells: &[LiveShell]) {
         let group = section(&self.content, "Live terminals at last refresh");
-        let shells = (self.live_shells)();
         if shells.is_empty() {
             group.append(&label("No live terminals in this workspace."));
         }
         for shell in shells {
-            let button = action_button(&display(&shell.title), self, move |pane| {
-                if let Some(window) = pane.window.upgrade() {
-                    pane.focus_after_close.replace(Some(shell.focus.clone()));
-                    window.close();
-                }
-            });
+            let button = self.focus_button(&display(&shell.title), shell);
             button.set_halign(gtk::Align::Start);
             button.set_tooltip_text(Some("Focus this live terminal"));
             group.append(&button);
         }
     }
 
-    fn record_row(self: &Rc<Self>, group: &gtk::Box, record: &Record) {
+    fn record_row(self: &Rc<Self>, group: &gtk::Box, record: &Record, shells: &[LiveShell]) {
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
         let text = gtk::Box::new(gtk::Orientation::Vertical, 3);
         text.set_hexpand(true);
@@ -316,6 +350,7 @@ impl Pane {
             RecordKind::Publication => "Tool publication",
             RecordKind::Attention if record.outstanding => "Attention request",
             RecordKind::Attention => "Dismissed attention request",
+            RecordKind::TerminalExit => "Observed by Kajo",
             RecordKind::Note => "Note",
             RecordKind::Question => "Question",
             RecordKind::Decision => "Decision",
@@ -329,8 +364,9 @@ impl Pane {
         let id = record.id;
         let button = match record.kind {
             RecordKind::Attention if record.outstanding => {
+                let source = record.source.clone();
                 Some(action_button("Dismiss", self, move |pane| {
-                    pane.reload(Some(Action::DismissAttention { id }));
+                    pane.reload_after(Some(Action::DismissAttention { id }), source.clone());
                 }))
             }
             RecordKind::Publication if record.has_evidence => {
@@ -338,7 +374,7 @@ impl Pane {
                     pane.evidence(id);
                 }))
             }
-            RecordKind::Publication | RecordKind::Attention => None,
+            RecordKind::Publication | RecordKind::Attention | RecordKind::TerminalExit => None,
             kind => {
                 let text = record.text.clone();
                 Some(action_button("Edit…", self, move |pane| {
@@ -349,6 +385,20 @@ impl Pane {
         if let Some(button) = button {
             button.set_valign(gtk::Align::Center);
             row.append(&button);
+        }
+        if let Some(source) = &record.source {
+            if let Some(shell) = shells
+                .iter()
+                .find(|shell| shell.source_id == source.terminal)
+            {
+                let button = self.focus_button("Go to Terminal", shell);
+                button.set_valign(gtk::Align::Center);
+                row.append(&button);
+            } else {
+                let unavailable = label("Origin terminal unavailable.");
+                unavailable.add_css_class("dim-label");
+                text.append(&unavailable);
+            }
         }
         group.append(&row);
     }
@@ -394,7 +444,7 @@ impl Pane {
             .destroy_with_parent(true)
             .modal(true)
             .text("Clear this workspace’s context?")
-            .secondary_text("This removes its saved notes, tool publications, attention requests and checkpoint.")
+            .secondary_text("This removes its saved notes, tool publications, attention requests, observed exits and checkpoint.")
             .build();
         dialog.add_button("Cancel", gtk::ResponseType::Cancel);
         dialog

@@ -26,7 +26,20 @@ Find it later from [Workspaces](workspaces.md), with or without a saved layout.
 Neither publishing nor requesting attention moves keyboard focus. Next
 Attention is a deliberate jump to a live marked tab; a retained request
 can still be read after the tab or app closes. It does not mean the
-producer is still running. Dismissal does not approve or execute anything.
+producer is still running. Dismissing the request clears its matching
+live badge, not a newer badge from the same pane. Dismissal does not
+approve or execute anything.
+
+Use **Go to Terminal** on a publication or attention request to visit
+its originating pane, if the same pane is still live. A fresh shell in
+the same directory is not the same origin. For an exited or closed pane,
+or after restart, Return can still show the saved evidence but cannot
+jump to that origin.
+
+**Observed Terminal Exits** shows when Kajo saw a pane's process exit,
+with its exit status when available. These are historical observations,
+not live sessions or a record of individual commands. Closing a pane
+or quitting Kajo deliberately does not add a terminal-exit entry.
 
 When Git is available, Return compares the current commit and working-tree
 counts to the values shown at your last checkpoint. Counts cover staged,
@@ -46,13 +59,16 @@ not independently verified. Unattributed socket publications can appear
 in the inspector, but do not get filed under whichever shell happens to
 have focus.
 
-Return retains explicitly published results and attention, your notes,
-and checkpoints in `context.json` in Kajo's [private data directory](configuration.md).
+Return retains explicitly published results and attention, observed exits,
+your notes and checkpoints in `context.json` in Kajo's
+[private data directory](configuration.md).
 It does not record keystrokes, shell commands, arbitrary output, environment
-variables, or routing tokens. Treat any data you explicitly publish as
-potentially retained. Kajo keeps up to 96 entries per workspace and up
+variables, process IDs, or routing tokens as observation metadata. It uses
+separate, noncredential references to link publications and attention to live
+panes. Anything you explicitly publish may be retained, so do not publish
+secrets. Kajo keeps up to 96 entries per workspace and up
 to 16 small inspector snapshots (8 KiB each) per workspace, within a
-2 MiB total store. It removes earlier publications and dismissed requests
+2 MiB total store. It removes earlier publications, exits and dismissed requests
 before refusing new entries; it does not silently discard human notes
 or outstanding requests. Large or older publications may have a title
 without retained evidence. Use **Clear Return History** to remove the

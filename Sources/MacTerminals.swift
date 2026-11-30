@@ -83,6 +83,7 @@ final class MountedTerminal: LocalProcessTerminalView {
 final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProcessTerminalViewDelegate {
     static let fontLimits: ClosedRange<CGFloat> = 8...48
     let id = UUID()
+    let sourceID = UUID().uuidString.replacingOccurrences(of: "-", with: "")
     var paneToken: String { id.uuidString.replacingOccurrences(of: "-", with: "").lowercased() }
     let terminal = MountedTerminal(frame: NSRect(x: 0, y: 0, width: 560, height: 350))
     let title: String
@@ -93,11 +94,14 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProc
     let isAgent: Bool
     @Published var finished = false
     @Published var pending: String?
+    var attentionReceipt: String?
+    var onNaturalExit: ((String, UInt8?) -> Void)?
     @Published var failure: String?
     @Published private(set) var hasOutput = false
     @Published private(set) var programTitle: String?
     private lazy var boundary = TerminalBoundary(terminal)
     private var started = false
+    private var explicitlyStopped = false
     private(set) var launchedAt: UInt64?
 
     init(title: String, directory: String, worktree: String?, workspaceKey: String, executable: String,
@@ -143,7 +147,10 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProc
         }
     }
 
-    func stop() { if started && !finished { terminal.terminate() } }
+    func stop() {
+        explicitlyStopped = true
+        if started && !finished { terminal.terminate() }
+    }
 
     @MainActor
     func apply(_ preferences: TerminalPreferences, replacing previous: TerminalPreferences? = nil) {
@@ -200,7 +207,15 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProc
         return isAgent ? "\(title) — \(programTitle)" : programTitle
     }
     func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) {}
-    func processTerminated(source: TerminalView, exitCode: Int32?) { finished = true }
+    func processTerminated(source: TerminalView, exitCode: Int32?) {
+        guard !finished else { return }
+        finished = true
+        pending = nil
+        attentionReceipt = nil
+        if !explicitlyStopped {
+            onNaturalExit?(workspaceKey, exitCode.flatMap { UInt8(exactly: $0) })
+        }
+    }
     func processFailedToStart(source: TerminalView, error: LocalProcessError) {
         failure = "Could not start terminal process: \(error)"
         finished = true
@@ -237,6 +252,7 @@ final class TerminalDeck: ObservableObject {
     }
     private var selectedFindMatch = false
     private var pending: [UUID] = []
+    var onNaturalExit: ((String, UInt8?) -> Void)?
     private static let paneLimit = 12
 
     func openShell(worktree: String? = nil, directory explicitDirectory: String? = nil,
@@ -316,6 +332,13 @@ final class TerminalDeck: ObservableObject {
                                       workspaceKey: key,
                                       executable: executable, arguments: arguments, isAgent: titlePrefix != nil,
                                       token: try AttentionSignal.issue(), preferences: preferences)
+        session.onNaturalExit = { [weak self, weak session] workspace, code in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if let session { self.pending.removeAll { $0 == session.id } }
+                self.onNaturalExit?(workspace, code)
+            }
+        }
         session.terminal.shouldFocusOnMount = { [weak self, weak session] in
             self?.active === session
         }
@@ -582,21 +605,35 @@ final class TerminalDeck: ObservableObject {
         terminal.font = resized
     }
 
-    func note(_ signal: AttentionSignal) throws -> String {
-        guard let session = sessions.first(where: { $0.token == signal.token }) else {
+    func note(_ signal: AttentionSignal, receipt: String) throws -> (String, ContextSource) {
+        guard let session = sessions.first(where: {
+            $0.token == signal.token && !$0.finished && ($0.terminal.process?.shellPid ?? 0) > 0
+        }) else {
             throw KajoError("No open Kajo terminal matches this attention token.")
         }
         if session.pending == nil { pending.append(session.id) }
         session.pending = signal.reason
+        session.attentionReceipt = receipt
         status = "A terminal requested attention. Press ⌘⇧N to go there."
-        return session.workspaceKey
+        return (session.workspaceKey, ContextSource(terminal: session.sourceID, receipt: receipt))
+    }
+
+    func dismissAttention(_ source: ContextSource, workspace: String) {
+        guard let receipt = source.receipt,
+              let session = sessions.first(where: {
+                  $0.sourceID == source.terminal && $0.workspaceKey == workspace && $0.attentionReceipt == receipt
+              }) else { return }
+        pending.removeAll { $0 == session.id }
+        session.pending = nil
+        session.attentionReceipt = nil
     }
 
     func nextAttention() {
         while !pending.isEmpty {
             let id = pending.removeFirst()
-            guard let session = sessions.first(where: { $0.id == id }), let reason = session.pending else { continue }
+            guard let session = sessions.first(where: { $0.id == id && !$0.finished }), let reason = session.pending else { continue }
             session.pending = nil
+            session.attentionReceipt = nil
             activate(session)
             focus()
             status = "Attention: \(reason)"

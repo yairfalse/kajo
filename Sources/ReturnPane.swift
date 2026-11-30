@@ -9,6 +9,7 @@ struct ReturnTarget: Equatable {
 struct ReturnPane: View {
     struct LiveShell: Identifiable {
         let id: UUID
+        let sourceID: String
         let title: String
     }
 
@@ -17,6 +18,7 @@ struct ReturnPane: View {
     let showEvidence: (ViewData) -> Void
     let liveShells: () -> [LiveShell]
     let jumpToShell: (UUID) -> Void
+    let dismissed: (ContextSource) -> Void
 
     @StateObject private var state = PaneState()
 
@@ -86,7 +88,7 @@ struct ReturnPane: View {
             Button("Clear Return History", role: .destructive) { change(.clear) }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("This removes saved notes, attention, publications, and the checkpoint for this workspace. It does not change worktree files or terminal history.")
+            Text("This removes saved notes, attention, publications, observed exits, and the checkpoint for this workspace. It does not change worktree files or terminal history.")
         }
         .sheet(item: $state.draft) { seed in
             NoteEditor(seed: seed, progress: state) { kind, text in
@@ -101,10 +103,11 @@ struct ReturnPane: View {
             let section: String
             switch record.kind {
             case .attention:
-                guard record.outstanding else { return }
-                section = "Needs Attention"
+                section = record.outstanding ? "Needs Attention" : "Earlier Activity"
             case .publication:
                 section = cutoff.map { record.id <= $0 } == true ? "Earlier Publications" : "New Publications"
+            case .terminalExit:
+                section = cutoff.map { record.id <= $0 } == true ? "Earlier Activity" : "Observed Terminal Exits"
             case .note, .question, .decision, .bookmark:
                 section = "Notes"
             }
@@ -148,7 +151,7 @@ struct ReturnPane: View {
                 Text("Add a note here, or publish to Kajo from a shell in this workspace.")
                     .foregroundStyle(.secondary)
             }
-            ForEach(["Needs Attention", "New Publications", "Notes", "Earlier Publications"], id: \.self) { name in
+            ForEach(["Needs Attention", "New Publications", "Observed Terminal Exits", "Notes", "Earlier Publications", "Earlier Activity"], id: \.self) { name in
                 if let items = groups[name] {
                     VStack(alignment: .leading, spacing: 8) {
                         Text(name).font(.headline).accessibilityAddTraits(.isHeader)
@@ -177,7 +180,7 @@ struct ReturnPane: View {
     private func row(_ item: ContextSnapshot.Record) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack {
-                Text(label(item.kind))
+                Text(item.kind == .attention && !item.outstanding ? "Dismissed attention request" : label(item.kind))
                 Spacer()
                 Text(Date(timeIntervalSince1970: TimeInterval(item.timestamp)),
                      format: .dateTime.month().day().hour().minute())
@@ -186,9 +189,16 @@ struct ReturnPane: View {
             HStack {
                 switch item.kind {
                 case .attention:
-                    Button("Dismiss Attention") { change(.dismissAttention(id: item.id)) }
+                    if item.outstanding {
+                        Button("Dismiss Attention") {
+                            change(.dismissAttention(id: item.id)) {
+                                if let source = item.source { dismissed(source) }
+                            }
+                        }
+                    }
                 case .publication:
                     if item.hasEvidence { Button("Open Publication") { openEvidence(item.id) } }
+                case .terminalExit: EmptyView()
                 case .note, .question, .decision, .bookmark:
                     Button("Edit…") {
                         state.error = nil
@@ -196,7 +206,14 @@ struct ReturnPane: View {
                     }
                     Button("Remove", role: .destructive) { change(.removeNote(id: item.id)) }
                 }
+                if let source = item.source,
+                   let shell = state.shells.first(where: { $0.sourceID == source.terminal }) {
+                    Button("Go to Terminal") { jumpToShell(shell.id) }
+                }
             }.controlSize(.small).disabled(state.working)
+            if let source = item.source, !state.shells.contains(where: { $0.sourceID == source.terminal }) {
+                Text("Origin terminal unavailable.").font(.caption).foregroundStyle(.secondary)
+            }
         }.frame(maxWidth: .infinity, alignment: .leading)
     }
 
@@ -204,6 +221,7 @@ struct ReturnPane: View {
         switch kind {
         case .publication: "Tool publication"
         case .attention: "Attention requested"
+        case .terminalExit: "Observed by Kajo"
         case .note: "Note"
         case .question: "Question"
         case .decision: "Decision"

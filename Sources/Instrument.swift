@@ -32,8 +32,10 @@ private struct CoreCall: Encodable {
     var plugin_context: PluginCommand.Context? = nil
     var context_action: ContextAction? = nil
     var context_view: ViewData? = nil
+    var context_source: ContextSource? = nil
     var reason: String? = nil
     var record_id: UInt64? = nil
+    var exit_code: UInt8? = nil
     var preferences: TerminalPreferences? = nil
     var navigation_tabs: [NavigationTab]? = nil
 }
@@ -275,6 +277,12 @@ struct ViewData: Codable, Sendable {
 
 enum ContextKind: String, Codable, Sendable {
     case publication, attention, note, question, decision, bookmark
+    case terminalExit = "terminal_exit"
+}
+
+struct ContextSource: Codable, Sendable {
+    let terminal: String
+    let receipt: String?
 }
 
 enum ContextAction: Encodable, Sendable {
@@ -337,9 +345,10 @@ struct ContextSnapshot: Decodable, Sendable {
         let text: String
         let outstanding: Bool
         let hasEvidence: Bool
+        let source: ContextSource?
 
         private enum CodingKeys: String, CodingKey {
-            case id, timestamp, kind, text, outstanding, hasEvidence = "has_evidence"
+            case id, timestamp, kind, text, outstanding, source, hasEvidence = "has_evidence"
         }
     }
 
@@ -364,11 +373,14 @@ struct ContextSnapshot: Decodable, Sendable {
     static func change(workspace: String, action: ContextAction) throws {
         let _: Bool = try call(CoreCall(operation: "context_change", root: workspace, context_action: action))
     }
-    static func recordPublication(workspace: String, view: ViewData) throws {
-        let _: Bool = try call(CoreCall(operation: "context_publication", root: workspace, context_view: view))
+    static func recordPublication(workspace: String, view: ViewData, source: ContextSource? = nil) throws {
+        let _: Bool = try call(CoreCall(operation: "context_publication", root: workspace, context_view: view, context_source: source))
     }
-    static func recordAttention(workspace: String, reason: String) throws {
-        let _: Bool = try call(CoreCall(operation: "context_attention", root: workspace, reason: reason))
+    static func recordAttention(workspace: String, reason: String, source: ContextSource? = nil) throws {
+        let _: Bool = try call(CoreCall(operation: "context_attention", root: workspace, context_source: source, reason: reason))
+    }
+    static func recordTerminalExit(workspace: String, code: UInt8?) throws {
+        let _: Bool = try call(CoreCall(operation: "context_terminal_exit", root: workspace, exit_code: code))
     }
     static func evidence(workspace: String, id: UInt64) throws -> ViewData {
         try call(CoreCall(operation: "context_evidence", root: workspace, record_id: id))

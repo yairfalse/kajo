@@ -154,8 +154,13 @@ fn main() {
     std::fs::write(root.join("agent-args"), proof).unwrap();
     let sent = std::process::Command::new(std::env::var_os("KAJO_TERMINAL_TEST_CLI").unwrap())
         .args(["attention", "Review ready"]).output().unwrap();
-    assert!(sent.status.success(), "Attention request failed: {}", String::from_utf8_lossy(&sent.stderr));
-    std::fs::write(root.join("attention-sent"), sent.stdout).unwrap();
+    let result = if sent.status.success() {
+        sent.stdout
+    } else {
+        format!("Attention failed ({}): {}", sent.status, String::from_utf8_lossy(&sent.stderr))
+            .into_bytes()
+    };
+    std::fs::write(root.join("attention-sent"), result).unwrap();
     let mut reply = String::new();
     std::io::stdin().read_line(&mut reply).unwrap();
     std::fs::write(root.join("agent-session-jump"), reply.trim()).unwrap();
@@ -892,6 +897,14 @@ fn native_return_preserves_the_starting_workspace_after_cd_and_split() {
     assert!(report.records[0].outstanding);
     assert_eq!(report.records[1].kind, RecordKind::Publication);
     assert!(report.records[1].has_evidence);
+    let request_source = report.records[0].source.as_ref().unwrap();
+    let result_source = report.records[1].source.as_ref().unwrap();
+    assert_eq!(request_source.terminal, result_source.terminal);
+    assert_ne!(
+        request_source.receipt.as_deref().unwrap(),
+        result_source.terminal
+    );
+    assert!(result_source.receipt.is_none());
     for unexpected in [&first, &second] {
         assert!(snapshot(&data, unexpected.to_str().unwrap())
             .unwrap()
@@ -952,6 +965,21 @@ fn native_return_preserves_the_starting_workspace_after_cd_and_split() {
             .then_some(())
     });
     println!("PASS keyboard opened and closed native Return and settings, and Return restored its originating split");
+    keys(&["windowfocus", "--sync", &window]);
+    send("exit 37");
+    let ended = wait_for(
+        "natural shell exit recorded in its starting workspace",
+        || {
+            snapshot(&data, home.to_str().unwrap())
+                .unwrap()
+                .records
+                .into_iter()
+                .find(|item| item.kind == RecordKind::TerminalExit)
+        },
+    );
+    assert_eq!(ended.text, "Terminal process exited with status 37.");
+    assert!(!ended.outstanding && ended.source.is_none());
+    println!("PASS real VTE shell exit was recorded as historical, non-attention evidence");
 }
 
 #[test]
@@ -1080,9 +1108,10 @@ fn native_workspaces_reuse_live_shells_restore_layout_and_forget_without_closing
             .unwrap()
     };
     let stacked = observed(&fixture.0, "stacked-layout-grid");
+    let (rows, full_rows) = (dimension(&stacked, 0), dimension(&unsplit, 0));
     assert!(
-        dimension(&stacked, 0) < dimension(&unsplit, 0),
-        "Stacked split did not reduce rows"
+        (full_rows / 3..=full_rows * 2 / 3).contains(&rows),
+        "Stacked split should give the new pane roughly half the rows: {rows}/{full_rows}"
     );
     assert_eq!(
         dimension(&stacked, 1),
@@ -1138,6 +1167,11 @@ fn native_workspaces_reuse_live_shells_restore_layout_and_forget_without_closing
         visible_window("^Return$")
     });
     command(&window, "Previous Workspace");
+    wait_for(
+        "Previous Workspace closed the palette while Return is open",
+        || visible_window("^Kajo Commands$").is_none().then_some(()),
+    );
+    keys(&["windowfocus", "--sync", &window]);
     assert_eq!(
         shell_state("other-with-return"),
         format!("{}|live", split.display())

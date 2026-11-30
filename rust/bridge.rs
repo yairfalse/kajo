@@ -87,10 +87,16 @@ enum Call {
     ContextPublication {
         root: String,
         context_view: crate::ViewData,
+        context_source: Option<context::Source>,
     },
     ContextAttention {
         root: String,
         reason: String,
+        context_source: Option<context::Source>,
+    },
+    ContextTerminalExit {
+        root: String,
+        exit_code: Option<u8>,
     },
     ContextEvidence {
         root: String,
@@ -217,12 +223,34 @@ fn dispatch(call: Call) -> Result<Value> {
             context::change(&crate::Locations::resolve()?.data, &root, context_action)?;
             json!(true)
         }
-        Call::ContextPublication { root, context_view } => {
-            context::record_publication(&crate::Locations::resolve()?.data, &root, &context_view)?;
+        Call::ContextPublication {
+            root,
+            context_view,
+            context_source,
+        } => {
+            context::record_publication(
+                &crate::Locations::resolve()?.data,
+                &root,
+                &context_view,
+                context_source,
+            )?;
             json!(true)
         }
-        Call::ContextAttention { root, reason } => {
-            context::record_attention(&crate::Locations::resolve()?.data, &root, &reason)?;
+        Call::ContextAttention {
+            root,
+            reason,
+            context_source,
+        } => {
+            context::record_attention(
+                &crate::Locations::resolve()?.data,
+                &root,
+                &reason,
+                context_source,
+            )?;
+            json!(true)
+        }
+        Call::ContextTerminalExit { root, exit_code } => {
+            context::record_terminal_exit(&crate::Locations::resolve()?.data, &root, exit_code)?;
             json!(true)
         }
         Call::ContextEvidence { root, record_id } => serde_json::to_value(context::evidence(

@@ -34,6 +34,11 @@ without disturbing the shells in those tabs.
 Return can compare observed Git working-tree counts with the checkpoint
 and list the terminals last observed live in that workspace. Opening
 one of those terminals focuses its existing shell.
+When a publication or request came from a still-live pane, its row offers
+the same jump. The association uses separately generated, noncredential
+references. A request's durable dismissal clears only its own current
+badge, never a newer request's badge. Natural PTY exits are recorded with
+the known status; they are not evidence that a process is active.
 
 ## Measurements
 
@@ -70,12 +75,30 @@ A repeat after adding Workspaces and custom appearance controls found
 134.8 vs. 135.2 MiB median after output. The ranges overlap and this small
 sample does not establish a startup regression.
 
-The final packaged candidate, including both split directions and tab
+The packaged layout candidate, including both split directions and tab
 reordering, measured 173.2 ms to PTY readiness (baseline 182.0 ms),
 11.1 ms to write and drain the workload (baseline 12.0 ms), and 135.1 MiB
 after output (baseline 135.0 MiB). Both builds measured 132.0 MiB idle
 and 0.01% idle CPU. Each timing range overlapped the corresponding
 baseline range.
+
+After adding pane links and exit observations, a repeat with
+`KAJO_RENDERER=cpu` on both builds measured the following medians over
+five alternating launches per build. The shell and output fixture were
+the same as above. Automatic-renderer runs produced inconsistent
+footprints and are not used for a memory comparison.
+
+| macOS CPU renderer | Baseline | Candidate |
+| --- | ---: | ---: |
+| PTY ready (range) | 181.6 ms (151.5–199.0) | 196.6 ms (161.0–201.3) |
+| 1,040 KiB PTY write and drain (range) | 4.7 ms (4.0–16.7) | 9.5 ms (4.0–11.9) |
+| Idle CPU, percent of one core at reported precision | 0.00% | 0.00% |
+| Idle physical footprint | 25.4 MiB | 25.4 MiB |
+| Post-output physical footprint | 133.6 MiB | 135.5 MiB |
+
+The candidate medians for readiness and drain were higher, but the
+ranges overlap in this small sample. This does not establish a
+repeatable timing regression or speedup.
 
 Linux: arm64 Lima guest on the same host, kernel 6.8.0-151-generic,
 four guest CPUs, GTK 4.14.5, VTE 0.76, Xvfb. Three fresh runs of each
@@ -95,6 +118,17 @@ measurable CPU reduction. Tab/split creation, palette opening, switching,
 lookups, long-session resource usage, and search were exercised where
 covered by the probes but were not independently benchmarked. No timing
 or resource claim is made for those operations.
+
+An independent X11 run on candidate `6727a7e` verified pixel-for-pixel
+alternate-screen restoration within the terminal interior, and a cursor
+report at column 7 after printing a combining sequence, CJK character,
+and emoji. A 5.6 MB burst reached the following OSC title in 1.209 s
+(including keyboard injection); the same PTY accepted another command.
+This is a single bounded drain-and-liveness check, not a throughput
+comparison. An isolated OpenSSH loopback PTY received input and mirrored
+the local grid change from 23×79 to 29×99 before exiting with status 23.
+Incorrect expected screen, cursor, title, and resize assertions each
+failed independently. These checks do not cover remote hosts or Wayland.
 
 ## Validation and limits
 
@@ -127,8 +161,14 @@ or resource claim is made for those operations.
   The macOS probe exercised bash and live custom color, cursor and
   line-spacing changes; GTK tests checked that settings update and reset
   the existing terminal widget.
-- Return retains explicit records and Git snapshots, not a continuous
-  log of processes or Git activity. Equal working-tree counts do not
+- Both frontends recorded a real PTY exit with status 37 without turning
+  it into an attention request. AppKit exercised two requests from one
+  shell and checked that only dismissal of the current request cleared
+  the badge. The GTK regression covers the same dismissal behavior and
+  early attention before VTE reports the child PID. Restoring the old
+  PID condition made that test fail at request routing.
+- Return retains explicit records, observed exits, and Git snapshots,
+  not a continuous log of processes or Git activity. Equal working-tree counts do not
   prove that any files are unchanged. Layouts do not
   restore live processes, scrollback, or exact divider positions. Custom
   colors are configurable in the preferences file, not a visual theme editor.

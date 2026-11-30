@@ -1,6 +1,7 @@
 use crate::terminal_settings;
 use gtk::{gdk, gio, glib, prelude::*};
 use kajo::attention::{issue_attention_token, AttentionSignal, ATTENTION_TOKEN_ENV};
+use kajo::context::Source;
 use kajo::navigation::{Entry, Tab};
 use kajo::preferences::Preferences;
 use kajo::workbench::WorkSession;
@@ -31,17 +32,21 @@ pub struct Deck {
     attention: Rc<RefCell<AttentionTabs>>,
     panes: Panes,
     on_focus: PaneFocus,
+    on_exit: PaneExit,
     preferences: Rc<RefCell<Preferences>>,
 }
 
 type Panes = Rc<RefCell<Vec<Pane>>>;
 type PaneFocus = Rc<RefCell<Option<Box<dyn Fn(&vte::Terminal)>>>>;
+type PaneExit = Rc<RefCell<Option<Box<dyn Fn(&str, Option<u8>)>>>>;
+pub type SourceRoute = (String, Source);
 
 struct Pane {
     terminal: glib::WeakRef<vte::Terminal>,
     title: glib::WeakRef<gtk::Label>,
     close: glib::WeakRef<gtk::Button>,
     token: String,
+    source_id: String,
     child_pid: Rc<Cell<Option<i32>>>,
     workspace: String,
 }
@@ -199,7 +204,13 @@ struct AttentionTab {
     mark: glib::WeakRef<gtk::Label>,
     token: String,
     launcher: Rc<Cell<Option<(i32, u64)>>>,
-    pending: Option<(u64, String)>,
+    pending: Option<PendingAttention>,
+}
+
+struct PendingAttention {
+    order: u64,
+    reason: String,
+    receipt: String,
 }
 
 pub struct SelectedCommit {
@@ -253,6 +264,7 @@ impl Deck {
             attention: Rc::default(),
             panes,
             on_focus: Rc::default(),
+            on_exit: Rc::default(),
             preferences: Rc::new(RefCell::new(preferences)),
         }
     }
@@ -582,6 +594,7 @@ impl Deck {
         mark.set_visible(false);
         let token = issue_attention_token()?;
         let pane_token = issue_attention_token()?;
+        let source_id = issue_attention_token()?;
         let launcher = Rc::new(Cell::new(None));
         let child_pid = Rc::new(Cell::new(None));
         self.attention.borrow_mut().tabs.push(AttentionTab {
@@ -617,8 +630,13 @@ impl Deck {
             split_page.set_start_child(Some(&terminal));
         } else {
             split_page.set_end_child(Some(&terminal));
-            if split_page.width() > 0 {
-                split_page.set_position(split_page.width() / 2);
+            let extent = if split_page.orientation() == gtk::Orientation::Horizontal {
+                split_page.width()
+            } else {
+                split_page.height()
+            };
+            if extent > 0 {
+                split_page.set_position(extent / 2);
             }
         }
         self.panes.borrow_mut().push(Pane {
@@ -626,8 +644,9 @@ impl Deck {
             title: label.downgrade(),
             close: close.downgrade(),
             token: pane_token.clone(),
+            source_id,
             child_pid: child_pid.clone(),
-            workspace,
+            workspace: workspace.clone(),
         });
         let index = if let Some(index) = self.widget.page_num(&split_page) {
             if let Some(tabs) = self
@@ -734,13 +753,26 @@ impl Deck {
             let launcher = launcher.clone();
             let child_pid = child_pid.clone();
             let label = label.downgrade();
-            move |terminal, _| {
-                in_progress.set(false);
+            let mark = mark.downgrade();
+            let on_exit = self.on_exit.clone();
+            move |terminal, status| {
+                let observed = in_progress.replace(false);
                 launcher.set(None);
                 child_pid.set(None);
                 terminal.set_input_enabled(false);
+                if let Some(mark) = mark.upgrade() {
+                    mark.set_visible(false);
+                }
                 if let Some(label) = label.upgrade() {
                     label.set_text(&format!("{} (ended)", label.text()));
+                }
+                if observed {
+                    if let Some(report) = on_exit.borrow().as_ref() {
+                        let code = libc::WIFEXITED(status)
+                            .then(|| libc::WEXITSTATUS(status))
+                            .and_then(|code| u8::try_from(code).ok());
+                        report(&workspace, code);
+                    }
                 }
             }
         });
@@ -761,6 +793,7 @@ impl Deck {
                     return;
                 };
                 let live = in_progress.get();
+                let in_progress = in_progress.clone();
                 let worktrees = worktrees.clone();
                 let attention = attention.clone();
                 let panes = panes.clone();
@@ -785,6 +818,7 @@ impl Deck {
                         true
                     };
                     if confirmed {
+                        in_progress.set(false);
                         worktrees
                             .borrow_mut()
                             .retain(|(widget, _)| widget != &terminal);
@@ -960,6 +994,10 @@ impl Deck {
         self.on_focus.replace(Some(Box::new(callback)));
     }
 
+    pub fn on_pane_exit(&self, callback: impl Fn(&str, Option<u8>) + 'static) {
+        self.on_exit.replace(Some(Box::new(callback)));
+    }
+
     pub fn pane(&self, token: &str) -> Option<vte::Terminal> {
         self.panes
             .borrow()
@@ -1059,6 +1097,10 @@ impl Deck {
         })
     }
 
+    pub fn stop_observing_exits(&self) {
+        self.on_exit.borrow_mut().take();
+    }
+
     pub fn cycle(&self, forward: bool) {
         let count = self.widget.n_pages();
         if let Some(current) = self.widget.current_page().filter(|_| count > 1) {
@@ -1110,7 +1152,7 @@ impl Deck {
         self.preferences.replace(preferences);
     }
 
-    pub fn note_attention(&self, signal: AttentionSignal) -> Result<Option<String>> {
+    pub fn note_attention(&self, signal: AttentionSignal, receipt: String) -> Result<SourceRoute> {
         let mut attention = self.attention.borrow_mut();
         attention.sequence = attention.sequence.wrapping_add(1);
         let sequence = attention.sequence;
@@ -1127,14 +1169,49 @@ impl Deck {
             .mark
             .upgrade()
             .ok_or_else(|| Error::new("That terminal has closed."))?;
+        let mut route = self.source_route(&terminal).ok_or_else(|| {
+            Error::new("The attention token no longer belongs to a live terminal.")
+        })?;
+        route.1.receipt = Some(receipt.clone());
         let seen = tab
             .pending
             .as_ref()
-            .map(|(order, _)| *order)
+            .map(|pending| pending.order)
             .unwrap_or(sequence);
-        tab.pending = Some((seen, signal.reason));
+        tab.pending = Some(PendingAttention {
+            order: seen,
+            reason: signal.reason,
+            receipt,
+        });
         mark.set_visible(true);
-        Ok(self.workspace_for(&terminal, true))
+        Ok(route)
+    }
+
+    pub fn dismiss_attention(&self, workspace: &str, source: &Source) {
+        let Some(receipt) = source.receipt.as_deref() else {
+            return;
+        };
+        let terminal = self
+            .panes
+            .borrow()
+            .iter()
+            .find(|pane| pane.workspace == workspace && pane.source_id == source.terminal)
+            .and_then(|pane| pane.terminal.upgrade());
+        let Some(terminal) = terminal else {
+            return;
+        };
+        if let Some(tab) = self.attention.borrow_mut().tabs.iter_mut().find(|tab| {
+            tab.widget.upgrade().as_ref() == Some(&terminal)
+                && tab
+                    .pending
+                    .as_ref()
+                    .is_some_and(|pending| pending.receipt == receipt)
+        }) {
+            tab.pending = None;
+            if let Some(mark) = tab.mark.upgrade() {
+                mark.set_visible(false);
+            }
+        }
     }
 
     pub fn next_attention(&self) -> Option<String> {
@@ -1143,9 +1220,15 @@ impl Deck {
             let tab = attention
                 .tabs
                 .iter_mut()
-                .filter(|tab| tab.pending.is_some() && tab.widget.upgrade().is_some())
-                .min_by_key(|tab| tab.pending.as_ref().map(|(order, _)| *order))?;
-            let (_, reason) = tab.pending.take()?;
+                .filter(|tab| {
+                    tab.pending.is_some()
+                        && tab
+                            .widget
+                            .upgrade()
+                            .is_some_and(|terminal| terminal.is_input_enabled())
+                })
+                .min_by_key(|tab| tab.pending.as_ref().map(|pending| pending.order))?;
+            let reason = tab.pending.take()?.reason;
             if let Some(mark) = tab.mark.upgrade() {
                 mark.set_visible(false);
             }
@@ -1204,12 +1287,34 @@ impl Deck {
         self.workspace_for(&self.active()?, false)
     }
 
-    pub fn publication_workspace(&self, token: &str) -> Option<String> {
+    pub fn publication_source(&self, token: &str) -> Option<SourceRoute> {
         let terminal = self.pane(token)?;
-        self.workspace_for(&terminal, true)
+        self.source_route(&terminal)
     }
 
-    pub fn live_workspace_panes(&self, workspace: &str) -> Vec<(vte::Terminal, String)> {
+    fn source_route(&self, terminal: &vte::Terminal) -> Option<SourceRoute> {
+        // A child can publish using its pane token before VTE delivers the
+        // spawn callback. Require an attached, accepting pane here; only
+        // live navigation needs the PID reported by that callback.
+        if !terminal.is_input_enabled() || terminal.parent().is_none() {
+            return None;
+        }
+        self.panes
+            .borrow()
+            .iter()
+            .find(|pane| pane.terminal.upgrade().as_ref() == Some(terminal))
+            .map(|pane| {
+                (
+                    pane.workspace.clone(),
+                    Source {
+                        terminal: pane.source_id.clone(),
+                        receipt: None,
+                    },
+                )
+            })
+    }
+
+    pub fn live_workspace_panes(&self, workspace: &str) -> Vec<(vte::Terminal, String, String)> {
         self.panes
             .borrow()
             .iter()
@@ -1234,7 +1339,7 @@ impl Deck {
                 } else {
                     title.to_string()
                 };
-                Some((terminal, title))
+                Some((terminal, pane.source_id.clone(), title))
             })
             .collect()
     }
@@ -1311,4 +1416,65 @@ fn login_shell() -> Result<String> {
         "/bin/sh"
     }
     .into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn early_attention_routes_before_the_pty_pid_and_dismisses_only_the_matching_badge() {
+        gtk::test_synced(|| {
+            let deck = Deck::new(&gtk::Label::new(None), Preferences::default());
+            let window = gtk::ApplicationWindow::builder()
+                .child(&deck.widget)
+                .build();
+            window.present();
+            deck.start(
+                &window,
+                ShellDirectory::worktree(Some("/")),
+                &gtk::Label::new(None),
+                vec!["/bin/sh".into(), "-c".into(), "exit 0".into()],
+                None,
+                None,
+            )
+            .unwrap();
+            let terminal = deck.panes.borrow()[0].terminal.upgrade().unwrap();
+            assert!(deck.live_workspace_panes("/").is_empty());
+            let token = deck.attention.borrow().tabs[0].token.clone();
+            let submit = |reason: &str| {
+                let signal =
+                    AttentionSignal::read(AttentionSignal::request(&token, reason).unwrap())
+                        .unwrap();
+                deck.note_attention(signal, issue_attention_token().unwrap())
+                    .unwrap()
+            };
+            let (workspace, first) = submit("First request");
+            let (_, second) = submit("Second request");
+            let mark = deck.attention.borrow().tabs[0].mark.upgrade().unwrap();
+            deck.dismiss_attention(&workspace, &first);
+            assert!(
+                mark.property::<bool>("visible"),
+                "Older dismissal cleared the current badge"
+            );
+            deck.dismiss_attention(&workspace, &second);
+            assert!(
+                !mark.property::<bool>("visible"),
+                "Current dismissal did not clear the badge"
+            );
+
+            let context = glib::MainContext::default();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while terminal.is_input_enabled() {
+                assert!(Instant::now() < deadline, "The fixture PTY did not exit");
+                while context.pending() {
+                    context.iteration(false);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(deck.source_route(&terminal).is_none());
+            window.close();
+        });
+    }
 }

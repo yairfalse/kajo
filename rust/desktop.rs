@@ -27,12 +27,12 @@ mod linux {
     use super::plugin_setup;
     use super::plugin_ui;
     use super::return_pane;
-    use super::terminal::Deck;
+    use super::terminal::{Deck, SourceRoute};
     use super::terminal_find::FindBar;
     use super::terminal_settings;
     use super::workspace_navigation::Navigator;
     use gtk::{gio, glib, prelude::*};
-    use kajo::attention::AttentionSignal;
+    use kajo::attention::{issue_attention_token, AttentionSignal};
     use kajo::context;
     use kajo::plugin::{self, Bindings, Manifest, PluginCommand};
     use kajo::preferences::Preferences;
@@ -114,11 +114,11 @@ mod linux {
         }
     }
 
-    type PublicationAck = mpsc::Sender<(Option<String>, ViewData)>;
+    type PublicationAck = mpsc::Sender<(Option<SourceRoute>, ViewData)>;
 
     enum Event {
         Ready(PathBuf, Workspace),
-        Attention(AttentionSignal, mpsc::Sender<Result<Option<String>>>),
+        Attention(AttentionSignal, String, mpsc::Sender<Result<SourceRoute>>),
         Present(ViewData, Option<String>, Option<PublicationAck>),
         Worktree(String, Result<String>),
         Status(String),
@@ -624,6 +624,38 @@ mod linux {
             queue,
             wake: wake_writer,
         };
+        deck.on_pane_exit({
+            let data = data.clone();
+            let status = status.downgrade();
+            let queued = Rc::new(Cell::new(0));
+            move |workspace, code| {
+                if queued.get() >= 16 {
+                    if let Some(status) = status.upgrade() {
+                        status.set_text("A terminal exit was not saved because Return is busy.");
+                    }
+                    return;
+                }
+                queued.set(queued.get() + 1);
+                let (data, workspace, status, queued) = (
+                    data.clone(),
+                    workspace.to_owned(),
+                    status.clone(),
+                    queued.clone(),
+                );
+                glib::spawn_future_local(async move {
+                    let result = gio::spawn_blocking(move || {
+                        context::record_terminal_exit(&data, &workspace, code)
+                    })
+                    .await;
+                    queued.set(queued.get() - 1);
+                    if !matches!(result, Ok(Ok(()))) {
+                        if let Some(status) = status.upgrade() {
+                            status.set_text("A terminal exit could not be saved in Return.");
+                        }
+                    }
+                });
+            }
+        });
         let publisher = sender.clone();
         let publisher_data = data.clone();
         thread::spawn(move || {
@@ -638,19 +670,21 @@ mod linux {
                 if matches!(request.kind, Selection::Attention) {
                     let signal = AttentionSignal::read(request)?;
                     let reason = signal.reason.clone();
+                    let receipt = issue_attention_token()?;
                     let (ack, applied) = mpsc::channel();
                     publisher
-                        .send(Event::Attention(signal, ack))
+                        .send(Event::Attention(signal, receipt, ack))
                         .map_err(|_| Error::new("Kajo is closing."))?;
-                    let workspace = applied
+                    let (workspace, source) = applied
                         .recv()
                         .map_err(|_| Error::new("Kajo did not accept the attention request."))??;
-                    if let Some(workspace) = workspace {
-                        if let Err(error) =
-                            context::record_attention(&publisher_data, &workspace, &reason)
-                        {
-                            let _ = publisher.send(Event::Status(format!("Return: {error}")));
-                        }
+                    if let Err(error) = context::record_attention(
+                        &publisher_data,
+                        &workspace,
+                        &reason,
+                        Some(source),
+                    ) {
+                        let _ = publisher.send(Event::Status(format!("Return: {error}")));
                     }
                     return Ok(());
                 }
@@ -659,13 +693,16 @@ mod linux {
                 publisher
                     .send(Event::Present(view, request.pane, Some(ack)))
                     .map_err(|_| Error::new("Kajo is closing."))?;
-                let (workspace, view) = applied
+                let (route, view) = applied
                     .recv()
                     .map_err(|_| Error::new("Kajo did not install the inspection."))?;
-                if let Some(workspace) = workspace {
-                    if let Err(error) =
-                        context::record_publication(&publisher_data, &workspace, &view)
-                    {
+                if let Some((workspace, source)) = route {
+                    if let Err(error) = context::record_publication(
+                        &publisher_data,
+                        &workspace,
+                        &view,
+                        Some(source),
+                    ) {
                         let _ = publisher.send(Event::Status(format!("Return: {error}")));
                     }
                 }
@@ -798,6 +835,8 @@ mod linux {
                 let live_deck = deck.clone();
                 let live_workspace = workspace.clone();
                 let live_status = status.clone();
+                let dismiss_deck = deck.clone();
+                let dismiss_workspace = workspace.clone();
                 let (evidence_panel, evidence_inspector, evidence_status) =
                     (panel.clone(), inspector.clone(), status.clone());
                 let return_window = return_pane::open(
@@ -816,7 +855,7 @@ mod linux {
                         live_deck
                             .live_workspace_panes(&live_workspace)
                             .into_iter()
-                            .map(|(terminal, title)| {
+                            .map(|(terminal, source_id, title)| {
                                 let terminal = terminal.downgrade();
                                 let (deck, workspace, status) = (
                                     live_deck.clone(),
@@ -825,6 +864,7 @@ mod linux {
                                 );
                                 return_pane::LiveShell {
                                     title,
+                                    source_id,
                                     focus: Rc::new(move || {
                                         if terminal.upgrade().is_some_and(|terminal| {
                                             deck.focus_live_workspace_pane(&terminal, &workspace)
@@ -839,6 +879,7 @@ mod linux {
                             })
                             .collect()
                     },
+                    move |source| dismiss_deck.dismiss_attention(&dismiss_workspace, source),
                     move || {
                         if close_deck.active_workspace().as_deref() != Some(&close_workspace) {
                             return;
@@ -1609,6 +1650,7 @@ mod linux {
             let confirm = Rc::new(std::cell::Cell::new(None));
             move |window| {
                 if confirm.get() == Some(true) || !deck.has_live_sessions() {
+                    deck.stop_observing_exits();
                     return glib::Propagation::Proceed;
                 }
                 if confirm.replace(Some(false)).is_none() {
@@ -1649,8 +1691,8 @@ mod linux {
                     refresh_projects(&project, &state.borrow(), None);
                     refresh_worktrees(&repo, &state.borrow(), project.active_id().as_deref(), None);
                 }
-                Ok(Event::Attention(signal, ack)) => {
-                    let result = attention_deck.note_attention(signal);
+                Ok(Event::Attention(signal, receipt, ack)) => {
+                    let result = attention_deck.note_attention(signal, receipt);
                     if result.is_ok() {
                         status.set_text(
                             "A terminal requested attention. Press Ctrl+Shift+N to go there.",
@@ -1667,10 +1709,10 @@ mod linux {
                     inspector.present(&view, origin.as_ref());
                     status.set_text(&safe(&format!("Inspecting {}.", view.title)));
                     if let Some(ack) = ack {
-                        let workspace = pane
+                        let route = pane
                             .as_deref()
-                            .and_then(|token| attention_deck.publication_workspace(token));
-                        let _ = ack.send((workspace, view));
+                            .and_then(|token| attention_deck.publication_source(token));
+                        let _ = ack.send((route, view));
                     } else {
                         inspect_button.set_sensitive(true);
                     }

@@ -66,7 +66,8 @@ room for longer labels.
 - In Return, put outstanding attention first, separate new publications
   from earlier material, and label who supplied the information. Keep
   review and dismissal separate. Never move focus for a background
-  publication or expand Return automatically.
+  publication or expand Return automatically. Only offer a terminal jump
+  when the origin is still live; show exit observations as history.
 
 ## Asset map and upkeep
 

@@ -40,7 +40,7 @@ fn workspace_directory_keeps_named_layout_when_recency_changes() {
     assert_eq!(reloaded.len(), 2);
     assert!(navigation::remember(&fixture.0, "relative").is_err());
 
-    crate::context::record_attention(&fixture.0, "/project", "Review").unwrap();
+    crate::context::record_attention(&fixture.0, "/project", "Review", None).unwrap();
     navigation::forget(&fixture.0, "/project").unwrap();
     assert_eq!(navigation::load(&fixture.0).unwrap().len(), 1);
     assert_eq!(
@@ -84,11 +84,11 @@ fn context_checkpoint_does_not_review_later_publications_or_dismiss_attention() 
         None,
     ))
     .unwrap();
-    context::record_attention(&fixture.0, workspace, "Review the checks").unwrap();
+    context::record_attention(&fixture.0, workspace, "Review the checks", None).unwrap();
     let examined = context::snapshot(&fixture.0, workspace).unwrap();
     assert!(examined.checkpoint.is_none());
     let attention = examined.records[0].id;
-    context::record_publication(&fixture.0, workspace, &view).unwrap();
+    context::record_publication(&fixture.0, workspace, &view, None).unwrap();
     context::change(&fixture.0, workspace, examined.mark_reviewed()).unwrap();
     let reopened = context::snapshot(&fixture.0, workspace).unwrap();
     let checkpoint = reopened.checkpoint.unwrap();
@@ -126,6 +126,46 @@ fn context_checkpoint_does_not_review_later_publications_or_dismiss_attention() 
 }
 
 #[test]
+fn context_keeps_individual_request_sources_and_does_not_treat_observed_exits_as_notes() {
+    use crate::context::{self, Action, RecordKind, Source};
+    let fixture = Fixture::new();
+    let workspace = fixture.0.to_str().unwrap();
+    let source = |receipt: char| Source {
+        terminal: "a".repeat(32),
+        receipt: Some(receipt.to_string().repeat(32)),
+    };
+    assert!(
+        context::record_attention(&fixture.0, workspace, "Invalid source", Some(source('a')))
+            .is_err()
+    );
+    for (reason, id) in [("First request", '1'), ("Replacement request", '2')] {
+        context::record_attention(&fixture.0, workspace, reason, Some(source(id))).unwrap();
+    }
+    let records = context::snapshot(&fixture.0, workspace).unwrap().records;
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0].source.as_ref(), Some(&source('2')));
+    assert_eq!(records[1].source.as_ref(), Some(&source('1')));
+    context::change(
+        &fixture.0,
+        workspace,
+        Action::DismissAttention { id: records[1].id },
+    )
+    .unwrap();
+    context::record_terminal_exit(&fixture.0, workspace, Some(37)).unwrap();
+    let records = context::snapshot(&fixture.0, workspace).unwrap().records;
+    assert_eq!(records[0].kind, RecordKind::TerminalExit);
+    assert_eq!(records[0].text, "Terminal process exited with status 37.");
+    assert!(records[0].source.is_none() && !records[0].outstanding);
+    assert!(records[1].outstanding && !records[2].outstanding);
+    assert!(context::change(
+        &fixture.0,
+        workspace,
+        Action::RemoveNote { id: records[0].id },
+    )
+    .is_err());
+}
+
+#[test]
 fn context_edits_notes_without_rewriting_tool_records_or_corrupt_storage() {
     use crate::context::{self, Action, NoteKind, RecordKind};
     let fixture = Fixture::new();
@@ -141,7 +181,7 @@ fn context_edits_notes_without_rewriting_tool_records_or_corrupt_storage() {
         note(None, NoteKind::Question, "Why did this change?"),
     )
     .unwrap();
-    context::record_attention(&fixture.0, workspace, "Ready for review").unwrap();
+    context::record_attention(&fixture.0, workspace, "Ready for review", None).unwrap();
     let opened = context::snapshot(&fixture.0, workspace).unwrap();
     let note_id = opened.records[1].id;
     assert!(context::change(
@@ -175,7 +215,7 @@ fn context_edits_notes_without_rewriting_tool_records_or_corrupt_storage() {
 
     let path = fixture.0.join("context.json");
     fs::write(&path, b"{bad json").unwrap();
-    assert!(context::record_attention(&fixture.0, workspace, "Do not replace").is_err());
+    assert!(context::record_attention(&fixture.0, workspace, "Do not replace", None).is_err());
     assert_eq!(fs::read(path).unwrap(), b"{bad json");
 }
 

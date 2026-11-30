@@ -52,6 +52,8 @@ final class Workshop: ObservableObject {
     private var server: LocalServer?
     private var extraSessionRoot: String?
     private nonisolated static let contextLog = Logger(subsystem: "app.kajo.instrument", category: "return")
+    private let exitQueue = DispatchQueue(label: "app.kajo.return.exits", qos: .utility)
+    private let exitSlots = DispatchSemaphore(value: 16)
 
     func start() {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -62,6 +64,9 @@ final class Workshop: ObservableObject {
                 DispatchQueue.main.async {
                     guard let self else { return }
                     self.server = server
+                    self.terminals.onNaturalExit = { [weak self] workspace, code in
+                        self?.recordExit(workspace: workspace, code: code)
+                    }
                     switch loaded {
                     case let .success(workspace):
                         self.directory = directory
@@ -75,21 +80,29 @@ final class Workshop: ObservableObject {
                     server.serve { [weak self] request in
                         if request.kind == .attention {
                             let signal = try AttentionSignal.read(request)
-                            let workspace = try DispatchQueue.main.sync {
+                            let receipt = UUID().uuidString.replacingOccurrences(of: "-", with: "")
+                            let (workspace, source) = try DispatchQueue.main.sync {
                                 guard let self else { throw KajoError("Kajo is closing.") }
-                                return try self.terminals.note(signal)
+                                return try self.terminals.note(signal, receipt: receipt)
                             }
-                            self?.recordContext { try ContextSnapshot.recordAttention(workspace: workspace, reason: signal.reason) }
+                            self?.recordContext {
+                                try ContextSnapshot.recordAttention(workspace: workspace, reason: signal.reason, source: source)
+                            }
                         } else {
                             let view = try Inspector.inspect(request)
-                            let workspace: String? = DispatchQueue.main.sync {
+                            let route: (String, ContextSource)? = DispatchQueue.main.sync {
                                 guard let self else { return nil }
                                 let origin = request.pane.flatMap(self.terminals.pane)
                                 self.showPublication(view, from: origin ?? self.terminals.active)
-                                return origin.flatMap { $0.finished ? nil : $0.workspaceKey }
+                                return origin.flatMap {
+                                    $0.finished || ($0.terminal.process?.shellPid ?? 0) <= 0 ? nil :
+                                        ($0.workspaceKey, ContextSource(terminal: $0.sourceID, receipt: nil))
+                                }
                             }
-                            if let workspace {
-                                self?.recordContext { try ContextSnapshot.recordPublication(workspace: workspace, view: view) }
+                            if let (workspace, source) = route {
+                                self?.recordContext {
+                                    try ContextSnapshot.recordPublication(workspace: workspace, view: view, source: source)
+                                }
                             }
                         }
                     }
@@ -97,6 +110,18 @@ final class Workshop: ObservableObject {
             } catch {
                 DispatchQueue.main.async { self?.status = "Workshop unavailable: \(error.localizedDescription)" }
             }
+        }
+    }
+
+    private func recordExit(workspace: String, code: UInt8?) {
+        let slots = exitSlots
+        guard slots.wait(timeout: .now()) == .success else {
+            status = "A terminal exit was not saved because Return is busy."
+            return
+        }
+        exitQueue.async { [weak self] in
+            defer { slots.signal() }
+            self?.recordContext { try ContextSnapshot.recordTerminalExit(workspace: workspace, code: code) }
         }
     }
 
@@ -246,7 +271,7 @@ final class Workshop: ObservableObject {
 
     func returnShells(in workspace: String) -> [ReturnPane.LiveShell] {
         terminals.sessions.filter { $0.workspaceKey == workspace && !$0.finished && ($0.terminal.process?.shellPid ?? 0) > 0 }
-            .map { ReturnPane.LiveShell(id: $0.id, title: terminals.returnTitle(for: $0)) }
+            .map { ReturnPane.LiveShell(id: $0.id, sourceID: $0.sourceID, title: terminals.returnTitle(for: $0)) }
     }
 
     func jumpFromReturn(to id: UUID, target: ReturnTarget) {
@@ -837,7 +862,8 @@ struct KajoView: View {
                     ReturnPane(target: target, close: model.closeReturn,
                                showEvidence: { model.openReturnEvidence($0, target: target) },
                                liveShells: { model.returnShells(in: target.workspace) },
-                               jumpToShell: { model.jumpFromReturn(to: $0, target: target) }).id(target.id)
+                               jumpToShell: { model.jumpFromReturn(to: $0, target: target) },
+                               dismissed: { deck.dismissAttention($0, workspace: target.workspace) }).id(target.id)
                 }
                 else if model.resultVisible, let inspector = model.inspector { resultPane(inspector) }
             }
@@ -1860,6 +1886,36 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             try ContextSnapshot.load(workspace: workspace).records.contains { $0.id == attention.id && $0.outstanding }
         }.value
         guard stillOutstanding else { throw KajoError("Jumping to attention dismissed it from Return.") }
+        let sourceID = origin.sourceID
+        let paneToken = origin.paneToken
+        let (older, newer) = try await Task.detached {
+            for reason in ["Older review", "Newer review"] {
+                let signal = try JSONSerialization.data(withJSONObject: ["token": token, "reason": reason])
+                let reply = try LocalTransport.call(Request(kind: .attention, value: String(decoding: signal, as: UTF8.self)),
+                                                    directory: directory)
+                if let error = reply.error { throw KajoError(error) }
+            }
+            let records = try ContextSnapshot.load(workspace: workspace).records
+            guard let older = records.first(where: { $0.text == "Older review" }),
+                  let newer = records.first(where: { $0.text == "Newer review" }),
+                  let first = older.source, let last = newer.source,
+                  first.terminal == sourceID, last.terminal == sourceID,
+                  sourceID != paneToken, sourceID != token,
+                  let receipt = last.receipt, receipt != first.receipt, receipt != token, receipt != paneToken else {
+                throw KajoError("Attention did not retain separate, noncredential source and request references.")
+            }
+            try ContextSnapshot.change(workspace: workspace, action: .dismissAttention(id: older.id))
+            return (first, newer)
+        }.value
+        model.terminals.dismissAttention(older, workspace: workspace)
+        guard origin.pending == "Newer review", let newestSource = newer.source else {
+            throw KajoError("Dismissing older attention cleared a newer live badge.")
+        }
+        try await Task.detached {
+            try ContextSnapshot.change(workspace: workspace, action: .dismissAttention(id: newer.id))
+        }.value
+        model.terminals.dismissAttention(newestSource, workspace: workspace)
+        guard origin.pending == nil else { throw KajoError("Dismissing current attention left a live badge.") }
         model.closeReturn()
         guard model.returnTarget == nil, window.firstResponder === origin.terminal else {
             throw KajoError("Closing Return did not restore its terminal focus.")
@@ -1882,8 +1938,27 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
               destination.terminal.process.shellPid == shellPid else {
             throw KajoError("Choosing a live terminal from Return did not focus its existing PTY.")
         }
+        destination.terminal.send(txt: "exit 37\r")
+        let exitDeadline = ContinuousClock.now.advanced(by: .seconds(5))
+        var ended = false
+        while ContinuousClock.now < exitDeadline {
+            if destination.finished {
+                ended = try await Task.detached {
+                    try ContextSnapshot.load(workspace: workspace).records.contains {
+                        $0.kind == .terminalExit && $0.text == "Terminal process exited with status 37." && !$0.outstanding
+                    }
+                }.value
+                if ended { break }
+            }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        guard ended, !model.returnShells(in: workspace).contains(where: { $0.id == other.id }) else {
+            throw KajoError("An observed exit was not recorded or its pane was still presented as live.")
+        }
         model.terminals.activate(origin)
         model.terminals.focus()
+        print("PASS Kajo.app: dismissing older attention preserved the newer badge; dismissing the current request cleared it.")
+        print("PASS Kajo.app: a real SwiftTerm exit was recorded as historical, non-attention evidence.")
         print("PASS Kajo.app: Return includes Git counts and can focus another live pane without replacing its PTY.")
         print("PASS Kajo.app: Return uses the stable workspace, stores tagged publications and attention only, and leaves keyboard focus with the shell.")
     }

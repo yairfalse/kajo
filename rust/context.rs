@@ -24,10 +24,21 @@ const NOTE_LIMIT: usize = 1000;
 pub enum RecordKind {
     Publication,
     Attention,
+    TerminalExit,
     Note,
     Question,
     Decision,
     Bookmark,
+}
+
+/// Correlation only. Neither value is a socket credential, process ID or proof
+/// of publisher identity.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Source {
+    pub terminal: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -58,6 +69,8 @@ pub struct Record {
     pub text: String,
     pub outstanding: bool,
     pub has_evidence: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<Source>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -255,8 +268,10 @@ impl Area {
                 .records
                 .iter()
                 .position(|item| {
-                    item.kind == RecordKind::Publication
-                        || (item.kind == RecordKind::Attention && !item.outstanding)
+                    matches!(
+                        item.kind,
+                        RecordKind::Publication | RecordKind::TerminalExit
+                    ) || (item.kind == RecordKind::Attention && !item.outstanding)
                 })
                 .ok_or_else(|| {
                     Error::new(
@@ -337,6 +352,7 @@ pub fn change(data: &Path, workspace: &str, action: Action) -> Result<()> {
                         text: note,
                         outstanding: false,
                         has_evidence: false,
+                        source: None,
                     })?;
                 }
             }
@@ -363,10 +379,18 @@ pub fn change(data: &Path, workspace: &str, action: Action) -> Result<()> {
 }
 
 fn is_note(item: &Record) -> bool {
-    !matches!(item.kind, RecordKind::Publication | RecordKind::Attention)
+    matches!(
+        item.kind,
+        RecordKind::Note | RecordKind::Question | RecordKind::Decision | RecordKind::Bookmark
+    )
 }
 
-pub fn record_publication(data: &Path, workspace: &str, view: &ViewData) -> Result<()> {
+pub fn record_publication(
+    data: &Path,
+    workspace: &str,
+    view: &ViewData,
+    source: Option<Source>,
+) -> Result<()> {
     let title: String = view
         .title
         .chars()
@@ -385,25 +409,66 @@ pub fn record_publication(data: &Path, workspace: &str, view: &ViewData) -> Resu
     } else {
         None
     };
-    record_tool(data, workspace, RecordKind::Publication, title, evidence)
+    record_entry(
+        data,
+        workspace,
+        RecordKind::Publication,
+        title,
+        evidence,
+        source,
+    )
 }
 
-pub fn record_attention(data: &Path, workspace: &str, reason: &str) -> Result<()> {
+pub fn record_attention(
+    data: &Path,
+    workspace: &str,
+    reason: &str,
+    source: Option<Source>,
+) -> Result<()> {
     let reason = text(reason, 256)?;
     if reason.chars().any(char::is_control) {
         return Err(Error::new("Enter a single-line attention reason."));
     }
-    record_tool(data, workspace, RecordKind::Attention, reason, None)
+    record_entry(data, workspace, RecordKind::Attention, reason, None, source)
 }
 
-fn record_tool(
+pub fn record_terminal_exit(data: &Path, workspace: &str, code: Option<u8>) -> Result<()> {
+    let message = match code {
+        Some(code) => format!("Terminal process exited with status {code}."),
+        None => "Terminal process ended without a normal exit status.".into(),
+    };
+    record_entry(
+        data,
+        workspace,
+        RecordKind::TerminalExit,
+        &message,
+        None,
+        None,
+    )
+}
+
+fn record_entry(
     data: &Path,
     workspace: &str,
     kind: RecordKind,
     text: &str,
     evidence: Option<Box<RawValue>>,
+    source: Option<Source>,
 ) -> Result<()> {
     let workspace = workspace_key(workspace)?;
+    let is_identifier =
+        |value: &str| value.len() == 32 && value.bytes().all(|byte| byte.is_ascii_hexdigit());
+    if let Some(source) = &source {
+        if !is_identifier(&source.terminal)
+            || source.receipt.as_deref().is_some_and(|receipt| {
+                kind != RecordKind::Attention
+                    || !is_identifier(receipt)
+                    || receipt == source.terminal
+            })
+        {
+            return Err(Error::new("Invalid Return source reference."));
+        }
+    }
     update(data, |store| {
         let id = store.next()?;
         let area = store.areas.entry(workspace.into()).or_default();
@@ -414,6 +479,7 @@ fn record_tool(
             text: text.into(),
             outstanding: kind == RecordKind::Attention,
             has_evidence: evidence.is_some(),
+            source,
         })?;
         if let Some(evidence) = evidence {
             area.evidence.insert(id, evidence);
