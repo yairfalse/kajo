@@ -1133,6 +1133,32 @@ fn native_workspaces_reuse_live_shells_restore_layout_and_forget_without_closing
     assert_eq!(shell_state("previous"), format!("{}|unset", home.display()));
     assert_eq!(observed(&fixture.0, "ready").lines().count(), 4);
     println!("PASS named workspace and Previous Workspace reused live shells");
+    command(&window, "Return");
+    let old_return = wait_for("Return for the first workspace", || {
+        visible_window("^Return$")
+    });
+    command(&window, "Previous Workspace");
+    assert_eq!(
+        shell_state("other-with-return"),
+        format!("{}|live", split.display())
+    );
+    command(&window, "Return");
+    let new_return = wait_for("Return retargets to the active workspace", || {
+        visible_window("^Return$").filter(|id| id != &old_return)
+    });
+    keys(&["windowfocus", "--sync", &new_return]);
+    keys(&["key", "Escape"]);
+    wait_for("Return closes after switching", || {
+        visible_window("^Return$").is_none().then_some(())
+    });
+    keys(&["windowfocus", "--sync", &window]);
+    assert_eq!(
+        shell_state("return-kept-current"),
+        format!("{}|live", split.display())
+    );
+    println!(
+        "PASS a Return window reopens for the current workspace and closes without jumping back"
+    );
     drop(app);
 
     fs::remove_file(fixture.0.join("ready")).unwrap();

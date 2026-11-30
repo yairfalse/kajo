@@ -1209,6 +1209,40 @@ impl Deck {
         self.workspace_for(&terminal, true)
     }
 
+    pub fn live_workspace_panes(&self, workspace: &str) -> Vec<(vte::Terminal, String)> {
+        self.panes
+            .borrow()
+            .iter()
+            .rev()
+            .filter_map(|pane| {
+                if pane.workspace != workspace || pane.child_pid.get().is_none() {
+                    return None;
+                }
+                let terminal = pane.terminal.upgrade()?;
+                let page = terminal.parent().and_downcast::<gtk::Paned>()?;
+                let title = tab_name(&self.widget, page.upcast_ref())
+                    .map(|label| label.text())
+                    .filter(|name| !name.is_empty())
+                    .or_else(|| pane.title.upgrade().map(|label| label.text()))
+                    .unwrap_or_else(|| "Terminal".into());
+                let title = if page.start_child().is_some() && page.end_child().is_some() {
+                    let first = page.start_child().as_ref() == Some(terminal.upcast_ref());
+                    format!(
+                        "{title} ({})",
+                        if first { "first pane" } else { "second pane" }
+                    )
+                } else {
+                    title.to_string()
+                };
+                Some((terminal, title))
+            })
+            .collect()
+    }
+
+    pub fn focus_live_workspace_pane(&self, terminal: &vte::Terminal, workspace: &str) -> bool {
+        self.workspace_for(terminal, true).as_deref() == Some(workspace) && self.activate(terminal)
+    }
+
     fn workspace_for(&self, terminal: &vte::Terminal, live: bool) -> Option<String> {
         self.panes.borrow().iter().find_map(|pane| {
             (pane.terminal.upgrade().as_ref() == Some(terminal)

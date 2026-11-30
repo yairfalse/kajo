@@ -774,27 +774,36 @@ mod linux {
         return_button.connect_clicked({
             let (window, deck, data) = (window.downgrade(), deck.clone(), data.clone());
             let (panel, inspector, status) = (panel.clone(), inspector.clone(), status.clone());
-            let opened = glib::WeakRef::<gtk::Window>::new();
+            let opened = RefCell::new(None::<(String, glib::WeakRef<gtk::Window>)>);
             move |_| {
                 let Some(window) = window.upgrade() else {
                     return;
                 };
-                if let Some(opened) = opened.upgrade() {
-                    opened.present();
-                    return;
-                }
                 let Some((workspace, origin)) = deck.active_workspace().zip(deck.active()) else {
                     status.set_text("Open a terminal to review its workspace in Return.");
                     return;
                 };
+                if let Some((root, previous)) = opened.borrow().as_ref() {
+                    if let Some(previous) = previous.upgrade() {
+                        if root == &workspace {
+                            previous.present();
+                            return;
+                        }
+                        previous.close();
+                    }
+                }
                 let (close_deck, close_origin) = (deck.clone(), origin.downgrade());
+                let close_workspace = workspace.clone();
                 let evidence_origin = origin.downgrade();
+                let live_deck = deck.clone();
+                let live_workspace = workspace.clone();
+                let live_status = status.clone();
                 let (evidence_panel, evidence_inspector, evidence_status) =
                     (panel.clone(), inspector.clone(), status.clone());
                 let return_window = return_pane::open(
                     &window,
                     data.clone(),
-                    workspace,
+                    workspace.clone(),
                     move |view| {
                         let origin = evidence_origin
                             .upgrade()
@@ -804,6 +813,36 @@ mod linux {
                         evidence_status.set_text("Showing a saved tool publication.");
                     },
                     move || {
+                        live_deck
+                            .live_workspace_panes(&live_workspace)
+                            .into_iter()
+                            .map(|(terminal, title)| {
+                                let terminal = terminal.downgrade();
+                                let (deck, workspace, status) = (
+                                    live_deck.clone(),
+                                    live_workspace.clone(),
+                                    live_status.clone(),
+                                );
+                                return_pane::LiveShell {
+                                    title,
+                                    focus: Rc::new(move || {
+                                        if terminal.upgrade().is_some_and(|terminal| {
+                                            deck.focus_live_workspace_pane(&terminal, &workspace)
+                                        }) {
+                                            true
+                                        } else {
+                                            status.set_text("That terminal is no longer live.");
+                                            false
+                                        }
+                                    }),
+                                }
+                            })
+                            .collect()
+                    },
+                    move || {
+                        if close_deck.active_workspace().as_deref() != Some(&close_workspace) {
+                            return;
+                        }
                         if !close_origin
                             .upgrade()
                             .is_some_and(|origin| close_deck.activate(&origin))
@@ -812,7 +851,7 @@ mod linux {
                         }
                     },
                 );
-                opened.set(Some(&return_window));
+                opened.replace(Some((workspace, return_window.downgrade())));
             }
         });
         agent.connect_clicked({

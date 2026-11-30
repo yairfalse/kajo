@@ -217,8 +217,8 @@ final class Workshop: ObservableObject {
     }
 
     func toggleReturn() {
-        if returnTarget != nil { closeReturn(); return }
         guard let session = terminals.active else { status = "Open a terminal to see its Return history."; return }
+        if returnTarget?.workspace == session.workspaceKey { closeReturn(); return }
         if pluginVisible { discardPlugin() }
         visible = false
         resultVisible = false
@@ -230,7 +230,10 @@ final class Workshop: ObservableObject {
     func closeReturn() {
         guard let target = returnTarget else { return }
         returnTarget = nil
-        if let origin = terminals.sessions.first(where: { $0.id == target.pane }) { terminals.activate(origin) }
+        if terminals.active?.workspaceKey == target.workspace,
+           let origin = terminals.sessions.first(where: { $0.id == target.pane }) {
+            terminals.activate(origin)
+        }
         showDeferredPublication()
         terminals.focus()
     }
@@ -239,6 +242,23 @@ final class Workshop: ObservableObject {
         guard returnTarget == target else { return }
         let origin = terminals.sessions.first { $0.id == target.pane }
         show(view, from: origin, clearDeferred: false)
+    }
+
+    func returnShells(in workspace: String) -> [ReturnPane.LiveShell] {
+        terminals.sessions.filter { $0.workspaceKey == workspace && !$0.finished && ($0.terminal.process?.shellPid ?? 0) > 0 }
+            .map { ReturnPane.LiveShell(id: $0.id, title: terminals.returnTitle(for: $0)) }
+    }
+
+    func jumpFromReturn(to id: UUID, target: ReturnTarget) {
+        guard returnTarget == target else { return }
+        guard returnShells(in: target.workspace).contains(where: { $0.id == id }),
+              let pane = terminals.sessions.first(where: { $0.id == id }) else {
+            status = "That terminal is no longer live. Refresh Return."
+            return
+        }
+        returnTarget = nil
+        terminals.activate(pane)
+        terminals.focus()
     }
 
     func showCommands(pluginsOnly: Bool = false) {
@@ -815,7 +835,9 @@ struct KajoView: View {
                 if model.pluginVisible { PluginPane(model: model) }
                 else if let target = model.returnTarget {
                     ReturnPane(target: target, close: model.closeReturn,
-                               showEvidence: { model.openReturnEvidence($0, target: target) }).id(target.id)
+                               showEvidence: { model.openReturnEvidence($0, target: target) },
+                               liveShells: { model.returnShells(in: target.workspace) },
+                               jumpToShell: { model.jumpFromReturn(to: $0, target: target) }).id(target.id)
                 }
                 else if model.resultVisible, let inspector = model.inspector { resultPane(inspector) }
             }
@@ -1630,6 +1652,16 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard model.returnTarget?.workspace == root else {
             throw KajoError("Restored panes lost their Return workspace.")
         }
+        deck.activate(other)
+        model.toggleReturn()
+        guard model.returnTarget?.workspace == alternate else {
+            throw KajoError("Return did not follow the newly chosen workspace.")
+        }
+        model.closeReturn()
+        guard deck.active === other else {
+            throw KajoError("Closing Return switched back to the previous workspace.")
+        }
+        deck.activate(restored)
         let reason = "Workspace probe context"
         let context = try await WorkspaceNavigationIO.run {
             try ContextSnapshot.recordAttention(workspace: root, reason: reason)
@@ -1833,6 +1865,26 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             throw KajoError("Closing Return did not restore its terminal focus.")
         }
         model.hideResult()
+        model.toggleReturn()
+        guard let refreshedTarget = model.returnTarget,
+              let other = model.returnShells(in: workspace).first(where: { $0.id != origin.id }),
+              let destination = model.terminals.sessions.first(where: { $0.id == other.id }),
+              snapshot.changes != nil else {
+            throw KajoError("Return did not include the other live pane or the Git counts.")
+        }
+        let shellPid = destination.terminal.process.shellPid
+        model.jumpFromReturn(to: other.id, target: refreshedTarget)
+        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+        while window.firstResponder !== destination.terminal && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        guard model.returnTarget == nil, window.firstResponder === destination.terminal,
+              destination.terminal.process.shellPid == shellPid else {
+            throw KajoError("Choosing a live terminal from Return did not focus its existing PTY.")
+        }
+        model.terminals.activate(origin)
+        model.terminals.focus()
+        print("PASS Kajo.app: Return includes Git counts and can focus another live pane without replacing its PTY.")
         print("PASS Kajo.app: Return uses the stable workspace, stores tagged publications and attention only, and leaves keyboard focus with the shell.")
     }
 

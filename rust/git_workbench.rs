@@ -288,6 +288,34 @@ fn text_path(bytes: &[u8]) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Counts status entries, not distinct paths across both index and worktree.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct WorktreeChanges {
+    pub staged: usize,
+    pub unstaged: usize,
+    pub untracked: usize,
+    pub conflicted: usize,
+}
+
+pub(crate) fn return_state(root: &Path) -> Result<(Option<String>, Option<WorktreeChanges>)> {
+    // Reuse the inspector's read-only Git settings, filter check and bounds.
+    let state = status(root)?;
+    let revision = crate::core::valid_revision(&state.head).then_some(state.head);
+    if state.clipped {
+        return Ok((revision, None));
+    }
+    let mut changes = WorktreeChanges::default();
+    for entry in state.files {
+        match entry.side {
+            Side::Staged => changes.staged += 1,
+            Side::Unstaged => changes.unstaged += 1,
+            Side::Untracked => changes.untracked += 1,
+            Side::Conflicted => changes.conflicted += 1,
+        }
+    }
+    Ok((revision, Some(changes)))
+}
+
 fn review(root: &Path) -> Result<View> {
     let state = status(root)?;
     let mut rows = Vec::new();

@@ -1,9 +1,18 @@
 use gtk::{gdk, gio, glib, pango, prelude::*};
 use kajo::{
-    context::{self, Action, NoteKind, Record, RecordKind, Snapshot},
+    context::{self, Action, NoteKind, Record, RecordKind, Snapshot, WorktreeChanges},
     ViewData,
 };
-use std::{cell::Cell, path::PathBuf, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    path::PathBuf,
+    rc::Rc,
+};
+
+pub struct LiveShell {
+    pub title: String,
+    pub focus: Rc<dyn Fn() -> bool>,
+}
 
 struct Pane {
     window: glib::WeakRef<gtk::Window>,
@@ -14,6 +23,8 @@ struct Pane {
     data: PathBuf,
     workspace: String,
     show_evidence: Box<dyn Fn(ViewData)>,
+    live_shells: Box<dyn Fn() -> Vec<LiveShell>>,
+    focus_after_close: RefCell<Option<Rc<dyn Fn() -> bool>>>,
     busy: Cell<bool>,
 }
 
@@ -22,6 +33,7 @@ pub fn open(
     data: PathBuf,
     workspace: String,
     show_evidence: impl Fn(ViewData) + 'static,
+    live_shells: impl Fn() -> Vec<LiveShell> + 'static,
     closed: impl Fn() + 'static,
 ) -> gtk::Window {
     let window = gtk::Window::builder()
@@ -71,6 +83,8 @@ pub fn open(
         data,
         workspace,
         show_evidence: Box::new(show_evidence),
+        live_shells: Box::new(live_shells),
+        focus_after_close: RefCell::default(),
         busy: Cell::new(false),
     });
     close.connect_clicked({
@@ -89,7 +103,12 @@ pub fn open(
             // Let the window manager return input to the parent before restoring
             // the exact terminal, including its split and tab.
             let closed = closed.clone();
-            glib::idle_add_local_once(move || closed());
+            let focus = pane.focus_after_close.take();
+            glib::idle_add_local_once(move || {
+                if !focus.is_some_and(|focus| focus()) {
+                    closed();
+                }
+            });
             glib::Propagation::Proceed
         }
     });
@@ -175,6 +194,7 @@ impl Pane {
         }
         self.status
             .set_text("Tool publications are saved results, not independent verification.");
+        let review_action = snapshot.mark_reviewed();
         let revision = snapshot.revision.as_deref();
         let checkpoint = &snapshot.checkpoint;
         let summary = section(&self.content, "Checkpoint");
@@ -193,22 +213,37 @@ impl Pane {
                 format!("Git revision changed: {previous} → {current}")
             }
             (_, Some(current)) => format!("Git revision: {current}"),
-            (_, None) => snapshot.revision_status,
+            (_, None) => snapshot.revision_status.clone(),
         };
         summary.append(&label(&git));
+        if let Some(changes) = snapshot.changes {
+            summary.append(&label(&format!(
+                "Working tree: {}",
+                changes_summary(changes)
+            )));
+            let comparison = match checkpoint.as_ref().and_then(|point| point.changes) {
+                Some(before) if before != changes => {
+                    format!("At checkpoint: {}", changes_summary(before))
+                }
+                Some(_) => "Counts unchanged; file contents may differ.".into(),
+                None => "No working-tree counts at the checkpoint.".into(),
+            };
+            summary.append(&label(&comparison));
+        } else if revision.is_some()
+            || checkpoint
+                .as_ref()
+                .is_some_and(|point| point.changes.is_some())
+        {
+            summary.append(&label("Working-tree counts unavailable."));
+        }
         if snapshot.history_trimmed {
             summary.append(&label(
                 "Some older entries were removed to keep Return’s history bounded.",
             ));
         }
         let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-        let through = snapshot.through;
-        let revision = snapshot.revision;
-        let reviewed = action_button("Mark Reviewed", self, move |pane| {
-            pane.reload(Some(Action::Checkpoint {
-                through,
-                revision: revision.clone(),
-            }));
+        let reviewed = action_button("Mark Seen", self, move |pane| {
+            pane.reload(Some(review_action.clone()));
         });
         reviewed.set_tooltip_text(Some(
             "Save this checkpoint without dismissing attention requests",
@@ -248,6 +283,28 @@ impl Pane {
             for record in records {
                 self.record_row(&group, record);
             }
+            if title == "Outstanding Attention" {
+                self.render_live_shells();
+            }
+        }
+    }
+
+    fn render_live_shells(self: &Rc<Self>) {
+        let group = section(&self.content, "Live terminals at last refresh");
+        let shells = (self.live_shells)();
+        if shells.is_empty() {
+            group.append(&label("No live terminals in this workspace."));
+        }
+        for shell in shells {
+            let button = action_button(&display(&shell.title), self, move |pane| {
+                if let Some(window) = pane.window.upgrade() {
+                    pane.focus_after_close.replace(Some(shell.focus.clone()));
+                    window.close();
+                }
+            });
+            button.set_halign(gtk::Align::Start);
+            button.set_tooltip_text(Some("Focus this live terminal"));
+            group.append(&button);
         }
     }
 
@@ -464,6 +521,13 @@ impl Pane {
             dialog.close();
         });
     }
+}
+
+fn changes_summary(changes: WorktreeChanges) -> String {
+    format!(
+        "{} staged, {} unstaged, {} untracked, {} conflicted",
+        changes.staged, changes.unstaged, changes.untracked, changes.conflicted
+    )
 }
 
 fn action_button(

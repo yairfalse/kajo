@@ -1,4 +1,5 @@
 //! Directory-scoped observations, not a log of terminal activity.
+pub use crate::git_workbench::WorktreeChanges;
 use crate::{core, Error, Result, ViewData};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -64,6 +65,7 @@ pub struct Checkpoint {
     pub through: u64,
     pub timestamp: u64,
     pub revision: Option<String>,
+    pub changes: Option<WorktreeChanges>,
 }
 
 #[derive(Debug, Serialize)]
@@ -72,16 +74,18 @@ pub struct Snapshot {
     pub checkpoint: Option<Checkpoint>,
     pub revision: Option<String>,
     pub revision_status: String,
+    pub changes: Option<WorktreeChanges>,
     pub records: Vec<Record>,
     pub history_trimmed: bool,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case")]
 pub enum Action {
     Checkpoint {
         through: u64,
         revision: Option<String>,
+        changes: Option<WorktreeChanges>,
     },
     SaveNote {
         id: Option<u64>,
@@ -95,6 +99,16 @@ pub enum Action {
         id: u64,
     },
     Clear,
+}
+
+impl Snapshot {
+    pub fn mark_reviewed(&self) -> Action {
+        Action::Checkpoint {
+            through: self.through,
+            revision: self.revision.clone(),
+            changes: self.changes,
+        }
+    }
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -177,17 +191,26 @@ pub fn snapshot(data: &Path, workspace: &str) -> Result<Snapshot> {
     let workspace = workspace_key(workspace)?;
     let mut store = load(data)?;
     let mut area = store.areas.remove(workspace).unwrap_or_default();
-    let (revision, revision_status) = match core::head_revision(Path::new(workspace)) {
-        Ok(revision) => (Some(revision), String::new()),
-        Err(_) if !Path::new(workspace).is_dir() => (None, "Directory unavailable.".into()),
-        Err(_) => (None, "No Git revision available for this directory.".into()),
+    let path = Path::new(workspace);
+    let (revision, changes, revision_status) = if !path.is_dir() {
+        (None, None, "Directory unavailable.")
+    } else if let Ok((revision, changes)) = crate::git_workbench::return_state(path) {
+        (revision, changes, "Git has no checked-out commit.")
+    } else {
+        // HEAD can still be read when full status is unsafe or over its bounds.
+        (
+            core::head_revision(path).ok(),
+            None,
+            "No Git revision available for this directory.",
+        )
     };
     area.records.reverse();
     Ok(Snapshot {
         through: store.through,
         checkpoint: area.checkpoint,
         revision,
-        revision_status,
+        revision_status: revision_status.into(),
+        changes,
         records: area.records,
         history_trimmed: area.history_trimmed,
     })
@@ -267,6 +290,7 @@ pub fn change(data: &Path, workspace: &str, action: Action) -> Result<()> {
             Action::Checkpoint {
                 through: reviewed,
                 revision,
+                changes,
             } => {
                 if reviewed > through
                     || revision
@@ -288,6 +312,7 @@ pub fn change(data: &Path, workspace: &str, action: Action) -> Result<()> {
                     through: reviewed,
                     timestamp: timestamp(),
                     revision,
+                    changes,
                 });
             }
             Action::SaveNote {

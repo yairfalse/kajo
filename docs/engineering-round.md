@@ -31,6 +31,9 @@ apply cursor shape, line spacing and optional file-defined colors to
 existing panes. Palette abbreviations are a fallback below literal matches.
 The desktops can stack panes or put them side by side, and can reorder tabs
 without disturbing the shells in those tabs.
+Return can compare observed Git working-tree counts with the checkpoint
+and list the terminals last observed live in that workspace. Opening
+one of those terminals focuses its existing shell.
 
 ## Measurements
 
@@ -124,8 +127,9 @@ or resource claim is made for those operations.
   The macOS probe exercised bash and live custom color, cursor and
   line-spacing changes; GTK tests checked that settings update and reset
   the existing terminal widget.
-- Return retains explicit records and Git snapshots; it does not track
-  every process transition or Git working-tree change. Layouts do not
+- Return retains explicit records and Git snapshots, not a continuous
+  log of processes or Git activity. Equal working-tree counts do not
+  prove that any files are unchanged. Layouts do not
   restore live processes, scrollback, or exact divider positions. Custom
   colors are configurable in the preferences file, not a visual theme editor.
 

@@ -7,9 +7,16 @@ struct ReturnTarget: Equatable {
 }
 
 struct ReturnPane: View {
+    struct LiveShell: Identifiable {
+        let id: UUID
+        let title: String
+    }
+
     let target: ReturnTarget
     let close: () -> Void
     let showEvidence: (ViewData) -> Void
+    let liveShells: () -> [LiveShell]
+    let jumpToShell: (UUID) -> Void
 
     @StateObject private var state = PaneState()
 
@@ -19,6 +26,7 @@ struct ReturnPane: View {
         @Published var error: String?
         @Published var draft: Draft?
         @Published var confirmClear = false
+        @Published var shells: [LiveShell] = []
     }
 
     private struct Draft: Identifiable {
@@ -63,8 +71,8 @@ struct ReturnPane: View {
                 Button("Add Note…") { state.error = nil; state.draft = Draft() }
                 Spacer()
                 Button("Mark Seen") {
-                    if let snapshot = state.snapshot { change(.checkpoint(through: snapshot.through, revision: snapshot.revision)) }
-                }.help("Set a checkpoint at the entries and revision shown here")
+                    if let snapshot = state.snapshot { change(snapshot.markReviewed) }
+                }.help("Set a checkpoint at the records and Git state shown here")
                 Menu("More") {
                     Button("Clear Return History…", role: .destructive) { state.confirmClear = true }
                 }.fixedSize()
@@ -118,6 +126,18 @@ struct ReturnPane: View {
                 } else {
                     Text(snapshot.revisionStatus)
                 }
+                if let changes = snapshot.changes {
+                    Text("Working tree: \(changes.summary)")
+                    if let before = snapshot.checkpoint?.changes, before != changes {
+                        Text("At checkpoint: \(before.summary)")
+                    } else if snapshot.checkpoint?.changes != nil {
+                        Text("Counts unchanged; file contents may differ.")
+                    } else {
+                        Text("No working-tree counts at the checkpoint.")
+                    }
+                } else if snapshot.revision != nil || snapshot.checkpoint?.changes != nil {
+                    Text("Working-tree counts unavailable.")
+                }
                 if snapshot.historyTrimmed {
                     Text("Earlier entries were trimmed. History is incomplete.")
                 }
@@ -135,6 +155,18 @@ struct ReturnPane: View {
                         ForEach(items) { item in
                             row(item)
                             Divider()
+                        }
+                    }
+                }
+                if name == "Needs Attention" {
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text("Live terminals at last refresh").font(.headline).accessibilityAddTraits(.isHeader)
+                        if state.shells.isEmpty {
+                            Text("No live terminals in this workspace at last refresh.").foregroundStyle(.secondary)
+                        }
+                        ForEach(state.shells) { shell in
+                            Button(shell.title) { jumpToShell(shell.id) }
+                                .help("Focus this live terminal")
                         }
                     }
                 }
@@ -180,7 +212,10 @@ struct ReturnPane: View {
     }
 
     private func load() {
-        perform { try ContextSnapshot.load(workspace: target.workspace) } receive: { state.snapshot = $0 }
+        perform { try ContextSnapshot.load(workspace: target.workspace) } receive: {
+            state.shells = liveShells()
+            state.snapshot = $0
+        }
     }
 
     private func change(_ action: ContextAction, onSuccess: @escaping () -> Void = {}) {

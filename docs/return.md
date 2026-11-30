@@ -28,10 +28,20 @@ Attention is a deliberate jump to a live marked tab; a retained request
 can still be read after the tab or app closes. It does not mean the
 producer is still running. Dismissal does not approve or execute anything.
 
-When Git is available, Return compares the current commit to the commit
-shown at your last checkpoint. That is a comparison of two snapshots,
-not continuous observation. If either revision is unavailable, Kajo
-does not report a change. A tool's result is labelled as its publication,
+When Git is available, Return compares the current commit and working-tree
+counts to the values shown at your last checkpoint. Counts cover staged,
+unstaged, untracked, and conflicted entries, ignoring submodules.
+A path can be both staged and unstaged. Counts that
+did not change do not establish that the files are the same. This is a
+comparison of two snapshots, not continuous observation. Unavailable
+counts are not treated as zero, and a missing revision is not treated
+as a change. Return also lists terminals Kajo last observed live in that
+workspace. Choose one to focus its existing shell; the list is refreshed
+when you open or refresh Return and is not saved as history.
+Open Return again from a different workspace to see that workspace’s
+context without switching the terminal back to the old one.
+
+A tool's result is labelled as its publication,
 not independently verified. Unattributed socket publications can appear
 in the inspector, but do not get filed under whichever shell happens to
 have focus.

@@ -89,15 +89,7 @@ fn context_checkpoint_does_not_review_later_publications_or_dismiss_attention() 
     assert!(examined.checkpoint.is_none());
     let attention = examined.records[0].id;
     context::record_publication(&fixture.0, workspace, &view).unwrap();
-    context::change(
-        &fixture.0,
-        workspace,
-        Action::Checkpoint {
-            through: examined.through,
-            revision: examined.revision,
-        },
-    )
-    .unwrap();
+    context::change(&fixture.0, workspace, examined.mark_reviewed()).unwrap();
     let reopened = context::snapshot(&fixture.0, workspace).unwrap();
     let checkpoint = reopened.checkpoint.unwrap();
     assert_eq!(checkpoint.through, attention);
@@ -189,7 +181,7 @@ fn context_edits_notes_without_rewriting_tool_records_or_corrupt_storage() {
 
 #[test]
 fn context_compares_git_commits_without_claiming_continuous_observation() {
-    use crate::context::{self, Action};
+    use crate::context;
     let fixture = Fixture::new();
     let workspace = fixture.0.to_str().unwrap();
     let git = |args: &[&str]| {
@@ -230,15 +222,7 @@ fn context_compares_git_commits_without_claiming_continuous_observation() {
     let examined = context::snapshot(&fixture.0, workspace).unwrap();
     let after = commit("after");
     assert_eq!(examined.revision.as_deref(), Some(before.as_str()));
-    context::change(
-        &fixture.0,
-        workspace,
-        Action::Checkpoint {
-            through: examined.through,
-            revision: examined.revision,
-        },
-    )
-    .unwrap();
+    context::change(&fixture.0, workspace, examined.mark_reviewed()).unwrap();
     let latest = context::snapshot(&fixture.0, workspace).unwrap();
     assert_eq!(
         latest.checkpoint.unwrap().revision.as_deref(),
@@ -246,6 +230,55 @@ fn context_compares_git_commits_without_claiming_continuous_observation() {
     );
     assert_eq!(latest.revision.as_deref(), Some(after.as_str()));
     assert!(latest.records.is_empty());
+}
+
+#[test]
+fn return_compares_the_reviewed_worktree_counts_and_never_assumes_clean() {
+    use crate::context::{self, WorktreeChanges};
+    let fixture = Fixture::new();
+    let root = fixture.0.join("checkout");
+    fs::create_dir(&root).unwrap();
+    let workspace = root.to_str().unwrap();
+    let git = |args: &[&str]| {
+        let output = crate::core::git_command(&root)
+            .unwrap()
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    let outside = context::snapshot(&fixture.0, fixture.0.to_str().unwrap()).unwrap();
+    assert!(outside.changes.is_none());
+    git(&["init", "-q"]);
+    fs::write(root.join("tracked"), "staged").unwrap();
+    git(&["add", "--", "tracked"]);
+    fs::write(root.join("tracked"), "unstaged").unwrap();
+    let reviewed = context::snapshot(&fixture.0, workspace).unwrap();
+    assert!(reviewed.revision.is_none());
+    assert_eq!(
+        reviewed.changes,
+        Some(WorktreeChanges {
+            staged: 1,
+            unstaged: 1,
+            ..WorktreeChanges::default()
+        })
+    );
+
+    fs::write(root.join("new"), "untracked after review").unwrap();
+    context::change(&fixture.0, workspace, reviewed.mark_reviewed()).unwrap();
+    let now = context::snapshot(&fixture.0, workspace).unwrap();
+    assert_eq!(now.checkpoint.unwrap().changes.unwrap().untracked, 0);
+    assert_eq!(now.changes.unwrap().untracked, 1);
+
+    git(&["config", "filter.external.clean", "false"]);
+    assert!(context::snapshot(&fixture.0, workspace)
+        .unwrap()
+        .changes
+        .is_none());
 }
 
 #[test]

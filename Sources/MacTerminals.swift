@@ -434,6 +434,13 @@ final class TerminalDeck: ObservableObject {
         tabNames[tabID(for: session)]
     }
 
+    func returnTitle(for session: TerminalSession) -> String {
+        let title = customTabName(for: session) ?? session.displayTitle
+        let owner = tabID(for: session)
+        guard splits[owner] != nil else { return title }
+        return title + (owner == session.id ? " (first pane)" : " (second pane)")
+    }
+
     func setTabName(_ name: String, for session: TerminalSession) {
         guard sessions.contains(where: { $0 === session }) else { return }
         let plain = name.unicodeScalars.filter {

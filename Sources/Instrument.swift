@@ -278,21 +278,22 @@ enum ContextKind: String, Codable, Sendable {
 }
 
 enum ContextAction: Encodable, Sendable {
-    case checkpoint(through: UInt64, revision: String?)
+    case checkpoint(through: UInt64, revision: String?, changes: WorktreeChanges?)
     case saveNote(id: UInt64?, kind: ContextKind, text: String)
     case removeNote(id: UInt64)
     case dismissAttention(id: UInt64)
     case clear
 
-    private enum Key: String, CodingKey { case operation, through, revision, id, kind, text }
+    private enum Key: String, CodingKey { case operation, through, revision, changes, id, kind, text }
 
     func encode(to encoder: Encoder) throws {
         var output = encoder.container(keyedBy: Key.self)
         switch self {
-        case let .checkpoint(through, revision):
+        case let .checkpoint(through, revision, changes):
             try output.encode("checkpoint", forKey: .operation)
             try output.encode(through, forKey: .through)
             try output.encodeIfPresent(revision, forKey: .revision)
+            try output.encodeIfPresent(changes, forKey: .changes)
         case let .saveNote(id, kind, text):
             try output.encode("save_note", forKey: .operation)
             try output.encodeIfPresent(id, forKey: .id)
@@ -310,11 +311,23 @@ enum ContextAction: Encodable, Sendable {
     }
 }
 
+struct WorktreeChanges: Codable, Equatable, Sendable {
+    let staged: Int
+    let unstaged: Int
+    let untracked: Int
+    let conflicted: Int
+
+    var summary: String {
+        "\(staged) staged, \(unstaged) unstaged, \(untracked) untracked, \(conflicted) conflicted"
+    }
+}
+
 struct ContextSnapshot: Decodable, Sendable {
     struct Checkpoint: Decodable, Sendable {
         let through: UInt64
         let timestamp: UInt64
         let revision: String?
+        let changes: WorktreeChanges?
     }
 
     struct Record: Decodable, Sendable, Identifiable {
@@ -334,13 +347,16 @@ struct ContextSnapshot: Decodable, Sendable {
     let checkpoint: Checkpoint?
     let revision: String?
     let revisionStatus: String
+    let changes: WorktreeChanges?
     let records: [Record]
     let historyTrimmed: Bool
 
     private enum CodingKeys: String, CodingKey {
-        case through, checkpoint, revision, records
+        case through, checkpoint, revision, changes, records
         case revisionStatus = "revision_status", historyTrimmed = "history_trimmed"
     }
+
+    var markReviewed: ContextAction { .checkpoint(through: through, revision: revision, changes: changes) }
 
     static func load(workspace: String) throws -> Self {
         try call(CoreCall(operation: "context_snapshot", root: workspace))

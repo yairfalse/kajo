@@ -69,9 +69,11 @@ func verifyPluginBridge(in dir: URL, commit: String) throws {
     let examined = try ContextSnapshot.load(workspace: dir.path)
     let publication = try Inspector.inspect(Request(kind: .json, value: #"{"tests":"passed"}"#))
     try ContextSnapshot.recordPublication(workspace: dir.path, view: publication)
-    try ContextSnapshot.change(workspace: dir.path, action: .checkpoint(through: examined.through, revision: examined.revision))
+    try ContextSnapshot.change(workspace: dir.path, action: examined.markReviewed)
     let returned = try ContextSnapshot.load(workspace: dir.path)
     guard let newest = returned.records.first else { throw KajoError("Return lost the publication") }
+    try require(examined.changes != nil && returned.checkpoint?.changes == examined.changes,
+                "The review checkpoint lost the Git status counts across the bridge")
     try require(newest.kind == .publication && newest.hasEvidence && newest.id > (returned.checkpoint?.through ?? 0),
                 "A publication arriving after review was marked reviewed")
     let savedEvidence = try ContextSnapshot.evidence(workspace: dir.path, id: newest.id)
