@@ -84,7 +84,9 @@ present). Add providers explicitly; to switch off the bundled provider, use
 `"disable_bundled_git": true`. Open **Plugins** to pick up changes while Kajo
 is running. Kajo does not discover plugin registrations in worktrees. The
 declared context limits what Kajo sends to an executable, not what it can
-access: plugins run with your user permissions.
+access: plugins run with your user permissions. If a registration is removed or
+changed while a picker or workbench is open, its old actions cannot start a new
+run. Reopen **Plugins** to select the current registration.
 
 The **Plugins** button opens a searchable list of enabled plugin commands
 with the same shortcut controls as the command palette. **Add Command…**

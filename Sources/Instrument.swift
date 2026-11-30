@@ -123,9 +123,9 @@ enum Plugins {
     static func save(_ bindings: [String: String]) throws {
         let _: Bool = try call(CoreCall(operation: "save_bindings", bindings: bindings))
     }
-    static func run(_ provider: String, _ command: String, path: String?, input: PluginValue, confirmed: Bool, ticket: String) throws -> PluginReply {
-        try call(CoreCall(operation: "plugin_invoke", path: path, provider: provider, command: command,
-                          input: input, confirmed: confirmed, ticket: ticket))
+    static func run(_ manifest: PluginManifest, _ command: String, path: String?, input: PluginValue, confirmed: Bool, ticket: String) throws -> PluginReply {
+        try call(CoreCall(operation: "plugin_invoke", path: path, command: command,
+                          input: input, confirmed: confirmed, ticket: ticket, manifest: manifest))
     }
     static func cancel(_ ticket: String) {
         let _: Bool? = try? call(CoreCall(operation: "plugin_cancel", ticket: ticket))

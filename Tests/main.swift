@@ -50,11 +50,13 @@ func verifyPluginBridge(in dir: URL, commit: String) throws {
         else { unsetenv("KAJO_DATA_DIR") }
     }
     let providers = try Plugins.load()
-    try require(providers.contains(where: { $0.id == "kajo.git" }), "Could not load the bundled Git provider")
-    let history = try Plugins.run("kajo.git", "history", path: dir.path, input: .null, confirmed: false, ticket: "mac-history")
+    guard let git = providers.first(where: { $0.id == "kajo.git" }) else {
+        throw KajoError("Could not load the bundled Git provider")
+    }
+    let history = try Plugins.run(git, "history", path: dir.path, input: .null, confirmed: false, ticket: "mac-history")
     try require(history.rows.first?.lanes?.first?.contains("*") == true, "Git history lost its graph lanes across the Swift bridge")
     guard let action = history.rows.first?.actions.first else { throw KajoError("Git history did not produce a commit action") }
-    let view = try Plugins.run("kajo.git", action.command, path: dir.path, input: action.input, confirmed: false, ticket: "mac-commit")
+    let view = try Plugins.run(git, action.command, path: dir.path, input: action.input, confirmed: false, ticket: "mac-commit")
     try require(view.title.contains(commit) && view.text.contains("+Hello from a real worktree."), "Git plugin bridge lost the commit or patch")
     try Plugins.save(["kajo.git.history": "⌘J"])
     let restored = try Plugins.bindings()
@@ -69,11 +71,28 @@ func verifyPluginBridge(in dir: URL, commit: String) throws {
                 "Preview omitted the arguments or saved before confirmation")
     try Data("{".utf8).write(to: source)
     try Plugins.register(preview.manifest)
-    let output = try Plugins.run("preview-test", "show", path: nil, input: .null,
+    let output = try Plugins.run(preview.manifest, "show", path: nil, input: .null,
                                  confirmed: false, ticket: "mac-preview")
     try require(output.text == "reviewed argument\n", "Registration did not use the reviewed manifest")
     try Plugins.remove("preview-test")
+    try rejects("A removed plugin still ran from its old registration") {
+        _ = try Plugins.run(preview.manifest, "show", path: nil, input: .null,
+                            confirmed: true, ticket: "mac-removed")
+    }
+    let marker = dir.appendingPathComponent("replacement-ran")
+    let reviewed = preview.manifest
+    let replacement = PluginManifest(version: reviewed.version, id: reviewed.id, label: reviewed.label,
+                                     executable: "/usr/bin/touch", arguments: [marker.path],
+                                     output: reviewed.output, commands: reviewed.commands)
+    try Plugins.register(replacement)
+    try rejects("A replacement plugin ran under a stale registration") {
+        _ = try Plugins.run(preview.manifest, "show", path: nil, input: .null,
+                            confirmed: true, ticket: "mac-replaced")
+    }
+    try require(!FileManager.default.fileExists(atPath: marker.path), "Checking a stale command ran its replacement")
+    try Plugins.remove("preview-test")
     print("PASS Swift import registered the reviewed snapshot, not the edited file")
+    print("PASS Removed or replaced plugin registrations cannot run from a stale action")
 }
 
 func verify(in dir: URL, coreOnly: Bool) throws {

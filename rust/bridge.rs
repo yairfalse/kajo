@@ -83,7 +83,7 @@ enum Call {
         provider: String,
     },
     PluginInvoke {
-        provider: String,
+        manifest: crate::plugin::Manifest,
         command: String,
         path: Option<String>,
         input: Option<Value>,
@@ -184,25 +184,19 @@ fn dispatch(call: Call) -> Result<Value> {
             json!(true)
         }
         Call::PluginInvoke {
-            provider,
+            manifest,
             command,
             path,
             input,
             confirmed,
             ticket,
-        } => {
-            let manifest = crate::plugin::load_current()?
-                .into_iter()
-                .find(|manifest| manifest.id == provider)
-                .ok_or_else(|| Error::new("Plugin is no longer enabled."))?;
-            serde_json::to_value(manifest.invoke(
-                &command,
-                path.as_deref(),
-                input.unwrap_or(Value::Null),
-                confirmed,
-                &ticket,
-            )?)?
-        }
+        } => serde_json::to_value(manifest.invoke_registered(
+            &command,
+            path.as_deref(),
+            input.unwrap_or(Value::Null),
+            confirmed,
+            &ticket,
+        )?)?,
         Call::PluginCancel { ticket } => {
             crate::plugin::cancel(&ticket);
             json!(true)

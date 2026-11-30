@@ -1071,7 +1071,10 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard try await waitFor({ model.pluginCommands.contains { $0.identity == "setup-echo.run" } }) else {
             throw KajoError("The open macOS app did not discover a new registration.")
         }
-        let output = try Plugins.run("setup-echo", "run", path: nil, input: .null, confirmed: false,
+        guard let registered = model.pluginManifests.first(where: { $0.id == "setup-echo" }) else {
+            throw KajoError("The refreshed Plugins picker lost the command registration.")
+        }
+        let output = try Plugins.run(registered, "run", path: nil, input: .null, confirmed: false,
                                      ticket: UUID().uuidString)
         guard output.text == "literal $HOME\n" else {
             throw KajoError("The newly registered command did not preserve its literal argument.")

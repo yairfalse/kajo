@@ -241,7 +241,7 @@ impl Pane {
         glib::spawn_future_local(async move {
             let job = ticket.clone();
             let result = gio::spawn_blocking(move || {
-                let content = provider.invoke(
+                let content = provider.invoke_registered(
                     &command.id,
                     worktree.as_deref(),
                     input.clone(),

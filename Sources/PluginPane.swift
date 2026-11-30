@@ -347,7 +347,7 @@ extension Workshop {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let result = Result {
                 let root = try path.map { try Workspace.resolveWorktree(URL(fileURLWithPath: $0)) }
-                let reply = try Plugins.run(provider.id, command.id, path: root, input: input, confirmed: command.confirm, ticket: ticket)
+                let reply = try Plugins.run(provider, command.id, path: root, input: input, confirmed: command.confirm, ticket: ticket)
                 let restore = mode == .updated ? original : nil
                 return PluginPage(provider: provider, command: restore?.command ?? command,
                                   worktree: root, input: restore?.input ?? input, reply: reply)

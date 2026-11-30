@@ -22,7 +22,7 @@ const BUNDLED_GIT: &str = "kajo.git";
 const CONFIG_LIMIT: usize = 64 * 1024;
 const PLUGIN_LIMIT: usize = 32;
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct PluginCommand {
     pub id: String,
@@ -63,7 +63,7 @@ impl Context {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Manifest {
     pub version: u32,
@@ -77,7 +77,7 @@ pub struct Manifest {
     pub commands: Vec<PluginCommand>,
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum OutputFormat {
     #[default]
@@ -408,6 +408,29 @@ impl Manifest {
             return Err(Error::new("Invalid plugin manifest."));
         }
         Ok(())
+    }
+
+    pub fn invoke_registered(
+        &self,
+        operation: &str,
+        worktree: Option<&str>,
+        input: Value,
+        confirmed: bool,
+        ticket: &str,
+    ) -> Result<View> {
+        let current = load_current()?
+            .into_iter()
+            .find(|manifest| manifest.id == self.id)
+            .ok_or_else(|| {
+                Error::new("Plugin is no longer registered. Reopen Plugins to refresh.")
+            })?;
+        // The captured registration supplied the context and any confirmation shown to the user.
+        if &current != self {
+            return Err(Error::new(
+                "Plugin registration changed. Reopen Plugins before running it.",
+            ));
+        }
+        current.invoke(operation, worktree, input, confirmed, ticket)
     }
 
     pub fn invoke(
