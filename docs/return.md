@@ -66,12 +66,16 @@ It does not record keystrokes, shell commands, arbitrary output, environment
 variables, process IDs, or routing tokens as observation metadata. It uses
 separate, noncredential references to link publications and attention to live
 panes. Anything you explicitly publish may be retained, so do not publish
-secrets. Kajo keeps up to 96 entries per workspace and up
-to 16 small inspector snapshots (8 KiB each) per workspace, within a
-2 MiB total store. It removes earlier publications, exits and dismissed requests
-before refusing new entries; it does not silently discard human notes
-or outstanding requests. Large or older publications may have a title
-without retained evidence. Use **Clear Return History** to remove the
+secrets. Kajo keeps up to 96 entries and up to 16 small inspector
+snapshots (8 KiB each) per workspace, in one 2 MiB store shared by all
+workspaces. When a workspace reaches 96 entries, Kajo removes that
+workspace's oldest publications, observed exits and dismissed requests
+to make room. When the shared store is full, it removes the oldest of
+those across all workspaces, with their saved results. Either way, Return
+says that the affected workspace's history was trimmed. Kajo never removes
+your notes, outstanding attention requests or checkpoints to make room; it
+refuses a new entry only when they alone fill the space. Large or older
+publications may have a title without retained evidence. Use **Clear Return History** to remove the
 workspace's retained data without touching its files or terminals.
 
 Kajo's socket accepts same-user clients and checks live pane hints to

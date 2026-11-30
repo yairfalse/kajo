@@ -246,6 +246,234 @@ fn context_edits_notes_without_rewriting_tool_records_or_corrupt_storage() {
     assert_eq!(fs::read(path).unwrap(), b"{bad json");
 }
 
+/// A hand-built `context.json`, so a test can start at the store's size limit.
+#[derive(Default)]
+struct ContextStore {
+    through: u64,
+    areas: std::collections::BTreeMap<
+        String,
+        (
+            Vec<serde_json::Value>,
+            serde_json::Map<String, serde_json::Value>,
+        ),
+    >,
+}
+
+impl ContextStore {
+    fn add(&mut self, workspace: &str, kind: &str, text: &str, evidence: Option<&str>) -> u64 {
+        self.through += 1;
+        let (records, saved) = self.areas.entry(workspace.into()).or_default();
+        records.push(serde_json::json!({
+            "id": self.through,
+            "timestamp": 1_700_000_000 + self.through,
+            "kind": kind,
+            "text": text,
+            "outstanding": kind == "attention",
+            "has_evidence": evidence.is_some(),
+        }));
+        if let Some(text) = evidence {
+            saved.insert(
+                self.through.to_string(),
+                serde_json::json!({"title": "Saved", "text": text, "tree": null}),
+            );
+        }
+        self.through
+    }
+
+    fn bytes(&self) -> Vec<u8> {
+        let areas: serde_json::Map<_, _> = self
+            .areas
+            .iter()
+            .map(|(root, (records, evidence))| {
+                (
+                    root.clone(),
+                    serde_json::json!({
+                        "checkpoint": null,
+                        "records": records,
+                        "evidence": evidence,
+                        "history_trimmed": false,
+                    }),
+                )
+            })
+            .collect();
+        serde_json::to_vec(&serde_json::json!({
+            "version": 1,
+            "through": self.through,
+            "areas": areas,
+        }))
+        .unwrap()
+    }
+
+    /// Add `make` entries while the store stays this far below its limit.
+    fn fill(&mut self, headroom: usize, mut make: impl FnMut(&mut Self, usize)) {
+        let limit = crate::context::STORE_LIMIT - headroom;
+        let (mut round, mut batch) = (0, 1);
+        loop {
+            // Add in shrinking batches; serializing after every entry is slow.
+            let before = (self.through, self.areas.clone());
+            let start = self.bytes().len();
+            for _ in 0..batch {
+                make(self, round);
+                round += 1;
+            }
+            let size = self.bytes().len();
+            if size >= limit {
+                (self.through, self.areas) = before;
+                round -= batch;
+                if batch == 1 {
+                    return;
+                }
+                batch = 1;
+                continue;
+            }
+            let each = (size - start).div_ceil(batch).max(1);
+            batch = ((limit - size) / each / 2).max(1);
+        }
+    }
+}
+
+#[test]
+fn full_return_store_evicts_the_oldest_tool_publications_across_workspaces() {
+    use crate::context::{self, Action, NoteKind, RecordKind};
+    let fixture = Fixture::new();
+    let workspaces: Vec<String> = (0..20).map(|index| format!("/old-{index:02}")).collect();
+    let mut store = ContextStore::default();
+    // Human notes and requests are older than every publication.
+    for workspace in &workspaces {
+        store.add(workspace, "note", "Keep this human note", None);
+        store.add(workspace, "attention", "Still waiting for review", None);
+    }
+    // Reverse order puts the oldest publication in the last workspace.
+    let evidence = "e".repeat(7000);
+    store.fill(2048, |store, round| {
+        let workspace = &workspaces[workspaces.len() - 1 - round % workspaces.len()];
+        store.add(workspace, "publication", "Old result", Some(&evidence));
+    });
+    let before = store.bytes();
+    assert!(before.len() + 8 * 1024 > context::STORE_LIMIT);
+    fs::write(fixture.0.join("context.json"), &before).unwrap();
+    let publications = |workspace: &str| {
+        context::snapshot(&fixture.0, workspace)
+            .unwrap()
+            .records
+            .into_iter()
+            .filter(|record| record.kind == RecordKind::Publication)
+            .map(|record| record.id)
+            .collect::<Vec<_>>()
+    };
+    let old: Vec<u64> = {
+        let mut ids: Vec<u64> = workspaces
+            .iter()
+            .flat_map(|root| publications(root))
+            .collect();
+        ids.sort_unstable();
+        ids
+    };
+
+    let view = crate::ViewData {
+        title: "New result".into(),
+        text: "n".repeat(7900),
+        tree: None,
+    };
+    context::record_publication(&fixture.0, "/new", &view, None).unwrap();
+    let new = context::snapshot(&fixture.0, "/new").unwrap().records[0].id;
+    assert_eq!(
+        context::evidence(&fixture.0, "/new", new).unwrap().text,
+        view.text
+    );
+    let kept: std::collections::BTreeSet<u64> = workspaces
+        .iter()
+        .flat_map(|root| publications(root))
+        .collect();
+    let evicted: Vec<u64> = old
+        .iter()
+        .copied()
+        .filter(|id| !kept.contains(id))
+        .collect();
+    assert!(!evicted.is_empty() && evicted.len() <= 2, "{evicted:?}");
+    assert_eq!(evicted, old[..evicted.len()], "Evicted newer results first");
+    let first = workspaces.last().unwrap();
+    assert!(context::evidence(&fixture.0, first, evicted[0]).is_err());
+    assert!(
+        context::snapshot(&fixture.0, first)
+            .unwrap()
+            .history_trimmed
+    );
+    assert!(
+        !context::snapshot(&fixture.0, &workspaces[0])
+            .unwrap()
+            .history_trimmed
+    );
+    for workspace in &workspaces {
+        let records = context::snapshot(&fixture.0, workspace).unwrap().records;
+        assert!(records.iter().any(|record| record.kind == RecordKind::Note));
+        assert!(records
+            .iter()
+            .any(|record| record.kind == RecordKind::Attention && record.outstanding));
+    }
+    assert!(
+        fs::metadata(fixture.0.join("context.json")).unwrap().len() <= context::STORE_LIMIT as u64
+    );
+
+    // A human note is saved by evicting tool output, not refused.
+    let note = "q".repeat(1000);
+    context::change(
+        &fixture.0,
+        "/new",
+        Action::SaveNote {
+            id: None,
+            kind: NoteKind::Question,
+            text: note.clone(),
+        },
+    )
+    .unwrap();
+    assert!(context::snapshot(&fixture.0, "/new")
+        .unwrap()
+        .records
+        .iter()
+        .any(|record| record.text == note));
+}
+
+#[test]
+fn full_return_store_refuses_only_when_notes_and_outstanding_attention_fill_it() {
+    use crate::context::{self, Action, NoteKind};
+    let fixture = Fixture::new();
+    let mut store = ContextStore::default();
+    let note = "h".repeat(1000);
+    store.fill(1024, |store, round| {
+        let workspace = format!("/notes-{:02}", round / 90);
+        if round % 10 == 0 {
+            store.add(&workspace, "attention", "Waiting for a person", None);
+        } else {
+            store.add(&workspace, "note", &note, None);
+        }
+    });
+    let path = fixture.0.join("context.json");
+    let before = store.bytes();
+    fs::write(&path, &before).unwrap();
+    let view = crate::ViewData {
+        title: "Result".into(),
+        text: "r".repeat(4000),
+        tree: None,
+    };
+    // The only evictable entry would be the one being saved.
+    let error = context::record_publication(&fixture.0, "/new", &view, None)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("notes and outstanding attention"), "{error}");
+    assert!(context::change(
+        &fixture.0,
+        "/new",
+        Action::SaveNote {
+            id: None,
+            kind: NoteKind::Note,
+            text: note.clone(),
+        },
+    )
+    .is_err());
+    assert_eq!(fs::read(&path).unwrap(), before);
+}
+
 #[test]
 fn context_compares_git_commits_without_claiming_continuous_observation() {
     use crate::context;

@@ -13,7 +13,7 @@ use std::{
 };
 
 const VERSION: u32 = 1;
-const STORE_LIMIT: usize = 2 * 1024 * 1024;
+pub(crate) const STORE_LIMIT: usize = 2 * 1024 * 1024;
 const RECORD_LIMIT: usize = 96;
 const EVIDENCE_LIMIT: usize = 8 * 1024;
 const EVIDENCE_COUNT: usize = 16;
@@ -186,13 +186,9 @@ fn update(data: &Path, edit: impl FnOnce(&mut Store) -> Result<()>) -> Result<()
     }
     lock.lock()?;
     let mut store = load(data)?;
+    let existing = store.through;
     edit(&mut store)?;
-    let bytes = serde_json::to_vec(&store)?;
-    if bytes.len() >= STORE_LIMIT {
-        return Err(Error::new(
-            "Context storage is full. Clear an old workspace's context.",
-        ));
-    }
+    let bytes = store.fit(existing)?;
     core::save_atomic(&store_path(data), |output| {
         output.write_all(&bytes)?;
         output.write_all(b"\n")?;
@@ -276,6 +272,69 @@ impl Store {
             .ok_or_else(|| Error::new("Context ID limit reached."))?;
         Ok(self.through)
     }
+
+    /// Serialize under `STORE_LIMIT`, first removing the oldest tool output
+    /// across all workspaces. Entries newer than `existing` are being saved
+    /// now and are never removed to make room for themselves.
+    fn fit(&mut self, existing: u64) -> Result<Vec<u8>> {
+        loop {
+            let bytes = serde_json::to_vec(self)?;
+            if bytes.len() < STORE_LIMIT {
+                return Ok(bytes);
+            }
+            // Removal sizes are estimates; the next pass measures again.
+            let mut excess = bytes.len() + 1 - STORE_LIMIT;
+            while excess > 0 {
+                let freed = self.evict_oldest(existing)?.ok_or_else(|| {
+                    Error::new(
+                        "Return storage is full of notes and outstanding attention requests. \
+                         Remove notes, dismiss requests or clear an old workspace's Return history.",
+                    )
+                })?;
+                excess = excess.saturating_sub(freed);
+            }
+        }
+    }
+
+    /// Remove the oldest publication, observed exit or dismissed request in
+    /// any workspace, with its evidence. Returns the bytes it held.
+    fn evict_oldest(&mut self, existing: u64) -> Result<Option<usize>> {
+        // Records are appended in ID order, so each area's first match is its oldest.
+        let oldest = self
+            .areas
+            .iter()
+            .filter_map(|(root, area)| {
+                let index = area
+                    .records
+                    .iter()
+                    .position(|item| item.id <= existing && item.evictable())?;
+                Some((area.records[index].id, root, index))
+            })
+            .min()
+            .map(|(_, root, index)| (root.clone(), index));
+        let Some((root, index)) = oldest else {
+            return Ok(None);
+        };
+        let area = self.areas.get_mut(&root).expect("the area was just found");
+        let record = area.records.remove(index);
+        let mut freed = serde_json::to_vec(&record)?.len() + 1;
+        if let Some(evidence) = area.evidence.remove(&record.id) {
+            freed += evidence.get().len() + record.id.to_string().len() + 4;
+        }
+        area.history_trimmed = true;
+        Ok(Some(freed))
+    }
+}
+
+impl Record {
+    /// Tool output and settled requests; never a person's notes or a request
+    /// still waiting for them.
+    fn evictable(&self) -> bool {
+        matches!(
+            self.kind,
+            RecordKind::Publication | RecordKind::TerminalExit
+        ) || (self.kind == RecordKind::Attention && !self.outstanding)
+    }
 }
 
 impl Area {
@@ -284,12 +343,7 @@ impl Area {
             let index = self
                 .records
                 .iter()
-                .position(|item| {
-                    matches!(
-                        item.kind,
-                        RecordKind::Publication | RecordKind::TerminalExit
-                    ) || (item.kind == RecordKind::Attention && !item.outstanding)
-                })
+                .position(Record::evictable)
                 .ok_or_else(|| {
                     Error::new(
                         "This workspace's context is full. Remove a note or dismiss a request.",
