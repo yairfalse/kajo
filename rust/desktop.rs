@@ -7,6 +7,8 @@ fn main() {
 #[cfg(target_os = "linux")]
 mod palette;
 #[cfg(target_os = "linux")]
+mod plugin_setup;
+#[cfg(target_os = "linux")]
 mod plugin_ui;
 #[cfg(target_os = "linux")]
 mod terminal;
@@ -16,6 +18,7 @@ mod terminal_find;
 #[cfg(target_os = "linux")]
 mod linux {
     use super::palette;
+    use super::plugin_setup;
     use super::plugin_ui;
     use super::terminal::Deck;
     use super::terminal_find::FindBar;
@@ -1508,6 +1511,124 @@ mod linux {
             }
         });
         window.add_controller(keys);
+        let refresh = {
+            let (plugins_button, graph_button) = (controls[1].clone(), controls[2].clone());
+            let (app, window, repo, deck, status) = (
+                app.downgrade(),
+                window.downgrade(),
+                repo.clone(),
+                deck.clone(),
+                status.clone(),
+            );
+            let (entries, bindings, defaults) =
+                (entries.clone(), bindings.clone(), defaults.clone());
+            move |after: Box<dyn FnOnce()>| {
+                let (app, window, repo, deck, status) = (
+                    app.clone(),
+                    window.clone(),
+                    repo.clone(),
+                    deck.clone(),
+                    status.clone(),
+                );
+                let (plugins_button, graph_button) = (plugins_button.clone(), graph_button.clone());
+                let (entries, bindings, defaults) =
+                    (entries.clone(), bindings.clone(), defaults.clone());
+                glib::spawn_future_local(async move {
+                    let result = gio::spawn_blocking(|| {
+                        (
+                            plugin::load_current(),
+                            Locations::resolve()
+                                .and_then(|paths| plugin::load_bindings(&paths.data)),
+                        )
+                    })
+                    .await;
+                    let (Some(app), Some(window)) = (app.upgrade(), window.upgrade()) else {
+                        return;
+                    };
+                    let Ok((providers, saved)) = result else {
+                        status.set_text("Could not load plugins.");
+                        return;
+                    };
+                    entries
+                        .borrow_mut()
+                        .retain(|item| item.id.starts_with("builtin."));
+                    plugins_button.set_sensitive(true);
+                    graph_button.set_sensitive(false);
+                    match providers {
+                        Ok(providers) => {
+                            for provider in providers {
+                                for command in
+                                    provider.commands.iter().filter(|command| !command.hidden)
+                                {
+                                    let (id, key) = (provider.id.clone(), command.id.clone());
+                                    let title = command.label.clone();
+                                    let detail = format!(
+                                        "{} · {}{}",
+                                        provider.label,
+                                        command.context.description(),
+                                        if command.confirm {
+                                            " · Asks before running"
+                                        } else {
+                                            ""
+                                        }
+                                    );
+                                    let (provider, command, window, repo, deck, status) = (
+                                        provider.clone(),
+                                        command.clone(),
+                                        window.downgrade(),
+                                        repo.clone(),
+                                        deck.clone(),
+                                        status.clone(),
+                                    );
+                                    entries.borrow_mut().push(
+                                        palette::Entry::new(&title, &detail, move || {
+                                            if let Some(window) = window.upgrade() {
+                                                open_plugin(
+                                                    window,
+                                                    provider.clone(),
+                                                    command.clone(),
+                                                    repo.clone(),
+                                                    deck.clone(),
+                                                    status.clone(),
+                                                );
+                                            }
+                                        })
+                                        .plugin(&id, &key),
+                                    );
+                                }
+                            }
+                            plugins_button.set_tooltip_text(Some("Browse and run plugin commands"));
+                            graph_button
+                                .set_tooltip_text(Some("Show commit history and branch lanes"));
+                            graph_button.set_sensitive(
+                                entries
+                                    .borrow()
+                                    .iter()
+                                    .any(|entry| entry.id == "kajo.git.history"),
+                            );
+                        }
+                        Err(error) => {
+                            let message = format!("Plugins: {}", safe(&error.to_string()));
+                            plugins_button.set_tooltip_text(Some(&message));
+                            graph_button.set_tooltip_text(Some(&message));
+                            status.set_text(&message);
+                        }
+                    }
+                    match saved {
+                        Ok(saved) => {
+                            apply_shortcuts(&app, &defaults, &entries.borrow(), &saved);
+                            bindings.replace(saved);
+                        }
+                        Err(error) => {
+                            apply_shortcuts(&app, &defaults, &entries.borrow(), &bindings.borrow());
+                            status.set_text(&format!("Shortcuts: {}", safe(&error.to_string())));
+                        }
+                    }
+                    after();
+                });
+            }
+        };
+        refresh(Box::new(|| {}));
         let open_palette = {
             let (app, window, deck, status) = (
                 app.downgrade(),
@@ -1517,6 +1638,7 @@ mod linux {
             );
             let (entries, bindings, defaults) =
                 (entries.clone(), bindings.clone(), defaults.clone());
+            let plugin_button = controls[1].downgrade();
             move |plugins_only: bool| {
                 let (Some(window), Some(app)) = (window.upgrade(), app.upgrade()) else {
                     return;
@@ -1556,6 +1678,12 @@ mod linux {
                     window.clone(),
                 );
                 let cancel = deck.clone();
+                let (setup_window, setup_status, setup_deck, setup_button) = (
+                    window.clone(),
+                    status.clone(),
+                    deck.clone(),
+                    plugin_button.clone(),
+                );
                 palette::open(
                     &window,
                     commands,
@@ -1648,13 +1776,48 @@ mod linux {
                             deck.focus();
                         });
                     },
+                    move |mode| {
+                        let (window, status, deck, button) = (
+                            setup_window.clone(),
+                            setup_status.clone(),
+                            setup_deck.clone(),
+                            setup_button.clone(),
+                        );
+                        glib::spawn_future_local(async move {
+                            match plugin_setup::open(&window, mode).await {
+                                Ok(Some(message)) => {
+                                    status.set_text(&safe(&message));
+                                    if let Some(button) = button.upgrade() {
+                                        button.emit_clicked();
+                                        return;
+                                    }
+                                }
+                                Ok(None) => {}
+                                Err(error) => {
+                                    let dialog = gtk::MessageDialog::builder()
+                                        .transient_for(&window)
+                                        .modal(true)
+                                        .text("Could not configure plugin")
+                                        .secondary_text(safe(&error.to_string()))
+                                        .buttons(gtk::ButtonsType::Close)
+                                        .build();
+                                    dialog.run_future().await;
+                                    dialog.close();
+                                }
+                            }
+                            deck.focus();
+                        });
+                    },
                     move || cancel.focus(),
                 );
             }
         };
         let open_plugins = open_palette.clone();
         controls[0].connect_clicked(move |_| open_palette(false));
-        controls[1].connect_clicked(move |_| open_plugins(true));
+        controls[1].connect_clicked(move |_| {
+            let open = open_plugins.clone();
+            refresh(Box::new(move || open(true)));
+        });
         controls[2].connect_clicked({
             let (entries, status) = (entries.clone(), status.clone());
             move |_| {
@@ -1668,81 +1831,6 @@ mod linux {
                 } else {
                     status.set_text("Git Graph requires the bundled Git plugin.");
                 }
-            }
-        });
-        let (plugins_button, graph_button) = (controls[1].clone(), controls[2].clone());
-        let (app, window, repo, deck, status) = (
-            app.downgrade(),
-            window.downgrade(),
-            repo.clone(),
-            deck.clone(),
-            status.clone(),
-        );
-        glib::spawn_future_local(async move {
-            let result = gio::spawn_blocking(|| {
-                (
-                    plugin::load_current(),
-                    Locations::resolve().and_then(|paths| plugin::load_bindings(&paths.data)),
-                )
-            })
-            .await;
-            let (Some(app), Some(window)) = (app.upgrade(), window.upgrade()) else {
-                return;
-            };
-            let Ok((providers, saved)) = result else {
-                status.set_text("Could not load plugins.");
-                return;
-            };
-            match providers {
-                Ok(providers) => {
-                    for provider in providers {
-                        for command in provider.commands.iter().filter(|command| !command.hidden) {
-                            let (id, key) = (provider.id.clone(), command.id.clone());
-                            let title = command.label.clone();
-                            let detail = format!("{} · Plugin", provider.label);
-                            let (provider, command, window, repo, deck, status) = (
-                                provider.clone(),
-                                command.clone(),
-                                window.downgrade(),
-                                repo.clone(),
-                                deck.clone(),
-                                status.clone(),
-                            );
-                            entries.borrow_mut().push(
-                                palette::Entry::new(&title, &detail, move || {
-                                    if let Some(window) = window.upgrade() {
-                                        open_plugin(
-                                            window,
-                                            provider.clone(),
-                                            command.clone(),
-                                            repo.clone(),
-                                            deck.clone(),
-                                            status.clone(),
-                                        );
-                                    }
-                                })
-                                .plugin(&id, &key),
-                            );
-                        }
-                    }
-                    plugins_button.set_tooltip_text(Some("Browse and run plugin commands"));
-                    graph_button.set_tooltip_text(Some("Show commit history and branch lanes"));
-                    plugins_button.set_sensitive(true);
-                    graph_button.set_sensitive(true);
-                }
-                Err(error) => {
-                    let message = format!("Plugins: {}", safe(&error.to_string()));
-                    plugins_button.set_tooltip_text(Some(&message));
-                    graph_button.set_tooltip_text(Some(&message));
-                    status.set_text(&message);
-                }
-            }
-            match saved {
-                Ok(saved) => {
-                    apply_shortcuts(&app, &defaults, &entries.borrow(), &saved);
-                    bindings.replace(saved);
-                }
-                Err(error) => status.set_text(&format!("Shortcuts: {}", safe(&error.to_string()))),
             }
         });
     }

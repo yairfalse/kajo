@@ -331,11 +331,76 @@ fn real_keyboard_pty_vim_resize_and_worktree_switch() {
             .next()
             .map(str::to_owned)
     };
+    let cli = |args: &[&str]| {
+        let result = Command::new(env!("CARGO_BIN_EXE_kajo"))
+            .env("KAJO_DATA_DIR", &data)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+    };
+    keys(&["mousemove", "--window", &window, "42", "23", "click", "1"]);
+    let setup_picker = wait_for("open Plugins to add a command", || {
+        visible_window("^Kajo Plugins$")
+    });
+    keys(&[
+        "mousemove",
+        "--window",
+        &setup_picker,
+        "72",
+        "25",
+        "click",
+        "1",
+    ]);
+    let add_command = wait_for("open the Add Command form", || {
+        visible_window("^Add Command$")
+    });
+    keys(&["windowfocus", "--sync", &add_command]);
+    keys(&["type", "--clearmodifiers", "Setup Echo"]);
+    keys(&["key", "Tab"]);
+    keys(&["type", "--clearmodifiers", "/bin/echo"]);
+    keys(&["key", "Return"]);
+    wait_for("register the plugin from its native form", || {
+        kajo::plugin::registered_plugins(&data)
+            .ok()?
+            .iter()
+            .any(|manifest| manifest.id == "setup-echo")
+            .then_some(())
+    });
+    wait_for("close the Add Command form", || {
+        visible_window("^Add Command$").is_none().then_some(())
+    });
+    let setup_picker = wait_for("return to Plugins after native registration", || {
+        visible_window("^Kajo Plugins$")
+    });
+    keys(&["windowfocus", "--sync", &setup_picker]);
+    keys(&["type", "--clearmodifiers", "Setup Echo"]);
+    keys(&["key", "Return"]);
+    wait_for(
+        "run a newly registered command without restarting Kajo",
+        || visible_window("^Kajo Workbench — Setup Echo$"),
+    );
+    keys(&["key", "Escape"]);
+    wait_for("close the setup fixture command", || {
+        visible_window("^Kajo Workbench").is_none().then_some(())
+    });
+    cli(&["plugin", "remove", "setup-echo"]);
+    keys(&["windowfocus", "--sync", &window]);
     keys(&["mousemove", "--window", &window, "42", "23", "click", "1"]);
     let workbench_palette = wait_for("plugins button opened its palette", || {
         visible_window("^Kajo Plugins$")
     });
     keys(&["windowfocus", "--sync", &workbench_palette]);
+    keys(&["type", "--clearmodifiers", "Setup Echo"]);
+    keys(&["key", "Return"]);
+    assert!(
+        visible_window("^Kajo Plugins$").is_some(),
+        "removed plugin remained runnable"
+    );
+    keys(&["key", "ctrl+a", "BackSpace"]);
+    println!(
+        "PASS registered a command from Plugins and picked up CLI removal without restarting Kajo"
+    );
     keys(&["type", "--clearmodifiers", "New Shell"]);
     keys(&["key", "Return"]);
     assert!(

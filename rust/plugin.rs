@@ -19,8 +19,10 @@ pub const VERSION: u32 = 1;
 pub const INPUT_LIMIT: usize = 32 * 1024;
 const REPLY_LIMIT: usize = 1024 * 1024;
 const BUNDLED_GIT: &str = "kajo.git";
+const CONFIG_LIMIT: usize = 64 * 1024;
+const PLUGIN_LIMIT: usize = 32;
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct PluginCommand {
     pub id: String,
@@ -44,6 +46,15 @@ pub enum Context {
 }
 
 impl Context {
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::None => "No selected input or worktree",
+            Self::Worktree => "Active worktree",
+            Self::Selection => "Terminal selection",
+            Self::WorktreeSelection => "Worktree and selection",
+        }
+    }
+
     pub fn needs_worktree(self) -> bool {
         matches!(self, Self::Worktree | Self::WorktreeSelection)
     }
@@ -52,7 +63,7 @@ impl Context {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Manifest {
     pub version: u32,
@@ -66,7 +77,7 @@ pub struct Manifest {
     pub commands: Vec<PluginCommand>,
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum OutputFormat {
     #[default]
@@ -162,8 +173,9 @@ fn load_config(directory: &Path) -> Result<Config> {
     let config: Config = match File::open(path) {
         Ok(file) => {
             let mut bytes = Vec::new();
-            file.take(65537).read_to_end(&mut bytes)?;
-            if bytes.len() > 65536 {
+            file.take((CONFIG_LIMIT + 1) as u64)
+                .read_to_end(&mut bytes)?;
+            if bytes.len() > CONFIG_LIMIT {
                 return Err(Error::new("Plugin configuration is too large."));
             }
             serde_json::from_slice(&bytes)?
@@ -174,7 +186,7 @@ fn load_config(directory: &Path) -> Result<Config> {
         },
         Err(error) => return Err(error.into()),
     };
-    if config.version != VERSION || config.plugins.len() > 32 {
+    if config.version != VERSION || config.plugins.len() > PLUGIN_LIMIT {
         return Err(Error::new("Unsupported plugin configuration."));
     }
     let mut seen = HashSet::from([BUNDLED_GIT.to_string()]);
@@ -199,24 +211,21 @@ pub fn add_text_plugin(
     context: Context,
     confirm: bool,
 ) -> Result<()> {
-    let _lock = lock_config(directory)?;
-    let mut config = load_config(directory)?;
-    if config.plugins.len() >= 32
-        || id == BUNDLED_GIT
-        || id == "builtin"
-        || id.starts_with("builtin.")
-        || config.plugins.iter().any(|plugin| plugin.id == id)
-    {
-        return Err(Error::new(
-            "Plugin ID is reserved or already registered, or there are too many plugins.",
-        ));
-    }
-    if !fs::metadata(&executable)
-        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
-    {
-        return Err(Error::new("Choose an installed executable file."));
-    }
-    let manifest = Manifest {
+    register(
+        directory,
+        text_manifest(id, label, executable, arguments, context, confirm),
+    )
+}
+
+pub fn text_manifest(
+    id: &str,
+    label: &str,
+    executable: PathBuf,
+    arguments: Vec<String>,
+    context: Context,
+    confirm: bool,
+) -> Manifest {
+    Manifest {
         version: VERSION,
         id: id.into(),
         label: label.into(),
@@ -230,10 +239,59 @@ pub fn add_text_plugin(
             hidden: false,
             confirm,
         }],
-    };
-    manifest.validate()?;
+    }
+}
+
+pub fn suggested_id(label: &str) -> String {
+    let mut id = label
+        .to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join("-");
+    id.truncate(80);
+    if id.is_empty() || id == "builtin" {
+        "local-command".into()
+    } else {
+        id
+    }
+}
+
+pub fn read_manifest(path: &Path) -> Result<Manifest> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(Error::new("Choose a regular JSON manifest file."));
+    }
+    let mut bytes = Vec::new();
+    file.take((CONFIG_LIMIT + 1) as u64)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > CONFIG_LIMIT {
+        return Err(Error::new("Plugin manifest exceeds 64 KiB."));
+    }
+    let manifest: Manifest = serde_json::from_slice(&bytes)?;
+    manifest.validate_registration()?;
+    Ok(manifest)
+}
+
+pub fn register(directory: &Path, manifest: Manifest) -> Result<()> {
+    manifest.validate_registration()?;
+    let _lock = lock_config(directory)?;
+    let mut config = load_config(directory)?;
+    if config.plugins.iter().any(|plugin| plugin.id == manifest.id) {
+        return Err(Error::new(
+            "That plugin ID is already registered. Remove it before replacing it.",
+        ));
+    }
+    if config.plugins.len() >= PLUGIN_LIMIT {
+        return Err(Error::new(
+            "Kajo supports up to 32 user plugins. Remove one before adding another.",
+        ));
+    }
     config.plugins.push(manifest);
-    if serde_json::to_vec_pretty(&config)?.len() >= 65536 {
+    if serde_json::to_vec_pretty(&config)?.len() >= CONFIG_LIMIT {
         return Err(Error::new("Plugin configuration is too large."));
     }
     crate::core::save_json(&directory.join("plugins.json"), &config)
@@ -264,6 +322,62 @@ fn lock_config(directory: &Path) -> Result<File> {
 }
 
 impl Manifest {
+    fn validate_registration(&self) -> Result<()> {
+        if self.id == BUNDLED_GIT || self.id == "builtin" || self.id.starts_with("builtin.") {
+            return Err(Error::new("That plugin ID is reserved by Kajo."));
+        }
+        if !identifier(&self.id) {
+            return Err(Error::new(
+                "Use a plugin ID of 1–80 lowercase ASCII letters, digits, dots or hyphens.",
+            ));
+        }
+        if !label(&self.label) {
+            return Err(Error::new(
+                "Use a nonempty plugin name of up to 160 bytes without control characters.",
+            ));
+        }
+        if !self.executable.is_absolute() {
+            return Err(Error::new("Use an absolute path to the plugin executable."));
+        }
+        self.validate()?;
+        if !fs::metadata(&self.executable)
+            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        {
+            return Err(Error::new("Choose an installed executable file."));
+        }
+        Ok(())
+    }
+
+    pub fn registration_summary(&self) -> String {
+        let mut summary = format!(
+            "{} ({})\nExecutable: {:?}",
+            self.label, self.id, self.executable
+        );
+        if !self.arguments.is_empty() {
+            summary.push_str(&format!("\nArguments: {:?}", self.arguments));
+        }
+        for command in &self.commands {
+            let context = command.context.description();
+            summary.push_str(&format!(
+                "\n• {}: {}{}{}",
+                command.label,
+                context,
+                if command.hidden {
+                    " · Hidden action"
+                } else {
+                    ""
+                },
+                if command.confirm {
+                    " · Confirms before running"
+                } else {
+                    ""
+                }
+            ));
+        }
+        summary.push_str("\n\nWhen run, this executable has your user permissions.");
+        summary
+    }
+
     pub fn command(&self, id: &str) -> Result<&PluginCommand> {
         self.commands
             .iter()
@@ -294,6 +408,29 @@ impl Manifest {
             return Err(Error::new("Invalid plugin manifest."));
         }
         Ok(())
+    }
+
+    pub fn invoke_registered(
+        &self,
+        operation: &str,
+        worktree: Option<&str>,
+        input: Value,
+        confirmed: bool,
+        ticket: &str,
+    ) -> Result<View> {
+        let current = load_current()?
+            .into_iter()
+            .find(|manifest| manifest.id == self.id)
+            .ok_or_else(|| {
+                Error::new("Plugin is no longer registered. Reopen Plugins to refresh.")
+            })?;
+        // The captured registration supplied the context and any confirmation shown to the user.
+        if &current != self {
+            return Err(Error::new(
+                "Plugin registration changed. Reopen Plugins before running it.",
+            ));
+        }
+        current.invoke(operation, worktree, input, confirmed, ticket)
     }
 
     pub fn invoke(

@@ -367,6 +367,46 @@ fn cli_registers_ordinary_commands_without_a_json_adapter() {
 }
 
 #[test]
+fn manifest_import_previews_without_running_or_overwriting() {
+    let repo = Repository::new();
+    let data = repo.0.join("data");
+    let path = repo.0.join("provider.json");
+    let marker = repo.0.join("ran");
+    let manifest = json!({
+        "version": 1, "id": "example.preview", "label": "Example preview",
+        "executable": "/usr/bin/touch", "arguments": [marker], "output": "text",
+        "commands": [{"id": "show", "label": "Show preview", "context": "selection", "confirm": true}]
+    });
+    fs::write(&path, manifest.to_string()).unwrap();
+    let import = |apply: bool| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_kajo"));
+        command
+            .env("KAJO_DATA_DIR", &data)
+            .args(["plugin", "import"])
+            .arg(&path);
+        if apply {
+            command.arg("--apply");
+        }
+        command.output().unwrap()
+    };
+    let preview = import(false);
+    assert!(preview.status.success(), "{preview:?}");
+    let summary = String::from_utf8(preview.stdout).unwrap();
+    assert!(summary.contains("Show preview") && summary.contains("Terminal selection"));
+    let config = data.join("plugins.json");
+    assert!(!config.exists() && !marker.exists());
+    assert!(import(true).status.success());
+    let original = fs::read(&config).unwrap();
+    assert!(!marker.exists());
+    assert!(!import(true).status.success());
+    let mut invalid = manifest;
+    invalid["executable"] = json!("/no/such/executable");
+    fs::write(&path, invalid.to_string()).unwrap();
+    assert!(!import(false).status.success());
+    assert_eq!(fs::read(&config).unwrap(), original);
+}
+
+#[test]
 fn public_plugin_keeps_index_worktree_and_commit_views_distinct() {
     let repo = Repository::new();
     let path = ":(glob)*.txt";

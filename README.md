@@ -91,10 +91,17 @@ kajo plugin add short-status "Short Git Status" --worktree -- /usr/bin/git statu
 kajo plugin list
 ```
 
-Restart Kajo, open a worktree tab, then click **Plugins** and choose
-**Short Git Status**. The command runs in that worktree and returns text. Use
-`kajo plugin remove short-status` and restart to remove it. `kajo plugin list`
-shows your plugins; Git is already bundled and does not appear in the list.
+Click **Plugins → Add Command…** to give a local executable a name and choose
+whether it receives the active worktree or selected text. For a first command,
+choose `/usr/bin/git`, enter `status` and `--short` on separate argument lines,
+and select **Active worktree**. Adding it does not run it.
+
+Use **Import Manifest…** to review and register a structured plugin, or
+**Manage Plugins…** to remove a registration without deleting its executable.
+For the CLI example above, reopen **Plugins** from a worktree tab and choose
+**Short Git Status**. No restart is needed. The command runs in that worktree
+and returns text. Use `kajo plugin remove short-status` to remove it.
+`kajo plugin list` shows your plugins; bundled Git does not appear in the list.
 
 For a richer tool, use the same [JSON plugin contract](docs/git-plugin.md#public-plugin-contract)
 as the bundled Git provider. A separate process can return a native table,

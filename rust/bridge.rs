@@ -65,8 +65,25 @@ enum Call {
         request: Request,
     },
     Plugins,
-    PluginInvoke {
+    PluginPreview {
+        path: String,
+    },
+    PluginRegister {
+        manifest: crate::plugin::Manifest,
+    },
+    PluginAdd {
         provider: String,
+        name: String,
+        executable: String,
+        arguments: Vec<String>,
+        plugin_context: crate::plugin::Context,
+        confirmed: bool,
+    },
+    PluginRemove {
+        provider: String,
+    },
+    PluginInvoke {
+        manifest: crate::plugin::Manifest,
         command: String,
         path: Option<String>,
         input: Option<Value>,
@@ -130,26 +147,56 @@ fn dispatch(call: Call) -> Result<Value> {
         Call::AttentionToken => json!(issue_attention_token()?),
         Call::AttentionSignal { request } => serde_json::to_value(AttentionSignal::read(request)?)?,
         Call::Plugins => serde_json::to_value(crate::plugin::load_current()?)?,
-        Call::PluginInvoke {
+        Call::PluginPreview { path } => {
+            let manifest = crate::plugin::read_manifest(Path::new(&path))?;
+            json!({ "summary": manifest.registration_summary(), "manifest": manifest })
+        }
+        Call::PluginRegister { manifest } => {
+            crate::plugin::register(&crate::Locations::resolve()?.data, manifest)?;
+            json!(true)
+        }
+        Call::PluginAdd {
             provider,
+            name,
+            executable,
+            arguments,
+            plugin_context,
+            confirmed,
+        } => {
+            let id = if provider.is_empty() {
+                crate::plugin::suggested_id(&name)
+            } else {
+                provider
+            };
+            crate::plugin::add_text_plugin(
+                &crate::Locations::resolve()?.data,
+                &id,
+                &name,
+                executable.into(),
+                arguments,
+                plugin_context,
+                confirmed,
+            )?;
+            json!(true)
+        }
+        Call::PluginRemove { provider } => {
+            crate::plugin::remove_plugin(&crate::Locations::resolve()?.data, &provider)?;
+            json!(true)
+        }
+        Call::PluginInvoke {
+            manifest,
             command,
             path,
             input,
             confirmed,
             ticket,
-        } => {
-            let manifest = crate::plugin::load_current()?
-                .into_iter()
-                .find(|manifest| manifest.id == provider)
-                .ok_or_else(|| Error::new("Plugin is no longer enabled."))?;
-            serde_json::to_value(manifest.invoke(
-                &command,
-                path.as_deref(),
-                input.unwrap_or(Value::Null),
-                confirmed,
-                &ticket,
-            )?)?
-        }
+        } => serde_json::to_value(manifest.invoke_registered(
+            &command,
+            path.as_deref(),
+            input.unwrap_or(Value::Null),
+            confirmed,
+            &ticket,
+        )?)?,
         Call::PluginCancel { ticket } => {
             crate::plugin::cancel(&ticket);
             json!(true)

@@ -6,7 +6,7 @@ use std::{
     process::{Command, ExitCode},
 };
 
-const USAGE: &str = "Usage: kajo [open]  (open the desktop app)\n       kajo view json < file.json\n       kajo inspect commit HEX [DIRECTORY]\n       kajo inspect path PATH [DIRECTORY]\n       kajo plugin add ID LABEL [--worktree|--selection|--worktree-selection] [--confirm] -- EXECUTABLE [ARG ...]\n       kajo plugin list\n       kajo plugin remove ID\nRun the Kajo desktop app before publishing. Inspection is local and read-only.";
+const USAGE: &str = "Usage: kajo [open]  (open the desktop app)\n       kajo view json < file.json\n       kajo inspect commit HEX [DIRECTORY]\n       kajo inspect path PATH [DIRECTORY]\n       kajo plugin add ID LABEL [--worktree|--selection|--worktree-selection] [--confirm] -- EXECUTABLE [ARG ...]\n       kajo plugin import MANIFEST [--apply]\n       kajo plugin list\n       kajo plugin remove ID\nRun the Kajo desktop app before publishing. Inspection is local and read-only.";
 
 #[cfg(target_os = "macos")]
 fn open_desktop() -> Result<()> {
@@ -151,6 +151,16 @@ fn publish(args: &[String]) -> Result<()> {
 fn manage_plugin(action: &str, args: &[String]) -> Result<()> {
     use kajo::plugin::{self, Context};
     match (action, args) {
+        ("import", [path, rest @ ..]) if rest.is_empty() || rest == ["--apply"] => {
+            let manifest = plugin::read_manifest(std::path::Path::new(path))?;
+            println!("{}", manifest.registration_summary());
+            if rest.is_empty() {
+                println!("Preview only. Repeat with --apply to register this plugin.");
+            } else {
+                plugin::register(&Locations::resolve()?.data, manifest)?;
+                println!("Registered. Open Plugins in Kajo to use it.");
+            }
+        }
         ("list", []) => {
             let plugins = plugin::registered_plugins(&Locations::resolve()?.data)?;
             if plugins.is_empty() {
@@ -162,7 +172,7 @@ fn manage_plugin(action: &str, args: &[String]) -> Result<()> {
         }
         ("remove", [id]) => {
             plugin::remove_plugin(&Locations::resolve()?.data, id)?;
-            println!("Removed {id}. Restart Kajo to update the palette.");
+            println!("Removed {id}. Open Plugins in Kajo to refresh the list.");
         }
         ("add", [id, label, options @ ..]) => {
             let split = options
@@ -199,7 +209,7 @@ fn manage_plugin(action: &str, args: &[String]) -> Result<()> {
                 context,
                 confirm,
             )?;
-            println!("Added {label}. Restart Kajo to see it in the palette.");
+            println!("Added {label}. Open Plugins in Kajo to use it.");
         }
         _ => return Err(Error::new(USAGE)),
     }
