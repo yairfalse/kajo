@@ -35,6 +35,7 @@ private struct CoreCall: Encodable {
     var reason: String? = nil
     var record_id: UInt64? = nil
     var preferences: TerminalPreferences? = nil
+    var navigation_tabs: [NavigationTab]? = nil
 }
 
 enum PluginValue: Codable {
@@ -200,6 +201,38 @@ struct Workspace: Codable, Equatable {
 
 }
 
+struct NavigationTab: Codable, Sendable {
+    let title: String?
+    let directory: String
+    let splitDirectory: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case title, directory, splitDirectory = "split_directory"
+    }
+}
+
+struct NavigationEntry: Decodable, Sendable, Identifiable {
+    let root: String
+    let name: String?
+    let tabs: [NavigationTab]
+    var id: String { root }
+}
+
+enum WorkspaceNavigation {
+    static func load() throws -> [NavigationEntry] {
+        try call(CoreCall(operation: "navigation_load"))
+    }
+    static func remember(root: String) throws {
+        let _: Bool = try call(CoreCall(operation: "navigation_remember", root: root))
+    }
+    static func save(root: String, name: String, tabs: [NavigationTab]) throws {
+        let _: Bool = try call(CoreCall(operation: "navigation_save", name: name, root: root, navigation_tabs: tabs))
+    }
+    static func forget(root: String) throws {
+        let _: Bool = try call(CoreCall(operation: "navigation_forget", root: root))
+    }
+}
+
 enum Selection: String, Codable { case commit, path, json, attention }
 
 struct AgentContext: Codable, Equatable {
@@ -329,17 +362,32 @@ enum TerminalTheme: String, Codable, CaseIterable, Sendable {
     case kajo, light, dark
 }
 
+enum TerminalCursor: String, Codable, CaseIterable, Sendable {
+    case system, block, bar, underline
+}
+
+struct TerminalColors: Codable, Equatable, Sendable {
+    let foreground: String?
+    let background: String?
+    let selection: String?
+    let ansi: [String]?
+}
+
 struct TerminalPreferences: Codable, Equatable, Sendable {
     var fontFamily: String?
     var fontSize: Double
     var theme: TerminalTheme
     var scrollbackLines: UInt32
     var shell: String?
+    var cursor: TerminalCursor = .system
+    var colors: TerminalColors? = nil
+    var lineSpacing: Double = 1
 
     static let defaults = Self(fontFamily: nil, fontSize: 13, theme: .kajo, scrollbackLines: 500, shell: nil)
 
     private enum CodingKeys: String, CodingKey {
-        case theme, shell
+        case theme, shell, cursor, colors
+        case lineSpacing = "line_spacing"
         case fontFamily = "font_family", fontSize = "font_size", scrollbackLines = "scrollback_lines"
     }
 

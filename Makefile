@@ -94,6 +94,7 @@ test-desktop: build .build/kajo-tests
 
 test-terminal: build
 	$(APP_EXECUTABLE) --terminal-probe
+	$(APP_EXECUTABLE) --workspace-probe
 
 GHOSTTY ?= /Applications/Ghostty.app/Contents/MacOS/ghostty
 .PHONY: compare-terminal

@@ -5,6 +5,7 @@ view opens next to the terminal on macOS and in a separate native window
 on Linux. It shows the directory whose context
 you are reading; that is the shell's starting workspace, not every
 directory it may visit with `cd`. It works for an ordinary folder without Git.
+Find it later from [Workspaces](workspaces.md), with or without a saved layout.
 
 1. Open Return and choose **Mark Seen** to establish a checkpoint.
 2. Continue working, or leave that tab open and use another one. A tool

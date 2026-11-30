@@ -1,10 +1,10 @@
 use crate::terminal::Deck;
 use gtk::{gdk, gio, glib, pango, prelude::*};
 use kajo::{
-    preferences::{Preferences, Theme, FILE},
+    preferences::{rgb, Cursor, Preferences, Theme, FILE},
     Error,
 };
-use std::path::PathBuf;
+use std::{cell::RefCell, path::PathBuf};
 use vte::prelude::*;
 
 pub fn apply(terminal: &vte::Terminal, preferences: &Preferences) {
@@ -16,7 +16,7 @@ pub fn apply(terminal: &vte::Terminal, preferences: &Preferences) {
         0x1D1F21, 0xCC6666, 0xB5BD68, 0xF0C674, 0x81A2BE, 0xB294BB, 0x8ABEB7, 0xC5C8C6, 0x666666,
         0xD54E53, 0xB9CA4A, 0xE7C547, 0x7AA6DA, 0xC397D8, 0x70C0B1, 0xEAEAEA,
     ];
-    let (foreground, background, highlight, ansi) = match preferences.theme {
+    let (mut foreground, mut background, mut highlight, mut ansi) = match preferences.theme {
         Theme::Kajo => (0xFFFFFF, 0x282C34, 0x4A5D78, dark_ansi),
         Theme::Dark => (0xF0F0F0, 0x171717, 0x3D5069, dark_ansi),
         Theme::Light => (
@@ -29,6 +29,30 @@ pub fn apply(terminal: &vte::Terminal, preferences: &Preferences) {
             ],
         ),
     };
+    if let Some(overrides) = &preferences.colors {
+        foreground = overrides
+            .foreground
+            .as_deref()
+            .and_then(rgb)
+            .unwrap_or(foreground);
+        background = overrides
+            .background
+            .as_deref()
+            .and_then(rgb)
+            .unwrap_or(background);
+        highlight = overrides
+            .selection
+            .as_deref()
+            .and_then(rgb)
+            .unwrap_or(highlight);
+        if let Some(overrides) = &overrides.ansi {
+            for (preset, custom) in ansi.iter_mut().zip(overrides) {
+                if let Some(color) = rgb(custom) {
+                    *preset = color;
+                }
+            }
+        }
+    }
     let (foreground, background) = (color(foreground), color(background));
     terminal.set_colors(
         Some(&foreground),
@@ -39,6 +63,15 @@ pub fn apply(terminal: &vte::Terminal, preferences: &Preferences) {
     terminal.set_color_cursor_foreground(Some(&background));
     terminal.set_color_highlight(Some(&color(highlight)));
     terminal.set_color_highlight_foreground(Some(&foreground));
+    terminal.set_cursor_shape(match preferences.cursor {
+        Cursor::System | Cursor::Block => vte::CursorShape::Block,
+        Cursor::Bar => vte::CursorShape::Ibeam,
+        Cursor::Underline => vte::CursorShape::Underline,
+    });
+    terminal.set_cursor_blink_mode(match preferences.cursor {
+        Cursor::System => vte::CursorBlinkMode::System,
+        _ => vte::CursorBlinkMode::Off,
+    });
     let mut font = pango::FontDescription::new();
     font.set_family(
         preferences
@@ -48,6 +81,7 @@ pub fn apply(terminal: &vte::Terminal, preferences: &Preferences) {
     );
     font.set_size((preferences.font_size * f64::from(pango::SCALE)).round() as i32);
     terminal.set_font(Some(&font));
+    terminal.set_cell_height_scale(preferences.line_spacing);
     terminal.set_scrollback_lines(preferences.scrollback_lines as _);
     terminal.set_font_scale(
         (terminal.font_scale() * preferences.font_size).clamp(8.0, 48.0) / preferences.font_size,
@@ -73,6 +107,7 @@ pub fn open(window: &gtk::ApplicationWindow, deck: Deck, data: PathBuf) {
         .build();
     dialog.add_button("Open Preferences File", gtk::ResponseType::Other(1));
     dialog.add_button("Reload", gtk::ResponseType::Other(2));
+    dialog.add_button("Reset to Defaults", gtk::ResponseType::Other(3));
     dialog.add_button("Cancel", gtk::ResponseType::Cancel);
     dialog.add_button("Save", gtk::ResponseType::Accept);
     let body = dialog.content_area();
@@ -91,16 +126,27 @@ pub fn open(window: &gtk::ApplicationWindow, deck: Deck, data: PathBuf) {
         .build();
     let size = gtk::SpinButton::with_range(8.0, 48.0, 0.5);
     size.set_digits(2);
+    let spacing = gtk::SpinButton::with_range(1.0, 1.5, 0.05);
+    spacing.set_digits(2);
     let theme = gtk::DropDown::from_strings(&["Kajo", "Light", "Dark"]);
+    let cursor = gtk::DropDown::from_strings(&["System", "Block", "Bar", "Underline"]);
     let scrollback = gtk::SpinButton::with_range(0.0, 100_000.0, 500.0);
     let shell = gtk::Entry::builder()
         .placeholder_text("Use system shell")
         .build();
     setting(&grid, 0, "_Font family", &family);
     setting(&grid, 1, "Si_ze (pt)", &size);
-    setting(&grid, 2, "_Theme", &theme);
-    setting(&grid, 3, "Sc_rollback (lines)", &scrollback);
-    setting(&grid, 4, "_Shell executable", &shell);
+    setting(&grid, 2, "_Line spacing (×)", &spacing);
+    setting(&grid, 3, "_Theme", &theme);
+    setting(&grid, 4, "_Cursor", &cursor);
+    setting(&grid, 5, "Sc_rollback (lines)", &scrollback);
+    setting(&grid, 6, "_Shell executable", &shell);
+    let custom = gtk::Label::new(Some(
+        "Custom colors from the settings file override this preset.",
+    ));
+    custom.set_wrap(true);
+    custom.set_xalign(0.0);
+    body.append(&custom);
     let hint = gtk::Label::new(Some(
         "Appearance applies to open panes. The shell executable applies only to new terminals.",
     ));
@@ -114,14 +160,24 @@ pub fn open(window: &gtk::ApplicationWindow, deck: Deck, data: PathBuf) {
     status.set_selectable(true);
     body.append(&status);
     glib::spawn_future_local(async move {
+        let colors = RefCell::new(None);
         let show = |preferences: &Preferences| {
             family.set_text(preferences.font_family.as_deref().unwrap_or_default());
             size.set_value(preferences.font_size);
+            spacing.set_value(preferences.line_spacing);
             theme.set_selected(match preferences.theme {
                 Theme::Kajo => 0,
                 Theme::Light => 1,
                 Theme::Dark => 2,
             });
+            cursor.set_selected(match preferences.cursor {
+                Cursor::System => 0,
+                Cursor::Block => 1,
+                Cursor::Bar => 2,
+                Cursor::Underline => 3,
+            });
+            colors.replace(preferences.colors.clone());
+            custom.set_visible(preferences.colors.is_some());
             scrollback.set_value(f64::from(preferences.scrollback_lines));
             shell.set_text(preferences.shell.as_deref().unwrap_or_default());
         };
@@ -136,15 +192,24 @@ pub fn open(window: &gtk::ApplicationWindow, deck: Deck, data: PathBuf) {
                         (!value.trim().is_empty()).then(|| value.to_string())
                     };
                     size.update();
+                    spacing.update();
                     scrollback.update();
                     let preferences = Preferences {
                         font_family: optional(&family),
                         font_size: size.value(),
+                        line_spacing: spacing.value(),
                         theme: match theme.selected() {
                             1 => Theme::Light,
                             2 => Theme::Dark,
                             _ => Theme::Kajo,
                         },
+                        cursor: match cursor.selected() {
+                            1 => Cursor::Block,
+                            2 => Cursor::Bar,
+                            3 => Cursor::Underline,
+                            _ => Cursor::System,
+                        },
+                        colors: colors.borrow().clone(),
                         scrollback_lines: scrollback.value_as_int() as u32,
                         shell: optional(&shell),
                     };
@@ -183,6 +248,10 @@ pub fn open(window: &gtk::ApplicationWindow, deck: Deck, data: PathBuf) {
                         Err(_) => "Could not reload terminal settings.".into(),
                     }
                 }
+                gtk::ResponseType::Other(3) => {
+                    show(&Preferences::default());
+                    "Defaults ready. Choose Save to apply them.".into()
+                }
                 _ => break,
             };
             status.set_text(&error.replace('\0', "�"));
@@ -190,4 +259,34 @@ pub fn open(window: &gtk::ApplicationWindow, deck: Deck, data: PathBuf) {
         dialog.close();
         deck.focus();
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_change_cursor_spacing_and_scrollback_on_an_existing_terminal() {
+        gtk::test_synced(|| {
+            let terminal = vte::Terminal::new();
+            apply(
+                &terminal,
+                &Preferences {
+                    cursor: Cursor::Bar,
+                    line_spacing: 1.25,
+                    scrollback_lines: 2050,
+                    ..Preferences::default()
+                },
+            );
+            assert_eq!(terminal.cursor_shape(), vte::CursorShape::Ibeam);
+            assert_eq!(terminal.cursor_blink_mode(), vte::CursorBlinkMode::Off);
+            assert_eq!(terminal.cell_height_scale(), 1.25);
+            assert_eq!(terminal.scrollback_lines(), 2050);
+
+            apply(&terminal, &Preferences::default());
+            assert_eq!(terminal.cursor_shape(), vte::CursorShape::Block);
+            assert_eq!(terminal.cursor_blink_mode(), vte::CursorBlinkMode::System);
+            assert_eq!(terminal.cell_height_scale(), 1.0);
+        });
+    }
 }

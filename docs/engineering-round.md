@@ -23,7 +23,17 @@ or rereading a mutable source. There is no background Git watcher, terminal
 recording, model, or new listener. Same-user IPC and live pane tokens permit
 routing; they are not a sandbox or proof of publisher identity.
 
+Named and recent workspaces support switching to a live pane without
+spawning another process, or explicitly restoring a saved tab and split
+layout into fresh shells. Forgetting a workspace removes only the
+navigator entry. See [Workspaces](workspaces.md). Native settings also
+apply cursor shape, line spacing and optional file-defined colors to
+existing panes. Palette abbreviations are a fallback below literal matches.
+
 ## Measurements
+
+Measurements below used the first native Return candidate, before the
+workspace navigator and expanded appearance controls.
 
 macOS 27.2.1 (26B131), Apple M4 Pro, 24 GiB, arm64 development build host,
 Swift 6.4.2. The harness alternated five fresh launches per application with
@@ -93,13 +103,15 @@ or resource claim is made for those operations.
   sleep/wake, every TUI/agent, or subjective visual-accessibility coverage.
   The Xvfb guest lacked an accessibility bus and hardware acceleration.
   No external release was published.
-- Workspaces group live tabs by their directory association; there is no
-  new saved layout restoration or dedicated named/recent workspace list
-  beyond the existing registered worktrees and native folder chooser.
-  Return retains explicit records and Git snapshots; it does not track
-  every process transition or Git working-tree change. Settings provide
-  preset themes and a configurable shell/font/scrollback, not a general
-  theme editor, cursor profile, or layout manager.
+- Additional macOS and Linux/X11 probes checked live workspace reuse,
+  on-demand saved layout restoration, missing directories and Forget.
+  The macOS probe exercised bash and live custom color, cursor and
+  line-spacing changes; GTK tests checked that settings update and reset
+  the existing terminal widget.
+- Return retains explicit records and Git snapshots; it does not track
+  every process transition or Git working-tree change. Layouts do not
+  restore live processes, scrollback, or exact divider positions. Custom
+  colors are configurable in the preferences file, not a visual theme editor.
 
 See [installation](install.md), [configuration](configuration.md),
 [shortcuts](shortcuts.md), and [Return](return.md) for working examples.

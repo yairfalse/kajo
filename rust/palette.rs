@@ -81,13 +81,19 @@ fn matching(entries: &[Entry], query: &str) -> Vec<Entry> {
                 1
             } else {
                 let detail = entry.detail.to_lowercase();
-                if !terms
+                if terms
                     .iter()
                     .all(|term| title.contains(term) || detail.contains(term))
                 {
+                    2
+                } else if terms.len() == 1
+                    && phrase.chars().count() >= 3
+                    && abbreviation(&phrase, &title)
+                {
+                    3
+                } else {
                     return None;
                 }
-                2
             };
             Some((rank, entry))
         })
@@ -97,6 +103,13 @@ fn matching(entries: &[Entry], query: &str) -> Vec<Entry> {
         .into_iter()
         .map(|(_, entry)| entry.clone())
         .collect()
+}
+
+fn abbreviation(query: &str, title: &str) -> bool {
+    let mut letters = title.chars();
+    query
+        .chars()
+        .all(|wanted| letters.any(|letter| letter == wanted))
 }
 
 pub fn open(
@@ -330,5 +343,19 @@ mod tests {
             ["Find in Terminal", "Terminal Find Next", "Workshop"]
         );
         assert!(matching(&entries, "find unrelated").is_empty());
+    }
+
+    #[test]
+    fn an_ordered_abbreviation_is_a_fallback_below_literal_matches() {
+        let entries = [
+            Entry::new("Open Directory Shell", "", || {}),
+            Entry::new("Open File", "Example: odsh", || {}),
+        ];
+        let titles: Vec<_> = matching(&entries, "odsh")
+            .into_iter()
+            .map(|entry| entry.title)
+            .collect();
+        assert_eq!(titles, ["Open File", "Open Directory Shell"]);
+        assert!(matching(&entries, "odhs").is_empty());
     }
 }

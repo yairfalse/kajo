@@ -181,7 +181,10 @@ mod tests {
 
     #[test]
     fn native_search_is_literal_and_moves_both_ways() {
-        gtk::init().unwrap();
+        gtk::test_synced(probe);
+    }
+
+    fn probe() {
         let terminal = vte::Terminal::new();
         let window = gtk::Window::builder().child(&terminal).build();
         window.present();

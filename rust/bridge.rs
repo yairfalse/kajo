@@ -4,7 +4,7 @@ use crate::{
     agent_context, inspect, resolve_worktree, worktree_changes, AgentContext, AgentTool, Error,
     Request, Result, Workspace,
 };
-use crate::{context, preferences};
+use crate::{context, navigation, preferences};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
@@ -65,6 +65,18 @@ enum Call {
     AttentionSignal {
         request: Request,
     },
+    NavigationLoad,
+    NavigationRemember {
+        root: String,
+    },
+    NavigationSave {
+        root: String,
+        name: String,
+        navigation_tabs: Vec<navigation::Tab>,
+    },
+    NavigationForget {
+        root: String,
+    },
     ContextSnapshot {
         root: String,
     },
@@ -86,7 +98,7 @@ enum Call {
     },
     LoadPreferences,
     SavePreferences {
-        preferences: preferences::Preferences,
+        preferences: Box<preferences::Preferences>,
     },
     Plugins,
     PluginPreview {
@@ -170,6 +182,30 @@ fn dispatch(call: Call) -> Result<Value> {
         } => serde_json::to_value(work_sessions(Path::new(&executable), &worktrees)?)?,
         Call::AttentionToken => json!(issue_attention_token()?),
         Call::AttentionSignal { request } => serde_json::to_value(AttentionSignal::read(request)?)?,
+        Call::NavigationLoad => {
+            serde_json::to_value(navigation::load(&crate::Locations::resolve()?.data)?)?
+        }
+        Call::NavigationRemember { root } => {
+            navigation::remember(&crate::Locations::resolve()?.data, &root)?;
+            json!(true)
+        }
+        Call::NavigationSave {
+            root,
+            name,
+            navigation_tabs,
+        } => {
+            navigation::save(
+                &crate::Locations::resolve()?.data,
+                &root,
+                &name,
+                navigation_tabs,
+            )?;
+            json!(true)
+        }
+        Call::NavigationForget { root } => {
+            navigation::forget(&crate::Locations::resolve()?.data, &root)?;
+            json!(true)
+        }
         Call::ContextSnapshot { root } => serde_json::to_value(context::snapshot(
             &crate::Locations::resolve()?.data,
             &root,

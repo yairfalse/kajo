@@ -14,6 +14,65 @@ use std::{
 };
 
 #[test]
+fn workspace_directory_keeps_named_layout_when_recency_changes() {
+    use crate::navigation::{self, Tab};
+
+    let fixture = Fixture::new();
+    let tab = Tab {
+        title: Some("Build".into()),
+        directory: "/project/subdir".into(),
+        split_directory: Some("/elsewhere".into()),
+    };
+    navigation::remember(&fixture.0, "/project").unwrap();
+    navigation::save(&fixture.0, "/project", "  Project A  ", vec![tab.clone()]).unwrap();
+    navigation::remember(&fixture.0, "/other").unwrap();
+
+    let reloaded = navigation::load(&fixture.0).unwrap();
+    assert_eq!(reloaded[0].root, "/other");
+    assert_eq!(reloaded[1].name.as_deref(), Some("Project A"));
+    assert_eq!(reloaded[1].tabs, [tab]);
+
+    navigation::remember(&fixture.0, "/project").unwrap();
+    let reloaded = navigation::load(&fixture.0).unwrap();
+    assert_eq!(reloaded[0].root, "/project");
+    assert_eq!(reloaded[0].name.as_deref(), Some("Project A"));
+    assert_eq!(reloaded.len(), 2);
+    assert!(navigation::remember(&fixture.0, "relative").is_err());
+
+    crate::context::record_attention(&fixture.0, "/project", "Review").unwrap();
+    navigation::forget(&fixture.0, "/project").unwrap();
+    assert_eq!(navigation::load(&fixture.0).unwrap().len(), 1);
+    assert_eq!(
+        crate::context::snapshot(&fixture.0, "/project")
+            .unwrap()
+            .records
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn workspace_recents_are_bounded_and_do_not_repair_corrupt_storage() {
+    use crate::navigation;
+
+    let fixture = Fixture::new();
+    navigation::save(&fixture.0, "/kept", "Keep Work", Vec::new()).unwrap();
+    for tab in 0..15 {
+        navigation::remember(&fixture.0, &format!("/recent/{tab}")).unwrap();
+    }
+    let entries = navigation::load(&fixture.0).unwrap();
+    assert_eq!(entries.len(), 13);
+    assert_eq!(entries[0].root, "/recent/14");
+    assert!(entries.iter().any(|entry| entry.root == "/kept"));
+    assert!(entries.iter().all(|entry| entry.root != "/recent/0"));
+    let path = fixture.0.join("navigation.json");
+    let invalid = br#"{"version":2,"entries":[]}"#;
+    fs::write(&path, invalid).unwrap();
+    assert!(navigation::remember(&fixture.0, "/new").is_err());
+    assert_eq!(fs::read(path).unwrap(), invalid);
+}
+
+#[test]
 fn context_checkpoint_does_not_review_later_publications_or_dismiss_attention() {
     use crate::context::{self, Action};
     let fixture = Fixture::new();
@@ -190,7 +249,7 @@ fn context_compares_git_commits_without_claiming_continuous_observation() {
 
 #[test]
 fn preferences_round_trip_and_preserve_invalid_files() {
-    use crate::preferences::{Preferences, Theme, FILE};
+    use crate::preferences::{Colors, Cursor, Preferences, Theme, FILE};
     let fixture = Fixture::new();
     assert_eq!(
         Preferences::load(&fixture.0).unwrap(),
@@ -198,12 +257,27 @@ fn preferences_round_trip_and_preserve_invalid_files() {
     );
     let customized = Preferences {
         theme: Theme::Light,
+        line_spacing: 1.15,
+        cursor: Cursor::Bar,
+        colors: Some(Colors {
+            foreground: Some("#171717".into()),
+            ..Colors::default()
+        }),
         font_family: Some("JetBrains Mono".into()),
         scrollback_lines: 200,
         shell: Some("/bin/sh".into()),
         font_size: 16.0,
     };
     customized.save(&fixture.0).unwrap();
+    assert_eq!(Preferences::load(&fixture.0).unwrap(), customized);
+    let invalid_color = Preferences {
+        colors: Some(Colors {
+            background: Some("#xyzxyz".into()),
+            ..Colors::default()
+        }),
+        ..customized.clone()
+    };
+    assert!(invalid_color.save(&fixture.0).is_err());
     assert_eq!(Preferences::load(&fixture.0).unwrap(), customized);
     let invalid = Preferences {
         shell: Some("/does-not-exist-kajo".into()),

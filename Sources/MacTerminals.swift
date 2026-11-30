@@ -147,10 +147,15 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProc
 
     @MainActor
     func apply(_ preferences: TerminalPreferences, replacing previous: TerminalPreferences? = nil) {
-        if preferences.theme != previous?.theme, previous != nil || preferences.theme != .kajo {
-            preferences.theme.apply(to: terminal)
-        }
         let baseline = previous ?? .defaults
+        let themeChanged = preferences.theme != baseline.theme || preferences.colors != baseline.colors
+        if themeChanged {
+            preferences.theme.apply(to: terminal)
+            preferences.applyColors(to: terminal)
+        }
+        if previous == nil || themeChanged || preferences.cursor != baseline.cursor {
+            preferences.applyCursor(to: terminal)
+        }
         if preferences.fontSize != baseline.fontSize || preferences.fontFamily != baseline.fontFamily {
             let offset = previous.map { terminal.font.pointSize - CGFloat($0.fontSize) } ?? 0
             let size = Self.clampedFontSize(CGFloat(preferences.fontSize) + offset)
@@ -158,6 +163,9 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProc
         }
         if preferences.scrollbackLines != baseline.scrollbackLines {
             terminal.changeScrollback(preferences.scrollbackLines == 0 ? nil : Int(preferences.scrollbackLines))
+        }
+        if preferences.lineSpacing != baseline.lineSpacing {
+            terminal.lineSpacing = CGFloat(preferences.lineSpacing)
         }
     }
 
@@ -213,6 +221,7 @@ final class TerminalDeck: ObservableObject {
     @Published private var tabNames: [UUID: String] = [:]
     @Published private var splits: [UUID: UUID] = [:]
     private var lastFocused: [UUID: UUID] = [:]
+    private var workspaceFocus: [TerminalSession.ID] = []
     @Published var status = ""
     @Published private(set) var findVisible = false
     @Published private(set) var findFocus = 0
@@ -227,10 +236,11 @@ final class TerminalDeck: ObservableObject {
     }
     private var selectedFindMatch = false
     private var pending: [UUID] = []
+    private static let paneLimit = 12
 
     func openShell(worktree: String? = nil, directory explicitDirectory: String? = nil,
                    probe: Bool = false, split: Bool = false,
-                   inheritDirectory: Bool = false) throws {
+                   inheritDirectory: Bool = false, workspaceKey: String? = nil) throws {
         let splitOwner: UUID?
         if split {
             guard let active else { throw KajoError("Open a shell before splitting.") }
@@ -247,7 +257,7 @@ final class TerminalDeck: ObservableObject {
         let inherited = ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh"
         let shell = probe ? "/bin/zsh" : [preferences.shell, inherited].compactMap { $0 }
             .first(where: Self.canLaunch) ?? "/bin/zsh"
-        try open(directory: directory, worktree: root, workspaceKey: source?.workspaceKey, titlePrefix: nil,
+        try open(directory: directory, worktree: root, workspaceKey: workspaceKey ?? source?.workspaceKey, titlePrefix: nil,
                  executable: shell, arguments: probe ? ["-dfi"] : ["-il"],
                  splitOwner: splitOwner)
     }
@@ -280,6 +290,10 @@ final class TerminalDeck: ObservableObject {
         return true
     }
 
+    nonisolated static func workspaceKey(for path: String) -> String {
+        URL(fileURLWithPath: path, isDirectory: true).resolvingSymlinksInPath().path
+    }
+
     func openAgent(context: AgentContext, tool: String, command: [String]) throws {
         guard let program = command.first, let path = TerminalEnvironment.executable(program)
         else { throw KajoError("Toimija is not on Kajo’s PATH. Launch Kajo from an environment that includes it.") }
@@ -290,11 +304,11 @@ final class TerminalDeck: ObservableObject {
 
     private func open(directory: String, worktree: String?, workspaceKey: String? = nil, titlePrefix: String?,
                       executable: String, arguments: [String], splitOwner: UUID? = nil) throws {
-        guard sessions.count < 12 else { throw KajoError("Close a terminal before opening another.") }
+        guard sessions.count < Self.paneLimit else { throw KajoError("Close a terminal before opening another.") }
         guard Self.isDirectory(directory) else { throw KajoError("The terminal starting directory is unavailable.") }
         let name = URL(fileURLWithPath: directory).lastPathComponent
         let title = titlePrefix.map { "\($0) · \(name)" } ?? name
-        let key = workspaceKey ?? URL(fileURLWithPath: worktree ?? directory).resolvingSymlinksInPath().path
+        let key = workspaceKey ?? Self.workspaceKey(for: worktree ?? directory)
         let session = TerminalSession(title: title, directory: directory, worktree: worktree,
                                       workspaceKey: key,
                                       executable: executable, arguments: arguments, isAgent: titlePrefix != nil,
@@ -316,7 +330,92 @@ final class TerminalDeck: ObservableObject {
         guard active !== session, sessions.contains(where: { $0 === session }) else { return }
         dismissFind(restoreFocus: false)
         lastFocused[tabID(for: session)] = session.id
+        workspaceFocus.removeAll { $0 == session.id }
+        workspaceFocus.insert(session.id, at: 0)
         active = session
+    }
+
+    private var liveWorkspacePanes: [TerminalSession] {
+        workspaceFocus.compactMap { id in sessions.first { $0.id == id && !$0.finished } }
+    }
+
+    var liveWorkspaceRoots: [String] {
+        var visited = Set<String>()
+        return liveWorkspacePanes.map(\.workspaceKey).filter { visited.insert($0).inserted }
+    }
+
+    @discardableResult
+    func activateWorkspace(_ root: String) -> Bool {
+        guard let pane = liveWorkspacePanes.first(where: { $0.workspaceKey == root }) else { return false }
+        activate(pane)
+        focus()
+        return true
+    }
+
+    func activatePreviousWorkspace() -> Bool {
+        guard let pane = liveWorkspacePanes.first(where: { $0.workspaceKey != active?.workspaceKey }) else { return false }
+        activate(pane)
+        focus()
+        return true
+    }
+
+    func workspaceLayout(_ root: String) -> [NavigationTab] {
+        tabs.filter { $0.workspaceKey == root }.map { tab in
+            let peer = splits[tab.id].flatMap { id in sessions.first { $0.id == id } }
+            return NavigationTab(title: customTabName(for: tab),
+                                 directory: tab.childDirectory ?? tab.startingDirectory,
+                                 splitDirectory: peer.map { $0.childDirectory ?? $0.startingDirectory })
+        }
+    }
+
+    // Returns the number of unavailable pane directories skipped during restore.
+    func restoreWorkspace(_ entry: NavigationEntry, worktree: String?, probe: Bool = false) throws -> Int {
+        var skipped = 0
+        var layout: [NavigationTab] = []
+        for tab in entry.tabs {
+            let directories = [tab.directory, tab.splitDirectory].compactMap { $0 }.filter {
+                if Self.isDirectory($0) { return true }
+                skipped += 1
+                return false
+            }
+            if let first = directories.first {
+                layout.append(NavigationTab(title: tab.title, directory: first,
+                                            splitDirectory: directories.dropFirst().first))
+            }
+        }
+        if layout.isEmpty {
+            guard Self.isDirectory(entry.root) else {
+                throw KajoError("The workspace and its saved terminal directories are unavailable.")
+            }
+            layout = [NavigationTab(title: nil, directory: entry.root, splitDirectory: nil)]
+        }
+        let count = layout.reduce(0) { $0 + ($1.splitDirectory == nil ? 1 : 2) }
+        guard sessions.count + count <= Self.paneLimit else {
+            throw KajoError("Close some terminals before restoring this workspace (\(count) panes).")
+        }
+        let original = active
+        let previous = Set(sessions.map(\.id))
+        func openPane(_ directory: String, split: Bool) throws {
+            let checkout = worktree.flatMap { Self.belongs(directory, to: $0) ? $0 : nil }
+            try openShell(worktree: checkout, directory: directory, probe: probe,
+                          split: split, workspaceKey: entry.root)
+        }
+        do {
+            var first: TerminalSession?
+            for tab in layout {
+                try openPane(tab.directory, split: false)
+                guard let owner = active else { continue }
+                if first == nil { first = owner }
+                if let title = tab.title { setTabName(title, for: owner) }
+                if let peer = tab.splitDirectory { try openPane(peer, split: true) }
+            }
+            if let first { activate(first) }
+        } catch {
+            for session in sessions.reversed() where !previous.contains(session.id) { close(session) }
+            if let original { activate(original) }
+            throw error
+        }
+        return skipped
     }
 
     func tabID(for session: TerminalSession) -> UUID {
@@ -483,6 +582,7 @@ final class TerminalDeck: ObservableObject {
         let fallback = tabs.firstIndex { $0.id == owner } ?? 0
         if active === session { dismissFind(restoreFocus: false) }
         session.stop()
+        workspaceFocus.removeAll { $0 == session.id }
         pending.removeAll { $0 == session.id }
         splits.removeValue(forKey: owner)
         lastFocused.removeValue(forKey: owner)
@@ -508,6 +608,7 @@ final class TerminalDeck: ObservableObject {
         pending.removeAll()
         splits.removeAll()
         lastFocused.removeAll()
+        workspaceFocus.removeAll()
         tabNames.removeAll()
         active = nil
     }

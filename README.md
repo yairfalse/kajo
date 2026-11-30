@@ -82,6 +82,8 @@ fonts, colours, scrollback, or the shell used by new panes. See
 Open **Return** from the palette when you want to see what was published
 while you were away, compare Git revisions, or leave a note for yourself.
 See [workspace context and privacy](docs/return.md).
+Use [Workspaces](docs/workspaces.md) to reopen a recent folder, switch between
+live shells, or save a named layout for later.
 
 ## Instruments & plugins
 

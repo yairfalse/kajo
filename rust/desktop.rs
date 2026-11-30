@@ -18,6 +18,8 @@ mod terminal;
 mod terminal_find;
 #[cfg(target_os = "linux")]
 mod terminal_settings;
+#[cfg(target_os = "linux")]
+mod workspace_navigation;
 
 #[cfg(target_os = "linux")]
 mod linux {
@@ -28,6 +30,7 @@ mod linux {
     use super::terminal::Deck;
     use super::terminal_find::FindBar;
     use super::terminal_settings;
+    use super::workspace_navigation::Navigator;
     use gtk::{gio, glib, prelude::*};
     use kajo::attention::AttentionSignal;
     use kajo::context;
@@ -586,6 +589,7 @@ mod linux {
                 }
             }
         });
+        let navigation = Navigator::new(&window, &deck, &status, &data);
         let dismiss = {
             let (panel, inspector, deck) = (panel.downgrade(), inspector.clone(), deck.clone());
             move || {
@@ -741,22 +745,16 @@ mod linux {
         });
 
         terminal.connect_clicked({
-            let (repo, status, deck, window) = (
-                repo.clone(),
-                status.clone(),
-                deck.clone(),
-                window.downgrade(),
-            );
+            let (repo, status, navigation) = (repo.clone(), status.clone(), navigation.clone());
             move |_| {
-                if let Some(window) = window.upgrade() {
-                    let Some(path) = repo.active_id() else {
-                        status.set_text("Select a registered worktree first.");
-                        return;
-                    };
-                    if let Err(error) = deck.open(&window, Some(&path), &status) {
-                        status.set_text(&safe(&error.to_string()));
-                    }
-                }
+                let Some(path) = repo.active_id() else {
+                    status.set_text("Select a registered worktree first.");
+                    return;
+                };
+                let navigation = navigation.clone();
+                glib::spawn_future_local(async move {
+                    navigation.open_folder(PathBuf::from(path), true).await;
+                });
             }
         });
         let new_shell = gio::SimpleAction::new("open-terminal", None);
@@ -1067,6 +1065,7 @@ mod linux {
             "Start another shell in the current local directory when available",
             move || new_shell.activate(None),
         )];
+        entries.extend(navigation.commands());
         for (title, detail, target) in [
             (
                 "Open Selected Worktree",
@@ -1295,19 +1294,19 @@ mod linux {
             "Open Directory Shell",
             "Choose any local folder as the starting workspace",
             {
-                let (window, deck, status) = (window.downgrade(), deck.clone(), status.clone());
+                let (window, deck, navigation) =
+                    (window.downgrade(), deck.clone(), navigation.clone());
                 move || {
                     let Some(window) = window.upgrade() else {
                         return;
                     };
-                    let (deck, status) = (deck.clone(), status.clone());
+                    let (deck, navigation) = (deck.clone(), navigation.clone());
                     glib::spawn_future_local(async move {
                         if let Some(path) = choose_path(&window, true).await {
-                            if let Err(error) = deck.open_folder(&window, &path, &status) {
-                                status.set_text(&safe(&error.to_string()));
-                            }
+                            navigation.open_folder(path, false).await;
+                        } else {
+                            deck.focus();
                         }
-                        deck.focus();
                     });
                 }
             },
@@ -1316,25 +1315,19 @@ mod linux {
             "Open Worktree Shell",
             "Choose a Git worktree",
             {
-                let (window, deck, status) = (window.downgrade(), deck.clone(), status.clone());
+                let (window, deck, navigation) =
+                    (window.downgrade(), deck.clone(), navigation.clone());
                 move || {
                     let Some(window) = window.upgrade() else {
                         return;
                     };
-                    let (deck, status) = (deck.clone(), status.clone());
+                    let (deck, navigation) = (deck.clone(), navigation.clone());
                     glib::spawn_future_local(async move {
                         if let Some(path) = choose_path(&window, true).await {
-                            match gio::spawn_blocking(move || resolve_worktree(&path)).await {
-                                Ok(Ok(root)) => {
-                                    if let Err(error) = deck.open(&window, Some(&root), &status) {
-                                        status.set_text(&safe(&error.to_string()));
-                                    }
-                                }
-                                Ok(Err(error)) => status.set_text(&safe(&error.to_string())),
-                                Err(_) => status.set_text("Could not resolve the worktree."),
-                            }
+                            navigation.open_folder(path, true).await;
+                        } else {
+                            deck.focus();
                         }
-                        deck.focus();
                     });
                 }
             },
@@ -1667,7 +1660,7 @@ mod linux {
             }
         });
         window.present();
-        if let Err(error) = deck.open(&window, None, &shell_status) {
+        if let Err(error) = deck.open_initial(&window, &shell_status) {
             shell_status.set_text(&safe(&error.to_string()));
         }
     }

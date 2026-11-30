@@ -13,7 +13,7 @@ struct KajoCommand: Identifiable {
         let terms = query.split(whereSeparator: \.isWhitespace)
         guard !terms.isEmpty else { return commands }
         let phrase = terms.joined(separator: " ")
-        var ranked = Array(repeating: [Self](), count: 4)
+        var ranked = Array(repeating: [Self](), count: 5)
         for command in commands {
             if command.title.compare(phrase, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame {
                 ranked[0].append(command)
@@ -23,9 +23,24 @@ struct KajoCommand: Identifiable {
                 ranked[2].append(command)
             } else if terms.allSatisfy({ (command.title + " " + command.detail).localizedStandardContains($0) }) {
                 ranked[3].append(command)
+            } else if terms.count == 1, phrase.count >= 3, isAbbreviation(phrase, of: command.title) {
+                ranked[4].append(command)
             }
         }
         return ranked.flatMap { $0 }
+    }
+
+    private static func isAbbreviation(_ query: String, of title: String) -> Bool {
+        func folded(_ text: String) -> String {
+            text.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
+        }
+        var letters = folded(title).makeIterator()
+        return folded(query).allSatisfy { wanted in
+            while let letter = letters.next() {
+                if letter == wanted { return true }
+            }
+            return false
+        }
     }
 }
 

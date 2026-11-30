@@ -953,3 +953,237 @@ fn native_return_preserves_the_starting_workspace_after_cd_and_split() {
     });
     println!("PASS keyboard opened and closed native Return and settings, and Return restored its originating split");
 }
+
+#[test]
+fn native_workspaces_reuse_live_shells_restore_layout_and_forget_without_closing() {
+    let _display = DISPLAY.lock().unwrap_or_else(|error| error.into_inner());
+    let root = PathBuf::from("/tmp").join(format!("kajo-gtk-layout-{}", std::process::id()));
+    DirBuilder::new().mode(0o700).create(&root).unwrap();
+    let fixture = Fixture(root);
+    let home = fixture.0.join("home");
+    let data = fixture.0.join("data");
+    let workspace = fixture.0.join("workspace");
+    let outside = fixture.0.join("outside");
+    let split = fixture.0.join("split");
+    for path in [&home, &data, &workspace, &outside, &split] {
+        DirBuilder::new().mode(0o700).create(path).unwrap();
+    }
+    assert!(Command::new("/usr/bin/git")
+        .arg("-C")
+        .arg(&workspace)
+        .args(["init", "-q"])
+        .status()
+        .unwrap()
+        .success());
+    let mut registered = Workspace::default();
+    let project = registered.add_project("Probe project").unwrap();
+    registered.add_worktree(&project, &workspace).unwrap();
+    registered.save(&data.join("workspace.json")).unwrap();
+    fs::write(
+        home.join(".zshrc"),
+        r#"print -r -- "$PWD" >> "$KAJO_TERMINAL_TEST_STATE/ready""#,
+    )
+    .unwrap();
+
+    let command = |window: &str, title: &str| {
+        keys(&["windowfocus", "--sync", window]);
+        keys(&["key", "ctrl+shift+k"]);
+        let palette = wait_for("palette", || visible_window("^Kajo Commands$"));
+        keys(&["windowfocus", "--sync", &palette]);
+        send(title);
+    };
+    let dialog = |title: &str| {
+        let pattern = format!("^{title}$");
+        let selected = wait_for(title, || visible_window(&pattern));
+        keys(&["windowfocus", "--sync", &selected]);
+        selected
+    };
+    let open_named = |window: &str| {
+        command(window, "Workspaces");
+        dialog("Workspaces");
+        send("Probe Layout");
+        wait_for("navigator activated the selection", || {
+            visible_window("^Workspaces$").is_none().then_some(())
+        });
+        keys(&["windowfocus", "--sync", window]);
+    };
+    let shell_state = |marker: &str| {
+        send(&format!(
+            r#"print -r -- "$PWD|${{KAJO_PROBE_STATE-unset}}" > "$KAJO_TERMINAL_TEST_STATE/{marker}""#
+        ));
+        observed(&fixture.0, marker)
+    };
+
+    let (app, window) = start(&fixture.0, &home, &data);
+    assert_eq!(observed(&fixture.0, "ready"), home.to_str().unwrap());
+    let navigation_file = data.join("navigation.json");
+    assert!(
+        !navigation_file.exists(),
+        "startup should not remember a workspace"
+    );
+    command(&window, "Open Selected Worktree");
+    wait_for("worktree shell started", || {
+        fs::read_to_string(fixture.0.join("ready"))
+            .ok()
+            .filter(|text| text.lines().nth(1) == workspace.to_str())
+    });
+    command(&window, "Workspaces");
+    dialog("Workspaces");
+    send("no such workspace");
+    assert!(visible_window("^Workspaces$").is_some());
+    keys(&["key", "ctrl+a"]);
+    send(workspace.to_str().unwrap());
+    wait_for("recent workspace selected by path", || {
+        visible_window("^Workspaces$").is_none().then_some(())
+    });
+    keys(&["windowfocus", "--sync", &window]);
+    assert_eq!(
+        shell_state("recent"),
+        format!("{}|unset", workspace.display())
+    );
+    send(&format!("cd '{}'", outside.display()));
+    command(&window, "Rename Tab");
+    dialog("Rename Tab");
+    send("Outside tab");
+    wait_for("tab renamed", || {
+        visible_window("^Rename Tab$").is_none().then_some(())
+    });
+    keys(&["windowfocus", "--sync", &window]);
+    keys(&["key", "ctrl+shift+t"]);
+    wait_for("second workspace tab", || {
+        fs::read_to_string(fixture.0.join("ready"))
+            .ok()
+            .filter(|text| text.lines().nth(2) == outside.to_str())
+    });
+    keys(&["key", "ctrl+shift+d"]);
+    wait_for("split workspace tab", || {
+        fs::read_to_string(fixture.0.join("ready"))
+            .ok()
+            .filter(|text| text.lines().nth(3) == outside.to_str())
+    });
+    send(&format!(
+        "cd '{}' && KAJO_PROBE_STATE=live",
+        split.display()
+    ));
+    assert_eq!(
+        shell_state("before-save"),
+        format!("{}|live", split.display())
+    );
+    command(&window, "Save Workspace");
+    dialog("Save Workspace");
+    let recent: serde_json::Value =
+        serde_json::from_slice(&fs::read(&navigation_file).unwrap()).unwrap();
+    assert_eq!(recent["entries"][0]["root"], workspace.to_str().unwrap());
+    assert!(recent["entries"][0]["name"].is_null());
+    send("Probe Layout");
+    wait_for("workspace saved", || {
+        visible_window("^Save Workspace$").is_none().then_some(())
+    });
+    keys(&["windowfocus", "--sync", &window]);
+    let layout: serde_json::Value =
+        serde_json::from_slice(&fs::read(&navigation_file).unwrap()).unwrap();
+    assert_eq!(layout["entries"][0]["root"], workspace.to_str().unwrap());
+    assert_eq!(layout["entries"][0]["tabs"][0]["title"], "Outside tab");
+    assert_eq!(
+        layout["entries"][0]["tabs"][1]["split_directory"],
+        split.to_str().unwrap()
+    );
+    keys(&["key", "ctrl+shift+Page_Down"]);
+    assert_eq!(shell_state("away"), format!("{}|unset", home.display()));
+    open_named(&window);
+    assert_eq!(shell_state("reused"), format!("{}|live", split.display()));
+    command(&window, "Previous Workspace");
+    wait_for("Previous Workspace closed the palette", || {
+        visible_window("^Kajo Commands$").is_none().then_some(())
+    });
+    keys(&["windowfocus", "--sync", &window]);
+    assert_eq!(shell_state("previous"), format!("{}|unset", home.display()));
+    assert_eq!(observed(&fixture.0, "ready").lines().count(), 4);
+    println!("PASS named workspace and Previous Workspace reused live shells");
+    drop(app);
+
+    fs::remove_file(fixture.0.join("ready")).unwrap();
+    let (app, window) = start(&fixture.0, &home, &data);
+    assert_eq!(observed(&fixture.0, "ready"), home.to_str().unwrap());
+    assert_eq!(shell_state("startup"), format!("{}|unset", home.display()));
+    open_named(&window);
+    let restored = wait_for("restored workspace shells", || {
+        fs::read_to_string(fixture.0.join("ready"))
+            .ok()
+            .filter(|text| text.lines().count() == 4)
+    });
+    assert_eq!(
+        restored
+            .lines()
+            .filter(|line| Some(*line) == outside.to_str())
+            .count(),
+        2
+    );
+    assert_eq!(shell_state("fresh"), format!("{}|unset", split.display()));
+    keys(&["key", "ctrl+shift+o"]);
+    // Restored shells carry the saved workspace key, not their starting directory.
+    send(
+        r#"printf '{"restored":true}\n' | "$KAJO_TERMINAL_TEST_CLI" view json && pwd > "$KAJO_TERMINAL_TEST_STATE/attributed""#,
+    );
+    assert_eq!(
+        observed(&fixture.0, "attributed"),
+        outside.to_str().unwrap()
+    );
+    assert_eq!(
+        kajo::context::snapshot(&data, workspace.to_str().unwrap())
+            .unwrap()
+            .records
+            .len(),
+        1
+    );
+    println!("PASS restart opened only the initial shell; explicit restore created three fresh shells in saved directories with the original Return key");
+    drop(app);
+
+    fs::remove_file(fixture.0.join("ready")).unwrap();
+    fs::remove_dir(&outside).unwrap();
+    let (_app, window) = start(&fixture.0, &home, &data);
+    assert_eq!(observed(&fixture.0, "ready"), home.to_str().unwrap());
+    open_named(&window);
+    wait_for(
+        "surviving split was restored without the missing tabs",
+        || {
+            fs::read_to_string(fixture.0.join("ready"))
+                .ok()
+                .filter(|s| {
+                    s.lines()
+                        .eq([home.to_str().unwrap(), split.to_str().unwrap()])
+                })
+        },
+    );
+    assert_eq!(shell_state("partial"), format!("{}|unset", split.display()));
+    println!("PASS a surviving split opened when its sibling directory was missing");
+
+    command(&window, "Workspaces");
+    dialog("Workspaces");
+    keys(&["type", "--clearmodifiers", "Probe Layout"]);
+    keys(&["key", "--clearmodifiers", "alt+f"]);
+    dialog("Forget Workspace");
+    keys(&["key", "--clearmodifiers", "alt+f"]);
+    dialog("Workspaces");
+    keys(&["key", "Escape"]);
+    wait_for("navigator closed after forgetting", || {
+        visible_window("^Workspaces$").is_none().then_some(())
+    });
+    keys(&["windowfocus", "--sync", &window]);
+    assert_eq!(
+        shell_state("after-forget"),
+        format!("{}|unset", split.display())
+    );
+    let remaining: serde_json::Value =
+        serde_json::from_slice(&fs::read(&navigation_file).unwrap()).unwrap();
+    let entries = remaining["entries"].as_array().unwrap();
+    assert!(entries.is_empty());
+    assert_eq!(
+        kajo::context::snapshot(&data, workspace.to_str().unwrap())
+            .unwrap()
+            .records
+            .len(),
+        1
+    );
+    println!("PASS Forget Workspace left the live shells and Return context intact");
+}

@@ -1,0 +1,32 @@
+# Workspaces
+
+**Workspaces** in the command palette is a searchable list of saved names
+and recent folders. A workspace identifies a
+starting directory. It does not need Git. If you have not opened a folder
+yet, choose **Open Directory Shell** in the palette.
+
+- Choose a workspace to switch to its most recently focused live pane.
+  Its shells, running jobs, and scrollback stay where they were.
+- **Previous Workspace** switches to the last different workspace that
+  still has a live pane. It does not create a new shell.
+- Use **Save Workspace** to name the active workspace and record the
+  current tab names, starting directories, and split layout. Save it
+  again when you want to update the name or layout.
+
+If there are no live shells for a saved workspace, opening it creates fresh
+shells in the recorded layout. It does not restore scrolling, commands,
+environment, or process state. Kajo does not restore layouts automatically
+at launch. Unavailable pane directories are skipped; if no saved pane
+can open, Kajo uses the workspace folder if it still exists. No alternative
+directory is silently substituted for a missing workspace folder.
+
+**Forget** removes the shortcut and saved layout. It does not remove the
+directory, stop live shells, or delete [Return](return.md) history. Naming a
+workspace does not move its Return history. Changing directory with `cd`
+does not change the workspace association of a live shell.
+
+Workspace navigation is stored in `navigation.json` in Kajo's private
+[data directory](configuration.md), separate from portable preferences,
+Git registrations in Workshop, and Return. Kajo keeps up to 12 unnamed
+recent directories and 32 named workspaces, with at most 24 tabs per saved
+layout. It does not record ordinary directory changes in the recent list.

@@ -80,10 +80,24 @@ func verifyPluginBridge(in dir: URL, commit: String) throws {
     try require(preferences == .defaults, "An empty workshop did not use terminal defaults")
     preferences.fontSize = 15
     preferences.theme = .light
+    preferences.cursor = .bar
+    preferences.colors = TerminalColors(foreground: "#222222", background: nil, selection: nil, ansi: nil)
+    preferences.lineSpacing = 1.2
     try preferences.save()
     let restoredPreferences = try TerminalPreferences.load()
     try require(restoredPreferences == preferences, "Terminal preferences did not survive a bridge round trip")
     print("PASS Swift bridge: explicit checkpoint, retained JSON evidence, notes, and terminal preferences")
+
+    let layout = [NavigationTab(title: "Build", directory: dir.path, splitDirectory: "/tmp")]
+    try WorkspaceNavigation.save(root: dir.path, name: "Workshop", tabs: layout)
+    try WorkspaceNavigation.remember(root: "/tmp")
+    let locations = try WorkspaceNavigation.load()
+    try require(locations.map(\.root) == ["/tmp", dir.path] && locations[1].name == "Workshop" &&
+                locations[1].tabs.first?.splitDirectory == "/tmp", "Workspace order, name, or split was lost across the bridge")
+    try WorkspaceNavigation.forget(root: dir.path)
+    let stillRetained = try ContextSnapshot.load(workspace: dir.path)
+    try require(!stillRetained.records.isEmpty, "Forgetting a workspace deleted its context")
+    print("PASS Swift bridge: named workspace and split layout, recent ordering, and separate Return history")
 
     let source = dir.appendingPathComponent("provider.json")
     try Data(#"{"version":1,"id":"preview-test","label":"Preview Test","executable":"/bin/echo","arguments":["reviewed argument"],"output":"text","commands":[{"id":"show","label":"Show Preview"}]}"#.utf8).write(to: source)

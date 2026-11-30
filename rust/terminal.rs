@@ -1,9 +1,10 @@
 use crate::terminal_settings;
 use gtk::{gdk, gio, glib, prelude::*};
 use kajo::attention::{issue_attention_token, AttentionSignal, ATTENTION_TOKEN_ENV};
+use kajo::navigation::{Entry, Tab};
 use kajo::preferences::Preferences;
 use kajo::workbench::WorkSession;
-use kajo::{AgentContext, AgentTool, Error, Result, PANE_TOKEN_ENV};
+use kajo::{resolve_worktree, AgentContext, AgentTool, Error, Result, PANE_TOKEN_ENV};
 use std::{
     cell::{Cell, RefCell},
     env,
@@ -59,6 +60,71 @@ impl ShellDirectory {
             worktree: path.map(str::to_owned),
             workspace: None,
         }
+    }
+
+    fn restored(root: &str, cwd: String) -> Self {
+        Self {
+            worktree: resolve_worktree(Path::new(&cwd)).ok(),
+            cwd: Some(cwd),
+            workspace: Some(root.into()),
+        }
+    }
+}
+
+pub struct WorkspaceLayout {
+    tabs: Vec<WorkspaceTab>,
+    skipped: usize,
+}
+
+struct WorkspaceTab {
+    title: Option<String>,
+    directory: ShellDirectory,
+    split: Option<ShellDirectory>,
+}
+
+impl WorkspaceLayout {
+    // Resolve saved directories off the GTK thread. A surviving split can
+    // still open as its own tab if the original first directory is gone.
+    pub fn prepare(entry: Entry) -> Result<Self> {
+        let mut skipped = 0;
+        let mut keep = |cwd: String| {
+            if Path::new(&cwd).is_dir() {
+                Some(ShellDirectory::restored(&entry.root, cwd))
+            } else {
+                skipped += 1;
+                None
+            }
+        };
+        let mut tabs = Vec::new();
+        let saved = if entry.tabs.is_empty() {
+            vec![Tab {
+                title: None,
+                directory: entry.root.clone(),
+                split_directory: None,
+            }]
+        } else {
+            entry.tabs
+        };
+        for tab in saved {
+            let title = tab.title;
+            match (keep(tab.directory), tab.split_directory.and_then(&mut keep)) {
+                (Some(directory), split) => tabs.push(WorkspaceTab {
+                    title,
+                    directory,
+                    split,
+                }),
+                (None, Some(directory)) => tabs.push(WorkspaceTab {
+                    title,
+                    directory,
+                    split: None,
+                }),
+                (None, None) => {}
+            }
+        }
+        if tabs.is_empty() {
+            return Err(Error::new("No workspace directories are available."));
+        }
+        Ok(Self { tabs, skipped })
     }
 }
 
@@ -178,15 +244,10 @@ impl Deck {
         }
     }
 
-    pub fn open(
-        &self,
-        window: &gtk::ApplicationWindow,
-        path: Option<&str>,
-        status: &gtk::Label,
-    ) -> Result<()> {
+    pub fn open_initial(&self, window: &gtk::ApplicationWindow, status: &gtk::Label) -> Result<()> {
         self.start(
             window,
-            ShellDirectory::worktree(path),
+            ShellDirectory::default(),
             status,
             self.shell_args()?,
             None,
@@ -205,27 +266,157 @@ impl Deck {
         )
     }
 
-    pub fn open_folder(
+    pub fn open_workspace_shell(
         &self,
         window: &gtk::ApplicationWindow,
-        path: &Path,
+        root: &str,
+        worktree: bool,
         status: &gtk::Label,
     ) -> Result<()> {
-        let cwd = path
-            .to_str()
-            .filter(|_| path.is_absolute() && path.is_dir())
-            .ok_or_else(|| Error::new("Choose an accessible local folder with a UTF-8 path."))?;
+        if let Some(terminal) = self.recent_pane(|key| key == root) {
+            if worktree {
+                let mut worktrees = self.worktrees.borrow_mut();
+                if !worktrees.iter().any(|(pane, _)| pane == &terminal) {
+                    worktrees.push((terminal.clone(), root.into()));
+                }
+            }
+            self.activate(&terminal);
+            return Ok(());
+        }
         self.start(
             window,
             ShellDirectory {
-                cwd: Some(cwd.into()),
-                ..ShellDirectory::default()
+                cwd: Some(root.into()),
+                worktree: worktree.then(|| root.to_owned()),
+                workspace: Some(root.into()),
             },
             status,
             self.shell_args()?,
             None,
             None,
         )
+    }
+
+    pub fn activate_workspace(&self, root: &str) -> bool {
+        self.recent_pane(|key| key == root)
+            .is_some_and(|terminal| self.activate(&terminal))
+    }
+
+    pub fn previous_workspace(&self) -> Result<()> {
+        let current = self.active_workspace();
+        if self
+            .recent_pane(|key| current.as_deref() != Some(key))
+            .is_some_and(|terminal| self.activate(&terminal))
+        {
+            Ok(())
+        } else {
+            Err(Error::new("No other workspace has a live terminal."))
+        }
+    }
+
+    fn recent_pane(&self, matches: impl Fn(&str) -> bool) -> Option<vte::Terminal> {
+        self.panes.borrow().iter().rev().find_map(|pane| {
+            matches(&pane.workspace)
+                .then(|| pane.terminal.upgrade())
+                .flatten()
+                .filter(vte::Terminal::is_input_enabled)
+        })
+    }
+
+    pub fn workspace_tabs(&self, root: &str) -> Result<Vec<Tab>> {
+        let mut tabs = Vec::new();
+        for index in 0..self.widget.n_pages() {
+            let Some(page) = self
+                .widget
+                .nth_page(Some(index))
+                .and_downcast::<gtk::Paned>()
+            else {
+                continue;
+            };
+            let mut directories = Vec::new();
+            for terminal in [page.start_child(), page.end_child()]
+                .into_iter()
+                .flatten()
+                .filter_map(|child| child.downcast::<vte::Terminal>().ok())
+            {
+                if terminal.is_input_enabled()
+                    && self.workspace_for(&terminal, false).as_deref() == Some(root)
+                {
+                    let directory = self
+                        .child_directory(&terminal)
+                        .and_then(|path| path.into_os_string().into_string().ok())
+                        .ok_or_else(|| {
+                            Error::new("A live terminal’s local directory is unavailable.")
+                        })?;
+                    directories.push(directory);
+                }
+            }
+            let mut directories = directories.into_iter();
+            if let Some(directory) = directories.next() {
+                tabs.push(Tab {
+                    title: tab_name(&self.widget, page.upcast_ref())
+                        .map(|label| label.text().to_string())
+                        .filter(|title| !title.is_empty()),
+                    directory,
+                    split_directory: directories.next(),
+                });
+            }
+        }
+        if tabs.is_empty() {
+            return Err(Error::new("Open a live terminal before saving its layout."));
+        }
+        Ok(tabs)
+    }
+
+    pub fn restore_workspace(
+        &self,
+        window: &gtk::ApplicationWindow,
+        layout: WorkspaceLayout,
+        status: &gtk::Label,
+    ) -> Result<usize> {
+        let count: usize = layout
+            .tabs
+            .iter()
+            .map(|tab| 1 + usize::from(tab.split.is_some()))
+            .sum();
+        if self.panes.borrow().len() + count > MAX_PANES as usize {
+            return Err(Error::new(
+                "Close some terminals before restoring this workspace layout.",
+            ));
+        }
+        let argv = self.shell_args()?;
+        for WorkspaceTab {
+            title,
+            directory,
+            split,
+        } in layout.tabs
+        {
+            let page = gtk::Paned::new(gtk::Orientation::Horizontal);
+            page.set_resize_start_child(true);
+            page.set_resize_end_child(true);
+            self.start(
+                window,
+                directory,
+                status,
+                argv.clone(),
+                None,
+                Some(page.clone()),
+            )?;
+            if let Some(split) = split {
+                self.start(
+                    window,
+                    split,
+                    status,
+                    argv.clone(),
+                    None,
+                    Some(page.clone()),
+                )?;
+            }
+            if let Some(title) = title {
+                self.set_tab_name(page.upcast_ref(), &title);
+            }
+        }
+        Ok(layout.skipped)
     }
 
     pub fn split(&self, window: &gtk::ApplicationWindow, status: &gtk::Label) -> Result<()> {
@@ -291,9 +482,7 @@ impl Deck {
                     .is_none_or(|cwd| Path::new(cwd).starts_with(path))
             });
         let cwd = cwd.or_else(|| worktree.clone());
-        let workspace = cwd
-            .as_ref()
-            .and_then(|_| self.workspace_for(&terminal, false));
+        let workspace = self.workspace_for(&terminal, false);
         ShellDirectory {
             cwd,
             worktree,
@@ -334,7 +523,6 @@ impl Deck {
         };
         let terminal = vte::Terminal::new();
         terminal_settings::apply(&terminal, &self.preferences.borrow());
-        terminal.set_cursor_shape(vte::CursorShape::Block);
         terminal.add_css_class("kajo-screen");
         terminal.set_mouse_autohide(true);
         terminal.set_scroll_on_output(false);
@@ -406,7 +594,9 @@ impl Deck {
             split_page.set_start_child(Some(&terminal));
         } else {
             split_page.set_end_child(Some(&terminal));
-            split_page.set_position(split_page.width() / 2);
+            if split_page.width() > 0 {
+                split_page.set_position(split_page.width() / 2);
+            }
         }
         self.panes.borrow_mut().push(Pane {
             terminal: terminal.downgrade(),
@@ -719,19 +909,26 @@ impl Deck {
         glib::spawn_future_local(async move {
             let response = dialog.run_future().await;
             if response == gtk::ResponseType::Accept && deck.widget.page_num(&page).is_some() {
-                let text = program_title(&field.text());
-                name.set_text(&text);
-                name.set_tooltip_text((!text.is_empty()).then_some(text.as_str()));
-                name.set_visible(!text.is_empty());
-                if deck.widget.nth_page(deck.widget.current_page()).as_ref() == Some(&page) {
-                    if let Some((_, Some(title))) = active_in(&deck.panes, &page) {
-                        set_heading(&deck.widget, &page, &deck.heading, &title.text());
-                    }
-                }
+                deck.set_tab_name(&page, &field.text());
             }
             dialog.close();
             glib::idle_add_local_once(move || deck.focus());
         });
+    }
+
+    fn set_tab_name(&self, page: &gtk::Widget, title: &str) {
+        let Some(name) = tab_name(&self.widget, page) else {
+            return;
+        };
+        let title = program_title(title);
+        name.set_text(&title);
+        name.set_tooltip_text((!title.is_empty()).then_some(title.as_str()));
+        name.set_visible(!title.is_empty());
+        if self.widget.nth_page(self.widget.current_page()).as_ref() == Some(page) {
+            if let Some((_, Some(title))) = active_in(&self.panes, page) {
+                set_heading(&self.widget, page, &self.heading, &title.text());
+            }
+        }
     }
 
     pub fn on_pane_focus(&self, callback: impl Fn(&vte::Terminal) + 'static) {
