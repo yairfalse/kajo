@@ -1,4 +1,6 @@
-use crate::{paths::check_private_dir, paths::uid, Error, Request, Result, VERSION};
+use crate::{
+    paths::check_private_dir, paths::uid, Error, Request, Result, INSPECTION_TIMEOUT, VERSION,
+};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
     fs::{self, File, OpenOptions},
@@ -9,11 +11,19 @@ use std::{
         net::{UnixListener, UnixStream},
     },
     path::{Path, PathBuf},
+    sync::{Condvar, Mutex, PoisonError},
+    thread,
     time::{Duration, Instant},
 };
 
 const FRAME_LIMIT: usize = 1024 * 1024;
-const TIMEOUT: Duration = Duration::from_secs(5);
+const FRAME_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a publisher waits for Kajo's reply: the longest inspection, plus
+/// time to read the request, show the result and write the reply.
+pub const REPLY_TIMEOUT: Duration =
+    Duration::from_secs(INSPECTION_TIMEOUT.as_secs() + 2 * FRAME_TIMEOUT.as_secs());
+/// Requests Kajo handles at once; further clients wait in the listen backlog.
+pub(crate) const WORKERS: usize = 8;
 
 #[derive(Serialize, Deserialize)]
 struct Reply {
@@ -59,20 +69,38 @@ fn peer(stream: &UnixStream) -> Result<()> {
     }
 }
 
-fn remaining(deadline: Instant) -> Result<Duration> {
+const FRAME_LATE: &str = "Kajo protocol frame timed out.";
+
+fn remaining(deadline: Instant, late: &str) -> Result<Duration> {
     deadline
         .checked_duration_since(Instant::now())
         .filter(|time| !time.is_zero())
-        .ok_or_else(|| Error::new("Kajo protocol frame timed out."))
+        .ok_or_else(|| Error::new(late))
 }
 
-fn read_frame<T: DeserializeOwned>(stream: &UnixStream) -> Result<T> {
-    let deadline = Instant::now() + TIMEOUT;
+fn read_frame<T: DeserializeOwned>(
+    stream: &UnixStream,
+    timeout: Duration,
+    late: &str,
+) -> Result<T> {
+    let deadline = Instant::now() + timeout;
     let mut frame = Vec::new();
     let mut input = BufReader::new(stream);
     loop {
-        stream.set_read_timeout(Some(remaining(deadline)?))?;
-        let data = input.fill_buf()?;
+        stream.set_read_timeout(Some(remaining(deadline, late)?))?;
+        let data = match input.fill_buf() {
+            Ok(data) => data,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                return Err(Error::new(late))
+            }
+            Err(error) => return Err(error.into()),
+        };
         if data.is_empty() {
             return Err(Error::new("Incomplete protocol frame."));
         }
@@ -95,10 +123,10 @@ fn write_frame<T: Serialize>(mut stream: &UnixStream, value: &T) -> Result<()> {
         return Err(Error::new("Protocol frame exceeds its limit."));
     }
     data.push(b'\n');
-    let deadline = Instant::now() + TIMEOUT;
+    let deadline = Instant::now() + FRAME_TIMEOUT;
     let mut data = data.as_slice();
     while !data.is_empty() {
-        stream.set_write_timeout(Some(remaining(deadline)?))?;
+        stream.set_write_timeout(Some(remaining(deadline, FRAME_LATE)?))?;
         match stream.write(data) {
             Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero).into()),
             Ok(size) => data = &data[size..],
@@ -118,7 +146,11 @@ pub fn publish(directory: &Path, request: &Request) -> Result<()> {
     })?;
     peer(&stream)?;
     write_frame(&stream, request)?;
-    let reply: Reply = read_frame(&stream)?;
+    let late = format!(
+        "Kajo did not reply within {} seconds.",
+        REPLY_TIMEOUT.as_secs()
+    );
+    let reply: Reply = read_frame(&stream, REPLY_TIMEOUT, &late)?;
     if reply.version != VERSION {
         return Err(Error::new("Unsupported reply version."));
     }
@@ -181,10 +213,12 @@ impl Server {
         Ok(server)
     }
 
-    pub fn serve(&self, perform: impl FnMut(Request) -> Result<()>) -> Result<()> {
+    /// Accept publications until the listening socket breaks. Up to
+    /// `WORKERS` requests run at once, so a slow one does not hold up others.
+    pub fn serve(&self, perform: impl Fn(Request) -> Result<()> + Sync) -> Result<()> {
         serve_connections(
             || self.listener.accept().map(|(stream, _)| stream),
-            std::thread::sleep,
+            thread::sleep,
             perform,
         )
     }
@@ -203,31 +237,83 @@ fn listener_survives(error: &io::Error) -> bool {
     )
 }
 
+struct Workers {
+    free: Mutex<usize>,
+    freed: Condvar,
+}
+
+/// A claim on one worker, released when its request is done.
+struct Worker<'a>(&'a Workers);
+
+impl Workers {
+    fn claim(&self) -> Worker<'_> {
+        let mut free = self.free.lock().unwrap_or_else(PoisonError::into_inner);
+        while *free == 0 {
+            free = self
+                .freed
+                .wait(free)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        *free -= 1;
+        Worker(self)
+    }
+}
+
+impl Drop for Worker<'_> {
+    fn drop(&mut self) {
+        *self.0.free.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+        self.0.freed.notify_one();
+    }
+}
+
 pub(crate) fn serve_connections(
     mut accept: impl FnMut() -> io::Result<UnixStream>,
     mut pause: impl FnMut(Duration),
-    mut perform: impl FnMut(Request) -> Result<()>,
+    perform: impl Fn(Request) -> Result<()> + Sync,
 ) -> Result<()> {
-    let mut delay = FIRST_PAUSE;
-    loop {
-        match accept() {
-            Ok(stream) => {
-                delay = FIRST_PAUSE;
-                let _ = handle(stream, &mut perform);
+    let workers = Workers {
+        free: Mutex::new(WORKERS),
+        freed: Condvar::new(),
+    };
+    let perform = &perform;
+    thread::scope(|scope| {
+        let mut delay = FIRST_PAUSE;
+        loop {
+            // Accept only with a worker free, so excess clients wait in the backlog.
+            let worker = workers.claim();
+            let error = match accept() {
+                Ok(stream) => {
+                    delay = FIRST_PAUSE;
+                    let spawned = thread::Builder::new()
+                        .name("kajo-publication".into())
+                        .spawn_scoped(scope, move || {
+                            let _worker = worker;
+                            // A panicking request must not take the listener down with it.
+                            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                handle(stream, perform)
+                            }));
+                        });
+                    match spawned {
+                        Ok(_) => continue,
+                        // Thread exhaustion clears like descriptor exhaustion.
+                        Err(error) => error,
+                    }
+                }
+                Err(error) => error,
+            };
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
             }
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) if listener_survives(&error) => {
-                // Clients still waiting in the backlog are accepted after the pause.
-                pause(delay);
-                delay = (delay * 2).min(LONGEST_PAUSE);
-            }
-            Err(error) => {
+            if !listener_survives(&error) {
                 return Err(Error::new(format!(
                     "Kajo stopped accepting publications: {error}. Restart Kajo to publish again."
-                )))
+                )));
             }
+            // Clients still waiting in the backlog are accepted after the pause.
+            pause(delay);
+            delay = (delay * 2).min(LONGEST_PAUSE);
         }
-    }
+    })
 }
 
 /// Raise the soft open-file limit for a long-running app process.
@@ -271,7 +357,7 @@ impl Drop for Server {
 
 fn handle(stream: UnixStream, perform: impl FnOnce(Request) -> Result<()>) -> Result<()> {
     peer(&stream)?;
-    let error = read_frame(&stream)
+    let error = read_frame(&stream, FRAME_TIMEOUT, FRAME_LATE)
         .and_then(perform)
         .err()
         .map(|error| error.to_string().chars().take(4096).collect());

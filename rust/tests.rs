@@ -607,6 +607,87 @@ fn listener_backs_off_and_keeps_serving_after_transient_accept_failures() {
 }
 
 #[test]
+fn publisher_waits_past_one_frame_deadline_for_a_slow_inspection() {
+    use std::time::{Duration, Instant};
+    let fixture = Fixture::new();
+    let server = Server::bind(&fixture.0).unwrap();
+    // Longer than the 5 s frame deadline, shorter than a commit inspection may take.
+    let slow = Duration::from_secs(6);
+    assert!(
+        slow < crate::INSPECTION_TIMEOUT && crate::INSPECTION_TIMEOUT < transport::REPLY_TIMEOUT
+    );
+    thread::spawn(move || {
+        server.serve(|request| {
+            thread::sleep(slow);
+            inspect(&request).map(drop)
+        })
+    });
+    let begun = Instant::now();
+    transport::publish(&fixture.0, &Request::new(Selection::Json, "1".into(), None)).unwrap();
+    assert!(begun.elapsed() >= slow);
+}
+
+#[test]
+fn slow_publication_does_not_hold_up_others_and_workers_stay_bounded() {
+    use std::{
+        sync::{mpsc, Mutex},
+        time::{Duration, Instant},
+    };
+    let fixture = Fixture::new();
+    let server = Server::bind(&fixture.0).unwrap();
+    let (started, starts) = mpsc::channel();
+    let (release, releases) = mpsc::channel::<()>();
+    let releases = Mutex::new(releases);
+    thread::spawn(move || {
+        server.serve(|request| {
+            if request.value == "\"slow\"" {
+                started.send(()).unwrap();
+                let _ = releases
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(30));
+            }
+            Ok(())
+        })
+    });
+    let publish = |value: &str| {
+        let directory = fixture.0.clone();
+        let request = Request::new(Selection::Json, value.into(), None);
+        thread::spawn(move || transport::publish(&directory, &request))
+    };
+
+    let first = publish("\"slow\"");
+    starts.recv_timeout(Duration::from_secs(5)).unwrap();
+    let begun = Instant::now();
+    publish("\"fast\"").join().unwrap().unwrap();
+    assert!(
+        begun.elapsed() < Duration::from_secs(2),
+        "A fast publication waited for a slow one"
+    );
+
+    let mut waiting = vec![first];
+    for _ in 1..transport::WORKERS {
+        // One at a time: a burst could overflow the listen backlog of four.
+        waiting.push(publish("\"slow\""));
+        starts.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+    let queued = publish("\"slow\"");
+    assert!(
+        starts.recv_timeout(Duration::from_millis(500)).is_err(),
+        "More requests ran at once than the worker bound"
+    );
+    release.send(()).unwrap();
+    starts.recv_timeout(Duration::from_secs(5)).unwrap();
+    waiting.push(queued);
+    for _ in 1..waiting.len() {
+        release.send(()).unwrap();
+    }
+    for publisher in waiting {
+        publisher.join().unwrap().unwrap();
+    }
+}
+
+#[test]
 fn app_raises_its_open_file_limit_toward_the_hard_limit_without_lowering_it() {
     use transport::open_file_target;
     assert_eq!(open_file_target(256, libc::RLIM_INFINITY), Some(4096));

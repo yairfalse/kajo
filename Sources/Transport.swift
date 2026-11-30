@@ -8,6 +8,9 @@ struct Reply: Codable {
 
 enum LocalTransport {
     static let frameLimit = 1024 * 1024
+    /// Seconds a publisher waits for a reply; matches `transport::REPLY_TIMEOUT`
+    /// in the Rust core: the longest inspection plus time to show the result.
+    static let replyTimeout: Double = 20
 
     /// Raise the soft open-file limit toward the hard limit, up to 4096.
     /// GUI apps start at 256 descriptors, and every terminal pane holds some.
@@ -51,7 +54,7 @@ enum LocalTransport {
         guard status == 0 else { throw failure("Connect to Kajo (is Kajo running?)") }
         try checkPeer(fd)
         try writeFrame(fd, request)
-        return try readFrame(fd, Reply.self)
+        return try readFrame(fd, Reply.self, seconds: replyTimeout)
     }
 
     static func makeSocket() throws -> Int32 {
@@ -111,10 +114,10 @@ enum LocalTransport {
     }
 
     // One newline-delimited JSON request and reply per connection. Encoders escape embedded newlines.
-    static func readFrame<T: Decodable>(_ fd: Int32, _ type: T.Type) throws -> T {
+    static func readFrame<T: Decodable>(_ fd: Int32, _ type: T.Type, seconds: Double = 5) throws -> T {
         var frame = Data()
         var buffer = [UInt8](repeating: 0, count: 8192)
-        let deadline = ProcessInfo.processInfo.systemUptime + 5
+        let deadline = ProcessInfo.processInfo.systemUptime + seconds
         while true {
             try limit(fd, option: SO_RCVTIMEO, deadline: deadline)
             let count = recv(fd, &buffer, buffer.count, 0)
@@ -151,6 +154,8 @@ enum LocalTransport {
 }
 
 final class LocalServer {
+    /// Requests handled at once; further clients wait in the listen backlog.
+    static let workers = 8
     private let lock: Int32
     private let fd: Int32
     private let path: String
@@ -221,14 +226,21 @@ final class LocalServer {
         ![EBADF, EINVAL, ENOTSOCK, EOPNOTSUPP, EFAULT].contains(code)
     }
 
+    /// Accept publications until the listening socket breaks. Up to `workers`
+    /// requests run at once, so a slow one does not hold up others.
     func serve(stopped: @escaping (String) -> Void = { _ in }, _ perform: @escaping (Request) throws -> Void) {
+        let free = DispatchSemaphore(value: Self.workers)
+        let requests = DispatchQueue(label: "kajo.transport.request", qos: .userInitiated, attributes: .concurrent)
         DispatchQueue(label: "kajo.transport", qos: .userInitiated).async { [self] in
             let firstPause: useconds_t = 10_000
             var pause = firstPause
             while true {
+                // Accept only with a worker free, so excess clients wait in the backlog.
+                free.wait()
                 let client = accept(fd, nil, nil)
                 if client < 0 {
                     let code = errno
+                    free.signal()
                     if code == EINTR { continue }
                     guard Self.listenerSurvives(code) else {
                         stopped("Kajo stopped accepting publications: \(String(cString: strerror(code))). Restart Kajo to publish again.")
@@ -240,10 +252,12 @@ final class LocalServer {
                     continue
                 }
                 pause = firstPause
-                defer { close(client) }
-                guard fcntl(client, F_SETFD, FD_CLOEXEC) != -1 else { continue }
-                // Unauthorized peers and disconnected publishers do not receive a reply.
-                try? Self.handle(client, perform)
+                requests.async {
+                    defer { close(client); free.signal() }
+                    guard fcntl(client, F_SETFD, FD_CLOEXEC) != -1 else { return }
+                    // Unauthorized peers and disconnected publishers do not receive a reply.
+                    try? Self.handle(client, perform)
+                }
             }
         }
     }

@@ -236,6 +236,56 @@ func verify(in dir: URL, coreOnly: Bool) throws {
     print("PASS real Unix socket publication, invalid data, lock permissions, and instance exclusion")
 
     try verifyListenerSurvivesDescriptorExhaustion(in: dir, request: request)
+    try verifyConcurrentPublications(in: dir)
+}
+
+private final class Failures: @unchecked Sendable {
+    private let lock = NSLock()
+    private var messages: [String] = []
+    func add(_ message: String) { lock.withLock { messages.append(message) } }
+    var all: [String] { lock.withLock { messages } }
+}
+
+func verifyConcurrentPublications(in dir: URL) throws {
+    let directory = try LocalTransport.directory(environment: ["KAJO_DATA_DIR": dir.appendingPathComponent("busy").path])
+    let server = try LocalServer(directory: directory)
+    let started = DispatchSemaphore(value: 0)
+    let release = DispatchSemaphore(value: 0)
+    server.serve { request in
+        if request.value == "slow" {
+            started.signal()
+            _ = release.wait(timeout: .now() + 30)
+        }
+    }
+    let publishers = DispatchGroup()
+    let failures = Failures()
+    func publishInBackground(_ value: String) {
+        DispatchQueue.global().async(group: publishers) {
+            do {
+                let reply = try LocalTransport.call(Request(kind: .json, value: value), directory: directory)
+                if let error = reply.error { failures.add(error) }
+            } catch { failures.add(error.localizedDescription) }
+        }
+    }
+    publishInBackground("slow")
+    try require(started.wait(timeout: .now() + 5) == .success, "The slow publication did not start")
+    let begun = ProcessInfo.processInfo.systemUptime
+    let fast = try LocalTransport.call(Request(kind: .json, value: "fast"), directory: directory)
+    try require(fast.error == nil && ProcessInfo.processInfo.systemUptime - begun < 2,
+                "A fast publication waited for a slow one")
+    for _ in 1..<LocalServer.workers {
+        // One at a time: a burst could overflow the listen backlog of four.
+        publishInBackground("slow")
+        try require(started.wait(timeout: .now() + 5) == .success, "A slow publication did not start")
+    }
+    publishInBackground("slow")
+    try require(started.wait(timeout: .now() + 0.5) == .timedOut, "More requests ran at once than the worker bound")
+    release.signal()
+    try require(started.wait(timeout: .now() + 5) == .success, "A queued publication did not run when a worker freed")
+    for _ in 0..<LocalServer.workers { release.signal() }
+    try require(publishers.wait(timeout: .now() + 10) == .success, "Slow publications did not finish")
+    try require(failures.all.isEmpty, "Publications failed: \(failures.all)")
+    print("PASS a slow publication does not hold up others, and concurrent requests stay bounded")
 }
 
 func verifyListenerSurvivesDescriptorExhaustion(in dir: URL, request: Request) throws {
