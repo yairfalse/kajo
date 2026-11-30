@@ -90,10 +90,15 @@ kajo plugin add short-status "Short Git Status" --worktree -- /usr/bin/git statu
 kajo plugin list
 ```
 
-Click **Plugins** at the top of the window to browse and run enabled plugin
-commands or set their shortcuts. `kajo plugin list` shows user plugin IDs and
-labels, not bundled Git. Restart Kajo after adding or removing a plugin.
-Plain commands return text.
+Click **Plugins → Add Command…** to give a local executable a name and choose
+whether it receives the active worktree or selected text. For a first command,
+choose `/usr/bin/git`, enter `status` and `--short` on separate argument lines,
+and select **Active worktree**. Adding it does not run it.
+
+Use **Import Manifest…** to review and register a structured plugin, or
+**Manage Plugins…** to remove a registration without deleting its executable.
+Reopen **Plugins** to pick up CLI changes; no restart is needed.
+`kajo plugin list` shows user plugin IDs and labels, not bundled Git.
 Interactive providers can use the [JSON plugin contract](docs/git-plugin.md#public-plugin-contract)
 to provide tables, trees, graphs, inspections, and follow-up actions.
 

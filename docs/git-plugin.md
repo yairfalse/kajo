@@ -81,12 +81,17 @@ native hosts.
 On launch Kajo reads `plugins.json` from its data directory, alongside
 `workspace.json`. An absent file enables only bundled Git (if the executable is
 present). Add providers explicitly; to switch off the bundled provider, use
-`"disable_bundled_git": true`. Restart Kajo after changing this file. Install
-only executables you trust to run with your user permissions.
+`"disable_bundled_git": true`. Open **Plugins** to pick up changes while Kajo
+is running. Kajo does not discover plugin registrations in worktrees. The
+declared context limits what Kajo sends to an executable, not what it can
+access: plugins run with your user permissions.
 
 The **Plugins** button opens a searchable list of enabled plugin commands
-with the same shortcut controls as the command palette. **Git Graph** opens
-the bundled Git provider’s history view directly.
+with the same shortcut controls as the command palette. **Add Command…**
+registers an executable with literal arguments. **Import Manifest…** reviews
+the program, arguments and each command’s context before registering the
+manifest. **Manage Plugins…** removes registrations without deleting their
+executables or saved shortcuts. **Git Graph** opens bundled Git history directly.
 
 To define a simple plugin, register an ordinary program and argument list:
 
@@ -107,6 +112,32 @@ executable and separate arguments. No shell expands those arguments.
 `kajo plugin list` reads the user manifest without running any plugin. It
 prints IDs and labels for user registrations, including JSON providers, but
 does not report bundled Git or which configuration the running app has loaded.
+
+Import a single provider manifest from a local file, without opening an editor
+on `plugins.json`:
+
+```sh
+kajo plugin import example-review.json
+kajo plugin import example-review.json --apply
+```
+
+The first command only previews the manifest. The second validates and registers
+it without executing it or replacing an existing ID. Here is a runnable manifest
+for a static JSON view. Replace `/usr/bin/printf` with its absolute path if it is
+installed elsewhere:
+
+```json
+{
+  "version": 1,
+  "id": "example.review",
+  "label": "Example Review",
+  "executable": "/usr/bin/printf",
+  "arguments": ["%s", "{\"version\":1,\"view\":{\"title\":\"Example Review\",\"rows\":[{\"label\":\"Ready\"}]}}"],
+  "commands": [{"id": "show", "label": "Show Example Review"}]
+}
+```
+
+The resulting user configuration has this shape:
 
 ```json
 {

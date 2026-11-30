@@ -1,3 +1,4 @@
+use crate::plugin_setup::Mode;
 use gtk::{gdk, glib, prelude::*};
 use std::{cell::RefCell, rc::Rc};
 
@@ -77,6 +78,7 @@ pub fn open(
     entries: Vec<Entry>,
     plugins_only: bool,
     set_shortcut: impl Fn(Entry) + 'static,
+    setup: impl Fn(Mode) + 'static,
     cancelled: impl FnOnce() + 'static,
 ) {
     let dialog = gtk::Dialog::builder()
@@ -97,6 +99,22 @@ pub fn open(
     content.set_margin_start(10);
     content.set_margin_end(10);
     content.set_margin_top(10);
+    if plugins_only {
+        let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        for (index, mode) in Mode::ALL.into_iter().enumerate() {
+            let button = gtk::Button::with_label(mode.label());
+            button.connect_clicked({
+                let dialog = dialog.downgrade();
+                move |_| {
+                    if let Some(dialog) = dialog.upgrade() {
+                        dialog.response(gtk::ResponseType::Other(2 + index as u16));
+                    }
+                }
+            });
+            actions.append(&button);
+        }
+        content.append(&actions);
+    }
     let search = gtk::Entry::builder()
         .placeholder_text(if plugins_only {
             "Search plugin commands"
@@ -112,7 +130,7 @@ pub fn open(
         .build();
     content.append(&scroll);
     let empty = gtk::Label::new(Some(if plugins_only && entries.is_empty() {
-        "No plugin commands available. Register one with kajo plugin add, then restart Kajo."
+        "No plugin commands available. Add a command or import a manifest above."
     } else {
         "No matching commands."
     }));
@@ -178,7 +196,11 @@ pub fn open(
             .selected_row()
             .and_then(|row| shown.borrow().get(row.index() as usize).cloned());
         dialog.close();
-        if let Some(entry) = binding.filter(|_| result == gtk::ResponseType::Other(1)) {
+        if let Some(mode) = Mode::ALL.into_iter().enumerate().find_map(|(i, mode)| {
+            (result == gtk::ResponseType::Other(2 + i as u16)).then_some(mode)
+        }) {
+            setup(mode);
+        } else if let Some(entry) = binding.filter(|_| result == gtk::ResponseType::Other(1)) {
             set_shortcut(entry);
         } else if let Some(action) = selection
             .borrow_mut()

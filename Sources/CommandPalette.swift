@@ -21,6 +21,7 @@ struct CommandPalette: View {
     let commands: [KajoCommand]
     let choose: (KajoCommand) -> Void
     let setShortcut: (KajoCommand) -> Void
+    let setup: [KajoCommand]
     @ObservedObject var state: PaletteState
     @FocusState private var focused: Bool
     @Environment(\.dismiss) private var dismiss
@@ -34,6 +35,13 @@ struct CommandPalette: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
+            if state.pluginsOnly {
+                HStack {
+                    ForEach(setup) { item in
+                        Button(item.title) { choose(item) }
+                    }
+                }
+            }
             TextField(state.pluginsOnly ? "Search plugin commands" : "Run a command or switch session", text: $state.query)
                 .textFieldStyle(.roundedBorder).font(.title3).focused($focused)
                 .onChange(of: state.query) { state.selected = 0 }
@@ -61,7 +69,7 @@ struct CommandPalette: View {
             }
             if matches.isEmpty {
                 Text(state.pluginsOnly && commands.isEmpty
-                     ? "No plugin commands available. Register one with kajo plugin add, then restart Kajo."
+                     ? "No plugin commands available. Add a command or import a manifest above."
                      : "No matching commands.")
                     .foregroundStyle(.secondary)
             }

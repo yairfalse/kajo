@@ -147,15 +147,15 @@ struct MenuShortcut {
 
 extension Workshop {
     func loadPlugins() {
-        DispatchQueue.global(qos: .utility).async { [weak self] in
+        pluginLoadQueue.async { [weak self] in
             let manifests = Result { try Plugins.load() }
             let keys = Result { try Plugins.bindings() }
             DispatchQueue.main.async {
                 guard let self else { return }
                 do { self.pluginManifests = try manifests.get() }
-                catch { self.status = "Plugins: \(error.localizedDescription)" }
+                catch { self.pluginManifests = []; self.status = "Plugins: \(error.localizedDescription)" }
                 do { self.bindings = try keys.get(); self.applyShortcuts() }
-                catch { self.status = "Shortcuts: \(error.localizedDescription)" }
+                catch { self.applyShortcuts(); self.status = "Shortcuts: \(error.localizedDescription)" }
             }
         }
     }
@@ -164,7 +164,8 @@ extension Workshop {
         pluginManifests.flatMap { provider in
             provider.commands.filter { !$0.hidden }.map { command in
                 let id = "\(provider.id).\(command.id)"
-                return KajoCommand(title: command.label, detail: "\(provider.label) · Plugin", identity: id,
+                let detail = "\(provider.label) · \(command.context.title)" + (command.confirm ? " · Asks before running" : "")
+                return KajoCommand(title: command.label, detail: detail, identity: id,
                                    shortcut: bindings[id].flatMap { $0.isEmpty ? nil : $0 }) {
                     self.openPlugin(provider, command: command)
                 }

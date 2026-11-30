@@ -27,6 +27,9 @@ private struct CoreCall: Encodable {
     var confirmed: Bool? = nil
     var ticket: String? = nil
     var bindings: [String: String]? = nil
+    var manifest: PluginManifest? = nil
+    var arguments: [String]? = nil
+    var plugin_context: PluginCommand.Context? = nil
 }
 
 enum PluginValue: Codable {
@@ -60,17 +63,29 @@ enum PluginValue: Codable {
     }
 }
 
-struct PluginManifest: Decodable {
+struct PluginManifest: Codable {
+    let version: UInt32
     let id: String
     let label: String
+    let executable: String
+    let arguments: [String]?
+    let output: String?
     let commands: [PluginCommand]
 }
 
-struct PluginCommand: Decodable {
-    enum Context: String, Decodable {
+struct PluginCommand: Codable {
+    enum Context: String, Codable, CaseIterable {
         case none, worktree, selection, worktreeSelection = "worktree_selection"
         var needsWorktree: Bool { self == .worktree || self == .worktreeSelection }
         var needsSelection: Bool { self == .selection || self == .worktreeSelection }
+        var title: String {
+            switch self {
+            case .none: return "No selected input or worktree"
+            case .worktree: return "Active worktree"
+            case .selection: return "Terminal selection"
+            case .worktreeSelection: return "Worktree and selection"
+            }
+        }
     }
     let id: String
     let label: String
@@ -97,6 +112,11 @@ struct PluginReply: Decodable {
     let rows: [Row]
 }
 
+struct PluginImport: Decodable {
+    let manifest: PluginManifest
+    let summary: String
+}
+
 enum Plugins {
     static func load() throws -> [PluginManifest] { try call(CoreCall(operation: "plugins")) }
     static func bindings() throws -> [String: String] { try call(CoreCall(operation: "load_bindings")) }
@@ -109,6 +129,20 @@ enum Plugins {
     }
     static func cancel(_ ticket: String) {
         let _: Bool? = try? call(CoreCall(operation: "plugin_cancel", ticket: ticket))
+    }
+    static func preview(_ path: String) throws -> PluginImport {
+        try call(CoreCall(operation: "plugin_preview", path: path))
+    }
+    static func register(_ manifest: PluginManifest) throws {
+        let _: Bool = try call(CoreCall(operation: "plugin_register", manifest: manifest))
+    }
+    static func add(id: String, name: String, executable: String, arguments: [String],
+                    context: PluginCommand.Context, confirm: Bool) throws {
+        let _: Bool = try call(CoreCall(operation: "plugin_add", name: name, executable: executable,
+                                       provider: id, confirmed: confirm, arguments: arguments, plugin_context: context))
+    }
+    static func remove(_ id: String) throws {
+        let _: Bool = try call(CoreCall(operation: "plugin_remove", provider: id))
     }
 }
 

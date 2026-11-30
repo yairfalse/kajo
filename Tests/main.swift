@@ -60,6 +60,20 @@ func verifyPluginBridge(in dir: URL, commit: String) throws {
     let restored = try Plugins.bindings()
     try require(restored["kajo.git.history"] == "⌘J", "The Git shortcut was not restored")
     print("PASS Swift-to-Rust plugin bridge, real Git history and diff, and shortcut persistence")
+
+    let source = dir.appendingPathComponent("provider.json")
+    try Data(#"{"version":1,"id":"preview-test","label":"Preview Test","executable":"/bin/echo","arguments":["reviewed argument"],"output":"text","commands":[{"id":"show","label":"Show Preview"}]}"#.utf8).write(to: source)
+    let preview = try Plugins.preview(source.path)
+    try require(preview.summary.contains("reviewed argument") &&
+                !FileManager.default.fileExists(atPath: dir.appendingPathComponent("plugins.json").path),
+                "Preview omitted the arguments or saved before confirmation")
+    try Data("{".utf8).write(to: source)
+    try Plugins.register(preview.manifest)
+    let output = try Plugins.run("preview-test", "show", path: nil, input: .null,
+                                 confirmed: false, ticket: "mac-preview")
+    try require(output.text == "reviewed argument\n", "Registration did not use the reviewed manifest")
+    try Plugins.remove("preview-test")
+    print("PASS Swift import registered the reviewed snapshot, not the edited file")
 }
 
 func verify(in dir: URL, coreOnly: Bool) throws {

@@ -28,10 +28,13 @@ final class Workshop: ObservableObject {
     @Published var pluginSelection: Int?
     @Published var pluginTicket: String?
     @Published var pluginError: String?
+    @Published var pluginSetup: PluginSetupMode?
     @Published var bindings: [String: String] = [:]
     var defaultShortcuts: [MenuShortcut] = []
     var recordingShortcut = false
     var pluginOrigin: UUID?
+    var pluginSetupChanged = false
+    let pluginLoadQueue = DispatchQueue(label: "app.kajo.plugins", qos: .utility)
     let palette = PaletteState()
     let terminals = TerminalDeck()
     private var directory: URL?
@@ -144,6 +147,7 @@ final class Workshop: ObservableObject {
 
     func showCommands(pluginsOnly: Bool = false) {
         guard !paletteVisible else { return }
+        loadPlugins()
         palette.pluginsOnly = pluginsOnly
         palette.query = ""
         palette.selected = 0
@@ -604,10 +608,18 @@ struct KajoView: View {
                 }, setShortcut: { command in
                     model.palette.pending = { model.setShortcut(command) }
                     model.paletteVisible = false
-                }, state: model.palette)
+                }, setup: model.pluginSetupCommands, state: model.palette)
             }
             .sheet(isPresented: $model.sessionsVisible, onDismiss: { deck.focus() }) {
                 WorkSessionsView(model: model, deck: deck)
+            }
+            .sheet(item: $model.pluginSetup, onDismiss: {
+                if model.pluginSetupChanged {
+                    model.pluginSetupChanged = false
+                    model.showCommands(pluginsOnly: true)
+                } else { deck.focus() }
+            }) { mode in
+                PluginSetupView(model: model, mode: mode)
             }
     }
 
@@ -1053,6 +1065,24 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             throw KajoError("Review Changes moved the active terminal.")
         }
         print("PASS Kajo.app: Git History opened; Review Changes replaced it without changing tabs.")
+        try Plugins.add(id: "setup-echo", name: "Setup Echo", executable: "/bin/echo",
+                        arguments: ["literal $HOME"], context: .none, confirm: false)
+        model.showCommands(pluginsOnly: true)
+        guard try await waitFor({ model.pluginCommands.contains { $0.identity == "setup-echo.run" } }) else {
+            throw KajoError("The open macOS app did not discover a new registration.")
+        }
+        let output = try Plugins.run("setup-echo", "run", path: nil, input: .null, confirmed: false,
+                                     ticket: UUID().uuidString)
+        guard output.text == "literal $HOME\n" else {
+            throw KajoError("The newly registered command did not preserve its literal argument.")
+        }
+        try Plugins.remove("setup-echo")
+        model.paletteVisible = false
+        model.showCommands(pluginsOnly: true)
+        guard try await waitFor({ !model.pluginCommands.contains { $0.identity == "setup-echo.run" } }) else {
+            throw KajoError("The open macOS app did not remove a deleted registration.")
+        }
+        print("PASS Kajo.app: the Plugins picker refreshed added and removed commands without a restart.")
     }
 
     private func verifyAgentSessionJump(_ root: String, window: NSWindow) async throws {
