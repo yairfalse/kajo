@@ -1108,6 +1108,15 @@ impl Deck {
                 (current + count - 1) % count
             };
             self.widget.set_current_page(Some(next));
+            // Focus the new tab now rather than in the switch handler's idle
+            // callback, so keys typed right after the switch reach it.
+            if let Some((terminal, _)) = self
+                .widget
+                .nth_page(Some(next))
+                .and_then(|page| active_in(&self.panes, &page))
+            {
+                terminal.grab_focus();
+            }
         }
     }
 
