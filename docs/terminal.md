@@ -22,6 +22,12 @@ local shell. The [Return workspace](return.md) is deliberately more stable:
 changing directories in the shell does not move publications or notes
 to a different Return history.
 
+At startup Kajo raises its own open-file soft limit to 4096, or to the hard
+limit if that is lower, so its local listener keeps serving under load.
+Shells started in Kajo inherit that limit: `ulimit -n` shows 4096 where a
+macOS login session usually shows 256. Lower it in your shell startup file
+if a tool depends on the smaller default.
+
 ## Terminal comparison and regression checks
 
 On macOS, run `make compare-terminal` to compare Kajo and an installed Ghostty
