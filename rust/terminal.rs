@@ -1382,6 +1382,26 @@ impl Deck {
         })
     }
 
+    /// Working directories of live shells from /proc (never OSC 7): the
+    /// active pane first, then the others, most recently focused first.
+    pub fn live_directories(&self) -> Vec<String> {
+        let active = self.active();
+        let others: Vec<_> = self
+            .panes
+            .borrow()
+            .iter()
+            .rev()
+            .filter_map(|pane| pane.terminal.upgrade())
+            .filter(|terminal| Some(terminal) != active.as_ref())
+            .collect();
+        active
+            .into_iter()
+            .chain(others)
+            .filter_map(|terminal| self.child_directory(&terminal))
+            .filter_map(|path| path.into_os_string().into_string().ok())
+            .collect()
+    }
+
     pub fn child_directory(&self, terminal: &vte::Terminal) -> Option<PathBuf> {
         let pid = self.panes.borrow().iter().find_map(|pane| {
             (pane.terminal.upgrade().as_ref() == Some(terminal))

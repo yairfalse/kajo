@@ -39,6 +39,7 @@ mod linux {
     use kajo::context;
     use kajo::plugin::{self, Bindings, Manifest, PluginCommand};
     use kajo::preferences::Preferences;
+    use kajo::repositories::{self, Repository, Source as RepositorySource};
     use kajo::workbench::{preview_file, work_sessions, ToolView, WorkSessions};
     use kajo::{
         agent_context, inspect, resolve_worktree, transport::Server, worktree_changes,
@@ -270,7 +271,7 @@ mod linux {
         button
     }
 
-    async fn choose_path(window: &gtk::ApplicationWindow, folder: bool) -> Option<PathBuf> {
+    async fn choose_path(window: &impl IsA<gtk::Window>, folder: bool) -> Option<PathBuf> {
         let (title, action) = if folder {
             (
                 "Choose a Local Folder",
@@ -1764,7 +1765,18 @@ mod linux {
                 move || action.activate(None),
             ));
         }
-        wire_plugins(&window, &controls, &repo, &deck, &status, &palette, entries);
+        let host = PluginHost {
+            window: window.downgrade(),
+            repo: repo.clone(),
+            deck: deck.clone(),
+            status: status.clone(),
+            plugins: Instrument::new(&controls[1]),
+            graph: Instrument::new(&controls[2]),
+            palette: palette.clone(),
+            data: data.clone(),
+            history: Rc::default(),
+        };
+        wire_plugins(&window, &controls, &host, entries);
         window.connect_close_request({
             let deck = deck.clone();
             let confirm = Rc::new(std::cell::Cell::new(None));
@@ -1896,12 +1908,48 @@ mod linux {
     fn wire_plugins(
         window: &gtk::ApplicationWindow,
         controls: &[gtk::Button; 3],
-        repo: &gtk::ComboBoxText,
-        deck: &Deck,
-        status: &gtk::Label,
-        palette: &Rc<palette::Palette>,
-        builtins: Vec<palette::Entry>,
+        host: &PluginHost,
+        mut builtins: Vec<palette::Entry>,
     ) {
+        let (deck, status, palette) = (&host.deck, &host.status, &host.palette);
+        builtins.push(palette::Entry::new(
+            "Git Graph",
+            "History of this shell’s repository, or pick one you work in",
+            {
+                let graph = controls[2].downgrade();
+                move || {
+                    if let Some(graph) = graph.upgrade() {
+                        graph.emit_clicked();
+                    }
+                }
+            },
+        ));
+        builtins.push(palette::Entry::new(
+            "Git Graph for Another Repository",
+            "Choose from repositories in your shells, workspaces and Workshop",
+            {
+                let host = host.clone();
+                move || {
+                    let Some(window) = host.window.upgrade() else {
+                        return;
+                    };
+                    let Some((provider, command)) = host.history.borrow().clone() else {
+                        host.status
+                            .set_text("Git Graph requires the bundled Git plugin.");
+                        return;
+                    };
+                    let opener = host.clone();
+                    choose_repository(
+                        &host.palette,
+                        window.upcast_ref(),
+                        &host,
+                        Rc::new(move |root| {
+                            open_plugin_at(&opener, provider.clone(), command.clone(), Some(root))
+                        }),
+                    );
+                }
+            },
+        ));
         let Some(app) = window.application() else {
             return;
         };
@@ -1965,14 +2013,6 @@ mod linux {
             }
         });
         window.add_controller(keys);
-        let host = PluginHost {
-            window: window.downgrade(),
-            repo: repo.clone(),
-            deck: deck.clone(),
-            status: status.clone(),
-            plugins: Instrument::new(&controls[1]),
-            graph: Instrument::new(&controls[2]),
-        };
         let refresh = {
             let (plugins_button, graph_button) = (controls[1].clone(), controls[2].clone());
             let (app, window, status, host) = (
@@ -2011,9 +2051,21 @@ mod linux {
                         .retain(|item| item.id.starts_with("builtin."));
                     plugins_button.set_sensitive(true);
                     graph_button.set_sensitive(false);
+                    host.history.replace(None);
                     match providers {
                         Ok(providers) => {
                             for provider in providers {
+                                if provider.id == "kajo.git" {
+                                    host.history.replace(
+                                        provider
+                                            .commands
+                                            .iter()
+                                            .find(|command| {
+                                                command.id == "history" && !command.hidden
+                                            })
+                                            .map(|command| (provider.clone(), command.clone())),
+                                    );
+                                }
                                 for command in
                                     provider.commands.iter().filter(|command| !command.hidden)
                                 {
@@ -2040,8 +2092,9 @@ mod linux {
                                 }
                             }
                             plugins_button.set_tooltip_text(Some("Browse and run plugin commands"));
-                            graph_button
-                                .set_tooltip_text(Some("Show commit history and branch lanes"));
+                            graph_button.set_tooltip_text(Some(
+                                "History of the repository this shell is in, or one you work in",
+                            ));
                             graph_button.set_sensitive(
                                 entries
                                     .borrow()
@@ -2334,14 +2387,31 @@ mod linux {
         status: gtk::Label,
         plugins: Instrument,
         graph: Instrument,
+        palette: Rc<palette::Palette>,
+        data: PathBuf,
+        /// The bundled Git plugin's history command, once providers load.
+        history: Rc<RefCell<Option<(Manifest, PluginCommand)>>>,
     }
 
     fn open_plugin(host: &PluginHost, provider: Manifest, command: PluginCommand) {
+        open_plugin_at(host, provider, command, None);
+    }
+
+    /// Run a plugin command. Git Graph uses `explicit` when the person chose
+    /// a repository; otherwise it follows the focused shell's live directory
+    /// and, outside a checkout, offers the repositories Kajo knows about.
+    fn open_plugin_at(
+        host: &PluginHost,
+        provider: Manifest,
+        command: PluginCommand,
+        explicit: Option<String>,
+    ) {
         let Some(window) = host.window.upgrade() else {
             return;
         };
         let (repo, deck, status) = (&host.repo, host.deck.clone(), host.status.clone());
-        let instrument = if provider.id == "kajo.git" && command.id == "history" {
+        let history = provider.id == "kajo.git" && command.id == "history";
+        let instrument = if history {
             host.graph.clone()
         } else {
             host.plugins.clone()
@@ -2362,8 +2432,8 @@ mod linux {
         } else {
             serde_json::Value::Null
         };
-        let history = provider.id == "kajo.git" && command.id == "history";
-        let directory = if history {
+        // Use the local PTY child's directory (/proc), never an OSC report.
+        let directory = if history && explicit.is_none() {
             origin
                 .as_ref()
                 .and_then(|terminal| deck.child_directory(terminal))
@@ -2382,9 +2452,40 @@ mod linux {
                     .map(|worktree| PathBuf::from(worktree.as_str()))
             });
         let origin = origin.map(|terminal| terminal.downgrade());
+        let host = host.clone();
+        let needs_worktree = command.context.needs_worktree();
+        let needs_selection = command.context.needs_selection();
         glib::spawn_future_local(async move {
             let still_active =
                 || deck.active() == origin.as_ref().and_then(|origin| origin.upgrade());
+            let show = {
+                let (window, deck, origin) = (window.clone(), deck.clone(), origin.clone());
+                let host = host.clone();
+                move |worktree: Option<String>| {
+                    let exit = {
+                        let (window, deck) = (window.downgrade(), deck.clone());
+                        move || {
+                            if let Some(window) = window.upgrade() {
+                                window.present();
+                            }
+                            if !origin
+                                .and_then(|origin| origin.upgrade())
+                                .is_some_and(|origin| deck.activate(&origin))
+                            {
+                                deck.focus();
+                            }
+                        }
+                    };
+                    let switch = history.then(|| repository_switch(&host));
+                    let view =
+                        plugin_ui::open(&window, provider, command, worktree, input, exit, switch);
+                    instrument.track(&view);
+                }
+            };
+            if let Some(root) = explicit {
+                show(Some(root));
+                return;
+            }
             let live_root = if let Some(directory) = directory.as_ref() {
                 let directory = directory.clone();
                 let result = gio::spawn_blocking(move || resolve_worktree(&directory)).await;
@@ -2401,12 +2502,26 @@ mod linux {
             } else {
                 None
             };
-            let worktree = if live_root.is_some() || !command.context.needs_worktree() {
+            let worktree = if live_root.is_some() || !needs_worktree {
                 live_root
+            } else if history && (directory.is_some() || path.is_none()) {
+                // Outside a checkout: offer the repositories Kajo knows about.
+                let show = RefCell::new(Some(show));
+                choose_repository(
+                    &host.palette,
+                    window.upcast_ref(),
+                    &host,
+                    Rc::new(move |root| {
+                        if let Some(show) = show.take() {
+                            show(Some(root));
+                        }
+                    }),
+                );
+                return;
             } else {
                 let Some(path) = (if let Some(path) = path.filter(|_| directory.is_none()) {
                     Some(path)
-                } else if command.context.needs_selection() {
+                } else if needs_selection {
                     status.set_text("Open a terminal in the commit’s Git worktree first.");
                     None
                 } else {
@@ -2432,22 +2547,129 @@ mod linux {
             if history && !still_active() {
                 return;
             }
-            let view = plugin_ui::open(&window, provider, command, worktree, input, {
-                let window = window.downgrade();
-                move || {
-                    if let Some(window) = window.upgrade() {
-                        window.present();
-                    }
-                    if !origin
-                        .and_then(|origin| origin.upgrade())
-                        .is_some_and(|origin| deck.activate(&origin))
-                    {
-                        deck.focus();
-                    }
-                }
-            });
-            instrument.track(&view);
+            show(worktree);
         });
+    }
+
+    /// The Git Graph view's "Repositories" button: choose again, in place.
+    fn repository_switch(host: &PluginHost) -> plugin_ui::Switch {
+        let host = host.clone();
+        Rc::new(move |window, palette, open| choose_repository(palette, window, &host, open))
+    }
+
+    /// Offer the repositories from live shells, saved and recent workspaces
+    /// and Workshop in `palette`, most relevant first. "Choose Folder…" is
+    /// last, and the only route when Kajo knows of no repository yet. The
+    /// palette opens at once and fills when the list is ready.
+    fn choose_repository(
+        palette: &Rc<palette::Palette>,
+        window: &gtk::Window,
+        host: &PluginHost,
+        open: Rc<dyn Fn(String)>,
+    ) {
+        let live = host.deck.live_directories();
+        repository_chooser(palette, window, &host.data, live, &host.status, open);
+    }
+
+    pub(super) fn repository_chooser(
+        palette: &Rc<palette::Palette>,
+        window: &gtk::Window,
+        data: &Path,
+        live: Vec<String>,
+        status: &gtk::Label,
+        open: Rc<dyn Fn(String)>,
+    ) {
+        let browse: Rc<dyn Fn()> = Rc::new({
+            let (window, status, open) = (window.downgrade(), status.clone(), open.clone());
+            move || {
+                let (window, status, open) = (window.clone(), status.clone(), open.clone());
+                glib::spawn_future_local(async move {
+                    let Some(window) = window.upgrade() else {
+                        return;
+                    };
+                    let Some(path) = choose_path(&window, true).await else {
+                        return;
+                    };
+                    match gio::spawn_blocking(move || resolve_worktree(&path)).await {
+                        Ok(Ok(root)) => open(root),
+                        Ok(Err(error)) => status.set_text(&safe(&error.to_string())),
+                        Err(_) => status.set_text("Could not resolve the worktree."),
+                    }
+                });
+            }
+        });
+        let choose_folder = {
+            let browse = browse.clone();
+            palette::Entry::new(
+                "Choose Folder…",
+                "Browse for another Git worktree",
+                move || browse(),
+            )
+            .choice("repository:choose")
+        };
+        let token = palette.show_loading(
+            palette::Mode::Repositories,
+            vec![choose_folder.clone()],
+            None,
+            "Finding the repositories you work in…",
+        );
+        let (data, status, palette) = (data.to_owned(), status.clone(), palette.clone());
+        glib::spawn_future_local(async move {
+            let found = match gio::spawn_blocking(move || repositories::gather(&data, &live)).await
+            {
+                Ok(found) => found,
+                Err(_) => {
+                    status.set_text("Could not list repositories.");
+                    Vec::new()
+                }
+            };
+            if found.is_empty() {
+                palette.dismiss();
+                browse();
+                return;
+            }
+            let home = std::env::var_os("HOME").map(PathBuf::from);
+            let mut choices: Vec<_> = found
+                .into_iter()
+                .map(|repository| repository_entry(repository, home.as_deref(), open.clone()))
+                .collect();
+            choices.push(choose_folder);
+            palette.fill(token, choices);
+        });
+    }
+
+    fn repository_entry(
+        repository: Repository,
+        home: Option<&Path>,
+        open: Rc<dyn Fn(String)>,
+    ) -> palette::Entry {
+        let source = match repository.source {
+            RepositorySource::Live => "Open in a shell",
+            RepositorySource::Saved => "Saved workspace",
+            RepositorySource::Recent => "Recent",
+            RepositorySource::Registered => "Workshop",
+        };
+        // Shorten the home folder for display only.
+        let shown = home
+            .and_then(|home| Path::new(&repository.root).strip_prefix(home).ok())
+            .map(|rest| {
+                if rest.as_os_str().is_empty() {
+                    "~".to_owned()
+                } else {
+                    format!("~/{}", rest.display())
+                }
+            })
+            .unwrap_or_else(|| repository.root.clone());
+        let detail = format!(
+            "{} · {shown} · {source}",
+            repository.branch.as_deref().unwrap_or("No branch")
+        );
+        let id = format!("repository:{}", repository.root);
+        let root = repository.root;
+        palette::Entry::new(&safe(&repository.name), &safe(&detail), move || {
+            open(root.clone())
+        })
+        .choice(&id)
     }
 
     fn local_tool(program: &str) -> Option<PathBuf> {
@@ -2593,6 +2815,116 @@ mod linux {
             Ok(Err(error)) => status.set_text(&safe(&error.to_string())),
             Err(_) => status.set_text("The command could not finish."),
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::{linux::repository_chooser, palette::Palette};
+    use gtk::{glib, prelude::*};
+    use std::{
+        cell::RefCell,
+        fs,
+        os::unix::fs::DirBuilderExt,
+        path::Path,
+        process::Command,
+        rc::Rc,
+        time::{Duration, Instant},
+    };
+
+    fn repository(path: &Path) {
+        fs::create_dir_all(path.join("src")).unwrap();
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &[
+                "-c",
+                "user.name=Kajo",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "start",
+            ],
+        ] {
+            let status = Command::new("/usr/bin/git")
+                .arg("-C")
+                .arg(path)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+    }
+
+    #[test]
+    fn the_repository_chooser_lists_a_live_repo_then_a_recent_one_and_opens_the_choice() {
+        gtk::test_synced(|| {
+            let root = std::env::temp_dir().join(format!("kajo-chooser-{}", std::process::id()));
+            fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+            let root = root.canonicalize().unwrap();
+            let (live, recent, data) = (
+                root.join("live-repo"),
+                root.join("recent-repo"),
+                root.join("data"),
+            );
+            repository(&live);
+            repository(&recent);
+            fs::DirBuilder::new().mode(0o700).create(&data).unwrap();
+            kajo::navigation::remember(&data, recent.to_str().unwrap()).unwrap();
+
+            let window = gtk::Window::new();
+            let overlay = gtk::Overlay::new();
+            overlay.set_child(Some(&gtk::Label::new(None)));
+            window.set_child(Some(&overlay));
+            window.present();
+            let palette = Palette::install(&overlay, || {});
+            let opened = Rc::new(RefCell::new(Vec::new()));
+            // A shell in a subdirectory still names its repository.
+            let shell = live.join("src").to_str().unwrap().to_owned();
+            repository_chooser(
+                &palette,
+                &window,
+                &data,
+                vec![shell],
+                &gtk::Label::new(None),
+                Rc::new({
+                    let opened = opened.clone();
+                    move |root| opened.borrow_mut().push(root)
+                }),
+            );
+            assert!(
+                palette.is_open(),
+                "the chooser opens before the list is ready"
+            );
+            let context = glib::MainContext::default();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while palette.shown().len() < 3 {
+                assert!(
+                    Instant::now() < deadline,
+                    "repositories were not listed: {:?}",
+                    palette.shown()
+                );
+                while context.iteration(false) {}
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let shown = palette.shown();
+            let titles: Vec<_> = shown.iter().map(|(title, _)| title.as_str()).collect();
+            assert_eq!(titles, ["live-repo", "recent-repo", "Choose Folder…"]);
+            assert_eq!(
+                shown[0].1,
+                format!("main · {} · Open in a shell", live.display())
+            );
+            assert_eq!(shown[1].1, format!("main · {} · Recent", recent.display()));
+            palette.activate_row(1);
+            assert_eq!(*opened.borrow(), [recent.to_str().unwrap()]);
+            assert!(!palette.is_open());
+            window.close();
+            fs::remove_dir_all(&root).unwrap();
+        });
     }
 }
 

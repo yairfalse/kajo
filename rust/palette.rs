@@ -63,6 +63,7 @@ impl Entry {
 pub enum Mode {
     Commands,
     Plugins,
+    Repositories,
 }
 
 impl Mode {
@@ -70,6 +71,7 @@ impl Mode {
         match self {
             Self::Commands => "Run a command",
             Self::Plugins => "Search plugin commands",
+            Self::Repositories => "Git Graph · choose a repository",
         }
     }
 }
@@ -258,6 +260,29 @@ impl Palette {
             glib::Propagation::Stop
         });
         self.card.add_controller(keys);
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.state.borrow().mode.is_some()
+    }
+
+    /// Titles and details of the rows on screen, in order.
+    #[cfg(test)]
+    pub fn shown(&self) -> Vec<(String, String)> {
+        self.state
+            .borrow()
+            .shown
+            .iter()
+            .map(|entry| (entry.title.clone(), entry.detail.clone()))
+            .collect()
+    }
+
+    /// Activate a row the way a click or Enter on it would.
+    #[cfg(test)]
+    pub fn activate_row(&self, index: i32) {
+        if let Some(row) = self.list.row_at_index(index) {
+            row.activate();
+        }
     }
 
     /// Open the palette, or refresh it in place when it already shows `mode`

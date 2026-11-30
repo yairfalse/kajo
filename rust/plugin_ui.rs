@@ -1,3 +1,4 @@
+use crate::palette::Palette;
 use gtk::{gio, glib, prelude::*};
 use kajo::plugin::{self, Action, Manifest, PluginCommand, View};
 use serde_json::Value;
@@ -6,6 +7,9 @@ use std::{
     rc::{Rc, Weak},
     sync::atomic::{AtomicU64, Ordering},
 };
+
+/// Offer another repository for this view: `(window, palette, open)`.
+pub type Switch = Rc<dyn Fn(&gtk::Window, &Rc<Palette>, Rc<dyn Fn(String)>)>;
 
 #[derive(Clone)]
 struct Page {
@@ -25,7 +29,10 @@ enum Mode {
 struct Pane {
     window: glib::WeakRef<gtk::Window>,
     provider: Manifest,
-    worktree: Option<String>,
+    worktree: RefCell<Option<String>>,
+    /// The command and input the view opened with; a repository switch reruns it.
+    root: (PluginCommand, Value),
+    repositories: Option<gtk::Button>,
     back: gtk::Button,
     refresh: gtk::Button,
     close: gtk::Button,
@@ -49,6 +56,7 @@ pub fn open(
     worktree: Option<String>,
     input: Value,
     exit: impl FnOnce() + 'static,
+    switch: Option<Switch>,
 ) -> gtk::Window {
     let window = gtk::Window::builder()
         .transient_for(parent)
@@ -79,14 +87,18 @@ pub fn open(
     for button in [&back, &refresh, &close] {
         button.add_css_class("flat");
     }
-    for part in [
-        back.upcast_ref::<gtk::Widget>(),
-        heading.upcast_ref(),
-        refresh.upcast_ref(),
-        close.upcast_ref(),
-    ] {
-        bar.append(part);
-    }
+    bar.append(&back);
+    bar.append(&heading);
+    // Git Graph can switch to another repository without leaving the view.
+    let repositories = switch.as_ref().map(|_| {
+        let button = gtk::Button::with_mnemonic("_Repositories");
+        button.add_css_class("flat");
+        button.set_tooltip_text(Some("Show another repository you are working in"));
+        bar.append(&button);
+        button
+    });
+    bar.append(&refresh);
+    bar.append(&close);
     root.append(&bar);
     let message = gtk::Label::new(None);
     message.set_xalign(0.0);
@@ -123,12 +135,24 @@ pub fn open(
     root.append(&list_scroll);
     let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     root.append(&buttons);
-    window.set_child(Some(&root));
+    let layer = gtk::Overlay::new();
+    layer.set_child(Some(&root));
+    window.set_child(Some(&layer));
+    let palette = Palette::install(&layer, {
+        let rows = rows.downgrade();
+        move || {
+            if let Some(rows) = rows.upgrade() {
+                rows.grab_focus();
+            }
+        }
+    });
 
     let pane = Rc::new(Pane {
         window: window.downgrade(),
         provider,
-        worktree,
+        worktree: RefCell::new(worktree),
+        root: (command.clone(), input.clone()),
+        repositories,
         back,
         refresh,
         close,
@@ -159,9 +183,30 @@ pub fn open(
     let keys = gtk::EventControllerKey::new();
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
     keys.connect_key_pressed({
-        let window = window.downgrade();
-        move |_, key, _, _| {
+        let (window, palette) = (window.downgrade(), Rc::downgrade(&palette));
+        let repositories = pane.repositories.as_ref().map(|button| button.downgrade());
+        move |_, key, _, modifiers| {
+            // A keyboard-activated GTK button clicks only after its pressed
+            // animation; answer the Alt+R mnemonic at once so typing that
+            // follows reaches the chooser.
+            if matches!(key, gtk::gdk::Key::r | gtk::gdk::Key::R)
+                && modifiers & gtk::accelerator_get_default_mod_mask()
+                    == gtk::gdk::ModifierType::ALT_MASK
+            {
+                if let Some(button) = repositories
+                    .as_ref()
+                    .and_then(|button| button.upgrade())
+                    .filter(|button| button.is_visible() && button.is_sensitive())
+                {
+                    button.emit_clicked();
+                    return glib::Propagation::Stop;
+                }
+            }
             if key != gtk::gdk::Key::Escape {
+                return glib::Propagation::Proceed;
+            }
+            // Esc leaves the repository chooser first, then the view.
+            if palette.upgrade().is_some_and(|palette| palette.is_open()) {
                 return glib::Propagation::Proceed;
             }
             if let Some(window) = window.upgrade() {
@@ -179,6 +224,24 @@ pub fn open(
             }
         }
     });
+    if let (Some(button), Some(switch)) = (pane.repositories.as_ref(), switch) {
+        let (weak, window, palette) = (Rc::downgrade(&pane), window.downgrade(), palette.clone());
+        button.connect_clicked(move |_| {
+            let Some(window) = window.upgrade() else {
+                return;
+            };
+            let weak = weak.clone();
+            switch(
+                &window,
+                &palette,
+                Rc::new(move |root| {
+                    if let Some(pane) = weak.upgrade() {
+                        pane.show_repository(root);
+                    }
+                }),
+            );
+        });
+    }
     pane.back.connect_clicked(with_pane(&pane, |pane| {
         pane.stop();
         if pane.pages.borrow().len() > 1 {
@@ -260,7 +323,7 @@ impl Pane {
         self.message.set_text("Working…");
         self.refresh.set_sensitive(false);
         self.buttons.set_sensitive(false);
-        let worktree = self.worktree.clone();
+        let worktree = self.worktree.borrow().clone();
         let provider = self.provider.clone();
         let original = self.pages.borrow().first().cloned();
         let weak: Weak<Self> = Rc::downgrade(self);
@@ -325,9 +388,19 @@ impl Pane {
         });
     }
 
+    /// Replace the view with the same command in another repository.
+    fn show_repository(self: &Rc<Self>, root: String) {
+        self.worktree.replace(Some(root));
+        let (command, input) = self.root.clone();
+        self.run(command, input, Mode::Root);
+    }
+
     fn render(self: &Rc<Self>) {
         let pages = self.pages.borrow();
         self.back.set_visible(pages.len() > 1);
+        if let Some(button) = &self.repositories {
+            button.set_visible(pages.len() <= 1);
+        }
         self.refresh
             .set_sensitive(pages.last().is_some_and(|page| !page.command.confirm));
         self.changing_rows.set(true);
@@ -509,6 +582,7 @@ impl Pane {
             .text(&text)
             .secondary_text(
                 self.worktree
+                    .borrow()
                     .as_deref()
                     .unwrap_or("This plugin action requires confirmation."),
             )

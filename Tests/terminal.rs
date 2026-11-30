@@ -531,6 +531,48 @@ fn real_keyboard_pty_vim_resize_and_worktree_switch() {
     });
     println!("PASS native history followed the shell into a linked checkout and opened its HEAD");
 
+    // The repository chooser lists this shell's linked checkout and the
+    // recently opened worktree, and opens the one picked by name.
+    let repo_head = git(&repo, &["rev-parse", "HEAD"]);
+    let commit = |head: &str| format!("^Kajo Workbench — Commit {}$", head.trim());
+    keys(&["windowfocus", "--sync", &window]);
+    keys(&["key", "ctrl+shift+k"]);
+    send("Git Graph for Another Repository");
+    send("my worktree");
+    let chosen = wait_for("Git Graph opened the chosen repository", || {
+        visible_window("^Kajo Workbench — Git: History$")
+    });
+    keys(&["windowfocus", "--sync", &chosen]);
+    keys(&["key", "Return"]);
+    wait_for("history of the chosen repository", || {
+        visible_window(&commit(&repo_head))
+    });
+    keys(&["key", "Escape"]);
+    wait_for("Escape closes the chosen history", || {
+        visible_window("^Kajo Workbench").is_none().then_some(())
+    });
+    // Repositories (Alt+R) switches the open graph in place.
+    keys(&["windowfocus", "--sync", &window]);
+    keys(&["mousemove", "--window", &window, "192", "23", "click", "1"]);
+    let graph = wait_for("history of the linked checkout", || {
+        visible_window("^Kajo Workbench — Git: History$")
+    });
+    keys(&["windowfocus", "--sync", &graph]);
+    keys(&["key", "alt+r"]);
+    send("my worktree");
+    // The title does not change with the repository; give the new rows time to land.
+    thread::sleep(Duration::from_millis(1500));
+    keys(&["key", "Return"]);
+    let switched = wait_for("the graph switched repository in place", || {
+        visible_window(&commit(&repo_head))
+    });
+    assert_eq!(switched, graph, "the switch opened another window");
+    keys(&["key", "Escape"]);
+    wait_for("Escape closes the switched graph", || {
+        visible_window("^Kajo Workbench").is_none().then_some(())
+    });
+    println!("PASS Git Graph listed known repositories, opened the chosen one, and switched another graph in place");
+
     keys(&["windowfocus", "--sync", &window]);
     send(r#"cd - >/dev/null"#);
     let rename_tab = || {
