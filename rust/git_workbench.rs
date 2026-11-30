@@ -127,7 +127,7 @@ fn git_error(output: &process::Output) -> Error {
     ))
 }
 
-fn no_external_filters(root: &Path) -> Result<()> {
+pub(crate) fn no_external_filters(root: &Path) -> Result<()> {
     let output = git(
         root,
         &["config", "--get-regexp", r"^filter\..*\.(clean|process)$"],

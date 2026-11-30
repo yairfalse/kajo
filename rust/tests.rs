@@ -540,6 +540,78 @@ fn agent_launch_and_review_use_the_verified_worktree() {
     );
 }
 
+#[test]
+fn review_changes_refuses_external_git_filters_before_running_git_status() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = Fixture::new();
+    let repo = fixture.0.join("filtered");
+    fs::create_dir(&repo).unwrap();
+    let git = |args: &[&str]| {
+        let output = Command::new("/usr/bin/git")
+            .args(["-c", "core.hooksPath=/dev/null", "-C"])
+            .arg(&repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    git(&["init", "-q"]);
+    fs::write(repo.join("checked.txt"), b"base\n").unwrap();
+    git(&["add", "checked.txt"]);
+    git(&[
+        "-c",
+        "user.name=Kajo",
+        "-c",
+        "user.email=kajo@example.invalid",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-qm",
+        "fixture",
+    ]);
+    let marker = fixture.0.join("filter-ran");
+    let filter = fixture.0.join("clean-filter");
+    fs::write(
+        &filter,
+        format!("#!/bin/sh\ntouch '{}'\nexec cat\n", marker.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&filter, fs::Permissions::from_mode(0o700)).unwrap();
+    git(&["config", "filter.marker.clean", filter.to_str().unwrap()]);
+    fs::write(repo.join(".gitattributes"), b"* filter=marker\n").unwrap();
+    let restat = || {
+        // Same size, new timestamps: Git must hash the file through its filter.
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        fs::write(repo.join("checked.txt"), b"base\n").unwrap();
+    };
+
+    // `git status` alone, run the way Review Changes runs it, reaches the filter.
+    restat();
+    let status = crate::core::git_command(&repo)
+        .unwrap()
+        .args(["status", "--short", "--untracked-files=normal"])
+        .output()
+        .unwrap();
+    assert!(status.status.success());
+    assert!(marker.exists(), "Git status did not run the clean filter");
+    fs::remove_file(&marker).unwrap();
+
+    restat();
+    let error = worktree_changes(&repo).unwrap_err().to_string();
+    assert!(error.contains("external Git filters"), "{error}");
+    assert!(!marker.exists(), "Review Changes ran a configured filter");
+
+    git(&["config", "--unset", "filter.marker.clean"]);
+    git(&["config", "filter.marker.process", filter.to_str().unwrap()]);
+    restat();
+    assert!(worktree_changes(&repo).is_err());
+    assert!(!marker.exists(), "Review Changes ran a process filter");
+}
+
 struct Fixture(PathBuf);
 
 impl Fixture {

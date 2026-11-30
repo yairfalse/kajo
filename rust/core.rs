@@ -261,6 +261,8 @@ impl AgentTool {
 pub fn worktree_changes(directory: &Path) -> Result<ViewData> {
     let worktree = resolve_worktree(directory)?;
     let root = Path::new(&worktree);
+    // Status and diff both hash working files through configured clean filters.
+    crate::git_workbench::no_external_filters(root)?;
     let status = git(root, &["status", "--short", "--untracked-files=normal"])?;
     let unstaged = git(
         root,
