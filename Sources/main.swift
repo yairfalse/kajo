@@ -77,7 +77,7 @@ final class Workshop: ObservableObject {
                         self.status = "Workshop unavailable: \(error.localizedDescription)"
                     }
                     self.loadPlugins()
-                    server.serve { [weak self] request in
+                    server.serve(stopped: { [weak self] message in DispatchQueue.main.async { self?.status = message } }) { [weak self] request in
                         if request.kind == .attention {
                             let signal = try AttentionSignal.read(request)
                             let receipt = UUID().uuidString.replacingOccurrences(of: "-", with: "")
@@ -2024,6 +2024,7 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
 @MainActor
 func runKajo() {
+    LocalTransport.raiseOpenFileLimit()
     let app = NSApplication.shared
     let probe = CommandLine.arguments.count == 2 &&
         ["--terminal-probe", "--typing-probe", "--git-review-probe", "--workspace-probe"].contains(CommandLine.arguments[1])

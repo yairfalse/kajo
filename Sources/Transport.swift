@@ -9,6 +9,19 @@ struct Reply: Codable {
 enum LocalTransport {
     static let frameLimit = 1024 * 1024
 
+    /// Raise the soft open-file limit toward the hard limit, up to 4096.
+    /// GUI apps start at 256 descriptors, and every terminal pane holds some.
+    @discardableResult
+    static func raiseOpenFileLimit() -> rlim_t {
+        var limit = rlimit()
+        guard getrlimit(RLIMIT_NOFILE, &limit) == 0 else { return 0 }
+        let target = min(4096, limit.rlim_max)
+        guard target > limit.rlim_cur else { return limit.rlim_cur }
+        var raised = limit
+        raised.rlim_cur = target
+        return setrlimit(RLIMIT_NOFILE, &raised) == 0 ? target : limit.rlim_cur
+    }
+
     static func directory(environment: [String: String] = ProcessInfo.processInfo.environment) throws -> URL {
         let dir: URL
         if let path = environment["KAJO_DATA_DIR"] {
@@ -202,12 +215,31 @@ final class LocalServer {
         try LocalTransport.writeFrame(client, reply)
     }
 
-    func serve(_ perform: @escaping (Request) throws -> Void) {
+    /// Only a broken listening socket is permanent. Descriptor, buffer or
+    /// memory exhaustion and aborted connections clear without a restart.
+    static func listenerSurvives(_ code: Int32) -> Bool {
+        ![EBADF, EINVAL, ENOTSOCK, EOPNOTSUPP, EFAULT].contains(code)
+    }
+
+    func serve(stopped: @escaping (String) -> Void = { _ in }, _ perform: @escaping (Request) throws -> Void) {
         DispatchQueue(label: "kajo.transport", qos: .userInitiated).async { [self] in
+            let firstPause: useconds_t = 10_000
+            var pause = firstPause
             while true {
                 let client = accept(fd, nil, nil)
-                if client < 0 && errno == EINTR { continue }
-                if client < 0 { return }
+                if client < 0 {
+                    let code = errno
+                    if code == EINTR { continue }
+                    guard Self.listenerSurvives(code) else {
+                        stopped("Kajo stopped accepting publications: \(String(cString: strerror(code))). Restart Kajo to publish again.")
+                        return
+                    }
+                    // Clients still waiting in the backlog are accepted after the pause.
+                    usleep(pause)
+                    pause = min(pause * 2, 1_000_000)
+                    continue
+                }
+                pause = firstPause
                 defer { close(client) }
                 guard fcntl(client, F_SETFD, FD_CLOEXEC) != -1 else { continue }
                 // Unauthorized peers and disconnected publishers do not receive a reply.

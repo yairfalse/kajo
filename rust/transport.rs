@@ -181,18 +181,86 @@ impl Server {
         Ok(server)
     }
 
-    pub fn serve(&self, mut perform: impl FnMut(Request) -> Result<()>) -> Result<()> {
-        for connection in self.listener.incoming() {
-            match connection {
-                Ok(stream) => {
-                    let _ = handle(stream, &mut perform);
-                }
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error) => return Err(error.into()),
+    pub fn serve(&self, perform: impl FnMut(Request) -> Result<()>) -> Result<()> {
+        serve_connections(
+            || self.listener.accept().map(|(stream, _)| stream),
+            std::thread::sleep,
+            perform,
+        )
+    }
+}
+
+const FIRST_PAUSE: Duration = Duration::from_millis(10);
+const LONGEST_PAUSE: Duration = Duration::from_secs(1);
+
+/// Whether a failed `accept` leaves the listener usable.
+fn listener_survives(error: &io::Error) -> bool {
+    // Only a broken listening socket is permanent. Descriptor, buffer or
+    // memory exhaustion and aborted connections clear without a restart.
+    !matches!(
+        error.raw_os_error(),
+        Some(libc::EBADF | libc::EINVAL | libc::ENOTSOCK | libc::EOPNOTSUPP | libc::EFAULT)
+    )
+}
+
+pub(crate) fn serve_connections(
+    mut accept: impl FnMut() -> io::Result<UnixStream>,
+    mut pause: impl FnMut(Duration),
+    mut perform: impl FnMut(Request) -> Result<()>,
+) -> Result<()> {
+    let mut delay = FIRST_PAUSE;
+    loop {
+        match accept() {
+            Ok(stream) => {
+                delay = FIRST_PAUSE;
+                let _ = handle(stream, &mut perform);
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) if listener_survives(&error) => {
+                // Clients still waiting in the backlog are accepted after the pause.
+                pause(delay);
+                delay = (delay * 2).min(LONGEST_PAUSE);
+            }
+            Err(error) => {
+                return Err(Error::new(format!(
+                    "Kajo stopped accepting publications: {error}. Restart Kajo to publish again."
+                )))
             }
         }
-        Ok(())
     }
+}
+
+/// Raise the soft open-file limit for a long-running app process.
+///
+/// GUI sessions often start at 256 descriptors, and every terminal pane holds
+/// some. Returns the soft limit in effect afterwards.
+pub fn raise_open_file_limit() -> io::Result<libc::rlim_t> {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // getrlimit and setrlimit only read or write the struct passed here.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if let Some(target) = open_file_target(limit.rlim_cur, limit.rlim_max) {
+        let raised = libc::rlimit {
+            rlim_cur: target,
+            rlim_max: limit.rlim_max,
+        };
+        if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raised) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        return Ok(target);
+    }
+    Ok(limit.rlim_cur)
+}
+
+/// The soft limit to request, if raising `soft` toward `hard` helps.
+pub(crate) fn open_file_target(soft: libc::rlim_t, hard: libc::rlim_t) -> Option<libc::rlim_t> {
+    const WANTED: libc::rlim_t = 4096;
+    let target = WANTED.min(hard);
+    (target > soft).then_some(target)
 }
 
 impl Drop for Server {

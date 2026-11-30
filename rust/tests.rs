@@ -541,6 +541,93 @@ fn agent_launch_and_review_use_the_verified_worktree() {
 }
 
 #[test]
+fn listener_backs_off_and_keeps_serving_after_transient_accept_failures() {
+    use std::{
+        cell::RefCell,
+        io::{self, BufRead, BufReader},
+        time::Duration,
+    };
+    let (client, accepted) = UnixStream::pair().unwrap();
+    let mut frame = serde_json::to_vec(&Request::new(Selection::Json, "[1]".into(), None)).unwrap();
+    frame.push(b'\n');
+    (&client).write_all(&frame).unwrap();
+    let transient = [
+        libc::EMFILE,
+        libc::ENFILE,
+        libc::ENOBUFS,
+        libc::ENOMEM,
+        libc::ECONNABORTED,
+        libc::EAGAIN,
+        libc::EINTR,
+        libc::EMFILE,
+        libc::EMFILE,
+        libc::EMFILE,
+        libc::EMFILE,
+    ];
+    let mut queue: Vec<io::Result<UnixStream>> = transient
+        .iter()
+        .map(|code| Err(io::Error::from_raw_os_error(*code)))
+        .chain([
+            Ok(accepted),
+            Err(io::Error::from_raw_os_error(libc::EMFILE)),
+            Err(io::Error::from_raw_os_error(libc::EBADF)),
+        ])
+        .collect();
+    queue.reverse();
+    let pauses = RefCell::new(Vec::new());
+    let handled = AtomicUsize::new(0);
+    let error = transport::serve_connections(
+        || {
+            queue
+                .pop()
+                .expect("the listener kept accepting after a fatal error")
+        },
+        |delay| pauses.borrow_mut().push(delay),
+        |request| {
+            handled.fetch_add(1, Ordering::SeqCst);
+            inspect(&request).map(drop)
+        },
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("stopped accepting publications"), "{error}");
+    assert!(queue.is_empty());
+    assert_eq!(handled.load(Ordering::SeqCst), 1);
+    let mut reply = String::new();
+    BufReader::new(&client).read_line(&mut reply).unwrap();
+    assert_eq!(reply, "{\"version\":1}\n");
+    let pauses = pauses.into_inner();
+    // Every transient failure except EINTR pauses; delays grow, cap, then reset.
+    assert_eq!(pauses.len(), transient.len());
+    assert!(pauses[..pauses.len() - 1]
+        .windows(2)
+        .all(|pair| pair[0] <= pair[1]));
+    assert!(pauses[0] < pauses[5] && pauses[9] == Duration::from_secs(1));
+    assert_eq!(pauses.last(), pauses.first());
+}
+
+#[test]
+fn app_raises_its_open_file_limit_toward_the_hard_limit_without_lowering_it() {
+    use transport::open_file_target;
+    assert_eq!(open_file_target(256, libc::RLIM_INFINITY), Some(4096));
+    assert_eq!(open_file_target(1024, 524_288), Some(4096));
+    assert_eq!(open_file_target(256, 1000), Some(1000));
+    assert_eq!(open_file_target(1000, 1000), None);
+    assert_eq!(open_file_target(65_536, 524_288), None);
+    let effective = transport::raise_open_file_limit().unwrap();
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    assert_eq!(
+        unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) },
+        0
+    );
+    assert_eq!(limit.rlim_cur, effective);
+    assert!(effective >= limit.rlim_max.min(4096));
+}
+
+#[test]
 fn review_changes_refuses_external_git_filters_before_running_git_status() {
     use std::os::unix::fs::PermissionsExt;
     let fixture = Fixture::new();

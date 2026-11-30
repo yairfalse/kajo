@@ -234,6 +234,60 @@ func verify(in dir: URL, coreOnly: Bool) throws {
     try require(badReply.error != nil, "Real server acknowledged invalid publisher data")
     try rejects("Two servers acquired the same socket") { _ = try LocalServer(directory: dir) }
     print("PASS real Unix socket publication, invalid data, lock permissions, and instance exclusion")
+
+    try verifyListenerSurvivesDescriptorExhaustion(in: dir, request: request)
+}
+
+func verifyListenerSurvivesDescriptorExhaustion(in dir: URL, request: Request) throws {
+    var original = rlimit()
+    try require(getrlimit(RLIMIT_NOFILE, &original) == 0, "Could not read the open-file limit")
+    var lowered = original
+    lowered.rlim_cur = 256
+    try require(setrlimit(RLIMIT_NOFILE, &lowered) == 0, "Could not lower the open-file limit")
+    let raised = LocalTransport.raiseOpenFileLimit()
+    var current = rlimit()
+    try require(getrlimit(RLIMIT_NOFILE, &current) == 0 && current.rlim_cur == raised &&
+                raised == min(4096, original.rlim_max), "Kajo did not raise its open-file limit toward the hard limit")
+    try require(LocalTransport.raiseOpenFileLimit() == raised, "Raising the open-file limit again changed it")
+    try require(setrlimit(RLIMIT_NOFILE, &lowered) == 0, "Could not lower the open-file limit")
+    var spare: [Int32] = []
+    var restored = false
+    func restore() {
+        if restored { return }
+        restored = true
+        spare.forEach { close($0) }
+        spare = []
+        var limit = original
+        setrlimit(RLIMIT_NOFILE, &limit)
+    }
+    defer { restore() }
+    while true {
+        let fd = dup(STDERR_FILENO)
+        if fd < 0 { break }
+        spare.append(fd)
+    }
+    try require(errno == EMFILE && !spare.isEmpty, "Could not exhaust descriptors for the listener test")
+    close(spare.removeLast())
+    // The client takes the last descriptor, so Kajo's accept fails with EMFILE.
+    let starved = try LocalTransport.makeSocket()
+    defer { close(starved) }
+    try LocalTransport.configure(starved)
+    let connected = try LocalTransport.withAddress(dir) { connect(starved, $0, $1) }
+    try require(connected == 0, "Could not queue a connection while descriptors were exhausted")
+    Thread.sleep(forTimeInterval: 0.2)
+    restore()
+    // XNU closes a connection whose accept fails with EMFILE.
+    var byte: UInt8 = 0
+    try require(recv(starved, &byte, 1, MSG_DONTWAIT) == 0,
+                "The connection that arrived without a free descriptor stayed open; EMFILE was not exercised")
+    let reply = try LocalTransport.call(request, directory: dir)
+    try require(reply.error == nil && reply.version == 1, "The listener did not recover after EMFILE")
+    try require(LocalServer.listenerSurvives(EMFILE) && LocalServer.listenerSurvives(ECONNABORTED) &&
+                LocalServer.listenerSurvives(ENOBUFS) && LocalServer.listenerSurvives(ENOMEM) &&
+                LocalServer.listenerSurvives(ENFILE) && LocalServer.listenerSurvives(EAGAIN) &&
+                !LocalServer.listenerSurvives(EBADF) && !LocalServer.listenerSurvives(EINVAL),
+                "Accept failures were classified as permanent or transient incorrectly")
+    print("PASS the listener paused through descriptor exhaustion and kept serving")
 }
 
 func verifyDesktop(appExecutable: URL, cliExecutable: URL, in dir: URL) throws {
