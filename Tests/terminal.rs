@@ -536,7 +536,7 @@ fn real_keyboard_pty_vim_resize_and_worktree_switch() {
         linked.to_str().unwrap()
     );
     keys(&["windowfocus", "--sync", &window]);
-    keys(&["mousemove", "--window", &window, "114", "23", "click", "1"]);
+    keys(&["mousemove", "--window", &window, "192", "23", "click", "1"]);
     let history = wait_for("native history view", || {
         visible_window("^Kajo Workbench — Git: History$")
     });

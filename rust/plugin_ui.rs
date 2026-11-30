@@ -49,7 +49,7 @@ pub fn open(
     worktree: Option<String>,
     input: Value,
     exit: impl FnOnce() + 'static,
-) {
+) -> gtk::Window {
     let window = gtk::Window::builder()
         .transient_for(parent)
         .destroy_with_parent(true)
@@ -233,6 +233,7 @@ pub fn open(
         pane.run(command, input, Mode::Root);
     }
     window.present();
+    window
 }
 
 fn with_pane(pane: &Rc<Pane>, f: impl Fn(&Rc<Pane>) + 'static) -> impl Fn(&gtk::Button) + 'static {

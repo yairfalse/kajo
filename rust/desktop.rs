@@ -228,6 +228,42 @@ mod linux {
         refresh
     }
 
+    /// A title bar action that shows the focus bar while its instrument is open.
+    #[derive(Clone)]
+    struct Instrument {
+        button: glib::WeakRef<gtk::Button>,
+        open: Rc<Cell<u32>>,
+    }
+
+    impl Instrument {
+        fn new(button: &gtk::Button) -> Self {
+            Self {
+                button: button.downgrade(),
+                open: Rc::default(),
+            }
+        }
+
+        fn track(&self, window: &gtk::Window) {
+            self.open.set(self.open.get() + 1);
+            self.show();
+            let instrument = self.clone();
+            window.connect_destroy(move |_| {
+                instrument.open.set(instrument.open.get().saturating_sub(1));
+                instrument.show();
+            });
+        }
+
+        fn show(&self) {
+            if let Some(button) = self.button.upgrade() {
+                if self.open.get() > 0 {
+                    button.add_css_class("kajo-active");
+                } else {
+                    button.remove_css_class("kajo-active");
+                }
+            }
+        }
+    }
+
     fn button(label: &str, row: &gtk::Box) -> gtk::Button {
         let button = gtk::Button::with_label(label);
         row.append(&button);
@@ -606,26 +642,37 @@ mod linux {
             };
             ruled(&heading);
             heading.connect_visible_notify(ruled);
-            let commands_button = gtk::Button::from_icon_name("system-run-symbolic");
+            // Title bar actions, spaced and labelled; the active instrument's
+            // button carries the focus bar.
+            let action = |label: &str, tooltip: &str| {
+                let button = gtk::Button::with_label(label);
+                button.add_css_class("kajo-action");
+                button.set_focus_on_click(false);
+                button.set_tooltip_text(Some(tooltip));
+                header.pack_start(&button);
+                button
+            };
+            let plugins = action("Plugins", "Loading plugins…");
+            plugins.set_sensitive(false);
+            let return_button = action(
+                "Return",
+                "What changed in this workspace since you last looked",
+            );
+            let graph = action("Git Graph", "Loading plugins…");
+            graph.set_sensitive(false);
+            let commands_button = gtk::Button::new();
+            let commands = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            commands.append(&gtk::Label::new(Some("Commands")));
+            let keycap = gtk::Label::new(Some("Ctrl+Shift+K"));
+            keycap.add_css_class("kajo-keycap");
+            keycap.set_valign(gtk::Align::Center);
+            commands.append(&keycap);
+            commands_button.set_child(Some(&commands));
             commands_button.add_css_class("kajo-action");
-            commands_button.set_tooltip_text(Some("Commands (Ctrl+Shift+K)"));
+            commands_button.set_focus_on_click(false);
+            commands_button.set_tooltip_text(Some("Open the command palette (Ctrl+Shift+K)"));
             commands_button.update_property(&[gtk::accessible::Property::Label("Commands")]);
             header.pack_end(&commands_button);
-            let plugins = gtk::Button::with_label("Plugins");
-            plugins.add_css_class("kajo-action");
-            plugins.set_sensitive(false);
-            plugins.set_tooltip_text(Some("Loading plugins…"));
-            header.pack_start(&plugins);
-            let graph = gtk::Button::with_label("Git Graph");
-            graph.add_css_class("kajo-action");
-            graph.set_sensitive(false);
-            graph.set_tooltip_text(Some("Loading plugins…"));
-            header.pack_start(&graph);
-            let return_button = gtk::Button::with_label("Return");
-            return_button.add_css_class("kajo-action");
-            return_button
-                .set_tooltip_text(Some("Review context for this pane’s starting workspace"));
-            header.pack_start(&return_button);
             window.set_titlebar(Some(&header));
             root.append(&status);
             window.set_child(Some(&root));
@@ -870,6 +917,7 @@ mod linux {
         window.add_action(&new_shell);
         app.set_accels_for_action("win.open-terminal", &["<Control><Shift>t"]);
 
+        let return_instrument = Instrument::new(&return_button);
         return_button.connect_clicked({
             let (window, deck, data) = (window.downgrade(), deck.clone(), data.clone());
             let (panel, inspector, status) = (panel.clone(), inspector.clone(), status.clone());
@@ -955,6 +1003,7 @@ mod linux {
                     },
                 );
                 return_window.add_css_class("kajo-instrument");
+                return_instrument.track(&return_window);
                 opened.replace(Some((workspace, return_window.downgrade())));
             }
         });
@@ -1904,25 +1953,27 @@ mod linux {
             }
         });
         window.add_controller(keys);
+        let host = PluginHost {
+            window: window.downgrade(),
+            repo: repo.clone(),
+            deck: deck.clone(),
+            status: status.clone(),
+            plugins: Instrument::new(&controls[1]),
+            graph: Instrument::new(&controls[2]),
+        };
         let refresh = {
             let (plugins_button, graph_button) = (controls[1].clone(), controls[2].clone());
-            let (app, window, repo, deck, status) = (
+            let (app, window, status, host) = (
                 app.downgrade(),
                 window.downgrade(),
-                repo.clone(),
-                deck.clone(),
                 status.clone(),
+                host.clone(),
             );
             let (entries, bindings, defaults) =
                 (entries.clone(), bindings.clone(), defaults.clone());
             move |after: Box<dyn FnOnce()>| {
-                let (app, window, repo, deck, status) = (
-                    app.clone(),
-                    window.clone(),
-                    repo.clone(),
-                    deck.clone(),
-                    status.clone(),
-                );
+                let (app, window, status, host) =
+                    (app.clone(), window.clone(), status.clone(), host.clone());
                 let (plugins_button, graph_button) = (plugins_button.clone(), graph_button.clone());
                 let (entries, bindings, defaults) =
                     (entries.clone(), bindings.clone(), defaults.clone());
@@ -1935,7 +1986,7 @@ mod linux {
                         )
                     })
                     .await;
-                    let (Some(app), Some(window)) = (app.upgrade(), window.upgrade()) else {
+                    let (Some(app), Some(_)) = (app.upgrade(), window.upgrade()) else {
                         return;
                     };
                     let Ok((providers, saved)) = result else {
@@ -1965,26 +2016,11 @@ mod linux {
                                             ""
                                         }
                                     );
-                                    let (provider, command, window, repo, deck, status) = (
-                                        provider.clone(),
-                                        command.clone(),
-                                        window.downgrade(),
-                                        repo.clone(),
-                                        deck.clone(),
-                                        status.clone(),
-                                    );
+                                    let (provider, command, host) =
+                                        (provider.clone(), command.clone(), host.clone());
                                     entries.borrow_mut().push(
                                         palette::Entry::new(&title, &detail, move || {
-                                            if let Some(window) = window.upgrade() {
-                                                open_plugin(
-                                                    window,
-                                                    provider.clone(),
-                                                    command.clone(),
-                                                    repo.clone(),
-                                                    deck.clone(),
-                                                    status.clone(),
-                                                );
-                                            }
+                                            open_plugin(&host, provider.clone(), command.clone())
                                         })
                                         .plugin(&id, &key),
                                     );
@@ -2260,14 +2296,27 @@ mod linux {
         }
     }
 
-    fn open_plugin(
-        window: gtk::ApplicationWindow,
-        provider: Manifest,
-        command: PluginCommand,
+    /// What a plugin command needs from the main window.
+    #[derive(Clone)]
+    struct PluginHost {
+        window: glib::WeakRef<gtk::ApplicationWindow>,
         repo: gtk::ComboBoxText,
         deck: Deck,
         status: gtk::Label,
-    ) {
+        plugins: Instrument,
+        graph: Instrument,
+    }
+
+    fn open_plugin(host: &PluginHost, provider: Manifest, command: PluginCommand) {
+        let Some(window) = host.window.upgrade() else {
+            return;
+        };
+        let (repo, deck, status) = (&host.repo, host.deck.clone(), host.status.clone());
+        let instrument = if provider.id == "kajo.git" && command.id == "history" {
+            host.graph.clone()
+        } else {
+            host.plugins.clone()
+        };
         let origin = deck.active();
         let input = if command.context.needs_selection() {
             match origin
@@ -2354,7 +2403,7 @@ mod linux {
             if history && !still_active() {
                 return;
             }
-            plugin_ui::open(&window, provider, command, worktree, input, {
+            let view = plugin_ui::open(&window, provider, command, worktree, input, {
                 let window = window.downgrade();
                 move || {
                     if let Some(window) = window.upgrade() {
@@ -2368,6 +2417,7 @@ mod linux {
                     }
                 }
             });
+            instrument.track(&view);
         });
     }
 
