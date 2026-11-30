@@ -7,8 +7,9 @@ import AppKit
 extension KajoApp {
     @MainActor
     func runRepositoryProbe(_ window: NSWindow) {
-        NSApplication.shared.activate(ignoringOtherApps: true)
-        window.makeKeyAndOrderFront(nil)
+        // Show the window without activating Kajo, so the probe never takes the
+        // keyboard from whatever the person is typing in.
+        window.orderFrontRegardless()
         Task { @MainActor in
             var result: Int32 = 0
             let fixture = URL(fileURLWithPath: "/private/tmp", isDirectory: true)
@@ -168,6 +169,13 @@ extension KajoApp {
                 && InstrumentStyle.chrome.ground == 0xF2E8D5
         }
         await snapshot("paper-theme")
+        if snapshots {
+            model.showCommands()
+            try await waitFor("the palette on Paper") { model.paletteVisible && window.firstResponder is NSTextView }
+            await snapshot("paper-palette")
+            model.paletteVisible = false
+            try await waitFor("focus back after the Paper palette") { window.firstResponder === origin.terminal }
+        }
         var ink = paper
         ink.theme = .kajo
         deck.applyPreferences(ink)
