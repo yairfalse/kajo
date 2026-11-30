@@ -4,6 +4,7 @@ use crate::{
     agent_context, inspect, resolve_worktree, worktree_changes, AgentContext, AgentTool, Error,
     Request, Result, Workspace,
 };
+use crate::{context, navigation, preferences};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
@@ -63,6 +64,48 @@ enum Call {
     AttentionToken,
     AttentionSignal {
         request: Request,
+    },
+    NavigationLoad,
+    NavigationRemember {
+        root: String,
+    },
+    NavigationSave {
+        root: String,
+        name: String,
+        navigation_tabs: Vec<navigation::Tab>,
+    },
+    NavigationForget {
+        root: String,
+    },
+    ContextSnapshot {
+        root: String,
+    },
+    ContextChange {
+        root: String,
+        context_action: context::Action,
+    },
+    ContextPublication {
+        root: String,
+        context_view: crate::ViewData,
+        context_source: Option<context::Source>,
+    },
+    ContextAttention {
+        root: String,
+        reason: String,
+        context_source: Option<context::Source>,
+    },
+    ContextTerminalExit {
+        root: String,
+        exit_code: Option<u8>,
+    },
+    ContextEvidence {
+        root: String,
+        record_id: u64,
+    },
+    ContextAttentionRoots,
+    LoadPreferences,
+    SavePreferences {
+        preferences: Box<preferences::Preferences>,
     },
     Plugins,
     PluginPreview {
@@ -146,6 +189,86 @@ fn dispatch(call: Call) -> Result<Value> {
         } => serde_json::to_value(work_sessions(Path::new(&executable), &worktrees)?)?,
         Call::AttentionToken => json!(issue_attention_token()?),
         Call::AttentionSignal { request } => serde_json::to_value(AttentionSignal::read(request)?)?,
+        Call::NavigationLoad => {
+            serde_json::to_value(navigation::load(&crate::Locations::resolve()?.data)?)?
+        }
+        Call::NavigationRemember { root } => {
+            navigation::remember(&crate::Locations::resolve()?.data, &root)?;
+            json!(true)
+        }
+        Call::NavigationSave {
+            root,
+            name,
+            navigation_tabs,
+        } => {
+            navigation::save(
+                &crate::Locations::resolve()?.data,
+                &root,
+                &name,
+                navigation_tabs,
+            )?;
+            json!(true)
+        }
+        Call::NavigationForget { root } => {
+            navigation::forget(&crate::Locations::resolve()?.data, &root)?;
+            json!(true)
+        }
+        Call::ContextAttentionRoots => json!(context::attention_roots(
+            &crate::Locations::resolve()?.data
+        )?),
+        Call::ContextSnapshot { root } => serde_json::to_value(context::snapshot(
+            &crate::Locations::resolve()?.data,
+            &root,
+        )?)?,
+        Call::ContextChange {
+            root,
+            context_action,
+        } => {
+            context::change(&crate::Locations::resolve()?.data, &root, context_action)?;
+            json!(true)
+        }
+        Call::ContextPublication {
+            root,
+            context_view,
+            context_source,
+        } => {
+            context::record_publication(
+                &crate::Locations::resolve()?.data,
+                &root,
+                &context_view,
+                context_source,
+            )?;
+            json!(true)
+        }
+        Call::ContextAttention {
+            root,
+            reason,
+            context_source,
+        } => {
+            context::record_attention(
+                &crate::Locations::resolve()?.data,
+                &root,
+                &reason,
+                context_source,
+            )?;
+            json!(true)
+        }
+        Call::ContextTerminalExit { root, exit_code } => {
+            context::record_terminal_exit(&crate::Locations::resolve()?.data, &root, exit_code)?;
+            json!(true)
+        }
+        Call::ContextEvidence { root, record_id } => serde_json::to_value(context::evidence(
+            &crate::Locations::resolve()?.data,
+            &root,
+            record_id,
+        )?)?,
+        Call::LoadPreferences => serde_json::to_value(preferences::Preferences::load(
+            &crate::Locations::resolve()?.data,
+        )?)?,
+        Call::SavePreferences { preferences } => {
+            preferences.save(&crate::Locations::resolve()?.data)?;
+            json!(true)
+        }
         Call::Plugins => serde_json::to_value(crate::plugin::load_current()?)?,
         Call::PluginPreview { path } => {
             let manifest = crate::plugin::read_manifest(Path::new(&path))?;

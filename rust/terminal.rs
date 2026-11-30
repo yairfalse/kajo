@@ -1,50 +1,27 @@
+use crate::terminal_settings;
 use gtk::{gdk, gio, glib, prelude::*};
 use kajo::attention::{issue_attention_token, AttentionSignal, ATTENTION_TOKEN_ENV};
+use kajo::context::Source;
+use kajo::navigation::{Entry, Tab};
+use kajo::preferences::Preferences;
 use kajo::workbench::WorkSession;
-use kajo::{AgentContext, AgentTool, Error, Result, PANE_TOKEN_ENV};
+use kajo::{resolve_worktree, AgentContext, AgentTool, Error, Result, PANE_TOKEN_ENV};
 use std::{
     cell::{Cell, RefCell},
     env,
-    path::Path,
+    path::{Path, PathBuf},
     rc::Rc,
     time::{SystemTime, UNIX_EPOCH},
 };
 use vte::prelude::*;
 
 const MAX_PANES: u32 = 12;
-const SCROLLBACK_LINES: i64 = 10_000;
-const FONT_SIZE: f64 = 12.0;
 
 fn program_title(title: &str) -> String {
     title.chars().take(256).filter(|ch| {
         !ch.is_control()
             && !matches!(ch, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
     }).collect::<String>().trim().chars().take(80).collect()
-}
-
-fn style_terminal(terminal: &vte::Terminal) {
-    fn color(rgb: u32) -> gdk::RGBA {
-        let channel = |shift: u32| ((rgb >> shift) & 255u32) as f32 / 255.0;
-        gdk::RGBA::new(channel(16), channel(8), channel(0), 1.0)
-    }
-    // Ghostty's stock named ANSI colors; VTE supplies the rest of the cube.
-    let ansi = [
-        0x1D1F21, 0xCC6666, 0xB5BD68, 0xF0C674, 0x81A2BE, 0xB294BB, 0x8ABEB7, 0xC5C8C6, 0x666666,
-        0xD54E53, 0xB9CA4A, 0xE7C547, 0x7AA6DA, 0xC397D8, 0x70C0B1, 0xEAEAEA,
-    ]
-    .map(color);
-    let background = color(0x282C34);
-    let foreground = color(0xFFFFFF);
-    terminal.set_colors(Some(&foreground), Some(&background), &ansi.each_ref());
-    terminal.set_color_cursor(Some(&foreground));
-    terminal.set_color_cursor_foreground(Some(&background));
-    terminal.set_color_highlight(Some(&color(0x4A5D78)));
-    terminal.set_color_highlight_foreground(Some(&foreground));
-    terminal.set_font(Some(&gtk::pango::FontDescription::from_string(&format!(
-        "JetBrains Mono, monospace {FONT_SIZE}"
-    ))));
-    terminal.set_cursor_shape(vte::CursorShape::Block);
-    terminal.add_css_class("kajo-screen");
 }
 
 #[derive(Clone)]
@@ -55,17 +32,118 @@ pub struct Deck {
     attention: Rc<RefCell<AttentionTabs>>,
     panes: Panes,
     on_focus: PaneFocus,
+    on_exit: PaneExit,
+    preferences: Rc<RefCell<Preferences>>,
 }
 
 type Panes = Rc<RefCell<Vec<Pane>>>;
 type PaneFocus = Rc<RefCell<Option<Box<dyn Fn(&vte::Terminal)>>>>;
+type PaneExit = Rc<RefCell<Option<Box<dyn Fn(&str, Option<u8>)>>>>;
+pub type SourceRoute = (String, Source);
 
 struct Pane {
     terminal: glib::WeakRef<vte::Terminal>,
     title: glib::WeakRef<gtk::Label>,
     close: glib::WeakRef<gtk::Button>,
     token: String,
+    source_id: String,
     child_pid: Rc<Cell<Option<i32>>>,
+    workspace: String,
+}
+
+#[derive(Default)]
+struct ShellDirectory {
+    cwd: Option<String>,
+    worktree: Option<String>,
+    workspace: Option<String>,
+}
+
+impl ShellDirectory {
+    fn worktree(path: Option<&str>) -> Self {
+        Self {
+            cwd: path.map(str::to_owned),
+            worktree: path.map(str::to_owned),
+            workspace: None,
+        }
+    }
+
+    fn restored(root: &str, cwd: String) -> Self {
+        Self {
+            worktree: resolve_worktree(Path::new(&cwd)).ok(),
+            cwd: Some(cwd),
+            workspace: Some(root.into()),
+        }
+    }
+}
+
+pub struct WorkspaceLayout {
+    tabs: Vec<WorkspaceTab>,
+    skipped: usize,
+}
+
+struct WorkspaceTab {
+    title: Option<String>,
+    directory: ShellDirectory,
+    split: Option<ShellDirectory>,
+    stacked: bool,
+}
+
+impl WorkspaceLayout {
+    // Resolve saved directories off the GTK thread. A surviving split can
+    // still open as its own tab if the original first directory is gone.
+    pub fn prepare(entry: Entry) -> Result<Self> {
+        let mut skipped = 0;
+        let mut keep = |cwd: String| {
+            if Path::new(&cwd).is_dir() {
+                Some(ShellDirectory::restored(&entry.root, cwd))
+            } else {
+                skipped += 1;
+                None
+            }
+        };
+        let mut tabs = Vec::new();
+        let saved = if entry.tabs.is_empty() {
+            vec![Tab {
+                title: None,
+                directory: entry.root.clone(),
+                split_directory: None,
+                stacked: false,
+            }]
+        } else {
+            entry.tabs
+        };
+        for tab in saved {
+            let title = tab.title;
+            let stacked = tab.stacked;
+            match (keep(tab.directory), tab.split_directory.and_then(&mut keep)) {
+                (Some(directory), split) => tabs.push(WorkspaceTab {
+                    title,
+                    directory,
+                    split,
+                    stacked,
+                }),
+                (None, Some(directory)) => tabs.push(WorkspaceTab {
+                    title,
+                    directory,
+                    split: None,
+                    stacked: false,
+                }),
+                (None, None) => {}
+            }
+        }
+        if tabs.is_empty() {
+            if !Path::new(&entry.root).is_dir() {
+                return Err(Error::new("No workspace directories are available."));
+            }
+            tabs.push(WorkspaceTab {
+                title: None,
+                directory: ShellDirectory::restored(&entry.root, entry.root.clone()),
+                split: None,
+                stacked: false,
+            });
+        }
+        Ok(Self { tabs, skipped })
+    }
 }
 
 fn active_in(panes: &Panes, page: &gtk::Widget) -> Option<(vte::Terminal, Option<gtk::Label>)> {
@@ -126,7 +204,13 @@ struct AttentionTab {
     mark: glib::WeakRef<gtk::Label>,
     token: String,
     launcher: Rc<Cell<Option<(i32, u64)>>>,
-    pending: Option<(u64, String)>,
+    pending: Option<PendingAttention>,
+}
+
+struct PendingAttention {
+    order: u64,
+    reason: String,
+    receipt: String,
 }
 
 pub struct SelectedCommit {
@@ -136,7 +220,7 @@ pub struct SelectedCommit {
 }
 
 impl Deck {
-    pub fn new(heading: &gtk::Label) -> Self {
+    pub fn new(heading: &gtk::Label, preferences: Preferences) -> Self {
         let widget = gtk::Notebook::new();
         widget.set_vexpand(true);
         widget.set_scrollable(true);
@@ -180,26 +264,189 @@ impl Deck {
             attention: Rc::default(),
             panes,
             on_focus: Rc::default(),
+            on_exit: Rc::default(),
+            preferences: Rc::new(RefCell::new(preferences)),
         }
     }
 
-    pub fn open(
-        &self,
-        window: &gtk::ApplicationWindow,
-        path: Option<&str>,
-        status: &gtk::Label,
-    ) -> Result<()> {
+    pub fn open_initial(&self, window: &gtk::ApplicationWindow, status: &gtk::Label) -> Result<()> {
         self.start(
             window,
-            path,
+            ShellDirectory::default(),
             status,
-            vec![login_shell()?, "-i".into()],
+            self.shell_args()?,
             None,
             None,
         )
     }
 
-    pub fn split(&self, window: &gtk::ApplicationWindow, status: &gtk::Label) -> Result<()> {
+    pub fn open_here(&self, window: &gtk::ApplicationWindow, status: &gtk::Label) -> Result<()> {
+        self.start(
+            window,
+            self.inherited_directory(),
+            status,
+            self.shell_args()?,
+            None,
+            None,
+        )
+    }
+
+    pub fn activate_workspace(&self, root: &str, worktree: bool) -> bool {
+        let Some(terminal) = self.recent_pane(|key| key == root) else {
+            return false;
+        };
+        if worktree {
+            let mut worktrees = self.worktrees.borrow_mut();
+            if !worktrees.iter().any(|(pane, _)| pane == &terminal) {
+                worktrees.push((terminal.clone(), root.into()));
+            }
+        }
+        self.activate(&terminal)
+    }
+
+    pub fn live_workspace_roots(&self) -> Vec<String> {
+        let mut seen = std::collections::HashSet::new();
+        self.panes
+            .borrow()
+            .iter()
+            .rev()
+            .filter(|pane| {
+                pane.terminal
+                    .upgrade()
+                    .is_some_and(|terminal| terminal.is_input_enabled())
+            })
+            .filter(|pane| seen.insert(&pane.workspace))
+            .map(|pane| pane.workspace.clone())
+            .collect()
+    }
+
+    pub fn previous_workspace(&self) -> Result<()> {
+        let current = self.active_workspace();
+        if self
+            .recent_pane(|key| current.as_deref() != Some(key))
+            .is_some_and(|terminal| self.activate(&terminal))
+        {
+            Ok(())
+        } else {
+            Err(Error::new("No other workspace has a live terminal."))
+        }
+    }
+
+    fn recent_pane(&self, matches: impl Fn(&str) -> bool) -> Option<vte::Terminal> {
+        self.panes.borrow().iter().rev().find_map(|pane| {
+            matches(&pane.workspace)
+                .then(|| pane.terminal.upgrade())
+                .flatten()
+                .filter(vte::Terminal::is_input_enabled)
+        })
+    }
+
+    pub fn workspace_tabs(&self, root: &str) -> Result<Vec<Tab>> {
+        let mut tabs = Vec::new();
+        for index in 0..self.widget.n_pages() {
+            let Some(page) = self
+                .widget
+                .nth_page(Some(index))
+                .and_downcast::<gtk::Paned>()
+            else {
+                continue;
+            };
+            let mut directories = Vec::new();
+            for terminal in [page.start_child(), page.end_child()]
+                .into_iter()
+                .flatten()
+                .filter_map(|child| child.downcast::<vte::Terminal>().ok())
+            {
+                if terminal.is_input_enabled()
+                    && self.workspace_for(&terminal, false).as_deref() == Some(root)
+                {
+                    let directory = self
+                        .child_directory(&terminal)
+                        .and_then(|path| path.into_os_string().into_string().ok())
+                        .ok_or_else(|| {
+                            Error::new("A live terminal’s local directory is unavailable.")
+                        })?;
+                    directories.push(directory);
+                }
+            }
+            let mut directories = directories.into_iter();
+            if let Some(directory) = directories.next() {
+                let split_directory = directories.next();
+                tabs.push(Tab {
+                    title: tab_name(&self.widget, page.upcast_ref())
+                        .map(|label| label.text().to_string())
+                        .filter(|title| !title.is_empty()),
+                    directory,
+                    stacked: split_directory.is_some()
+                        && page.orientation() == gtk::Orientation::Vertical,
+                    split_directory,
+                });
+            }
+        }
+        if tabs.is_empty() {
+            return Err(Error::new("Open a live terminal before saving its layout."));
+        }
+        Ok(tabs)
+    }
+
+    pub fn restore_workspace(
+        &self,
+        window: &gtk::ApplicationWindow,
+        layout: WorkspaceLayout,
+        status: &gtk::Label,
+    ) -> Result<usize> {
+        let count: usize = layout
+            .tabs
+            .iter()
+            .map(|tab| 1 + usize::from(tab.split.is_some()))
+            .sum();
+        if self.panes.borrow().len() + count > MAX_PANES as usize {
+            return Err(Error::new(
+                "Close some terminals before restoring this workspace layout.",
+            ));
+        }
+        let argv = self.shell_args()?;
+        for WorkspaceTab {
+            title,
+            directory,
+            split,
+            stacked,
+        } in layout.tabs
+        {
+            let page = gtk::Paned::new(pane_orientation(stacked));
+            page.set_resize_start_child(true);
+            page.set_resize_end_child(true);
+            self.start(
+                window,
+                directory,
+                status,
+                argv.clone(),
+                None,
+                Some(page.clone()),
+            )?;
+            if let Some(split) = split {
+                self.start(
+                    window,
+                    split,
+                    status,
+                    argv.clone(),
+                    None,
+                    Some(page.clone()),
+                )?;
+            }
+            if let Some(title) = title {
+                self.set_tab_name(page.upcast_ref(), &title);
+            }
+        }
+        Ok(layout.skipped)
+    }
+
+    pub fn split(
+        &self,
+        window: &gtk::ApplicationWindow,
+        status: &gtk::Label,
+        stacked: bool,
+    ) -> Result<()> {
         let page = self
             .widget
             .nth_page(self.widget.current_page())
@@ -208,12 +455,12 @@ impl Deck {
         if page.start_child().is_some() && page.end_child().is_some() {
             return Err(Error::new("This tab already has two panes."));
         }
-        let worktree = self.active_worktree().ok().map(|(_, path)| path);
+        page.set_orientation(pane_orientation(stacked));
         self.start(
             window,
-            worktree.as_deref(),
+            self.inherited_directory(),
             status,
-            vec![login_shell()?, "-i".into()],
+            self.shell_args()?,
             None,
             Some(page),
         )
@@ -229,7 +476,7 @@ impl Deck {
     ) -> Result<()> {
         self.start(
             window,
-            Some(&context.worktree),
+            ShellDirectory::worktree(Some(&context.worktree)),
             status,
             tool.launch_args(context, task)?,
             Some(tool.label()),
@@ -237,10 +484,44 @@ impl Deck {
         )
     }
 
+    fn shell_args(&self) -> Result<Vec<String>> {
+        let settings = self.preferences.borrow();
+        let shell = match &settings.shell {
+            Some(shell) if settings.validate_shell().is_ok() => shell.clone(),
+            _ => login_shell()?,
+        };
+        Ok(vec![shell, "-i".into()])
+    }
+
+    fn inherited_directory(&self) -> ShellDirectory {
+        let Some(terminal) = self.active() else {
+            return ShellDirectory::default();
+        };
+        let cwd = self
+            .child_directory(&terminal)
+            .and_then(|path| path.into_os_string().into_string().ok());
+        let worktree = self
+            .active_worktree()
+            .ok()
+            .map(|(_, path)| path)
+            .filter(|path| Path::new(path).is_dir())
+            .filter(|path| {
+                cwd.as_ref()
+                    .is_none_or(|cwd| Path::new(cwd).starts_with(path))
+            });
+        let cwd = cwd.or_else(|| worktree.clone());
+        let workspace = self.workspace_for(&terminal, false);
+        ShellDirectory {
+            cwd,
+            worktree,
+            workspace,
+        }
+    }
+
     fn start(
         &self,
         window: &gtk::ApplicationWindow,
-        path: Option<&str>,
+        directory: ShellDirectory,
         status: &gtk::Label,
         argv: Vec<String>,
         title_prefix: Option<&str>,
@@ -249,8 +530,13 @@ impl Deck {
         if self.panes.borrow().len() >= MAX_PANES as usize {
             return Err(Error::new("Close a terminal before opening another."));
         }
-        let cwd = path
-            .map(str::to_owned)
+        let ShellDirectory {
+            cwd,
+            worktree,
+            workspace,
+        } = directory;
+        let has_directory = cwd.is_some();
+        let cwd = cwd
             .or_else(|| env::var("HOME").ok())
             .filter(|cwd| Path::new(cwd).is_absolute() && !cwd.contains('\0'))
             .ok_or_else(|| Error::new("The shell needs an absolute starting directory."))?;
@@ -260,12 +546,12 @@ impl Deck {
             .unwrap_or(&cwd);
         let title = match title_prefix {
             Some(prefix) => format!("{prefix} · {title}"),
-            None if path.is_some() => title.to_owned(),
+            None if has_directory => title.to_owned(),
             None => "Shell".into(),
         };
         let terminal = vte::Terminal::new();
-        style_terminal(&terminal);
-        terminal.set_scrollback_lines(SCROLLBACK_LINES as _);
+        terminal_settings::apply(&terminal, &self.preferences.borrow());
+        terminal.add_css_class("kajo-screen");
         terminal.set_mouse_autohide(true);
         terminal.set_scroll_on_output(false);
         terminal.set_scroll_on_keystroke(true);
@@ -299,19 +585,18 @@ impl Deck {
         label.set_max_width_chars(30);
         let mark = gtk::Label::new(Some("●"));
         mark.set_visible(false);
-        let token = title_prefix.map(|_| issue_attention_token()).transpose()?;
+        let token = issue_attention_token()?;
         let pane_token = issue_attention_token()?;
+        let source_id = issue_attention_token()?;
         let launcher = Rc::new(Cell::new(None));
         let child_pid = Rc::new(Cell::new(None));
-        if let Some(token) = &token {
-            self.attention.borrow_mut().tabs.push(AttentionTab {
-                widget: terminal.downgrade(),
-                mark: mark.downgrade(),
-                token: token.clone(),
-                launcher: launcher.clone(),
-                pending: None,
-            });
-        }
+        self.attention.borrow_mut().tabs.push(AttentionTab {
+            widget: terminal.downgrade(),
+            mark: mark.downgrade(),
+            token: token.clone(),
+            launcher: launcher.clone(),
+            pending: None,
+        });
         let tab = gtk::Box::new(gtk::Orientation::Horizontal, 5);
         tab.set_tooltip_text(Some(&cwd));
         tab.append(&label);
@@ -320,10 +605,13 @@ impl Deck {
         close.set_tooltip_text(Some("Close terminal"));
         close.add_css_class("flat");
         tab.append(&close);
-        if let Some(worktree) = path {
+        // New Shell and Split reuse the source workspace, even after cd.
+        // Explicit folder or worktree launches begin a new workspace.
+        let workspace = workspace.unwrap_or_else(|| cwd.clone());
+        if let Some(worktree) = worktree {
             self.worktrees
                 .borrow_mut()
-                .push((terminal.clone(), worktree.into()));
+                .push((terminal.clone(), worktree));
         }
         let split_page = split.unwrap_or_else(|| {
             let page = gtk::Paned::new(gtk::Orientation::Horizontal);
@@ -335,14 +623,23 @@ impl Deck {
             split_page.set_start_child(Some(&terminal));
         } else {
             split_page.set_end_child(Some(&terminal));
-            split_page.set_position(split_page.width() / 2);
+            let extent = if split_page.orientation() == gtk::Orientation::Horizontal {
+                split_page.width()
+            } else {
+                split_page.height()
+            };
+            if extent > 0 {
+                split_page.set_position(extent / 2);
+            }
         }
         self.panes.borrow_mut().push(Pane {
             terminal: terminal.downgrade(),
             title: label.downgrade(),
             close: close.downgrade(),
             token: pane_token.clone(),
+            source_id,
             child_pid: child_pid.clone(),
+            workspace: workspace.clone(),
         });
         let index = if let Some(index) = self.widget.page_num(&split_page) {
             if let Some(tabs) = self
@@ -365,7 +662,9 @@ impl Deck {
             bind_tab_title(&name, &label);
             tabs.append(&name);
             tabs.append(&tab);
-            self.widget.append_page(&split_page, Some(&tabs))
+            let index = self.widget.append_page(&split_page, Some(&tabs));
+            self.widget.set_tab_reorderable(&split_page, true);
+            index
         };
         terminal.connect_has_focus_notify({
             let (panes, heading, on_focus, label, notebook) = (
@@ -447,13 +746,26 @@ impl Deck {
             let launcher = launcher.clone();
             let child_pid = child_pid.clone();
             let label = label.downgrade();
-            move |terminal, _| {
-                in_progress.set(false);
+            let mark = mark.downgrade();
+            let on_exit = self.on_exit.clone();
+            move |terminal, status| {
+                let observed = in_progress.replace(false);
                 launcher.set(None);
                 child_pid.set(None);
                 terminal.set_input_enabled(false);
+                if let Some(mark) = mark.upgrade() {
+                    mark.set_visible(false);
+                }
                 if let Some(label) = label.upgrade() {
                     label.set_text(&format!("{} (ended)", label.text()));
+                }
+                if observed {
+                    if let Some(report) = on_exit.borrow().as_ref() {
+                        let code = libc::WIFEXITED(status)
+                            .then(|| libc::WEXITSTATUS(status))
+                            .and_then(|code| u8::try_from(code).ok());
+                        report(&workspace, code);
+                    }
                 }
             }
         });
@@ -474,6 +786,7 @@ impl Deck {
                     return;
                 };
                 let live = in_progress.get();
+                let in_progress = in_progress.clone();
                 let worktrees = worktrees.clone();
                 let attention = attention.clone();
                 let panes = panes.clone();
@@ -498,6 +811,7 @@ impl Deck {
                         true
                     };
                     if confirmed {
+                        in_progress.set(false);
                         worktrees
                             .borrow_mut()
                             .retain(|(widget, _)| widget != &terminal);
@@ -550,15 +864,13 @@ impl Deck {
         let terminal_ref = terminal.downgrade();
         let label = label.downgrade();
         let program = argv[0].clone();
-        let token_assignment = format!(
-            "{ATTENTION_TOKEN_ENV}={}",
-            token.as_deref().unwrap_or_default()
-        );
+        let token_assignment = format!("{ATTENTION_TOKEN_ENV}={token}");
         let pane_assignment = format!("{PANE_TOKEN_ENV}={pane_token}");
         let launched_at = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .ok()
             .map(|now| now.as_secs());
+        let is_agent = title_prefix.is_some();
         terminal.spawn_async(
             vte::PtyFlags::DEFAULT,
             Some(&cwd),
@@ -572,7 +884,7 @@ impl Deck {
                 if let Ok(pid) = result.as_ref() {
                     if in_progress.get() {
                         child_pid.set(Some(pid.0));
-                        if token.is_some() {
+                        if is_agent {
                             launcher.set(launched_at.map(|time| (pid.0, time)));
                         }
                     }
@@ -649,23 +961,34 @@ impl Deck {
         glib::spawn_future_local(async move {
             let response = dialog.run_future().await;
             if response == gtk::ResponseType::Accept && deck.widget.page_num(&page).is_some() {
-                let text = program_title(&field.text());
-                name.set_text(&text);
-                name.set_tooltip_text((!text.is_empty()).then_some(text.as_str()));
-                name.set_visible(!text.is_empty());
-                if deck.widget.nth_page(deck.widget.current_page()).as_ref() == Some(&page) {
-                    if let Some((_, Some(title))) = active_in(&deck.panes, &page) {
-                        set_heading(&deck.widget, &page, &deck.heading, &title.text());
-                    }
-                }
+                deck.set_tab_name(&page, &field.text());
             }
             dialog.close();
             glib::idle_add_local_once(move || deck.focus());
         });
     }
 
+    fn set_tab_name(&self, page: &gtk::Widget, title: &str) {
+        let Some(name) = tab_name(&self.widget, page) else {
+            return;
+        };
+        let title = program_title(title);
+        name.set_text(&title);
+        name.set_tooltip_text((!title.is_empty()).then_some(title.as_str()));
+        name.set_visible(!title.is_empty());
+        if self.widget.nth_page(self.widget.current_page()).as_ref() == Some(page) {
+            if let Some((_, Some(title))) = active_in(&self.panes, page) {
+                set_heading(&self.widget, page, &self.heading, &title.text());
+            }
+        }
+    }
+
     pub fn on_pane_focus(&self, callback: impl Fn(&vte::Terminal) + 'static) {
         self.on_focus.replace(Some(Box::new(callback)));
+    }
+
+    pub fn on_pane_exit(&self, callback: impl Fn(&str, Option<u8>) + 'static) {
+        self.on_exit.replace(Some(Box::new(callback)));
     }
 
     pub fn pane(&self, token: &str) -> Option<vte::Terminal> {
@@ -767,6 +1090,10 @@ impl Deck {
         })
     }
 
+    pub fn stop_observing_exits(&self) {
+        self.on_exit.borrow_mut().take();
+    }
+
     pub fn cycle(&self, forward: bool) {
         let count = self.widget.n_pages();
         if let Some(current) = self.widget.current_page().filter(|_| count > 1) {
@@ -779,17 +1106,46 @@ impl Deck {
         }
     }
 
+    pub fn move_tab(&self, offset: i32) {
+        let Some(current) = self.widget.current_page() else {
+            return;
+        };
+        let Some(destination) = current.checked_add_signed(offset) else {
+            return;
+        };
+        if destination >= self.widget.n_pages() {
+            return;
+        }
+        if let Some(page) = self.widget.nth_page(Some(current)) {
+            self.widget.reorder_child(&page, Some(destination));
+            self.focus();
+        }
+    }
+
     pub fn zoom(&self, step: Option<i32>) {
         if let Some(terminal) = self.active() {
+            let size = self.preferences.borrow().font_size;
             let scale = step.map_or(1.0, |step| {
-                (((terminal.font_scale() * FONT_SIZE).round() + f64::from(step)).clamp(8.0, 32.0))
-                    / FONT_SIZE
+                (terminal.font_scale() * size + f64::from(step)).clamp(8.0, 48.0) / size
             });
             terminal.set_font_scale(scale);
         }
     }
 
-    pub fn note_attention(&self, signal: AttentionSignal) -> Result<()> {
+    pub fn preferences(&self) -> Preferences {
+        self.preferences.borrow().clone()
+    }
+
+    pub fn set_preferences(&self, preferences: Preferences) {
+        for pane in self.panes.borrow().iter() {
+            if let Some(terminal) = pane.terminal.upgrade() {
+                terminal_settings::apply(&terminal, &preferences);
+            }
+        }
+        self.preferences.replace(preferences);
+    }
+
+    pub fn note_attention(&self, signal: AttentionSignal, receipt: String) -> Result<SourceRoute> {
         let mut attention = self.attention.borrow_mut();
         attention.sequence = attention.sequence.wrapping_add(1);
         let sequence = attention.sequence;
@@ -797,19 +1153,58 @@ impl Deck {
             .tabs
             .iter_mut()
             .find(|tab| signal.matches(&tab.token))
-            .ok_or_else(|| Error::new("No open Kajo agent tab matches this attention token."))?;
+            .ok_or_else(|| Error::new("No open Kajo terminal matches this attention token."))?;
+        let terminal = tab
+            .widget
+            .upgrade()
+            .ok_or_else(|| Error::new("That terminal has closed."))?;
         let mark = tab
             .mark
             .upgrade()
-            .ok_or_else(|| Error::new("That agent tab has closed."))?;
+            .ok_or_else(|| Error::new("That terminal has closed."))?;
+        let mut route = self.source_route(&terminal).ok_or_else(|| {
+            Error::new("The attention token no longer belongs to a live terminal.")
+        })?;
+        route.1.receipt = Some(receipt.clone());
         let seen = tab
             .pending
             .as_ref()
-            .map(|(order, _)| *order)
+            .map(|pending| pending.order)
             .unwrap_or(sequence);
-        tab.pending = Some((seen, signal.reason));
+        tab.pending = Some(PendingAttention {
+            order: seen,
+            reason: signal.reason,
+            receipt,
+        });
         mark.set_visible(true);
-        Ok(())
+        Ok(route)
+    }
+
+    pub fn dismiss_attention(&self, workspace: &str, source: &Source) {
+        let Some(receipt) = source.receipt.as_deref() else {
+            return;
+        };
+        let terminal = self
+            .panes
+            .borrow()
+            .iter()
+            .find(|pane| pane.workspace == workspace && pane.source_id == source.terminal)
+            .and_then(|pane| pane.terminal.upgrade());
+        let Some(terminal) = terminal else {
+            return;
+        };
+        if let Some(tab) = self.attention.borrow_mut().tabs.iter_mut().find(|tab| {
+            tab.widget.upgrade().as_ref() == Some(&terminal)
+                && tab
+                    .pending
+                    .as_ref()
+                    .is_some_and(|pending| pending.receipt == receipt)
+        }) {
+            tab.pending = None;
+            if let Some(mark) = tab.mark.upgrade() {
+                mark.set_visible(false);
+            }
+        }
     }
 
     pub fn next_attention(&self) -> Option<String> {
@@ -818,9 +1213,15 @@ impl Deck {
             let tab = attention
                 .tabs
                 .iter_mut()
-                .filter(|tab| tab.pending.is_some() && tab.widget.upgrade().is_some())
-                .min_by_key(|tab| tab.pending.as_ref().map(|(order, _)| *order))?;
-            let (_, reason) = tab.pending.take()?;
+                .filter(|tab| {
+                    tab.pending.is_some()
+                        && tab
+                            .widget
+                            .upgrade()
+                            .is_some_and(|terminal| terminal.is_input_enabled())
+                })
+                .min_by_key(|tab| tab.pending.as_ref().map(|pending| pending.order))?;
+            let reason = tab.pending.take()?.reason;
             if let Some(mark) = tab.mark.upgrade() {
                 mark.set_visible(false);
             }
@@ -875,7 +1276,80 @@ impl Deck {
         Ok((terminal, worktree))
     }
 
-    pub fn child_directory(&self, terminal: &vte::Terminal) -> Option<std::path::PathBuf> {
+    pub fn active_workspace(&self) -> Option<String> {
+        self.workspace_for(&self.active()?, false)
+    }
+
+    pub fn publication_source(&self, token: &str) -> Option<SourceRoute> {
+        let terminal = self.pane(token)?;
+        self.source_route(&terminal)
+    }
+
+    fn source_route(&self, terminal: &vte::Terminal) -> Option<SourceRoute> {
+        // A child can publish using its pane token before VTE delivers the
+        // spawn callback. Require an attached, accepting pane here; only
+        // live navigation needs the PID reported by that callback.
+        if !terminal.is_input_enabled() || terminal.parent().is_none() {
+            return None;
+        }
+        self.panes
+            .borrow()
+            .iter()
+            .find(|pane| pane.terminal.upgrade().as_ref() == Some(terminal))
+            .map(|pane| {
+                (
+                    pane.workspace.clone(),
+                    Source {
+                        terminal: pane.source_id.clone(),
+                        receipt: None,
+                    },
+                )
+            })
+    }
+
+    pub fn live_workspace_panes(&self, workspace: &str) -> Vec<(vte::Terminal, String, String)> {
+        self.panes
+            .borrow()
+            .iter()
+            .rev()
+            .filter_map(|pane| {
+                if pane.workspace != workspace || pane.child_pid.get().is_none() {
+                    return None;
+                }
+                let terminal = pane.terminal.upgrade()?;
+                let page = terminal.parent().and_downcast::<gtk::Paned>()?;
+                let title = tab_name(&self.widget, page.upcast_ref())
+                    .map(|label| label.text())
+                    .filter(|name| !name.is_empty())
+                    .or_else(|| pane.title.upgrade().map(|label| label.text()))
+                    .unwrap_or_else(|| "Terminal".into());
+                let title = if page.start_child().is_some() && page.end_child().is_some() {
+                    let first = page.start_child().as_ref() == Some(terminal.upcast_ref());
+                    format!(
+                        "{title} ({})",
+                        if first { "first pane" } else { "second pane" }
+                    )
+                } else {
+                    title.to_string()
+                };
+                Some((terminal, pane.source_id.clone(), title))
+            })
+            .collect()
+    }
+
+    pub fn focus_live_workspace_pane(&self, terminal: &vte::Terminal, workspace: &str) -> bool {
+        self.workspace_for(terminal, true).as_deref() == Some(workspace) && self.activate(terminal)
+    }
+
+    fn workspace_for(&self, terminal: &vte::Terminal, live: bool) -> Option<String> {
+        self.panes.borrow().iter().find_map(|pane| {
+            (pane.terminal.upgrade().as_ref() == Some(terminal)
+                && (!live || pane.child_pid.get().is_some()))
+            .then(|| pane.workspace.clone())
+        })
+    }
+
+    pub fn child_directory(&self, terminal: &vte::Terminal) -> Option<PathBuf> {
         let pid = self.panes.borrow().iter().find_map(|pane| {
             (pane.terminal.upgrade().as_ref() == Some(terminal))
                 .then(|| pane.child_pid.get())
@@ -884,7 +1358,7 @@ impl Deck {
         // Use the local PTY child, not an OSC directory supplied by terminal output.
         std::fs::read_link(format!("/proc/{pid}/cwd"))
             .ok()
-            .filter(|path| path.is_absolute())
+            .filter(|path| path.is_absolute() && path.is_dir())
     }
 
     pub fn selected_commit(&self) -> Result<SelectedCommit> {
@@ -901,6 +1375,14 @@ impl Deck {
             worktree,
             hash: hash.into(),
         })
+    }
+}
+
+fn pane_orientation(stacked: bool) -> gtk::Orientation {
+    if stacked {
+        gtk::Orientation::Vertical
+    } else {
+        gtk::Orientation::Horizontal
     }
 }
 
@@ -927,4 +1409,65 @@ fn login_shell() -> Result<String> {
         "/bin/sh"
     }
     .into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn early_attention_routes_before_the_pty_pid_and_dismisses_only_the_matching_badge() {
+        gtk::test_synced(|| {
+            let deck = Deck::new(&gtk::Label::new(None), Preferences::default());
+            let window = gtk::ApplicationWindow::builder()
+                .child(&deck.widget)
+                .build();
+            window.present();
+            deck.start(
+                &window,
+                ShellDirectory::worktree(Some("/")),
+                &gtk::Label::new(None),
+                vec!["/bin/sh".into(), "-c".into(), "exit 0".into()],
+                None,
+                None,
+            )
+            .unwrap();
+            let terminal = deck.panes.borrow()[0].terminal.upgrade().unwrap();
+            assert!(deck.live_workspace_panes("/").is_empty());
+            let token = deck.attention.borrow().tabs[0].token.clone();
+            let submit = |reason: &str| {
+                let signal =
+                    AttentionSignal::read(AttentionSignal::request(&token, reason).unwrap())
+                        .unwrap();
+                deck.note_attention(signal, issue_attention_token().unwrap())
+                    .unwrap()
+            };
+            let (workspace, first) = submit("First request");
+            let (_, second) = submit("Second request");
+            let mark = deck.attention.borrow().tabs[0].mark.upgrade().unwrap();
+            deck.dismiss_attention(&workspace, &first);
+            assert!(
+                mark.property::<bool>("visible"),
+                "Older dismissal cleared the current badge"
+            );
+            deck.dismiss_attention(&workspace, &second);
+            assert!(
+                !mark.property::<bool>("visible"),
+                "Current dismissal did not clear the badge"
+            );
+
+            let context = glib::MainContext::default();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while terminal.is_input_enabled() {
+                assert!(Instant::now() < deadline, "The fixture PTY did not exit");
+                while context.pending() {
+                    context.iteration(false);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(deck.source_route(&terminal).is_none());
+            window.close();
+        });
+    }
 }

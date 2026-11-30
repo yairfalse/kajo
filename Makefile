@@ -46,8 +46,11 @@ install: build
 	install -m 644 LICENSE "$(PREFIX)/share/doc/kajo/"
 
 package: build
-	$(MAKE) install PREFIX="$(abspath .build/linux-package)"
-	tar -czf .build/kajo-linux-$(ARCH).tar.gz -C .build/linux-package bin share
+	@set -e; stage=$$(mktemp -d "$(abspath .build)/package.XXXXXX"); \
+		trap 'rm -rf "$$stage"' EXIT; \
+		$(MAKE) install PREFIX="$$stage"; \
+		tar -czf "$$stage/kajo.tar.gz" -C "$$stage" bin share; \
+		mv "$$stage/kajo.tar.gz" ".build/kajo-linux-$(ARCH).tar.gz"
 
 test-core test:
 	cargo test --locked --lib --test git_plugin
@@ -91,6 +94,7 @@ test-desktop: build .build/kajo-tests
 
 test-terminal: build
 	$(APP_EXECUTABLE) --terminal-probe
+	$(APP_EXECUTABLE) --workspace-probe
 
 GHOSTTY ?= /Applications/Ghostty.app/Contents/MacOS/ghostty
 .PHONY: compare-terminal
@@ -104,7 +108,10 @@ install: build
 	install -m 755 $(CLI) "$(PREFIX)/bin/kajo"
 
 package: build
-	tar -czf .build/kajo-macos-$(ARCH).tar.gz -C .build Kajo.app kajo
+	@set -e; archive=$$(mktemp "$(abspath .build)/package.XXXXXX"); \
+		trap 'rm -f "$$archive"' EXIT; \
+		tar -czf "$$archive" -C .build Kajo.app kajo; \
+		mv "$$archive" ".build/kajo-macos-$(ARCH).tar.gz"
 
 .build/kajo-tests: $(CORE_SOURCES) Tests/main.swift include/kajo.h include/module.modulemap $(RUST_CORE) $(GIT_PLUGIN) Makefile
 	mkdir -p .build

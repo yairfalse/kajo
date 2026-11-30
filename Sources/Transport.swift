@@ -62,6 +62,16 @@ enum LocalTransport {
         }
     }
 
+    private static func limit(_ fd: Int32, option: Int32, deadline: Double) throws {
+        let remaining = deadline - ProcessInfo.processInfo.systemUptime
+        guard remaining > 0 else { throw KajoError("Protocol frame timed out.") }
+        let micros = max(1, Int(remaining * 1_000_000))
+        var timeout = timeval(tv_sec: micros / 1_000_000, tv_usec: Int32(micros % 1_000_000))
+        guard setsockopt(fd, SOL_SOCKET, option, &timeout, socklen_t(MemoryLayout.size(ofValue: timeout))) == 0 else {
+            throw failure("Configure protocol deadline")
+        }
+    }
+
     static func checkPeer(_ fd: Int32) throws {
         var user: uid_t = 0
         var group: gid_t = 0
@@ -92,7 +102,8 @@ enum LocalTransport {
         var frame = Data()
         var buffer = [UInt8](repeating: 0, count: 8192)
         let deadline = ProcessInfo.processInfo.systemUptime + 5
-        while ProcessInfo.processInfo.systemUptime < deadline {
+        while true {
+            try limit(fd, option: SO_RCVTIMEO, deadline: deadline)
             let count = recv(fd, &buffer, buffer.count, 0)
             if count < 0 && errno == EINTR { continue }
             guard count > 0 else { throw KajoError("Incomplete or timed-out protocol frame.") }
@@ -103,17 +114,18 @@ enum LocalTransport {
             frame.append(contentsOf: payload)
             if end != nil { return try JSONDecoder().decode(type, from: frame) }
         }
-        throw KajoError("Protocol frame timed out.")
     }
 
     static func writeFrame<T: Encodable>(_ fd: Int32, _ value: T) throws {
         var data = try JSONEncoder().encode(value)
         guard data.count <= frameLimit else { throw KajoError("Protocol frame is too large.") }
         data.append(10)
+        let deadline = ProcessInfo.processInfo.systemUptime + 5
         try data.withUnsafeBytes { bytes in
             guard let base = bytes.baseAddress else { return }
             var offset = 0
             while offset < bytes.count {
+                try limit(fd, option: SO_SNDTIMEO, deadline: deadline)
                 let count = send(fd, base.advanced(by: offset), bytes.count - offset, 0)
                 if count < 0 && errno == EINTR { continue }
                 guard count > 0 else { throw failure("Write protocol frame") }
@@ -131,8 +143,15 @@ final class LocalServer {
     private let path: String
 
     init(directory: URL) throws {
-        let lock = open(directory.appendingPathComponent("socket.lock").path, O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_RDWR, 0o600)
+        let lock = open(directory.appendingPathComponent("socket.lock").path,
+                        O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK | O_RDWR, 0o600)
         guard lock >= 0 else { throw LocalTransport.failure("Open Kajo instance lock") }
+        var lockInfo = stat()
+        guard fstat(lock, &lockInfo) == 0, lockInfo.st_mode & S_IFMT == S_IFREG,
+              lockInfo.st_uid == geteuid(), lockInfo.st_mode & 0o077 == 0 else {
+            close(lock)
+            throw KajoError("Kajo needs an owner-only instance lock.")
+        }
         guard flock(lock, LOCK_EX | LOCK_NB) == 0 else {
             close(lock)
             throw KajoError("Kajo is already running or its instance lock is unavailable.")

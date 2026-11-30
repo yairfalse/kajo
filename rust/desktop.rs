@@ -11,20 +11,31 @@ mod plugin_setup;
 #[cfg(target_os = "linux")]
 mod plugin_ui;
 #[cfg(target_os = "linux")]
+mod return_pane;
+#[cfg(target_os = "linux")]
 mod terminal;
 #[cfg(target_os = "linux")]
 mod terminal_find;
+#[cfg(target_os = "linux")]
+mod terminal_settings;
+#[cfg(target_os = "linux")]
+mod workspace_navigation;
 
 #[cfg(target_os = "linux")]
 mod linux {
     use super::palette;
     use super::plugin_setup;
     use super::plugin_ui;
-    use super::terminal::Deck;
+    use super::return_pane;
+    use super::terminal::{Deck, SourceRoute};
     use super::terminal_find::FindBar;
+    use super::terminal_settings;
+    use super::workspace_navigation::Navigator;
     use gtk::{gio, glib, prelude::*};
-    use kajo::attention::AttentionSignal;
+    use kajo::attention::{issue_attention_token, AttentionSignal};
+    use kajo::context;
     use kajo::plugin::{self, Bindings, Manifest, PluginCommand};
+    use kajo::preferences::Preferences;
     use kajo::workbench::{preview_file, work_sessions, ToolView, WorkSessions};
     use kajo::{
         agent_context, inspect, resolve_worktree, transport::Server, worktree_changes,
@@ -33,9 +44,11 @@ mod linux {
     };
     use std::{
         cell::{Cell, RefCell},
+        io::{Read, Write},
+        os::{fd::AsRawFd, unix::net::UnixStream},
         path::{Path, PathBuf},
         rc::Rc,
-        sync::mpsc,
+        sync::{mpsc, Arc},
         thread,
         time::Duration,
     };
@@ -63,9 +76,10 @@ mod linux {
                 // A remote default activation never reaches this branch.
                 match Locations::resolve().and_then(|paths| {
                     let server = Server::bind(&paths.runtime)?;
-                    Ok((server, paths.workspace()))
+                    let workspace = paths.workspace();
+                    Ok((server, workspace, paths.data))
                 }) {
-                    Ok((server, workspace)) => workshop(app, server, workspace),
+                    Ok((server, workspace, data)) => workshop(app, server, workspace, data),
                     Err(error) => {
                         eprintln!("kajo: Workshop unavailable: {error}");
                         failed.set(true);
@@ -100,12 +114,33 @@ mod linux {
         }
     }
 
+    type PublicationAck = mpsc::Sender<(Option<SourceRoute>, ViewData)>;
+
     enum Event {
         Ready(PathBuf, Workspace),
-        Attention(AttentionSignal, mpsc::Sender<Result<()>>),
-        Present(ViewData, Option<String>, Option<mpsc::Sender<()>>),
+        Attention(AttentionSignal, String, mpsc::Sender<Result<SourceRoute>>),
+        Present(ViewData, Option<String>, Option<PublicationAck>),
         Worktree(String, Result<String>),
         Status(String),
+    }
+
+    #[derive(Clone)]
+    struct EventSender {
+        queue: mpsc::SyncSender<Event>,
+        wake: Option<Arc<UnixStream>>,
+    }
+
+    impl EventSender {
+        fn send(&self, event: Event) -> Result<()> {
+            self.queue
+                .send(event)
+                .map_err(|_| Error::new("Kajo is closing."))?;
+            if let Some(wake) = &self.wake {
+                // One byte per enqueued event; the queue bounds pending writes.
+                (&**wake).write_all(&[1])?;
+            }
+            Ok(())
+        }
     }
 
     fn safe(text: &str) -> String {
@@ -157,7 +192,10 @@ mod linux {
 
     async fn choose_path(window: &gtk::ApplicationWindow, folder: bool) -> Option<PathBuf> {
         let (title, action) = if folder {
-            ("Choose Git Worktree", gtk::FileChooserAction::SelectFolder)
+            (
+                "Choose a Local Folder",
+                gtk::FileChooserAction::SelectFolder,
+            )
         } else {
             ("Preview a File", gtk::FileChooserAction::Open)
         };
@@ -384,7 +422,7 @@ mod linux {
         }
     }
 
-    fn workshop(app: &gtk::Application, server: Server, path: PathBuf) {
+    fn workshop(app: &gtk::Application, server: Server, path: PathBuf, data: PathBuf) {
         let state = Rc::new(RefCell::new(State::default()));
         let window = gtk::ApplicationWindow::builder()
             .application(app)
@@ -418,7 +456,7 @@ mod linux {
         worktrees.append(&gtk::Label::new(Some("Worktree")));
         worktrees.append(&repo);
         let register = button("Register…", &worktrees);
-        let terminal = button("New Shell", &worktrees);
+        let terminal = button("Open Selected Worktree", &worktrees);
         layout.append(&worktrees);
 
         let inputs = gtk::Box::new(gtk::Orientation::Horizontal, 8);
@@ -446,7 +484,30 @@ mod linux {
         status.add_css_class("kajo-status");
         status.set_visible(false);
         status.connect_label_notify(|label| label.set_visible(!label.label().is_empty()));
-        let (deck, panel, inspect_here, agent, review, next_attention, controls, find_bar) = {
+        let preferences = Preferences::load(&data)
+            .map(|mut preferences| {
+                if preferences.validate_shell().is_err() {
+                    preferences.shell = None;
+                    status
+                        .set_text("The configured shell is unavailable. Using the default shell.");
+                }
+                preferences
+            })
+            .unwrap_or_else(|error| {
+                status.set_text(&safe(&format!("Terminal settings: {error}")));
+                Preferences::default()
+            });
+        let (
+            deck,
+            panel,
+            inspect_here,
+            agent,
+            review,
+            next_attention,
+            controls,
+            find_bar,
+            return_button,
+        ) = {
             let heading = gtk::Label::new(None);
             heading.set_ellipsize(gtk::pango::EllipsizeMode::End);
             heading.set_max_width_chars(52);
@@ -464,7 +525,7 @@ mod linux {
                     }
                 }
             });
-            let deck = Deck::new(&heading);
+            let deck = Deck::new(&heading, preferences);
             let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
             let inspect_here = gtk::Button::with_label("Inspect Here");
             let agent = gtk::Button::with_label("Start Agent");
@@ -500,6 +561,11 @@ mod linux {
             graph.set_sensitive(false);
             graph.set_tooltip_text(Some("Loading plugins…"));
             header.pack_start(&graph);
+            let return_button = gtk::Button::with_label("Return");
+            return_button.add_css_class("flat");
+            return_button
+                .set_tooltip_text(Some("Review context for this pane’s starting workspace"));
+            header.pack_start(&return_button);
             window.set_titlebar(Some(&header));
             root.append(&status);
             window.set_child(Some(&root));
@@ -512,6 +578,7 @@ mod linux {
                 next_attention,
                 [commands_button, plugins, graph],
                 find_bar,
+                return_button,
             )
         };
         deck.on_pane_focus({
@@ -522,6 +589,7 @@ mod linux {
                 }
             }
         });
+        let navigation = Navigator::new(&window, &deck, &status, &data);
         let dismiss = {
             let (panel, inspector, deck) = (panel.downgrade(), inspector.clone(), deck.clone());
             move || {
@@ -545,8 +613,51 @@ mod linux {
         });
         layout.add_controller(escape);
         back_to_terminal.connect_clicked(move |_| dismiss());
-        let (sender, receiver) = mpsc::sync_channel(8);
+        let (queue, receiver) = mpsc::sync_channel(8);
+        let (wake_reader, wake_writer) = UnixStream::pair()
+            .and_then(|(reader, writer)| {
+                reader.set_nonblocking(true)?;
+                Ok((Some(reader), Some(Arc::new(writer))))
+            })
+            .unwrap_or((None, None));
+        let sender = EventSender {
+            queue,
+            wake: wake_writer,
+        };
+        deck.on_pane_exit({
+            let data = data.clone();
+            let status = status.downgrade();
+            let queued = Rc::new(Cell::new(0));
+            move |workspace, code| {
+                if queued.get() >= 16 {
+                    if let Some(status) = status.upgrade() {
+                        status.set_text("A terminal exit was not saved because Return is busy.");
+                    }
+                    return;
+                }
+                queued.set(queued.get() + 1);
+                let (data, workspace, status, queued) = (
+                    data.clone(),
+                    workspace.to_owned(),
+                    status.clone(),
+                    queued.clone(),
+                );
+                glib::spawn_future_local(async move {
+                    let result = gio::spawn_blocking(move || {
+                        context::record_terminal_exit(&data, &workspace, code)
+                    })
+                    .await;
+                    queued.set(queued.get() - 1);
+                    if !matches!(result, Ok(Ok(()))) {
+                        if let Some(status) = status.upgrade() {
+                            status.set_text("A terminal exit could not be saved in Return.");
+                        }
+                    }
+                });
+            }
+        });
         let publisher = sender.clone();
+        let publisher_data = data.clone();
         thread::spawn(move || {
             let event = match Workspace::load(&path) {
                 Ok(workspace) => Event::Ready(path, workspace),
@@ -558,22 +669,43 @@ mod linux {
             if let Err(error) = server.serve(|request| {
                 if matches!(request.kind, Selection::Attention) {
                     let signal = AttentionSignal::read(request)?;
+                    let reason = signal.reason.clone();
+                    let receipt = issue_attention_token()?;
                     let (ack, applied) = mpsc::channel();
                     publisher
-                        .send(Event::Attention(signal, ack))
+                        .send(Event::Attention(signal, receipt, ack))
                         .map_err(|_| Error::new("Kajo is closing."))?;
-                    return applied
+                    let (workspace, source) = applied
                         .recv()
-                        .map_err(|_| Error::new("Kajo did not accept the attention request."))?;
+                        .map_err(|_| Error::new("Kajo did not accept the attention request."))??;
+                    if let Err(error) = context::record_attention(
+                        &publisher_data,
+                        &workspace,
+                        &reason,
+                        Some(source),
+                    ) {
+                        let _ = publisher.send(Event::Status(format!("Return: {error}")));
+                    }
+                    return Ok(());
                 }
                 let view = inspect(&request)?;
                 let (ack, applied) = mpsc::channel();
                 publisher
                     .send(Event::Present(view, request.pane, Some(ack)))
                     .map_err(|_| Error::new("Kajo is closing."))?;
-                applied
+                let (route, view) = applied
                     .recv()
                     .map_err(|_| Error::new("Kajo did not install the inspection."))?;
+                if let Some((workspace, source)) = route {
+                    if let Err(error) = context::record_publication(
+                        &publisher_data,
+                        &workspace,
+                        &view,
+                        Some(source),
+                    ) {
+                        let _ = publisher.send(Event::Status(format!("Return: {error}")));
+                    }
+                }
                 Ok(())
             }) {
                 let _ = publisher.send(Event::Status(error.to_string()));
@@ -650,18 +782,117 @@ mod linux {
         });
 
         terminal.connect_clicked({
-            let (repo, status, deck, window) = (
-                repo.clone(),
-                status.clone(),
-                deck.clone(),
-                window.downgrade(),
-            );
+            let (repo, status, navigation) = (repo.clone(), status.clone(), navigation.clone());
             move |_| {
+                let Some(path) = repo.active_id() else {
+                    status.set_text("Select a registered worktree first.");
+                    return;
+                };
+                let navigation = navigation.clone();
+                glib::spawn_future_local(async move {
+                    navigation.open_folder(PathBuf::from(path), true).await;
+                });
+            }
+        });
+        let new_shell = gio::SimpleAction::new("open-terminal", None);
+        new_shell.connect_activate({
+            let (window, deck, status) = (window.downgrade(), deck.clone(), status.clone());
+            move |_, _| {
                 if let Some(window) = window.upgrade() {
-                    if let Err(error) = deck.open(&window, repo.active_id().as_deref(), &status) {
+                    if let Err(error) = deck.open_here(&window, &status) {
                         status.set_text(&safe(&error.to_string()));
                     }
                 }
+            }
+        });
+        window.add_action(&new_shell);
+        app.set_accels_for_action("win.open-terminal", &["<Control><Shift>t"]);
+
+        return_button.connect_clicked({
+            let (window, deck, data) = (window.downgrade(), deck.clone(), data.clone());
+            let (panel, inspector, status) = (panel.clone(), inspector.clone(), status.clone());
+            let opened = RefCell::new(None::<(String, glib::WeakRef<gtk::Window>)>);
+            move |_| {
+                let Some(window) = window.upgrade() else {
+                    return;
+                };
+                let Some((workspace, origin)) = deck.active_workspace().zip(deck.active()) else {
+                    status.set_text("Open a terminal to review its workspace in Return.");
+                    return;
+                };
+                if let Some((root, previous)) = opened.borrow().as_ref() {
+                    if let Some(previous) = previous.upgrade() {
+                        if root == &workspace {
+                            previous.present();
+                            return;
+                        }
+                        previous.close();
+                    }
+                }
+                let (close_deck, close_origin) = (deck.clone(), origin.downgrade());
+                let close_workspace = workspace.clone();
+                let evidence_origin = origin.downgrade();
+                let live_deck = deck.clone();
+                let live_workspace = workspace.clone();
+                let live_status = status.clone();
+                let dismiss_deck = deck.clone();
+                let dismiss_workspace = workspace.clone();
+                let (evidence_panel, evidence_inspector, evidence_status) =
+                    (panel.clone(), inspector.clone(), status.clone());
+                let return_window = return_pane::open(
+                    &window,
+                    data.clone(),
+                    workspace.clone(),
+                    move |view| {
+                        let origin = evidence_origin
+                            .upgrade()
+                            .filter(|terminal| terminal.parent().is_some());
+                        evidence_inspector.present(&view, origin.as_ref());
+                        evidence_panel.set_visible(true);
+                        evidence_status.set_text("Showing a saved tool publication.");
+                    },
+                    move || {
+                        live_deck
+                            .live_workspace_panes(&live_workspace)
+                            .into_iter()
+                            .map(|(terminal, source_id, title)| {
+                                let terminal = terminal.downgrade();
+                                let (deck, workspace, status) = (
+                                    live_deck.clone(),
+                                    live_workspace.clone(),
+                                    live_status.clone(),
+                                );
+                                return_pane::LiveShell {
+                                    title,
+                                    source_id,
+                                    focus: Rc::new(move || {
+                                        if terminal.upgrade().is_some_and(|terminal| {
+                                            deck.focus_live_workspace_pane(&terminal, &workspace)
+                                        }) {
+                                            true
+                                        } else {
+                                            status.set_text("That terminal is no longer live.");
+                                            false
+                                        }
+                                    }),
+                                }
+                            })
+                            .collect()
+                    },
+                    move |source| dismiss_deck.dismiss_attention(&dismiss_workspace, source),
+                    move || {
+                        if close_deck.active_workspace().as_deref() != Some(&close_workspace) {
+                            return;
+                        }
+                        if !close_origin
+                            .upgrade()
+                            .is_some_and(|origin| close_deck.activate(&origin))
+                        {
+                            close_deck.focus();
+                        }
+                    },
+                );
+                opened.replace(Some((workspace, return_window.downgrade())));
             }
         });
         agent.connect_clicked({
@@ -909,11 +1140,24 @@ mod linux {
                 });
             }
         });
-        let mut entries = Vec::new();
+        let mut entries = vec![palette::Entry::new(
+            "New Shell",
+            "Start another shell in the current local directory when available",
+            move || new_shell.activate(None),
+        )];
+        entries.extend(navigation.commands());
         for (title, detail, target) in [
-            ("New Shell", "Open another terminal", &terminal),
+            (
+                "Open Selected Worktree",
+                "Use the registered worktree selected in Workshop",
+                &terminal,
+            ),
             ("Start Agent", "Codex or Claude Code via Toimija", &agent),
-            ("Next Attention", "Jump to a marked agent", &next_attention),
+            (
+                "Next Attention",
+                "Jump to a marked terminal",
+                &next_attention,
+            ),
             ("Review Changes", "Staged and unstaged Git diff", &review),
             ("Open File", "Preview a local UTF-8 file", &open_file),
             (
@@ -927,6 +1171,23 @@ mod linux {
                 target.emit_clicked()
             }));
         }
+        entries.push(palette::Entry::new(
+            "Return",
+            "Review attention, changes, tool publications and notes for this workspace",
+            move || return_button.emit_clicked(),
+        ));
+        entries.push(palette::Entry::new(
+            "Terminal Settings",
+            "Configure the font, theme, scrollback and shell",
+            {
+                let (window, deck, data) = (window.downgrade(), deck.clone(), data.clone());
+                move || {
+                    if let Some(window) = window.upgrade() {
+                        terminal_settings::open(&window, deck.clone(), data.clone());
+                    }
+                }
+            },
+        ));
         entries.push(palette::Entry::new(
             "Workshop",
             "Projects and registered worktrees",
@@ -1110,28 +1371,43 @@ mod linux {
             ));
         }
         entries.push(palette::Entry::new(
-            "Open Worktree Shell",
-            "Choose a Git worktree",
+            "Open Directory Shell",
+            "Choose any local folder as the starting workspace",
             {
-                let (window, deck, status) = (window.downgrade(), deck.clone(), status.clone());
+                let (window, deck, navigation) =
+                    (window.downgrade(), deck.clone(), navigation.clone());
                 move || {
                     let Some(window) = window.upgrade() else {
                         return;
                     };
-                    let (deck, status) = (deck.clone(), status.clone());
+                    let (deck, navigation) = (deck.clone(), navigation.clone());
                     glib::spawn_future_local(async move {
                         if let Some(path) = choose_path(&window, true).await {
-                            match gio::spawn_blocking(move || resolve_worktree(&path)).await {
-                                Ok(Ok(root)) => {
-                                    if let Err(error) = deck.open(&window, Some(&root), &status) {
-                                        status.set_text(&safe(&error.to_string()));
-                                    }
-                                }
-                                Ok(Err(error)) => status.set_text(&safe(&error.to_string())),
-                                Err(_) => status.set_text("Could not resolve the worktree."),
-                            }
+                            navigation.open_folder(path, false).await;
+                        } else {
+                            deck.focus();
                         }
-                        deck.focus();
+                    });
+                }
+            },
+        ));
+        entries.push(palette::Entry::new(
+            "Open Worktree Shell",
+            "Choose a Git worktree",
+            {
+                let (window, deck, navigation) =
+                    (window.downgrade(), deck.clone(), navigation.clone());
+                move || {
+                    let Some(window) = window.upgrade() else {
+                        return;
+                    };
+                    let (deck, navigation) = (deck.clone(), navigation.clone());
+                    glib::spawn_future_local(async move {
+                        if let Some(path) = choose_path(&window, true).await {
+                            navigation.open_folder(path, true).await;
+                        } else {
+                            deck.focus();
+                        }
                     });
                 }
             },
@@ -1271,7 +1547,6 @@ mod linux {
         for (name, shortcut, button) in [
             ("commands", "<Control><Shift>k", controls[0].clone()),
             ("open-file", "<Control><Shift>p", open_file),
-            ("open-terminal", "<Control><Shift>t", terminal),
             ("inspect-here", "<Control><Shift>i", inspect_here),
             ("start-agent", "<Control><Shift>a", agent),
             ("review-changes", "<Control><Shift>r", review),
@@ -1292,24 +1567,45 @@ mod linux {
             window.add_action(&action);
             app.set_accels_for_action(&format!("win.{name}"), &[shortcut]);
         }
-        let split = gio::SimpleAction::new("split-terminal", None);
-        split.connect_activate({
-            let (window, deck, status) = (window.downgrade(), deck.clone(), status.clone());
-            move |_, _| {
-                if let Some(window) = window.upgrade() {
-                    if let Err(error) = deck.split(&window, &status) {
-                        status.set_text(&safe(&error.to_string()));
+        for (name, title, detail, stacked) in [
+            (
+                "split-terminal",
+                "Split Terminal",
+                "Open a second shell alongside the active pane",
+                false,
+            ),
+            (
+                "split-terminal-below",
+                "Split Terminal Below",
+                "Open a second shell below the active pane",
+                true,
+            ),
+        ] {
+            let split = gio::SimpleAction::new(name, None);
+            split.connect_activate({
+                let (window, deck, status) = (window.downgrade(), deck.clone(), status.clone());
+                move |_, _| {
+                    if let Some(window) = window.upgrade() {
+                        if let Err(error) = deck.split(&window, &status, stacked) {
+                            status.set_text(&safe(&error.to_string()));
+                        }
                     }
                 }
-            }
-        });
-        window.add_action(&split);
+            });
+            window.add_action(&split);
+            entries.push(palette::Entry::new(title, detail, move || {
+                split.activate(None)
+            }));
+        }
         app.set_accels_for_action("win.split-terminal", &["<Control><Shift>d"]);
-        entries.push(palette::Entry::new(
-            "Split Terminal",
-            "Open a second shell in this tab",
-            move || split.activate(None),
-        ));
+        for (title, offset) in [("Move Tab Left", -1), ("Move Tab Right", 1)] {
+            let deck = deck.clone();
+            entries.push(palette::Entry::new(
+                title,
+                "Move the active tab without restarting its shells",
+                move || deck.move_tab(offset),
+            ));
+        }
         for (name, title, shortcut, run) in [
             (
                 "focus-other-pane",
@@ -1354,6 +1650,7 @@ mod linux {
             let confirm = Rc::new(std::cell::Cell::new(None));
             move |window| {
                 if confirm.get() == Some(true) || !deck.has_live_sessions() {
+                    deck.stop_observing_exits();
                     return glib::Propagation::Proceed;
                 }
                 if confirm.replace(Some(false)).is_none() {
@@ -1381,7 +1678,7 @@ mod linux {
         let shell_status = status.clone();
         let weak_window = window.downgrade();
         let attention_deck = deck.clone();
-        glib::timeout_add_local(Duration::from_millis(25), move || {
+        let dispatch = move || {
             if weak_window.upgrade().is_none() {
                 return glib::ControlFlow::Break;
             }
@@ -1394,11 +1691,11 @@ mod linux {
                     refresh_projects(&project, &state.borrow(), None);
                     refresh_worktrees(&repo, &state.borrow(), project.active_id().as_deref(), None);
                 }
-                Ok(Event::Attention(signal, ack)) => {
-                    let result = attention_deck.note_attention(signal);
+                Ok(Event::Attention(signal, receipt, ack)) => {
+                    let result = attention_deck.note_attention(signal, receipt);
                     if result.is_ok() {
                         status.set_text(
-                            "An agent requested attention. Press Ctrl+Shift+N to go there.",
+                            "A terminal requested attention. Press Ctrl+Shift+N to go there.",
                         );
                     }
                     let _ = ack.send(result);
@@ -1412,7 +1709,10 @@ mod linux {
                     inspector.present(&view, origin.as_ref());
                     status.set_text(&safe(&format!("Inspecting {}.", view.title)));
                     if let Some(ack) = ack {
-                        let _ = ack.send(());
+                        let route = pane
+                            .as_deref()
+                            .and_then(|token| attention_deck.publication_source(token));
+                        let _ = ack.send((route, view));
                     } else {
                         inspect_button.set_sensitive(true);
                     }
@@ -1442,9 +1742,27 @@ mod linux {
                 Err(mpsc::TryRecvError::Empty) => {}
             }
             glib::ControlFlow::Continue
+        };
+        let event_source = if let Some(mut wake) = wake_reader {
+            glib::source::unix_fd_add_local(wake.as_raw_fd(), glib::IOCondition::IN, move |_, _| {
+                if wake.read_exact(&mut [0]).is_ok() {
+                    dispatch()
+                } else {
+                    glib::ControlFlow::Continue
+                }
+            })
+        } else {
+            // Still serve the terminal if a wake socket cannot be allocated.
+            glib::timeout_add_local(Duration::from_millis(25), dispatch)
+        };
+        let event_source = Cell::new(Some(event_source));
+        window.connect_destroy(move |_| {
+            if let Some(source) = event_source.take() {
+                source.remove();
+            }
         });
         window.present();
-        if let Err(error) = deck.open(&window, None, &shell_status) {
+        if let Err(error) = deck.open_initial(&window, &shell_status) {
             shell_status.set_text(&safe(&error.to_string()));
         }
     }
@@ -1690,6 +2008,8 @@ mod linux {
                     window.clone(),
                 );
                 let cancel = deck.clone();
+                let origin =
+                    gtk::prelude::GtkWindowExt::focus(&window).map(|widget| widget.downgrade());
                 let (setup_window, setup_status, setup_deck, setup_button) = (
                     window.clone(),
                     status.clone(),
@@ -1820,7 +2140,15 @@ mod linux {
                             deck.focus();
                         });
                     },
-                    move || cancel.focus(),
+                    move || {
+                        if !origin
+                            .and_then(|widget| widget.upgrade())
+                            .filter(gtk::prelude::WidgetExt::is_mapped)
+                            .is_some_and(|widget| widget.grab_focus())
+                        {
+                            cancel.focus();
+                        }
+                    },
                 );
             }
         };

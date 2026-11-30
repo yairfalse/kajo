@@ -58,6 +58,16 @@ room for longer labels.
 - Avoid gradients, glass, hacker pastiche, dashboard cards, decorative
   badges, and claims the application cannot demonstrate. Subtle paper
   texture or halftone can belong in editorial work, never in a small icon.
+- Keep supporting views in a narrow, left-aligned rail. Use native
+  interface type for headings and prose, monospace for paths and revisions,
+  and a hairline only where it separates different responsibilities.
+  A terminal theme changes the terminal field, text, selection and ANSI
+  palette; it does not recolour the platform's window controls.
+- In Return, put outstanding attention first, separate new publications
+  from earlier material, and label who supplied the information. Keep
+  review and dismissal separate. Never move focus for a background
+  publication or expand Return automatically. Only offer a terminal jump
+  when the origin is still live; show exit observations as history.
 
 ## Asset map and upkeep
 

@@ -14,6 +14,387 @@ use std::{
 };
 
 #[test]
+fn workspace_directory_keeps_named_layout_when_recency_changes() {
+    use crate::navigation::{self, Tab};
+
+    let fixture = Fixture::new();
+    let tab = Tab {
+        title: Some("Build".into()),
+        directory: "/project/subdir".into(),
+        split_directory: Some("/elsewhere".into()),
+        stacked: true,
+    };
+    navigation::remember(&fixture.0, "/project").unwrap();
+    navigation::save(&fixture.0, "/project", "  Project A  ", vec![tab.clone()]).unwrap();
+    navigation::remember(&fixture.0, "/other").unwrap();
+
+    let reloaded = navigation::load(&fixture.0).unwrap();
+    assert_eq!(reloaded[0].root, "/other");
+    assert_eq!(reloaded[1].name.as_deref(), Some("Project A"));
+    assert_eq!(reloaded[1].tabs, [tab]);
+
+    navigation::remember(&fixture.0, "/project").unwrap();
+    let reloaded = navigation::load(&fixture.0).unwrap();
+    assert_eq!(reloaded[0].root, "/project");
+    assert_eq!(reloaded[0].name.as_deref(), Some("Project A"));
+    assert_eq!(reloaded.len(), 2);
+    assert!(navigation::remember(&fixture.0, "relative").is_err());
+
+    crate::context::record_attention(&fixture.0, "/project", "Review", None).unwrap();
+    navigation::forget(&fixture.0, "/project").unwrap();
+    assert_eq!(navigation::load(&fixture.0).unwrap().len(), 1);
+    assert_eq!(
+        crate::context::snapshot(&fixture.0, "/project")
+            .unwrap()
+            .records
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn workspace_recents_are_bounded_and_do_not_repair_corrupt_storage() {
+    use crate::navigation;
+
+    let fixture = Fixture::new();
+    navigation::save(&fixture.0, "/kept", "Keep Work", Vec::new()).unwrap();
+    for tab in 0..15 {
+        navigation::remember(&fixture.0, &format!("/recent/{tab}")).unwrap();
+    }
+    let entries = navigation::load(&fixture.0).unwrap();
+    assert_eq!(entries.len(), 13);
+    assert_eq!(entries[0].root, "/recent/14");
+    assert!(entries.iter().any(|entry| entry.root == "/kept"));
+    assert!(entries.iter().all(|entry| entry.root != "/recent/0"));
+    let path = fixture.0.join("navigation.json");
+    let invalid = br#"{"version":2,"entries":[]}"#;
+    fs::write(&path, invalid).unwrap();
+    assert!(navigation::remember(&fixture.0, "/new").is_err());
+    assert_eq!(fs::read(path).unwrap(), invalid);
+}
+
+#[test]
+fn workspace_attention_survives_navigation_changes_and_excludes_dismissed_requests() {
+    use crate::context::{self, Action};
+    let fixture = Fixture::new();
+    context::record_attention(&fixture.0, "/first", "Look here", None).unwrap();
+    context::record_attention(&fixture.0, "/second", "Another request", None).unwrap();
+    crate::navigation::remember(&fixture.0, "/first").unwrap();
+    crate::navigation::forget(&fixture.0, "/first").unwrap();
+    let first = context::snapshot(&fixture.0, "/first").unwrap();
+    context::change(&fixture.0, "/first", first.mark_reviewed()).unwrap();
+    assert_eq!(
+        context::attention_roots(&fixture.0).unwrap(),
+        ["/first", "/second"]
+    );
+    context::change(
+        &fixture.0,
+        "/first",
+        Action::DismissAttention {
+            id: first.records[0].id,
+        },
+    )
+    .unwrap();
+    assert_eq!(context::attention_roots(&fixture.0).unwrap(), ["/second"]);
+    fs::write(fixture.0.join("context.json"), b"bad context").unwrap();
+    assert!(context::attention_roots(&fixture.0).is_err());
+}
+
+#[test]
+fn context_checkpoint_does_not_review_later_publications_or_dismiss_attention() {
+    use crate::context::{self, Action};
+    let fixture = Fixture::new();
+    let workspace = fixture.0.to_str().unwrap();
+    let view = inspect(&Request::new(
+        Selection::Json,
+        r#"{"checks":2}"#.into(),
+        None,
+    ))
+    .unwrap();
+    context::record_attention(&fixture.0, workspace, "Review the checks", None).unwrap();
+    let examined = context::snapshot(&fixture.0, workspace).unwrap();
+    assert!(examined.checkpoint.is_none());
+    let attention = examined.records[0].id;
+    context::record_publication(&fixture.0, workspace, &view, None).unwrap();
+    context::change(&fixture.0, workspace, examined.mark_reviewed()).unwrap();
+    let reopened = context::snapshot(&fixture.0, workspace).unwrap();
+    let checkpoint = reopened.checkpoint.unwrap();
+    assert_eq!(checkpoint.through, attention);
+    assert_eq!(
+        reopened
+            .records
+            .iter()
+            .filter(|row| row.id > checkpoint.through)
+            .count(),
+        1
+    );
+    assert!(reopened
+        .records
+        .iter()
+        .any(|row| row.id == attention && row.outstanding));
+    let publication = reopened.records[0].id;
+    assert!(context::evidence(&fixture.0, "/another-workspace", publication).is_err());
+    let retained = context::evidence(&fixture.0, workspace, publication).unwrap();
+    assert_eq!(
+        serde_json::to_value(retained).unwrap(),
+        serde_json::to_value(view).unwrap()
+    );
+    context::change(
+        &fixture.0,
+        workspace,
+        Action::DismissAttention { id: attention },
+    )
+    .unwrap();
+    assert!(context::snapshot(&fixture.0, workspace)
+        .unwrap()
+        .records
+        .iter()
+        .all(|row| !row.outstanding));
+}
+
+#[test]
+fn context_keeps_individual_request_sources_and_does_not_treat_observed_exits_as_notes() {
+    use crate::context::{self, Action, RecordKind, Source};
+    let fixture = Fixture::new();
+    let workspace = fixture.0.to_str().unwrap();
+    let source = |receipt: char| Source {
+        terminal: "a".repeat(32),
+        receipt: Some(receipt.to_string().repeat(32)),
+    };
+    assert!(
+        context::record_attention(&fixture.0, workspace, "Invalid source", Some(source('a')))
+            .is_err()
+    );
+    for (reason, id) in [("First request", '1'), ("Replacement request", '2')] {
+        context::record_attention(&fixture.0, workspace, reason, Some(source(id))).unwrap();
+    }
+    let records = context::snapshot(&fixture.0, workspace).unwrap().records;
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0].source.as_ref(), Some(&source('2')));
+    assert_eq!(records[1].source.as_ref(), Some(&source('1')));
+    context::change(
+        &fixture.0,
+        workspace,
+        Action::DismissAttention { id: records[1].id },
+    )
+    .unwrap();
+    context::record_terminal_exit(&fixture.0, workspace, Some(37)).unwrap();
+    let records = context::snapshot(&fixture.0, workspace).unwrap().records;
+    assert_eq!(records[0].kind, RecordKind::TerminalExit);
+    assert_eq!(records[0].text, "Terminal process exited with status 37.");
+    assert!(records[0].source.is_none() && !records[0].outstanding);
+    assert!(records[1].outstanding && !records[2].outstanding);
+    assert!(context::change(
+        &fixture.0,
+        workspace,
+        Action::RemoveNote { id: records[0].id },
+    )
+    .is_err());
+}
+
+#[test]
+fn context_edits_notes_without_rewriting_tool_records_or_corrupt_storage() {
+    use crate::context::{self, Action, NoteKind, RecordKind};
+    let fixture = Fixture::new();
+    let workspace = fixture.0.to_str().unwrap();
+    let note = |id, kind, text: &str| Action::SaveNote {
+        id,
+        kind,
+        text: text.into(),
+    };
+    context::change(
+        &fixture.0,
+        workspace,
+        note(None, NoteKind::Question, "Why did this change?"),
+    )
+    .unwrap();
+    context::record_attention(&fixture.0, workspace, "Ready for review", None).unwrap();
+    let opened = context::snapshot(&fixture.0, workspace).unwrap();
+    let note_id = opened.records[1].id;
+    assert!(context::change(
+        &fixture.0,
+        workspace,
+        note(Some(opened.records[0].id), NoteKind::Note, "Overwrite")
+    )
+    .is_err());
+    context::change(
+        &fixture.0,
+        workspace,
+        note(Some(note_id), NoteKind::Decision, "Keep the old behavior"),
+    )
+    .unwrap();
+    let reopened = context::snapshot(&fixture.0, workspace).unwrap();
+    assert_eq!(reopened.records[1].kind, RecordKind::Decision);
+    assert_eq!(reopened.records[1].text, "Keep the old behavior");
+    context::change(&fixture.0, workspace, Action::RemoveNote { id: note_id }).unwrap();
+    assert_eq!(
+        context::snapshot(&fixture.0, workspace)
+            .unwrap()
+            .records
+            .len(),
+        1
+    );
+    context::change(&fixture.0, workspace, Action::Clear).unwrap();
+    assert!(context::snapshot(&fixture.0, workspace)
+        .unwrap()
+        .records
+        .is_empty());
+
+    let path = fixture.0.join("context.json");
+    fs::write(&path, b"{bad json").unwrap();
+    assert!(context::record_attention(&fixture.0, workspace, "Do not replace", None).is_err());
+    assert_eq!(fs::read(path).unwrap(), b"{bad json");
+}
+
+#[test]
+fn context_compares_git_commits_without_claiming_continuous_observation() {
+    use crate::context;
+    let fixture = Fixture::new();
+    let workspace = fixture.0.to_str().unwrap();
+    let git = |args: &[&str]| {
+        let git = crate::core::git_command(&fixture.0)
+            .unwrap()
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            git.status.success(),
+            "{}",
+            String::from_utf8_lossy(&git.stderr)
+        );
+        String::from_utf8(git.stdout).unwrap().trim().to_owned()
+    };
+    git(&["init", "-q"]);
+    assert!(context::snapshot(&fixture.0, workspace)
+        .unwrap()
+        .revision
+        .is_none());
+    let commit = |message| {
+        git(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            message,
+        ]);
+        git(&["rev-parse", "HEAD"])
+    };
+    let before = commit("before");
+    let examined = context::snapshot(&fixture.0, workspace).unwrap();
+    let after = commit("after");
+    assert_eq!(examined.revision.as_deref(), Some(before.as_str()));
+    context::change(&fixture.0, workspace, examined.mark_reviewed()).unwrap();
+    let latest = context::snapshot(&fixture.0, workspace).unwrap();
+    assert_eq!(
+        latest.checkpoint.unwrap().revision.as_deref(),
+        Some(before.as_str())
+    );
+    assert_eq!(latest.revision.as_deref(), Some(after.as_str()));
+    assert!(latest.records.is_empty());
+}
+
+#[test]
+fn return_compares_the_reviewed_worktree_counts_and_never_assumes_clean() {
+    use crate::context::{self, WorktreeChanges};
+    let fixture = Fixture::new();
+    let root = fixture.0.join("checkout");
+    fs::create_dir(&root).unwrap();
+    let workspace = root.to_str().unwrap();
+    let git = |args: &[&str]| {
+        let output = crate::core::git_command(&root)
+            .unwrap()
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    let outside = context::snapshot(&fixture.0, fixture.0.to_str().unwrap()).unwrap();
+    assert!(outside.changes.is_none());
+    git(&["init", "-q"]);
+    fs::write(root.join("tracked"), "staged").unwrap();
+    git(&["add", "--", "tracked"]);
+    fs::write(root.join("tracked"), "unstaged").unwrap();
+    let reviewed = context::snapshot(&fixture.0, workspace).unwrap();
+    assert!(reviewed.revision.is_none());
+    assert_eq!(
+        reviewed.changes,
+        Some(WorktreeChanges {
+            staged: 1,
+            unstaged: 1,
+            ..WorktreeChanges::default()
+        })
+    );
+
+    fs::write(root.join("new"), "untracked after review").unwrap();
+    context::change(&fixture.0, workspace, reviewed.mark_reviewed()).unwrap();
+    let now = context::snapshot(&fixture.0, workspace).unwrap();
+    assert_eq!(now.checkpoint.unwrap().changes.unwrap().untracked, 0);
+    assert_eq!(now.changes.unwrap().untracked, 1);
+
+    git(&["config", "filter.external.clean", "false"]);
+    assert!(context::snapshot(&fixture.0, workspace)
+        .unwrap()
+        .changes
+        .is_none());
+}
+
+#[test]
+fn preferences_round_trip_and_preserve_invalid_files() {
+    use crate::preferences::{Colors, Cursor, Preferences, Theme, FILE};
+    let fixture = Fixture::new();
+    assert_eq!(
+        Preferences::load(&fixture.0).unwrap(),
+        Preferences::default()
+    );
+    let customized = Preferences {
+        theme: Theme::Light,
+        line_spacing: 1.15,
+        cursor: Cursor::Bar,
+        colors: Some(Colors {
+            foreground: Some("#171717".into()),
+            ..Colors::default()
+        }),
+        font_family: Some("JetBrains Mono".into()),
+        scrollback_lines: 200,
+        shell: Some("/bin/sh".into()),
+        font_size: 16.0,
+    };
+    customized.save(&fixture.0).unwrap();
+    assert_eq!(Preferences::load(&fixture.0).unwrap(), customized);
+    let invalid_color = Preferences {
+        colors: Some(Colors {
+            background: Some("#xyzxyz".into()),
+            ..Colors::default()
+        }),
+        ..customized.clone()
+    };
+    assert!(invalid_color.save(&fixture.0).is_err());
+    assert_eq!(Preferences::load(&fixture.0).unwrap(), customized);
+    let invalid = Preferences {
+        shell: Some("/does-not-exist-kajo".into()),
+        ..customized.clone()
+    };
+    assert!(invalid.save(&fixture.0).is_err());
+    assert_eq!(Preferences::load(&fixture.0).unwrap(), customized);
+    let path = fixture.0.join(FILE);
+    let unsupported = br#"{"version":2,"terminal":{"theme":"dark"}}"#;
+    fs::write(&path, unsupported).unwrap();
+    assert!(Preferences::load(&fixture.0).is_err());
+    assert!(Preferences::default().save(&fixture.0).is_err());
+    assert_eq!(fs::read(path).unwrap(), unsupported);
+}
+
+#[test]
 fn file_reference_reads_only_bounded_text_inside_its_worktree() {
     use crate::workbench::preview_file;
     use std::os::unix::fs::symlink;

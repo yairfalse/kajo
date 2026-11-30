@@ -63,6 +63,44 @@ func verifyPluginBridge(in dir: URL, commit: String) throws {
     try require(restored["kajo.git.history"] == "⌘J", "The Git shortcut was not restored")
     print("PASS Swift-to-Rust plugin bridge, real Git history and diff, and shortcut persistence")
 
+    let initial = try ContextSnapshot.load(workspace: dir.path)
+    try require(initial.revision == commit && initial.checkpoint == nil, "Return did not read the checkout without reviewing it")
+    try ContextSnapshot.change(workspace: dir.path, action: .saveNote(id: nil, kind: .question, text: "What changed?"))
+    let examined = try ContextSnapshot.load(workspace: dir.path)
+    let publication = try Inspector.inspect(Request(kind: .json, value: #"{"tests":"passed"}"#))
+    try ContextSnapshot.recordPublication(workspace: dir.path, view: publication)
+    try ContextSnapshot.change(workspace: dir.path, action: examined.markReviewed)
+    let returned = try ContextSnapshot.load(workspace: dir.path)
+    guard let newest = returned.records.first else { throw KajoError("Return lost the publication") }
+    try require(examined.changes != nil && returned.checkpoint?.changes == examined.changes,
+                "The review checkpoint lost the Git status counts across the bridge")
+    try require(newest.kind == .publication && newest.hasEvidence && newest.id > (returned.checkpoint?.through ?? 0),
+                "A publication arriving after review was marked reviewed")
+    let savedEvidence = try ContextSnapshot.evidence(workspace: dir.path, id: newest.id)
+    try require(savedEvidence.tree?.children.first?.key == "tests", "Stored evidence lost its JSON structure")
+    var preferences = try TerminalPreferences.load()
+    try require(preferences == .defaults, "An empty workshop did not use terminal defaults")
+    preferences.fontSize = 15
+    preferences.theme = .light
+    preferences.cursor = .bar
+    preferences.colors = TerminalColors(foreground: "#222222", background: nil, selection: nil, ansi: nil)
+    preferences.lineSpacing = 1.2
+    try preferences.save()
+    let restoredPreferences = try TerminalPreferences.load()
+    try require(restoredPreferences == preferences, "Terminal preferences did not survive a bridge round trip")
+    print("PASS Swift bridge: explicit checkpoint, retained JSON evidence, notes, and terminal preferences")
+
+    let layout = [NavigationTab(title: "Build", directory: dir.path, splitDirectory: "/tmp")]
+    try WorkspaceNavigation.save(root: dir.path, name: "Workshop", tabs: layout)
+    try WorkspaceNavigation.remember(root: "/tmp")
+    let locations = try WorkspaceNavigation.load()
+    try require(locations.map(\.root) == ["/tmp", dir.path] && locations[1].name == "Workshop" &&
+                locations[1].tabs.first?.splitDirectory == "/tmp", "Workspace order, name, or split was lost across the bridge")
+    try WorkspaceNavigation.forget(root: dir.path)
+    let stillRetained = try ContextSnapshot.load(workspace: dir.path)
+    try require(!stillRetained.records.isEmpty, "Forgetting a workspace deleted its context")
+    print("PASS Swift bridge: named workspace and split layout, recent ordering, and separate Return history")
+
     let source = dir.appendingPathComponent("provider.json")
     try Data(#"{"version":1,"id":"preview-test","label":"Preview Test","executable":"/bin/echo","arguments":["reviewed argument"],"output":"text","commands":[{"id":"show","label":"Show Preview"}]}"#.utf8).write(to: source)
     let preview = try Plugins.preview(source.path)
@@ -180,6 +218,14 @@ func verify(in dir: URL, coreOnly: Bool) throws {
 
     if coreOnly { return }
 
+    let lock = dir.appendingPathComponent("socket.lock")
+    try Data().write(to: lock)
+    try require(chmod(lock.path, 0o644) == 0, "Could not prepare unsafe instance lock")
+    try rejects("An instance lock readable by other users was accepted") {
+        _ = try LocalServer(directory: dir)
+    }
+    try FileManager.default.removeItem(at: lock)
+
     let server = try LocalServer(directory: dir)
     server.serve { _ = try Inspector.inspect($0) }
     let reply = try LocalTransport.call(request, directory: dir)
@@ -187,7 +233,7 @@ func verify(in dir: URL, coreOnly: Bool) throws {
     let badReply = try LocalTransport.call(Request(kind: .json, value: "bad json"), directory: dir)
     try require(badReply.error != nil, "Real server acknowledged invalid publisher data")
     try rejects("Two servers acquired the same socket") { _ = try LocalServer(directory: dir) }
-    print("PASS real Unix socket publication, invalid data, and instance exclusion")
+    print("PASS real Unix socket publication, invalid data, lock permissions, and instance exclusion")
 }
 
 func verifyDesktop(appExecutable: URL, cliExecutable: URL, in dir: URL) throws {
@@ -238,6 +284,12 @@ func verifyDesktop(appExecutable: URL, cliExecutable: URL, in dir: URL) throws {
     try require(wait(upTo: 25, for: { !gitProbe.isRunning }), "Git review probe timed out")
     try require(gitProbe.terminationReason == .exit && gitProbe.terminationStatus == 0, "Git review probe failed")
 
+    let broken = Data("{bad json".utf8)
+    let workspace = dir.appendingPathComponent("workspace.json")
+    try broken.write(to: workspace)
+    let prefs = Data(#"{"version":1,"terminal":{"shell":"/kajo-missing-shell"}}"#.utf8)
+    let preferences = dir.appendingPathComponent("preferences.json")
+    try prefs.write(to: preferences)
     let app = try launch(appExecutable, [])
     defer { stop(app) }
     let socket = dir.appendingPathComponent("socket").path
@@ -275,7 +327,11 @@ func verifyDesktop(appExecutable: URL, cliExecutable: URL, in dir: URL) throws {
     try publish(["view", "json"], input: "{", expectedStatus: 1)
     try publish(["inspect", "commit", String(oid.prefix(8)), dir.path])
     try publish(["attention", "Synthetic forged attention"], expectedStatus: 1)
+    let keptWorkspace = try Data(contentsOf: workspace)
+    let keptPreferences = try Data(contentsOf: preferences)
+    try require(keptWorkspace == broken && keptPreferences == prefs, "Startup rewrote optional state")
     print("PASS built app acknowledged JSON and Git and rejected malformed JSON and forged attention")
+    print("PASS corrupt Workshop state and an unavailable configured shell left real shell and IPC usable")
 }
 
 private struct TerminalDrain: Codable {
@@ -296,6 +352,11 @@ private func terminalWorkload(markers: URL) throws {
         Thread.sleep(forTimeInterval: 0.01)
         try require(ioctl(STDOUT_FILENO, TIOCGWINSZ, &grid) == 0, "Could not read the settled PTY grid")
     }
+    let proceed = markers.appendingPathComponent("write-output").path
+    while !FileManager.default.fileExists(atPath: proceed) {
+        try require(ProcessInfo.processInfo.systemUptime - ready < 8, "Host never requested terminal output")
+        Thread.sleep(forTimeInterval: 0.01)
+    }
     let output = FileHandle.standardOutput
     try output.write(contentsOf: Data("\u{1b}[?1049h\u{1b}[38;2;50;170;240mColor · e\u{301} · 日本語 · 🚀\u{1b}[0m\r\n\u{1b}[?1049l".utf8))
     let row = "0123456789abcdefghijklmnopqrstuvwxyz ABCDEFGHIJKLMNOPQRSTUVWXYZ\r\n"
@@ -308,12 +369,35 @@ private func terminalWorkload(markers: URL) throws {
     try JSONEncoder().encode(measured).write(to: markers.appendingPathComponent("drained"), options: .atomic)
 }
 
-private func compareTerminals(kajo: URL, ghostty: URL, fixture: URL) throws {
+private struct TerminalUsage {
+    let cpuNanoseconds: UInt64
+    let footprint: UInt64
+    let time: Double
+
+    init(pid: pid_t) throws {
+        var info = rusage_info_v4()
+        let status = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) {
+                proc_pid_rusage(pid, RUSAGE_INFO_V4, $0)
+            }
+        }
+        try require(status == 0, "Could not measure terminal process resources")
+        cpuNanoseconds = info.ri_user_time + info.ri_system_time
+        footprint = info.ri_phys_footprint
+        time = ProcessInfo.processInfo.systemUptime
+    }
+}
+
+private func compareTerminals(kajo: URL, other: URL, otherIsKajo: Bool, fixture: URL) throws {
     let tool = URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL
     let iterations = 5
-    struct Sample { let ready: Double; let drain: Double; let grid: String; let bytes: Int }
-    func run(_ app: URL, isKajo: Bool, sequence: Int) throws -> Sample {
-        let folder = fixture.appendingPathComponent("\(isKajo ? "kajo" : "ghostty")-\(sequence)")
+    struct Sample {
+        let ready: Double, drain: Double
+        let grid: String, bytes: Int
+        let idleCPU: Double, idleMiB: Double, afterMiB: Double
+    }
+    func run(_ app: URL, isKajo: Bool, slot: Int, sequence: Int) throws -> Sample {
+        let folder = fixture.appendingPathComponent("\(slot)-\(sequence)")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false,
                                                 attributes: [.posixPermissions: 0o700])
         let launch = Process()
@@ -350,30 +434,45 @@ private func compareTerminals(kajo: URL, ghostty: URL, fixture: URL) throws {
         guard let ready = Double(String(decoding: try observe("ready"), as: UTF8.self)), ready >= start else {
             throw KajoError("Workload returned an invalid readiness timestamp.")
         }
+        Thread.sleep(forTimeInterval: 1.1) // allow grid and initial draws to settle
+        let idleStart = try TerminalUsage(pid: launch.processIdentifier)
+        Thread.sleep(forTimeInterval: 1)
+        let idleEnd = try TerminalUsage(pid: launch.processIdentifier)
+        try Data().write(to: folder.appendingPathComponent("write-output"), options: .atomic)
         let drained = try JSONDecoder().decode(TerminalDrain.self, from: observe("drained"))
+        Thread.sleep(forTimeInterval: 0.5)
+        let after = try TerminalUsage(pid: launch.processIdentifier)
+        let mib = 1024.0 * 1024.0
         return Sample(ready: (ready - start) * 1000, drain: drained.seconds * 1000,
-                      grid: drained.grid, bytes: drained.bytes)
+                      grid: drained.grid, bytes: drained.bytes,
+                      idleCPU: Double(idleEnd.cpuNanoseconds - idleStart.cpuNanoseconds) /
+                          (idleEnd.time - idleStart.time) / 10_000_000,
+                      idleMiB: Double(idleEnd.footprint) / mib, afterMiB: Double(after.footprint) / mib)
     }
-    var kajoSamples: [Sample] = [], ghosttySamples: [Sample] = []
+    var kajoSamples: [Sample] = [], otherSamples: [Sample] = []
     for sequence in 0..<iterations {
         if sequence.isMultiple(of: 2) {
-            kajoSamples.append(try run(kajo, isKajo: true, sequence: sequence))
-            ghosttySamples.append(try run(ghostty, isKajo: false, sequence: sequence))
+            kajoSamples.append(try run(kajo, isKajo: true, slot: 0, sequence: sequence))
+            otherSamples.append(try run(other, isKajo: otherIsKajo, slot: 1, sequence: sequence))
         } else {
-            ghosttySamples.append(try run(ghostty, isKajo: false, sequence: sequence))
-            kajoSamples.append(try run(kajo, isKajo: true, sequence: sequence))
+            otherSamples.append(try run(other, isKajo: otherIsKajo, slot: 1, sequence: sequence))
+            kajoSamples.append(try run(kajo, isKajo: true, slot: 0, sequence: sequence))
         }
     }
-    try require(Set((kajoSamples + ghosttySamples).map(\.bytes)).count == 1,
+    try require(Set((kajoSamples + otherSamples).map(\.bytes)).count == 1,
                 "The two hosts did not report the same output byte count")
-    for (name, samples) in [("Kajo", kajoSamples), ("Ghostty", ghosttySamples)] {
+    for (name, samples) in [(otherIsKajo ? "Kajo baseline" : "Kajo", kajoSamples),
+                            (otherIsKajo ? "Kajo candidate" : "Ghostty", otherSamples)] {
         let ready = samples.map(\.ready).sorted(), drain = samples.map(\.drain).sorted()
         print(String(format: "%@: %d fresh launches; PTY ready %.1f ms median (%.1f–%.1f); %.0f KiB write/drain %.1f ms median (%.1f–%.1f); grids %@",
                      name, iterations, ready[iterations / 2], ready[0], ready[iterations - 1],
                      Double(samples[0].bytes) / 1024, drain[iterations / 2], drain[0], drain[iterations - 1],
                      Set(samples.map(\.grid)).sorted().joined(separator: ", ")))
+        print(String(format: "%@: median idle CPU %.2f%% of one core; physical footprint %.1f MiB idle, %.1f MiB after output",
+                     name, samples.map(\.idleCPU).sorted()[iterations / 2],
+                     samples.map(\.idleMiB).sorted()[iterations / 2], samples.map(\.afterMiB).sorted()[iterations / 2]))
     }
-    print("These are PTY timings from isolated launches, not time-to-paint or a renderer comparison.")
+    print("PTY timings from isolated launches; footprint covers the app process, not its children or peak memory.")
 }
 
 do {
@@ -388,10 +487,11 @@ do {
     case "--desktop" where args.count == 3:
         try withTestDirectory { try verifyDesktop(appExecutable: URL(fileURLWithPath: args[1]),
                                                   cliExecutable: URL(fileURLWithPath: args[2]), in: $0) }
-    case "--compare-terminal" where args.count == 3:
+    case "--compare-terminal" where args.count == 3, "--compare-kajo" where args.count == 3:
         try withTestDirectory { try compareTerminals(kajo: URL(fileURLWithPath: args[1]),
-                                                     ghostty: URL(fileURLWithPath: args[2]), fixture: $0) }
-    default: throw KajoError("Usage: kajo-tests [--core-only | --desktop APP CLI | --compare-terminal KAJO GHOSTTY]")
+                                                     other: URL(fileURLWithPath: args[2]),
+                                                     otherIsKajo: args[0] == "--compare-kajo", fixture: $0) }
+    default: throw KajoError("Usage: kajo-tests [--core-only | --desktop APP CLI | --compare-terminal KAJO GHOSTTY | --compare-kajo BASELINE CANDIDATE]")
     }
 }
 catch {

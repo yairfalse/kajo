@@ -1,0 +1,234 @@
+# Everyday terminal and Return verification
+
+Baseline: `e56fb47`, the previous default-branch tip. It already had native
+SwiftTerm and VTE terminals, independent panes, terminal find, authenticated
+local publication, Git instruments and optional Toimija integration. The
+existing native probes passed on macOS and Linux/X11. The biggest continuity
+gap was that published results and requests could be inspected immediately,
+but there was no durable way to return to them or leave a personal note.
+
+The native frontends now follow the active shell's local directory when
+opening a tab or split, without moving that shell's durable workspace.
+They offer a plain-directory opener, clearer palette matches, and live
+appearance and scrollback settings. Return keeps the terminal available and
+opens deliberately. Its checkpoint records the revision and sequence shown
+to the operator; it does not include publications that arrive while the
+view is being read. A missing revision stays unavailable. Attention is
+separate from review and does not authorize anything.
+
+The native font chooser lists installed monospace families alongside
+Automatic. It uses the existing editable setting: a choice changes the
+draft, and saving applies it to open panes without restarting their shells.
+
+The shared Rust store is local, bounded, and atomically replaced. It keeps
+human-authored notes separate from explicitly submitted tool output. It
+keeps small rendered inspector snapshots rather than replaying a plugin
+or rereading a mutable source. There is no background Git watcher, terminal
+recording, model, or new listener. Same-user IPC and live pane tokens permit
+routing; they are not a sandbox or proof of publisher identity.
+
+Named and recent workspaces support switching to a live pane without
+spawning another process, or explicitly restoring a saved tab and split
+layout into fresh shells. Forgetting a workspace removes only the
+navigator entry. See [Workspaces](workspaces.md). Native settings also
+apply cursor shape, line spacing and optional file-defined colors to
+existing panes. Palette abbreviations are a fallback below literal matches.
+The desktops can stack panes or put them side by side, and can reorder tabs
+without disturbing the shells in those tabs.
+The Workspaces picker shows durable attention on saved, recent, and open
+workspace rows. It remains usable if attention history is unavailable.
+The portable preferences CLI previews imports before writing them, preserves
+the receiving machine's shell setting, and does not transfer runtime state.
+Return can compare observed Git working-tree counts with the checkpoint
+and list the terminals last observed live in that workspace. Opening
+one of those terminals focuses its existing shell.
+When a publication or request came from a still-live pane, its row offers
+the same jump. The association uses separately generated, noncredential
+references. A request's durable dismissal clears only its own current
+badge, never a newer request's badge. Natural PTY exits are recorded with
+the known status; they are not evidence that a process is active.
+
+## Measurements
+
+Measurements below used the first native Return candidate, before the
+workspace navigator and expanded appearance controls.
+
+macOS 27.2.1 (26B131), Apple M4 Pro, 24 GiB, arm64 development build host,
+Swift 6.4.2. The harness alternated five fresh launches per application with
+isolated data directories. Both app bundles were ad hoc signed and used the
+same 33×110 PTY grid and 1,040 KiB workload. Startup is launch-to-child
+readiness, not a cold filesystem boot, login-profile measurement, or first
+pixel. Drain measures the PTY writer, not complete rendering. Physical
+footprint is the app process after one second idle and 0.5 seconds after
+output; this is not peak or child-process memory.
+
+| macOS metric | Baseline | Candidate |
+| --- | ---: | ---: |
+| PTY ready, median (range) | 182.4 ms (162.1–605.6) | 176.9 ms (171.6–190.1) |
+| PTY write and drain, median (range) | 9.5 ms (8.6–10.8) | 10.4 ms (9.8–11.1) |
+| Idle CPU, median percent of one core | 0.01% | 0.01% |
+| Idle physical footprint, median | 131.7 MiB | 131.8 MiB |
+| Post-output physical footprint, median | 135.0 MiB | 135.0 MiB |
+| PTY input to rendered Metal echo, median of 20 | 2.52 ms | 2.47 ms |
+
+An intermediate build raised macOS scrollback from 500 to 10,000 lines
+and retained about 10 MiB more after output. The final build preserves
+the platform defaults (500 on SwiftTerm, 10,000 on VTE); explicit limits
+are portable. The final timing ranges overlap and the baseline has a
+startup outlier. These samples do not establish a startup or rendering
+speedup.
+
+A repeat after adding Workspaces and custom appearance controls found
+168.2 vs. 176.9 ms median to PTY readiness (baseline vs. candidate), and
+134.8 vs. 135.2 MiB median after output. The ranges overlap and this small
+sample does not establish a startup regression.
+
+The packaged layout candidate, including both split directions and tab
+reordering, measured 173.2 ms to PTY readiness (baseline 182.0 ms),
+11.1 ms to write and drain the workload (baseline 12.0 ms), and 135.1 MiB
+after output (baseline 135.0 MiB). Both builds measured 132.0 MiB idle
+and 0.01% idle CPU. Each timing range overlapped the corresponding
+baseline range.
+
+After adding pane links and exit observations, a repeat with
+`KAJO_RENDERER=cpu` on both builds measured the following medians over
+five alternating launches per build. The shell and output fixture were
+the same as above. Automatic-renderer runs produced inconsistent
+footprints and are not used for a memory comparison.
+
+| macOS CPU renderer | Baseline | Candidate |
+| --- | ---: | ---: |
+| PTY ready (range) | 181.6 ms (151.5–199.0) | 196.6 ms (161.0–201.3) |
+| 1,040 KiB PTY write and drain (range) | 4.7 ms (4.0–16.7) | 9.5 ms (4.0–11.9) |
+| Idle CPU, percent of one core at reported precision | 0.00% | 0.00% |
+| Idle physical footprint | 25.4 MiB | 25.4 MiB |
+| Post-output physical footprint | 133.6 MiB | 135.5 MiB |
+
+The candidate medians for readiness and drain were higher, but the
+ranges overlap in this small sample. This does not establish a
+repeatable timing regression or speedup.
+
+A later repeat against the packaged settings and Workspaces candidate
+(`7cb1048`) used the same CPU renderer, 33×110 grid, and five alternating
+launches per build. PTY readiness was 179.4 ms (166.3–185.3) on the
+baseline and 180.3 ms (162.4–187.8) on the candidate. Output drain was
+11.1 ms (9.5–13.0) versus 11.0 ms (5.9–12.6). Idle footprint was 25.2
+versus 25.6 MiB; post-output footprint was 135.4 versus 135.8 MiB.
+Both reported 0.00% idle CPU at the displayed precision. This repeat did
+not reproduce the earlier difference in medians.
+
+Linux: arm64 Lima guest on the same host, kernel 6.8.0-151-generic,
+four guest CPUs, GTK 4.14.5, VTE 0.76, Xvfb. Three fresh runs of each
+binary opened zsh with an isolated startup file. Measurements sampled
+the main process through `/proc` for two seconds after one second of
+settling. Replacing the 25 ms GTK mailbox timer lets the main loop sleep
+until a bounded queue receives an event.
+
+| Linux idle metric, median | Baseline | Candidate |
+| --- | ---: | ---: |
+| CPU ticks per two seconds (100 Hz) | 1 | 1 |
+| Voluntary context switches per two seconds | 98 | 28 |
+| RSS | 184,316 KiB | 184,556 KiB |
+
+The Linux result shows fewer idle wake-ups in this fixture, not a
+measurable CPU reduction. Tab/split creation, palette opening, switching,
+lookups, and search were exercised where
+covered by the probes but were not independently benchmarked. No timing
+or resource claim is made for those operations.
+
+An independent X11 run on candidate `6727a7e` verified pixel-for-pixel
+alternate-screen restoration within the terminal interior, and a cursor
+report at column 7 after printing a combining sequence, CJK character,
+and emoji. A 5.6 MB burst reached the following OSC title in 1.209 s
+(including keyboard injection); the same PTY accepted another command.
+This is a single bounded drain-and-liveness check, not a throughput
+comparison. An isolated OpenSSH loopback PTY received input and mirrored
+the local grid change from 23×79 to 29×99 before exiting with status 23.
+Incorrect expected screen, cursor, title, and resize assertions each
+failed independently. These checks do not cover remote hosts or Wayland.
+
+An X11 soak of the preceding `b3d11aa` package in the four-CPU Lima guest
+ran for five minutes. Each cycle opened a tab and a split, confirmed their
+closure, and emitted 1,200 lines on the original zsh PTY. The original PID,
+start time, and a shell-local variable survived all 30 cycles; all 60
+temporary shells were reaped, and no zombie children appeared in samples.
+Desktop RSS rose from 243,148 KiB before the cycle to 295,788 KiB at 50 s
+and 296,360 KiB at 300 s. File descriptors were 15 initially, 17 after the
+last cycle, and 15 after the final shell exited. These are sampled process
+values under Xvfb/software rendering, not peak memory, a leak guarantee,
+or a baseline comparison.
+
+The final Linux package repeated the workload for 61 seconds. It completed
+six cycles, reaped 12 temporary shells, and retained the original shell
+until its deliberate exit. Desktop RSS was 243,416 KiB initially and
+294,948 KiB after the sixth cycle; the last two settled readings differed
+by 8 KiB. File descriptors returned to their initial count of 15 after
+the final exit, and no zombie children appeared in samples.
+
+## Validation and limits
+
+- macOS: `cargo fmt --check`, `cargo test --workspace`,
+  `cargo clippy --workspace --all-targets -- -D warnings`, and
+  `make build test test-desktop test-terminal package`. The native
+  probes exercised an interactive zsh PTY, split isolation, tab
+  names, resize, keyboard find, live appearance, palette matching,
+  focused Git history, and publication without focus theft. An
+  unavailable configured shell and corrupt Workshop data did not
+  prevent a real shell or local IPC. The extracted arm64 bundle passed
+  deep, strict code-signature verification and the enclosed CLI ran.
+- Linux: `cargo fmt --check`, `cargo test --workspace`,
+  feature-enabled Clippy with warnings denied, `make build package`,
+  and `KAJO_TMUX_PROBE=1 xvfb-run -a make test-desktop test-terminal`.
+  The X11 probes exercised zsh, Vim, tmux attachment, resizing,
+  Unicode clipboard/paste, directory inheritance, keyboard focus,
+  Return and settings, plugin and inspector behaviour, and Return
+  persistence across process restart. The extracted aarch64 archive
+  contained the desktop entry and icons and linked to the expected
+  GTK/VTE runtime libraries. The desktop-entry validator was unavailable.
+- Neither run establishes Wayland, Intel, remote SSH, IME, screen-reader,
+  sleep/wake, every TUI/agent, or subjective visual-accessibility coverage.
+  The Xvfb guest lacked an accessibility bus and hardware acceleration.
+  A separate Wayland capability check found client/server libraries but
+  no running compositor or usable display socket in the guest.
+  No external release was published.
+- Additional macOS and Linux/X11 probes checked live workspace reuse,
+  on-demand saved layout restoration, missing directories and Forget.
+  They exercised real stacked PTY geometry and tab reordering while
+  the shell was live.
+  The macOS probe exercised bash and live custom color, cursor and
+  line-spacing changes; GTK tests checked that settings update and reset
+  the existing terminal widget.
+- Both frontends recorded a real PTY exit with status 37 without turning
+  it into an attention request. AppKit exercised two requests from one
+  shell and checked that only dismissal of the current request cleared
+  the badge. The GTK regression covers the same dismissal behavior and
+  early attention before VTE reports the child PID. Restoring the old
+  PID condition made that test fail at request routing.
+- The GTK Workspaces widget test opened the initially selected row
+  without typing and separately checked the durable indicator and the
+  unavailable state. The macOS workspace probe checked the durable
+  attention lookup as it reopened and forgot a saved layout. The GTK
+  font-choice test activated a real Pango-listed fixed-width family and
+  reset the draft to Automatic. AppKit's system catalog resolved Menlo
+  among 11 fixed-width families on the test Mac.
+- Both packaged CLIs ran preferences export and import in disposable
+  profiles. Tests checked preview without a write, explicit apply,
+  rejection of imported shell paths, and preservation of the target
+  machine's shell and malformed local settings.
+- Return retains explicit records, observed exits, and Git snapshots,
+  not a continuous log of processes or Git activity. Equal working-tree counts do not
+  prove that any files are unchanged. Layouts do not
+  restore live processes, scrollback, or exact divider positions. Custom
+  colors are configurable in the preferences file, not a visual theme editor.
+
+See [installation](install.md), [configuration](configuration.md),
+[shortcuts](shortcuts.md), and [Return](return.md) for working examples.
+
+## For future instruments
+
+The existing JSON tree and read-only Git inspectors were enough to give
+Return evidence without a new runtime. The useful boundary is an immutable
+view plus its origin, not a replayable command. The next phase can evaluate
+stable result references, a common return-to-origin contract, and richer
+evidence retention policy when real new instruments need them. It need
+not turn shell activity into recorded events to do that work.
