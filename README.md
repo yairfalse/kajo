@@ -1,13 +1,21 @@
-![kajo — an open, pluggable terminal designed for agentic workflows. The Speaking Machine above a red cursor block. Computing as craft.](assets/branding/github/readme-header.svg)
+![Kajo — an open terminal workbench. The Speaking Machine above a red cursor block. Computing as a craft.](assets/branding/github/readme-header.svg)
 
 # Kajo
 
-**Your shell, with instruments for the work around it.**
+**Your shell. Your instruments.**
 
-Kajo is an open, pluggable terminal for agentic workflows on macOS and Linux.
-Put an agent in one pane and run your checks in the other. Open the Git graph
-beside them, then go straight back to your prompt. You pick the checkout,
-what to run, and when to switch. Without an agent, it's still your shell.
+Kajo is an open, extensible terminal workbench for macOS and Linux. The shell
+stays primary. Independent tools can put structured results alongside it in
+native views, without taking over the terminal or its input.
+
+Open a checkout, run tests or an agent, then inspect a commit, a file, or a
+JSON result and return to the same prompt. Kajo keeps the worktree in view so
+you know which checkout a command acts on. A tool can publish a result or
+ask for attention; you decide when to look and what to run next.
+
+**Local by design. Pluggable by architecture. Under your control.**
+No daemon, account, or cloud service is required. Agents and False Systems
+integrations are optional.
 
 [Install](#install) · [Quick start](#quick-start) · [Plugins](#plugins) ·
 [Direction](#direction) · [Build and contribute](#build-and-contribute)
@@ -147,16 +155,17 @@ request opened the commit from a disposable Git worktree.*
 
 ## Direction
 
-Build an instrument panel for live work: make it easy to see which checkout
-an agent is using, why it needs you, and what actually happened. Good
-instruments show where their readings came from and leave the controls in
-the operator's hands. In Kajo, that means no guessed agent state, no stolen
-focus, and no command you didn't ask to run.
+Kajo takes Unix's independent, composable tools and puts them in a coherent
+working environment, an idea shared with Plan 9 and Acme. Extensibility
+belongs at the center, as it does in Emacs, but the live shell remains the
+place you work.
 
-The next workflow to prove: start a named task in a worktree, let a tool
-request attention with a specific reason, inspect the exact diff and check
-results, then return to the same pane. Today the pieces are separate; the
-goal is to keep them together without getting in the way of the terminal.
+The next milestone is making the [plugin protocol](docs/git-plugin.md#public-plugin-contract)
+simple enough for someone outside False Systems to build an instrument in an
+afternoon. A test report, database query, build graph, or trace should be able
+to come from an independent executable and open in a native view. Bundled Git
+is one working example; those other instruments are possibilities, not
+requirements for using Kajo.
 
 ## Architecture
 
@@ -214,4 +223,4 @@ Kajo is under active development. The workflows above are implemented;
 [the founding directive](FOUNDING.md) records the longer design, including
 ideas that do not ship today. Kajo is available under the [MIT licence](LICENSE).
 
-A **False Systems** project.
+**Computing as a craft.** A **False Systems** project.

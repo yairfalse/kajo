@@ -1,8 +1,8 @@
 # Kajo · Computing as craft
 
-Kajo is an open, pluggable terminal designed for agentic workflows. Lead with
-that purpose; macOS and Linux are platforms, and Git is one of the tools Kajo
-can bring into the shell. Kajo belongs to False Systems, but it has its own
+Kajo is an open, extensible terminal workbench. Lead with the shell and the
+native instruments that work alongside it; Git and agents are examples,
+not prerequisites. Kajo belongs to False Systems, but it has its own
 character: exacting, off-centre, and quietly funny. Think of a Bell Labs service
 manual that fell into the hands of a Dada typesetter. The geometry does the
 explaining; the oddness has one place to land.
