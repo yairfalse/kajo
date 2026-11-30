@@ -14,6 +14,17 @@ use std::{
 // These probes interact with the same X11 display and must not race for focus.
 static DISPLAY: Mutex<()> = Mutex::new(());
 
+/// Report each new shell once its line editor is reading input. Keys typed
+/// while zsh still runs its startup files can be lost: a probe that typed
+/// right after a startup-file marker saw its first character dropped.
+const READY_ZSHRC: &str = r#"_kajo_ready() {
+    [[ -n $_kajo_reported ]] && return
+    _kajo_reported=1
+    print -r -- "$PWD" >> "$KAJO_TERMINAL_TEST_STATE/ready"
+}
+zle -N zle-line-init _kajo_ready
+"#;
+
 struct Fixture(PathBuf);
 
 impl Drop for Fixture {
@@ -191,12 +202,7 @@ fn real_keyboard_pty_vim_resize_and_worktree_switch() {
     let repo = fixture.0.join("my worktree");
     build_toimija_fixture(&fixture.0);
     fs::create_dir(&home).unwrap();
-    fs::write(
-        home.join(".zshrc"),
-        r#"print -r -- "$PWD" >> "$KAJO_TERMINAL_TEST_STATE/ready"
-"#,
-    )
-    .unwrap();
+    fs::write(home.join(".zshrc"), READY_ZSHRC).unwrap();
     DirBuilder::new().mode(0o700).create(&data).unwrap();
     fs::create_dir(&repo).unwrap();
     assert!(Command::new("/usr/bin/git")
@@ -866,11 +872,7 @@ fn native_return_preserves_the_starting_workspace_after_cd_and_split() {
         fs::create_dir(path).unwrap();
     }
     DirBuilder::new().mode(0o700).create(&data).unwrap();
-    fs::write(
-        home.join(".zshrc"),
-        r#"print -r -- "$PWD" >> "$KAJO_TERMINAL_TEST_STATE/ready""#,
-    )
-    .unwrap();
+    fs::write(home.join(".zshrc"), READY_ZSHRC).unwrap();
     let (_app, window) = start(&fixture.0, &home, &data);
     assert_eq!(observed(&fixture.0, "ready"), home.to_str().unwrap());
     send(&format!("cd '{}'", first.display()));
@@ -1007,11 +1009,7 @@ fn native_workspaces_reuse_live_shells_restore_layout_and_forget_without_closing
     let project = registered.add_project("Probe project").unwrap();
     registered.add_worktree(&project, &workspace).unwrap();
     registered.save(&data.join("workspace.json")).unwrap();
-    fs::write(
-        home.join(".zshrc"),
-        r#"print -r -- "$PWD" >> "$KAJO_TERMINAL_TEST_STATE/ready""#,
-    )
-    .unwrap();
+    fs::write(home.join(".zshrc"), READY_ZSHRC).unwrap();
 
     let command = |window: &str, title: &str| {
         keys(&["windowfocus", "--sync", window]);
