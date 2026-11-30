@@ -6,7 +6,7 @@ use std::{
     process::{Command, ExitCode},
 };
 
-const USAGE: &str = "Usage: kajo [open]  (open the desktop app)\n       kajo view json < file.json\n       kajo inspect commit HEX [DIRECTORY]\n       kajo inspect path PATH [DIRECTORY]\n       kajo plugin add ID LABEL [--worktree|--selection|--worktree-selection] [--confirm] -- EXECUTABLE [ARG ...]\n       kajo plugin import MANIFEST [--apply]\n       kajo plugin list\n       kajo plugin remove ID\nRun the Kajo desktop app before publishing. Inspection is local and read-only.";
+const USAGE: &str = "Usage: kajo [open]  (open the desktop app)\n       kajo view json < file.json\n       kajo inspect commit HEX [DIRECTORY]\n       kajo inspect path PATH [DIRECTORY]\n       kajo plugin add ID LABEL [--worktree|--selection|--worktree-selection] [--confirm] -- EXECUTABLE [ARG ...]\n       kajo plugin import MANIFEST [--apply]\n       kajo plugin list\n       kajo plugin remove ID\n       kajo preferences export\n       kajo preferences import FILE [--apply]\nRun the Kajo desktop app before publishing. Inspection is local and read-only.";
 
 #[cfg(target_os = "macos")]
 fn open_desktop() -> Result<()> {
@@ -93,6 +93,9 @@ fn publish(args: &[String]) -> Result<()> {
         [] => return open_desktop(),
         [open] if open == "open" => return open_desktop(),
         [plugin, action, rest @ ..] if plugin == "plugin" => return manage_plugin(action, rest),
+        [preferences, action, rest @ ..] if preferences == "preferences" => {
+            return manage_preferences(action, rest)
+        }
         [help] if help == "help" || help == "--help" => {
             println!("{USAGE}");
             println!("From a Kajo terminal: kajo attention REASON");
@@ -146,6 +149,29 @@ fn publish(args: &[String]) -> Result<()> {
     transport::publish(&Locations::resolve()?.runtime, &request)?;
     println!("Opened {name} in Kajo.");
     Ok(())
+}
+
+fn manage_preferences(action: &str, args: &[String]) -> Result<()> {
+    use kajo::preferences::PortablePreferences;
+    use std::path::Path;
+
+    match (action, args) {
+        ("export", []) => {
+            PortablePreferences::from_local(&Locations::resolve()?.data)?.write(io::stdout().lock())
+        }
+        ("import", [path, rest @ ..]) if rest.is_empty() || rest == ["--apply"] => {
+            let preferences = PortablePreferences::read(Path::new(path))?;
+            if rest.is_empty() {
+                preferences.write(io::stdout().lock())?;
+                eprintln!("Preview only. Repeat with --apply to replace terminal preferences; your local shell setting will be kept.");
+            } else {
+                preferences.apply(&Locations::resolve()?.data)?;
+                println!("Imported terminal preferences. Reload Terminal Settings or restart Kajo to use them.");
+            }
+            Ok(())
+        }
+        _ => Err(Error::new(USAGE)),
+    }
 }
 
 fn manage_plugin(action: &str, args: &[String]) -> Result<()> {

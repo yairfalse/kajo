@@ -5,7 +5,7 @@ changes apply to open terminals when saved. Reducing the scrollback limit can
 discard older lines. Changing the shell does not restart any existing shell.
 Use [the palette's shortcut editor](shortcuts.md) for key bindings.
 
-The portable terminal settings file is `preferences.json` in Kajo's data
+The local terminal settings file is `preferences.json` in Kajo's data
 directory:
 
 - macOS: `~/Library/Application Support/Kajo/`
@@ -63,9 +63,30 @@ array of exactly 16 `"#RRGGBB"` strings, in normal then bright ANSI order.
 **Reset to Defaults** fills in the default settings without applying them
 until you save; this also removes custom colors.
 
-To move preferences across machines, copy just `preferences.json` with the
-apps closed. Review or remove the local shell path first: it is a program Kajo
-will launch for new shells. Do not copy the socket, context, plugin registrations,
-or workspace state as part of preferences. This file does not contain shell
-environment, tokens, or terminal history. On macOS, set `KAJO_RENDERER=cpu`
-at launch to select Core Graphics in place of SwiftTerm's default Metal path.
+## Move terminal preferences to another machine
+
+Export to a new file outside Kajo's data directory, then copy it to the other
+machine. The `set -C` prevents the shell from overwriting an existing file.
+
+```sh
+(set -C; kajo preferences export > kajo-preferences.json)
+kajo preferences import kajo-preferences.json
+kajo preferences import kajo-preferences.json --apply
+```
+
+Export reads saved terminal preferences, or the built-in defaults if none
+are saved, and writes versioned JSON to standard output. Import without
+`--apply` validates and prints the settings it would use without writing
+them. Omitted settings use defaults. Applying replaces saved terminal
+preferences atomically, rather than merging individual settings, and
+refuses to overwrite an invalid local file. Close Kajo before applying to
+avoid a concurrent save, or reload Terminal Settings afterward.
+
+Export sets `shell` to `null`. Import rejects any other shell value and
+keeps the destination's existing shell setting. Set a different shell on
+the destination through Terminal Settings. The transfer does not include
+shortcuts, plugins, workspace state, context, shell environment, tokens or
+terminal history. Fonts must be installed separately.
+
+On macOS, set `KAJO_RENDERER=cpu` at launch to select Core Graphics in
+place of SwiftTerm's default Metal path.
