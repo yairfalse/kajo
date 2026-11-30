@@ -31,9 +31,15 @@ platform.
 field, **Enter** and **Shift+Enter** move through matches. **Esc** returns
 focus to the shell.
 
-**Split Terminal** opens a second shell in the tab’s worktree. Each pane
+**New Shell** and **Split Terminal** start in the active local shell’s
+working directory when it is available. Each pane
 has its own process and scrollback. Drag the divider or use the pane
 shortcuts to resize; closing one pane leaves its sibling running.
+
+The palette also opens a shell in a folder of your choice, switches to
+registered worktrees, opens **Terminal Settings**, and shows **Return**
+for the active workspace. [Return](return.md) uses the original workspace
+even when the shell changes directories.
 
 **Rename Tab** is in the command palette. A name covers both panes and
 overrides shell titles while the tab is open. Save it blank to restore

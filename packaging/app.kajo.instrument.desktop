@@ -1,8 +1,9 @@
 [Desktop Entry]
 Type=Application
 Name=Kajo
-Comment=Open, pluggable terminal designed for agentic workflows
+Comment=Work in a shell and inspect results alongside it
 Exec=kajo-desktop
+TryExec=kajo-desktop
 Icon=app.kajo.instrument
 Terminal=false
-Categories=Development;
+Categories=System;TerminalEmulator;Development;

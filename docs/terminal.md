@@ -4,17 +4,23 @@ Kajo embeds SwiftTerm on macOS and VTE GTK 4 on Linux. Both terminal hosts own t
 
 ## Terminal settings
 
-- **Shell:** `SHELL` selects the executable. Kajo falls back to zsh, or
-  `/bin/sh` on Linux when zsh is unavailable. Kajo uses JetBrains Mono
-  when installed and the platform monospace font otherwise.
-- **Workspace data:** Defaults to `~/Library/Application Support/Kajo/` on
-  macOS and `${XDG_DATA_HOME:-$HOME/.local/share}/kajo/` on Linux. To use a
-  separate workspace, set `KAJO_DATA_DIR` to a dedicated absolute directory
-  for both the app and the CLI. See the [socket rules](protocol.md).
-- **macOS renderer:** Kajo prefers SwiftTerm’s Metal renderer when available.
-  Set `KAJO_RENDERER=cpu` to use Core Graphics instead.
+Open **Terminal Settings** in the palette. See [configuration](configuration.md)
+for defaults, the editable file, and the macOS renderer override.
 
 See [keyboard shortcuts](shortcuts.md) for terminal controls and bindings.
+
+## Shells and layouts
+
+Kajo opens a local shell immediately. Tabs and panes are independent PTYs;
+closing one pane does not close its sibling. Closing the app ends its local
+terminal sessions. It does not detach jobs, and opening a folder again
+does not replay earlier commands or restore scrollback. Use a multiplexer
+such as tmux when you need a session to survive the terminal app.
+
+The directory used for new shells and Git actions can follow the active
+local shell. The [Return workspace](return.md) is deliberately more stable:
+changing directories in the shell does not move publications or notes
+to a different Return history.
 
 ## Terminal comparison and regression checks
 
@@ -27,7 +33,10 @@ the window up to a second to reach the requested grid before writing. The corpus
 alternate-screen switches, true color, combining text, CJK and emoji, followed
 by a sustained text stream. A drain marker is **not** proof of rendered pixels
 or a measure of key-to-paint latency. Kajo's own `--typing-probe` measures
-PTY echo to a rendered frame separately.
+PTY echo to a rendered frame separately. To compare two native Kajo builds,
+run `.build/kajo-tests --compare-kajo BASELINE_EXECUTABLE CANDIDATE_EXECUTABLE`.
+The harness also samples idle CPU and the app's physical footprint before
+and after output; this is not total child or peak memory.
 
 `make test-terminal` checks keyboard-driven splitting, resizing and focus on
 real PTYs. On Linux use `xvfb-run -a make test-terminal`; this covers X11, not

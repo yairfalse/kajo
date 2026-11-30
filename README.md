@@ -66,16 +66,22 @@ not available yet.
 
 1. **Open Kajo.** Launch it from the application menu or run `kajo open`.
    Try the [JSON pipeline above](#kajo) in the shell that opens.
-2. **Open a checkout.** Press **⌘K** on macOS or **Ctrl+Shift+K** on Linux
-   to open the palette. Choose **Open Worktree Shell** and select a Git
-   checkout. Use **Workshop** if you want to register it for later.
+2. **Open a working folder.** Press **⌘K** on macOS or **Ctrl+Shift+K** on
+   Linux to open the palette. Choose **Open Directory Shell** for any
+   folder, or **Open Worktree Shell** for a Git checkout. Use **Workshop**
+   if you want to register a checkout for later.
 3. **Look, then get back to work.** Click **Git Graph** to see history from
    the focused shell’s checkout. Press **Esc** with the graph focused to
    close it and return to the shell.
 
 See the [keyboard shortcuts](docs/shortcuts.md) for splitting, searching, and
-working with tabs, or the [terminal settings](docs/terminal.md#terminal-settings)
-to change the shell, workspace location, or renderer.
+working with tabs. Use **Terminal Settings** in the command palette to change
+fonts, colours, scrollback, or the shell used by new panes. See
+[installation and removal](docs/install.md) and [configuration](docs/configuration.md).
+
+Open **Return** from the palette when you want to see what was published
+while you were away, compare Git revisions, or leave a note for yourself.
+See [workspace context and privacy](docs/return.md).
 
 ## Instruments & plugins
 
@@ -137,7 +143,7 @@ Launching this way requires Toimija and the selected agent on Kajo’s `PATH`.
 **Agent Sessions** shows the state Toimija reports; Kajo does not infer
 agent state from terminal output.
 
-A hook in a supported tab can call `kajo attention 'Review ready'` without
+A tool in a Kajo shell can call `kajo attention 'Review ready'` without
 stealing focus. **Next Attention** jumps to the tab when you ask. Ohjaa,
 Sykli, and Vessa views are also optional; you can use the shell and its
 instruments without any False Systems integration.
