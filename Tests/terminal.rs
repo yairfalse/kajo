@@ -1199,7 +1199,7 @@ fn native_workspaces_reuse_live_shells_restore_layout_and_forget_without_closing
     let (app, window) = start(&fixture.0, &home, &data);
     assert_eq!(observed(&fixture.0, "ready"), home.to_str().unwrap());
     assert_eq!(shell_state("startup"), format!("{}|unset", home.display()));
-    open_named(&window);
+    command(&window, "Open Selected Worktree");
     let restored = wait_for("restored workspace shells", || {
         fs::read_to_string(fixture.0.join("ready"))
             .ok()
@@ -1279,4 +1279,30 @@ fn native_workspaces_reuse_live_shells_restore_layout_and_forget_without_closing
         1
     );
     println!("PASS Forget Workspace left the live shells and Return context intact");
+
+    send("KAJO_PROBE_STATE=kept");
+    let corrupt = b"invalid navigation";
+    fs::write(&navigation_file, corrupt).unwrap();
+    command(&window, "Previous Workspace");
+    wait_for("Previous Workspace closed the palette", || {
+        visible_window("^Kajo Commands$").is_none().then_some(())
+    });
+    keys(&["windowfocus", "--sync", &window]);
+    assert_eq!(
+        shell_state("before-corrupt-picker"),
+        format!("{}|unset", home.display())
+    );
+    command(&window, "Workspaces");
+    dialog("Workspaces");
+    send(workspace.to_str().unwrap());
+    wait_for("live-only picker closed", || {
+        visible_window("^Workspaces$").is_none().then_some(())
+    });
+    keys(&["windowfocus", "--sync", &window]);
+    assert_eq!(
+        shell_state("after-corrupt-picker"),
+        format!("{}|kept", split.display())
+    );
+    assert_eq!(fs::read(&navigation_file).unwrap(), corrupt);
+    println!("PASS Workspaces switched to an existing zsh with unreadable saved navigation, leaving that file untouched");
 }

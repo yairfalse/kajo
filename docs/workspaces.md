@@ -20,8 +20,9 @@ yet, choose **Open Directory Shell** in the palette.
   alongside or below another pane. Save it
   again when you want to update the name or layout.
 
-If there are no live shells for a saved workspace, opening it creates fresh
-shells in the recorded layout. It does not restore scrolling, commands,
+If there are no live shells for a saved workspace, opening it from the
+picker or directly by directory creates fresh shells in the recorded layout.
+It does not restore scrolling, commands,
 environment, or process state. Kajo does not restore layouts automatically
 at launch. Unavailable pane directories are skipped; if no saved pane
 can open, Kajo uses the workspace folder if it still exists. No alternative
@@ -38,3 +39,5 @@ Git registrations in Workshop, and Return. Kajo keeps up to 12 unnamed
 recent directories and 32 named workspaces, with at most 24 tabs per saved
 layout, subject to the desktop's live-pane limit. It does not record
 ordinary directory changes in the recent list.
+If the saved navigation file is unreadable, Linux still lists live
+workspaces and leaves the file untouched.

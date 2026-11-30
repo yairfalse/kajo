@@ -90,16 +90,16 @@ impl Navigator {
             return;
         };
         let result = match result {
-            Ok(root) => match self
-                .deck
-                .open_workspace_shell(&window, &root, worktree, &self.status)
-            {
-                Ok(()) => {
-                    self.status.set_text("");
-                    self.remember(root).await
-                }
-                Err(error) => Err(error),
-            },
+            Ok(root) => {
+                let saved = self.load().await;
+                let warning = saved.as_ref().err().map(ToString::to_string);
+                let entry = saved
+                    .ok()
+                    .and_then(|entries| entries.into_iter().find(|entry| entry.root == root))
+                    .unwrap_or_else(|| unsaved(root));
+                self.open_entry(&window, entry, worktree, warning.as_deref())
+                    .await
+            }
             Err(error) => Err(error),
         };
         if let Err(error) = result {
@@ -118,6 +118,45 @@ impl Navigator {
         background(move || navigation::remember(&data, &root)).await
     }
 
+    async fn open_entry(
+        &self,
+        window: &gtk::ApplicationWindow,
+        entry: Entry,
+        worktree: bool,
+        storage_error: Option<&str>,
+    ) -> Result<()> {
+        let root = entry.root.clone();
+        let mut skipped = 0;
+        if !self.deck.activate_workspace(&root, worktree) {
+            let layout = background(move || WorkspaceLayout::prepare(entry)).await?;
+            if !self.deck.activate_workspace(&root, worktree) {
+                skipped = self.deck.restore_workspace(window, layout, &self.status)?;
+            }
+        }
+        let warning = match storage_error {
+            Some(error) => Some(error.to_owned()),
+            None => self
+                .remember(root)
+                .await
+                .err()
+                .map(|error| error.to_string()),
+        };
+        let mut notice = String::new();
+        if skipped > 0 {
+            notice = format!("Skipped {skipped} saved workspace directories that are unavailable.");
+        }
+        if let Some(error) = warning {
+            if !notice.is_empty() {
+                notice.push(' ');
+            }
+            notice.push_str(&format!(
+                "Workspace opened, but could not be added to recents: {error}"
+            ));
+        }
+        self.status.set_text(&safe(&notice));
+        Ok(())
+    }
+
     async fn browse(&self) {
         let Some(window) = self.window.upgrade() else {
             return;
@@ -132,27 +171,32 @@ impl Navigator {
     async fn choose(&self, window: &gtk::ApplicationWindow) -> Result<()> {
         loop {
             let data = self.data.clone();
-            let (mut entries, attention) = background(move || {
+            let (stored_entries, attention) = background(move || {
                 Ok((
-                    navigation::load(&data)?,
+                    navigation::load(&data),
                     context::attention_roots(&data).ok(),
                 ))
             })
             .await?;
+            let error = stored_entries.as_ref().err().map(ToString::to_string);
+            let mut entries = stored_entries.unwrap_or_default();
             let stored = entries.len();
             let live = self.deck.live_workspace_roots();
             let mut known: HashSet<_> = entries.iter().map(|entry| entry.root.clone()).collect();
             for root in &live {
                 if known.insert(root.clone()) {
-                    entries.push(Entry {
-                        root: root.clone(),
-                        name: None,
-                        tabs: Vec::new(),
-                    });
+                    entries.push(unsaved(root.clone()));
                 }
             }
-            let Some((index, forget)) =
-                select(window, &entries, stored, &live, attention.as_deref()).await
+            let Some((index, forget)) = select(
+                window,
+                &entries,
+                stored,
+                &live,
+                attention.as_deref(),
+                error.as_deref(),
+            )
+            .await
             else {
                 return Ok(());
             };
@@ -175,20 +219,9 @@ impl Navigator {
                     background(move || navigation::forget(&data, &entry.root)).await?;
                 }
             } else {
-                let root = entry.root.clone();
-                self.status.set_text("");
-                if !self.deck.activate_workspace(&root) {
-                    let layout = background(move || WorkspaceLayout::prepare(entry)).await?;
-                    if !self.deck.activate_workspace(&root) {
-                        let skipped = self.deck.restore_workspace(window, layout, &self.status)?;
-                        if skipped > 0 {
-                            self.status.set_text(&format!(
-                                "Skipped {skipped} saved workspace directories that are unavailable."
-                            ));
-                        }
-                    }
-                }
-                return self.remember(root).await;
+                return self
+                    .open_entry(window, entry, false, error.as_deref())
+                    .await;
             }
         }
     }
@@ -272,6 +305,14 @@ impl Navigator {
     }
 }
 
+fn unsaved(root: String) -> Entry {
+    Entry {
+        root,
+        name: None,
+        tabs: Vec::new(),
+    }
+}
+
 async fn background<T: Send + 'static>(
     operation: impl FnOnce() -> Result<T> + Send + 'static,
 ) -> Result<T> {
@@ -313,6 +354,7 @@ async fn select(
     stored: usize,
     live: &[String],
     attention: Option<&[String]>,
+    storage_error: Option<&str>,
 ) -> Option<(usize, bool)> {
     let dialog = dialog(window, "Workspaces", 500);
     dialog.set_default_height(370);
@@ -345,6 +387,11 @@ async fn select(
         let unavailable = label("Attention status is unavailable.");
         unavailable.add_css_class("dim-label");
         content.append(&unavailable);
+    }
+    if let Some(error) = storage_error {
+        let warning = label(&format!("Saved workspaces are unavailable: {error}"));
+        warning.add_css_class("dim-label");
+        content.append(&warning);
     }
 
     let mut rows = Vec::new();
@@ -538,7 +585,7 @@ mod tests {
                         }
                     }
                 });
-                let result = context.block_on(select(&window, &entries, 1, &[], attention));
+                let result = context.block_on(select(&window, &entries, 1, &[], attention, None));
                 assert!(
                     labels.borrow().iter().any(|label| label == expected),
                     "Expected {expected:?}, got {:?}",

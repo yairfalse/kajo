@@ -291,40 +291,17 @@ impl Deck {
         )
     }
 
-    pub fn open_workspace_shell(
-        &self,
-        window: &gtk::ApplicationWindow,
-        root: &str,
-        worktree: bool,
-        status: &gtk::Label,
-    ) -> Result<()> {
-        if let Some(terminal) = self.recent_pane(|key| key == root) {
-            if worktree {
-                let mut worktrees = self.worktrees.borrow_mut();
-                if !worktrees.iter().any(|(pane, _)| pane == &terminal) {
-                    worktrees.push((terminal.clone(), root.into()));
-                }
+    pub fn activate_workspace(&self, root: &str, worktree: bool) -> bool {
+        let Some(terminal) = self.recent_pane(|key| key == root) else {
+            return false;
+        };
+        if worktree {
+            let mut worktrees = self.worktrees.borrow_mut();
+            if !worktrees.iter().any(|(pane, _)| pane == &terminal) {
+                worktrees.push((terminal.clone(), root.into()));
             }
-            self.activate(&terminal);
-            return Ok(());
         }
-        self.start(
-            window,
-            ShellDirectory {
-                cwd: Some(root.into()),
-                worktree: worktree.then(|| root.to_owned()),
-                workspace: Some(root.into()),
-            },
-            status,
-            self.shell_args()?,
-            None,
-            None,
-        )
-    }
-
-    pub fn activate_workspace(&self, root: &str) -> bool {
-        self.recent_pane(|key| key == root)
-            .is_some_and(|terminal| self.activate(&terminal))
+        self.activate(&terminal)
     }
 
     pub fn live_workspace_roots(&self) -> Vec<String> {

@@ -283,6 +283,7 @@ final class Workshop: ObservableObject {
         }
         returnTarget = nil
         terminals.activate(pane)
+        showDeferredPublication()
         terminals.focus()
     }
 
@@ -320,7 +321,10 @@ final class Workshop: ObservableObject {
     }
 
     private func workspaceActivated() {
-        if returnTarget?.workspace != terminals.active?.workspaceKey { returnTarget = nil }
+        if let target = returnTarget, target.workspace != terminals.active?.workspaceKey {
+            returnTarget = nil
+            showDeferredPublication()
+        }
         terminals.focus()
     }
 
@@ -1931,6 +1935,13 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             throw KajoError("Return did not include the other live pane or the Git counts.")
         }
         let shellPid = destination.terminal.process.shellPid
+        let deferred = try await Task.detached {
+            try LocalTransport.call(Request(kind: .json, value: "{\"marker\":\"return-jump-publication\"}"),
+                                    directory: directory)
+        }.value
+        guard deferred.error == nil, !model.resultVisible, model.returnTarget == refreshedTarget else {
+            throw KajoError("An untagged publication interrupted Return instead of waiting.")
+        }
         model.jumpFromReturn(to: other.id, target: refreshedTarget)
         let deadline = ContinuousClock.now.advanced(by: .seconds(3))
         while window.firstResponder !== destination.terminal && ContinuousClock.now < deadline {
@@ -1939,6 +1950,9 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard model.returnTarget == nil, window.firstResponder === destination.terminal,
               destination.terminal.process.shellPid == shellPid else {
             throw KajoError("Choosing a live terminal from Return did not focus its existing PTY.")
+        }
+        guard model.resultVisible, model.inspector?.text.contains("return-jump-publication") == true else {
+            throw KajoError("Jumping from Return stranded a deferred untagged publication.")
         }
         destination.terminal.send(txt: "exit 37\r")
         let exitDeadline = ContinuousClock.now.advanced(by: .seconds(5))
@@ -1957,11 +1971,13 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard ended, !model.returnShells(in: workspace).contains(where: { $0.id == other.id }) else {
             throw KajoError("An observed exit was not recorded or its pane was still presented as live.")
         }
+        model.hideResult()
         model.terminals.activate(origin)
         model.terminals.focus()
         print("PASS Kajo.app: dismissing older attention preserved the newer badge; dismissing the current request cleared it.")
         print("PASS Kajo.app: a real SwiftTerm exit was recorded as historical, non-attention evidence.")
         print("PASS Kajo.app: Return includes Git counts and can focus another live pane without replacing its PTY.")
+        print("PASS Kajo.app: jumping from Return revealed the deferred untagged publication without moving terminal focus.")
         print("PASS Kajo.app: Return uses the stable workspace, stores tagged publications and attention only, and leaves keyboard focus with the shell.")
     }
 
