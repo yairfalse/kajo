@@ -9,7 +9,7 @@ use std::{
 const USAGE: &str = "Usage: kajo view json < file.json\n       kajo inspect commit HEX [DIRECTORY]\n       kajo inspect path PATH [DIRECTORY]\n       kajo plugin add ID LABEL [--worktree|--selection|--worktree-selection] [--confirm] -- EXECUTABLE [ARG ...]\n       kajo plugin list\n       kajo plugin remove ID\nRun the Kajo desktop app before publishing. Inspection is local and read-only.";
 
 fn publish(args: &[String]) -> Result<()> {
-    let (request, name) = match args {
+    let (mut request, name) = match args {
         [plugin, action, rest @ ..] if plugin == "plugin" => return manage_plugin(action, rest),
         [help] if help == "help" || help == "--help" => {
             println!("{USAGE}");
@@ -58,6 +58,9 @@ fn publish(args: &[String]) -> Result<()> {
         }
         _ => return Err(Error::new(USAGE)),
     };
+    request.pane = env::var(kajo::PANE_TOKEN_ENV)
+        .ok()
+        .filter(|token| token.len() == 32 && token.bytes().all(|byte| byte.is_ascii_hexdigit()));
     transport::publish(&Locations::resolve()?.runtime, &request)?;
     println!("Opened {name} in Kajo.");
     Ok(())

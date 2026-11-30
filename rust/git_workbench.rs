@@ -532,6 +532,7 @@ fn commit(root: &Path, hash: &str) -> Result<View> {
         kind: Selection::Commit,
         value: hash.into(),
         directory: Some(root.to_string_lossy().into_owned()),
+        pane: None,
     })?;
     Ok(View {
         title: view.title,

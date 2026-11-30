@@ -61,12 +61,21 @@ and JSON inspection do not require it.
 | --- | --- | --- |
 | Find text in scrollback | **⌘F** | **Ctrl+Shift+F** |
 | Open a worktree shell in a new tab | **⌘T** | **Ctrl+Shift+T** |
+| Split the current tab | **⌘D** | **Ctrl+Shift+D** |
+| Focus the other pane | **⌘⌥O** | **Ctrl+Shift+O** |
+| Widen / narrow the active pane | **⌘⌥= / ⌘⌥−** | **Ctrl+Alt+= / Ctrl+Alt+−** |
+| Close the active pane | **⌘W** | **Ctrl+Shift+W** |
 | Inspect selected commit | **⌘⇧I** | **Ctrl+Shift+I** |
 | Review working changes | **⌘⇧R** | **Ctrl+Shift+R** |
 | Jump to the next attention request | **⌘⇧N** | **Ctrl+Shift+N** |
 
-Find searches the active tab's in-memory scrollback. **Enter** and
+Find searches the active pane's in-memory scrollback. **Enter** and
 **Shift+Enter** move through matches; **Esc** returns to the shell.
+
+Start an agent in a worktree, then split its tab to put a test shell beside
+it. The second pane starts in the same worktree and has its own shell,
+scrollback, and search. Drag the divider or use the pane shortcuts.
+Closing one pane leaves the other shell running.
 
 ## Workflows
 
@@ -102,9 +111,13 @@ kajo inspect path README.md "$PWD"
 printf '%s\n' '{"checks":["build","test"],"passed":true}' | kajo view json
 ```
 
-A successful publication replaces the inspector. Invalid requests leave the
-current view alone. The path inspector shows metadata; for a bounded UTF-8
-file preview use the palette's **Open File Reference** from a worktree tab.
+A successful publication updates the inspector without moving keyboard
+focus. If a Git view or Workshop is using the macOS sidebar, the publication
+waits until that view closes. **Back to Terminal** returns to the originating pane if it is still
+open. Invalid requests leave the current view alone. The path inspector shows
+metadata; for a bounded UTF-8 preview, select a relative path or a compiler
+location such as `src/lib.rs:42:7` and choose **Open File Reference** in the
+palette. Kajo resolves it inside that pane's worktree and highlights line 42.
 
 ### Review a checkout with the Git plugin
 

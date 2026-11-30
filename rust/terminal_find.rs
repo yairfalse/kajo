@@ -117,6 +117,17 @@ impl FindBar {
         self.row.is_visible()
     }
 
+    pub fn pane_focused(&self, terminal: &vte::Terminal) {
+        if self
+            .terminal
+            .borrow()
+            .as_ref()
+            .is_some_and(|found| found != terminal)
+        {
+            self.close(false);
+        }
+    }
+
     pub fn find(&self, forward: bool) {
         let query = self.entry.text();
         if query.is_empty() {

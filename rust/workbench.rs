@@ -308,11 +308,11 @@ pub fn preview_file(path: &Path, reference: Option<&str>) -> Result<ViewData> {
     match reference {
         None => preview(path, None, None),
         Some(reference) => {
-            let (name, line) = reference_parts(reference)?;
+            let (name, location) = reference_parts(reference)?;
             if Path::new(name).is_absolute() {
                 return Err(Error::new("Select a path relative to the tab’s worktree."));
             }
-            preview(&path.join(name), Some(path), line)
+            preview(&path.join(name), Some(path), location)
         }
     }
 }
@@ -321,7 +321,9 @@ pub(crate) fn preview_path(path: &Path, root: Option<&Path>) -> Result<ViewData>
     preview(path, root, None)
 }
 
-fn preview(path: &Path, root: Option<&Path>, line: Option<usize>) -> Result<ViewData> {
+type Location = (usize, Option<usize>);
+
+fn preview(path: &Path, root: Option<&Path>, location: Option<Location>) -> Result<ViewData> {
     if !path.is_absolute() {
         return Err(Error::new("Choose an absolute local path."));
     }
@@ -364,8 +366,8 @@ fn preview(path: &Path, root: Option<&Path>, line: Option<usize>) -> Result<View
         return Err(Error::new("This file is too large or is not plain text."));
     }
     let text = String::from_utf8(data).map_err(|_| Error::new("Preview supports UTF-8 text."))?;
-    let text = match line {
-        Some(line) => {
+    let text = match location {
+        Some((line, _)) => {
             let start = line.saturating_sub(13);
             if text.lines().nth(line - 1).is_none() {
                 return Err(Error::new("That line does not exist in the file."));
@@ -383,8 +385,9 @@ fn preview(path: &Path, root: Option<&Path>, line: Option<usize>) -> Result<View
         }
         None => text,
     };
-    let title = match line {
-        Some(line) => format!("{}:{line}", resolved.display()),
+    let title = match location {
+        Some((line, Some(column))) => format!("{}:{line}:{column}", resolved.display()),
+        Some((line, None)) => format!("{}:{line}", resolved.display()),
         None => resolved.display().to_string(),
     };
     Ok(ViewData {
@@ -394,26 +397,39 @@ fn preview(path: &Path, root: Option<&Path>, line: Option<usize>) -> Result<View
     })
 }
 
-fn reference_parts(reference: &str) -> Result<(&str, Option<usize>)> {
+fn reference_parts(reference: &str) -> Result<(&str, Option<Location>)> {
     let text = reference.trim();
     if text.is_empty() || text.len() > 4096 || text.chars().any(char::is_control) {
-        return Err(Error::new("Select a local path or path:line."));
+        return Err(Error::new(
+            "Select a local path, path:line, or path:line:column.",
+        ));
     }
-    let Some((name, number)) = text.rsplit_once(':') else {
+    let Some((prefix, last)) = text.rsplit_once(':') else {
         return Ok((text, None));
     };
-    if number.is_empty() || !number.bytes().all(|value| value.is_ascii_digit()) {
+    let digits = |part: &str| !part.is_empty() && part.bytes().all(|value| value.is_ascii_digit());
+    if !digits(last) {
         return Ok((text, None));
     }
-    let line = number
-        .parse::<usize>()
-        .ok()
-        .filter(|line| *line > 0)
-        .ok_or_else(|| Error::new("Choose a positive line number."))?;
+    let parse = |part: &str, error: &str| {
+        part.parse::<usize>()
+            .ok()
+            .filter(|number| *number > 0)
+            .ok_or_else(|| Error::new(error))
+    };
+    let (name, line, column) = match prefix.rsplit_once(':') {
+        Some((name, line)) if digits(line) => (
+            name,
+            line,
+            Some(parse(last, "Choose a positive column number.")?),
+        ),
+        _ => (prefix, last, None),
+    };
+    let line = parse(line, "Choose a positive line number.")?;
     if name.is_empty() {
         return Err(Error::new("Select a file path before its line number."));
     }
-    Ok((name, Some(line)))
+    Ok((name, Some((line, column))))
 }
 
 fn opened_path(input: &fs::File) -> Result<PathBuf> {

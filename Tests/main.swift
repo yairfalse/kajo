@@ -241,7 +241,109 @@ func verifyDesktop(appExecutable: URL, cliExecutable: URL, in dir: URL) throws {
     print("PASS built app acknowledged JSON and Git and rejected malformed JSON and forged attention")
 }
 
+private struct TerminalDrain: Codable {
+    let grid: String
+    let bytes: Int
+    let seconds: Double
+}
+
+private func terminalWorkload(markers: URL) throws {
+    try require(isatty(STDIN_FILENO) == 1 && isatty(STDOUT_FILENO) == 1, "Workload did not start on a real PTY")
+    var grid = winsize()
+    try require(ioctl(STDOUT_FILENO, TIOCGWINSZ, &grid) == 0 && grid.ws_col > 0 && grid.ws_row > 0,
+                "Workload PTY has no grid")
+    let ready = ProcessInfo.processInfo.systemUptime
+    try Data("\(ready)".utf8).write(to: markers.appendingPathComponent("ready"), options: .atomic)
+    // Some hosts spawn the child before their window reaches the requested size.
+    while (grid.ws_row != 33 || grid.ws_col != 110) && ProcessInfo.processInfo.systemUptime - ready < 1 {
+        Thread.sleep(forTimeInterval: 0.01)
+        try require(ioctl(STDOUT_FILENO, TIOCGWINSZ, &grid) == 0, "Could not read the settled PTY grid")
+    }
+    let output = FileHandle.standardOutput
+    try output.write(contentsOf: Data("\u{1b}[?1049h\u{1b}[38;2;50;170;240mColor · e\u{301} · 日本語 · 🚀\u{1b}[0m\r\n\u{1b}[?1049l".utf8))
+    let row = "0123456789abcdefghijklmnopqrstuvwxyz ABCDEFGHIJKLMNOPQRSTUVWXYZ\r\n"
+    let block = Data(String(repeating: row, count: 512).utf8)
+    let start = ProcessInfo.processInfo.systemUptime
+    for _ in 0..<32 { try output.write(contentsOf: block) }
+    try require(tcdrain(STDOUT_FILENO) == 0, "Could not drain workload PTY output")
+    let measured = TerminalDrain(grid: "\(grid.ws_row)x\(grid.ws_col)", bytes: block.count * 32,
+                                 seconds: ProcessInfo.processInfo.systemUptime - start)
+    try JSONEncoder().encode(measured).write(to: markers.appendingPathComponent("drained"), options: .atomic)
+}
+
+private func compareTerminals(kajo: URL, ghostty: URL, fixture: URL) throws {
+    let tool = URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL
+    let iterations = 5
+    struct Sample { let ready: Double; let drain: Double; let grid: String; let bytes: Int }
+    func run(_ app: URL, isKajo: Bool, sequence: Int) throws -> Sample {
+        let folder = fixture.appendingPathComponent("\(isKajo ? "kajo" : "ghostty")-\(sequence)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        let launch = Process()
+        launch.executableURL = app
+        launch.arguments = isKajo ? [] : ["--config-default-files=false", "--window-save-state=never",
+                                          "--window-width=110", "--window-height=33",
+                                          "--quit-after-last-window-closed=true", "-e", tool.path]
+        var env = ProcessInfo.processInfo.environment
+        env["KAJO_DATA_DIR"] = folder.path
+        env["KAJO_COMPARISON_MARKERS"] = folder.path
+        env["XDG_CONFIG_HOME"] = folder.path
+        if isKajo { env["SHELL"] = tool.path }
+        launch.environment = env
+        launch.standardInput = FileHandle.nullDevice
+        launch.standardOutput = FileHandle.nullDevice
+        let start = ProcessInfo.processInfo.systemUptime
+        try launch.run()
+        defer {
+            if launch.isRunning { launch.terminate() }
+            let end = ProcessInfo.processInfo.systemUptime + 1
+            while launch.isRunning && ProcessInfo.processInfo.systemUptime < end { Thread.sleep(forTimeInterval: 0.01) }
+            if launch.isRunning { kill(launch.processIdentifier, SIGKILL) }
+            launch.waitUntilExit()
+        }
+        func observe(_ name: String) throws -> Data {
+            let path = folder.appendingPathComponent(name)
+            while ProcessInfo.processInfo.systemUptime - start < 12 {
+                if let data = try? Data(contentsOf: path) { return data }
+                if !launch.isRunning { break }
+                Thread.sleep(forTimeInterval: 0.002)
+            }
+            throw KajoError("\(app.lastPathComponent) did not write the \(name) PTY marker.")
+        }
+        guard let ready = Double(String(decoding: try observe("ready"), as: UTF8.self)), ready >= start else {
+            throw KajoError("Workload returned an invalid readiness timestamp.")
+        }
+        let drained = try JSONDecoder().decode(TerminalDrain.self, from: observe("drained"))
+        return Sample(ready: (ready - start) * 1000, drain: drained.seconds * 1000,
+                      grid: drained.grid, bytes: drained.bytes)
+    }
+    var kajoSamples: [Sample] = [], ghosttySamples: [Sample] = []
+    for sequence in 0..<iterations {
+        if sequence.isMultiple(of: 2) {
+            kajoSamples.append(try run(kajo, isKajo: true, sequence: sequence))
+            ghosttySamples.append(try run(ghostty, isKajo: false, sequence: sequence))
+        } else {
+            ghosttySamples.append(try run(ghostty, isKajo: false, sequence: sequence))
+            kajoSamples.append(try run(kajo, isKajo: true, sequence: sequence))
+        }
+    }
+    try require(Set((kajoSamples + ghosttySamples).map(\.bytes)).count == 1,
+                "The two hosts did not report the same output byte count")
+    for (name, samples) in [("Kajo", kajoSamples), ("Ghostty", ghosttySamples)] {
+        let ready = samples.map(\.ready).sorted(), drain = samples.map(\.drain).sorted()
+        print(String(format: "%@: %d fresh launches; PTY ready %.1f ms median (%.1f–%.1f); %.0f KiB write/drain %.1f ms median (%.1f–%.1f); grids %@",
+                     name, iterations, ready[iterations / 2], ready[0], ready[iterations - 1],
+                     Double(samples[0].bytes) / 1024, drain[iterations / 2], drain[0], drain[iterations - 1],
+                     Set(samples.map(\.grid)).sorted().joined(separator: ", ")))
+    }
+    print("These are PTY timings from isolated launches, not time-to-paint or a renderer comparison.")
+}
+
 do {
+    if let markers = ProcessInfo.processInfo.environment["KAJO_COMPARISON_MARKERS"] {
+        try terminalWorkload(markers: URL(fileURLWithPath: markers))
+        exit(0)
+    }
     let args = Array(CommandLine.arguments.dropFirst())
     switch args.first {
     case nil: try withTestDirectory { try verify(in: $0, coreOnly: false) }
@@ -249,7 +351,10 @@ do {
     case "--desktop" where args.count == 3:
         try withTestDirectory { try verifyDesktop(appExecutable: URL(fileURLWithPath: args[1]),
                                                   cliExecutable: URL(fileURLWithPath: args[2]), in: $0) }
-    default: throw KajoError("Usage: kajo-tests [--core-only | --desktop APP_EXECUTABLE CLI_EXECUTABLE]")
+    case "--compare-terminal" where args.count == 3:
+        try withTestDirectory { try compareTerminals(kajo: URL(fileURLWithPath: args[1]),
+                                                     ghostty: URL(fileURLWithPath: args[2]), fixture: $0) }
+    default: throw KajoError("Usage: kajo-tests [--core-only | --desktop APP CLI | --compare-terminal KAJO GHOSTTY]")
     }
 }
 catch {

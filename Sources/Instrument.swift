@@ -191,6 +191,7 @@ struct Request: Codable {
     var kind: Selection
     var value: String
     var directory: String?
+    var pane: String? = nil
 }
 
 struct ViewData: Decodable {
