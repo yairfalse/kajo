@@ -1,6 +1,9 @@
 use gtk::{gdk, gio, glib, pango, prelude::*};
 use kajo::{
-    context::{self, Action, NoteKind, Record, RecordKind, Snapshot, Source, WorktreeChanges},
+    context::{
+        self, Action, Group, GroupKind, NoteKind, Record, RecordKind, Snapshot, Source,
+        WorktreeChanges,
+    },
     ViewData,
 };
 use std::{
@@ -16,6 +19,8 @@ pub struct LiveShell {
 }
 
 type Dismissed = Rc<dyn Fn(&Source)>;
+
+const CLEAR_EXPLANATION: &str = "This removes this workspace’s saved notes, attention requests, tool publications, observed exits and checkpoint. It does not change worktree files or terminal history.";
 
 struct Pane {
     window: glib::WeakRef<gtk::Window>,
@@ -223,8 +228,8 @@ impl Pane {
         let checkpoint = &snapshot.checkpoint;
         let summary = section(&self.content, "Checkpoint");
         let checkpoint_text = match checkpoint {
-            Some(checkpoint) => format!("Last reviewed: {}", date(checkpoint.timestamp)),
-            None => "No checkpoint yet.".into(),
+            Some(checkpoint) => format!("Last seen {}", date(checkpoint.timestamp)),
+            None => "No checkpoint yet".into(),
         };
         summary.append(&label(&checkpoint_text));
         let git = match (
@@ -262,7 +267,7 @@ impl Pane {
         }
         if snapshot.history_trimmed {
             summary.append(&label(
-                "Some older entries were removed to keep Return’s history bounded.",
+                "Older entries were removed to keep Return within its storage limit. This history is incomplete.",
             ));
         }
         let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
@@ -270,51 +275,37 @@ impl Pane {
             pane.reload(Some(review_action.clone()));
         });
         reviewed.set_tooltip_text(Some(
-            "Save this checkpoint without dismissing attention requests",
+            "Set a checkpoint at the entries and Git state shown here. Attention requests stay until you dismiss them.",
         ));
         actions.append(&reviewed);
-        actions.append(&action_button("Clear Context…", self, |pane| {
+        actions.append(&action_button("Clear Return History…", self, |pane| {
             pane.clear()
         }));
         summary.append(&actions);
 
-        let cutoff = checkpoint.as_ref().map_or(0, |point| point.through);
-        let mut groups = [Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+        // The core decides the sections, so both desktops group alike.
         let shells = (self.live_shells)();
-        for record in &snapshot.records {
-            let group = match record.kind {
-                RecordKind::Attention if record.outstanding => 0,
-                RecordKind::Publication if record.id > cutoff => 1,
-                RecordKind::TerminalExit if record.id > cutoff => 2,
-                RecordKind::Publication | RecordKind::Attention | RecordKind::TerminalExit => 4,
-                _ => 3,
-            };
-            groups[group].push(record);
+        if snapshot.groups.is_empty() {
+            let empty = section(&self.content, "Nothing to return to yet");
+            empty.append(&label(
+                "Add a note here, or publish to Kajo from a shell in this workspace.",
+            ));
         }
-        for (title, records) in [
-            "Outstanding Attention",
-            "New Tool Publications",
-            "Observed Terminal Exits",
-            "Notes",
-            "Earlier Activity",
-        ]
-        .into_iter()
-        .zip(groups)
-        {
-            if title == "Observed Terminal Exits" && records.is_empty() {
-                continue;
-            }
-            let group = section(&self.content, title);
-            if records.is_empty() {
-                let empty = label("None");
-                empty.add_css_class("dim-label");
-                group.append(&empty);
-            }
-            for record in records {
-                self.record_row(&group, record, &shells);
-            }
-            if title == "Outstanding Attention" {
-                self.render_live_shells(&shells);
+        let mut groups = snapshot.groups.iter().peekable();
+        if let Some(group) = groups.next_if(|group| group.kind == GroupKind::Attention) {
+            self.render_group(group, &snapshot.records, &shells);
+        }
+        self.render_live_shells(&shells);
+        for group in groups {
+            self.render_group(group, &snapshot.records, &shells);
+        }
+    }
+
+    fn render_group(self: &Rc<Self>, group: &Group, records: &[Record], shells: &[LiveShell]) {
+        let section = section(&self.content, group.title);
+        for id in &group.records {
+            if let Some(record) = records.iter().find(|record| record.id == *id) {
+                self.record_row(&section, record, shells);
             }
         }
     }
@@ -332,7 +323,9 @@ impl Pane {
     fn render_live_shells(self: &Rc<Self>, shells: &[LiveShell]) {
         let group = section(&self.content, "Live terminals at last refresh");
         if shells.is_empty() {
-            group.append(&label("No live terminals in this workspace."));
+            group.append(&label(
+                "No live terminals in this workspace at last refresh.",
+            ));
         }
         for shell in shells {
             let button = self.focus_button(&display(&shell.title), shell);
@@ -365,7 +358,7 @@ impl Pane {
         let button = match record.kind {
             RecordKind::Attention if record.outstanding => {
                 let source = record.source.clone();
-                Some(action_button("Dismiss", self, move |pane| {
+                Some(action_button("Dismiss Request", self, move |pane| {
                     pane.reload_after(Some(Action::DismissAttention { id }), source.clone());
                 }))
             }
@@ -443,12 +436,12 @@ impl Pane {
             .transient_for(&window)
             .destroy_with_parent(true)
             .modal(true)
-            .text("Clear this workspace’s context?")
-            .secondary_text("This removes its saved notes, tool publications, attention requests, observed exits and checkpoint.")
+            .text("Clear Return History?")
+            .secondary_text(CLEAR_EXPLANATION)
             .build();
         dialog.add_button("Cancel", gtk::ResponseType::Cancel);
         dialog
-            .add_button("Clear Context", gtk::ResponseType::Accept)
+            .add_button("Clear Return History", gtk::ResponseType::Accept)
             .add_css_class("destructive-action");
         dialog.set_default_response(gtk::ResponseType::Cancel);
         let pane = Rc::downgrade(self);

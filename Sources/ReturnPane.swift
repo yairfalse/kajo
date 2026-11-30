@@ -74,7 +74,7 @@ struct ReturnPane: View {
                 Spacer()
                 Button("Mark Seen") {
                     if let snapshot = state.snapshot { change(snapshot.markReviewed) }
-                }.help("Set a checkpoint at the records and Git state shown here")
+                }.help("Set a checkpoint at the entries and Git state shown here. Attention requests stay until you dismiss them.")
                 Menu("More") {
                     Button("Clear Return History…", role: .destructive) { state.confirmClear = true }
                 }.fixedSize()
@@ -88,7 +88,7 @@ struct ReturnPane: View {
             Button("Clear Return History", role: .destructive) { change(.clear) }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("This removes saved notes, attention, publications, observed exits, and the checkpoint for this workspace. It does not change worktree files or terminal history.")
+            Text("This removes this workspace’s saved notes, attention requests, tool publications, observed exits and checkpoint. It does not change worktree files or terminal history.")
         }
         .sheet(item: $state.draft) { seed in
             NoteEditor(seed: seed, progress: state) { kind, text in
@@ -98,21 +98,10 @@ struct ReturnPane: View {
     }
 
     private func content(_ snapshot: ContextSnapshot) -> some View {
-        let cutoff = snapshot.checkpoint?.through
-        let groups = snapshot.records.reduce(into: [String: [ContextSnapshot.Record]]()) { groups, record in
-            let section: String
-            switch record.kind {
-            case .attention:
-                section = record.outstanding ? "Needs Attention" : "Earlier Activity"
-            case .publication:
-                section = cutoff.map { record.id <= $0 } == true ? "Earlier Publications" : "New Publications"
-            case .terminalExit:
-                section = cutoff.map { record.id <= $0 } == true ? "Earlier Activity" : "Observed Terminal Exits"
-            case .note, .question, .decision, .bookmark:
-                section = "Notes"
-            }
-            groups[section, default: []].append(record)
-        }
+        // The core decides the sections, so both desktops group alike.
+        let records = Dictionary(snapshot.records.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let attention = snapshot.groups.first { $0.kind == "attention" }
+        let others = snapshot.groups.filter { $0.kind != "attention" }
         return VStack(alignment: .leading, spacing: 16) {
             VStack(alignment: .leading, spacing: 4) {
                 if let checkpoint = snapshot.checkpoint {
@@ -142,37 +131,36 @@ struct ReturnPane: View {
                     Text("Working-tree counts unavailable.")
                 }
                 if snapshot.historyTrimmed {
-                    Text("Earlier entries were trimmed. History is incomplete.")
+                    Text("Older entries were removed to keep Return within its storage limit. This history is incomplete.")
                 }
             }.font(.caption).foregroundStyle(.secondary)
-            if groups.isEmpty {
+            if snapshot.groups.isEmpty {
                 Text("Nothing to return to yet")
                     .font(.headline)
                 Text("Add a note here, or publish to Kajo from a shell in this workspace.")
                     .foregroundStyle(.secondary)
             }
-            ForEach(["Needs Attention", "New Publications", "Observed Terminal Exits", "Notes", "Earlier Publications", "Earlier Activity"], id: \.self) { name in
-                if let items = groups[name] {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text(name).font(.headline).accessibilityAddTraits(.isHeader)
-                        ForEach(items) { item in
-                            row(item)
-                            Divider()
-                        }
-                    }
+            if let attention { group(attention, records) }
+            VStack(alignment: .leading, spacing: 5) {
+                Text("Live terminals at last refresh").font(.headline).accessibilityAddTraits(.isHeader)
+                if state.shells.isEmpty {
+                    Text("No live terminals in this workspace at last refresh.").foregroundStyle(.secondary)
                 }
-                if name == "Needs Attention" {
-                    VStack(alignment: .leading, spacing: 5) {
-                        Text("Live terminals at last refresh").font(.headline).accessibilityAddTraits(.isHeader)
-                        if state.shells.isEmpty {
-                            Text("No live terminals in this workspace at last refresh.").foregroundStyle(.secondary)
-                        }
-                        ForEach(state.shells) { shell in
-                            Button(shell.title) { jumpToShell(shell.id) }
-                                .help("Focus this live terminal")
-                        }
-                    }
+                ForEach(state.shells) { shell in
+                    Button(shell.title) { jumpToShell(shell.id) }
+                        .help("Focus this live terminal")
                 }
+            }
+            ForEach(others, id: \.kind) { group($0, records) }
+        }
+    }
+
+    private func group(_ group: ContextSnapshot.Group, _ records: [UInt64: ContextSnapshot.Record]) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(group.title).font(.headline).accessibilityAddTraits(.isHeader)
+            ForEach(group.records.compactMap { records[$0] }) { item in
+                row(item)
+                Divider()
             }
         }
     }
@@ -190,21 +178,21 @@ struct ReturnPane: View {
                 switch item.kind {
                 case .attention:
                     if item.outstanding {
-                        Button("Dismiss Attention") {
+                        Button("Dismiss Request") {
                             change(.dismissAttention(id: item.id)) {
                                 if let source = item.source { dismissed(source) }
                             }
                         }
                     }
                 case .publication:
-                    if item.hasEvidence { Button("Open Publication") { openEvidence(item.id) } }
+                    if item.hasEvidence { Button("Open Saved Result") { openEvidence(item.id) } }
                 case .terminalExit: EmptyView()
                 case .note, .question, .decision, .bookmark:
                     Button("Edit…") {
                         state.error = nil
                         state.draft = Draft(record: item.id, kind: item.kind, text: item.text)
                     }
-                    Button("Remove", role: .destructive) { change(.removeNote(id: item.id)) }
+                    Button("Remove Note", role: .destructive) { change(.removeNote(id: item.id)) }
                 }
                 if let source = item.source,
                    let shell = state.shells.first(where: { $0.sourceID == source.terminal }) {
@@ -220,7 +208,7 @@ struct ReturnPane: View {
     private func label(_ kind: ContextKind) -> String {
         switch kind {
         case .publication: "Tool publication"
-        case .attention: "Attention requested"
+        case .attention: "Attention request"
         case .terminalExit: "Observed by Kajo"
         case .note: "Note"
         case .question: "Question"

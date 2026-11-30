@@ -6,6 +6,10 @@ use std::{
     process::{Command, ExitCode},
 };
 
+/// How long `kajo open` waits for the app to accept publications.
+#[cfg(target_os = "macos")]
+const OPEN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 const USAGE: &str = "Usage: kajo [open]  (open the desktop app)\n       kajo view json < file.json\n       kajo inspect commit HEX [DIRECTORY]\n       kajo inspect path PATH [DIRECTORY]\n       kajo plugin add ID LABEL [--worktree|--selection|--worktree-selection] [--confirm] -- EXECUTABLE [ARG ...]\n       kajo plugin import MANIFEST [--apply]\n       kajo plugin list\n       kajo plugin remove ID\n       kajo preferences export\n       kajo preferences import FILE [--apply]\nRun the Kajo desktop app before publishing. Inspection is local and read-only.";
 
 #[cfg(target_os = "macos")]
@@ -28,15 +32,16 @@ fn open_desktop() -> Result<()> {
     } else {
         open.args(["-b", "app.kajo.instrument"]);
     }
+    let directory = Locations::resolve()?.runtime;
     if env::var_os("KAJO_DATA_DIR").is_some() {
-        let directory = Locations::resolve()?.runtime;
         check_workshop_available(&directory)?;
         let mut setting = std::ffi::OsString::from("KAJO_DATA_DIR=");
-        setting.push(directory);
+        setting.push(&directory);
         open.args(["-n", "--env"]).arg(setting);
     }
     if open.status()?.success() {
-        return Ok(());
+        // `open` returns once macOS launches the app, before it listens.
+        return transport::wait_until_listening(&directory, OPEN_TIMEOUT);
     }
     Err(Error::new(match bundle {
         Some(path) => format!("macOS could not open {}.", path.display()),

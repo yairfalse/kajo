@@ -1,17 +1,23 @@
-use serde::{Deserialize, Serialize};
+use serde::{
+    de::{MapAccess, Visitor},
+    Deserialize, Deserializer, Serialize,
+};
 use serde_json::value::RawValue;
 use std::{
-    collections::BTreeMap,
+    collections::HashMap,
     fmt,
     fs::{self, OpenOptions},
     io::{self, Read, Write},
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     process::Command,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub const OUTPUT_LIMIT: usize = 512 * 1024;
+const GIT_TIMEOUT: Duration = Duration::from_secs(5);
+/// The longest one inspection spends in Git, however many commands it runs.
+pub const INSPECTION_TIMEOUT: Duration = Duration::from_secs(10);
 pub const VERSION: u32 = 1;
 
 #[derive(Debug)]
@@ -261,6 +267,8 @@ impl AgentTool {
 pub fn worktree_changes(directory: &Path) -> Result<ViewData> {
     let worktree = resolve_worktree(directory)?;
     let root = Path::new(&worktree);
+    // Status and diff both hash working files through configured clean filters.
+    crate::git_workbench::no_external_filters(root)?;
     let status = git(root, &["status", "--short", "--untracked-files=normal"])?;
     let unstaged = git(
         root,
@@ -363,6 +371,35 @@ pub struct JsonNode {
     pub children: Vec<JsonNode>,
 }
 
+/// An object's members in source order, repeated keys included. A map type
+/// would sort them and keep only one value per key.
+struct Members<'a>(Vec<(String, &'a RawValue)>);
+
+impl<'de> Deserialize<'de> for Members<'de> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct Collect;
+        impl<'de> Visitor<'de> for Collect {
+            type Value = Members<'de>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+                formatter.write_str("a JSON object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let mut members = Vec::new();
+                while let Some(member) = map.next_entry()? {
+                    members.push(member);
+                }
+                Ok(Members(members))
+            }
+        }
+        deserializer.deserialize_map(Collect)
+    }
+}
+
 impl JsonNode {
     fn build(key: String, value: &RawValue, budget: &mut usize, depth: usize) -> Result<Self> {
         if depth > 64 || *budget == 0 {
@@ -376,11 +413,29 @@ impl JsonNode {
         let raw = value.get();
         let (value, children) = match raw.as_bytes().first() {
             Some(b'{') => {
-                let map: BTreeMap<String, &RawValue> = serde_json::from_str(raw)?;
+                let Members(members) = serde_json::from_str(raw)?;
+                let mut uses = HashMap::new();
+                for (key, _) in &members {
+                    *uses.entry(key.as_str()).or_insert(0) += 1;
+                }
+                // Parsers disagree on which repeated value wins, so show them all.
+                let repeated: Vec<bool> = members
+                    .iter()
+                    .map(|(key, _)| uses[key.as_str()] > 1)
+                    .collect();
                 (
-                    format!("Object ({})", map.len()),
-                    map.into_iter()
-                        .map(|(key, value)| Self::build(key, value, budget, depth + 1))
+                    format!("Object ({})", members.len()),
+                    members
+                        .into_iter()
+                        .zip(repeated)
+                        .map(|((key, value), repeated)| {
+                            let key = if repeated {
+                                format!("{key} (duplicate key)")
+                            } else {
+                                key
+                            };
+                            Self::build(key, value, budget, depth + 1)
+                        })
                         .collect::<Result<_>>()?,
                 )
             }
@@ -442,6 +497,7 @@ fn directory(request: &Request, message: &str) -> Result<PathBuf> {
 }
 
 fn inspect_commit(request: &Request) -> Result<ViewData> {
+    let deadline = Instant::now() + INSPECTION_TIMEOUT;
     let dir = directory(request, "Choose the repository containing the commit.")?;
     let hash = request.value.trim();
     if !(7..=64).contains(&hash.len()) || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
@@ -449,12 +505,13 @@ fn inspect_commit(request: &Request) -> Result<ViewData> {
             "Select a hexadecimal commit ID (at least seven digits).",
         ));
     }
-    let result = git(
+    let result = git_by(
         &dir,
         &[
             "rev-parse",
             &format!("--disambiguate={}", hash.to_ascii_lowercase()),
         ],
+        deadline,
     )?;
     let oid = result.text.trim_end_matches('\n');
     if ![40, 64].contains(&oid.len()) || !oid.bytes().all(|byte| byte.is_ascii_hexdigit()) {
@@ -462,10 +519,10 @@ fn inspect_commit(request: &Request) -> Result<ViewData> {
             "No unique Git object matches this ID in the selected repository.",
         ));
     }
-    if git(&dir, &["cat-file", "-t", oid])?.text != "commit\n" {
+    if git_by(&dir, &["cat-file", "-t", oid], deadline)?.text != "commit\n" {
         return Err(Error::new("The selected object is not a Git commit."));
     }
-    let show = git(
+    let show = git_by(
         &dir,
         &[
             "show",
@@ -482,6 +539,7 @@ fn inspect_commit(request: &Request) -> Result<ViewData> {
             oid,
             "--",
         ],
+        deadline,
     )?;
     Ok(ViewData {
         title: format!("Commit {oid}"),
@@ -560,16 +618,21 @@ pub(crate) fn git_command(directory: &Path) -> Result<Command> {
 }
 
 fn git(directory: &Path, args: &[&str]) -> Result<GitOutput> {
+    git_by(directory, args, Instant::now() + GIT_TIMEOUT)
+}
+
+fn git_by(directory: &Path, args: &[&str], deadline: Instant) -> Result<GitOutput> {
+    let timeout = deadline
+        .saturating_duration_since(Instant::now())
+        .min(GIT_TIMEOUT);
+    if timeout.is_zero() {
+        return Err(Error::new(
+            "Git did not finish within the inspection time limit.",
+        ));
+    }
     let mut command = git_command(directory)?;
-    let output = crate::process::run(
-        command.args(args),
-        &[],
-        OUTPUT_LIMIT,
-        Duration::from_secs(5),
-        None,
-        false,
-    )
-    .map_err(|error| Error::new(format!("Git: {error}")))?;
+    let output = crate::process::run(command.args(args), &[], OUTPUT_LIMIT, timeout, None, false)
+        .map_err(|error| Error::new(format!("Git: {error}")))?;
     let text = String::from_utf8_lossy(&output.stdout);
     let utf8 = matches!(text, std::borrow::Cow::Borrowed(_));
     let mut text = text.into_owned();

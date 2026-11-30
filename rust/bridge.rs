@@ -12,9 +12,12 @@ use std::{
     path::Path,
 };
 
+/// One request from the macOS app. Unknown keys are refused, so a renamed
+/// Swift field fails loudly instead of being read as absent. Variants without
+/// fields are `{}` structs because serde skips that check for unit variants.
 #[derive(Deserialize)]
-#[serde(tag = "operation", rename_all = "snake_case")]
-enum Call {
+#[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum Call {
     Inspect {
         request: Request,
     },
@@ -61,11 +64,11 @@ enum Call {
         executable: String,
         worktrees: Vec<String>,
     },
-    AttentionToken,
+    AttentionToken {},
     AttentionSignal {
         request: Request,
     },
-    NavigationLoad,
+    NavigationLoad {},
     NavigationRemember {
         root: String,
     },
@@ -102,8 +105,8 @@ enum Call {
         root: String,
         record_id: u64,
     },
-    ContextAttentionRoots,
-    LoadPreferences,
+    ContextAttentionRoots {},
+    LoadPreferences {},
     SavePreferences {
         preferences: Box<preferences::Preferences>,
     },
@@ -113,7 +116,7 @@ enum Call {
     Repositories {
         live: Vec<String>,
     },
-    Plugins,
+    Plugins {},
     PluginPreview {
         path: String,
     },
@@ -142,13 +145,13 @@ enum Call {
     PluginCancel {
         ticket: String,
     },
-    LoadBindings,
+    LoadBindings {},
     SaveBindings {
         bindings: crate::plugin::Bindings,
     },
 }
 
-fn dispatch(call: Call) -> Result<Value> {
+pub(crate) fn dispatch(call: Call) -> Result<Value> {
     Ok(match call {
         Call::Inspect { request } => serde_json::to_value(inspect(&request)?)?,
         Call::Load { path } => serde_json::to_value(Workspace::load(Path::new(&path))?)?,
@@ -193,9 +196,9 @@ fn dispatch(call: Call) -> Result<Value> {
             executable,
             worktrees,
         } => serde_json::to_value(work_sessions(Path::new(&executable), &worktrees)?)?,
-        Call::AttentionToken => json!(issue_attention_token()?),
+        Call::AttentionToken {} => json!(issue_attention_token()?),
         Call::AttentionSignal { request } => serde_json::to_value(AttentionSignal::read(request)?)?,
-        Call::NavigationLoad => {
+        Call::NavigationLoad {} => {
             serde_json::to_value(navigation::load(&crate::Locations::resolve()?.data)?)?
         }
         Call::NavigationRemember { root } => {
@@ -219,7 +222,7 @@ fn dispatch(call: Call) -> Result<Value> {
             navigation::forget(&crate::Locations::resolve()?.data, &root)?;
             json!(true)
         }
-        Call::ContextAttentionRoots => json!(context::attention_roots(
+        Call::ContextAttentionRoots {} => json!(context::attention_roots(
             &crate::Locations::resolve()?.data
         )?),
         Call::ContextSnapshot { root } => serde_json::to_value(context::snapshot(
@@ -268,7 +271,7 @@ fn dispatch(call: Call) -> Result<Value> {
             &root,
             record_id,
         )?)?,
-        Call::LoadPreferences => serde_json::to_value(preferences::Preferences::load(
+        Call::LoadPreferences {} => serde_json::to_value(preferences::Preferences::load(
             &crate::Locations::resolve()?.data,
         )?)?,
         Call::SavePreferences { preferences } => {
@@ -282,7 +285,7 @@ fn dispatch(call: Call) -> Result<Value> {
             &crate::Locations::resolve()?.data,
             &live,
         ))?,
-        Call::Plugins => serde_json::to_value(crate::plugin::load_current()?)?,
+        Call::Plugins {} => serde_json::to_value(crate::plugin::load_current()?)?,
         Call::PluginPreview { path } => {
             let manifest = crate::plugin::read_manifest(Path::new(&path))?;
             json!({ "summary": manifest.registration_summary(), "manifest": manifest })
@@ -337,7 +340,7 @@ fn dispatch(call: Call) -> Result<Value> {
             crate::plugin::cancel(&ticket);
             json!(true)
         }
-        Call::LoadBindings => serde_json::to_value(crate::plugin::load_bindings(
+        Call::LoadBindings {} => serde_json::to_value(crate::plugin::load_bindings(
             &crate::Locations::resolve()?.data,
         )?)?,
         Call::SaveBindings { bindings } => {
@@ -353,14 +356,30 @@ unsafe extern "C" fn kajo_call(input: *const c_char) -> *mut c_char {
         return std::ptr::null_mut();
     }
     // Input is a NUL-terminated JSON string borrowed for this call only.
-    let result = serde_json::from_slice(CStr::from_ptr(input).to_bytes())
-        .map_err(Error::from)
-        .and_then(dispatch);
-    let reply = match result {
-        Ok(value) => json!({ "value": value }),
-        Err(error) => json!({ "error": error.to_string() }),
-    };
+    let reply = respond(CStr::from_ptr(input).to_bytes(), dispatch);
     CString::new(reply.to_string()).map_or(std::ptr::null_mut(), CString::into_raw)
+}
+
+/// Answer one bridge request as `{"value": ...}` or `{"error": ...}`. A
+/// panic becomes an error reply; unwinding into Swift would abort the app.
+pub(crate) fn respond(input: &[u8], dispatch: impl FnOnce(Call) -> Result<Value>) -> Value {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        serde_json::from_slice(input)
+            .map_err(Error::from)
+            .and_then(dispatch)
+    }));
+    match result {
+        Ok(Ok(value)) => json!({ "value": value }),
+        Ok(Err(error)) => json!({ "error": error.to_string() }),
+        Err(panic) => {
+            let detail = panic
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("no details");
+            json!({ "error": format!("Kajo core failed unexpectedly: {detail}") })
+        }
+    }
 }
 
 #[no_mangle]

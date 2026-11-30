@@ -153,6 +153,91 @@ fn context_checkpoint_does_not_review_later_publications_or_dismiss_attention() 
 }
 
 #[test]
+fn return_groups_put_attention_first_and_separate_new_publications_from_earlier_ones() {
+    use crate::context::{self, Action, GroupKind, NoteKind};
+    let fixture = Fixture::new();
+    let workspace = "/return-groups";
+    let view = |title: &str| crate::ViewData {
+        title: title.into(),
+        text: String::new(),
+        tree: None,
+    };
+    assert!(context::snapshot(&fixture.0, workspace)
+        .unwrap()
+        .groups
+        .is_empty());
+    let latest =
+        |fixture: &Fixture| context::snapshot(&fixture.0, workspace).unwrap().records[0].id;
+    context::change(
+        &fixture.0,
+        workspace,
+        Action::SaveNote {
+            id: None,
+            kind: NoteKind::Decision,
+            text: "Keep the old flag".into(),
+        },
+    )
+    .unwrap();
+    let note = latest(&fixture);
+    context::record_publication(&fixture.0, workspace, &view("Seen result"), None).unwrap();
+    let seen = latest(&fixture);
+    context::record_terminal_exit(&fixture.0, workspace, Some(1)).unwrap();
+    let old_exit = latest(&fixture);
+    context::record_attention(&fixture.0, workspace, "Settled", None).unwrap();
+    let settled = latest(&fixture);
+    context::change(
+        &fixture.0,
+        workspace,
+        Action::DismissAttention { id: settled },
+    )
+    .unwrap();
+    context::record_attention(&fixture.0, workspace, "Still waiting", None).unwrap();
+    let waiting = latest(&fixture);
+    let reviewed = context::snapshot(&fixture.0, workspace).unwrap();
+    context::change(&fixture.0, workspace, reviewed.mark_reviewed()).unwrap();
+    context::record_publication(&fixture.0, workspace, &view("New result"), None).unwrap();
+    let new = latest(&fixture);
+    context::record_terminal_exit(&fixture.0, workspace, Some(0)).unwrap();
+    let new_exit = latest(&fixture);
+    context::record_publication(&fixture.0, workspace, &view("Newest result"), None).unwrap();
+    let newest = latest(&fixture);
+
+    let groups: Vec<_> = context::snapshot(&fixture.0, workspace)
+        .unwrap()
+        .groups
+        .into_iter()
+        .map(|group| (group.kind, group.title, group.records))
+        .collect();
+    assert_eq!(
+        groups,
+        [
+            (GroupKind::Attention, "Needs Attention", vec![waiting]),
+            (
+                GroupKind::NewPublications,
+                "New Tool Publications",
+                vec![newest, new]
+            ),
+            (
+                GroupKind::TerminalExits,
+                "Observed Terminal Exits",
+                vec![new_exit]
+            ),
+            (GroupKind::Notes, "Notes", vec![note]),
+            (
+                GroupKind::EarlierPublications,
+                "Earlier Tool Publications",
+                vec![seen]
+            ),
+            (
+                GroupKind::EarlierActivity,
+                "Earlier Activity",
+                vec![settled, old_exit]
+            ),
+        ]
+    );
+}
+
+#[test]
 fn context_keeps_individual_request_sources_and_does_not_treat_observed_exits_as_notes() {
     use crate::context::{self, Action, RecordKind, Source};
     let fixture = Fixture::new();
@@ -244,6 +329,234 @@ fn context_edits_notes_without_rewriting_tool_records_or_corrupt_storage() {
     fs::write(&path, b"{bad json").unwrap();
     assert!(context::record_attention(&fixture.0, workspace, "Do not replace", None).is_err());
     assert_eq!(fs::read(path).unwrap(), b"{bad json");
+}
+
+/// A hand-built `context.json`, so a test can start at the store's size limit.
+#[derive(Default)]
+struct ContextStore {
+    through: u64,
+    areas: std::collections::BTreeMap<
+        String,
+        (
+            Vec<serde_json::Value>,
+            serde_json::Map<String, serde_json::Value>,
+        ),
+    >,
+}
+
+impl ContextStore {
+    fn add(&mut self, workspace: &str, kind: &str, text: &str, evidence: Option<&str>) -> u64 {
+        self.through += 1;
+        let (records, saved) = self.areas.entry(workspace.into()).or_default();
+        records.push(serde_json::json!({
+            "id": self.through,
+            "timestamp": 1_700_000_000 + self.through,
+            "kind": kind,
+            "text": text,
+            "outstanding": kind == "attention",
+            "has_evidence": evidence.is_some(),
+        }));
+        if let Some(text) = evidence {
+            saved.insert(
+                self.through.to_string(),
+                serde_json::json!({"title": "Saved", "text": text, "tree": null}),
+            );
+        }
+        self.through
+    }
+
+    fn bytes(&self) -> Vec<u8> {
+        let areas: serde_json::Map<_, _> = self
+            .areas
+            .iter()
+            .map(|(root, (records, evidence))| {
+                (
+                    root.clone(),
+                    serde_json::json!({
+                        "checkpoint": null,
+                        "records": records,
+                        "evidence": evidence,
+                        "history_trimmed": false,
+                    }),
+                )
+            })
+            .collect();
+        serde_json::to_vec(&serde_json::json!({
+            "version": 1,
+            "through": self.through,
+            "areas": areas,
+        }))
+        .unwrap()
+    }
+
+    /// Add `make` entries while the store stays this far below its limit.
+    fn fill(&mut self, headroom: usize, mut make: impl FnMut(&mut Self, usize)) {
+        let limit = crate::context::STORE_LIMIT - headroom;
+        let (mut round, mut batch) = (0, 1);
+        loop {
+            // Add in shrinking batches; serializing after every entry is slow.
+            let before = (self.through, self.areas.clone());
+            let start = self.bytes().len();
+            for _ in 0..batch {
+                make(self, round);
+                round += 1;
+            }
+            let size = self.bytes().len();
+            if size >= limit {
+                (self.through, self.areas) = before;
+                round -= batch;
+                if batch == 1 {
+                    return;
+                }
+                batch = 1;
+                continue;
+            }
+            let each = (size - start).div_ceil(batch).max(1);
+            batch = ((limit - size) / each / 2).max(1);
+        }
+    }
+}
+
+#[test]
+fn full_return_store_evicts_the_oldest_tool_publications_across_workspaces() {
+    use crate::context::{self, Action, NoteKind, RecordKind};
+    let fixture = Fixture::new();
+    let workspaces: Vec<String> = (0..20).map(|index| format!("/old-{index:02}")).collect();
+    let mut store = ContextStore::default();
+    // Human notes and requests are older than every publication.
+    for workspace in &workspaces {
+        store.add(workspace, "note", "Keep this human note", None);
+        store.add(workspace, "attention", "Still waiting for review", None);
+    }
+    // Reverse order puts the oldest publication in the last workspace.
+    let evidence = "e".repeat(7000);
+    store.fill(2048, |store, round| {
+        let workspace = &workspaces[workspaces.len() - 1 - round % workspaces.len()];
+        store.add(workspace, "publication", "Old result", Some(&evidence));
+    });
+    let before = store.bytes();
+    assert!(before.len() + 8 * 1024 > context::STORE_LIMIT);
+    fs::write(fixture.0.join("context.json"), &before).unwrap();
+    let publications = |workspace: &str| {
+        context::snapshot(&fixture.0, workspace)
+            .unwrap()
+            .records
+            .into_iter()
+            .filter(|record| record.kind == RecordKind::Publication)
+            .map(|record| record.id)
+            .collect::<Vec<_>>()
+    };
+    let old: Vec<u64> = {
+        let mut ids: Vec<u64> = workspaces
+            .iter()
+            .flat_map(|root| publications(root))
+            .collect();
+        ids.sort_unstable();
+        ids
+    };
+
+    let view = crate::ViewData {
+        title: "New result".into(),
+        text: "n".repeat(7900),
+        tree: None,
+    };
+    context::record_publication(&fixture.0, "/new", &view, None).unwrap();
+    let new = context::snapshot(&fixture.0, "/new").unwrap().records[0].id;
+    assert_eq!(
+        context::evidence(&fixture.0, "/new", new).unwrap().text,
+        view.text
+    );
+    let kept: std::collections::BTreeSet<u64> = workspaces
+        .iter()
+        .flat_map(|root| publications(root))
+        .collect();
+    let evicted: Vec<u64> = old
+        .iter()
+        .copied()
+        .filter(|id| !kept.contains(id))
+        .collect();
+    assert!(!evicted.is_empty() && evicted.len() <= 2, "{evicted:?}");
+    assert_eq!(evicted, old[..evicted.len()], "Evicted newer results first");
+    let first = workspaces.last().unwrap();
+    assert!(context::evidence(&fixture.0, first, evicted[0]).is_err());
+    assert!(
+        context::snapshot(&fixture.0, first)
+            .unwrap()
+            .history_trimmed
+    );
+    assert!(
+        !context::snapshot(&fixture.0, &workspaces[0])
+            .unwrap()
+            .history_trimmed
+    );
+    for workspace in &workspaces {
+        let records = context::snapshot(&fixture.0, workspace).unwrap().records;
+        assert!(records.iter().any(|record| record.kind == RecordKind::Note));
+        assert!(records
+            .iter()
+            .any(|record| record.kind == RecordKind::Attention && record.outstanding));
+    }
+    assert!(
+        fs::metadata(fixture.0.join("context.json")).unwrap().len() <= context::STORE_LIMIT as u64
+    );
+
+    // A human note is saved by evicting tool output, not refused.
+    let note = "q".repeat(1000);
+    context::change(
+        &fixture.0,
+        "/new",
+        Action::SaveNote {
+            id: None,
+            kind: NoteKind::Question,
+            text: note.clone(),
+        },
+    )
+    .unwrap();
+    assert!(context::snapshot(&fixture.0, "/new")
+        .unwrap()
+        .records
+        .iter()
+        .any(|record| record.text == note));
+}
+
+#[test]
+fn full_return_store_refuses_only_when_notes_and_outstanding_attention_fill_it() {
+    use crate::context::{self, Action, NoteKind};
+    let fixture = Fixture::new();
+    let mut store = ContextStore::default();
+    let note = "h".repeat(1000);
+    store.fill(1024, |store, round| {
+        let workspace = format!("/notes-{:02}", round / 90);
+        if round % 10 == 0 {
+            store.add(&workspace, "attention", "Waiting for a person", None);
+        } else {
+            store.add(&workspace, "note", &note, None);
+        }
+    });
+    let path = fixture.0.join("context.json");
+    let before = store.bytes();
+    fs::write(&path, &before).unwrap();
+    let view = crate::ViewData {
+        title: "Result".into(),
+        text: "r".repeat(4000),
+        tree: None,
+    };
+    // The only evictable entry would be the one being saved.
+    let error = context::record_publication(&fixture.0, "/new", &view, None)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("notes and outstanding attention"), "{error}");
+    assert!(context::change(
+        &fixture.0,
+        "/new",
+        Action::SaveNote {
+            id: None,
+            kind: NoteKind::Note,
+            text: note.clone(),
+        },
+    )
+    .is_err());
+    assert_eq!(fs::read(&path).unwrap(), before);
 }
 
 #[test]
@@ -540,6 +853,276 @@ fn agent_launch_and_review_use_the_verified_worktree() {
     );
 }
 
+#[test]
+fn listener_backs_off_and_keeps_serving_after_transient_accept_failures() {
+    use std::{
+        cell::RefCell,
+        io::{self, BufRead, BufReader},
+        time::Duration,
+    };
+    let (client, accepted) = UnixStream::pair().unwrap();
+    let mut frame = serde_json::to_vec(&Request::new(Selection::Json, "[1]".into(), None)).unwrap();
+    frame.push(b'\n');
+    (&client).write_all(&frame).unwrap();
+    let transient = [
+        libc::EMFILE,
+        libc::ENFILE,
+        libc::ENOBUFS,
+        libc::ENOMEM,
+        libc::ECONNABORTED,
+        libc::EAGAIN,
+        libc::EINTR,
+        libc::EMFILE,
+        libc::EMFILE,
+        libc::EMFILE,
+        libc::EMFILE,
+    ];
+    let mut queue: Vec<io::Result<UnixStream>> = transient
+        .iter()
+        .map(|code| Err(io::Error::from_raw_os_error(*code)))
+        .chain([
+            Ok(accepted),
+            Err(io::Error::from_raw_os_error(libc::EMFILE)),
+            Err(io::Error::from_raw_os_error(libc::EBADF)),
+        ])
+        .collect();
+    queue.reverse();
+    let pauses = RefCell::new(Vec::new());
+    let handled = AtomicUsize::new(0);
+    let error = transport::serve_connections(
+        || {
+            queue
+                .pop()
+                .expect("the listener kept accepting after a fatal error")
+        },
+        |delay| pauses.borrow_mut().push(delay),
+        |request| {
+            handled.fetch_add(1, Ordering::SeqCst);
+            inspect(&request).map(drop)
+        },
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("stopped accepting publications"), "{error}");
+    assert!(queue.is_empty());
+    assert_eq!(handled.load(Ordering::SeqCst), 1);
+    let mut reply = String::new();
+    BufReader::new(&client).read_line(&mut reply).unwrap();
+    assert_eq!(reply, "{\"version\":1}\n");
+    let pauses = pauses.into_inner();
+    // Every transient failure except EINTR pauses; delays grow, cap, then reset.
+    assert_eq!(pauses.len(), transient.len());
+    assert!(pauses[..pauses.len() - 1]
+        .windows(2)
+        .all(|pair| pair[0] <= pair[1]));
+    assert!(pauses[0] < pauses[5] && pauses[9] == Duration::from_secs(1));
+    assert_eq!(pauses.last(), pauses.first());
+}
+
+#[test]
+fn publisher_waits_past_one_frame_deadline_for_a_slow_inspection() {
+    use std::time::{Duration, Instant};
+    let fixture = Fixture::new();
+    let server = Server::bind(&fixture.0).unwrap();
+    // Longer than the 5 s frame deadline, shorter than a commit inspection may take.
+    let slow = Duration::from_secs(6);
+    assert!(
+        slow < crate::INSPECTION_TIMEOUT && crate::INSPECTION_TIMEOUT < transport::REPLY_TIMEOUT
+    );
+    thread::spawn(move || {
+        server.serve(|request| {
+            thread::sleep(slow);
+            inspect(&request).map(drop)
+        })
+    });
+    let begun = Instant::now();
+    transport::publish(&fixture.0, &Request::new(Selection::Json, "1".into(), None)).unwrap();
+    assert!(begun.elapsed() >= slow);
+}
+
+#[test]
+fn slow_publication_does_not_hold_up_others_and_workers_stay_bounded() {
+    use std::{
+        sync::{mpsc, Mutex},
+        time::{Duration, Instant},
+    };
+    let fixture = Fixture::new();
+    let server = Server::bind(&fixture.0).unwrap();
+    let (started, starts) = mpsc::channel();
+    let (release, releases) = mpsc::channel::<()>();
+    let releases = Mutex::new(releases);
+    thread::spawn(move || {
+        server.serve(|request| {
+            if request.value == "\"slow\"" {
+                started.send(()).unwrap();
+                let _ = releases
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(30));
+            }
+            Ok(())
+        })
+    });
+    let publish = |value: &str| {
+        let directory = fixture.0.clone();
+        let request = Request::new(Selection::Json, value.into(), None);
+        thread::spawn(move || transport::publish(&directory, &request))
+    };
+
+    let first = publish("\"slow\"");
+    starts.recv_timeout(Duration::from_secs(5)).unwrap();
+    let begun = Instant::now();
+    publish("\"fast\"").join().unwrap().unwrap();
+    assert!(
+        begun.elapsed() < Duration::from_secs(2),
+        "A fast publication waited for a slow one"
+    );
+
+    let mut waiting = vec![first];
+    for _ in 1..transport::WORKERS {
+        // One at a time: a burst could overflow the listen backlog of four.
+        waiting.push(publish("\"slow\""));
+        starts.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+    let queued = publish("\"slow\"");
+    assert!(
+        starts.recv_timeout(Duration::from_millis(500)).is_err(),
+        "More requests ran at once than the worker bound"
+    );
+    release.send(()).unwrap();
+    starts.recv_timeout(Duration::from_secs(5)).unwrap();
+    waiting.push(queued);
+    for _ in 1..waiting.len() {
+        release.send(()).unwrap();
+    }
+    for publisher in waiting {
+        publisher.join().unwrap().unwrap();
+    }
+}
+
+#[test]
+fn opening_kajo_waits_until_its_socket_accepts_and_fails_if_it_never_does() {
+    use std::{
+        os::unix::net::UnixListener,
+        time::{Duration, Instant},
+    };
+    let fixture = Fixture::new();
+    let error = transport::wait_until_listening(&fixture.0, Duration::from_millis(200))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("did not start accepting publications"),
+        "{error}"
+    );
+    // A socket left behind by an exited app is not a listener.
+    drop(UnixListener::bind(fixture.0.join("socket")).unwrap());
+    assert!(transport::wait_until_listening(&fixture.0, Duration::from_millis(200)).is_err());
+
+    let directory = fixture.0.clone();
+    let delay = Duration::from_millis(300);
+    thread::spawn(move || {
+        thread::sleep(delay);
+        Server::bind(&directory).unwrap().serve(|_| Ok(()))
+    });
+    let begun = Instant::now();
+    transport::wait_until_listening(&fixture.0, Duration::from_secs(5)).unwrap();
+    assert!(begun.elapsed() >= delay);
+    transport::publish(&fixture.0, &Request::new(Selection::Json, "1".into(), None)).unwrap();
+}
+
+#[test]
+fn app_raises_its_open_file_limit_toward_the_hard_limit_without_lowering_it() {
+    use transport::open_file_target;
+    assert_eq!(open_file_target(256, libc::RLIM_INFINITY), Some(4096));
+    assert_eq!(open_file_target(1024, 524_288), Some(4096));
+    assert_eq!(open_file_target(256, 1000), Some(1000));
+    assert_eq!(open_file_target(1000, 1000), None);
+    assert_eq!(open_file_target(65_536, 524_288), None);
+    let effective = transport::raise_open_file_limit().unwrap();
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    assert_eq!(
+        unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) },
+        0
+    );
+    assert_eq!(limit.rlim_cur, effective);
+    assert!(effective >= limit.rlim_max.min(4096));
+}
+
+#[test]
+fn review_changes_refuses_external_git_filters_before_running_git_status() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = Fixture::new();
+    let repo = fixture.0.join("filtered");
+    fs::create_dir(&repo).unwrap();
+    let git = |args: &[&str]| {
+        let output = Command::new("/usr/bin/git")
+            .args(["-c", "core.hooksPath=/dev/null", "-C"])
+            .arg(&repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    git(&["init", "-q"]);
+    fs::write(repo.join("checked.txt"), b"base\n").unwrap();
+    git(&["add", "checked.txt"]);
+    git(&[
+        "-c",
+        "user.name=Kajo",
+        "-c",
+        "user.email=kajo@example.invalid",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-qm",
+        "fixture",
+    ]);
+    let marker = fixture.0.join("filter-ran");
+    let filter = fixture.0.join("clean-filter");
+    fs::write(
+        &filter,
+        format!("#!/bin/sh\ntouch '{}'\nexec cat\n", marker.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&filter, fs::Permissions::from_mode(0o700)).unwrap();
+    git(&["config", "filter.marker.clean", filter.to_str().unwrap()]);
+    fs::write(repo.join(".gitattributes"), b"* filter=marker\n").unwrap();
+    let restat = || {
+        // Same size, new timestamps: Git must hash the file through its filter.
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        fs::write(repo.join("checked.txt"), b"base\n").unwrap();
+    };
+
+    // `git status` alone, run the way Review Changes runs it, reaches the filter.
+    restat();
+    let status = crate::core::git_command(&repo)
+        .unwrap()
+        .args(["status", "--short", "--untracked-files=normal"])
+        .output()
+        .unwrap();
+    assert!(status.status.success());
+    assert!(marker.exists(), "Git status did not run the clean filter");
+    fs::remove_file(&marker).unwrap();
+
+    restat();
+    let error = worktree_changes(&repo).unwrap_err().to_string();
+    assert!(error.contains("external Git filters"), "{error}");
+    assert!(!marker.exists(), "Review Changes ran a configured filter");
+
+    git(&["config", "--unset", "filter.marker.clean"]);
+    git(&["config", "filter.marker.process", filter.to_str().unwrap()]);
+    restat();
+    assert!(worktree_changes(&repo).is_err());
+    assert!(!marker.exists(), "Review Changes ran a process filter");
+}
+
 struct Fixture(PathBuf);
 
 impl Fixture {
@@ -576,6 +1159,80 @@ fn persists_project_identity_and_rejects_corruption() {
     assert!(Workspace::load(&path).is_err());
     fs::write(&path, b"{").unwrap();
     assert!(Workspace::load(&path).is_err());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn bridge_refuses_unknown_keys_and_reports_a_panic_as_an_error() {
+    use crate::bridge::{dispatch, respond};
+    let call = |input: &str| respond(input.as_bytes(), dispatch);
+    let error = |reply: serde_json::Value| reply["error"].as_str().unwrap_or_default().to_owned();
+    assert_eq!(
+        call(r#"{"operation":"plugin_cancel","ticket":"bridge-test"}"#),
+        serde_json::json!({"value": true})
+    );
+    // A renamed Swift key must fail instead of being dropped.
+    for input in [
+        r#"{"operation":"plugin_cancel","ticket":"bridge-test","tickett":"x"}"#,
+        r#"{"operation":"preview_file","path":"/tmp","referenc":"a.txt:2"}"#,
+        r#"{"operation":"context_terminal_exit","root":"/tmp","exitCode":3}"#,
+        r#"{"operation":"plugins","path":"/tmp"}"#,
+    ] {
+        let message = error(call(input));
+        assert!(message.contains("unknown field"), "{input}: {message}");
+    }
+    let message = error(respond(
+        br#"{"operation":"plugin_cancel","ticket":"bridge-test"}"#,
+        |_| panic!("synthetic bridge panic"),
+    ));
+    assert!(message.contains("synthetic bridge panic"), "{message}");
+    assert_eq!(
+        call(r#"{"operation":"plugin_cancel","ticket":"after-panic"}"#),
+        serde_json::json!({"value": true})
+    );
+}
+
+#[test]
+fn json_inspector_keeps_member_order_and_shows_every_duplicate_key() {
+    let tree = |json: &str| {
+        inspect(&Request::new(Selection::Json, json.into(), None)).map(|view| view.tree.unwrap())
+    };
+    let root = tree(r#"{"zeta":1,"alpha":{"b":2,"a":3},"zeta":"second","mid":null}"#).unwrap();
+    assert_eq!(root.value, "Object (4)");
+    let members: Vec<_> = root
+        .children
+        .iter()
+        .map(|child| (child.key.as_str(), child.value.as_str()))
+        .collect();
+    assert_eq!(
+        members,
+        [
+            ("zeta (duplicate key)", "1"),
+            ("alpha", "Object (2)"),
+            ("zeta (duplicate key)", "second"),
+            ("mid", "null"),
+        ]
+    );
+    let nested: Vec<_> = root.children[1]
+        .children
+        .iter()
+        .map(|child| child.key.as_str())
+        .collect();
+    assert_eq!(nested, ["b", "a"]);
+    // Equal keys in different objects are not duplicates.
+    let separate = tree(r#"[{"id":1},{"id":2}]"#).unwrap();
+    assert!(separate
+        .children
+        .iter()
+        .all(|item| item.children[0].key == "id"));
+    let many = format!(
+        "{{{}}}",
+        (0..10_000)
+            .map(|index| format!("\"k\":{index}"))
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    assert!(tree(&many).is_err());
 }
 
 #[test]

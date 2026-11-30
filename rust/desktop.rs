@@ -57,6 +57,7 @@ mod linux {
     const APP_ID: &str = "app.kajo.instrument";
 
     pub fn run() -> glib::ExitCode {
+        let _ = kajo::transport::raise_open_file_limit();
         // An explicit data directory is an isolated profile, not the default window.
         let flags = if std::env::var_os("KAJO_DATA_DIR").is_some() {
             gio::ApplicationFlags::NON_UNIQUE
