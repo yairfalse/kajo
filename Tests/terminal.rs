@@ -201,7 +201,7 @@ fn real_keyboard_pty_vim_resize_and_worktree_switch() {
         .status()
         .unwrap()
         .success());
-    let (app, window) = start(&fixture.0, &home, &data);
+    let (mut app, window) = start(&fixture.0, &home, &data);
     assert_eq!(observed(&fixture.0, "ready"), home.to_str().unwrap());
     keys(&["mousemove", "--window", &window, "42", "23", "click", "1"]);
     keys(&["key", "ctrl+shift+k"]);
@@ -429,6 +429,172 @@ fn real_keyboard_pty_vim_resize_and_worktree_switch() {
     });
     println!("PASS native history opened the commit from its graph row");
 
+    keys(&["windowfocus", "--sync", &window]);
+    send(
+        r#"pane_side=left; print -r -- "$$:${PWD}:$KAJO_PANE_TOKEN" > "$KAJO_TERMINAL_TEST_STATE/left-pane""#,
+    );
+    let left = observed(&fixture.0, "left-pane");
+    keys(&["key", "ctrl+shift+d"]);
+    send(
+        r#"pane_side=right; print -r -- "$$:${PWD}:$KAJO_PANE_TOKEN" > "$KAJO_TERMINAL_TEST_STATE/right-pane"; stty size > "$KAJO_TERMINAL_TEST_STATE/split-before""#,
+    );
+    let right = observed(&fixture.0, "right-pane");
+    let identity = |record: &str| {
+        let values: Vec<_> = record.splitn(3, ':').map(str::to_owned).collect();
+        assert_eq!(values.len(), 3);
+        assert_eq!(values[1], repo.to_str().unwrap());
+        assert_eq!(values[2].len(), 32);
+        (values[0].parse::<i32>().unwrap(), values[2].clone())
+    };
+    let left = identity(&left);
+    let right = identity(&right);
+    assert_ne!(left.0, right.0);
+    assert_ne!(left.1, right.1);
+    let columns = |size: &str| {
+        size.split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse::<u32>()
+            .unwrap()
+    };
+    let before = columns(&observed(&fixture.0, "split-before"));
+    keys(&["key", "ctrl+alt+equal"]);
+    send(r#"stty size > "$KAJO_TERMINAL_TEST_STATE/split-after""#);
+    assert!(
+        columns(&observed(&fixture.0, "split-after")) > before,
+        "widening did not resize the right PTY"
+    );
+
+    // Publish from the right shell only after the left shell receives focus.
+    send(
+        r#"( while [[ ! -f "$KAJO_TERMINAL_TEST_STATE/left-ready" ]]; do sleep .05; done; print -r -- '{"pane":"right"}' | "$KAJO_TERMINAL_TEST_CLI" view json > "$KAJO_TERMINAL_TEST_STATE/published" ) &"#,
+    );
+    keys(&["key", "ctrl+shift+o"]);
+    send(r#"print -r -- "$pane_side" > "$KAJO_TERMINAL_TEST_STATE/left-ready""#);
+    assert_eq!(observed(&fixture.0, "left-ready"), "left");
+    assert_eq!(observed(&fixture.0, "published"), "Opened json in Kajo.");
+    send(r#"print -r -- "$pane_side" > "$KAJO_TERMINAL_TEST_STATE/after-publish""#);
+    assert_eq!(observed(&fixture.0, "after-publish"), "left");
+    keys(&["key", "ctrl+shift+k"]);
+    let back_palette = wait_for("open the palette over published JSON", || {
+        visible_window("^Kajo Commands$")
+    });
+    keys(&["windowfocus", "--sync", &back_palette]);
+    send("Back to Terminal");
+    wait_for("dismiss published JSON", || {
+        visible_window("^Kajo Commands$").is_none().then_some(())
+    });
+    send(r#"print -r -- "$pane_side" > "$KAJO_TERMINAL_TEST_STATE/after-inspector""#);
+    assert_eq!(observed(&fixture.0, "after-inspector"), "right");
+
+    keys(&["key", "ctrl+shift+j"]);
+    let split_git = wait_for("open Git review from the right pane", || {
+        visible_window("^Kajo Workbench — Git: Review Worktree$")
+    });
+    keys(&["windowfocus", "--sync", &window]);
+    keys(&["key", "ctrl+shift+o"]);
+    send(r#"print -r -- "$pane_side" > "$KAJO_TERMINAL_TEST_STATE/while-git""#);
+    assert_eq!(observed(&fixture.0, "while-git"), "left");
+    keys(&["windowfocus", "--sync", &split_git]);
+    keys(&["key", "Escape"]);
+    wait_for("close the Git review in the split tab", || {
+        visible_window("^Kajo Workbench").is_none().then_some(())
+    });
+    send(r#"print -r -- "$pane_side" > "$KAJO_TERMINAL_TEST_STATE/after-split-git""#);
+    assert_eq!(observed(&fixture.0, "after-split-git"), "right");
+    keys(&["key", "ctrl+shift+j"]);
+    wait_for(
+        "reopen Git review before closing its source terminal",
+        || visible_window("^Kajo Workbench — Git: Review Worktree$"),
+    );
+    keys(&["windowfocus", "--sync", &window]);
+    keys(&["key", "ctrl+shift+w"]);
+    let confirm_close = wait_for("close confirmation for a live terminal", || {
+        visible_window("^Close Terminal$")
+    });
+    keys(&["windowfocus", "--sync", &confirm_close]);
+    keys(&["key", "alt+c"]);
+    wait_for("close confirmation accepted", || {
+        visible_window("^Close Terminal$").is_none().then_some(())
+    });
+    wait_for("right shell exits even with its Git result open", || {
+        let status = app.0.try_wait().unwrap();
+        assert!(
+            status.is_none(),
+            "Closing one pane terminated the GTK app: {status:?}"
+        );
+        (unsafe { libc::kill(right.0, 0) } != 0).then_some(())
+    });
+    if let Some(result) = visible_window("^Kajo Workbench — Git: Review Worktree$") {
+        if xdo(&["windowfocus", "--sync", &result]).status.success() {
+            keys(&["key", "Escape"]);
+        }
+    }
+    wait_for("close the orphaned Git result", || {
+        visible_window("^Kajo Workbench").is_none().then_some(())
+    });
+    keys(&["windowfocus", "--sync", &window]);
+    send(r#"print -r -- "${pane_side}:$$" > "$KAJO_TERMINAL_TEST_STATE/after-close-pane""#);
+    assert_eq!(
+        observed(&fixture.0, "after-close-pane"),
+        format!("left:{}", left.0)
+    );
+    println!("PASS split PTYs share the worktree but have distinct state, resize by keyboard, and restore the publishing pane without stealing focus");
+    println!("PASS closing a live pane hangs up its shell even with its Git result open; the other shell survives");
+
+    // Xvfb supplies a private clipboard. Capture the exact bytes delivered to the live PTY.
+    gtk::init().unwrap();
+    use gtk::gdk::prelude::*;
+    let clipboard = gtk::gdk::Display::default().unwrap().clipboard();
+    let sample = "e\u{301} · 日本語 · 🚀";
+    let expected = format!("\u{1b}[200~{sample}\u{1b}[201~");
+    send(&format!(
+        r#"stty raw -echo; printf '\033[?2004h'; print -r -- ready > "$KAJO_TERMINAL_TEST_STATE/paste-ready"; dd bs=1 count={} of="$KAJO_TERMINAL_TEST_STATE/pasted" 2>/dev/null; stty sane; printf '\033[?2004l'"#,
+        expected.len(),
+    ));
+    assert_eq!(observed(&fixture.0, "paste-ready"), "ready");
+    clipboard.set_text(sample);
+    keys(&["key", "ctrl+shift+v"]);
+    let pasted = wait_for("clipboard reached the PTY", || {
+        while gtk::glib::MainContext::default().iteration(false) {}
+        fs::read(fixture.0.join("pasted"))
+            .ok()
+            .filter(|bytes| bytes.len() >= expected.len())
+    });
+    assert_eq!(pasted, expected.as_bytes());
+    println!("PASS native clipboard paste preserved combining text, CJK and emoji inside bracketed-paste markers");
+
+    if std::env::var_os("KAJO_TMUX_PROBE").is_some() {
+        let socket = fixture.0.join("tmux.sock");
+        send(
+            r#"tmux -S "$KAJO_TERMINAL_TEST_STATE/tmux.sock" -f /dev/null new-session -s kajo /usr/bin/zsh -dfi"#,
+        );
+        wait_for("isolated tmux session starts", || {
+            Command::new("tmux")
+                .arg("-S")
+                .arg(&socket)
+                .args(["has-session", "-t", "kajo"])
+                .output()
+                .ok()
+                .filter(|result| result.status.success())
+        });
+        send(r#"[[ -n "$TMUX" ]] && print -r -- "$PWD" > "$KAJO_TERMINAL_TEST_STATE/in-tmux""#);
+        assert_eq!(observed(&fixture.0, "in-tmux"), repo.to_str().unwrap());
+        keys(&["key", "ctrl+b", "d"]);
+        send(r#"[[ -z "$TMUX" ]] && print -r -- "$$" > "$KAJO_TERMINAL_TEST_STATE/tmux-detached""#);
+        assert_eq!(observed(&fixture.0, "tmux-detached"), left.0.to_string());
+        let status = Command::new("tmux")
+            .arg("-S")
+            .arg(&socket)
+            .arg("kill-server")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        println!(
+            "PASS an isolated tmux session ran in the worktree and detached to the original shell"
+        );
+    }
+
     keys(&["key", "ctrl+shift+a"]);
     let dialog = wait_for("reviewable agent launch dialog", || {
         let output = xdo(&["search", "--onlyvisible", "--name", "^Start an agent$"]);
@@ -514,11 +680,13 @@ fn real_keyboard_pty_vim_resize_and_worktree_switch() {
         "session picker jump"
     );
     println!("PASS Agent Sessions resolved the reported launcher and focused its terminal");
-    keys(&["key", "ctrl+shift+Page_Up"]);
+    keys(&["key", "ctrl+shift+d"]);
+    send(r#"print -r -- "$PWD" > "$KAJO_TERMINAL_TEST_STATE/beside-agent""#);
+    assert_eq!(observed(&fixture.0, "beside-agent"), repo.to_str().unwrap());
     keys(&["key", "ctrl+shift+n"]);
     send("human decision");
     assert_eq!(observed(&fixture.0, "agent-reply"), "human decision");
-    println!("PASS scoped attention rejected a forged token and jumped to the waiting agent only on request");
+    println!("PASS a shell ran beside the agent in its worktree; attention returned to the waiting agent only on request");
     drop(app);
 
     fs::write(&workspace_file, b"{bad workspace").unwrap();

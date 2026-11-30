@@ -15,3 +15,4 @@ mod bridge;
 
 #[cfg(test)]
 mod tests;
+pub const PANE_TOKEN_ENV: &str = "KAJO_PANE_TOKEN";
