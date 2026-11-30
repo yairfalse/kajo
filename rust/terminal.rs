@@ -455,9 +455,11 @@ impl Deck {
                             .modal(true)
                             .title("Close Terminal")
                             .text("Close this terminal and its local session?")
-                            .buttons(gtk::ButtonsType::OkCancel)
                             .build();
-                        let confirmed = dialog.run_future().await == gtk::ResponseType::Ok;
+                        dialog.add_button("Cancel", gtk::ResponseType::Cancel);
+                        dialog.add_button("_Close Terminal", gtk::ResponseType::Accept);
+                        dialog.set_default_response(gtk::ResponseType::Cancel);
+                        let confirmed = dialog.run_future().await == gtk::ResponseType::Accept;
                         dialog.close();
                         confirmed
                     } else {

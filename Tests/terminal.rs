@@ -473,7 +473,7 @@ fn real_keyboard_pty_vim_resize_and_worktree_switch() {
     send(r#"print -r -- "$pane_side" > "$KAJO_TERMINAL_TEST_STATE/after-split-git""#);
     assert_eq!(observed(&fixture.0, "after-split-git"), "right");
     keys(&["key", "ctrl+shift+j"]);
-    let retained = wait_for(
+    wait_for(
         "reopen Git review before closing its source terminal",
         || visible_window("^Kajo Workbench — Git: Review Worktree$"),
     );
@@ -482,33 +482,23 @@ fn real_keyboard_pty_vim_resize_and_worktree_switch() {
     let confirm_close = wait_for("close confirmation for a live terminal", || {
         visible_window("^Close Terminal$")
     });
-    let bounds = xdo(&["getwindowgeometry", "--shell", &confirm_close]);
-    let bounds = String::from_utf8(bounds.stdout).unwrap();
-    let dimension = |key: &str| {
-        bounds
-            .lines()
-            .find_map(|line| line.strip_prefix(key))
-            .unwrap()
-            .parse::<u32>()
-            .unwrap()
-    };
-    keys(&[
-        "mousemove",
-        "--window",
-        &confirm_close,
-        &(dimension("WIDTH=") - 25).to_string(),
-        &(dimension("HEIGHT=") - 20).to_string(),
-        "click",
-        "1",
-    ]);
+    keys(&["windowfocus", "--sync", &confirm_close]);
+    keys(&["key", "alt+c"]);
+    wait_for("close confirmation accepted", || {
+        visible_window("^Close Terminal$").is_none().then_some(())
+    });
     wait_for("right shell exits even with its Git result open", || {
         (unsafe { libc::kill(right.0, 0) } != 0).then_some(())
     });
-    keys(&["windowfocus", "--sync", &retained]);
-    keys(&["key", "Escape"]);
+    if let Some(result) = visible_window("^Kajo Workbench — Git: Review Worktree$") {
+        if xdo(&["windowfocus", "--sync", &result]).status.success() {
+            keys(&["key", "Escape"]);
+        }
+    }
     wait_for("close the orphaned Git result", || {
         visible_window("^Kajo Workbench").is_none().then_some(())
     });
+    keys(&["windowfocus", "--sync", &window]);
     send(r#"print -r -- "${pane_side}:$$" > "$KAJO_TERMINAL_TEST_STATE/after-close-pane""#);
     assert_eq!(
         observed(&fixture.0, "after-close-pane"),

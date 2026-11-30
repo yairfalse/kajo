@@ -845,6 +845,8 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     @MainActor
     private func runTypingProbe() {
+        NSApplication.shared.activate(ignoringOtherApps: true)
+        window?.makeKeyAndOrderFront(nil)
         Task { @MainActor in
             guard let session = model.terminals.active else { exit(1) }
             let deadline = ContinuousClock.now.advanced(by: .seconds(4))

@@ -59,7 +59,10 @@ final class MountedTerminal: LocalProcessTerminalView {
             while sample.withLock({ $0.milliseconds == nil }) && ContinuousClock.now < deadline {
                 try await Task.sleep(for: .milliseconds(2))
             }
-            guard let elapsed = sample.withLock({ $0.milliseconds }) else { throw KajoError("No rendered frame after PTY echo.") }
+            let result = sample.withLock { $0 }
+            guard let elapsed = result.milliseconds else {
+                throw KajoError(result.parsed ? "No rendered frame after PTY echo." : "No PTY output after typing sample.")
+            }
             measurements.append(elapsed)
         }
         return measurements.sorted()
