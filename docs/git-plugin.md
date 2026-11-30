@@ -20,9 +20,14 @@ still exists.
 **Git: History** (also **Git Graph**) uses the focused local shell's current
 worktree and draws the history reachable from that worktree's HEAD. If the
 shell's process directory is unavailable, use its registered worktree; if
-there is no worktree, ask the operator to choose a folder. Do not use a
-different checkout selected in Workshop or a directory printed by terminal
-output. Select a commit or invoke **Git: Inspect Commit** on a hash selected
+there is no worktree, offer the repositories the operator is working in
+(`kajo::repositories::gather`): the worktrees of live shells, active pane
+first, then saved and recent workspaces, then Workshop registrations, each
+with its branch and source, and **Choose Folder…** last. Never pick one
+silently. The graph's **Repositories** button opens the same list to switch
+in place. Do not use a directory printed by terminal output; the list is
+built only from places Kajo already records, with one bounded
+`git rev-parse` per folder and no scanning or watching. Select a commit or invoke **Git: Inspect Commit** on a hash selected
 in the terminal to open the same commit detail view. Show the full ID and parents;
 label which parent a merge diff is against. A later command can bring verified
 Toimija sessions alongside the worktree or ask Sykli about the **exact** commit.

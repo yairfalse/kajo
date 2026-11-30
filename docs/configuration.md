@@ -1,7 +1,8 @@
 # Configure Kajo
 
-Open **Terminal Settings** from the command palette. Font, theme and scrollback
-changes apply to open terminals when saved. Reducing the scrollback limit can
+Open **Terminal Settings** from the command palette. Open terminals preview
+font, size, line spacing, cursor and theme as you change them; **Save** keeps
+the change and **Close** restores the saved look. Scrollback applies when saved. Reducing the scrollback limit can
 discard older lines. Changing the shell does not restart any existing shell.
 Use **Choose Font** to select an installed monospace family or restore
 **Automatic**. You can still type a family name.
@@ -35,7 +36,7 @@ The file is optional. To make one by hand, start with:
 | `font_family` | Installed monospace family, or `null` for JetBrains Mono where available, then the platform monospace fallback. |
 | `font_size` | 8–48 points; defaults to 13. Per-pane zoom does not write the file. |
 | `line_spacing` | 1.0–1.5 times the normal cell height; defaults to 1.0. |
-| `theme` | `kajo`, `light`, or `dark`; defaults to `kajo`. Applies to the terminal, not native controls. |
+| `theme` | `kajo` (**Kajo Ink**: Paper type on warm Ink, the red cursor block), `light` (**Kajo Paper**: the same identity on Paper), or `dark` (**Neutral Dark**: untinted). Defaults to `kajo`. The title bar, tabs, status line and instrument panes follow the theme, and the window uses the matching light or dark appearance. |
 | `cursor` | `system`, `block`, `bar`, or `underline`. The explicit shapes are steady. |
 | `colors` | Optional overrides for the selected preset. See below. |
 | `scrollback_lines` | 0–100,000 lines; defaults to 500 on macOS and 10,000 on Linux. Explicit limits travel with the file. |
@@ -61,7 +62,13 @@ and use **Reload** in Terminal Settings:
 ```
 
 Omitted colors come from the chosen preset. Optionally add `ansi` as an
-array of exactly 16 `"#RRGGBB"` strings, in normal then bright ANSI order.
+array of exactly 16 `"#RRGGBB"` strings, in normal then bright ANSI order;
+an entry that is not a colour keeps the preset's. The window frame follows
+custom colours too: its ground is your background, and secondary labels are
+mixed from your background and foreground until they are legible. If your
+background would hide the red cursor block, the cursor uses your foreground.
+Both desktops read the same table (`rust/theme.rs`), so a theme looks the
+same on macOS and Linux.
 **Reset to Defaults** fills in the default settings without applying them
 until you save; this also removes custom colors.
 

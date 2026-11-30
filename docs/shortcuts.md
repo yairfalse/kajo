@@ -48,6 +48,11 @@ the automatic title.
 Use **Move Tab Left** or **Move Tab Right** to reorder tabs without
 interrupting shells; on Linux, you can also drag a tab.
 
+The palette opens over the terminal at once and gives focus back to the
+shell when you press **Esc** or click outside it. On macOS the title bar's
+**Commands ⌘K** opens it too, and a one-line hint under the terminal lists
+the first shortcuts until you choose **Got it**.
+
 To change a binding, highlight a command in the palette and use **Set
 Shortcut**. Use **Clear Shortcut** to remove a binding or **Use Default**
 to restore the built-in key.
