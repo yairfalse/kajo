@@ -194,7 +194,7 @@ fn real_keyboard_pty_vim_resize_and_worktree_switch() {
     let workspace_file = data.join("workspace.json");
     workspace.save(&workspace_file).unwrap();
 
-    let (app, window) = start(&fixture.0, &home, &data);
+    let (mut app, window) = start(&fixture.0, &home, &data);
     assert_eq!(observed(&fixture.0, "ready"), home.to_str().unwrap());
     keys(&["key", "ctrl+shift+k"]);
     let palette = wait_for("command palette shortcut", || {
@@ -488,6 +488,11 @@ fn real_keyboard_pty_vim_resize_and_worktree_switch() {
         visible_window("^Close Terminal$").is_none().then_some(())
     });
     wait_for("right shell exits even with its Git result open", || {
+        let status = app.0.try_wait().unwrap();
+        assert!(
+            status.is_none(),
+            "Closing one pane terminated the GTK app: {status:?}"
+        );
         (unsafe { libc::kill(right.0, 0) } != 0).then_some(())
     });
     if let Some(result) = visible_window("^Kajo Workbench — Git: Review Worktree$") {

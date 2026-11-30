@@ -466,7 +466,6 @@ impl Deck {
                         true
                     };
                     if confirmed {
-                        terminal.set_pty(None);
                         worktrees
                             .borrow_mut()
                             .retain(|(widget, _)| widget != &terminal);
