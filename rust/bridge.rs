@@ -107,6 +107,9 @@ enum Call {
     SavePreferences {
         preferences: Box<preferences::Preferences>,
     },
+    ResolvePalette {
+        preferences: Box<preferences::Preferences>,
+    },
     Plugins,
     PluginPreview {
         path: String,
@@ -268,6 +271,9 @@ fn dispatch(call: Call) -> Result<Value> {
         Call::SavePreferences { preferences } => {
             preferences.save(&crate::Locations::resolve()?.data)?;
             json!(true)
+        }
+        Call::ResolvePalette { preferences } => {
+            serde_json::to_value(crate::theme::Palette::resolve(&preferences))?
         }
         Call::Plugins => serde_json::to_value(crate::plugin::load_current()?)?,
         Call::PluginPreview { path } => {

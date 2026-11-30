@@ -1,7 +1,8 @@
 use crate::terminal::Deck;
 use gtk::{gdk, gio, glib, pango, prelude::*};
 use kajo::{
-    preferences::{rgb, Cursor, Preferences, Theme, FILE},
+    preferences::{Cursor, Preferences, Theme, FILE},
+    theme::Palette,
     Error,
 };
 use std::{cell::RefCell, path::PathBuf};
@@ -12,56 +13,16 @@ pub fn apply(terminal: &vte::Terminal, preferences: &Preferences) {
         let channel = |shift| ((rgb >> shift) & 255u32) as f32 / 255.0;
         gdk::RGBA::new(channel(16), channel(8), channel(0), 1.0)
     }
-    let dark_ansi = [
-        0x1D1F21, 0xCC6666, 0xB5BD68, 0xF0C674, 0x81A2BE, 0xB294BB, 0x8ABEB7, 0xC5C8C6, 0x666666,
-        0xD54E53, 0xB9CA4A, 0xE7C547, 0x7AA6DA, 0xC397D8, 0x70C0B1, 0xEAEAEA,
-    ];
-    let (mut foreground, mut background, mut highlight, mut ansi) = match preferences.theme {
-        Theme::Kajo => (0xFFFFFF, 0x282C34, 0x4A5D78, dark_ansi),
-        Theme::Dark => (0xF0F0F0, 0x171717, 0x3D5069, dark_ansi),
-        Theme::Light => (
-            0x171717,
-            0xF2E8D5,
-            0xD7C6A7,
-            [
-                0x171717, 0x9D231C, 0x3B5D19, 0x745000, 0x17469E, 0x81396F, 0x245E65, 0x514B41,
-                0x514B41, 0xA92720, 0x426313, 0x7A5100, 0x24549A, 0x864275, 0x25616B, 0x61584A,
-            ],
-        ),
-    };
-    if let Some(overrides) = &preferences.colors {
-        foreground = overrides
-            .foreground
-            .as_deref()
-            .and_then(rgb)
-            .unwrap_or(foreground);
-        background = overrides
-            .background
-            .as_deref()
-            .and_then(rgb)
-            .unwrap_or(background);
-        highlight = overrides
-            .selection
-            .as_deref()
-            .and_then(rgb)
-            .unwrap_or(highlight);
-        if let Some(overrides) = &overrides.ansi {
-            for (preset, custom) in ansi.iter_mut().zip(overrides) {
-                if let Some(color) = rgb(custom) {
-                    *preset = color;
-                }
-            }
-        }
-    }
-    let (foreground, background) = (color(foreground), color(background));
+    let palette = Palette::resolve(preferences);
+    let (foreground, background) = (color(palette.foreground), color(palette.background));
     terminal.set_colors(
         Some(&foreground),
         Some(&background),
-        &ansi.map(color).each_ref(),
+        &palette.ansi.map(color).each_ref(),
     );
-    terminal.set_color_cursor(Some(&foreground));
-    terminal.set_color_cursor_foreground(Some(&background));
-    terminal.set_color_highlight(Some(&color(highlight)));
+    terminal.set_color_cursor(Some(&color(palette.cursor)));
+    terminal.set_color_cursor_foreground(Some(&color(palette.cursor_text)));
+    terminal.set_color_highlight(Some(&color(palette.selection)));
     terminal.set_color_highlight_foreground(Some(&foreground));
     terminal.set_cursor_shape(match preferences.cursor {
         Cursor::System | Cursor::Block => vte::CursorShape::Block,
