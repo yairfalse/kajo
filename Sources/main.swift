@@ -964,7 +964,8 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         Task { @MainActor in
             guard let root = ProcessInfo.processInfo.environment["KAJO_GIT_PROBE_ROOT"] else { exit(2) }
             do {
-                try await verifyGitReviewVisibility(root)
+                guard let window else { throw KajoError("Kajo did not open a window.") }
+                try await verifyGitReviewVisibility(root, window: window)
                 model.terminals.stopAll()
                 exit(0)
             } catch {
@@ -975,23 +976,77 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    private func verifyGitReviewVisibility(_ root: String) async throws {
-        guard let origin = model.terminals.active else { throw KajoError("The probe shell did not start.") }
+    private func verifyGitReviewVisibility(_ root: String, window: NSWindow) async throws {
+        guard let origin = model.terminals.active else { throw KajoError("The probe shell did not open.") }
         model.repository = root
         model.pluginManifests = try Plugins.load()
-        model.openGitGraph()
-        let deadline = ContinuousClock.now.advanced(by: .seconds(8))
-        while model.pluginPages.isEmpty && model.pluginError == nil && ContinuousClock.now < deadline {
-            try await Task.sleep(for: .milliseconds(25))
+        func waitFor(_ condition: () -> Bool) async throws -> Bool {
+            let deadline = ContinuousClock.now.advanced(by: .seconds(4))
+            while !condition() && ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            return condition()
         }
-        guard model.pluginVisible, model.pluginPages.last?.reply.title == "Git: History" else {
-            throw KajoError("Git History did not open: \(model.pluginError ?? "no plugin result").")
+        func openHistory() async throws {
+            model.openGitGraph()
+            guard try await waitFor({ model.pluginPages.last?.reply.title == "Git: History" || model.pluginError != nil }),
+                  model.pluginVisible, model.pluginPages.last?.reply.title == "Git: History" else {
+                throw KajoError("Git History did not open: \(model.pluginError ?? "no plugin result").")
+            }
         }
+        func postKey(_ key: String, code: UInt16, modifiers: NSEvent.ModifierFlags = []) throws {
+            guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers,
+                                               timestamp: ProcessInfo.processInfo.systemUptime,
+                                               windowNumber: window.windowNumber, context: nil,
+                                               characters: key, charactersIgnoringModifiers: key,
+                                               isARepeat: false, keyCode: code) else {
+                throw KajoError("Could not create a key event for the Git History probe.")
+            }
+            NSApp.postEvent(event, atStart: false)
+        }
+        guard try await waitFor({ origin.hasOutput && window.firstResponder === origin.terminal }) else {
+            throw KajoError("The probe shell did not start and take focus.")
+        }
+        try await openHistory()
+        guard try await waitFor({ model.pluginSelection != nil && window.firstResponder !== origin.terminal }) else {
+            throw KajoError("Git History did not take keyboard focus.")
+        }
+        try postKey("\u{1b}", code: 53)
+        guard try await waitFor({ !model.pluginVisible }) else {
+            throw KajoError("Escape did not dismiss the focused Git History pane.")
+        }
+        guard try await waitFor({ window.firstResponder === origin.terminal }),
+              model.terminals.active === origin else {
+            throw KajoError("Closing Git History did not refocus its originating shell.")
+        }
+        // Execute a command already at the prompt; Return must go through AppKit to reach the shell.
+        origin.terminal.send(txt: "print -r -- KAJO_${ZSH_NAME}_HISTORY_RETURN")
+        try postKey("\r", code: 36)
+        guard try await waitFor({
+            String(decoding: origin.terminal.getBufferAsData(), as: UTF8.self).contains("KAJO_zsh_HISTORY_RETURN")
+        }) else {
+            throw KajoError("The originating shell did not receive keyboard input after closing Git History.")
+        }
+        print("PASS Kajo.app: Escape closed the focused Git graph and Return reached its original zsh PTY.")
+        try await openHistory()
+        try postKey("f", code: 3, modifiers: .command)
+        guard try await waitFor({ model.terminals.findVisible && window.firstResponder is NSTextView }) else {
+            throw KajoError("⌘F did not open Terminal Find over Git History.")
+        }
+        try postKey("x", code: 7)
+        guard try await waitFor({ model.terminals.findQuery == "x" }) else {
+            throw KajoError("Terminal Find did not receive keyboard input over Git History.")
+        }
+        try postKey("\u{1b}", code: 53)
+        guard try await waitFor({ !model.terminals.findVisible || !model.pluginVisible }),
+              !model.terminals.findVisible, model.pluginVisible,
+              window.firstResponder === origin.terminal else {
+            throw KajoError("Escape did not dismiss Terminal Find and refocus the shell without closing Git History.")
+        }
+        print("PASS Kajo.app: Escape dismissed Terminal Find and left Git History open.")
         model.review()
-        while model.busy && ContinuousClock.now < deadline {
-            try await Task.sleep(for: .milliseconds(25))
-        }
-        guard model.resultVisible, model.inspector?.title == "Worktree changes", !model.pluginVisible else {
+        guard try await waitFor({ !model.busy }),
+              model.resultVisible, model.inspector?.title == "Worktree changes", !model.pluginVisible else {
             throw KajoError("Review Changes completed but did not replace the Git History pane.")
         }
         guard model.terminals.active === origin else {

@@ -118,6 +118,8 @@ Select a commit in the graph to open its details. For staged, unstaged,
 conflicted, and untracked paths, click **Plugins** and choose
 **Git: Review Worktree**. From a home shell with no checkout selected, Kajo
 asks which folder to use.
+Press **Esc** in the Git view to close it and return to the shell. On macOS,
+you can also click **Back to Terminal**.
 
 Stage and unstage operate on one file after confirmation. Kajo does not fetch,
 commit, or push from the workbench.

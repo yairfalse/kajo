@@ -25,7 +25,7 @@ struct PluginPane: View {
                     Button("Refresh", systemImage: "arrow.clockwise", action: model.refreshPlugin)
                         .labelStyle(.iconOnly).disabled(model.pluginTicket != nil)
                 }
-                Button("Close Workbench", systemImage: "xmark", action: model.closePlugin).labelStyle(.iconOnly)
+                Button("Back to Terminal", action: model.closePlugin).help("Close the workbench (Esc)")
             }
             if let error = model.pluginError { Text(error).foregroundStyle(.red).textSelection(.enabled) }
             if model.pluginTicket != nil { ProgressView("Working…").controlSize(.small) }
@@ -58,6 +58,9 @@ struct PluginPane: View {
                     }.focused($rowsFocused).onKeyPress(.return) {
                         guard let row = selectedRow(reply), let action = row.actions.first, model.pluginTicket == nil else { return .ignored }
                         model.runPluginAction(action, row: row.label); return .handled
+                    }.onKeyPress(.escape) {
+                        model.closePlugin()
+                        return .handled
                     }
                     if let row = selectedRow(reply) {
                         HStack {
