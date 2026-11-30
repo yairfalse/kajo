@@ -1,20 +1,28 @@
-![kajo — an open, pluggable terminal designed for agentic workflows. The Speaking Machine above a red cursor block. Computing as craft.](assets/branding/github/readme-header.svg)
+![Kajo — an open terminal workbench. The Speaking Machine above a red cursor block. Computing as a craft.](assets/branding/github/readme-header.svg)
 
 # Kajo
 
-**Your shell, with instruments for the work around it.**
+**Your shell. Your instruments.**
 
-Kajo is an open, pluggable terminal for agentic workflows on macOS and Linux.
-Put an agent in one pane and run your checks in the other. Open the Git graph
-beside them, then go straight back to your prompt. You pick the checkout,
-what to run, and when to switch. Without an agent, it's still your shell.
+Kajo is an open, extensible terminal workbench for macOS and Linux. The shell
+stays primary. Independent tools can put structured results alongside it in
+native views, without taking over the terminal or its input.
+
+Open a checkout, run tests or an agent, then inspect a commit, a file, or a
+JSON result and return to the same prompt. Kajo keeps the worktree in view so
+you know which checkout a command acts on. A tool can publish a result or
+ask for attention; you decide when to look and what to run next.
+
+**Local by design. Pluggable by architecture. Under your control.**
+No daemon, account, or cloud service is required. Agents and False Systems
+integrations are optional.
 
 [Install](#install) · [Quick start](#quick-start) · [Plugins](#plugins) ·
 [Direction](#direction) · [Build and contribute](#build-and-contribute)
 
-![Kajo on Linux with the terminal beside a native Git history view showing four commits, two lanes, and a merge.](assets/branding/screenshots/linux-git-history.png)
+![Kajo's Git History panel on Linux showing the checkout, branch, four commits, and a merge.](assets/branding/screenshots/linux-git-history.png)
 
-*Git history from a local demo repository, open beside the shell.*
+*Native Git history for a local demo checkout.*
 
 ## Install
 
@@ -47,9 +55,9 @@ Try one checkout, two shells, and a Git view. No agent required.
    the same worktree, with separate shells and scrollback. Try `git status`
    in one while the other stays free for a longer job.
 3. **Look, then get back to work.** Click **Git Graph** at the top of the window.
-   Browse the graph, then press **Esc** while the Git view has focus to
-   close it. On macOS, you can also click **Back to Terminal**. Both shells
-   keep running.
+   It opens history from the focused shell's checkout. Browse the graph,
+   then press **Esc** while the Git view has focus to return to the shell.
+   Both shells keep running.
 
 | In the terminal | macOS | Linux |
 | --- | --- | --- |
@@ -67,7 +75,9 @@ Find searches the active pane's in-memory scrollback. **Enter** and
 **Shift+Enter** move through matches; **Esc** returns to the shell.
 
 Drag the divider or use the pane shortcuts. Closing one pane leaves the
-other shell running.
+other shell running. To label a live tab, choose **Rename Tab** from the
+command palette. Its name covers both panes and overrides shell titles.
+Clear the name to return to the automatic title.
 
 ## Workflows
 
@@ -128,10 +138,11 @@ palette. Kajo resolves it inside that pane's worktree and highlights line 42.
 
 ### Review a checkout with the Git plugin
 
-Select a commit in **Git Graph** to open its details. For staged, unstaged,
-conflicted, and untracked paths, click **Plugins** and choose
-**Git: Review Worktree**. From a home shell with no checkout selected, Kajo
-asks which folder to use. The results open beside the terminal.
+**Git Graph** follows the focused local shell, including after you `cd` into
+another checkout. It starts at that worktree's HEAD; select a commit and
+press **Enter** to open its details. If Kajo cannot find a worktree in that
+shell, it asks which folder to use. For staged, unstaged, conflicted, and
+untracked paths, click **Plugins** and choose **Git: Review Worktree**.
 
 Stage and unstage operate on one file after confirmation. Kajo does not fetch,
 commit, or push from the workbench.
@@ -147,16 +158,17 @@ request opened the commit from a disposable Git worktree.*
 
 ## Direction
 
-Build an instrument panel for live work: make it easy to see which checkout
-an agent is using, why it needs you, and what actually happened. Good
-instruments show where their readings came from and leave the controls in
-the operator's hands. In Kajo, that means no guessed agent state, no stolen
-focus, and no command you didn't ask to run.
+Kajo takes Unix's independent, composable tools and puts them in a coherent
+working environment, an idea shared with Plan 9 and Acme. Extensibility
+belongs at the center, as it does in Emacs, but the live shell remains the
+place you work.
 
-The next workflow to prove: start a named task in a worktree, let a tool
-request attention with a specific reason, inspect the exact diff and check
-results, then return to the same pane. Today the pieces are separate; the
-goal is to keep them together without getting in the way of the terminal.
+The next milestone is making the [plugin protocol](docs/git-plugin.md#public-plugin-contract)
+simple enough for someone outside False Systems to build an instrument in an
+afternoon. A test report, database query, build graph, or trace should be able
+to come from an independent executable and open in a native view. Bundled Git
+is one working example; those other instruments are possibilities, not
+requirements for using Kajo.
 
 ## Architecture
 
@@ -214,4 +226,4 @@ Kajo is under active development. The workflows above are implemented;
 [the founding directive](FOUNDING.md) records the longer design, including
 ideas that do not ship today. Kajo is available under the [MIT licence](LICENSE).
 
-A **False Systems** project.
+**Computing as a craft.** A **False Systems** project.

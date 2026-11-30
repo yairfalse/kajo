@@ -348,7 +348,7 @@ fn review(root: &Path) -> Result<View> {
         title: "Git: Review Worktree".into(),
         text: format!(
             "{}\nBranch: {} · HEAD: {}{state_label}\nSubmodule changes are excluded.{}",
-            root.display(),
+            display_path(&root.to_string_lossy()),
             state.branch,
             state.head,
             if state.clipped {
@@ -543,6 +543,20 @@ fn commit(root: &Path, hash: &str) -> Result<View> {
 
 fn history(root: &Path) -> Result<View> {
     let head = git(root, &["rev-parse", "--verify", "--quiet", "HEAD"], 1024)?;
+    let has_head = head.status.success();
+    if !has_head && (head.status.code() != Some(1) || !head.stderr.is_empty()) {
+        return Err(git_error(&head));
+    }
+    let branch = git(root, &["symbolic-ref", "--quiet", "--short", "HEAD"], 4096)?;
+    let branch = if branch.status.code() == Some(1) && branch.stderr.is_empty() {
+        "Detached HEAD".into()
+    } else {
+        let name = complete(branch)?;
+        format!(
+            "Branch: {}",
+            String::from_utf8_lossy(&name).trim_end_matches('\n')
+        )
+    };
     let mut args = vec![
         "log",
         "--graph",
@@ -551,17 +565,26 @@ fn history(root: &Path) -> Result<View> {
         "--no-show-signature",
         "--no-notes",
         "--decorate=short",
-        "--all",
         "--format=format:%x1e%H%x00%P%x00%D%x00%s",
         "-n",
     ];
     let limit = (HISTORY_LIMIT + 1).to_string();
     args.push(&limit);
-    if head.status.success() {
-        args.push("HEAD");
-    }
-    args.push("--");
-    let bytes = complete(git(root, &args, 768 * 1024)?)?;
+    args.extend(["HEAD", "--"]);
+    const OUTPUT_LIMIT: usize = 768 * 1024;
+    let mut draw_lanes = has_head;
+    let bytes = if has_head {
+        let output = git(root, &args, OUTPUT_LIMIT)?;
+        if output.truncated {
+            args.remove(1); // Retry without --graph; never parse a partial record.
+            draw_lanes = false;
+            complete(git(root, &args, OUTPUT_LIMIT)?)?
+        } else {
+            complete(output)?
+        }
+    } else {
+        Vec::new()
+    };
     let mut parents_by_row = Vec::new();
     let mut rows: Vec<Row> = Vec::new();
     let mut limited = false;
@@ -573,8 +596,12 @@ fn history(root: &Path) -> Result<View> {
             if !line.iter().copied().all(graph_byte) {
                 return Err(Error::new("Unexpected output in the Git graph."));
             }
-            if let Some(row) = rows.last_mut() {
-                row.lanes.push(lane_line(line)?);
+            if let Some(row) = rows.last_mut().filter(|_| draw_lanes) {
+                if row.lanes.len() == 128 || line.trim_ascii_end().len() > 160 {
+                    draw_lanes = false;
+                } else {
+                    row.lanes.push(lane_line(line));
+                }
             }
             continue;
         };
@@ -583,9 +610,10 @@ fn history(root: &Path) -> Result<View> {
             break;
         }
         let graph = &line[..marker];
-        if !graph.contains(&b'*') || !graph.iter().copied().all(graph_byte) {
+        if !graph.is_empty() && (!graph.contains(&b'*') || !graph.iter().copied().all(graph_byte)) {
             return Err(Error::new("Invalid Git graph lane."));
         }
+        draw_lanes &= graph.trim_ascii_end().len() <= 160;
         let fields: Vec<_> = line[marker + 1..].splitn(4, |byte| *byte == 0).collect();
         let [id, parents, refs, subject]: [&[u8]; 4] = fields
             .try_into()
@@ -608,14 +636,19 @@ fn history(root: &Path) -> Result<View> {
             .join(" ");
         rows.push(Row {
             group: "Commits".into(),
-            label: format!(
-                "{}  {}",
-                &id[..12],
-                subject.chars().take(240).collect::<String>()
-            ),
-            lanes: vec![lane_line(graph)?],
+            label: if subject.is_empty() {
+                "(No commit message)".into()
+            } else {
+                subject.chars().take(240).collect()
+            },
+            lanes: if draw_lanes {
+                vec![lane_line(graph)]
+            } else {
+                vec![]
+            },
             detail: format!(
-                "{}{}{}",
+                "{} · {}{}{}",
+                &id[..12],
                 refs.chars().take(800).collect::<String>(),
                 if refs.is_empty() { "" } else { " · " },
                 if parents.is_empty() {
@@ -630,20 +663,35 @@ fn history(root: &Path) -> Result<View> {
     }
     let visible: std::collections::HashSet<_> = parents_by_row.iter().map(|(id, _)| *id).collect();
     for (row, (_, parents)) in rows.iter_mut().zip(&parents_by_row) {
+        if !draw_lanes {
+            row.lanes.clear();
+        }
         if parents.iter().any(|parent| !visible.contains(parent)) {
             row.detail.push_str(" · parent outside view");
         }
     }
     let note = if rows.is_empty() {
-        "No reachable commits."
+        "No commits on this branch yet.".into()
     } else if limited {
-        "Showing the newest 80 reachable commits; older parents may be outside this view."
+        format!("First {HISTORY_LIMIT} commits from HEAD. Older parents may be outside this view.")
     } else {
-        "Select a commit to see its full ID and patch."
+        format!(
+            "{} {}",
+            rows.len(),
+            if rows.len() == 1 { "commit" } else { "commits" }
+        )
+    };
+    let graph_note = if has_head && !draw_lanes {
+        "\nGraph too complex to draw here. Commit details are still available."
+    } else {
+        ""
     };
     Ok(View {
         title: "Git: History".into(),
-        text: format!("{}\n{note}", root.display()),
+        text: format!(
+            "{}\n{branch}\n{note}{graph_note}",
+            display_path(&root.to_string_lossy())
+        ),
         rows,
     })
 }
@@ -652,13 +700,13 @@ fn graph_byte(byte: u8) -> bool {
     b" *|/\\-_.".contains(&byte)
 }
 
-fn lane_line(bytes: &[u8]) -> Result<String> {
-    if bytes.len() > 160 {
-        return Err(Error::new(
-            "Git graph is too wide. Use git log --graph in the terminal for this history.",
-        ));
-    }
-    String::from_utf8(bytes.to_vec()).map_err(|_| Error::new("Invalid graph lane."))
+fn lane_line(bytes: &[u8]) -> String {
+    bytes
+        .trim_ascii_end()
+        .iter()
+        .copied()
+        .map(char::from)
+        .collect()
 }
 
 fn oid(value: &str) -> bool {

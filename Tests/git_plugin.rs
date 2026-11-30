@@ -110,6 +110,53 @@ fn unborn_worktree_stages_one_nested_file_and_rejects_filters() {
 }
 
 #[test]
+fn history_starts_at_the_linked_worktrees_own_head() {
+    let repo = Repository::new();
+    repo.git(&["commit", "--allow-empty", "-qm", "common ancestor"]);
+    let linked_path = repo.0.join("linked checkout");
+    repo.git(&[
+        "worktree",
+        "add",
+        "-qb",
+        "linked",
+        linked_path.to_str().unwrap(),
+    ]);
+    let linked = Repository(linked_path);
+    linked.git(&["commit", "--allow-empty", "-qm", "linked tip"]);
+    let head = linked.git(&["rev-parse", "HEAD"]);
+    repo.git(&["commit", "--allow-empty", "-qm", "unrelated main tip"]);
+
+    let history = linked.run("history", Value::Null);
+    let rows = history["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{history}");
+    assert_eq!(rows[0]["actions"][0]["input"], head.trim());
+    assert!(history["text"].as_str().unwrap().contains("Branch: linked"));
+}
+
+#[test]
+fn history_keeps_commit_actions_when_git_lanes_exceed_the_wire_limit() {
+    let repo = Repository::new();
+    let tree = repo.git(&["mktree"]);
+    let tree = tree.trim();
+    let parents: Vec<_> = (0..85)
+        .map(|i| repo.git(&["commit-tree", tree, "-m", &format!("Parent {i}")]))
+        .collect();
+    let mut args = vec!["commit-tree", tree, "-m", "Wide merge"];
+    for parent in &parents {
+        args.extend(["-p", parent.trim()]);
+    }
+    let head = repo.git(&args);
+    repo.git(&["update-ref", "HEAD", head.trim()]);
+
+    let history = repo.run("history", Value::Null);
+    let rows = history["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 80);
+    assert_eq!(rows[0]["actions"][0]["input"], head.trim());
+    assert!(rows.iter().all(|row| row.get("lanes").is_none()));
+    assert!(history["text"].as_str().unwrap().contains("too complex"));
+}
+
+#[test]
 fn history_uses_real_merge_connectors_and_detached_commit_ids() {
     let repo = Repository::new();
     repo.git(&["commit", "--allow-empty", "-qm", "root"]);

@@ -17,9 +17,13 @@ the existing explicitly invoked file preview; don't read its contents just to
 populate the list. Escape returns focus to the originating terminal when it
 still exists.
 
-**Git: History** uses the same checkout and opens a bounded graph with branch
-labels. Select a commit or invoke **Git: Inspect Commit** on a hash selected in
-the terminal to open the same commit detail view. Show the full ID and parents;
+**Git: History** (also **Git Graph**) uses the focused local shell's current
+worktree and draws the history reachable from that worktree's HEAD. If the
+shell's process directory is unavailable, use its registered worktree; if
+there is no worktree, ask the operator to choose a folder. Do not use a
+different checkout selected in Workshop or a directory printed by terminal
+output. Select a commit or invoke **Git: Inspect Commit** on a hash selected
+in the terminal to open the same commit detail view. Show the full ID and parents;
 label which parent a merge diff is against. A later command can bring verified
 Toimija sessions alongside the worktree or ask Sykli about the **exact** commit.
 Git does not infer who owns a change, whether a check passed, or whether an
@@ -206,9 +210,10 @@ format, report it as unsupported rather than acting on a different path.
 
 Resolve a selected hash to a unique full object ID in the chosen checkout and
 verify it's a commit. Handle detached and unborn HEAD explicitly. For history,
-start with a bounded current-branch window plus visible ref labels and edges
-from commit parent IDs. Add a bounded all-local-refs view once branch history
-works; keep edges to off-screen parents distinguishable from root commits.
+start with a bounded window from HEAD, with visible ref labels and Git's
+parent edges. Keep off-screen parents distinguishable from roots. If Git's
+topology exceeds the graph limits, show an explicit notice and keep the commit
+list and its actions available.
 Load diffs separately, with an explicit size cap. A status refresh is a snapshot,
 not a lock on the checkout; concurrent shell or agent edits are normal. Refresh
 explicitly in the first release, rather than watching every checkout in the
@@ -227,7 +232,7 @@ background.
    plugin-specific path to either desktop. Have a hanging provider time out while
    the operator continues typing and switching tabs.
 3. **Make history worth opening.** The native list shows Git's graph lanes for
-   up to 80 commits reachable from local refs or HEAD. It uses the same commit
+   up to 80 commits reachable from the selected checkout's HEAD. It uses the same commit
    details for a graph row and a selected terminal hash. Parents outside the
    window are labeled. There is no remote fetch or commit pagination yet.
 4. **Add explicit writes only after review feels right.** Start with Stage File

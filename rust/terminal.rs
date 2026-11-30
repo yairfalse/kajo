@@ -65,6 +65,7 @@ struct Pane {
     title: glib::WeakRef<gtk::Label>,
     close: glib::WeakRef<gtk::Button>,
     token: String,
+    child_pid: Rc<Cell<Option<i32>>>,
 }
 
 fn active_in(panes: &Panes, page: &gtk::Widget) -> Option<(vte::Terminal, Option<gtk::Label>)> {
@@ -98,6 +99,20 @@ fn update_tabs(notebook: &gtk::Notebook, heading: &gtk::Label) {
     if notebook.n_pages() == 0 {
         heading.set_text("");
     }
+}
+
+fn tab_name(notebook: &gtk::Notebook, page: &gtk::Widget) -> Option<gtk::Label> {
+    notebook.tab_label(page)?.first_child().and_downcast()
+}
+
+fn set_heading(notebook: &gtk::Notebook, page: &gtk::Widget, heading: &gtk::Label, title: &str) {
+    let custom = tab_name(notebook, page).map(|label| label.text());
+    heading.set_text(
+        custom
+            .as_deref()
+            .filter(|name| !name.is_empty())
+            .unwrap_or(title),
+    );
 }
 
 #[derive(Default)]
@@ -136,7 +151,7 @@ impl Deck {
                 return;
             };
             if let (Some(header), Some(label)) = (header.upgrade(), label) {
-                header.set_text(&label.text());
+                set_heading(notebook, page, &header, &label.text());
             }
             let notebook = notebook.downgrade();
             let page = page.downgrade();
@@ -287,6 +302,7 @@ impl Deck {
         let token = title_prefix.map(|_| issue_attention_token()).transpose()?;
         let pane_token = issue_attention_token()?;
         let launcher = Rc::new(Cell::new(None));
+        let child_pid = Rc::new(Cell::new(None));
         if let Some(token) = &token {
             self.attention.borrow_mut().tabs.push(AttentionTab {
                 widget: terminal.downgrade(),
@@ -326,6 +342,7 @@ impl Deck {
             title: label.downgrade(),
             close: close.downgrade(),
             token: pane_token.clone(),
+            child_pid: child_pid.clone(),
         });
         let index = if let Some(index) = self.widget.page_num(&split_page) {
             if let Some(tabs) = self
@@ -333,28 +350,43 @@ impl Deck {
                 .tab_label(&split_page)
                 .and_downcast::<gtk::Box>()
             {
+                if let Some(name) = tab_name(&self.widget, split_page.upcast_ref()) {
+                    bind_tab_title(&name, &label);
+                }
                 tabs.append(&tab);
             }
             index
         } else {
-            let tabs = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            let tabs = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            let name = gtk::Label::new(None);
+            name.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            name.set_max_width_chars(35);
+            name.set_visible(false);
+            bind_tab_title(&name, &label);
+            tabs.append(&name);
             tabs.append(&tab);
             self.widget.append_page(&split_page, Some(&tabs))
         };
         terminal.connect_has_focus_notify({
-            let (panes, heading, on_focus, label) = (
+            let (panes, heading, on_focus, label, notebook) = (
                 self.panes.clone(),
                 self.heading.downgrade(),
                 self.on_focus.clone(),
                 label.downgrade(),
+                self.widget.downgrade(),
             );
             move |terminal| {
                 if !terminal.has_focus() {
                     return;
                 }
                 remember(&panes, terminal);
-                if let (Some(heading), Some(label)) = (heading.upgrade(), label.upgrade()) {
-                    heading.set_text(&label.text());
+                if let (Some(heading), Some(label), Some(notebook), Some(page)) = (
+                    heading.upgrade(),
+                    label.upgrade(),
+                    notebook.upgrade(),
+                    terminal.parent(),
+                ) {
+                    set_heading(&notebook, &page, &heading, &label.text());
                 }
                 if let Some(callback) = on_focus.borrow().as_ref() {
                     callback(terminal);
@@ -363,7 +395,7 @@ impl Deck {
         });
         update_tabs(&self.widget, &self.heading);
         self.widget.set_current_page(Some(index));
-        self.heading.set_text(&title);
+        set_heading(&self.widget, split_page.upcast_ref(), &self.heading, &title);
         gtk::prelude::GtkWindowExt::set_focus(window, Some(&terminal));
         terminal.grab_focus();
         let in_progress = Rc::new(std::cell::Cell::new(true));
@@ -378,12 +410,10 @@ impl Deck {
                 if let (Some(notebook), Some(terminal), Some(heading)) =
                     (notebook.upgrade(), terminal.upgrade(), heading.upgrade())
                 {
-                    if notebook
-                        .nth_page(notebook.current_page())
-                        .and_then(|page| active_in(&panes, &page))
-                        .is_some_and(|(active, _)| active == terminal)
-                    {
-                        heading.set_text(&label.text());
+                    if let Some(page) = notebook.nth_page(notebook.current_page()) {
+                        if active_in(&panes, &page).is_some_and(|(active, _)| active == terminal) {
+                            set_heading(&notebook, &page, &heading, &label.text());
+                        }
                     }
                 }
             }
@@ -415,10 +445,12 @@ impl Deck {
         terminal.connect_child_exited({
             let in_progress = in_progress.clone();
             let launcher = launcher.clone();
+            let child_pid = child_pid.clone();
             let label = label.downgrade();
             move |terminal, _| {
                 in_progress.set(false);
                 launcher.set(None);
+                child_pid.set(None);
                 terminal.set_input_enabled(false);
                 if let Some(label) = label.upgrade() {
                     label.set_text(&format!("{} (ended)", label.text()));
@@ -497,14 +529,13 @@ impl Deck {
                             }
                             if let Some(heading) = heading.upgrade() {
                                 update_tabs(&notebook, &heading);
-                                if let Some((active, title)) = notebook
-                                    .nth_page(notebook.current_page())
-                                    .and_then(|page| active_in(&panes, &page))
-                                {
-                                    if let Some(title) = title {
-                                        heading.set_text(&title.text());
+                                if let Some(page) = notebook.nth_page(notebook.current_page()) {
+                                    if let Some((active, title)) = active_in(&panes, &page) {
+                                        if let Some(title) = title {
+                                            set_heading(&notebook, &page, &heading, &title.text());
+                                        }
+                                        active.grab_focus();
                                     }
-                                    active.grab_focus();
                                 }
                             }
                         }
@@ -539,8 +570,11 @@ impl Deck {
             None::<&gio::Cancellable>,
             move |result| {
                 if let Ok(pid) = result.as_ref() {
-                    if token.is_some() && in_progress.get() {
-                        launcher.set(launched_at.map(|time| (pid.0, time)));
+                    if in_progress.get() {
+                        child_pid.set(Some(pid.0));
+                        if token.is_some() {
+                            launcher.set(launched_at.map(|time| (pid.0, time)));
+                        }
                     }
                 }
                 if let Err(error) = result {
@@ -573,6 +607,61 @@ impl Deck {
             return Some(terminal);
         }
         active_in(&self.panes, &page).map(|(terminal, _)| terminal)
+    }
+
+    pub fn rename_tab(&self, window: &gtk::ApplicationWindow) {
+        let Some(page) = self.widget.nth_page(self.widget.current_page()) else {
+            return;
+        };
+        let Some(name) = tab_name(&self.widget, &page) else {
+            return;
+        };
+        let dialog = gtk::Dialog::builder()
+            .transient_for(window)
+            .modal(true)
+            .title("Rename Tab")
+            .default_width(330)
+            .build();
+        dialog.add_button("Cancel", gtk::ResponseType::Cancel);
+        dialog.add_button("Save", gtk::ResponseType::Accept);
+        dialog.set_default_response(gtk::ResponseType::Accept);
+        let field = gtk::Entry::builder()
+            .text(name.text())
+            .placeholder_text("Automatic title")
+            .max_length(80)
+            .activates_default(true)
+            .build();
+        field.update_property(&[gtk::accessible::Property::Label("Tab name")]);
+        let content = dialog.content_area();
+        content.set_spacing(8);
+        content.set_margin_start(16);
+        content.set_margin_end(16);
+        content.set_margin_top(12);
+        content.set_margin_bottom(12);
+        content.append(&field);
+        let hint = gtk::Label::new(Some("Leave the name blank to use the shell title."));
+        hint.set_xalign(0.0);
+        hint.set_wrap(true);
+        hint.add_css_class("dim-label");
+        content.append(&hint);
+        let deck = self.clone();
+        gtk::prelude::GtkWindowExt::set_focus(&dialog, Some(&field));
+        glib::spawn_future_local(async move {
+            let response = dialog.run_future().await;
+            if response == gtk::ResponseType::Accept && deck.widget.page_num(&page).is_some() {
+                let text = program_title(&field.text());
+                name.set_text(&text);
+                name.set_tooltip_text((!text.is_empty()).then_some(text.as_str()));
+                name.set_visible(!text.is_empty());
+                if deck.widget.nth_page(deck.widget.current_page()).as_ref() == Some(&page) {
+                    if let Some((_, Some(title))) = active_in(&deck.panes, &page) {
+                        set_heading(&deck.widget, &page, &deck.heading, &title.text());
+                    }
+                }
+            }
+            dialog.close();
+            glib::idle_add_local_once(move || deck.focus());
+        });
     }
 
     pub fn on_pane_focus(&self, callback: impl Fn(&vte::Terminal) + 'static) {
@@ -786,6 +875,18 @@ impl Deck {
         Ok((terminal, worktree))
     }
 
+    pub fn child_directory(&self, terminal: &vte::Terminal) -> Option<std::path::PathBuf> {
+        let pid = self.panes.borrow().iter().find_map(|pane| {
+            (pane.terminal.upgrade().as_ref() == Some(terminal))
+                .then(|| pane.child_pid.get())
+                .flatten()
+        })?;
+        // Use the local PTY child, not an OSC directory supplied by terminal output.
+        std::fs::read_link(format!("/proc/{pid}/cwd"))
+            .ok()
+            .filter(|path| path.is_absolute())
+    }
+
     pub fn selected_commit(&self) -> Result<SelectedCommit> {
         let (terminal, worktree) = self.active_worktree()?;
         let selection = terminal
@@ -801,6 +902,13 @@ impl Deck {
             hash: hash.into(),
         })
     }
+}
+
+fn bind_tab_title(name: &gtk::Label, automatic: &gtk::Label) {
+    name.bind_property("visible", automatic, "visible")
+        .invert_boolean()
+        .sync_create()
+        .build();
 }
 
 fn login_shell() -> Result<String> {

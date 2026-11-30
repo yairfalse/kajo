@@ -1034,6 +1034,18 @@ mod linux {
                 move || deck.cycle(forward),
             ));
         }
+        entries.push(palette::Entry::new(
+            "Rename Tab",
+            "Name the active tab; leave it blank to use the shell title",
+            {
+                let (window, deck) = (window.downgrade(), deck.clone());
+                move || {
+                    if let Some(window) = window.upgrade() {
+                        deck.rename_tab(&window);
+                    }
+                }
+            },
+        ));
         for (name, title, shortcut, direction) in [
             (
                 "find-terminal",
@@ -1881,12 +1893,20 @@ mod linux {
         } else {
             serde_json::Value::Null
         };
+        let history = provider.id == "kajo.git" && command.id == "history";
+        let directory = if history {
+            origin
+                .as_ref()
+                .and_then(|terminal| deck.child_directory(terminal))
+        } else {
+            None
+        };
         let path = deck
             .active_worktree()
             .ok()
             .map(|(_, worktree)| PathBuf::from(worktree))
             .or_else(|| {
-                if command.context.needs_selection() {
+                if history || command.context.needs_selection() {
                     return None;
                 }
                 repo.active_id()
@@ -1894,16 +1914,35 @@ mod linux {
             });
         let origin = origin.map(|terminal| terminal.downgrade());
         glib::spawn_future_local(async move {
-            let worktree = if command.context.needs_worktree() {
-                let path = if let Some(path) = path {
+            let still_active =
+                || deck.active() == origin.as_ref().and_then(|origin| origin.upgrade());
+            let live_root = if let Some(directory) = directory.as_ref() {
+                let directory = directory.clone();
+                let result = gio::spawn_blocking(move || resolve_worktree(&directory)).await;
+                if !still_active() {
+                    return;
+                }
+                match result {
+                    Ok(result) => result.ok(),
+                    Err(_) => {
+                        status.set_text("Could not resolve the active shell directory.");
+                        return;
+                    }
+                }
+            } else {
+                None
+            };
+            let worktree = if live_root.is_some() || !command.context.needs_worktree() {
+                live_root
+            } else {
+                let Some(path) = (if let Some(path) = path.filter(|_| directory.is_none()) {
                     Some(path)
                 } else if command.context.needs_selection() {
                     status.set_text("Open a terminal in the commit’s Git worktree first.");
                     None
                 } else {
                     choose_path(&window, true).await
-                };
-                let Some(path) = path else {
+                }) else {
                     deck.focus();
                     return;
                 };
@@ -1920,9 +1959,10 @@ mod linux {
                         return;
                     }
                 }
-            } else {
-                None
             };
+            if history && !still_active() {
+                return;
+            }
             plugin_ui::open(&window, provider, command, worktree, input, {
                 let window = window.downgrade();
                 move || {

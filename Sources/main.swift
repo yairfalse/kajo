@@ -133,6 +133,28 @@ final class Workshop: ObservableObject {
         catch { status = error.localizedDescription }
     }
 
+    func renameTab(_ session: TerminalSession) {
+        guard let window = terminals.active?.terminal.window, window.attachedSheet == nil else { return }
+        let alert = NSAlert()
+        alert.messageText = "Rename Tab"
+        alert.informativeText = "Leave the name blank to use the shell title."
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 280, height: 24))
+        field.stringValue = terminals.customTabName(for: session) ?? ""
+        field.placeholderString = session.displayTitle
+        field.setAccessibilityLabel("Tab name")
+        alert.accessoryView = field
+        alert.addButton(withTitle: "Save")
+        alert.addButton(withTitle: "Cancel")
+        alert.window.initialFirstResponder = field
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard let self else { return }
+            if response == .alertFirstButtonReturn {
+                self.terminals.setTabName(field.stringValue, for: session)
+            }
+            self.terminals.focus()
+        }
+    }
+
     func closeTerminal(_ session: TerminalSession) {
         if !session.finished {
             let alert = NSAlert()
@@ -493,9 +515,13 @@ extension JSONNode {
 
 struct TerminalTab: View {
     @ObservedObject var session: TerminalSession
+    let customName: String?
     let selected: Bool
     let activate: () -> Void
     let close: () -> Void
+    let rename: () -> Void
+
+    private var title: String { customName ?? session.displayTitle }
 
     var body: some View {
         HStack(spacing: 0) {
@@ -505,12 +531,12 @@ struct TerminalTab: View {
                         Circle().fill(Color(nsColor: InstrumentStyle.attention)).frame(width: 6, height: 6)
                             .accessibilityHidden(true)
                     }
-                    Text("\(session.displayTitle)\(session.finished ? " (ended)" : "")")
+                    Text("\(title)\(session.finished ? " (ended)" : "")")
                         .fontWeight(selected ? .semibold : .regular).lineLimit(1)
                 }.padding(.leading, 10).padding(.trailing, 5).frame(height: 28)
                     .contentShape(Rectangle())
             }
-            .help(session.worktree.map { "\(session.displayTitle)\n\($0)" } ?? session.displayTitle)
+            .help(session.worktree.map { "\(title)\n\($0)" } ?? title)
             .accessibilityAddTraits(selected ? .isSelected : [])
             .accessibilityValue(session.pending == nil ? "" : "Needs attention")
             Button(action: close) {
@@ -523,12 +549,14 @@ struct TerminalTab: View {
             .background(selected ? Color(nsColor: InstrumentStyle.rail) : .clear,
                         in: RoundedRectangle(cornerRadius: 6))
             .frame(maxWidth: 260)
+            .contextMenu { Button("Rename Tab…", action: rename) }
     }
 }
 
 private struct SingleTerminalTitle: View {
     @ObservedObject var session: TerminalSession
-    var body: some View { Text(session.displayTitle) }
+    let customName: String?
+    var body: some View { Text(customName ?? session.displayTitle) }
 }
 
 private struct TitlebarDragRegion: NSViewRepresentable {
@@ -568,6 +596,8 @@ struct KajoView: View {
     var commands: [KajoCommand] {
         let builtins: [KajoCommand] = [
             .init(title: "New Shell", detail: "Open another terminal · ⌘T", action: model.terminal),
+            .init(title: "Rename Tab", detail: "Name the active tab; leave it blank to use the shell title",
+                  action: { if let active = deck.active { model.renameTab(active) } }),
             .init(title: "Split Terminal", detail: "Open a second shell in this tab", action: { model.splitTerminal() }),
             .init(title: "Focus Other Pane", detail: "Switch terminals within this tab", action: deck.focusOtherPane),
             .init(title: "Widen Pane", detail: "Move the terminal divider", action: { deck.resizePane(48) }),
@@ -591,9 +621,9 @@ struct KajoView: View {
             .init(title: "Vessa · Token Usage", detail: "Local recorded usage by UTC day", action: { model.tool("vessa") }),
             .init(title: "Sykli · Proof Status", detail: "Read local proof and review status", action: { model.tool("sykli") }),
         ]
-        return model.customize(builtins) + model.pluginCommands + deck.sessions.map { session in
-            .init(title: "Switch to \(session.title)", detail: session.worktree ?? "Home shell", identity: session.id.uuidString,
-                  action: { deck.activate(session); deck.focus() })
+        return model.customize(builtins) + model.pluginCommands + deck.tabs.map { session in
+            .init(title: "Switch to \(deck.customTabName(for: session) ?? session.title)", detail: session.worktree ?? "Home shell", identity: session.id.uuidString,
+                  action: { deck.activate(deck.preferredPane(in: session)); deck.focus() })
         }
     }
 
@@ -685,10 +715,11 @@ struct KajoView: View {
                 ZStack(alignment: .leading) {
                     TitlebarDragRegion()
                     if let active = deck.active {
-                        SingleTerminalTitle(session: active)
+                        SingleTerminalTitle(session: active, customName: deck.customTabName(for: active))
                             .lineLimit(1).font(.system(size: 12, weight: .medium))
                             .foregroundStyle(Color(nsColor: InstrumentStyle.detail))
-                            .padding(.trailing, 10).allowsHitTesting(false)
+                            .padding(.trailing, 10)
+                            .contextMenu { Button("Rename Tab…") { model.renameTab(active) } }
                     }
                 }
             }
@@ -708,9 +739,11 @@ struct KajoView: View {
                 ScrollView(.horizontal) {
                     HStack(spacing: 4) {
                         ForEach(deck.tabs) { session in
-                            TerminalTab(session: session, selected: deck.active.map { deck.tabID(for: $0) } == session.id,
+                            TerminalTab(session: session, customName: deck.customTabName(for: session),
+                                        selected: deck.active.map { deck.tabID(for: $0) } == session.id,
                                         activate: { deck.activate(deck.preferredPane(in: session)); deck.focus() },
-                                        close: { model.closeTerminal(deck.preferredPane(in: session)) })
+                                        close: { model.closeTerminal(deck.preferredPane(in: session)) },
+                                        rename: { model.renameTab(session) })
                                 .id(session.id)
                         }
                     }
@@ -812,6 +845,9 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc func newShell() {
         if probe { try? model.terminals.openShell(probe: true) }
         else { model.terminal() }
+    }
+    @objc func renameTab() {
+        if let active = model.terminals.active { model.renameTab(active) }
     }
     @objc func closeTab() {
         if let active = model.terminals.active { model.closeTerminal(active) }
@@ -1061,10 +1097,39 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 exit(1)
             }
             print("PASS Kajo.app: keyboard split, resize, switch and close preserve separate PTYs and the original shell.")
+            @MainActor func renameThroughSheet(_ name: String) async -> Bool {
+                func control<T: NSView>(in view: NSView, matching: (T) -> Bool) -> T? {
+                    if let match = view as? T, matching(match) { return match }
+                    for child in view.subviews {
+                        if let match = control(in: child, matching: matching) { return match }
+                    }
+                    return nil
+                }
+                renameTab()
+                guard await waitFor({ window.attachedSheet != nil }),
+                      let content = window.attachedSheet?.contentView,
+                      let field = control(in: content, matching: { (field: NSTextField) in field.isEditable }),
+                      let save = control(in: content, matching: { (button: NSButton) in button.title == "Save" }) else {
+                    return false
+                }
+                field.stringValue = name
+                // End text editing before clicking so the field editor cannot restore its old value.
+                field.currentEditor()?.string = name
+                save.performClick(nil)
+                return await waitFor({ window.attachedSheet == nil && window.firstResponder === deck.active?.terminal })
+            }
+            guard await renameThroughSheet("Release notes"),
+                  deck.customTabName(for: session) == "Release notes" else {
+                fputs("FAIL: Rename Tab did not save the custom tab name.\n", stderr)
+                deck.stopAll()
+                exit(1)
+            }
             try? deck.openShell(probe: true)
             guard let last = deck.active, last !== session,
+                  deck.customTabName(for: last) == nil,
                   await waitFor({ last.hasOutput }), pressCommand("1", code: 18),
                   pressCommand("d", code: 2), let surviving = deck.active, surviving !== session,
+                  deck.customTabName(for: surviving) == "Release notes",
                   await waitFor({ surviving.hasOutput }) else {
                 fputs("FAIL: Could not prepare the first-pane close probe.\n", stderr)
                 deck.stopAll()
@@ -1076,12 +1141,23 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard await waitFor({ session.finished }), pressCommand("w", code: 13),
                   await waitFor({ window.firstResponder === surviving.terminal }),
                   deck.tabs.first === surviving, deck.tabs.last === last,
+                  deck.customTabName(for: surviving) == "Release notes",
                   survivingPID > 0, surviving.terminal.process.shellPid == survivingPID else {
                 fputs("FAIL: Closing the first pane did not preserve the sibling's tab order and live PTY.\n", stderr)
                 deck.stopAll()
                 exit(1)
             }
             print("PASS Kajo.app: closing the first pane keeps its sibling in the original tab position.")
+            surviving.terminal.send(txt: "printf '\\033]2;Shell task running\\007'\r")
+            guard await waitFor({ surviving.programTitle == "Shell task running" }),
+                  deck.customTabName(for: surviving) == "Release notes",
+                  await renameThroughSheet(""),
+                  deck.customTabName(for: surviving) == nil else {
+                fputs("FAIL: The custom name did not override and restore the current shell title.\n", stderr)
+                deck.stopAll()
+                exit(1)
+            }
+            print("PASS Kajo.app: tab naming survives split and owner-pane close; clearing restores the shell title.")
             if let root = ProcessInfo.processInfo.environment["KAJO_SESSION_PROBE_ROOT"] {
                 do { try await verifyAgentSessionJump(root, window: window) }
                 catch {
@@ -1113,6 +1189,7 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func verifyGitReviewVisibility(_ root: String, window: NSWindow) async throws {
+        let linked = try Workspace.resolveWorktree(URL(fileURLWithPath: root).appendingPathComponent("history checkout"))
         try model.terminals.openShell(worktree: root, probe: true)
         try model.terminals.openShell(worktree: root, probe: true, split: true)
         guard let origin = model.terminals.active else { throw KajoError("The probe shell did not open.") }
@@ -1131,6 +1208,11 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
                   model.pluginVisible, model.pluginPages.last?.reply.title == "Git: History" else {
                 throw KajoError("Git History did not open: \(model.pluginError ?? "no plugin result").")
             }
+            let page = model.pluginPages.last
+            guard page?.worktree == linked,
+                  page?.reply.rows.first?.label == "Linked worktree tip" else {
+                throw KajoError("Git History opened \(page?.worktree ?? "no checkout") at \(page?.reply.rows.first?.label ?? "no commit"); expected \(linked) at Linked worktree tip.")
+            }
         }
         func postKey(_ key: String, code: UInt16, modifiers: NSEvent.ModifierFlags = []) throws {
             guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers,
@@ -1145,7 +1227,15 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard try await waitFor({ origin.hasOutput && window.firstResponder === origin.terminal }) else {
             throw KajoError("The probe shell did not start and take focus.")
         }
+        origin.terminal.send(txt: "cd 'history checkout' && print -r -- KAJO_${ZSH_NAME}_LINKED_WORKTREE")
+        try postKey("\r", code: 36)
+        guard try await waitFor({
+            String(decoding: origin.terminal.getBufferAsData(), as: UTF8.self).contains("KAJO_zsh_LINKED_WORKTREE")
+        }) else {
+            throw KajoError("The probe shell did not enter the linked checkout.")
+        }
         try await openHistory()
+        print("PASS Kajo.app: Git Graph opened the branch in the focused shell after cd to a linked worktree.")
         guard try await waitFor({ model.pluginSelection != nil && window.firstResponder !== origin.terminal }) else {
             throw KajoError("Git History did not take keyboard focus.")
         }
@@ -1319,6 +1409,7 @@ func runKajo() {
     terminalMenu.submenu = NSMenu(title: "Terminal")
     for (title, action, key) in [
         ("New Shell", #selector(KajoApp.newShell), "t"),
+        ("Rename Tab", #selector(KajoApp.renameTab), ""),
         ("Close Pane", #selector(KajoApp.closeTab), "w"),
         ("Split Terminal", #selector(KajoApp.splitTerminal), "d"),
         ("Commands", #selector(KajoApp.commands), "k"),

@@ -14,65 +14,64 @@ struct PluginPane: View {
     @FocusState private var rowsFocused: Bool
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                if model.pluginPages.count > 1 {
-                    Button("Back", systemImage: "chevron.left", action: model.backPlugin).labelStyle(.iconOnly)
+        let page = model.pluginPages.last
+        VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 12) {
+                    if model.pluginPages.count > 1 {
+                        Button("Back", systemImage: "chevron.left", action: model.backPlugin)
+                            .labelStyle(.iconOnly).help("Back to the previous view")
+                    }
+                    Text(page?.reply.title ?? "Workbench").font(.title3.weight(.semibold))
+                        .lineLimit(1).accessibilityAddTraits(.isHeader)
+                    Spacer(minLength: 0)
+                    if let page, !page.command.confirm {
+                        Button("Refresh", systemImage: "arrow.clockwise", action: model.refreshPlugin)
+                            .labelStyle(.iconOnly).help("Refresh this view").disabled(model.pluginTicket != nil)
+                    }
+                    Button("Back to Terminal", systemImage: "xmark", action: model.closePlugin)
+                        .labelStyle(.iconOnly).help("Back to Terminal (Esc)")
+                }.buttonStyle(.borderless)
+                if let page, page.hasGitSummary {
+                    let lines = page.reply.text.split(separator: "\n", maxSplits: 1).map(String.init)
+                    if let path = lines.first {
+                        Text(path).font(.system(.caption, design: .monospaced))
+                            .lineLimit(1).truncationMode(.middle).help(path)
+                    }
+                    if lines.count == 2 { Text(lines[1]).font(.caption).foregroundStyle(.secondary) }
                 }
-                Text(model.pluginPages.last?.reply.title ?? "Plugin").font(.headline)
-                Spacer()
-                if model.pluginPages.last != nil {
-                    Button("Refresh", systemImage: "arrow.clockwise", action: model.refreshPlugin)
-                        .labelStyle(.iconOnly).disabled(model.pluginTicket != nil)
-                }
-                Button("Back to Terminal", action: model.closePlugin).help("Close the workbench (Esc)")
-            }
-            if let error = model.pluginError { Text(error).foregroundStyle(.red).textSelection(.enabled) }
-            if model.pluginTicket != nil { ProgressView("Working…").controlSize(.small) }
-            if let page = model.pluginPages.last {
+                if let error = model.pluginError { Text(error).foregroundStyle(.red).textSelection(.enabled) }
+                if model.pluginTicket != nil { ProgressView("Working…").controlSize(.small) }
+            }.padding(.horizontal, 16).padding(.vertical, 12).textSelection(.enabled)
+            Divider()
+            if let page {
                 let reply = page.reply
-                ScrollView([.vertical, .horizontal]) {
-                    Text(reply.text).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }.frame(maxHeight: reply.rows.isEmpty ? .infinity : 105)
+                if !page.hasGitSummary && !reply.text.isEmpty {
+                    ScrollView([.vertical, .horizontal]) {
+                        Text(reply.text).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
+                            .padding(12).frame(maxWidth: .infinity, alignment: .leading)
+                    }.frame(maxHeight: reply.rows.isEmpty ? .infinity : 105)
+                }
                 if !reply.rows.isEmpty {
-                    let graphWidth = reply.rows.reduce(0) { width, row in
-                        max(width, row.lanes?.map(\.utf8.count).max() ?? 0)
-                    }
-                    List(selection: $model.pluginSelection) {
-                        ForEach(reply.rows.indices, id: \.self) { index in
-                            let row = reply.rows[index]
-                            HStack(alignment: .top, spacing: 8) {
-                                if graphWidth > 0 {
-                                    PluginGraphLane(lines: row.lanes ?? [], columns: graphWidth)
-                                }
-                                VStack(alignment: .leading, spacing: 2) {
-                                    if graphWidth == 0, (index == 0 || reply.rows[index - 1].group != row.group), !row.group.isEmpty {
-                                        Text(row.group).font(.caption.bold()).foregroundStyle(.secondary)
-                                    }
-                                    Text(row.label).font(.system(.body, design: .monospaced)).lineLimit(graphWidth > 0 ? 1 : nil).help(row.label)
-                                    if !row.detail.isEmpty { Text(row.detail).font(.caption).foregroundStyle(.secondary).lineLimit(graphWidth > 0 ? 1 : nil).help(row.detail) }
-                                }
-                            }.tag(index).listRowInsets(graphWidth > 0 ? EdgeInsets(top: 0, leading: 8, bottom: 0, trailing: 8) : nil)
-                        }
-                    }.focused($rowsFocused).onKeyPress(.return) {
-                        guard let row = selectedRow(reply), let action = row.actions.first, model.pluginTicket == nil else { return .ignored }
-                        model.runPluginAction(action, row: row.label); return .handled
-                    }.onKeyPress(.escape) {
-                        model.closePlugin()
-                        return .handled
-                    }
-                    if let row = selectedRow(reply) {
-                        HStack {
+                    let columns = reply.rows.reduce(0) { max($0, $1.lanes?.map(\.utf8.count).max() ?? 0) }
+                    rows(page, columns: columns)
+                    if let row = selectedRow(reply), !row.actions.isEmpty {
+                        Divider()
+                        HStack(spacing: 8) {
                             ForEach(row.actions.indices, id: \.self) { index in
                                 let action = row.actions[index]
-                                Button(action.label) { model.runPluginAction(action, row: row.label) }
+                                if index == 0 {
+                                    Button(action.label) { model.runPluginAction(action, row: row.label) }
+                                        .buttonStyle(.borderedProminent)
+                                } else {
+                                    Button(action.label) { model.runPluginAction(action, row: row.label) }
+                                }
                             }
-                        }.disabled(model.pluginTicket != nil)
+                        }.padding(.horizontal, 16).padding(.vertical, 9).disabled(model.pluginTicket != nil)
                     }
                 }
             }
-        }.padding(12).frame(minWidth: 350, idealWidth: 510, maxHeight: .infinity, alignment: .topLeading)
+        }.frame(minWidth: 350, idealWidth: 510, maxHeight: .infinity, alignment: .topLeading)
             .onChange(of: model.pluginRevision, initial: true) { _, _ in
                 let rows = model.pluginPages.last?.reply.rows ?? []
                 model.pluginSelection = rows.isEmpty ? nil : 0
@@ -81,43 +80,130 @@ struct PluginPane: View {
             .onExitCommand(perform: model.closePlugin)
     }
 
+    private func rows(_ page: PluginPage, columns: Int) -> some View {
+        let minimum = CGFloat(columns * 7 + 264)
+        return GeometryReader { geometry in
+            if columns > 0 && geometry.size.width < minimum {
+                ScrollView(.horizontal) {
+                    rowList(page, columns: columns).frame(width: minimum, height: geometry.size.height)
+                }
+            } else {
+                rowList(page, columns: columns)
+            }
+        }
+    }
+
+    private func rowList(_ page: PluginPage, columns: Int) -> some View {
+        let reply = page.reply
+        return List(selection: $model.pluginSelection) {
+            ForEach(reply.rows.indices, id: \.self) { index in
+                let row = reply.rows[index]
+                HStack(alignment: .top, spacing: 12) {
+                    if columns > 0 {
+                        PluginGraphLane(lines: row.lanes ?? [], columns: columns,
+                                        previous: index > 0 ? reply.rows[index - 1].lanes?.last : nil,
+                                        next: index + 1 < reply.rows.count ? reply.rows[index + 1].lanes?.first : nil)
+                    }
+                    VStack(alignment: .leading, spacing: 3) {
+                        if columns == 0, (index == 0 || reply.rows[index - 1].group != row.group), !row.group.isEmpty {
+                            Text(row.group).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                                .accessibilityAddTraits(.isHeader).padding(.bottom, 3)
+                        }
+                        Text(row.label).font(.system(.body, design: page.isGitHistory ? .default : .monospaced)
+                            .weight(page.isGitHistory ? .medium : .regular))
+                            .lineLimit(columns > 0 ? 1 : page.hasGitSummary ? 2 : nil).help(row.label)
+                        if !row.detail.isEmpty {
+                            Text(row.detail).font(.caption).foregroundStyle(.secondary)
+                                .lineLimit(columns > 0 || page.hasGitSummary ? 1 : nil).help(row.detail)
+                        }
+                    }.frame(height: columns > 0 ? 44 : nil, alignment: .center)
+                        .padding(.vertical, columns > 0 ? 0 : 7)
+                    Spacer(minLength: 0)
+                }
+                .tag(index)
+                .listRowInsets(EdgeInsets(top: 0, leading: 10, bottom: 0, trailing: 12))
+            }
+        }
+        .listStyle(.plain)
+        .focused($rowsFocused).onKeyPress(.return) {
+            guard let row = selectedRow(reply), let action = row.actions.first, model.pluginTicket == nil else { return .ignored }
+            model.runPluginAction(action, row: row.label)
+            return .handled
+        }.onKeyPress(.escape) {
+            model.closePlugin()
+            return .handled
+        }
+    }
+
     private func selectedRow(_ reply: PluginReply) -> PluginReply.Row? {
         guard let selected = model.pluginSelection, reply.rows.indices.contains(selected) else { return nil }
         return reply.rows[selected]
     }
 }
 
+private extension PluginPage {
+    var isGitHistory: Bool { provider.id == "kajo.git" && command.id == "history" }
+    var hasGitSummary: Bool { isGitHistory || (provider.id == "kajo.git" && command.id == "review") }
+}
+
 private struct PluginGraphLane: View {
     let lines: [String]
     let columns: Int
-    private let colors: [Color] = [.cyan, .orange, .mint, .purple, .pink, .blue]
+    let previous: String?
+    let next: String?
 
     var body: some View {
-        Canvas { context, size in
+        Canvas { context, _ in
             let width: CGFloat = 7
-            let height = size.height / CGFloat(max(1, lines.count))
             for (row, line) in lines.enumerated() {
-                let top = CGFloat(row) * height
-                for (column, glyph) in line.utf8.enumerated() where glyph != 32 {
-                    let x = CGFloat(column) * width + 5
-                    let tint = colors[(column / 2) % colors.count]
+                let height: CGFloat = row == 0 ? 44 : 15
+                let top: CGFloat = row == 0 ? 0 : 44 + CGFloat(row - 1) * 15
+                let before = row == 0 ? previous : lines[row - 1]
+                let after = row + 1 < lines.count ? lines[row + 1] : next
+                let bytes = Array(line.utf8)
+                for (column, glyph) in bytes.enumerated() where glyph != 32 {
+                    let x = CGFloat(column) * width + 8
                     let middle = top + height / 2
                     var path = Path()
                     switch glyph {
-                    case 42, 124: path.move(to: CGPoint(x: x, y: top)); path.addLine(to: CGPoint(x: x, y: top + height))
+                    case 42:
+                        path.move(to: CGPoint(x: x, y: connects(before, column, previous: true) ? top : middle))
+                        path.addLine(to: CGPoint(x: x, y: connects(after, column, previous: false) ? top + height : middle))
+                        if column + 1 < bytes.count && bytes[column + 1] == 45 {
+                            path.move(to: CGPoint(x: x, y: middle)); path.addLine(to: CGPoint(x: x + width / 2, y: middle))
+                        }
+                    case 124: path.move(to: CGPoint(x: x, y: top)); path.addLine(to: CGPoint(x: x, y: top + height))
                     case 47: path.move(to: CGPoint(x: x - width, y: top + height)); path.addLine(to: CGPoint(x: x + width, y: top))
                     case 92: path.move(to: CGPoint(x: x - width, y: top)); path.addLine(to: CGPoint(x: x + width, y: top + height))
-                    case 45, 95, 46: path.move(to: CGPoint(x: x - width / 2, y: middle)); path.addLine(to: CGPoint(x: x + width / 2, y: middle))
+                    case 45:
+                        if connects(after, column, previous: false) {
+                            path.move(to: CGPoint(x: x, y: middle))
+                            path.addLine(to: CGPoint(x: x, y: top + height))
+                        }
+                        path.move(to: CGPoint(x: x - width / 2, y: middle))
+                        path.addLine(to: CGPoint(x: x + width / 2, y: middle))
+                    case 95: path.move(to: CGPoint(x: x - width, y: top + height)); path.addLine(to: CGPoint(x: x + width, y: top + height))
+                    case 46:
+                        path.move(to: CGPoint(x: x - width / 2, y: middle))
+                        path.addLine(to: CGPoint(x: x, y: middle))
+                        path.addLine(to: CGPoint(x: x, y: top + height))
                     default: continue
                     }
-                    context.stroke(path, with: .color(tint), lineWidth: 1.4)
+                    context.stroke(path, with: .color(.primary.opacity(0.50)), lineWidth: 1.5)
                     if glyph == 42 {
-                        context.fill(Path(ellipseIn: CGRect(x: x - 3.5, y: middle - 3.5, width: 7, height: 7)), with: .color(tint))
+                        context.fill(Path(ellipseIn: CGRect(x: x - 4, y: middle - 4, width: 8, height: 8)), with: .color(.primary))
                     }
                 }
             }
-        }.frame(width: CGFloat(columns * 7 + 10), height: CGFloat(max(36, lines.count * 17)))
+        }.frame(width: CGFloat(columns * 7 + 16), height: CGFloat(44 + max(0, lines.count - 1) * 15))
             .accessibilityHidden(true)
+    }
+
+    private func connects(_ line: String?, _ column: Int, previous: Bool) -> Bool {
+        let bytes = Array((line ?? "").utf8)
+        func at(_ index: Int) -> UInt8? { bytes.indices.contains(index) ? bytes[index] : nil }
+        return at(column) == 42 || at(column) == 124
+            || at(column - 1) == (previous ? 92 : 47) || at(column + 1) == (previous ? 47 : 92)
     }
 }
 
@@ -266,6 +352,7 @@ extension Workshop {
 
     func openPlugin(_ provider: PluginManifest, command: PluginCommand) {
         let session = terminals.active
+        let history = provider.id == "kajo.git" && command.id == "history"
         let input: PluginValue
         if command.context.needsSelection {
             guard let text = session?.terminal.getSelection(), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
@@ -275,6 +362,7 @@ extension Workshop {
         } else { input = .null }
         let open: (String?) -> Void = { [weak self] path in
             guard let self else { return }
+            guard !history || self.terminals.active === session else { return }
             if command.confirm && !self.confirmPlugin(command.label, row: nil, path: path) { self.terminals.focus(); return }
             self.pluginOrigin = session?.id
             self.pluginPages = []
@@ -283,7 +371,21 @@ extension Workshop {
             self.visible = false
             self.invokePlugin(provider, command: command, path: path, input: input, mode: .replace)
         }
-        if !command.context.needsWorktree { open(nil) }
+        if history {
+            if let directory = session?.childDirectory {
+                DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                    let root = Result { try Workspace.resolveWorktree(URL(fileURLWithPath: directory)) }
+                    DispatchQueue.main.async {
+                        guard let self, self.terminals.active === session else { return }
+                        switch root {
+                        case let .success(path): open(path)
+                        case .failure: self.chooseWorktree { open($0) }
+                        }
+                    }
+                }
+            } else if let worktree = session?.worktree { open(worktree) }
+            else { chooseWorktree { open($0) } }
+        } else if !command.context.needsWorktree { open(nil) }
         else if let worktree = session?.worktree ?? (command.context.needsSelection ? nil : repository) { open(worktree) }
         else if command.context.needsSelection { status = "Open a terminal in the commit’s Git worktree first." }
         else { chooseWorktree { open($0) } }

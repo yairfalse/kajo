@@ -31,6 +31,7 @@ struct Pane {
     close: gtk::Button,
     heading: gtk::Label,
     message: gtk::Label,
+    summary: gtk::Label,
     text: gtk::TextView,
     text_scroll: gtk::ScrolledWindow,
     list_scroll: gtk::ScrolledWindow,
@@ -57,17 +58,26 @@ pub fn open(
         .title("Kajo Workbench")
         .build();
     let root = gtk::Box::new(gtk::Orientation::Vertical, 8);
-    root.set_margin_top(12);
-    root.set_margin_bottom(12);
-    root.set_margin_start(12);
-    root.set_margin_end(12);
+    root.set_margin_top(16);
+    root.set_margin_bottom(16);
+    root.set_margin_start(18);
+    root.set_margin_end(18);
     let bar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     let back = gtk::Button::with_label("Back");
     let heading = gtk::Label::new(Some(&command.label));
     heading.set_hexpand(true);
     heading.set_xalign(0.0);
-    let refresh = gtk::Button::with_label("Refresh");
-    let close = gtk::Button::with_label("Close Workbench");
+    heading.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    heading.add_css_class("title-2");
+    let refresh = gtk::Button::from_icon_name("view-refresh-symbolic");
+    refresh.set_tooltip_text(Some("Refresh"));
+    refresh.update_property(&[gtk::accessible::Property::Label("Refresh")]);
+    let close = gtk::Button::from_icon_name("window-close-symbolic");
+    close.set_tooltip_text(Some("Back to terminal (Esc)"));
+    close.update_property(&[gtk::accessible::Property::Label("Back to terminal")]);
+    for button in [&back, &refresh, &close] {
+        button.add_css_class("flat");
+    }
     for part in [
         back.upcast_ref::<gtk::Widget>(),
         heading.upcast_ref(),
@@ -81,18 +91,33 @@ pub fn open(
     message.set_xalign(0.0);
     message.set_wrap(true);
     message.set_selectable(true);
+    message
+        .bind_property("label", &message, "visible")
+        .transform_to(|_, value: String| Some(!value.is_empty()))
+        .sync_create()
+        .build();
     root.append(&message);
+    let summary = gtk::Label::builder()
+        .xalign(0.0)
+        .selectable(true)
+        .wrap(true)
+        .wrap_mode(gtk::pango::WrapMode::WordChar)
+        .max_width_chars(72)
+        .build();
+    summary.add_css_class("dim-label");
+    root.append(&summary);
+    root.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
     let text = gtk::TextView::builder()
         .editable(false)
         .monospace(true)
         .build();
-    let text_scroll = gtk::ScrolledWindow::builder()
-        .child(&text)
-        .min_content_height(92)
-        .build();
+    let text_scroll = gtk::ScrolledWindow::builder().child(&text).build();
     root.append(&text_scroll);
     let rows = gtk::ListBox::new();
     rows.set_activate_on_single_click(false);
+    // Theme row padding would separate the graph segments at every commit.
+    let css = gtk::CssProvider::new();
+    css.load_from_data(".kajo-plugin-row { padding: 0; }");
     let list_scroll = gtk::ScrolledWindow::builder()
         .child(&rows)
         .vexpand(true)
@@ -111,6 +136,7 @@ pub fn open(
         close,
         heading,
         message,
+        summary,
         text,
         text_scroll,
         list_scroll,
@@ -194,6 +220,17 @@ pub fn open(
                 }
             }
         }
+    });
+    gtk::style_context_add_provider_for_display(
+        &gtk::prelude::WidgetExt::display(&window),
+        &css,
+        gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+    );
+    window.connect_destroy(move |window| {
+        gtk::style_context_remove_provider_for_display(
+            &gtk::prelude::WidgetExt::display(window),
+            &css,
+        );
     });
     pane.render();
     if command.confirm {
@@ -312,6 +349,8 @@ impl Pane {
         let Some(page) = pages.last() else {
             self.changing_rows.set(false);
             self.list_scroll.set_visible(false);
+            self.summary.set_visible(false);
+            self.text_scroll.set_visible(false);
             return;
         };
         self.heading.set_text(&plain(&page.content.title));
@@ -321,9 +360,22 @@ impl Pane {
                 plain(&page.content.title)
             )));
         }
-        self.text.buffer().set_text(&plain(&page.content.text));
-        self.text_scroll.set_vexpand(page.content.rows.is_empty());
-        self.list_scroll.set_visible(!page.content.rows.is_empty());
+        let has_rows = !page.content.rows.is_empty();
+        let compact = self.provider.id == "kajo.git"
+            && matches!(page.command.id.as_str(), "history" | "review");
+        let text = plain(&page.content.text);
+        self.summary.set_text(&text);
+        self.summary.set_visible(compact && !text.is_empty());
+        self.text.buffer().set_text(&text);
+        self.text_scroll
+            .set_visible(!compact && (!text.is_empty() || !has_rows));
+        self.text_scroll
+            .set_min_content_height(if has_rows { 72 } else { -1 });
+        self.text_scroll.set_vexpand(!has_rows);
+        self.list_scroll.set_visible(has_rows);
+        self.rows.set_show_separators(
+            !has_rows || page.content.rows.iter().all(|row| row.lanes.is_empty()),
+        );
         let graph_columns = page
             .content
             .rows
@@ -333,14 +385,20 @@ impl Pane {
             .max()
             .unwrap_or(0);
         let mut group = "";
-        for row in &page.content.rows {
+        for (index, row) in page.content.rows.iter().enumerate() {
             let item = gtk::Box::new(gtk::Orientation::Vertical, 2);
+            item.set_margin_end(10);
+            item.set_margin_start(if graph_columns == 0 { 10 } else { 0 });
+            item.set_margin_top(if graph_columns == 0 { 8 } else { 5 });
+            item.set_margin_bottom(if graph_columns == 0 { 8 } else { 0 });
             if graph_columns == 0 && row.group != group {
                 let heading = gtk::Label::builder()
                     .label(plain(&row.group))
                     .xalign(0.0)
                     .build();
                 heading.add_css_class("heading");
+                heading.add_css_class("dim-label");
+                heading.set_margin_bottom(4);
                 item.append(&heading);
                 group = &row.group;
             }
@@ -348,8 +406,16 @@ impl Pane {
                 .label(plain(&row.label))
                 .xalign(0.0)
                 .ellipsize(gtk::pango::EllipsizeMode::End)
+                .width_chars(if graph_columns == 0 { 1 } else { 28 })
                 .build();
-            title.add_css_class("monospace");
+            title.set_tooltip_text(Some(&plain(&row.label)));
+            title.add_css_class(
+                if page.command.id == "history" && self.provider.id == "kajo.git" {
+                    "heading"
+                } else {
+                    "monospace"
+                },
+            );
             item.append(&title);
             if !row.detail.is_empty() {
                 let detail = gtk::Label::builder()
@@ -358,17 +424,38 @@ impl Pane {
                     .ellipsize(gtk::pango::EllipsizeMode::End)
                     .build();
                 detail.add_css_class("dim-label");
+                detail.add_css_class("caption");
+                detail.set_tooltip_text(Some(&plain(&row.detail)));
                 item.append(&detail);
             }
+            let list_row = gtk::ListBoxRow::new();
+            list_row.add_css_class("kajo-plugin-row");
             if graph_columns == 0 {
-                self.rows.append(&item);
+                list_row.set_child(Some(&item));
             } else {
-                let line = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-                line.append(&graph_lane(row.lanes.clone(), graph_columns));
+                let line = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+                let previous = index
+                    .checked_sub(1)
+                    .and_then(|i| page.content.rows[i].lanes.last())
+                    .cloned();
+                let next = page
+                    .content
+                    .rows
+                    .get(index + 1)
+                    .and_then(|row| row.lanes.first())
+                    .cloned();
+                line.append(&graph_lane(
+                    row.lanes.clone(),
+                    graph_columns,
+                    previous,
+                    next,
+                ));
+                item.set_valign(gtk::Align::Start);
                 item.set_hexpand(true);
                 line.append(&item);
-                self.rows.append(&line);
+                list_row.set_child(Some(&line));
             }
+            self.rows.append(&list_row);
         }
         drop(pages);
         self.changing_rows.set(false);
@@ -377,8 +464,10 @@ impl Pane {
         self.actions(first.as_ref().map(|_| 0));
         if let Some(first) = first {
             first.grab_focus();
-        } else {
+        } else if self.text_scroll.is_visible() {
             self.text.grab_focus();
+        } else {
+            self.close.grab_focus();
         }
     }
 
@@ -450,46 +539,91 @@ fn plain(text: &str) -> String {
         .collect()
 }
 
-fn graph_lane(lines: Vec<String>, columns: usize) -> gtk::DrawingArea {
-    const COLOR: [(f64, f64, f64); 6] = [
-        (0.35, 0.76, 0.90),
-        (0.87, 0.58, 0.29),
-        (0.34, 0.73, 0.58),
-        (0.67, 0.54, 0.88),
-        (0.86, 0.46, 0.65),
-        (0.43, 0.57, 0.91),
-    ];
+fn graph_lane(
+    lines: Vec<String>,
+    columns: usize,
+    previous: Option<String>,
+    next: Option<String>,
+) -> gtk::DrawingArea {
     let area = gtk::DrawingArea::builder()
-        .content_width((columns * 7 + 10) as i32)
-        .content_height((lines.len() * 17).max(36) as i32)
+        .content_width((columns * 7 + 16) as i32)
+        .content_height((44 + lines.len().saturating_sub(1) * 15) as i32)
         .build();
-    area.set_draw_func(move |_, ctx, _, height| {
+    area.set_draw_func(move |area, ctx, _, height| {
         let width = 7.0;
-        let height = f64::from(height) / lines.len().max(1) as f64;
-        ctx.set_line_width(1.4);
+        let first_height = f64::from(height) - (lines.len().saturating_sub(1) * 15) as f64;
+        let fg = area.style_context().color();
+        ctx.set_line_width(1.5);
         for (row, line) in lines.iter().enumerate() {
-            let top = row as f64 * height;
+            let (top, height) = if row == 0 {
+                (0.0, first_height)
+            } else {
+                (first_height + (row - 1) as f64 * 15.0, 15.0)
+            };
             let middle = top + height / 2.0;
+            let before = row
+                .checked_sub(1)
+                .and_then(|i| lines.get(i))
+                .or(previous.as_ref());
+            let after = lines.get(row + 1).or(next.as_ref());
             for (column, glyph) in line.bytes().enumerate() {
-                let x = column as f64 * width + 5.0;
-                let (r, g, b) = COLOR[(column / 2) % COLOR.len()];
-                ctx.set_source_rgb(r, g, b);
+                let x = column as f64 * width + 8.0;
+                ctx.set_source_rgba(fg.red().into(), fg.green().into(), fg.blue().into(), 0.55);
                 let ((x1, y1), (x2, y2)) = match glyph {
-                    b'*' | b'|' => ((x, top), (x, top + height)),
+                    b'*' => {
+                        if line.as_bytes().get(column + 1) == Some(&b'-') {
+                            ctx.move_to(x, middle);
+                            ctx.line_to(x + width / 2.0, middle);
+                        }
+                        let start = if graph_connects(before, column, true) {
+                            top
+                        } else {
+                            middle
+                        };
+                        let end = if graph_connects(after, column, false) {
+                            top + height
+                        } else {
+                            middle
+                        };
+                        ((x, start), (x, end))
+                    }
+                    b'|' => ((x, top), (x, top + height)),
                     b'/' => ((x - width, top + height), (x + width, top)),
                     b'\\' => ((x - width, top), (x + width, top + height)),
-                    b'-' | b'_' | b'.' => ((x - width / 2.0, middle), (x + width / 2.0, middle)),
+                    b'-' => {
+                        if graph_connects(after, column, false) {
+                            ctx.move_to(x, middle);
+                            ctx.line_to(x, top + height);
+                        }
+                        ((x - width / 2.0, middle), (x + width / 2.0, middle))
+                    }
+                    b'_' => ((x - width, top + height), (x + width, top + height)),
+                    b'.' => {
+                        ctx.move_to(x - width / 2.0, middle);
+                        ctx.line_to(x, middle);
+                        ((x, middle), (x, top + height))
+                    }
                     _ => continue,
                 };
                 ctx.move_to(x1, y1);
                 ctx.line_to(x2, y2);
                 let _ = ctx.stroke();
                 if glyph == b'*' {
-                    ctx.arc(x, middle, 3.5, 0.0, std::f64::consts::TAU);
+                    ctx.set_source_rgb(fg.red().into(), fg.green().into(), fg.blue().into());
+                    ctx.arc(x, middle, 3.75, 0.0, std::f64::consts::TAU);
                     let _ = ctx.fill();
                 }
             }
         }
     });
     area
+}
+
+fn graph_connects(line: Option<&String>, column: usize, previous: bool) -> bool {
+    let Some(line) = line.map(String::as_bytes) else {
+        return false;
+    };
+    matches!(line.get(column), Some(b'*' | b'|'))
+        || (column > 0 && line.get(column - 1) == Some(if previous { &b'\\' } else { &b'/' }))
+        || line.get(column + 1) == Some(if previous { &b'/' } else { &b'\\' })
 }

@@ -478,6 +478,47 @@ fn real_keyboard_pty_vim_resize_and_worktree_switch() {
         .status()
         .unwrap();
     assert!(commit.success());
+    let linked = fixture.0.join("history checkout");
+    let git = |directory: &std::path::Path, args: &[&str]| {
+        let output = Command::new("/usr/bin/git")
+            .arg("-C")
+            .arg(directory)
+            .args([
+                "-c",
+                "user.name=Kajo",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-qb",
+            "history-probe",
+            linked.to_str().unwrap(),
+        ],
+    );
+    git(
+        &linked,
+        &["commit", "--allow-empty", "-qm", "Linked worktree tip"],
+    );
+    let linked_head = git(&linked, &["rev-parse", "HEAD"]);
+    send(
+        r#"cd "$KAJO_TERMINAL_TEST_STATE/history checkout" && print -r -- "$PWD" > "$KAJO_TERMINAL_TEST_STATE/linked-ready""#,
+    );
+    assert_eq!(
+        observed(&fixture.0, "linked-ready"),
+        linked.to_str().unwrap()
+    );
     keys(&["windowfocus", "--sync", &window]);
     keys(&["mousemove", "--window", &window, "114", "23", "click", "1"]);
     let history = wait_for("native history view", || {
@@ -485,16 +526,33 @@ fn real_keyboard_pty_vim_resize_and_worktree_switch() {
     });
     keys(&["windowfocus", "--sync", &history]);
     keys(&["key", "Return"]);
-    wait_for("history opens the selected commit", || {
-        visible_window("^Kajo Workbench — Commit [a-f0-9]+$")
+    wait_for("history opens the linked worktree's HEAD", || {
+        visible_window(&format!("^Kajo Workbench — Commit {}$", linked_head.trim()))
     });
     keys(&["key", "Escape"]);
     wait_for("Escape closes history", || {
         visible_window("^Kajo Workbench").is_none().then_some(())
     });
-    println!("PASS native history opened the commit from its graph row");
+    println!("PASS native history followed the shell into a linked checkout and opened its HEAD");
 
     keys(&["windowfocus", "--sync", &window]);
+    send(r#"cd - >/dev/null"#);
+    let rename_tab = || {
+        keys(&["key", "ctrl+shift+k"]);
+        let palette = wait_for("open the palette to name the active tab", || {
+            visible_window("^Kajo Commands$")
+        });
+        keys(&["windowfocus", "--sync", &palette]);
+        send("Rename Tab");
+        let rename = wait_for("Rename Tab dialog", || visible_window("^Rename Tab$"));
+        keys(&["windowfocus", "--sync", &rename]);
+    };
+    rename_tab();
+    send("Release notes");
+    wait_for("the active tab uses its custom name", || {
+        visible_window("^Kajo — Release notes$")
+    });
+    send(r#"printf '\033]2;Shell task running\007'"#);
     send(
         r#"pane_side=left; print -r -- "$$:${PWD}:$KAJO_PANE_TOKEN" > "$KAJO_TERMINAL_TEST_STATE/left-pane""#,
     );
@@ -515,6 +573,9 @@ fn real_keyboard_pty_vim_resize_and_worktree_switch() {
     let right = identity(&right);
     assert_ne!(left.0, right.0);
     assert_ne!(left.1, right.1);
+    wait_for("custom name still labels the split tab", || {
+        visible_window("^Kajo — Release notes$")
+    });
     let columns = |size: &str| {
         size.split_whitespace()
             .nth(1)
@@ -604,6 +665,15 @@ fn real_keyboard_pty_vim_resize_and_worktree_switch() {
         observed(&fixture.0, "after-close-pane"),
         format!("left:{}", left.0)
     );
+    wait_for("custom name survives closing one pane", || {
+        visible_window("^Kajo — Release notes$")
+    });
+    rename_tab();
+    keys(&["key", "ctrl+a", "BackSpace", "Return"]);
+    wait_for("clearing the name restores the shell title", || {
+        visible_window("^Kajo — Shell task running$")
+    });
+    println!("PASS tab name survives a shell title update, split and pane close; clearing restores the automatic title");
     println!("PASS split PTYs share the worktree but have distinct state, resize by keyboard, and restore the publishing pane without stealing focus");
     println!("PASS closing a live pane hangs up its shell even with its Git result open; the other shell survives");
 
