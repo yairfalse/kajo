@@ -110,6 +110,9 @@ enum Call {
     ResolvePalette {
         preferences: Box<preferences::Preferences>,
     },
+    Repositories {
+        live: Vec<String>,
+    },
     Plugins,
     PluginPreview {
         path: String,
@@ -275,6 +278,10 @@ fn dispatch(call: Call) -> Result<Value> {
         Call::ResolvePalette { preferences } => {
             serde_json::to_value(crate::theme::Palette::resolve(&preferences))?
         }
+        Call::Repositories { live } => serde_json::to_value(crate::repositories::gather(
+            &crate::Locations::resolve()?.data,
+            &live,
+        ))?,
         Call::Plugins => serde_json::to_value(crate::plugin::load_current()?)?,
         Call::PluginPreview { path } => {
             let manifest = crate::plugin::read_manifest(Path::new(&path))?;
