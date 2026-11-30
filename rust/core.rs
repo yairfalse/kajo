@@ -175,6 +175,19 @@ pub fn resolve_worktree(directory: &Path) -> Result<String> {
     Ok(path.into())
 }
 
+pub(crate) fn head_revision(directory: &Path) -> Result<String> {
+    let result = git(directory, &["rev-parse", "--verify", "HEAD^{commit}"])?;
+    let revision = result.text.trim();
+    if !result.utf8 || result.truncated || !valid_revision(revision) {
+        return Err(Error::new("Git did not report a complete revision."));
+    }
+    Ok(revision.into())
+}
+
+pub(crate) fn valid_revision(value: &str) -> bool {
+    matches!(value.len(), 40 | 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentContext {
     pub worktree: String,

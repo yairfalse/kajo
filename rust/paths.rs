@@ -1,13 +1,39 @@
 use crate::{Error, Result};
 use std::{
-    env, fs, io,
-    os::unix::fs::{DirBuilderExt, MetadataExt},
+    env, fs,
+    io::{self, Read},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
 
 pub struct Locations {
     pub data: PathBuf,
     pub runtime: PathBuf,
+}
+
+pub(crate) fn read_optional(path: &Path, limit: usize) -> Result<Option<Vec<u8>>> {
+    let input = match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(input) => input,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(Error::new(format!("Read {}: {error}", path.display()))),
+    };
+    let info = input.metadata()?;
+    if !info.is_file() || info.uid() != uid() {
+        return Err(Error::new(format!(
+            "Expected a user-owned file: {}",
+            path.display()
+        )));
+    }
+    let mut data = Vec::new();
+    input.take((limit + 1) as u64).read_to_end(&mut data)?;
+    if data.len() > limit {
+        return Err(Error::new(format!("File is too large: {}", path.display())));
+    }
+    Ok(Some(data))
 }
 
 fn absolute_env(key: &str) -> Option<PathBuf> {

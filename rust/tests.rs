@@ -14,6 +14,212 @@ use std::{
 };
 
 #[test]
+fn context_checkpoint_does_not_review_later_publications_or_dismiss_attention() {
+    use crate::context::{self, Action};
+    let fixture = Fixture::new();
+    let workspace = fixture.0.to_str().unwrap();
+    let view = inspect(&Request::new(
+        Selection::Json,
+        r#"{"checks":2}"#.into(),
+        None,
+    ))
+    .unwrap();
+    context::record_attention(&fixture.0, workspace, "Review the checks").unwrap();
+    let examined = context::snapshot(&fixture.0, workspace).unwrap();
+    assert!(examined.checkpoint.is_none());
+    let attention = examined.records[0].id;
+    context::record_publication(&fixture.0, workspace, &view).unwrap();
+    context::change(
+        &fixture.0,
+        workspace,
+        Action::Checkpoint {
+            through: examined.through,
+            revision: examined.revision,
+        },
+    )
+    .unwrap();
+    let reopened = context::snapshot(&fixture.0, workspace).unwrap();
+    let checkpoint = reopened.checkpoint.unwrap();
+    assert_eq!(checkpoint.through, attention);
+    assert_eq!(
+        reopened
+            .records
+            .iter()
+            .filter(|row| row.id > checkpoint.through)
+            .count(),
+        1
+    );
+    assert!(reopened
+        .records
+        .iter()
+        .any(|row| row.id == attention && row.outstanding));
+    let publication = reopened.records[0].id;
+    assert!(context::evidence(&fixture.0, "/another-workspace", publication).is_err());
+    let retained = context::evidence(&fixture.0, workspace, publication).unwrap();
+    assert_eq!(
+        serde_json::to_value(retained).unwrap(),
+        serde_json::to_value(view).unwrap()
+    );
+    context::change(
+        &fixture.0,
+        workspace,
+        Action::DismissAttention { id: attention },
+    )
+    .unwrap();
+    assert!(context::snapshot(&fixture.0, workspace)
+        .unwrap()
+        .records
+        .iter()
+        .all(|row| !row.outstanding));
+}
+
+#[test]
+fn context_edits_notes_without_rewriting_tool_records_or_corrupt_storage() {
+    use crate::context::{self, Action, NoteKind, RecordKind};
+    let fixture = Fixture::new();
+    let workspace = fixture.0.to_str().unwrap();
+    let note = |id, kind, text: &str| Action::SaveNote {
+        id,
+        kind,
+        text: text.into(),
+    };
+    context::change(
+        &fixture.0,
+        workspace,
+        note(None, NoteKind::Question, "Why did this change?"),
+    )
+    .unwrap();
+    context::record_attention(&fixture.0, workspace, "Ready for review").unwrap();
+    let opened = context::snapshot(&fixture.0, workspace).unwrap();
+    let note_id = opened.records[1].id;
+    assert!(context::change(
+        &fixture.0,
+        workspace,
+        note(Some(opened.records[0].id), NoteKind::Note, "Overwrite")
+    )
+    .is_err());
+    context::change(
+        &fixture.0,
+        workspace,
+        note(Some(note_id), NoteKind::Decision, "Keep the old behavior"),
+    )
+    .unwrap();
+    let reopened = context::snapshot(&fixture.0, workspace).unwrap();
+    assert_eq!(reopened.records[1].kind, RecordKind::Decision);
+    assert_eq!(reopened.records[1].text, "Keep the old behavior");
+    context::change(&fixture.0, workspace, Action::RemoveNote { id: note_id }).unwrap();
+    assert_eq!(
+        context::snapshot(&fixture.0, workspace)
+            .unwrap()
+            .records
+            .len(),
+        1
+    );
+    context::change(&fixture.0, workspace, Action::Clear).unwrap();
+    assert!(context::snapshot(&fixture.0, workspace)
+        .unwrap()
+        .records
+        .is_empty());
+
+    let path = fixture.0.join("context.json");
+    fs::write(&path, b"{bad json").unwrap();
+    assert!(context::record_attention(&fixture.0, workspace, "Do not replace").is_err());
+    assert_eq!(fs::read(path).unwrap(), b"{bad json");
+}
+
+#[test]
+fn context_compares_git_commits_without_claiming_continuous_observation() {
+    use crate::context::{self, Action};
+    let fixture = Fixture::new();
+    let workspace = fixture.0.to_str().unwrap();
+    let git = |args: &[&str]| {
+        let git = crate::core::git_command(&fixture.0)
+            .unwrap()
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            git.status.success(),
+            "{}",
+            String::from_utf8_lossy(&git.stderr)
+        );
+        String::from_utf8(git.stdout).unwrap().trim().to_owned()
+    };
+    git(&["init", "-q"]);
+    assert!(context::snapshot(&fixture.0, workspace)
+        .unwrap()
+        .revision
+        .is_none());
+    let commit = |message| {
+        git(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            message,
+        ]);
+        git(&["rev-parse", "HEAD"])
+    };
+    let before = commit("before");
+    let examined = context::snapshot(&fixture.0, workspace).unwrap();
+    let after = commit("after");
+    assert_eq!(examined.revision.as_deref(), Some(before.as_str()));
+    context::change(
+        &fixture.0,
+        workspace,
+        Action::Checkpoint {
+            through: examined.through,
+            revision: examined.revision,
+        },
+    )
+    .unwrap();
+    let latest = context::snapshot(&fixture.0, workspace).unwrap();
+    assert_eq!(
+        latest.checkpoint.unwrap().revision.as_deref(),
+        Some(before.as_str())
+    );
+    assert_eq!(latest.revision.as_deref(), Some(after.as_str()));
+    assert!(latest.records.is_empty());
+}
+
+#[test]
+fn preferences_round_trip_and_preserve_invalid_files() {
+    use crate::preferences::{Preferences, Theme, FILE};
+    let fixture = Fixture::new();
+    assert_eq!(
+        Preferences::load(&fixture.0).unwrap(),
+        Preferences::default()
+    );
+    let customized = Preferences {
+        theme: Theme::Light,
+        font_family: Some("JetBrains Mono".into()),
+        scrollback_lines: 200,
+        shell: Some("/bin/sh".into()),
+        font_size: 16.0,
+    };
+    customized.save(&fixture.0).unwrap();
+    assert_eq!(Preferences::load(&fixture.0).unwrap(), customized);
+    let invalid = Preferences {
+        shell: Some("/does-not-exist-kajo".into()),
+        ..customized.clone()
+    };
+    assert!(invalid.save(&fixture.0).is_err());
+    assert_eq!(Preferences::load(&fixture.0).unwrap(), customized);
+    let path = fixture.0.join(FILE);
+    let unsupported = br#"{"version":2,"terminal":{"theme":"dark"}}"#;
+    fs::write(&path, unsupported).unwrap();
+    assert!(Preferences::load(&fixture.0).is_err());
+    assert!(Preferences::default().save(&fixture.0).is_err());
+    assert_eq!(fs::read(path).unwrap(), unsupported);
+}
+
+#[test]
 fn file_reference_reads_only_bounded_text_inside_its_worktree() {
     use crate::workbench::preview_file;
     use std::os::unix::fs::symlink;

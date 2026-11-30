@@ -30,6 +30,11 @@ private struct CoreCall: Encodable {
     var manifest: PluginManifest? = nil
     var arguments: [String]? = nil
     var plugin_context: PluginCommand.Context? = nil
+    var context_action: ContextAction? = nil
+    var context_view: ViewData? = nil
+    var reason: String? = nil
+    var record_id: UInt64? = nil
+    var preferences: TerminalPreferences? = nil
 }
 
 enum PluginValue: Codable {
@@ -228,10 +233,120 @@ struct Request: Codable {
     var pane: String? = nil
 }
 
-struct ViewData: Decodable {
+struct ViewData: Codable, Sendable {
     let title: String
     let text: String
     let tree: JSONNode?
+}
+
+enum ContextKind: String, Codable, Sendable {
+    case publication, attention, note, question, decision, bookmark
+}
+
+enum ContextAction: Encodable, Sendable {
+    case checkpoint(through: UInt64, revision: String?)
+    case saveNote(id: UInt64?, kind: ContextKind, text: String)
+    case removeNote(id: UInt64)
+    case dismissAttention(id: UInt64)
+    case clear
+
+    private enum Key: String, CodingKey { case operation, through, revision, id, kind, text }
+
+    func encode(to encoder: Encoder) throws {
+        var output = encoder.container(keyedBy: Key.self)
+        switch self {
+        case let .checkpoint(through, revision):
+            try output.encode("checkpoint", forKey: .operation)
+            try output.encode(through, forKey: .through)
+            try output.encodeIfPresent(revision, forKey: .revision)
+        case let .saveNote(id, kind, text):
+            try output.encode("save_note", forKey: .operation)
+            try output.encodeIfPresent(id, forKey: .id)
+            try output.encode(kind, forKey: .kind)
+            try output.encode(text, forKey: .text)
+        case let .removeNote(id):
+            try output.encode("remove_note", forKey: .operation)
+            try output.encode(id, forKey: .id)
+        case let .dismissAttention(id):
+            try output.encode("dismiss_attention", forKey: .operation)
+            try output.encode(id, forKey: .id)
+        case .clear:
+            try output.encode("clear", forKey: .operation)
+        }
+    }
+}
+
+struct ContextSnapshot: Decodable, Sendable {
+    struct Checkpoint: Decodable, Sendable {
+        let through: UInt64
+        let timestamp: UInt64
+        let revision: String?
+    }
+
+    struct Record: Decodable, Sendable, Identifiable {
+        let id: UInt64
+        let timestamp: UInt64
+        let kind: ContextKind
+        let text: String
+        let outstanding: Bool
+        let hasEvidence: Bool
+
+        private enum CodingKeys: String, CodingKey {
+            case id, timestamp, kind, text, outstanding, hasEvidence = "has_evidence"
+        }
+    }
+
+    let through: UInt64
+    let checkpoint: Checkpoint?
+    let revision: String?
+    let revisionStatus: String
+    let records: [Record]
+    let historyTrimmed: Bool
+
+    private enum CodingKeys: String, CodingKey {
+        case through, checkpoint, revision, records
+        case revisionStatus = "revision_status", historyTrimmed = "history_trimmed"
+    }
+
+    static func load(workspace: String) throws -> Self {
+        try call(CoreCall(operation: "context_snapshot", root: workspace))
+    }
+    static func change(workspace: String, action: ContextAction) throws {
+        let _: Bool = try call(CoreCall(operation: "context_change", root: workspace, context_action: action))
+    }
+    static func recordPublication(workspace: String, view: ViewData) throws {
+        let _: Bool = try call(CoreCall(operation: "context_publication", root: workspace, context_view: view))
+    }
+    static func recordAttention(workspace: String, reason: String) throws {
+        let _: Bool = try call(CoreCall(operation: "context_attention", root: workspace, reason: reason))
+    }
+    static func evidence(workspace: String, id: UInt64) throws -> ViewData {
+        try call(CoreCall(operation: "context_evidence", root: workspace, record_id: id))
+    }
+}
+
+enum TerminalTheme: String, Codable, CaseIterable, Sendable {
+    case kajo, light, dark
+}
+
+struct TerminalPreferences: Codable, Equatable, Sendable {
+    var fontFamily: String?
+    var fontSize: Double
+    var theme: TerminalTheme
+    var scrollbackLines: UInt32
+    var shell: String?
+
+    static let defaults = Self(fontFamily: nil, fontSize: 13, theme: .kajo, scrollbackLines: 10_000, shell: nil)
+
+    private enum CodingKeys: String, CodingKey {
+        case theme, shell
+        case fontFamily = "font_family", fontSize = "font_size", scrollbackLines = "scrollback_lines"
+    }
+
+    static func load() throws -> Self { try call(CoreCall(operation: "load_preferences")) }
+    func save() throws {
+        let _: Bool = try call(CoreCall(operation: "save_preferences", preferences: self))
+    }
 }
 
 struct WorkSessionRow: Decodable, Identifiable {
@@ -259,7 +374,7 @@ struct WorkSessionReport: Decodable {
     let partial: Bool
 }
 
-final class JSONNode: Decodable {
+final class JSONNode: Codable, Sendable {
     private enum CodingKeys: String, CodingKey { case key, value, children }
     let id = UUID()
     let key: String

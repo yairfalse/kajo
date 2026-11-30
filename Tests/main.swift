@@ -63,6 +63,28 @@ func verifyPluginBridge(in dir: URL, commit: String) throws {
     try require(restored["kajo.git.history"] == "⌘J", "The Git shortcut was not restored")
     print("PASS Swift-to-Rust plugin bridge, real Git history and diff, and shortcut persistence")
 
+    let initial = try ContextSnapshot.load(workspace: dir.path)
+    try require(initial.revision == commit && initial.checkpoint == nil, "Return did not read the checkout without reviewing it")
+    try ContextSnapshot.change(workspace: dir.path, action: .saveNote(id: nil, kind: .question, text: "What changed?"))
+    let examined = try ContextSnapshot.load(workspace: dir.path)
+    let publication = try Inspector.inspect(Request(kind: .json, value: #"{"tests":"passed"}"#))
+    try ContextSnapshot.recordPublication(workspace: dir.path, view: publication)
+    try ContextSnapshot.change(workspace: dir.path, action: .checkpoint(through: examined.through, revision: examined.revision))
+    let returned = try ContextSnapshot.load(workspace: dir.path)
+    guard let newest = returned.records.first else { throw KajoError("Return lost the publication") }
+    try require(newest.kind == .publication && newest.hasEvidence && newest.id > (returned.checkpoint?.through ?? 0),
+                "A publication arriving after review was marked reviewed")
+    let savedEvidence = try ContextSnapshot.evidence(workspace: dir.path, id: newest.id)
+    try require(savedEvidence.tree?.children.first?.key == "tests", "Stored evidence lost its JSON structure")
+    var preferences = try TerminalPreferences.load()
+    try require(preferences == .defaults, "An empty workshop did not use terminal defaults")
+    preferences.fontSize = 15
+    preferences.theme = .light
+    try preferences.save()
+    let restoredPreferences = try TerminalPreferences.load()
+    try require(restoredPreferences == preferences, "Terminal preferences did not survive a bridge round trip")
+    print("PASS Swift bridge: explicit checkpoint, retained JSON evidence, notes, and terminal preferences")
+
     let source = dir.appendingPathComponent("provider.json")
     try Data(#"{"version":1,"id":"preview-test","label":"Preview Test","executable":"/bin/echo","arguments":["reviewed argument"],"output":"text","commands":[{"id":"show","label":"Show Preview"}]}"#.utf8).write(to: source)
     let preview = try Plugins.preview(source.path)
