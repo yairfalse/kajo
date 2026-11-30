@@ -3,7 +3,7 @@
 use kajo::Workspace;
 use std::{
     fs::{self, DirBuilder},
-    os::unix::fs::DirBuilderExt,
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
     thread,
@@ -194,8 +194,16 @@ fn real_keyboard_pty_vim_resize_and_worktree_switch() {
     let workspace_file = data.join("workspace.json");
     workspace.save(&workspace_file).unwrap();
 
+    // Hold provider loading until after the toolbar is visible.
+    let config = data.join("plugins.json");
+    assert!(Command::new("mkfifo")
+        .arg(&config)
+        .status()
+        .unwrap()
+        .success());
     let (app, window) = start(&fixture.0, &home, &data);
     assert_eq!(observed(&fixture.0, "ready"), home.to_str().unwrap());
+    keys(&["mousemove", "--window", &window, "42", "23", "click", "1"]);
     keys(&["key", "ctrl+shift+k"]);
     let palette = wait_for("command palette shortcut", || {
         let output = xdo(&["search", "--onlyvisible", "--name", "^Kajo Commands$"]);
@@ -213,6 +221,23 @@ fn real_keyboard_pty_vim_resize_and_worktree_switch() {
         .then_some(())
     });
     keys(&["windowfocus", "--sync", &window]);
+    assert!(
+        !xdo(&["search", "--onlyvisible", "--name", "^Kajo Plugins$"])
+            .status
+            .success(),
+        "Plugins opened before the provider load finished"
+    );
+    let mut config_writer = wait_for("plugin loader opened its manifest", || {
+        fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&config)
+            .ok()
+    });
+    std::io::Write::write_all(&mut config_writer, br#"{"version":1}"#).unwrap();
+    drop(config_writer);
+    fs::remove_file(&config).unwrap();
+    fs::write(&config, br#"{"version":1}"#).unwrap();
     send(
         r#"[[ -t 0 && -t 1 && $ZSH_NAME == zsh ]] && print -r -- "$PWD" > "$KAJO_TERMINAL_TEST_STATE/home-cwd""#,
     );
@@ -299,7 +324,6 @@ fn real_keyboard_pty_vim_resize_and_worktree_switch() {
         .status()
         .unwrap();
     assert!(staged.success());
-    keys(&["key", "ctrl+shift+k"]);
     let visible_window = |title: &str| {
         let output = xdo(&["search", "--onlyvisible", "--name", title]);
         String::from_utf8_lossy(&output.stdout)
@@ -307,8 +331,18 @@ fn real_keyboard_pty_vim_resize_and_worktree_switch() {
             .next()
             .map(str::to_owned)
     };
-    let workbench_palette = wait_for("Git command palette", || visible_window("^Kajo Commands$"));
+    keys(&["mousemove", "--window", &window, "42", "23", "click", "1"]);
+    let workbench_palette = wait_for("plugins button opened its palette", || {
+        visible_window("^Kajo Plugins$")
+    });
     keys(&["windowfocus", "--sync", &workbench_palette]);
+    keys(&["type", "--clearmodifiers", "New Shell"]);
+    keys(&["key", "Return"]);
+    assert!(
+        visible_window("^Kajo Plugins$").is_some(),
+        "plugin browser ran a built-in command"
+    );
+    keys(&["key", "ctrl+a", "BackSpace"]);
     keys(&["type", "--clearmodifiers", "Git: Review Worktree"]);
     let geometry = xdo(&["getwindowgeometry", "--shell", &workbench_palette]);
     let geometry = String::from_utf8(geometry.stdout).unwrap();
@@ -379,12 +413,8 @@ fn real_keyboard_pty_vim_resize_and_worktree_switch() {
         .status()
         .unwrap();
     assert!(commit.success());
-    keys(&["key", "ctrl+shift+k"]);
-    let history_palette = wait_for("history command palette", || {
-        visible_window("^Kajo Commands$")
-    });
-    keys(&["windowfocus", "--sync", &history_palette]);
-    send("Git: History");
+    keys(&["windowfocus", "--sync", &window]);
+    keys(&["mousemove", "--window", &window, "114", "23", "click", "1"]);
     let history = wait_for("native history view", || {
         visible_window("^Kajo Workbench — Git: History$")
     });

@@ -254,6 +254,15 @@ extension Workshop {
         catch { status = error.localizedDescription }
     }
 
+    func openGitGraph() {
+        guard let provider = pluginManifests.first(where: { $0.id == "kajo.git" }),
+              let history = provider.commands.first(where: { $0.id == "history" && !$0.hidden }) else {
+            status = "Git Graph requires the bundled Git plugin."
+            return
+        }
+        openPlugin(provider, command: history)
+    }
+
     func openPlugin(_ provider: PluginManifest, command: PluginCommand) {
         let session = terminals.active
         let input: PluginValue

@@ -3,13 +3,95 @@ use std::{
     env,
     io::{self, Read},
     path::PathBuf,
-    process::ExitCode,
+    process::{Command, ExitCode},
 };
 
-const USAGE: &str = "Usage: kajo view json < file.json\n       kajo inspect commit HEX [DIRECTORY]\n       kajo inspect path PATH [DIRECTORY]\n       kajo plugin add ID LABEL [--worktree|--selection|--worktree-selection] [--confirm] -- EXECUTABLE [ARG ...]\n       kajo plugin list\n       kajo plugin remove ID\nRun the Kajo desktop app before publishing. Inspection is local and read-only.";
+const USAGE: &str = "Usage: kajo [open]  (open the desktop app)\n       kajo view json < file.json\n       kajo inspect commit HEX [DIRECTORY]\n       kajo inspect path PATH [DIRECTORY]\n       kajo plugin add ID LABEL [--worktree|--selection|--worktree-selection] [--confirm] -- EXECUTABLE [ARG ...]\n       kajo plugin list\n       kajo plugin remove ID\nRun the Kajo desktop app before publishing. Inspection is local and read-only.";
+
+#[cfg(target_os = "macos")]
+fn open_desktop() -> Result<()> {
+    let executable = env::current_exe()?;
+    let mut bundles = vec![executable.with_file_name("Kajo.app")];
+    if let Some(home) = env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+    {
+        bundles.push(home.join("Applications/Kajo.app"));
+    }
+    bundles.push(PathBuf::from("/Applications/Kajo.app"));
+    let mut open = Command::new("/usr/bin/open");
+    let bundle = bundles
+        .into_iter()
+        .find(|path| path.join("Contents/MacOS/kajo").is_file());
+    if let Some(path) = &bundle {
+        open.arg("-a").arg(path);
+    } else {
+        open.args(["-b", "app.kajo.instrument"]);
+    }
+    if env::var_os("KAJO_DATA_DIR").is_some() {
+        let directory = Locations::resolve()?.runtime;
+        check_workshop_available(&directory)?;
+        let mut setting = std::ffi::OsString::from("KAJO_DATA_DIR=");
+        setting.push(directory);
+        open.args(["-n", "--env"]).arg(setting);
+    }
+    if open.status()?.success() {
+        return Ok(());
+    }
+    Err(Error::new(match bundle {
+        Some(path) => format!("macOS could not open {}.", path.display()),
+        None => {
+            "Could not open Kajo. Put Kajo.app in ~/Applications or next to the kajo binary.".into()
+        }
+    }))
+}
+
+#[cfg(target_os = "macos")]
+fn check_workshop_available(directory: &std::path::Path) -> Result<()> {
+    use std::{
+        fs::{OpenOptions, TryLockError},
+        os::unix::fs::OpenOptionsExt,
+    };
+    let lock = match OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(directory.join("socket.lock"))
+    {
+        Ok(lock) => lock,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    if !lock.metadata()?.is_file() {
+        return Err(Error::new("Kajo's instance lock is not a regular file."));
+    }
+    match lock.try_lock() {
+        Ok(()) => Ok(()),
+        Err(TryLockError::WouldBlock) => Err(Error::new(format!(
+            "Kajo is already using {}. Switch to its window or choose another KAJO_DATA_DIR.",
+            directory.display()
+        ))),
+        Err(TryLockError::Error(error)) => Err(error.into()),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn open_desktop() -> Result<()> {
+    use std::os::unix::process::CommandExt;
+    let desktop = env::current_exe()?.with_file_name("kajo-desktop");
+    if !desktop.is_file() {
+        return Err(Error::new("Install kajo-desktop next to the kajo binary."));
+    }
+    let error = Command::new(&desktop).exec();
+    Err(Error::new(format!(
+        "Could not start {}: {error}",
+        desktop.display()
+    )))
+}
 
 fn publish(args: &[String]) -> Result<()> {
     let (request, name) = match args {
+        [] => return open_desktop(),
+        [open] if open == "open" => return open_desktop(),
         [plugin, action, rest @ ..] if plugin == "plugin" => return manage_plugin(action, rest),
         [help] if help == "help" || help == "--help" => {
             println!("{USAGE}");
