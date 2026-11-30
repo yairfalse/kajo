@@ -20,9 +20,9 @@ integrations are optional.
 [Install](#install) · [Quick start](#quick-start) · [Plugins](#plugins) ·
 [Direction](#direction) · [Build and contribute](#build-and-contribute)
 
-![Kajo on Linux with the terminal beside a native Git history view showing four commits, two lanes, and a merge.](assets/branding/screenshots/linux-git-history.png)
+![Kajo's Git History panel on Linux showing the checkout, branch, four commits, and a merge.](assets/branding/screenshots/linux-git-history.png)
 
-*Git history from a local demo repository, open beside the shell.*
+*Native Git history for a local demo checkout.*
 
 ## Install
 
@@ -55,9 +55,9 @@ Try one checkout, two shells, and a Git view. No agent required.
    the same worktree, with separate shells and scrollback. Try `git status`
    in one while the other stays free for a longer job.
 3. **Look, then get back to work.** Click **Git Graph** at the top of the window.
-   Browse the graph, then press **Esc** while the Git view has focus to
-   close it. On macOS, you can also click **Back to Terminal**. Both shells
-   keep running.
+   It opens history from the focused shell's checkout. Browse the graph,
+   then press **Esc** while the Git view has focus to return to the shell.
+   Both shells keep running.
 
 | In the terminal | macOS | Linux |
 | --- | --- | --- |
@@ -136,10 +136,11 @@ palette. Kajo resolves it inside that pane's worktree and highlights line 42.
 
 ### Review a checkout with the Git plugin
 
-Select a commit in **Git Graph** to open its details. For staged, unstaged,
-conflicted, and untracked paths, click **Plugins** and choose
-**Git: Review Worktree**. From a home shell with no checkout selected, Kajo
-asks which folder to use. The results open beside the terminal.
+**Git Graph** follows the focused local shell, including after you `cd` into
+another checkout. It starts at that worktree's HEAD; select a commit and
+press **Enter** to open its details. If Kajo cannot find a worktree in that
+shell, it asks which folder to use. For staged, unstaged, conflicted, and
+untracked paths, click **Plugins** and choose **Git: Review Worktree**.
 
 Stage and unstage operate on one file after confirmation. Kajo does not fetch,
 commit, or push from the workbench.

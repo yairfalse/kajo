@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import SwiftUI
 import SwiftTerm
 import os
@@ -135,6 +136,18 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProc
     }
 
     func stop() { if started && !finished { terminal.terminate() } }
+
+    var childDirectory: String? {
+        guard let pid = terminal.process?.shellPid, pid > 0, !finished else { return nil }
+        var info = proc_vnodepathinfo()
+        let size = Int32(MemoryLayout.size(ofValue: info))
+        // Read the local process directory, not the directory reported by terminal output.
+        guard proc_pidinfo(pid, PROC_PIDVNODEPATHINFO, 0, &info, size) == size else { return nil }
+        let path = withUnsafeBytes(of: &info.pvi_cdir.vip_path) {
+            String(bytes: $0.prefix { $0 != 0 }, encoding: .utf8)
+        }
+        return path?.hasPrefix("/") == true ? path : nil
+    }
 
     func sizeChanged(source: LocalProcessTerminalView, newCols: Int, newRows: Int) {}
     func setTerminalTitle(source: LocalProcessTerminalView, title: String) {

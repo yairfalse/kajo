@@ -478,6 +478,47 @@ fn real_keyboard_pty_vim_resize_and_worktree_switch() {
         .status()
         .unwrap();
     assert!(commit.success());
+    let linked = fixture.0.join("history checkout");
+    let git = |directory: &std::path::Path, args: &[&str]| {
+        let output = Command::new("/usr/bin/git")
+            .arg("-C")
+            .arg(directory)
+            .args([
+                "-c",
+                "user.name=Kajo",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-qb",
+            "history-probe",
+            linked.to_str().unwrap(),
+        ],
+    );
+    git(
+        &linked,
+        &["commit", "--allow-empty", "-qm", "Linked worktree tip"],
+    );
+    let linked_head = git(&linked, &["rev-parse", "HEAD"]);
+    send(
+        r#"cd "$KAJO_TERMINAL_TEST_STATE/history checkout" && print -r -- "$PWD" > "$KAJO_TERMINAL_TEST_STATE/linked-ready""#,
+    );
+    assert_eq!(
+        observed(&fixture.0, "linked-ready"),
+        linked.to_str().unwrap()
+    );
     keys(&["windowfocus", "--sync", &window]);
     keys(&["mousemove", "--window", &window, "114", "23", "click", "1"]);
     let history = wait_for("native history view", || {
@@ -485,16 +526,17 @@ fn real_keyboard_pty_vim_resize_and_worktree_switch() {
     });
     keys(&["windowfocus", "--sync", &history]);
     keys(&["key", "Return"]);
-    wait_for("history opens the selected commit", || {
-        visible_window("^Kajo Workbench — Commit [a-f0-9]+$")
+    wait_for("history opens the linked worktree's HEAD", || {
+        visible_window(&format!("^Kajo Workbench — Commit {}$", linked_head.trim()))
     });
     keys(&["key", "Escape"]);
     wait_for("Escape closes history", || {
         visible_window("^Kajo Workbench").is_none().then_some(())
     });
-    println!("PASS native history opened the commit from its graph row");
+    println!("PASS native history followed the shell into a linked checkout and opened its HEAD");
 
     keys(&["windowfocus", "--sync", &window]);
+    send(r#"cd - >/dev/null"#);
     send(
         r#"pane_side=left; print -r -- "$$:${PWD}:$KAJO_PANE_TOKEN" > "$KAJO_TERMINAL_TEST_STATE/left-pane""#,
     );

@@ -192,6 +192,10 @@ func verify(in dir: URL, coreOnly: Bool) throws {
 
 func verifyDesktop(appExecutable: URL, cliExecutable: URL, in dir: URL) throws {
     let oid = try makeRepository(in: dir)
+    let linked = dir.appendingPathComponent("history checkout")
+    _ = try gitFixture(in: dir, ["worktree", "add", "-qb", "history-probe", linked.path])
+    _ = try gitFixture(in: linked, ["-c", "user.name=Workshop", "-c", "user.email=workshop@example.invalid",
+                                  "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "Linked worktree tip"])
     var environment = ProcessInfo.processInfo.environment
     environment["KAJO_DATA_DIR"] = dir.path
     environment["KAJO_ATTENTION_TOKEN"] = String(repeating: "0", count: 32)

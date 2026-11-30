@@ -1113,6 +1113,7 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func verifyGitReviewVisibility(_ root: String, window: NSWindow) async throws {
+        let linked = try Workspace.resolveWorktree(URL(fileURLWithPath: root).appendingPathComponent("history checkout"))
         try model.terminals.openShell(worktree: root, probe: true)
         try model.terminals.openShell(worktree: root, probe: true, split: true)
         guard let origin = model.terminals.active else { throw KajoError("The probe shell did not open.") }
@@ -1131,6 +1132,11 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
                   model.pluginVisible, model.pluginPages.last?.reply.title == "Git: History" else {
                 throw KajoError("Git History did not open: \(model.pluginError ?? "no plugin result").")
             }
+            let page = model.pluginPages.last
+            guard page?.worktree == linked,
+                  page?.reply.rows.first?.label == "Linked worktree tip" else {
+                throw KajoError("Git History opened \(page?.worktree ?? "no checkout") at \(page?.reply.rows.first?.label ?? "no commit"); expected \(linked) at Linked worktree tip.")
+            }
         }
         func postKey(_ key: String, code: UInt16, modifiers: NSEvent.ModifierFlags = []) throws {
             guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers,
@@ -1145,7 +1151,15 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard try await waitFor({ origin.hasOutput && window.firstResponder === origin.terminal }) else {
             throw KajoError("The probe shell did not start and take focus.")
         }
+        origin.terminal.send(txt: "cd 'history checkout' && print -r -- KAJO_${ZSH_NAME}_LINKED_WORKTREE")
+        try postKey("\r", code: 36)
+        guard try await waitFor({
+            String(decoding: origin.terminal.getBufferAsData(), as: UTF8.self).contains("KAJO_zsh_LINKED_WORKTREE")
+        }) else {
+            throw KajoError("The probe shell did not enter the linked checkout.")
+        }
         try await openHistory()
+        print("PASS Kajo.app: Git Graph opened the branch in the focused shell after cd to a linked worktree.")
         guard try await waitFor({ model.pluginSelection != nil && window.firstResponder !== origin.terminal }) else {
             throw KajoError("Git History did not take keyboard focus.")
         }

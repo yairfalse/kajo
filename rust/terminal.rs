@@ -65,6 +65,7 @@ struct Pane {
     title: glib::WeakRef<gtk::Label>,
     close: glib::WeakRef<gtk::Button>,
     token: String,
+    child_pid: Rc<Cell<Option<i32>>>,
 }
 
 fn active_in(panes: &Panes, page: &gtk::Widget) -> Option<(vte::Terminal, Option<gtk::Label>)> {
@@ -287,6 +288,7 @@ impl Deck {
         let token = title_prefix.map(|_| issue_attention_token()).transpose()?;
         let pane_token = issue_attention_token()?;
         let launcher = Rc::new(Cell::new(None));
+        let child_pid = Rc::new(Cell::new(None));
         if let Some(token) = &token {
             self.attention.borrow_mut().tabs.push(AttentionTab {
                 widget: terminal.downgrade(),
@@ -326,6 +328,7 @@ impl Deck {
             title: label.downgrade(),
             close: close.downgrade(),
             token: pane_token.clone(),
+            child_pid: child_pid.clone(),
         });
         let index = if let Some(index) = self.widget.page_num(&split_page) {
             if let Some(tabs) = self
@@ -415,10 +418,12 @@ impl Deck {
         terminal.connect_child_exited({
             let in_progress = in_progress.clone();
             let launcher = launcher.clone();
+            let child_pid = child_pid.clone();
             let label = label.downgrade();
             move |terminal, _| {
                 in_progress.set(false);
                 launcher.set(None);
+                child_pid.set(None);
                 terminal.set_input_enabled(false);
                 if let Some(label) = label.upgrade() {
                     label.set_text(&format!("{} (ended)", label.text()));
@@ -539,8 +544,11 @@ impl Deck {
             None::<&gio::Cancellable>,
             move |result| {
                 if let Ok(pid) = result.as_ref() {
-                    if token.is_some() && in_progress.get() {
-                        launcher.set(launched_at.map(|time| (pid.0, time)));
+                    if in_progress.get() {
+                        child_pid.set(Some(pid.0));
+                        if token.is_some() {
+                            launcher.set(launched_at.map(|time| (pid.0, time)));
+                        }
                     }
                 }
                 if let Err(error) = result {
@@ -784,6 +792,18 @@ impl Deck {
             .map(|(_, path)| path.clone())
             .ok_or_else(|| Error::new("Open a terminal in a registered worktree first."))?;
         Ok((terminal, worktree))
+    }
+
+    pub fn child_directory(&self, terminal: &vte::Terminal) -> Option<std::path::PathBuf> {
+        let pid = self.panes.borrow().iter().find_map(|pane| {
+            (pane.terminal.upgrade().as_ref() == Some(terminal))
+                .then(|| pane.child_pid.get())
+                .flatten()
+        })?;
+        // Use the local PTY child, not an OSC directory supplied by terminal output.
+        std::fs::read_link(format!("/proc/{pid}/cwd"))
+            .ok()
+            .filter(|path| path.is_absolute())
     }
 
     pub fn selected_commit(&self) -> Result<SelectedCommit> {
