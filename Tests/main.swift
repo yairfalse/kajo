@@ -436,6 +436,47 @@ func verifyDesktop(appExecutable: URL, cliExecutable: URL, in dir: URL) throws {
     try require(keptWorkspace == broken && keptPreferences == prefs, "Startup rewrote optional state")
     print("PASS built app acknowledged JSON and Git and rejected malformed JSON and forged attention")
     print("PASS corrupt Workshop state and an unavailable configured shell left real shell and IPC usable")
+
+    // `kajo open` starts a separate instance for an isolated KAJO_DATA_DIR and
+    // must not return before that instance accepts publications.
+    let opened = dir.appendingPathComponent("opened", isDirectory: true)
+    try FileManager.default.createDirectory(at: opened, withIntermediateDirectories: false,
+                                            attributes: [.posixPermissions: 0o700])
+    environment["KAJO_DATA_DIR"] = opened.path
+    defer { stopListener(at: opened, waiting: 15) }
+    let opener = try launch(cliExecutable, ["open"])
+    defer { stop(opener) }
+    try require(wait(upTo: 20, for: { !opener.isRunning }), "kajo open did not return")
+    try require(opener.terminationReason == .exit && opener.terminationStatus == 0, "kajo open failed")
+    try publish(["view", "json"], input: #"["published right after kajo open"]"#)
+    print("PASS kajo open returned only after the new instance accepted publications")
+}
+
+/// Stop the app listening at an isolated test directory, identified by the
+/// kernel's peer PID for its socket rather than by process name.
+func stopListener(at directory: URL, waiting seconds: Double) {
+    let deadline = ProcessInfo.processInfo.systemUptime + seconds
+    var pid: pid_t = 0
+    while pid <= 0 && ProcessInfo.processInfo.systemUptime < deadline {
+        if let fd = try? LocalTransport.makeSocket() {
+            if (try? LocalTransport.withAddress(directory) { connect(fd, $0, $1) }) == 0 {
+                var size = socklen_t(MemoryLayout<pid_t>.size)
+                if getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &size) != 0 { pid = 0 }
+            }
+            close(fd)
+        }
+        if pid <= 0 { Thread.sleep(forTimeInterval: 0.05) }
+    }
+    guard pid > 0 else {
+        fputs("WARN: no Kajo instance answered at \(directory.path); nothing to stop.\n", stderr)
+        return
+    }
+    kill(pid, SIGTERM)
+    let stopBy = ProcessInfo.processInfo.systemUptime + 5
+    while kill(pid, 0) == 0 && ProcessInfo.processInfo.systemUptime < stopBy {
+        Thread.sleep(forTimeInterval: 0.05)
+    }
+    if kill(pid, 0) == 0 { kill(pid, SIGKILL) }
 }
 
 private struct TerminalDrain: Codable {

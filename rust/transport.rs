@@ -160,6 +160,34 @@ pub fn publish(directory: &Path, request: &Request) -> Result<()> {
     }
 }
 
+/// Wait until this user's Kajo listens at `directory`, for a launcher that
+/// returns before the app has started.
+pub fn wait_until_listening(directory: &Path, timeout: Duration) -> Result<()> {
+    check_private_dir(directory)?;
+    let socket = directory.join("socket");
+    let deadline = Instant::now() + timeout;
+    loop {
+        let error = match UnixStream::connect(&socket) {
+            // Peer credentials show the listener is this user's, not just a file.
+            Ok(stream) => return peer(&stream),
+            Err(error) => error,
+        };
+        // Until the app binds, the socket is missing or left from an earlier run.
+        let starting = matches!(
+            error.kind(),
+            io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+        );
+        if !starting || Instant::now() >= deadline {
+            return Err(Error::new(format!(
+                "Kajo did not start accepting publications at {} within {} seconds: {error}",
+                socket.display(),
+                timeout.as_secs_f32()
+            )));
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
 pub struct Server {
     listener: UnixListener,
     path: PathBuf,

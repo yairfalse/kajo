@@ -688,6 +688,36 @@ fn slow_publication_does_not_hold_up_others_and_workers_stay_bounded() {
 }
 
 #[test]
+fn opening_kajo_waits_until_its_socket_accepts_and_fails_if_it_never_does() {
+    use std::{
+        os::unix::net::UnixListener,
+        time::{Duration, Instant},
+    };
+    let fixture = Fixture::new();
+    let error = transport::wait_until_listening(&fixture.0, Duration::from_millis(200))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("did not start accepting publications"),
+        "{error}"
+    );
+    // A socket left behind by an exited app is not a listener.
+    drop(UnixListener::bind(fixture.0.join("socket")).unwrap());
+    assert!(transport::wait_until_listening(&fixture.0, Duration::from_millis(200)).is_err());
+
+    let directory = fixture.0.clone();
+    let delay = Duration::from_millis(300);
+    thread::spawn(move || {
+        thread::sleep(delay);
+        Server::bind(&directory).unwrap().serve(|_| Ok(()))
+    });
+    let begun = Instant::now();
+    transport::wait_until_listening(&fixture.0, Duration::from_secs(5)).unwrap();
+    assert!(begun.elapsed() >= delay);
+    transport::publish(&fixture.0, &Request::new(Selection::Json, "1".into(), None)).unwrap();
+}
+
+#[test]
 fn app_raises_its_open_file_limit_toward_the_hard_limit_without_lowering_it() {
     use transport::open_file_target;
     assert_eq!(open_file_target(256, libc::RLIM_INFINITY), Some(4096));
