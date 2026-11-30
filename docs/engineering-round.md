@@ -16,6 +16,10 @@ to the operator; it does not include publications that arrive while the
 view is being read. A missing revision stays unavailable. Attention is
 separate from review and does not authorize anything.
 
+The native font chooser lists installed monospace families alongside
+Automatic. It uses the existing editable setting: a choice changes the
+draft, and saving applies it to open panes without restarting their shells.
+
 The shared Rust store is local, bounded, and atomically replaced. It keeps
 human-authored notes separate from explicitly submitted tool output. It
 keeps small rendered inspector snapshots rather than replaying a plugin

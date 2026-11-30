@@ -3,6 +3,8 @@
 Open **Terminal Settings** from the command palette. Font, theme and scrollback
 changes apply to open terminals when saved. Reducing the scrollback limit can
 discard older lines. Changing the shell does not restart any existing shell.
+Use **Choose Font** to select an installed monospace family or restore
+**Automatic**. You can still type a family name.
 Use [the palette's shortcut editor](shortcuts.md) for key bindings.
 
 The local terminal settings file is `preferences.json` in Kajo's data

@@ -88,13 +88,55 @@ pub fn apply(terminal: &vte::Terminal, preferences: &Preferences) {
     );
 }
 
-fn setting(grid: &gtk::Grid, row: i32, text: &str, field: &impl IsA<gtk::Widget>) {
+fn setting(grid: &gtk::Grid, row: i32, text: &str, field: &impl IsA<gtk::Widget>) -> gtk::Label {
     let label = gtk::Label::with_mnemonic(text);
     label.set_xalign(0.0);
     label.set_mnemonic_widget(Some(field));
     field.set_hexpand(true);
     grid.attach(&label, 0, row, 1, 1);
     grid.attach(field, 1, row, 1, 1);
+    label
+}
+
+fn font_chooser(family: &gtk::Entry) -> gtk::MenuButton {
+    use glib::variant::ToVariant;
+
+    let button = gtk::MenuButton::builder().label("Choose Font").build();
+    let fonts = gio::Menu::new();
+    let installed = gio::Menu::new();
+    let mut families: Vec<_> = family
+        .pango_context()
+        .list_families()
+        .into_iter()
+        .filter(|face| face.is_monospace())
+        .map(|face| face.name().to_string())
+        .collect();
+    families.sort_unstable_by_key(|name| name.to_lowercase());
+    families.dedup();
+    let add = |menu: &gio::Menu, label: &str, value: &str| {
+        let item = gio::MenuItem::new(Some(label), None);
+        item.set_action_and_target_value(Some("font.choose"), Some(&value.to_variant()));
+        menu.append_item(&item);
+    };
+    add(&fonts, "Automatic", "");
+    for name in &families {
+        add(&installed, name, name);
+    }
+    if !families.is_empty() {
+        fonts.append_section(None, &installed);
+    }
+    let actions = gio::SimpleActionGroup::new();
+    let choose = gio::SimpleAction::new("choose", Some(glib::VariantTy::STRING));
+    let family = family.downgrade();
+    choose.connect_activate(move |_, name| {
+        if let Some((family, name)) = family.upgrade().zip(name.and_then(glib::Variant::str)) {
+            family.set_text(name);
+        }
+    });
+    actions.add_action(&choose);
+    button.insert_action_group("font", Some(&actions));
+    button.set_menu_model(Some(&fonts));
+    button
 }
 
 pub fn open(window: &gtk::ApplicationWindow, deck: Deck, data: PathBuf) {
@@ -134,7 +176,11 @@ pub fn open(window: &gtk::ApplicationWindow, deck: Deck, data: PathBuf) {
     let shell = gtk::Entry::builder()
         .placeholder_text("Use system shell")
         .build();
-    setting(&grid, 0, "_Font family", &family);
+    let font = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    family.set_hexpand(true);
+    font.append(&family);
+    font.append(&font_chooser(&family));
+    setting(&grid, 0, "_Font family", &font).set_mnemonic_widget(Some(&family));
     setting(&grid, 1, "Si_ze (pt)", &size);
     setting(&grid, 2, "_Line spacing (×)", &spacing);
     setting(&grid, 3, "_Theme", &theme);
@@ -264,6 +310,36 @@ pub fn open(window: &gtk::ApplicationWindow, deck: Deck, data: PathBuf) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn choosing_an_installed_font_updates_only_the_settings_draft() {
+        gtk::test_synced(|| {
+            use glib::variant::ToVariant;
+
+            let draft = gtk::Entry::new();
+            let button = font_chooser(&draft);
+            let installed = button
+                .menu_model()
+                .unwrap()
+                .item_link(1, "section")
+                .unwrap();
+            let selected = installed.item_attribute_value(0, "target", None).unwrap();
+            let name = selected.str().unwrap();
+            assert!(draft
+                .pango_context()
+                .list_families()
+                .iter()
+                .any(|face| { face.name().as_str() == name && face.is_monospace() }));
+            button
+                .activate_action("font.choose", Some(&selected))
+                .unwrap();
+            assert_eq!(draft.text().as_str(), name);
+            button
+                .activate_action("font.choose", Some(&"".to_variant()))
+                .unwrap();
+            assert!(draft.text().is_empty());
+        });
+    }
 
     #[test]
     fn settings_change_cursor_spacing_and_scrollback_on_an_existing_terminal() {

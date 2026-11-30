@@ -125,6 +125,7 @@ struct TerminalSettings: View {
 
     private final class Draft: ObservableObject {
         @Published var font = ""
+        @Published var installedFonts: [String] = []
         @Published var size = ""
         @Published var spacing = ""
         @Published var theme = TerminalTheme.kajo
@@ -145,7 +146,18 @@ struct TerminalSettings: View {
                 Button("Reset to Defaults") { show(.defaults) }.disabled(!state.loaded || state.working)
             }
             Form {
-                TextField("Monospace font", text: $state.font, prompt: Text("Automatic"))
+                HStack {
+                    TextField("Monospace font", text: $state.font, prompt: Text("Automatic"))
+                    Menu("Choose Font") {
+                        Button("Automatic") { state.font = "" }
+                        if !state.installedFonts.isEmpty {
+                            Divider()
+                            ForEach(state.installedFonts, id: \.self) { name in
+                                Button(name) { state.font = name }
+                            }
+                        }
+                    }.fixedSize()
+                }
                 TextField("Font size (pt)", text: $state.size)
                 TextField("Line spacing (×)", text: $state.spacing)
                 Picker("Color theme", selection: $state.theme) {
@@ -180,7 +192,14 @@ struct TerminalSettings: View {
         }
         .padding(20).frame(width: 535)
         .interactiveDismissDisabled(state.working)
-        .task { reload() }
+        .task {
+            reload()
+            let manager = NSFontManager.shared
+            state.installedFonts = manager.availableFontFamilies.filter { family in
+                manager.font(withFamily: family, traits: .fixedPitchFontMask, weight: 5, size: 13)?
+                    .isFixedPitch == true
+            }.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+        }
     }
 
     private func show(_ settings: TerminalPreferences) {
