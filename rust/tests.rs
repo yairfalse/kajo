@@ -153,6 +153,91 @@ fn context_checkpoint_does_not_review_later_publications_or_dismiss_attention() 
 }
 
 #[test]
+fn return_groups_put_attention_first_and_separate_new_publications_from_earlier_ones() {
+    use crate::context::{self, Action, GroupKind, NoteKind};
+    let fixture = Fixture::new();
+    let workspace = "/return-groups";
+    let view = |title: &str| crate::ViewData {
+        title: title.into(),
+        text: String::new(),
+        tree: None,
+    };
+    assert!(context::snapshot(&fixture.0, workspace)
+        .unwrap()
+        .groups
+        .is_empty());
+    let latest =
+        |fixture: &Fixture| context::snapshot(&fixture.0, workspace).unwrap().records[0].id;
+    context::change(
+        &fixture.0,
+        workspace,
+        Action::SaveNote {
+            id: None,
+            kind: NoteKind::Decision,
+            text: "Keep the old flag".into(),
+        },
+    )
+    .unwrap();
+    let note = latest(&fixture);
+    context::record_publication(&fixture.0, workspace, &view("Seen result"), None).unwrap();
+    let seen = latest(&fixture);
+    context::record_terminal_exit(&fixture.0, workspace, Some(1)).unwrap();
+    let old_exit = latest(&fixture);
+    context::record_attention(&fixture.0, workspace, "Settled", None).unwrap();
+    let settled = latest(&fixture);
+    context::change(
+        &fixture.0,
+        workspace,
+        Action::DismissAttention { id: settled },
+    )
+    .unwrap();
+    context::record_attention(&fixture.0, workspace, "Still waiting", None).unwrap();
+    let waiting = latest(&fixture);
+    let reviewed = context::snapshot(&fixture.0, workspace).unwrap();
+    context::change(&fixture.0, workspace, reviewed.mark_reviewed()).unwrap();
+    context::record_publication(&fixture.0, workspace, &view("New result"), None).unwrap();
+    let new = latest(&fixture);
+    context::record_terminal_exit(&fixture.0, workspace, Some(0)).unwrap();
+    let new_exit = latest(&fixture);
+    context::record_publication(&fixture.0, workspace, &view("Newest result"), None).unwrap();
+    let newest = latest(&fixture);
+
+    let groups: Vec<_> = context::snapshot(&fixture.0, workspace)
+        .unwrap()
+        .groups
+        .into_iter()
+        .map(|group| (group.kind, group.title, group.records))
+        .collect();
+    assert_eq!(
+        groups,
+        [
+            (GroupKind::Attention, "Needs Attention", vec![waiting]),
+            (
+                GroupKind::NewPublications,
+                "New Tool Publications",
+                vec![newest, new]
+            ),
+            (
+                GroupKind::TerminalExits,
+                "Observed Terminal Exits",
+                vec![new_exit]
+            ),
+            (GroupKind::Notes, "Notes", vec![note]),
+            (
+                GroupKind::EarlierPublications,
+                "Earlier Tool Publications",
+                vec![seen]
+            ),
+            (
+                GroupKind::EarlierActivity,
+                "Earlier Activity",
+                vec![settled, old_exit]
+            ),
+        ]
+    );
+}
+
+#[test]
 fn context_keeps_individual_request_sources_and_does_not_treat_observed_exits_as_notes() {
     use crate::context::{self, Action, RecordKind, Source};
     let fixture = Fixture::new();

@@ -72,6 +72,9 @@ func verifyPluginBridge(in dir: URL, commit: String) throws {
     try ContextSnapshot.change(workspace: dir.path, action: examined.markReviewed)
     let returned = try ContextSnapshot.load(workspace: dir.path)
     guard let newest = returned.records.first else { throw KajoError("Return lost the publication") }
+    try require(returned.groups.map(\.kind) == ["new_publications", "notes"] &&
+                returned.groups.first?.title == "New Tool Publications" && returned.groups.first?.records == [newest.id],
+                "Return's shared groups were lost across the bridge")
     try require(examined.changes != nil && returned.checkpoint?.changes == examined.changes,
                 "The review checkpoint lost the Git status counts across the bridge")
     try require(newest.kind == .publication && newest.hasEvidence && newest.id > (returned.checkpoint?.through ?? 0),

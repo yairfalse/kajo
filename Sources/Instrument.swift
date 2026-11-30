@@ -334,6 +334,7 @@ struct WorktreeChanges: Codable, Equatable, Sendable {
 }
 
 struct ContextSnapshot: Decodable, Sendable {
+    struct Group: Decodable, Sendable { let kind: String; let title: String; let records: [UInt64] }
     struct Checkpoint: Decodable, Sendable {
         let through: UInt64
         let timestamp: UInt64
@@ -361,10 +362,11 @@ struct ContextSnapshot: Decodable, Sendable {
     let revisionStatus: String
     let changes: WorktreeChanges?
     let records: [Record]
+    let groups: [Group]
     let historyTrimmed: Bool
 
     private enum CodingKeys: String, CodingKey {
-        case through, checkpoint, revision, changes, records
+        case through, checkpoint, revision, changes, records, groups
         case revisionStatus = "revision_status", historyTrimmed = "history_trimmed"
     }
 

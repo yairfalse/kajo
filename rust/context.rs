@@ -89,7 +89,84 @@ pub struct Snapshot {
     pub revision_status: String,
     pub changes: Option<WorktreeChanges>,
     pub records: Vec<Record>,
+    /// Record IDs as Return shows them, so both desktops group alike.
+    pub groups: Vec<Group>,
     pub history_trimmed: bool,
+}
+
+/// A Return section. Outstanding attention comes first; new publications are
+/// kept apart from earlier material.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupKind {
+    Attention,
+    NewPublications,
+    TerminalExits,
+    Notes,
+    EarlierPublications,
+    EarlierActivity,
+}
+
+impl GroupKind {
+    const ORDER: [Self; 6] = [
+        Self::Attention,
+        Self::NewPublications,
+        Self::TerminalExits,
+        Self::Notes,
+        Self::EarlierPublications,
+        Self::EarlierActivity,
+    ];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Attention => "Needs Attention",
+            Self::NewPublications => "New Tool Publications",
+            Self::TerminalExits => "Observed Terminal Exits",
+            Self::Notes => "Notes",
+            Self::EarlierPublications => "Earlier Tool Publications",
+            Self::EarlierActivity => "Earlier Activity",
+        }
+    }
+
+    /// `seen` is the last checkpoint's record ID, or 0 without one.
+    fn of(record: &Record, seen: u64) -> Self {
+        match record.kind {
+            RecordKind::Attention if record.outstanding => Self::Attention,
+            RecordKind::Publication if record.id > seen => Self::NewPublications,
+            RecordKind::Publication => Self::EarlierPublications,
+            RecordKind::TerminalExit if record.id > seen => Self::TerminalExits,
+            RecordKind::Attention | RecordKind::TerminalExit => Self::EarlierActivity,
+            RecordKind::Note
+            | RecordKind::Question
+            | RecordKind::Decision
+            | RecordKind::Bookmark => Self::Notes,
+        }
+    }
+}
+
+/// The records in one Return section, newest first. Empty sections are omitted.
+#[derive(Debug, Serialize)]
+pub struct Group {
+    pub kind: GroupKind,
+    pub title: &'static str,
+    pub records: Vec<u64>,
+}
+
+fn groups(records: &[Record], checkpoint: Option<&Checkpoint>) -> Vec<Group> {
+    let seen = checkpoint.map_or(0, |point| point.through);
+    GroupKind::ORDER
+        .into_iter()
+        .map(|kind| Group {
+            kind,
+            title: kind.title(),
+            records: records
+                .iter()
+                .filter(|record| GroupKind::of(record, seen) == kind)
+                .map(|record| record.id)
+                .collect(),
+        })
+        .filter(|group| !group.records.is_empty())
+        .collect()
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -233,6 +310,7 @@ pub fn snapshot(data: &Path, workspace: &str) -> Result<Snapshot> {
     area.records.reverse();
     Ok(Snapshot {
         through: store.through,
+        groups: groups(&area.records, area.checkpoint.as_ref()),
         checkpoint: area.checkpoint,
         revision,
         revision_status: revision_status.into(),
