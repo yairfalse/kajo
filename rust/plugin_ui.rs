@@ -57,6 +57,7 @@ pub fn open(
         .default_height(540)
         .title("Kajo Workbench")
         .build();
+    window.add_css_class("kajo-instrument");
     let root = gtk::Box::new(gtk::Orientation::Vertical, 8);
     root.set_margin_top(16);
     root.set_margin_bottom(16);
@@ -115,9 +116,6 @@ pub fn open(
     root.append(&text_scroll);
     let rows = gtk::ListBox::new();
     rows.set_activate_on_single_click(false);
-    // Theme row padding would separate the graph segments at every commit.
-    let css = gtk::CssProvider::new();
-    css.load_from_data(".kajo-plugin-row { padding: 0; }");
     let list_scroll = gtk::ScrolledWindow::builder()
         .child(&rows)
         .vexpand(true)
@@ -220,17 +218,6 @@ pub fn open(
                 }
             }
         }
-    });
-    gtk::style_context_add_provider_for_display(
-        &gtk::prelude::WidgetExt::display(&window),
-        &css,
-        gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
-    );
-    window.connect_destroy(move |window| {
-        gtk::style_context_remove_provider_for_display(
-            &gtk::prelude::WidgetExt::display(window),
-            &css,
-        );
     });
     pane.render();
     if command.confirm {

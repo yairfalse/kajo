@@ -33,12 +33,14 @@ pub struct Deck {
     panes: Panes,
     on_focus: PaneFocus,
     on_exit: PaneExit,
+    on_appearance: Appearance,
     preferences: Rc<RefCell<Preferences>>,
 }
 
 type Panes = Rc<RefCell<Vec<Pane>>>;
 type PaneFocus = Rc<RefCell<Option<Box<dyn Fn(&vte::Terminal)>>>>;
 type PaneExit = Rc<RefCell<Option<Box<dyn Fn(&str, Option<u8>)>>>>;
+type Appearance = Rc<RefCell<Option<Box<dyn Fn(&Preferences)>>>>;
 pub type SourceRoute = (String, Source);
 
 struct Pane {
@@ -201,7 +203,7 @@ struct AttentionTabs {
 
 struct AttentionTab {
     widget: glib::WeakRef<vte::Terminal>,
-    mark: glib::WeakRef<gtk::Label>,
+    mark: glib::WeakRef<gtk::Box>,
     token: String,
     launcher: Rc<Cell<Option<(i32, u64)>>>,
     pending: Option<PendingAttention>,
@@ -265,6 +267,7 @@ impl Deck {
             panes,
             on_focus: Rc::default(),
             on_exit: Rc::default(),
+            on_appearance: Rc::default(),
             preferences: Rc::new(RefCell::new(preferences)),
         }
     }
@@ -581,9 +584,12 @@ impl Deck {
         terminal.add_controller(keys);
 
         let label = gtk::Label::new(Some(&title));
-        label.set_ellipsize(gtk::pango::EllipsizeMode::End);
-        label.set_max_width_chars(30);
-        let mark = gtk::Label::new(Some("●"));
+        fit_tab_label(&label);
+        // A request shows a small square; the tab's description carries the words.
+        let mark = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        mark.add_css_class("kajo-attention");
+        mark.set_valign(gtk::Align::Center);
+        mark.set_tooltip_text(Some("Needs attention"));
         mark.set_visible(false);
         let token = issue_attention_token()?;
         let pane_token = issue_attention_token()?;
@@ -656,8 +662,7 @@ impl Deck {
         } else {
             let tabs = gtk::Box::new(gtk::Orientation::Horizontal, 6);
             let name = gtk::Label::new(None);
-            name.set_ellipsize(gtk::pango::EllipsizeMode::End);
-            name.set_max_width_chars(35);
+            fit_tab_label(&name);
             name.set_visible(false);
             bind_tab_title(&name, &label);
             tabs.append(&name);
@@ -754,7 +759,7 @@ impl Deck {
                 child_pid.set(None);
                 terminal.set_input_enabled(false);
                 if let Some(mark) = mark.upgrade() {
-                    mark.set_visible(false);
+                    show_attention(&mark, false);
                 }
                 if let Some(label) = label.upgrade() {
                     label.set_text(&format!("{} (ended)", label.text()));
@@ -1142,7 +1147,16 @@ impl Deck {
                 terminal_settings::apply(&terminal, &preferences);
             }
         }
+        if let Some(callback) = self.on_appearance.borrow().as_ref() {
+            callback(&preferences);
+        }
         self.preferences.replace(preferences);
+    }
+
+    /// Called with the new settings whenever open panes are restyled, so
+    /// the window chrome can follow the terminal theme.
+    pub fn on_preferences_applied(&self, callback: impl Fn(&Preferences) + 'static) {
+        self.on_appearance.replace(Some(Box::new(callback)));
     }
 
     pub fn note_attention(&self, signal: AttentionSignal, receipt: String) -> Result<SourceRoute> {
@@ -1176,7 +1190,7 @@ impl Deck {
             reason: signal.reason,
             receipt,
         });
-        mark.set_visible(true);
+        show_attention(&mark, true);
         Ok(route)
     }
 
@@ -1202,7 +1216,7 @@ impl Deck {
         }) {
             tab.pending = None;
             if let Some(mark) = tab.mark.upgrade() {
-                mark.set_visible(false);
+                show_attention(&mark, false);
             }
         }
     }
@@ -1223,7 +1237,7 @@ impl Deck {
                 .min_by_key(|tab| tab.pending.as_ref().map(|pending| pending.order))?;
             let reason = tab.pending.take()?.reason;
             if let Some(mark) = tab.mark.upgrade() {
-                mark.set_visible(false);
+                show_attention(&mark, false);
             }
             (tab.widget.upgrade()?, reason)
         };
@@ -1378,12 +1392,39 @@ impl Deck {
     }
 }
 
+/// Show or clear a tab's attention square. Colour is never the only cue:
+/// the square is a shape, and the tab carries the words for assistive tools.
+fn show_attention(mark: &gtk::Box, pending: bool) {
+    mark.set_visible(pending);
+    if let Some(tab) = mark.parent() {
+        if pending {
+            tab.update_property(&[gtk::accessible::Property::Description("Needs attention")]);
+        } else {
+            tab.reset_property(gtk::AccessibleProperty::Description);
+        }
+    }
+}
+
 fn pane_orientation(stacked: bool) -> gtk::Orientation {
     if stacked {
         gtk::Orientation::Vertical
     } else {
         gtk::Orientation::Horizontal
     }
+}
+
+/// GTK gives notebook tabs their minimum width, which for an ellipsized
+/// label is a lone "…". Ask for the title's own width, up to a limit.
+fn fit_tab_label(label: &gtk::Label) {
+    const LIMIT: usize = 28;
+    label.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+    label.set_max_width_chars(LIMIT as i32);
+    let fit = |label: &gtk::Label| {
+        let chars = label.text().chars().count().clamp(1, LIMIT);
+        label.set_width_chars(chars as i32);
+    };
+    fit(label);
+    label.connect_label_notify(fit);
 }
 
 fn bind_tab_title(name: &gtk::Label, automatic: &gtk::Label) {

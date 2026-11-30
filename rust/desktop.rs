@@ -5,6 +5,8 @@ fn main() {
 }
 
 #[cfg(target_os = "linux")]
+mod chrome;
+#[cfg(target_os = "linux")]
 mod palette;
 #[cfg(target_os = "linux")]
 mod plugin_setup;
@@ -23,6 +25,7 @@ mod workspace_navigation;
 
 #[cfg(target_os = "linux")]
 mod linux {
+    use super::chrome;
     use super::palette;
     use super::plugin_setup;
     use super::plugin_ui;
@@ -147,41 +150,82 @@ mod linux {
         text.replace('\0', "�")
     }
 
-    fn style_window(window: &gtk::ApplicationWindow) {
-        let css = gtk::CssProvider::new();
-        css.load_from_data(
-            "
-            .kajo-window, .kajo-window .kajo-header, .kajo-window .kajo-tabs > header {
-                background: #282c34;
-                color: #ffffff;
-                box-shadow: none;
-            }
-            .kajo-window .kajo-header { border: none; }
-            .kajo-window .kajo-header button, .kajo-window .kajo-tabs > header button {
-                color: #b8bfcc;
-            }
-            .kajo-window .kajo-header button:hover, .kajo-window .kajo-tabs > header button:hover {
-                background: #323845;
-                color: #ffffff;
-            }
-            .kajo-window .kajo-tabs > header tab { color: #b8bfcc; }
-            .kajo-window .kajo-tabs > header tab:checked {
-                background: #323845;
-                color: #ffffff;
-                border-radius: 6px;
-            }
-            .kajo-window .kajo-screen { padding: 4px 8px; }
-            .kajo-window .kajo-status { background: #323845; color: #ffffff; padding: 4px 8px; }
-            .kajo-window .kajo-find { background: #323845; color: #ffffff; border-radius: 8px; padding: 5px; }
-            .kajo-window .kajo-find entry, .kajo-window .kajo-find button { color: #ffffff; background: #282c34; }
-            ",
-        );
-        gtk::style_context_add_provider_for_display(
-            &gtk::prelude::WidgetExt::display(window),
-            &css,
-            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
-        );
+    /// Install the theme-derived chrome for this window's display.
+    fn style_window(
+        window: &gtk::ApplicationWindow,
+        preferences: &Preferences,
+    ) -> Rc<chrome::Look> {
+        let look = chrome::Look::install(&gtk::prelude::WidgetExt::display(window));
+        look.apply(preferences);
         window.add_css_class("kajo-window");
+        Rc::new(look)
+    }
+
+    /// When a tab is split, a 2px focus bar marks the active pane. The bar is
+    /// an overlay, so it never changes a terminal's grid.
+    fn mark_active_pane(surface: &gtk::Overlay, deck: &Deck) -> Rc<dyn Fn()> {
+        let bar = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        bar.add_css_class("kajo-pane-focus");
+        bar.set_can_target(false);
+        bar.set_visible(false);
+        surface.add_overlay(&bar);
+        let split_active = {
+            let deck = deck.clone();
+            move || {
+                let terminal = deck.active()?;
+                let page = terminal.parent().and_downcast::<gtk::Paned>()?;
+                (page.start_child().is_some() && page.end_child().is_some()).then_some(terminal)
+            }
+        };
+        surface.connect_get_child_position({
+            let (bar, split_active) = (bar.downgrade(), split_active.clone());
+            move |overlay, child| {
+                if bar
+                    .upgrade()
+                    .as_ref()
+                    .map(|bar| bar.upcast_ref::<gtk::Widget>())
+                    != Some(child)
+                {
+                    return None;
+                }
+                let bounds = split_active()?.compute_bounds(overlay)?;
+                Some(gtk::gdk::Rectangle::new(
+                    bounds.x().round() as i32,
+                    bounds.y().round() as i32,
+                    bounds.width().round() as i32,
+                    2,
+                ))
+            }
+        });
+        let refresh: Rc<dyn Fn()> = Rc::new({
+            let (bar, overlay) = (bar.downgrade(), surface.downgrade());
+            move || {
+                if let (Some(bar), Some(overlay)) = (bar.upgrade(), overlay.upgrade()) {
+                    bar.set_visible(split_active().is_some());
+                    overlay.queue_allocate();
+                }
+            }
+        });
+        deck.widget.connect_page_added({
+            let refresh = refresh.clone();
+            move |_, page, _| {
+                if let Some(page) = page.downcast_ref::<gtk::Paned>() {
+                    for property in ["end-child", "position", "orientation"] {
+                        let refresh = refresh.clone();
+                        page.connect_notify_local(Some(property), move |_, _| refresh());
+                    }
+                }
+            }
+        });
+        for signal in ["page-removed", "switch-page"] {
+            let refresh = refresh.clone();
+            deck.widget.connect_local(signal, true, move |_| {
+                let refresh = refresh.clone();
+                glib::idle_add_local_once(move || refresh());
+                None
+            });
+        }
+        refresh
     }
 
     fn button(label: &str, row: &gtk::Box) -> gtk::Button {
@@ -431,12 +475,8 @@ mod linux {
             .default_height(580)
             .build();
         window.set_icon_name(Some(APP_ID));
-        style_window(&window);
         let layout = gtk::Box::new(gtk::Orientation::Vertical, 8);
-        layout.set_margin_top(12);
-        layout.set_margin_bottom(12);
-        layout.set_margin_start(12);
-        layout.set_margin_end(12);
+        layout.add_css_class("kajo-instrument");
 
         let projects = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         let project = gtk::ComboBoxText::new();
@@ -497,6 +537,7 @@ mod linux {
                 status.set_text(&safe(&format!("Terminal settings: {error}")));
                 Preferences::default()
             });
+        let look = style_window(&window, &preferences);
         let (
             deck,
             panel,
@@ -507,8 +548,10 @@ mod linux {
             controls,
             find_bar,
             return_button,
+            pane_bar,
         ) = {
             let heading = gtk::Label::new(None);
+            heading.add_css_class("kajo-heading");
             heading.set_ellipsize(gtk::pango::EllipsizeMode::End);
             heading.set_max_width_chars(52);
             heading.connect_label_notify({
@@ -526,6 +569,7 @@ mod linux {
                 }
             });
             let deck = Deck::new(&heading, preferences);
+            deck.on_preferences_applied(move |preferences| look.apply(preferences));
             let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
             let inspect_here = gtk::Button::with_label("Inspect Here");
             let agent = gtk::Button::with_label("Start Agent");
@@ -535,6 +579,7 @@ mod linux {
             let surface = gtk::Overlay::new();
             surface.set_child(Some(&deck.widget));
             let find_bar = FindBar::install(&surface, &deck.widget);
+            let pane_bar = mark_active_pane(&surface, &deck);
             panel.set_start_child(Some(&surface));
             panel.set_end_child(Some(&layout));
             panel.set_resize_start_child(true);
@@ -546,23 +591,38 @@ mod linux {
             let header = gtk::HeaderBar::new();
             header.add_css_class("kajo-header");
             header.set_title_widget(Some(&heading));
+            // Without a tab strip, a hairline separates the title bar from the shell.
+            let ruled = {
+                let header = header.downgrade();
+                move |heading: &gtk::Label| {
+                    if let Some(header) = header.upgrade() {
+                        if heading.is_visible() {
+                            header.add_css_class("kajo-ruled");
+                        } else {
+                            header.remove_css_class("kajo-ruled");
+                        }
+                    }
+                }
+            };
+            ruled(&heading);
+            heading.connect_visible_notify(ruled);
             let commands_button = gtk::Button::from_icon_name("system-run-symbolic");
-            commands_button.add_css_class("flat");
+            commands_button.add_css_class("kajo-action");
             commands_button.set_tooltip_text(Some("Commands (Ctrl+Shift+K)"));
             commands_button.update_property(&[gtk::accessible::Property::Label("Commands")]);
             header.pack_end(&commands_button);
             let plugins = gtk::Button::with_label("Plugins");
-            plugins.add_css_class("flat");
+            plugins.add_css_class("kajo-action");
             plugins.set_sensitive(false);
             plugins.set_tooltip_text(Some("Loading plugins…"));
             header.pack_start(&plugins);
             let graph = gtk::Button::with_label("Git Graph");
-            graph.add_css_class("flat");
+            graph.add_css_class("kajo-action");
             graph.set_sensitive(false);
             graph.set_tooltip_text(Some("Loading plugins…"));
             header.pack_start(&graph);
             let return_button = gtk::Button::with_label("Return");
-            return_button.add_css_class("flat");
+            return_button.add_css_class("kajo-action");
             return_button
                 .set_tooltip_text(Some("Review context for this pane’s starting workspace"));
             header.pack_start(&return_button);
@@ -579,6 +639,7 @@ mod linux {
                 [commands_button, plugins, graph],
                 find_bar,
                 return_button,
+                pane_bar,
             )
         };
         deck.on_pane_focus({
@@ -587,6 +648,7 @@ mod linux {
                 if let Some(bar) = bar.upgrade() {
                     bar.pane_focused(terminal);
                 }
+                pane_bar();
             }
         });
         let navigation = Navigator::new(&window, &deck, &status, &data);
@@ -892,6 +954,7 @@ mod linux {
                         }
                     },
                 );
+                return_window.add_css_class("kajo-instrument");
                 opened.replace(Some((workspace, return_window.downgrade())));
             }
         });
