@@ -81,7 +81,7 @@ struct ReturnPane: View {
             }.disabled(state.working || state.snapshot == nil).padding(12)
         }
         .frame(minWidth: 350, idealWidth: 415)
-        .background(.background)
+        .background(Color(nsColor: InstrumentStyle.rail))
         .onExitCommand(perform: close)
         .task { load() }
         .confirmationDialog("Clear Return History?", isPresented: $state.confirmClear, titleVisibility: .visible) {
