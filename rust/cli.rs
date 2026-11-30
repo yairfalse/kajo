@@ -89,7 +89,7 @@ fn open_desktop() -> Result<()> {
 }
 
 fn publish(args: &[String]) -> Result<()> {
-    let (request, name) = match args {
+    let (mut request, name) = match args {
         [] => return open_desktop(),
         [open] if open == "open" => return open_desktop(),
         [plugin, action, rest @ ..] if plugin == "plugin" => return manage_plugin(action, rest),
@@ -140,6 +140,9 @@ fn publish(args: &[String]) -> Result<()> {
         }
         _ => return Err(Error::new(USAGE)),
     };
+    request.pane = env::var(kajo::PANE_TOKEN_ENV)
+        .ok()
+        .filter(|token| token.len() == 32 && token.bytes().all(|byte| byte.is_ascii_hexdigit()));
     transport::publish(&Locations::resolve()?.runtime, &request)?;
     println!("Opened {name} in Kajo.");
     Ok(())

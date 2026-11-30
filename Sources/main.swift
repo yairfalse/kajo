@@ -35,6 +35,8 @@ final class Workshop: ObservableObject {
     var pluginOrigin: UUID?
     var pluginSetupChanged = false
     let pluginLoadQueue = DispatchQueue(label: "app.kajo.plugins", qos: .utility)
+    private var resultOrigin: UUID?
+    private var deferredPublication: (view: ViewData, origin: UUID?)?
     let palette = PaletteState()
     let terminals = TerminalDeck()
     private var directory: URL?
@@ -64,7 +66,11 @@ final class Workshop: ObservableObject {
                             }
                         } else {
                             let view = try Inspector.inspect(request)
-                            DispatchQueue.main.sync { self?.show(view) }
+                            DispatchQueue.main.sync {
+                                guard let self else { return }
+                                let origin = request.pane.flatMap(self.terminals.pane) ?? self.terminals.active
+                                self.showPublication(view, from: origin)
+                            }
                         }
                     }
                 }
@@ -122,6 +128,11 @@ final class Workshop: ObservableObject {
         catch { status = error.localizedDescription }
     }
 
+    func splitTerminal(probe: Bool = false) {
+        do { try terminals.openShell(worktree: terminals.active?.worktree, probe: probe, split: true) }
+        catch { status = error.localizedDescription }
+    }
+
     func closeTerminal(_ session: TerminalSession) {
         if !session.finished {
             let alert = NSAlert()
@@ -137,11 +148,16 @@ final class Workshop: ObservableObject {
     func toggleWorkshop() {
         visible.toggle()
         if visible { resultVisible = false; if pluginVisible { closePlugin() } }
-        if !visible { terminals.focus() }
+        if !visible { showDeferredPublication(); terminals.focus() }
     }
 
     func hideResult() {
+        let returnTo = resultVisible ? resultOrigin : nil
         resultVisible = false
+        if let origin = returnTo.flatMap({ id in terminals.sessions.first { $0.id == id } }) {
+            terminals.activate(origin)
+        }
+        resultOrigin = nil
         terminals.focus()
     }
 
@@ -311,9 +327,12 @@ final class Workshop: ObservableObject {
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.busy = false
-                guard self.terminals.active === session else { return }
+                guard self.terminals.active === session else {
+                    self.status = "Result not opened: the active pane changed."
+                    return
+                }
                 switch result {
-                case let .success(view): self.show(view); self.previewURL = preview
+                case let .success(view): self.show(view, from: session); self.previewURL = preview
                 case let .failure(error): self.status = error.localizedDescription
                 }
                 self.terminals.focus()
@@ -379,6 +398,7 @@ final class Workshop: ObservableObject {
     func inspect() {
         guard !busy else { return }
         busy = true
+        let origin = terminals.active
         let request = Request(kind: kind, value: selection, directory: repository)
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let result = Result { try Inspector.inspect(request) }
@@ -386,16 +406,33 @@ final class Workshop: ObservableObject {
                 guard let self else { return }
                 self.busy = false
                 switch result {
-                case let .success(view): self.show(view)
+                case let .success(view): self.show(view, from: origin)
                 case let .failure(error): self.status = error.localizedDescription
                 }
             }
         }
     }
 
-    private func show(_ view: ViewData) {
+    private func showPublication(_ view: ViewData, from origin: TerminalSession?) {
+        guard !pluginVisible && !visible else {
+            deferredPublication = (view, origin?.id)
+            status = "\(view.title) received. Close the current view to see it."
+            return
+        }
+        show(view, from: origin)
+    }
+
+    func showDeferredPublication() {
+        guard !pluginVisible && !visible, let publication = deferredPublication else { return }
+        let origin = terminals.sessions.first { $0.id == publication.origin }
+        show(publication.view, from: origin)
+    }
+
+    private func show(_ view: ViewData, from origin: TerminalSession?) {
+        deferredPublication = nil
         if pluginVisible { discardPlugin() }
         inspector = view
+        resultOrigin = origin?.id
         previewURL = nil
         visible = false
         resultVisible = true
@@ -531,6 +568,12 @@ struct KajoView: View {
     var commands: [KajoCommand] {
         let builtins: [KajoCommand] = [
             .init(title: "New Shell", detail: "Open another terminal · ⌘T", action: model.terminal),
+            .init(title: "Split Terminal", detail: "Open a second shell in this tab", action: { model.splitTerminal() }),
+            .init(title: "Focus Other Pane", detail: "Switch terminals within this tab", action: deck.focusOtherPane),
+            .init(title: "Widen Pane", detail: "Move the terminal divider", action: { deck.resizePane(48) }),
+            .init(title: "Narrow Pane", detail: "Move the terminal divider", action: { deck.resizePane(-48) }),
+            .init(title: "Back to Terminal", detail: "Dismiss inspection and return to its pane",
+                  action: { if model.pluginVisible { model.closePlugin() } else { model.hideResult() } }),
             .init(title: "Find in Terminal", detail: "Search the active tab’s scrollback · ⌘F", action: deck.showFind),
             .init(title: "Increase Text Size", detail: "Active terminal · ⌘+", action: { deck.zoom(1) }),
             .init(title: "Decrease Text Size", detail: "Active terminal · ⌘−", action: { deck.zoom(-1) }),
@@ -559,13 +602,23 @@ struct KajoView: View {
             titlebar
             HSplitView {
                 if let active = deck.active {
-                    TerminalSurface(session: active).id(active.id)
-                        .padding(.horizontal, 8).padding(.vertical, 4)
-                        .frame(minWidth: 300, minHeight: 220)
-                        .background(Color(nsColor: InstrumentStyle.field))
-                        .overlay(alignment: .topTrailing) {
-                            if deck.findVisible { TerminalFind(deck: deck) }
+                    HSplitView {
+                        ForEach(deck.visiblePanes) { pane in
+                            TerminalSurface(session: pane).id(pane.id)
+                                .padding(.horizontal, 8).padding(.vertical, 4)
+                                .frame(minWidth: deck.visiblePanes.count > 1 ? 160 : 300, minHeight: 220)
+                                .background(Color(nsColor: InstrumentStyle.field))
+                                .overlay(alignment: .top) {
+                                    if deck.visiblePanes.count > 1 && active === pane {
+                                        Rectangle().fill(Color(nsColor: InstrumentStyle.detail))
+                                            .frame(height: 1).allowsHitTesting(false)
+                                    }
+                                }
+                                .overlay(alignment: .topTrailing) {
+                                    if deck.findVisible && active === pane { TerminalFind(deck: deck) }
+                                }
                         }
+                    }
                 } else {
                     Button("New Shell", action: model.terminal)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -626,7 +679,7 @@ struct KajoView: View {
     private var titlebar: some View {
         HStack(spacing: 0) {
             TitlebarDragRegion().frame(width: 82)
-            if deck.sessions.count > 1 {
+            if deck.tabs.count > 1 {
                 tabStrip
             } else {
                 ZStack(alignment: .leading) {
@@ -654,15 +707,15 @@ struct KajoView: View {
             ScrollViewReader { scroll in
                 ScrollView(.horizontal) {
                     HStack(spacing: 4) {
-                        ForEach(deck.sessions) { session in
-                            TerminalTab(session: session, selected: deck.active === session,
-                                        activate: { deck.activate(session); deck.focus() },
-                                        close: { model.closeTerminal(session) })
+                        ForEach(deck.tabs) { session in
+                            TerminalTab(session: session, selected: deck.active.map { deck.tabID(for: $0) } == session.id,
+                                        activate: { deck.activate(deck.preferredPane(in: session)); deck.focus() },
+                                        close: { model.closeTerminal(deck.preferredPane(in: session)) })
                                 .id(session.id)
                         }
                     }
                 }.scrollIndicators(.hidden)
-                    .onChange(of: deck.active?.id, initial: true) { _, id in
+                    .onChange(of: deck.active.map { deck.tabID(for: $0) }, initial: true) { _, id in
                         if let id { scroll.scrollTo(id) }
                     }
             }
@@ -688,8 +741,7 @@ struct KajoView: View {
                                                 configuration: NSWorkspace.OpenConfiguration())
                     }
                 }
-                Button(action: model.hideResult) { Image(systemName: "xmark") }
-                    .accessibilityLabel("Close preview")
+                Button("Back to Terminal", action: model.hideResult)
             }
             if let tree = inspector.tree {
                 ScrollView { OutlineGroup([tree], id: \.id, children: \.branches) { node in
@@ -705,6 +757,7 @@ struct KajoView: View {
                 }
             }
         }.padding(12).frame(minWidth: 300, idealWidth: 420, maxHeight: .infinity, alignment: .topLeading)
+            .onExitCommand(perform: model.hideResult)
     }
 
 }
@@ -744,6 +797,7 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return nil
         }
         if gitReviewProbe {
+            model.start()
             runGitReviewProbe()
         } else if typingProbe {
             runTypingProbe()
@@ -764,9 +818,9 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         else { window?.performClose(nil) }
     }
     @objc func selectTab(_ sender: NSMenuItem) {
-        let sessions = model.terminals.sessions
-        if sender.tag == 9, let last = sessions.last { model.terminals.activate(last) }
-        else if sessions.indices.contains(sender.tag - 1) { model.terminals.activate(sessions[sender.tag - 1]) }
+        let tabs = model.terminals.tabs
+        let target = sender.tag == 9 ? tabs.last : (tabs.indices.contains(sender.tag - 1) ? tabs[sender.tag - 1] : nil)
+        if let target { model.terminals.activate(model.terminals.preferredPane(in: target)) }
         model.terminals.focus()
     }
     @objc func commands() { model.showCommands() }
@@ -779,6 +833,10 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc func review() { model.review() }
     @objc func nextPane() { model.terminals.cycle(1) }
     @objc func previousPane() { model.terminals.cycle(-1) }
+    @objc func splitTerminal() { model.splitTerminal(probe: probe || gitReviewProbe) }
+    @objc func focusOtherPane() { model.terminals.focusOtherPane() }
+    @objc func widenPane() { model.terminals.resizePane(48) }
+    @objc func narrowPane() { model.terminals.resizePane(-48) }
     @objc func increaseText() { model.terminals.zoom(1) }
     @objc func decreaseText() { model.terminals.zoom(-1) }
     @objc func resetText() { model.terminals.zoom(nil) }
@@ -811,6 +869,8 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     @MainActor
     private func runTypingProbe() {
+        NSApplication.shared.activate(ignoringOtherApps: true)
+        window?.makeKeyAndOrderFront(nil)
         Task { @MainActor in
             guard let session = model.terminals.active else { exit(1) }
             let deadline = ContinuousClock.now.advanced(by: .seconds(4))
@@ -833,9 +893,10 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         Task { @MainActor in
             guard let session = model.terminals.active else { exit(1) }
             let view = session.terminal
-            @MainActor func pressCommand(_ key: String, code: UInt16) -> Bool {
+            @MainActor func pressCommand(_ key: String, code: UInt16,
+                                         modifiers: NSEvent.ModifierFlags = .command) -> Bool {
                 guard let command = NSEvent.keyEvent(with: .keyDown, location: .zero,
-                                                modifierFlags: .command, timestamp: 0,
+                                                modifierFlags: modifiers, timestamp: 0,
                                                 windowNumber: window.windowNumber, context: nil,
                                                 characters: key, charactersIgnoringModifiers: key,
                                                 isARepeat: false, keyCode: code) else { return false }
@@ -958,6 +1019,69 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 model.terminals.stopAll()
                 exit(1)
             }
+            guard pressCommand("d", code: 2), let peer = deck.active, peer !== session,
+                  await waitFor({
+                      deck.tabs.count == 1 && deck.visiblePanes.count == 2 && peer.hasOutput
+                          && window.firstResponder === peer.terminal && view.window === window
+                  }) else {
+                fputs("FAIL: Split Terminal did not open a second live pane in the same tab.\n", stderr)
+                deck.stopAll()
+                exit(1)
+            }
+            let originalPID = view.process.shellPid
+            let peerColumns = peer.terminal.terminalStateSnapshot().dimensions.cols
+            guard originalPID > 0, peer.terminal.process.shellPid > 0,
+                  peer.terminal.process.shellPid != originalPID else {
+                fputs("FAIL: The panes did not have distinct PTYs.\n", stderr)
+                deck.stopAll()
+                exit(1)
+            }
+            let widened = pressCommand("=", code: 24, modifiers: [.command, .option])
+            guard widened, await waitFor({ peer.terminal.terminalStateSnapshot().dimensions.cols > peerColumns }) else {
+                let columns = peer.terminal.terminalStateSnapshot().dimensions.cols
+                fputs("FAIL: Widen Pane did not resize the PTY (menu: \(widened), columns: \(peerColumns) → \(columns)).\n", stderr)
+                deck.stopAll()
+                exit(1)
+            }
+            let wasPeer = deck.active === peer
+            let switched = pressCommand("o", code: 31, modifiers: [.command, .option])
+            guard switched,
+                  await waitFor({ window.firstResponder === view && deck.active === session }) else {
+                fputs("FAIL: Focus Other Pane did not select the original terminal (menu: \(switched), started in peer: \(wasPeer)).\n", stderr)
+                deck.stopAll()
+                exit(1)
+            }
+            deck.focusOtherPane()
+            peer.terminal.send(txt: "exit\r")
+            guard await waitFor({ peer.finished }), pressCommand("w", code: 13),
+                  await waitFor({ deck.visiblePanes.count == 1 && window.firstResponder === view }),
+                  view.process.shellPid == originalPID else {
+                fputs("FAIL: Closing the split did not preserve and refocus the original PTY.\n", stderr)
+                deck.stopAll()
+                exit(1)
+            }
+            print("PASS Kajo.app: keyboard split, resize, switch and close preserve separate PTYs and the original shell.")
+            try? deck.openShell(probe: true)
+            guard let last = deck.active, last !== session,
+                  await waitFor({ last.hasOutput }), pressCommand("1", code: 18),
+                  pressCommand("d", code: 2), let surviving = deck.active, surviving !== session,
+                  await waitFor({ surviving.hasOutput }) else {
+                fputs("FAIL: Could not prepare the first-pane close probe.\n", stderr)
+                deck.stopAll()
+                exit(1)
+            }
+            let survivingPID = surviving.terminal.process.shellPid
+            deck.focusOtherPane()
+            view.send(txt: "exit\r")
+            guard await waitFor({ session.finished }), pressCommand("w", code: 13),
+                  await waitFor({ window.firstResponder === surviving.terminal }),
+                  deck.tabs.first === surviving, deck.tabs.last === last,
+                  survivingPID > 0, surviving.terminal.process.shellPid == survivingPID else {
+                fputs("FAIL: Closing the first pane did not preserve the sibling's tab order and live PTY.\n", stderr)
+                deck.stopAll()
+                exit(1)
+            }
+            print("PASS Kajo.app: closing the first pane keeps its sibling in the original tab position.")
             if let root = ProcessInfo.processInfo.environment["KAJO_SESSION_PROBE_ROOT"] {
                 do { try await verifyAgentSessionJump(root, window: window) }
                 catch {
@@ -989,6 +1113,8 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func verifyGitReviewVisibility(_ root: String, window: NSWindow) async throws {
+        try model.terminals.openShell(worktree: root, probe: true)
+        try model.terminals.openShell(worktree: root, probe: true, split: true)
         guard let origin = model.terminals.active else { throw KajoError("The probe shell did not open.") }
         model.repository = root
         model.pluginManifests = try Plugins.load()
@@ -1023,6 +1149,18 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard try await waitFor({ model.pluginSelection != nil && window.firstResponder !== origin.terminal }) else {
             throw KajoError("Git History did not take keyboard focus.")
         }
+        guard let peer = model.terminals.visiblePanes.first(where: { $0 !== origin }),
+              let graph = window.firstResponder else { throw KajoError("The probe lost its split or Git focus.") }
+        let directory = try LocalTransport.directory()
+        guard try await waitFor({ FileManager.default.fileExists(atPath: directory.appendingPathComponent("socket").path) }) else {
+            throw KajoError("The probe's local publication socket did not start.")
+        }
+        let request = Request(kind: .json, value: "{\"source\":\"other pane\"}", directory: nil, pane: peer.paneToken)
+        let published = try await Task.detached { try LocalTransport.call(request, directory: directory) }.value
+        guard published.error == nil, model.pluginVisible, !model.resultVisible, window.firstResponder === graph else {
+            throw KajoError("A background publication displaced the focused Git graph.")
+        }
+        model.terminals.activate(peer)
         try postKey("\u{1b}", code: 53)
         guard try await waitFor({ !model.pluginVisible }) else {
             throw KajoError("Escape did not dismiss the focused Git History pane.")
@@ -1040,6 +1178,16 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             throw KajoError("The originating shell did not receive keyboard input after closing Git History.")
         }
         print("PASS Kajo.app: Escape closed the focused Git graph and Return reached its original zsh PTY.")
+        guard model.resultVisible, model.inspector?.title == "JSON" else {
+            throw KajoError("Closing Git History did not reveal the waiting publication.")
+        }
+        model.hideResult()
+        guard window.firstResponder === peer.terminal, model.terminals.active === peer else {
+            throw KajoError("Closing the published JSON did not refocus its sending pane.")
+        }
+        model.terminals.activate(origin)
+        model.terminals.focus()
+        print("PASS Kajo.app: socket publication preserved typing focus and returned to its sending pane on dismissal.")
         try await openHistory()
         try postKey("f", code: 3, modifiers: .command)
         guard try await waitFor({ model.terminals.findVisible && window.firstResponder is NSTextView }) else {
@@ -1064,6 +1212,13 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard model.terminals.active === origin else {
             throw KajoError("Review Changes moved the active terminal.")
         }
+        model.terminals.focusOtherPane()
+        guard model.terminals.active !== origin else { throw KajoError("The other pane did not take focus.") }
+        model.hideResult()
+        guard try await waitFor({ !model.resultVisible && window.firstResponder === origin.terminal }) else {
+            throw KajoError("Closing the inspector did not return focus to the pane that opened it.")
+        }
+        print("PASS Kajo.app: Git History and review retain their originating pane inside a live split.")
         print("PASS Kajo.app: Git History opened; Review Changes replaced it without changing tabs.")
         try Plugins.add(id: "setup-echo", name: "Setup Echo", executable: "/bin/echo",
                         arguments: ["literal $HOME"], context: .none, confirm: false)
@@ -1164,7 +1319,8 @@ func runKajo() {
     terminalMenu.submenu = NSMenu(title: "Terminal")
     for (title, action, key) in [
         ("New Shell", #selector(KajoApp.newShell), "t"),
-        ("Close Tab", #selector(KajoApp.closeTab), "w"),
+        ("Close Pane", #selector(KajoApp.closeTab), "w"),
+        ("Split Terminal", #selector(KajoApp.splitTerminal), "d"),
         ("Commands", #selector(KajoApp.commands), "k"),
         ("Open File", #selector(KajoApp.openFile), "p")
     ] {
@@ -1198,6 +1354,16 @@ func runKajo() {
         tabs.submenu?.addItem(item)
     }
     terminalMenu.submenu?.addItem(tabs)
+    for (title, action, key) in [
+        ("Widen Pane", #selector(KajoApp.widenPane), "="),
+        ("Narrow Pane", #selector(KajoApp.narrowPane), "-"),
+        ("Focus Other Pane", #selector(KajoApp.focusOtherPane), "o")
+    ] {
+        let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
+        item.keyEquivalentModifierMask = [.command, .option]
+        item.target = delegate
+        terminalMenu.submenu?.addItem(item)
+    }
     menu.addItem(terminalMenu)
     let viewMenu = NSMenuItem()
     viewMenu.submenu = NSMenu(title: "View")

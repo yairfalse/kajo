@@ -92,6 +92,11 @@ test-desktop: build .build/kajo-tests
 test-terminal: build
 	$(APP_EXECUTABLE) --terminal-probe
 
+GHOSTTY ?= /Applications/Ghostty.app/Contents/MacOS/ghostty
+.PHONY: compare-terminal
+compare-terminal: build .build/kajo-tests
+	.build/kajo-tests --compare-terminal $(APP_EXECUTABLE) "$(GHOSTTY)"
+
 APPLICATIONS ?= $(HOME)/Applications
 install: build
 	install -d "$(APPLICATIONS)" "$(PREFIX)/bin"

@@ -103,7 +103,7 @@ mod linux {
     enum Event {
         Ready(PathBuf, Workspace),
         Attention(AttentionSignal, mpsc::Sender<Result<()>>),
-        Present(ViewData, Option<mpsc::Sender<()>>),
+        Present(ViewData, Option<String>, Option<mpsc::Sender<()>>),
         Worktree(String, Result<String>),
         Status(String),
     }
@@ -303,6 +303,7 @@ mod linux {
         text: gtk::TextView,
         tree: gtk::TreeStore,
         tree_view: gtk::TreeView,
+        origin: RefCell<Option<glib::WeakRef<vte::Terminal>>>,
     }
 
     impl Inspector {
@@ -339,10 +340,13 @@ mod linux {
                 text,
                 tree,
                 tree_view,
+                origin: RefCell::new(None),
             }
         }
 
-        fn present(&self, view: &ViewData) {
+        fn present(&self, view: &ViewData, origin: Option<&vte::Terminal>) {
+            self.origin
+                .replace(origin.map(|terminal| terminal.downgrade()));
             self.title.set_text(&safe(&view.title));
             self.tree.clear();
             self.text.buffer().set_text(&safe(&view.text));
@@ -353,6 +357,18 @@ mod linux {
                 self.stack.set_visible_child_name("tree");
             } else {
                 self.stack.set_visible_child_name("text");
+            }
+        }
+
+        fn dismiss(&self, panel: &gtk::Box, deck: &Deck) {
+            panel.set_visible(false);
+            if !self
+                .origin
+                .take()
+                .and_then(|origin| origin.upgrade())
+                .is_some_and(|origin| deck.activate(&origin))
+            {
+                deck.focus();
             }
         }
 
@@ -421,6 +437,7 @@ mod linux {
         let paste_button = button("Paste & Inspect", &inputs);
         layout.append(&inputs);
 
+        let back_to_terminal = button("Back to Terminal", &layout);
         let inspector = Rc::new(Inspector::new(&layout));
         let status = gtk::Label::new(None);
         status.set_xalign(0.0);
@@ -497,6 +514,37 @@ mod linux {
                 find_bar,
             )
         };
+        deck.on_pane_focus({
+            let bar = Rc::downgrade(&find_bar);
+            move |terminal| {
+                if let Some(bar) = bar.upgrade() {
+                    bar.pane_focused(terminal);
+                }
+            }
+        });
+        let dismiss = {
+            let (panel, inspector, deck) = (panel.downgrade(), inspector.clone(), deck.clone());
+            move || {
+                if let Some(panel) = panel.upgrade() {
+                    inspector.dismiss(&panel, &deck);
+                }
+            }
+        };
+        let escape = gtk::EventControllerKey::new();
+        escape.set_propagation_phase(gtk::PropagationPhase::Capture);
+        escape.connect_key_pressed({
+            let dismiss = dismiss.clone();
+            move |_, key, _, _| {
+                if key == gtk::gdk::Key::Escape {
+                    dismiss();
+                    glib::Propagation::Stop
+                } else {
+                    glib::Propagation::Proceed
+                }
+            }
+        });
+        layout.add_controller(escape);
+        back_to_terminal.connect_clicked(move |_| dismiss());
         let (sender, receiver) = mpsc::sync_channel(8);
         let publisher = sender.clone();
         thread::spawn(move || {
@@ -521,7 +569,7 @@ mod linux {
                 let view = inspect(&request)?;
                 let (ack, applied) = mpsc::channel();
                 publisher
-                    .send(Event::Present(view, Some(ack)))
+                    .send(Event::Present(view, request.pane, Some(ack)))
                     .map_err(|_| Error::new("Kajo is closing."))?;
                 applied
                     .recv()
@@ -704,7 +752,7 @@ mod linux {
                         let result =
                             gio::spawn_blocking(move || worktree_changes(&directory)).await;
                         if deck.active() == terminal {
-                            show_workbench(result, &panel, &inspector, &status);
+                            show_workbench(result, &panel, &inspector, &status, terminal.as_ref());
                         }
                     }
                     deck.focus();
@@ -760,7 +808,7 @@ mod linux {
                             match result {
                                 Ok(Ok(view)) => {
                                     panel.set_visible(true);
-                                    inspector.present(&view);
+                                    inspector.present(&view, Some(&selected.terminal));
                                     status.set_text(&safe(&format!("Inspecting {}.", view.title)));
                                 }
                                 Ok(Err(error)) => status.set_text(&safe(&error.to_string())),
@@ -776,8 +824,13 @@ mod linux {
             }
         });
         inspect_button.connect_clicked({
-            let (entry, repo, status, sender) =
-                (entry.clone(), repo.clone(), status.clone(), sender.clone());
+            let (entry, repo, status, sender, deck) = (
+                entry.clone(),
+                repo.clone(),
+                status.clone(),
+                sender.clone(),
+                deck.clone(),
+            );
             move |button| {
                 if !button.is_sensitive() {
                     return;
@@ -787,17 +840,18 @@ mod linux {
                     Some(2) => Selection::Json,
                     _ => Selection::Commit,
                 };
-                let request = Request::new(
+                let mut request = Request::new(
                     selection,
                     entry.text().to_string(),
                     repo.active_id().map(|id| id.to_string()),
                 );
+                request.pane = deck.pane_token();
                 let sender = sender.clone();
                 status.set_text("Inspecting…");
                 button.set_sensitive(false);
                 thread::spawn(move || {
                     let result = match inspect(&request) {
-                        Ok(view) => Event::Present(view, None),
+                        Ok(view) => Event::Present(view, request.pane, None),
                         Err(error) => Event::Status(error.to_string()),
                     };
                     let _ = sender.send(result);
@@ -845,10 +899,11 @@ mod linux {
                     deck.clone(),
                     status.clone(),
                 );
+                let origin = deck.active();
                 glib::spawn_future_local(async move {
                     if let Some(path) = choose_path(&window, false).await {
                         let result = gio::spawn_blocking(move || preview_file(&path, None)).await;
-                        show_workbench(result, &panel, &inspector, &status);
+                        show_workbench(result, &panel, &inspector, &status, origin.as_ref());
                     }
                     deck.focus();
                 });
@@ -876,12 +931,21 @@ mod linux {
             "Workshop",
             "Projects and registered worktrees",
             {
-                let (panel, deck) = (panel.clone(), deck.clone());
+                let (panel, deck, inspector) = (panel.clone(), deck.clone(), inspector.clone());
                 move || {
-                    panel.set_visible(!panel.is_visible());
-                    deck.focus();
+                    if panel.is_visible() {
+                        inspector.dismiss(&panel, &deck);
+                    } else {
+                        panel.set_visible(true);
+                        deck.focus();
+                    }
                 }
             },
+        ));
+        entries.push(palette::Entry::new(
+            "Back to Terminal",
+            "Dismiss the inspector",
+            move || back_to_terminal.emit_clicked(),
         ));
         let agent_sessions = gio::SimpleAction::new("agent-sessions", None);
         agent_sessions.connect_activate({
@@ -1111,7 +1175,13 @@ mod linux {
                             })
                             .await;
                             if deck.is_active(&terminal) {
-                                show_workbench(result, &panel, &inspector, &status);
+                                show_workbench(
+                                    result,
+                                    &panel,
+                                    &inspector,
+                                    &status,
+                                    Some(&terminal),
+                                );
                             }
                         }
                         deck.focus();
@@ -1167,6 +1237,7 @@ mod linux {
                     deck.clone(),
                     status.clone(),
                 );
+                let origin = deck.active();
                 glib::spawn_future_local(async move {
                     let directory = if matches!(tool, ToolView::Vessa) {
                         std::env::var_os("HOME").map(PathBuf::from)
@@ -1179,7 +1250,7 @@ mod linux {
                         status.set_text("Working…");
                         let result =
                             gio::spawn_blocking(move || tool.read(&executable, &directory)).await;
-                        show_workbench(result, &panel, &inspector, &status);
+                        show_workbench(result, &panel, &inspector, &status, origin.as_ref());
                     }
                     deck.focus();
                 });
@@ -1208,6 +1279,62 @@ mod linux {
             action.connect_activate(move |_, _| deck.cycle(forward));
             window.add_action(&action);
             app.set_accels_for_action(&format!("win.{name}"), &[shortcut]);
+        }
+        let split = gio::SimpleAction::new("split-terminal", None);
+        split.connect_activate({
+            let (window, deck, status) = (window.downgrade(), deck.clone(), status.clone());
+            move |_, _| {
+                if let Some(window) = window.upgrade() {
+                    if let Err(error) = deck.split(&window, &status) {
+                        status.set_text(&safe(&error.to_string()));
+                    }
+                }
+            }
+        });
+        window.add_action(&split);
+        app.set_accels_for_action("win.split-terminal", &["<Control><Shift>d"]);
+        entries.push(palette::Entry::new(
+            "Split Terminal",
+            "Open a second shell in this tab",
+            move || split.activate(None),
+        ));
+        for (name, title, shortcut, run) in [
+            (
+                "focus-other-pane",
+                "Focus Other Pane",
+                "<Control><Shift>o",
+                Deck::focus_other as fn(&Deck),
+            ),
+            (
+                "close-pane",
+                "Close Pane",
+                "<Control><Shift>w",
+                Deck::close_active as fn(&Deck),
+            ),
+        ] {
+            let action = gio::SimpleAction::new(name, None);
+            let deck = deck.clone();
+            action.connect_activate(move |_, _| run(&deck));
+            window.add_action(&action);
+            app.set_accels_for_action(&format!("win.{name}"), &[shortcut]);
+            entries.push(palette::Entry::new(title, "In the active tab", move || {
+                action.activate(None)
+            }));
+        }
+        for (name, title, shortcut, amount) in [
+            ("widen-pane", "Widen Pane", "<Control><Alt>equal", 48),
+            ("narrow-pane", "Narrow Pane", "<Control><Alt>minus", -48),
+        ] {
+            let action = gio::SimpleAction::new(name, None);
+            let deck = deck.clone();
+            action.connect_activate(move |_, _| deck.resize_pane(amount));
+            window.add_action(&action);
+            app.set_accels_for_action(&format!("win.{name}"), &[shortcut]);
+            entries.push(palette::Entry::new(
+                title,
+                "Move the terminal divider",
+                move || action.activate(None),
+            ));
         }
         wire_plugins(app, &window, &controls, &repo, &deck, &status, entries);
         window.connect_close_request({
@@ -1264,9 +1391,13 @@ mod linux {
                     }
                     let _ = ack.send(result);
                 }
-                Ok(Event::Present(view, ack)) => {
+                Ok(Event::Present(view, pane, ack)) => {
                     panel.set_visible(true);
-                    inspector.present(&view);
+                    let origin = pane
+                        .as_deref()
+                        .and_then(|token| attention_deck.pane(token))
+                        .or_else(|| attention_deck.active());
+                    inspector.present(&view, origin.as_ref());
                     status.set_text(&safe(&format!("Inspecting {}.", view.title)));
                     if let Some(ack) = ack {
                         let _ = ack.send(());
@@ -1338,6 +1469,9 @@ mod linux {
                 ("builtin.next-attention", "win.next-attention"),
                 ("builtin.next-tab", "win.next-pane"),
                 ("builtin.previous-tab", "win.previous-pane"),
+                ("builtin.split-terminal", "win.split-terminal"),
+                ("builtin.focus-other-pane", "win.focus-other-pane"),
+                ("builtin.close-pane", "win.close-pane"),
             ]
             .into_iter()
             .map(|(id, action)| DefaultShortcut {
@@ -1758,6 +1892,7 @@ mod linux {
                 repo.active_id()
                     .map(|worktree| PathBuf::from(worktree.as_str()))
             });
+        let origin = origin.map(|terminal| terminal.downgrade());
         glib::spawn_future_local(async move {
             let worktree = if command.context.needs_worktree() {
                 let path = if let Some(path) = path {
@@ -1794,12 +1929,12 @@ mod linux {
                     if let Some(window) = window.upgrade() {
                         window.present();
                     }
-                    if let Some(origin) = origin {
-                        if let Some(page) = deck.widget.page_num(&origin) {
-                            deck.widget.set_current_page(Some(page));
-                        }
+                    if !origin
+                        .and_then(|origin| origin.upgrade())
+                        .is_some_and(|origin| deck.activate(&origin))
+                    {
+                        deck.focus();
                     }
-                    deck.focus();
                 }
             });
         });
@@ -1937,11 +2072,12 @@ mod linux {
         panel: &gtk::Box,
         inspector: &Inspector,
         status: &gtk::Label,
+        origin: Option<&vte::Terminal>,
     ) {
         match result {
             Ok(Ok(view)) => {
                 status.set_text(&safe(&view.title));
-                inspector.present(&view);
+                inspector.present(&view, origin);
                 panel.set_visible(true);
             }
             Ok(Err(error)) => status.set_text(&safe(&error.to_string())),

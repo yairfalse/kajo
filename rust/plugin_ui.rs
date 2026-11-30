@@ -126,7 +126,8 @@ pub fn open(
         move |_| {
             pane.stop();
             if let Some(exit) = exit.borrow_mut().take() {
-                exit();
+                // Let GTK finish closing the transient before choosing its return focus.
+                glib::idle_add_local_once(exit);
             }
             glib::Propagation::Proceed
         }

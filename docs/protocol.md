@@ -11,6 +11,13 @@ directory.
 
 Send one UTF-8 newline-delimited JSON request per connection and read one reply. The only supported protocol version is `1`; unsupported versions fail. For inspection, `kind` is `commit`, `path` or `json`. `value` is a string, including when it contains JSON. Relative path and commit inspection need an explicit absolute local `directory`. A request never infers that a remote path maps to a local one.
 
+Inspection requests can include an optional `pane` hint. Kajo puts a
+pane-specific value in each local shell's `KAJO_PANE_TOKEN`; the CLI copies it
+to requests from that shell. Publishing does not change keyboard focus. When
+the user dismisses the inspector, Kajo returns to that pane if it is still
+open, or uses the pane that was active when it displayed the result. The
+hint carries no permission and is not the agent attention token.
+
 ```json
 {"version":1,"kind":"json","value":"{\"runs\":[1,2]}"}
 ```
