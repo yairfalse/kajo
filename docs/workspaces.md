@@ -1,12 +1,18 @@
 # Workspaces
 
-**Workspaces** in the command palette is a searchable list of saved names
-and recent folders. A workspace identifies a
+**Workspaces** in the command palette is a searchable list of saved, recent,
+and currently open workspaces. A workspace identifies a
 starting directory. It does not need Git. If you have not opened a folder
 yet, choose **Open Directory Shell** in the palette.
 
 - Choose a workspace to switch to its most recently focused live pane.
   Its shells, running jobs, and scrollback stay where they were.
+- The picker shows **Needs attention** when Return has an outstanding
+  request for a listed workspace. Opening the workspace or jumping to a
+  pane does not dismiss it.
+  The picker reads this status when opened; open **Return** to read and dismiss
+  requests. If the attention history cannot be read, the picker says so and
+  you can still open a workspace.
 - **Previous Workspace** switches to the last different workspace that
   still has a live pane. It does not create a new shell.
 - Use **Save Workspace** to name the active workspace and record the

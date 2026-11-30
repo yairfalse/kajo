@@ -102,6 +102,7 @@ enum Call {
         root: String,
         record_id: u64,
     },
+    ContextAttentionRoots,
     LoadPreferences,
     SavePreferences {
         preferences: Box<preferences::Preferences>,
@@ -212,6 +213,9 @@ fn dispatch(call: Call) -> Result<Value> {
             navigation::forget(&crate::Locations::resolve()?.data, &root)?;
             json!(true)
         }
+        Call::ContextAttentionRoots => json!(context::attention_roots(
+            &crate::Locations::resolve()?.data
+        )?),
         Call::ContextSnapshot { root } => serde_json::to_value(context::snapshot(
             &crate::Locations::resolve()?.data,
             &root,

@@ -327,6 +327,22 @@ impl Deck {
             .is_some_and(|terminal| self.activate(&terminal))
     }
 
+    pub fn live_workspace_roots(&self) -> Vec<String> {
+        let mut seen = std::collections::HashSet::new();
+        self.panes
+            .borrow()
+            .iter()
+            .rev()
+            .filter(|pane| {
+                pane.terminal
+                    .upgrade()
+                    .is_some_and(|terminal| terminal.is_input_enabled())
+            })
+            .filter(|pane| seen.insert(&pane.workspace))
+            .map(|pane| pane.workspace.clone())
+            .collect()
+    }
+
     pub fn previous_workspace(&self) -> Result<()> {
         let current = self.active_workspace();
         if self

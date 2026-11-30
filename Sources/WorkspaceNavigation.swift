@@ -19,6 +19,8 @@ struct WorkspaceNavigator: View {
         @Published var busy = true
         @Published var loaded = false
         @Published var error: String?
+        @Published var attentionRoots: Set<String> = []
+        @Published var attentionUnavailable = false
     }
 
     let liveRoots: [String]
@@ -28,8 +30,8 @@ struct WorkspaceNavigator: View {
     @StateObject private var state = NavigatorState()
 
     private var entries: [NavigationEntry] {
-        let stored = Set(state.entries.map(\.root))
-        return state.entries + liveRoots.filter { !stored.contains($0) }.map {
+        var known = Set(state.entries.map(\.root))
+        return state.entries + liveRoots.filter { known.insert($0).inserted }.map {
             NavigationEntry(root: $0, name: nil, tabs: [])
         }
     }
@@ -62,6 +64,9 @@ struct WorkspaceNavigator: View {
                                 if liveRoots.contains(entry.root) {
                                     Text("Open terminal").font(.caption).foregroundStyle(.secondary)
                                 }
+                                if state.attentionRoots.contains(entry.root) {
+                                    Text("Needs attention").font(.caption.weight(.semibold))
+                                }
                             }
                             Text(entry.root).font(.caption.monospaced()).foregroundStyle(.secondary)
                                 .lineLimit(1).truncationMode(.middle).help(entry.root)
@@ -82,6 +87,9 @@ struct WorkspaceNavigator: View {
                 }
             }
             if let error = state.error { Text(error).font(.callout).foregroundStyle(.secondary).textSelection(.enabled) }
+            if state.attentionUnavailable {
+                Text("Attention status is unavailable.").font(.caption).foregroundStyle(.secondary)
+            }
             HStack {
                 Button("Forget", action: forgetSelected)
                     .help("Remove this entry and its saved layout. Open terminals and Return history stay.")
@@ -98,7 +106,12 @@ struct WorkspaceNavigator: View {
             searchFocused = true
             defer { state.busy = false }
             do {
-                state.entries = try await WorkspaceNavigationIO.run { try WorkspaceNavigation.load() }
+                let (entries, attention) = try await WorkspaceNavigationIO.run {
+                    (try WorkspaceNavigation.load(), try? WorkspaceNavigation.attentionRoots())
+                }
+                state.entries = entries
+                state.attentionRoots = Set(attention ?? [])
+                state.attentionUnavailable = attention == nil
                 state.selection = matches.first?.root
                 state.loaded = true
             } catch { state.error = "Could not load workspaces: \(error.localizedDescription)" }

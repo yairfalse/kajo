@@ -4,10 +4,14 @@ use crate::{
 };
 use gtk::{gdk, gio, glib, prelude::*};
 use kajo::{
+    context,
     navigation::{self, Entry},
     resolve_worktree, Error, Result,
 };
-use std::path::{Path, PathBuf};
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+};
 
 const FORGET: gtk::ResponseType = gtk::ResponseType::Other(1);
 
@@ -127,8 +131,29 @@ impl Navigator {
 
     async fn choose(&self, window: &gtk::ApplicationWindow) -> Result<()> {
         loop {
-            let mut entries = self.load().await?;
-            let Some((index, forget)) = select(window, &entries).await else {
+            let data = self.data.clone();
+            let (mut entries, attention) = background(move || {
+                Ok((
+                    navigation::load(&data)?,
+                    context::attention_roots(&data).ok(),
+                ))
+            })
+            .await?;
+            let stored = entries.len();
+            let live = self.deck.live_workspace_roots();
+            let mut known: HashSet<_> = entries.iter().map(|entry| entry.root.clone()).collect();
+            for root in &live {
+                if known.insert(root.clone()) {
+                    entries.push(Entry {
+                        root: root.clone(),
+                        name: None,
+                        tabs: Vec::new(),
+                    });
+                }
+            }
+            let Some((index, forget)) =
+                select(window, &entries, stored, &live, attention.as_deref()).await
+            else {
                 return Ok(());
             };
             let entry = entries.remove(index);
@@ -282,7 +307,13 @@ fn label(text: &str) -> gtk::Label {
     label
 }
 
-async fn select(window: &gtk::ApplicationWindow, entries: &[Entry]) -> Option<(usize, bool)> {
+async fn select(
+    window: &gtk::ApplicationWindow,
+    entries: &[Entry],
+    stored: usize,
+    live: &[String],
+    attention: Option<&[String]>,
+) -> Option<(usize, bool)> {
     let dialog = dialog(window, "Workspaces", 500);
     dialog.set_default_height(370);
     dialog.add_button("_Forget…", FORGET);
@@ -310,8 +341,14 @@ async fn select(window: &gtk::ApplicationWindow, entries: &[Entry]) -> Option<(u
     });
     empty.add_css_class("dim-label");
     content.append(&empty);
+    if attention.is_none() {
+        let unavailable = label("Attention status is unavailable.");
+        unavailable.add_css_class("dim-label");
+        content.append(&unavailable);
+    }
 
     let mut rows = Vec::new();
+    let attention: HashSet<_> = attention.into_iter().flatten().collect();
     for entry in entries {
         let title = entry.name.as_deref().unwrap_or_else(|| {
             Path::new(&entry.root)
@@ -328,13 +365,20 @@ async fn select(window: &gtk::ApplicationWindow, entries: &[Entry]) -> Option<(u
         let name = label(title);
         name.set_hexpand(true);
         heading.append(&name);
-        let kind = label(if entry.name.is_some() {
+        let kind = label(if live.contains(&entry.root) {
+            "Open terminal"
+        } else if entry.name.is_some() {
             "Saved"
         } else {
             "Recent"
         });
         kind.add_css_class("dim-label");
         heading.append(&kind);
+        if attention.contains(&entry.root) {
+            let indicator = label("Needs attention");
+            indicator.add_css_class("heading");
+            heading.append(&indicator);
+        }
         info.append(&heading);
         let path = label(&entry.root);
         path.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
@@ -346,6 +390,18 @@ async fn select(window: &gtk::ApplicationWindow, entries: &[Entry]) -> Option<(u
         list.append(&row);
         rows.push((row, title.to_lowercase(), entry.root.to_lowercase()));
     }
+    list.connect_row_selected({
+        let dialog = dialog.downgrade();
+        move |_, row| {
+            if let Some(dialog) = dialog.upgrade() {
+                dialog.set_response_sensitive(gtk::ResponseType::Accept, row.is_some());
+                dialog.set_response_sensitive(
+                    FORGET,
+                    row.is_some_and(|row| (row.index() as usize) < stored),
+                );
+            }
+        }
+    });
     let filter = {
         let (dialog, list, scroll) = (dialog.downgrade(), list.clone(), scroll.clone());
         move |query: &str| {
@@ -355,13 +411,18 @@ async fn select(window: &gtk::ApplicationWindow, entries: &[Entry]) -> Option<(u
             }
             let first = rows
                 .iter()
-                .find(|(row, _, _)| row.is_visible())
+                // Filter state is the row's own property, independent of
+                // whether the picker window has been presented yet.
+                .find(|(row, _, _)| row.property::<bool>("visible"))
                 .map(|row| &row.0);
             list.select_row(first);
             empty.set_visible(first.is_none());
             if let Some(dialog) = dialog.upgrade() {
                 dialog.set_response_sensitive(gtk::ResponseType::Accept, first.is_some());
-                dialog.set_response_sensitive(FORGET, first.is_some());
+                dialog.set_response_sensitive(
+                    FORGET,
+                    first.is_some_and(|row| (row.index() as usize) < stored),
+                );
             }
             scroll.vadjustment().set_value(0.0);
         }
@@ -412,7 +473,7 @@ async fn select(window: &gtk::ApplicationWindow, entries: &[Entry]) -> Option<(u
             if let Some(selected) = list.selected_row() {
                 let mut index = selected.index() + step;
                 while let Some(row) = list.row_at_index(index) {
-                    if row.is_visible() {
+                    if row.property::<bool>("visible") {
                         list.select_row(Some(&row));
                         let rect = row.allocation();
                         scroll
@@ -429,12 +490,74 @@ async fn select(window: &gtk::ApplicationWindow, entries: &[Entry]) -> Option<(u
     dialog.add_controller(keys);
     GtkWindowExt::set_focus(&dialog, Some(&search));
     let response = dialog.run_future().await;
-    let selected = list.selected_row().filter(|row| row.is_visible());
+    let selected = list
+        .selected_row()
+        .filter(|row| row.property::<bool>("visible"));
     dialog.close();
     match (response, selected) {
-        (gtk::ResponseType::Accept | FORGET, Some(row)) => {
-            Some((row.index() as usize, response == FORGET))
+        (FORGET, Some(row)) if (row.index() as usize) < stored => {
+            Some((row.index() as usize, true))
         }
+        (gtk::ResponseType::Accept, Some(row)) => Some((row.index() as usize, false)),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{cell::RefCell, rc::Rc};
+
+    #[test]
+    fn picker_marks_attention_and_can_open_with_status_unavailable() {
+        gtk::test_synced(|| {
+            let window = gtk::ApplicationWindow::builder().build();
+            window.present();
+            let entries = [Entry {
+                root: "/review".into(),
+                name: Some("Review".into()),
+                tabs: Vec::new(),
+            }];
+            let roots = ["/review".into()];
+            let context = glib::MainContext::default();
+            for (attention, expected) in [
+                (Some(roots.as_slice()), "Needs attention"),
+                (None, "Attention status is unavailable."),
+            ] {
+                let labels = Rc::new(RefCell::new(Vec::new()));
+                glib::idle_add_local_once({
+                    let labels = labels.clone();
+                    move || {
+                        if let Some(dialog) = gtk::Window::list_toplevels()
+                            .into_iter()
+                            .filter_map(|widget| widget.downcast::<gtk::Dialog>().ok())
+                            .find(|dialog| dialog.title().as_deref() == Some("Workspaces"))
+                        {
+                            collect_labels(dialog.upcast_ref(), &mut labels.borrow_mut());
+                            dialog.response(gtk::ResponseType::Accept);
+                        }
+                    }
+                });
+                let result = context.block_on(select(&window, &entries, 1, &[], attention));
+                assert!(
+                    labels.borrow().iter().any(|label| label == expected),
+                    "Expected {expected:?}, got {:?}",
+                    *labels.borrow()
+                );
+                assert_eq!(result, Some((0, false)));
+            }
+            window.close();
+        });
+    }
+
+    fn collect_labels(widget: &gtk::Widget, labels: &mut Vec<String>) {
+        if let Some(label) = widget.downcast_ref::<gtk::Label>() {
+            labels.push(label.text().to_string());
+        }
+        let mut child = widget.first_child();
+        while let Some(widget) = child {
+            collect_labels(&widget, labels);
+            child = widget.next_sibling();
+        }
     }
 }

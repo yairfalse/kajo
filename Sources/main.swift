@@ -1695,7 +1695,9 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return try ContextSnapshot.load(workspace: root)
         }
         let remaining = try await WorkspaceNavigationIO.run { try WorkspaceNavigation.load() }
+        let needsAttention = try await WorkspaceNavigationIO.run { try WorkspaceNavigation.attentionRoots() }
         guard remaining.map(\.root) == [alternate], deck.liveWorkspaceRoots.contains(root),
+              needsAttention == [root],
               deck.active === restored, !restored.finished,
               restored.childDirectory == outside, deck.sessions.contains(where: { $0 === startup }),
               context.records.contains(where: { $0.text == reason && $0.outstanding }) else {

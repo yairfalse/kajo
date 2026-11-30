@@ -31,6 +31,10 @@ apply cursor shape, line spacing and optional file-defined colors to
 existing panes. Palette abbreviations are a fallback below literal matches.
 The desktops can stack panes or put them side by side, and can reorder tabs
 without disturbing the shells in those tabs.
+The Workspaces picker shows durable attention on saved, recent, and open
+workspace rows. It remains usable if attention history is unavailable.
+The portable preferences CLI previews imports before writing them, preserves
+the receiving machine's shell setting, and does not transfer runtime state.
 Return can compare observed Git working-tree counts with the checkpoint
 and list the terminals last observed live in that workspace. Opening
 one of those terminals focuses its existing shell.

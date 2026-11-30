@@ -200,6 +200,23 @@ fn update(data: &Path, edit: impl FnOnce(&mut Store) -> Result<()>) -> Result<()
     })
 }
 
+/// Read durable attention without probing the filesystem or Git for each root.
+pub fn attention_roots(data: &Path) -> Result<Vec<String>> {
+    load(data)?
+        .areas
+        .into_iter()
+        .filter(|(_, area)| {
+            area.records
+                .iter()
+                .any(|record| record.kind == RecordKind::Attention && record.outstanding)
+        })
+        .map(|(root, _)| {
+            workspace_key(&root)?;
+            Ok(root)
+        })
+        .collect()
+}
+
 pub fn snapshot(data: &Path, workspace: &str) -> Result<Snapshot> {
     let workspace = workspace_key(workspace)?;
     let mut store = load(data)?;

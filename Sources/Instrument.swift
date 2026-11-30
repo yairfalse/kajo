@@ -222,6 +222,9 @@ struct NavigationEntry: Decodable, Sendable, Identifiable {
 }
 
 enum WorkspaceNavigation {
+    static func attentionRoots() throws -> [String] {
+        try call(CoreCall(operation: "context_attention_roots"))
+    }
     static func load() throws -> [NavigationEntry] {
         try call(CoreCall(operation: "navigation_load"))
     }

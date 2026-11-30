@@ -74,6 +74,33 @@ fn workspace_recents_are_bounded_and_do_not_repair_corrupt_storage() {
 }
 
 #[test]
+fn workspace_attention_survives_navigation_changes_and_excludes_dismissed_requests() {
+    use crate::context::{self, Action};
+    let fixture = Fixture::new();
+    context::record_attention(&fixture.0, "/first", "Look here", None).unwrap();
+    context::record_attention(&fixture.0, "/second", "Another request", None).unwrap();
+    crate::navigation::remember(&fixture.0, "/first").unwrap();
+    crate::navigation::forget(&fixture.0, "/first").unwrap();
+    let first = context::snapshot(&fixture.0, "/first").unwrap();
+    context::change(&fixture.0, "/first", first.mark_reviewed()).unwrap();
+    assert_eq!(
+        context::attention_roots(&fixture.0).unwrap(),
+        ["/first", "/second"]
+    );
+    context::change(
+        &fixture.0,
+        "/first",
+        Action::DismissAttention {
+            id: first.records[0].id,
+        },
+    )
+    .unwrap();
+    assert_eq!(context::attention_roots(&fixture.0).unwrap(), ["/second"]);
+    fs::write(fixture.0.join("context.json"), b"bad context").unwrap();
+    assert!(context::attention_roots(&fixture.0).is_err());
+}
+
+#[test]
 fn context_checkpoint_does_not_review_later_publications_or_dismiss_attention() {
     use crate::context::{self, Action};
     let fixture = Fixture::new();
