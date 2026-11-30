@@ -25,6 +25,10 @@ struct PluginPane: View {
                     Text(page?.reply.title ?? "Workbench").font(.title3.weight(.semibold))
                         .lineLimit(1).accessibilityAddTraits(.isHeader)
                     Spacer(minLength: 0)
+                    if let page, page.provider.id == "kajo.git", page.command.id == "history" {
+                        Button("Repositories", systemImage: "arrow.triangle.branch", action: model.switchGitGraphRepository)
+                            .labelStyle(.iconOnly).help("Show another repository you are working in")
+                    }
                     if let page, !page.command.confirm {
                         Button("Refresh", systemImage: "arrow.clockwise", action: model.refreshPlugin)
                             .labelStyle(.iconOnly).help("Refresh this view").disabled(model.pluginTicket != nil)
@@ -40,10 +44,12 @@ struct PluginPane: View {
                     }
                     if lines.count == 2 { Text(lines[1]).font(.caption).foregroundStyle(.secondary) }
                 }
-                if let error = model.pluginError { Text(error).foregroundStyle(.red).textSelection(.enabled) }
+                if let error = model.pluginError {
+                    Text(error).foregroundStyle(Color(nsColor: InstrumentStyle.attention)).textSelection(.enabled)
+                }
                 if model.pluginTicket != nil { ProgressView("Working…").controlSize(.small) }
             }.padding(.horizontal, 16).padding(.vertical, 12).textSelection(.enabled)
-            Divider()
+            Rectangle().fill(Color(nsColor: InstrumentStyle.rule)).frame(height: 1)
             if let page {
                 let reply = page.reply
                 if !page.hasGitSummary && !reply.text.isEmpty {
@@ -68,10 +74,12 @@ struct PluginPane: View {
                                 }
                             }
                         }.padding(.horizontal, 16).padding(.vertical, 9).disabled(model.pluginTicket != nil)
+                            .tint(Color(nsColor: InstrumentStyle.machine))
                     }
                 }
             }
         }.frame(minWidth: 350, idealWidth: 510, maxHeight: .infinity, alignment: .topLeading)
+            .background(Color(nsColor: InstrumentStyle.rail))
             .onChange(of: model.pluginRevision, initial: true) { _, _ in
                 let rows = model.pluginPages.last?.reply.rows ?? []
                 model.pluginSelection = rows.isEmpty ? nil : 0
@@ -125,6 +133,7 @@ struct PluginPane: View {
             }
         }
         .listStyle(.plain)
+        .scrollContentBackground(.hidden)
         .focused($rowsFocused).onKeyPress(.return) {
             guard let row = selectedRow(reply), let action = row.actions.first, model.pluginTicket == nil else { return .ignored }
             model.runPluginAction(action, row: row.label)
@@ -341,16 +350,69 @@ extension Workshop {
         catch { status = error.localizedDescription }
     }
 
-    func openGitGraph() {
+    /// Git Graph is the bundled Git plugin's history view.
+    var gitGraphVisible: Bool {
+        guard pluginVisible, let page = pluginPages.first else { return false }
+        return page.provider.id == "kajo.git" && page.command.id == "history"
+    }
+
+    private var gitHistory: (PluginManifest, PluginCommand)? {
         guard let provider = pluginManifests.first(where: { $0.id == "kajo.git" }),
-              let history = provider.commands.first(where: { $0.id == "history" && !$0.hidden }) else {
+              let history = provider.commands.first(where: { $0.id == "history" && !$0.hidden }) else { return nil }
+        return (provider, history)
+    }
+
+    func openGitGraph() {
+        guard let (provider, history) = gitHistory else {
             status = "Git Graph requires the bundled Git plugin."
             return
         }
         openPlugin(provider, command: history)
     }
 
-    func openPlugin(_ provider: PluginManifest, command: PluginCommand) {
+    /// Show Git Graph for another repository you are working in.
+    func switchGitGraphRepository() {
+        guard let (provider, history) = gitHistory else {
+            status = "Git Graph requires the bundled Git plugin."
+            return
+        }
+        let session = terminals.active
+        chooseRepository(origin: session) { [weak self] path in
+            self?.openPlugin(provider, command: history, at: path)
+        }
+    }
+
+    /// Offer the repositories from live shells, workspaces and Workshop in the
+    /// palette. A folder browser is the last entry, and the fallback when Kajo
+    /// knows of no repository yet.
+    func chooseRepository(origin: TerminalSession?, _ completion: @escaping (String) -> Void) {
+        let others = terminals.sessions.filter { $0 !== origin }
+        let live = ([origin].compactMap { $0 } + others).map { $0.childDirectory ?? $0.startingDirectory }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let found = Result { try Repositories.gather(live: live) }
+            DispatchQueue.main.async {
+                guard let self, self.terminals.active === origin else { return }
+                let repositories: [RepositoryEntry]
+                switch found {
+                case let .success(list): repositories = list
+                case let .failure(error):
+                    repositories = []
+                    self.status = "Could not list repositories: \(error.localizedDescription)"
+                }
+                guard !repositories.isEmpty else { self.chooseWorktree(completion); return }
+                let choices = repositories.map { repository in
+                    KajoCommand(title: repository.name,
+                                detail: [repository.branch ?? "No branch", repository.displayRoot,
+                                         repository.source.label].joined(separator: "  ·  "),
+                                identity: "repository:" + repository.root) { completion(repository.root) }
+                } + [KajoCommand(title: "Choose Folder…", detail: "Browse for another Git worktree",
+                                 identity: "repository:choose") { [weak self] in self?.chooseWorktree(completion) }]
+                self.showChoices(.repositories, choices)
+            }
+        }
+    }
+
+    func openPlugin(_ provider: PluginManifest, command: PluginCommand, at explicitPath: String? = nil) {
         let session = terminals.active
         let history = provider.id == "kajo.git" && command.id == "history"
         let input: PluginValue
@@ -371,7 +433,9 @@ extension Workshop {
             self.visible = false
             self.invokePlugin(provider, command: command, path: path, input: input, mode: .replace)
         }
-        if history {
+        if history, let explicitPath {
+            open(explicitPath)
+        } else if history {
             if let directory = session?.childDirectory {
                 DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                     let root = Result { try Workspace.resolveWorktree(URL(fileURLWithPath: directory)) }
@@ -379,12 +443,12 @@ extension Workshop {
                         guard let self, self.terminals.active === session else { return }
                         switch root {
                         case let .success(path): open(path)
-                        case .failure: self.chooseWorktree { open($0) }
+                        case .failure: self.chooseRepository(origin: session) { open($0) }
                         }
                     }
                 }
             } else if let worktree = session?.worktree { open(worktree) }
-            else { chooseWorktree { open($0) } }
+            else { chooseRepository(origin: session) { open($0) } }
         } else if !command.context.needsWorktree { open(nil) }
         else if let worktree = session?.worktree ?? (command.context.needsSelection ? nil : repository) { open(worktree) }
         else if command.context.needsSelection { status = "Open a terminal in the commit’s Git worktree first." }
