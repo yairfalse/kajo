@@ -111,8 +111,9 @@ kajo inspect path README.md "$PWD"
 printf '%s\n' '{"checks":["build","test"],"passed":true}' | kajo view json
 ```
 
-A successful publication replaces the inspector without moving keyboard
-focus. **Back to Terminal** returns to the originating pane if it is still
+A successful publication updates the inspector without moving keyboard
+focus. If a Git view or Workshop is using the macOS sidebar, the publication
+waits until that view closes. **Back to Terminal** returns to the originating pane if it is still
 open. Invalid requests leave the current view alone. The path inspector shows
 metadata; for a bounded UTF-8 preview, select a relative path or a compiler
 location such as `src/lib.rs:42:7` and choose **Open File Reference** in the

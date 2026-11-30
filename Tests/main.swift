@@ -327,9 +327,10 @@ private func compareTerminals(kajo: URL, ghostty: URL, fixture: URL) throws {
             kajoSamples.append(try run(kajo, isKajo: true, sequence: sequence))
         }
     }
+    try require(Set((kajoSamples + ghosttySamples).map(\.bytes)).count == 1,
+                "The two hosts did not report the same output byte count")
     for (name, samples) in [("Kajo", kajoSamples), ("Ghostty", ghosttySamples)] {
         let ready = samples.map(\.ready).sorted(), drain = samples.map(\.drain).sorted()
-        try require(Set(samples.map(\.bytes)).count == 1, "Workload size changed between launches")
         print(String(format: "%@: %d fresh launches; PTY ready %.1f ms median (%.1f–%.1f); %.0f KiB write/drain %.1f ms median (%.1f–%.1f); grids %@",
                      name, iterations, ready[iterations / 2], ready[0], ready[iterations - 1],
                      Double(samples[0].bytes) / 1024, drain[iterations / 2], drain[0], drain[iterations - 1],

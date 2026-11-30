@@ -453,6 +453,7 @@ impl Deck {
                         let dialog = gtk::MessageDialog::builder()
                             .transient_for(&window)
                             .modal(true)
+                            .title("Close Terminal")
                             .text("Close this terminal and its local session?")
                             .buttons(gtk::ButtonsType::OkCancel)
                             .build();
@@ -463,6 +464,7 @@ impl Deck {
                         true
                     };
                     if confirmed {
+                        terminal.set_pty(None);
                         worktrees
                             .borrow_mut()
                             .retain(|(widget, _)| widget != &terminal);

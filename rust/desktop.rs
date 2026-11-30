@@ -1670,6 +1670,7 @@ mod linux {
                 repo.active_id()
                     .map(|worktree| PathBuf::from(worktree.as_str()))
             });
+        let origin = origin.map(|terminal| terminal.downgrade());
         glib::spawn_future_local(async move {
             let worktree = if command.context.needs_worktree() {
                 let path = if let Some(path) = path {
@@ -1706,7 +1707,10 @@ mod linux {
                     if let Some(window) = window.upgrade() {
                         window.present();
                     }
-                    if !origin.as_ref().is_some_and(|origin| deck.activate(origin)) {
+                    if !origin
+                        .and_then(|origin| origin.upgrade())
+                        .is_some_and(|origin| deck.activate(&origin))
+                    {
                         deck.focus();
                     }
                 }

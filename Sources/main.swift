@@ -33,6 +33,7 @@ final class Workshop: ObservableObject {
     var recordingShortcut = false
     var pluginOrigin: UUID?
     private var resultOrigin: UUID?
+    private var deferredPublication: (view: ViewData, origin: UUID?)?
     let palette = PaletteState()
     let terminals = TerminalDeck()
     private var directory: URL?
@@ -65,7 +66,7 @@ final class Workshop: ObservableObject {
                             DispatchQueue.main.sync {
                                 guard let self else { return }
                                 let origin = request.pane.flatMap(self.terminals.pane) ?? self.terminals.active
-                                self.show(view, from: origin)
+                                self.showPublication(view, from: origin)
                             }
                         }
                     }
@@ -144,7 +145,7 @@ final class Workshop: ObservableObject {
     func toggleWorkshop() {
         visible.toggle()
         if visible { resultVisible = false; if pluginVisible { closePlugin() } }
-        if !visible { terminals.focus() }
+        if !visible { showDeferredPublication(); terminals.focus() }
     }
 
     func hideResult() {
@@ -321,7 +322,10 @@ final class Workshop: ObservableObject {
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.busy = false
-                guard self.terminals.active === session else { return }
+                guard self.terminals.active === session else {
+                    self.status = "Result not opened: the active pane changed."
+                    return
+                }
                 switch result {
                 case let .success(view): self.show(view, from: session); self.previewURL = preview
                 case let .failure(error): self.status = error.localizedDescription
@@ -404,7 +408,23 @@ final class Workshop: ObservableObject {
         }
     }
 
+    private func showPublication(_ view: ViewData, from origin: TerminalSession?) {
+        guard !pluginVisible && !visible else {
+            deferredPublication = (view, origin?.id)
+            status = "\(view.title) received. Close the current view to see it."
+            return
+        }
+        show(view, from: origin)
+    }
+
+    func showDeferredPublication() {
+        guard !pluginVisible && !visible, let publication = deferredPublication else { return }
+        let origin = terminals.sessions.first { $0.id == publication.origin }
+        show(publication.view, from: origin)
+    }
+
     private func show(_ view: ViewData, from origin: TerminalSession?) {
+        deferredPublication = nil
         if pluginVisible { discardPlugin() }
         inspector = view
         resultOrigin = origin?.id
@@ -758,6 +778,7 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return nil
         }
         if gitReviewProbe {
+            model.start()
             runGitReviewProbe()
         } else if typingProbe {
             runTypingProbe()
@@ -1014,6 +1035,27 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 exit(1)
             }
             print("PASS Kajo.app: keyboard split, resize, switch and close preserve separate PTYs and the original shell.")
+            try? deck.openShell(probe: true)
+            guard let last = deck.active, last !== session,
+                  await waitFor({ last.hasOutput }), pressCommand("1", code: 18),
+                  pressCommand("d", code: 2), let surviving = deck.active, surviving !== session,
+                  await waitFor({ surviving.hasOutput }) else {
+                fputs("FAIL: Could not prepare the first-pane close probe.\n", stderr)
+                deck.stopAll()
+                exit(1)
+            }
+            let survivingPID = surviving.terminal.process.shellPid
+            deck.focusOtherPane()
+            view.send(txt: "exit\r")
+            guard await waitFor({ session.finished }), pressCommand("w", code: 13),
+                  await waitFor({ window.firstResponder === surviving.terminal }),
+                  deck.tabs.first === surviving, deck.tabs.last === last,
+                  survivingPID > 0, surviving.terminal.process.shellPid == survivingPID else {
+                fputs("FAIL: Closing the first pane did not preserve the sibling's tab order and live PTY.\n", stderr)
+                deck.stopAll()
+                exit(1)
+            }
+            print("PASS Kajo.app: closing the first pane keeps its sibling in the original tab position.")
             if let root = ProcessInfo.processInfo.environment["KAJO_SESSION_PROBE_ROOT"] {
                 do { try await verifyAgentSessionJump(root, window: window) }
                 catch {
@@ -1084,6 +1126,18 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard try await waitFor({ model.pluginSelection != nil && window.firstResponder !== origin.terminal }) else {
             throw KajoError("Git History did not take keyboard focus.")
         }
+        guard let peer = model.terminals.visiblePanes.first(where: { $0 !== origin }),
+              let graph = window.firstResponder else { throw KajoError("The probe lost its split or Git focus.") }
+        let directory = try LocalTransport.directory()
+        guard try await waitFor({ FileManager.default.fileExists(atPath: directory.appendingPathComponent("socket").path) }) else {
+            throw KajoError("The probe's local publication socket did not start.")
+        }
+        let request = Request(kind: .json, value: "{\"source\":\"other pane\"}", directory: nil, pane: peer.paneToken)
+        let published = try await Task.detached { try LocalTransport.call(request, directory: directory) }.value
+        guard published.error == nil, model.pluginVisible, !model.resultVisible, window.firstResponder === graph else {
+            throw KajoError("A background publication displaced the focused Git graph.")
+        }
+        model.terminals.activate(peer)
         try postKey("\u{1b}", code: 53)
         guard try await waitFor({ !model.pluginVisible }) else {
             throw KajoError("Escape did not dismiss the focused Git History pane.")
@@ -1101,6 +1155,16 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             throw KajoError("The originating shell did not receive keyboard input after closing Git History.")
         }
         print("PASS Kajo.app: Escape closed the focused Git graph and Return reached its original zsh PTY.")
+        guard model.resultVisible, model.inspector?.title == "JSON" else {
+            throw KajoError("Closing Git History did not reveal the waiting publication.")
+        }
+        model.hideResult()
+        guard window.firstResponder === peer.terminal, model.terminals.active === peer else {
+            throw KajoError("Closing the published JSON did not refocus its sending pane.")
+        }
+        model.terminals.activate(origin)
+        model.terminals.focus()
+        print("PASS Kajo.app: socket publication preserved typing focus and returned to its sending pane on dismissal.")
         try await openHistory()
         try postKey("f", code: 3, modifiers: .command)
         guard try await waitFor({ model.terminals.findVisible && window.firstResponder is NSTextView }) else {

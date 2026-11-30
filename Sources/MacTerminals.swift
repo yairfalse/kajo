@@ -279,7 +279,8 @@ final class TerminalDeck: ObservableObject {
         var ancestor = first.superview
         while let view = ancestor {
             if let split = view as? NSSplitView, split.arrangedSubviews.count == 2,
-               second.isDescendant(of: split) {
+               first.isDescendant(of: split.arrangedSubviews[0]),
+               second.isDescendant(of: split.arrangedSubviews[1]) {
                 let divider = split.arrangedSubviews[0].frame.maxX
                 let direction: CGFloat = active === panes[0] ? 1 : -1
                 let next = divider + direction * amount

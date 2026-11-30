@@ -461,6 +461,10 @@ fn real_keyboard_pty_vim_resize_and_worktree_switch() {
     let split_git = wait_for("open Git review from the right pane", || {
         visible_window("^Kajo Workbench — Git: Review Worktree$")
     });
+    keys(&["windowfocus", "--sync", &window]);
+    keys(&["key", "ctrl+shift+o"]);
+    send(r#"print -r -- "$pane_side" > "$KAJO_TERMINAL_TEST_STATE/while-git""#);
+    assert_eq!(observed(&fixture.0, "while-git"), "left");
     keys(&["windowfocus", "--sync", &split_git]);
     keys(&["key", "Escape"]);
     wait_for("close the Git review in the split tab", || {
@@ -468,17 +472,50 @@ fn real_keyboard_pty_vim_resize_and_worktree_switch() {
     });
     send(r#"print -r -- "$pane_side" > "$KAJO_TERMINAL_TEST_STATE/after-split-git""#);
     assert_eq!(observed(&fixture.0, "after-split-git"), "right");
-    send("exit");
-    wait_for("right shell exits", || {
+    keys(&["key", "ctrl+shift+j"]);
+    let retained = wait_for(
+        "reopen Git review before closing its source terminal",
+        || visible_window("^Kajo Workbench — Git: Review Worktree$"),
+    );
+    keys(&["windowfocus", "--sync", &window]);
+    keys(&["key", "ctrl+shift+w"]);
+    let confirm_close = wait_for("close confirmation for a live terminal", || {
+        visible_window("^Close Terminal$")
+    });
+    let bounds = xdo(&["getwindowgeometry", "--shell", &confirm_close]);
+    let bounds = String::from_utf8(bounds.stdout).unwrap();
+    let dimension = |key: &str| {
+        bounds
+            .lines()
+            .find_map(|line| line.strip_prefix(key))
+            .unwrap()
+            .parse::<u32>()
+            .unwrap()
+    };
+    keys(&[
+        "mousemove",
+        "--window",
+        &confirm_close,
+        &(dimension("WIDTH=") - 25).to_string(),
+        &(dimension("HEIGHT=") - 20).to_string(),
+        "click",
+        "1",
+    ]);
+    wait_for("right shell exits even with its Git result open", || {
         (unsafe { libc::kill(right.0, 0) } != 0).then_some(())
     });
-    keys(&["key", "ctrl+shift+w"]);
+    keys(&["windowfocus", "--sync", &retained]);
+    keys(&["key", "Escape"]);
+    wait_for("close the orphaned Git result", || {
+        visible_window("^Kajo Workbench").is_none().then_some(())
+    });
     send(r#"print -r -- "${pane_side}:$$" > "$KAJO_TERMINAL_TEST_STATE/after-close-pane""#);
     assert_eq!(
         observed(&fixture.0, "after-close-pane"),
         format!("left:{}", left.0)
     );
     println!("PASS split PTYs share the worktree but have distinct state, resize by keyboard, and restore the publishing pane without stealing focus");
+    println!("PASS closing a live pane hangs up its shell even with its Git result open; the other shell survives");
 
     // Xvfb supplies a private clipboard. Capture the exact bytes delivered to the live PTY.
     gtk::init().unwrap();

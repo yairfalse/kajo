@@ -17,22 +17,26 @@ PTY echo to a rendered frame separately.
 
 `make test-terminal` checks keyboard-driven splitting, resizing and focus on
 real PTYs. On Linux use `xvfb-run -a make test-terminal`; this covers X11, not
-Wayland. The Linux test also verifies real Unicode clipboard bytes and
-bracketed-paste framing. Its Git and JSON checks prove that publication preserves the operator's
-focus, and that explicitly closing a result returns to the pane that produced it.
+Wayland, and verifies Unicode clipboard bytes and bracketed-paste framing.
+The Linux terminal probe and the macOS `make test-desktop` probe check Git and
+JSON focus. Publication preserves the operator's focus, and dismissing a
+result returns to the pane that produced it.
 Set `KAJO_TMUX_PROBE=1` for the Linux test to exercise attachment and detachment
 against an isolated tmux server (requires `tmux`).
 These probes do not substitute for visual Unicode, IME, macOS clipboard,
 accessibility, or remote SSH checks.
 
-Keep the terminal in the installed Ghostty app for the first executable slice. Use Swift and the system AppKit/SwiftUI frameworks for the Kajo UI; keep inspection and protocol logic free of UI imports. This avoids a second language, dependency tree, fork, renderer, or background service in a slice that does not need them.
+## Earlier Ghostty companion and embedding experiment
+
+The original companion kept the terminal in the installed Ghostty app and used
+AppKit and SwiftUI for the Kajo UI. It preceded the current embedded terminals.
 
 ## Machine evidence
 
 - Apple Silicon, macOS 27.0.1, Swift 6.4 from Command Line Tools, Zig 0.17.1, Rust, zsh and tmux available. Atuin was not on `PATH`. No full Xcode was found; `xcodebuild` requires it. Shell startup files were not changed.
 - Installed Ghostty 1.4.0 reports Zig 0.17.0, Metal, Core Text and kqueue. `nm` shows `ghostty_app_new`, `ghostty_surface_new` and `ghostty_surface_read_selection` **in a Mach-O executable** (`otool -hv` reports `EXECUTE`). The installed bundle contains no linkable Ghostty framework. Exported executable symbols aren't an embedding contract.
 - The local upstream source matches the v1.4.0 annotated tag `ce787fc18a7782e81585beb63f0d905ccaf69284`, commit `83fb95624b0439ee660c2679b43b38c8b63769cd`. The source is MIT-licensed. Its Zig version guard accepts installed 0.17.1. `GhosttyKit.xcframework` packages the full internal app bindings, distinct from the VT-only archive.
-- Ghostty documents launching on macOS via `open -na Ghostty.app`. Its installed config exposes `working-directory`, `initial-window`, and `quit-after-last-window-closed`. Kajo passes those as separate launch arguments through `NSWorkspace`. The installed Ghostty scripting dictionary exposes terminal identity and working directory but not selection read. No Accessibility scraping, automatic clipboard reading, or modification of the installed app is needed. Clipboard reads happen only on **Paste & Inspect**.
+- Ghostty documents launching on macOS via `open -na Ghostty.app`. Its installed config exposes `working-directory`, `initial-window`, and `quit-after-last-window-closed`. The companion passed those as separate launch arguments through `NSWorkspace`. The installed Ghostty scripting dictionary exposed terminal identity and working directory, but not selection read. The companion did not scrape Accessibility or read the clipboard automatically.
 
 ## Paths considered
 
@@ -62,6 +66,6 @@ make ghostty-probe
 
 The Zig build targets only the library and its resources, leaving the installed app alone. `GHOSTTY_SLICE` can point to the matching macOS slice from a trusted build of the pinned source, and `GHOSTTY_RESOURCES` to that build's `share/ghostty` directory. Don't substitute `ghostty-vt.xcframework` for `GhosttyKit.xcframework`.
 
-The attempted Zig build here stopped at `UnknownHostName` for `deps.files.ghostty.org`, before producing an archive. Separately, the selected Command Line Tools installation cannot run `xcodebuild` or find `metal` or `metallib`, all explicitly invoked by the pinned build. No archive was linked and the probe has not run. Once it passes, exercise normal input, shell setup, clipboard and selection before swapping the companion for embedded terminals. The broader prior-art comparison, performance comparison and independent review remain open.
+The attempted Zig build here stopped at `UnknownHostName` for `deps.files.ghostty.org`, before producing an archive. Separately, the selected Command Line Tools installation cannot run `xcodebuild` or find `metal` or `metallib`, all explicitly invoked by the pinned build. No archive was linked and the full-surface probe has not run. A renderer and compatibility comparison remains open.
 
 Primary references for the next run: [Ghostty source](https://github.com/ghostty-org/ghostty/tree/v1.4.0), [libghostty](https://ghostty.org/docs/libghostty), [Ghostty configuration](https://ghostty.org/docs/config/reference), and [Acme and plumbing](../FOUNDING.md#intellectual-foundations).
