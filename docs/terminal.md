@@ -1,6 +1,20 @@
 # Terminal integration decision
 
-Kajo embeds SwiftTerm on macOS and VTE GTK 4 on Linux. Both terminal hosts own the PTY, terminal state, and rendering. Kajo supplies the explicit shell or agent command and starting directory; workspace loading and Git inspection are separate from terminal I/O. SwiftTerm is pinned in `Package.swift` and `Package.resolved` and builds with the macOS Command Line Tools. The notes below describe the original companion and the separate, optional GhosttyKit experiment.
+Kajo embeds SwiftTerm on macOS and VTE GTK 4 on Linux. Both terminal hosts own the PTY, terminal state, and rendering. Kajo supplies the explicit shell or agent command and starting directory; workspace loading and Git inspection are separate from terminal I/O. SwiftTerm is pinned in `Package.swift` and `Package.resolved` and builds with the macOS Command Line Tools.
+
+## Terminal settings
+
+- **Shell:** `SHELL` selects the executable. Kajo falls back to zsh, or
+  `/bin/sh` on Linux when zsh is unavailable. Kajo uses JetBrains Mono
+  when installed and the platform monospace font otherwise.
+- **Workspace data:** Defaults to `~/Library/Application Support/Kajo/` on
+  macOS and `${XDG_DATA_HOME:-$HOME/.local/share}/kajo/` on Linux. To use a
+  separate workspace, set `KAJO_DATA_DIR` to a dedicated absolute directory
+  for both the app and the CLI. See the [socket rules](protocol.md).
+- **macOS renderer:** Kajo prefers SwiftTerm’s Metal renderer when available.
+  Set `KAJO_RENDERER=cpu` to use Core Graphics instead.
+
+See [keyboard shortcuts](shortcuts.md) for terminal controls and bindings.
 
 ## Terminal comparison and regression checks
 
