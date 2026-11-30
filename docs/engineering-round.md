@@ -108,6 +108,15 @@ The candidate medians for readiness and drain were higher, but the
 ranges overlap in this small sample. This does not establish a
 repeatable timing regression or speedup.
 
+A later repeat against the packaged settings and Workspaces candidate
+(`7cb1048`) used the same CPU renderer, 33×110 grid, and five alternating
+launches per build. PTY readiness was 179.4 ms (166.3–185.3) on the
+baseline and 180.3 ms (162.4–187.8) on the candidate. Output drain was
+11.1 ms (9.5–13.0) versus 11.0 ms (5.9–12.6). Idle footprint was 25.2
+versus 25.6 MiB; post-output footprint was 135.4 versus 135.8 MiB.
+Both reported 0.00% idle CPU at the displayed precision. This repeat did
+not reproduce the earlier difference in medians.
+
 Linux: arm64 Lima guest on the same host, kernel 6.8.0-151-generic,
 four guest CPUs, GTK 4.14.5, VTE 0.76, Xvfb. Three fresh runs of each
 binary opened zsh with an isolated startup file. Measurements sampled
@@ -123,7 +132,7 @@ until a bounded queue receives an event.
 
 The Linux result shows fewer idle wake-ups in this fixture, not a
 measurable CPU reduction. Tab/split creation, palette opening, switching,
-lookups, long-session resource usage, and search were exercised where
+lookups, and search were exercised where
 covered by the probes but were not independently benchmarked. No timing
 or resource claim is made for those operations.
 
@@ -137,6 +146,24 @@ comparison. An isolated OpenSSH loopback PTY received input and mirrored
 the local grid change from 23×79 to 29×99 before exiting with status 23.
 Incorrect expected screen, cursor, title, and resize assertions each
 failed independently. These checks do not cover remote hosts or Wayland.
+
+An X11 soak of the preceding `b3d11aa` package in the four-CPU Lima guest
+ran for five minutes. Each cycle opened a tab and a split, confirmed their
+closure, and emitted 1,200 lines on the original zsh PTY. The original PID,
+start time, and a shell-local variable survived all 30 cycles; all 60
+temporary shells were reaped, and no zombie children appeared in samples.
+Desktop RSS rose from 243,148 KiB before the cycle to 295,788 KiB at 50 s
+and 296,360 KiB at 300 s. File descriptors were 15 initially, 17 after the
+last cycle, and 15 after the final shell exited. These are sampled process
+values under Xvfb/software rendering, not peak memory, a leak guarantee,
+or a baseline comparison.
+
+The final Linux package repeated the workload for 61 seconds. It completed
+six cycles, reaped 12 temporary shells, and retained the original shell
+until its deliberate exit. Desktop RSS was 243,416 KiB initially and
+294,948 KiB after the sixth cycle; the last two settled readings differed
+by 8 KiB. File descriptors returned to their initial count of 15 after
+the final exit, and no zombie children appeared in samples.
 
 ## Validation and limits
 
@@ -161,6 +188,8 @@ failed independently. These checks do not cover remote hosts or Wayland.
 - Neither run establishes Wayland, Intel, remote SSH, IME, screen-reader,
   sleep/wake, every TUI/agent, or subjective visual-accessibility coverage.
   The Xvfb guest lacked an accessibility bus and hardware acceleration.
+  A separate Wayland capability check found client/server libraries but
+  no running compositor or usable display socket in the guest.
   No external release was published.
 - Additional macOS and Linux/X11 probes checked live workspace reuse,
   on-demand saved layout restoration, missing directories and Forget.
@@ -175,6 +204,17 @@ failed independently. These checks do not cover remote hosts or Wayland.
   the badge. The GTK regression covers the same dismissal behavior and
   early attention before VTE reports the child PID. Restoring the old
   PID condition made that test fail at request routing.
+- The GTK Workspaces widget test opened the initially selected row
+  without typing and separately checked the durable indicator and the
+  unavailable state. The macOS workspace probe checked the durable
+  attention lookup as it reopened and forgot a saved layout. The GTK
+  font-choice test activated a real Pango-listed fixed-width family and
+  reset the draft to Automatic. AppKit's system catalog resolved Menlo
+  among 11 fixed-width families on the test Mac.
+- Both packaged CLIs ran preferences export and import in disposable
+  profiles. Tests checked preview without a write, explicit apply,
+  rejection of imported shell paths, and preservation of the target
+  machine's shell and malformed local settings.
 - Return retains explicit records, observed exits, and Git snapshots,
   not a continuous log of processes or Git activity. Equal working-tree counts do not
   prove that any files are unchanged. Layouts do not
