@@ -1077,6 +1077,49 @@ fn persists_project_identity_and_rejects_corruption() {
 }
 
 #[test]
+fn json_inspector_keeps_member_order_and_shows_every_duplicate_key() {
+    let tree = |json: &str| {
+        inspect(&Request::new(Selection::Json, json.into(), None)).map(|view| view.tree.unwrap())
+    };
+    let root = tree(r#"{"zeta":1,"alpha":{"b":2,"a":3},"zeta":"second","mid":null}"#).unwrap();
+    assert_eq!(root.value, "Object (4)");
+    let members: Vec<_> = root
+        .children
+        .iter()
+        .map(|child| (child.key.as_str(), child.value.as_str()))
+        .collect();
+    assert_eq!(
+        members,
+        [
+            ("zeta (duplicate key)", "1"),
+            ("alpha", "Object (2)"),
+            ("zeta (duplicate key)", "second"),
+            ("mid", "null"),
+        ]
+    );
+    let nested: Vec<_> = root.children[1]
+        .children
+        .iter()
+        .map(|child| child.key.as_str())
+        .collect();
+    assert_eq!(nested, ["b", "a"]);
+    // Equal keys in different objects are not duplicates.
+    let separate = tree(r#"[{"id":1},{"id":2}]"#).unwrap();
+    assert!(separate
+        .children
+        .iter()
+        .all(|item| item.children[0].key == "id"));
+    let many = format!(
+        "{{{}}}",
+        (0..10_000)
+            .map(|index| format!("\"k\":{index}"))
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    assert!(tree(&many).is_err());
+}
+
+#[test]
 fn unavailable_paths_and_invalid_json_fail_without_default_data() {
     let result = inspect(&Request::new(
         Selection::Json,

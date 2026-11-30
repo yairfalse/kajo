@@ -1,7 +1,10 @@
-use serde::{Deserialize, Serialize};
+use serde::{
+    de::{MapAccess, Visitor},
+    Deserialize, Deserializer, Serialize,
+};
 use serde_json::value::RawValue;
 use std::{
-    collections::BTreeMap,
+    collections::HashMap,
     fmt,
     fs::{self, OpenOptions},
     io::{self, Read, Write},
@@ -368,6 +371,35 @@ pub struct JsonNode {
     pub children: Vec<JsonNode>,
 }
 
+/// An object's members in source order, repeated keys included. A map type
+/// would sort them and keep only one value per key.
+struct Members<'a>(Vec<(String, &'a RawValue)>);
+
+impl<'de> Deserialize<'de> for Members<'de> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct Collect;
+        impl<'de> Visitor<'de> for Collect {
+            type Value = Members<'de>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+                formatter.write_str("a JSON object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let mut members = Vec::new();
+                while let Some(member) = map.next_entry()? {
+                    members.push(member);
+                }
+                Ok(Members(members))
+            }
+        }
+        deserializer.deserialize_map(Collect)
+    }
+}
+
 impl JsonNode {
     fn build(key: String, value: &RawValue, budget: &mut usize, depth: usize) -> Result<Self> {
         if depth > 64 || *budget == 0 {
@@ -381,11 +413,29 @@ impl JsonNode {
         let raw = value.get();
         let (value, children) = match raw.as_bytes().first() {
             Some(b'{') => {
-                let map: BTreeMap<String, &RawValue> = serde_json::from_str(raw)?;
+                let Members(members) = serde_json::from_str(raw)?;
+                let mut uses = HashMap::new();
+                for (key, _) in &members {
+                    *uses.entry(key.as_str()).or_insert(0) += 1;
+                }
+                // Parsers disagree on which repeated value wins, so show them all.
+                let repeated: Vec<bool> = members
+                    .iter()
+                    .map(|(key, _)| uses[key.as_str()] > 1)
+                    .collect();
                 (
-                    format!("Object ({})", map.len()),
-                    map.into_iter()
-                        .map(|(key, value)| Self::build(key, value, budget, depth + 1))
+                    format!("Object ({})", members.len()),
+                    members
+                        .into_iter()
+                        .zip(repeated)
+                        .map(|((key, value), repeated)| {
+                            let key = if repeated {
+                                format!("{key} (duplicate key)")
+                            } else {
+                                key
+                            };
+                            Self::build(key, value, budget, depth + 1)
+                        })
                         .collect::<Result<_>>()?,
                 )
             }
