@@ -22,6 +22,13 @@ enum TerminalEnvironment {
 
 final class MountedTerminal: LocalProcessTerminalView {
     var onMount: (() -> Void)?
+    var shouldFocusOnMount: (() -> Bool)?
+    var onClick: (() -> Void)?
+
+    override func mouseDown(with event: NSEvent) {
+        onClick?()
+        super.mouseDown(with: event)
+    }
 
     func enableFastRenderer() {
         guard ProcessInfo.processInfo.environment["KAJO_RENDERER"] != "cpu" else { return }
@@ -63,7 +70,7 @@ final class MountedTerminal: LocalProcessTerminalView {
         guard window != nil else { return }
         DispatchQueue.main.async { [weak self] in
             guard let self, let window = self.window, !self.isHiddenOrHasHiddenAncestor else { return }
-            window.makeFirstResponder(self)
+            if self.shouldFocusOnMount?() == true { window.makeFirstResponder(self) }
             self.onMount?()
         }
     }
@@ -71,6 +78,7 @@ final class MountedTerminal: LocalProcessTerminalView {
 
 final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProcessTerminalViewDelegate {
     let id = UUID()
+    var paneToken: String { id.uuidString.replacingOccurrences(of: "-", with: "").lowercased() }
     let terminal = MountedTerminal(frame: NSRect(x: 0, y: 0, width: 560, height: 350))
     let title: String
     let worktree: String?
@@ -116,6 +124,7 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProc
             environment["TERM"] = "xterm-256color"
             environment["COLORTERM"] = "truecolor"
             environment["KAJO_ATTENTION_TOKEN"] = token
+            environment["KAJO_PANE_TOKEN"] = self.paneToken
             self.terminal.startProcess(executable: executable, args: arguments,
                                        environment: environment.map { "\($0.key)=\($0.value)" },
                                        currentDirectory: directory)
@@ -156,6 +165,8 @@ struct TerminalSurface: NSViewRepresentable {
 final class TerminalDeck: ObservableObject {
     @Published private(set) var sessions: [TerminalSession] = []
     @Published private(set) var active: TerminalSession?
+    @Published private var splits: [UUID: UUID] = [:]
+    private var lastFocused: [UUID: UUID] = [:]
     @Published var status = ""
     @Published private(set) var findVisible = false
     @Published private(set) var findFocus = 0
@@ -171,13 +182,23 @@ final class TerminalDeck: ObservableObject {
     private var selectedFindMatch = false
     private var pending: [UUID] = []
 
-    func openShell(worktree: String? = nil, probe: Bool = false) throws {
-        let directory = probe ? "/private/tmp" : (worktree ?? NSHomeDirectory())
+    func openShell(worktree: String? = nil, probe: Bool = false, split: Bool = false) throws {
+        let splitOwner: UUID?
+        if split {
+            guard let active else { throw KajoError("Open a shell before splitting.") }
+            let owner = tabID(for: active)
+            guard splits[owner] == nil else { throw KajoError("This tab already has two panes.") }
+            splitOwner = owner
+        } else {
+            splitOwner = nil
+        }
+        let directory = worktree ?? (probe ? "/private/tmp" : NSHomeDirectory())
         let candidate = ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh"
         let shell = candidate.hasPrefix("/") && FileManager.default.isExecutableFile(atPath: candidate)
             ? candidate : "/bin/zsh"
         try open(directory: directory, worktree: worktree, titlePrefix: nil,
-                 executable: probe ? "/bin/zsh" : shell, arguments: probe ? ["-dfi"] : ["-il"], token: nil)
+                 executable: probe ? "/bin/zsh" : shell, arguments: probe ? ["-dfi"] : ["-il"], token: nil,
+                 splitOwner: splitOwner)
     }
 
     func openAgent(context: AgentContext, tool: String, command: [String]) throws {
@@ -189,7 +210,7 @@ final class TerminalDeck: ObservableObject {
     }
 
     private func open(directory: String, worktree: String?, titlePrefix: String?,
-                      executable: String, arguments: [String], token: String?) throws {
+                      executable: String, arguments: [String], token: String?, splitOwner: UUID? = nil) throws {
         guard sessions.count < 12 else { throw KajoError("Close a terminal before opening another.") }
         var isDirectory: ObjCBool = false
         guard directory.hasPrefix("/"),
@@ -199,15 +220,76 @@ final class TerminalDeck: ObservableObject {
         let title = titlePrefix.map { "\($0) · \(name)" } ?? name
         let session = TerminalSession(title: title, directory: directory, worktree: worktree,
                                       executable: executable, arguments: arguments, token: token)
+        session.terminal.shouldFocusOnMount = { [weak self, weak session] in
+            self?.active === session
+        }
+        session.terminal.onClick = { [weak self, weak session] in
+            guard let self, let session else { return }
+            self.activate(session)
+        }
         sessions.append(session)
+        if let splitOwner { splits[splitOwner] = session.id }
         activate(session)
         status = ""
     }
 
     func activate(_ session: TerminalSession) {
-        guard active !== session else { return }
+        guard active !== session, sessions.contains(where: { $0 === session }) else { return }
         dismissFind(restoreFocus: false)
+        lastFocused[tabID(for: session)] = session.id
         active = session
+    }
+
+    func tabID(for session: TerminalSession) -> UUID {
+        splits.first { $0.value == session.id }?.key ?? session.id
+    }
+
+    func pane(_ token: String) -> TerminalSession? {
+        sessions.first { $0.paneToken == token }
+    }
+
+    var tabs: [TerminalSession] {
+        sessions.filter { tabID(for: $0) == $0.id }
+    }
+
+    var visiblePanes: [TerminalSession] {
+        guard let active else { return [] }
+        let owner = tabID(for: active)
+        let ids = [owner, splits[owner]].compactMap { $0 }
+        return ids.compactMap { id in sessions.first { $0.id == id } }
+    }
+
+    func preferredPane(in tab: TerminalSession) -> TerminalSession {
+        sessions.first { $0.id == lastFocused[tab.id] } ?? tab
+    }
+
+    func focusOtherPane() {
+        guard let peer = visiblePanes.first(where: { $0 !== active }) else { return }
+        activate(peer)
+        focus()
+    }
+
+    @discardableResult
+    func resizePane(_ amount: CGFloat) -> Bool {
+        let panes = visiblePanes
+        guard panes.count == 2,
+              let first = panes.first?.terminal,
+              let second = panes.last?.terminal else { return false }
+        // Use the native divider that contains both terminals, not the inspector divider.
+        var ancestor = first.superview
+        while let view = ancestor {
+            if let split = view as? NSSplitView, split.arrangedSubviews.count == 2,
+               second.isDescendant(of: split) {
+                let divider = split.arrangedSubviews[0].frame.maxX
+                let direction: CGFloat = active === panes[0] ? 1 : -1
+                let next = divider + direction * amount
+                split.setPosition(min(max(next, split.minPossiblePositionOfDivider(at: 0)),
+                                      split.maxPossiblePositionOfDivider(at: 0)), ofDividerAt: 0)
+                return true
+            }
+            ancestor = view.superview
+        }
+        return false
     }
 
     func showFind() {
@@ -258,8 +340,10 @@ final class TerminalDeck: ObservableObject {
     }
 
     func cycle(_ direction: Int) {
-        guard let active, let index = sessions.firstIndex(where: { $0 === active }) else { return }
-        activate(sessions[(index + direction + sessions.count) % sessions.count])
+        let tabs = self.tabs
+        guard let active, let index = tabs.firstIndex(where: { $0.id == tabID(for: active) }), tabs.count > 1 else { return }
+        activate(preferredPane(in: tabs[(index + direction + tabs.count) % tabs.count]))
+        focus()
     }
 
     func focus() { if let view = active?.terminal { view.window?.makeFirstResponder(view) } }
@@ -299,11 +383,24 @@ final class TerminalDeck: ObservableObject {
 
     func close(_ session: TerminalSession) {
         guard let index = sessions.firstIndex(where: { $0 === session }) else { return }
+        let owner = tabID(for: session)
+        let sibling = splits[owner].flatMap { peer in sessions.first { $0.id == (owner == session.id ? peer : owner) } }
+        let fallback = tabs.firstIndex { $0.id == owner } ?? 0
         if active === session { dismissFind(restoreFocus: false) }
         session.stop()
         pending.removeAll { $0 == session.id }
+        splits.removeValue(forKey: owner)
+        lastFocused.removeValue(forKey: owner)
         sessions.remove(at: index)
-        if active === session { active = sessions.isEmpty ? nil : sessions[min(index, sessions.count - 1)] }
+        if owner == session.id, let sibling, let peerIndex = sessions.firstIndex(where: { $0 === sibling }) {
+            // Closing the left pane promotes its sibling without moving the tab.
+            sessions.remove(at: peerIndex)
+            sessions.insert(sibling, at: min(index, sessions.count))
+        }
+        if active === session {
+            let tabs = self.tabs
+            active = sibling ?? (tabs.isEmpty ? nil : preferredPane(in: tabs[min(fallback, tabs.count - 1)]))
+        }
     }
 
     func stopAll() {
@@ -311,6 +408,8 @@ final class TerminalDeck: ObservableObject {
         sessions.forEach { $0.stop() }
         sessions.removeAll()
         pending.removeAll()
+        splits.removeAll()
+        lastFocused.removeAll()
         active = nil
     }
 }

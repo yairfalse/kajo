@@ -24,6 +24,11 @@ fn file_reference_reads_only_bounded_text_inside_its_worktree() {
     fs::write(&text, "first\nsecond\nthird\n").unwrap();
     let view = preview_file(&tree, Some("code.txt:2")).unwrap();
     assert!(view.title.ends_with("code.txt:2") && view.text.contains(">     2  second"));
+    let diagnostic = preview_file(&tree, Some("code.txt:2:4")).unwrap();
+    assert!(
+        diagnostic.title.ends_with("code.txt:2:4") && diagnostic.text.contains(">     2  second")
+    );
+    assert!(preview_file(&tree, Some("code.txt:2:0")).is_err());
     assert!(preview_file(&tree, Some("code.txt:900")).is_err());
     fs::write(fixture.0.join("outside"), "do not preview").unwrap();
     symlink(fixture.0.join("outside"), tree.join("link")).unwrap();
@@ -240,7 +245,8 @@ fn unavailable_paths_and_invalid_json_fail_without_default_data() {
         version: VERSION + 1,
         kind: Selection::Json,
         value: "null".into(),
-        directory: None
+        directory: None,
+        pane: None,
     })
     .is_err());
 }

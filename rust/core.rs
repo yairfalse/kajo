@@ -310,6 +310,8 @@ pub struct Request {
     pub kind: Selection,
     pub value: String,
     pub directory: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pane: Option<String>,
 }
 
 impl Request {
@@ -319,6 +321,7 @@ impl Request {
             kind,
             value,
             directory,
+            pane: None,
         }
     }
 }

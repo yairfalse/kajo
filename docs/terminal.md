@@ -2,6 +2,29 @@
 
 Kajo embeds SwiftTerm on macOS and VTE GTK 4 on Linux. Both terminal hosts own the PTY, terminal state, and rendering. Kajo supplies the explicit shell or agent command and starting directory; workspace loading and Git inspection are separate from terminal I/O. SwiftTerm is pinned in `Package.swift` and `Package.resolved` and builds with the macOS Command Line Tools. The notes below describe the original companion and the separate, optional GhosttyKit experiment.
 
+## Terminal comparison and regression checks
+
+On macOS, run `make compare-terminal` to compare Kajo and an installed Ghostty
+(override the executable with `GHOSTTY=/absolute/path/to/ghostty`). It alternates
+five fresh launches of each app with isolated configuration and runs the same
+child on a real PTY. It reports launch-to-child readiness and a fixed-output
+write/drain time, with the median, range and observed grid. The child gives
+the window up to a second to reach the requested grid before writing. The corpus includes
+alternate-screen switches, true color, combining text, CJK and emoji, followed
+by a sustained text stream. A drain marker is **not** proof of rendered pixels
+or a measure of key-to-paint latency. Kajo's own `--typing-probe` measures
+PTY echo to a rendered frame separately.
+
+`make test-terminal` checks keyboard-driven splitting, resizing and focus on
+real PTYs. On Linux use `xvfb-run -a make test-terminal`; this covers X11, not
+Wayland. The Linux test also verifies real Unicode clipboard bytes and
+bracketed-paste framing. Its Git and JSON checks prove that publication preserves the operator's
+focus, and that explicitly closing a result returns to the pane that produced it.
+Set `KAJO_TMUX_PROBE=1` for the Linux test to exercise attachment and detachment
+against an isolated tmux server (requires `tmux`).
+These probes do not substitute for visual Unicode, IME, macOS clipboard,
+accessibility, or remote SSH checks.
+
 Keep the terminal in the installed Ghostty app for the first executable slice. Use Swift and the system AppKit/SwiftUI frameworks for the Kajo UI; keep inspection and protocol logic free of UI imports. This avoids a second language, dependency tree, fork, renderer, or background service in a slice that does not need them.
 
 ## Machine evidence
