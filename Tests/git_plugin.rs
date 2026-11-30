@@ -233,6 +233,38 @@ impl Drop for Repository {
     }
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn cli_open_refuses_a_running_isolated_workshop() {
+    use std::{
+        fs::OpenOptions,
+        os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    };
+    let repo = Repository::new();
+    let directory = repo.0.join("workshop");
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&directory)
+        .unwrap();
+    let lock = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(directory.join("socket.lock"))
+        .unwrap();
+    lock.lock().unwrap();
+
+    let result = Command::new(env!("CARGO_BIN_EXE_kajo"))
+        .env("KAJO_DATA_DIR", &directory)
+        .arg("open")
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    let error = String::from_utf8(result.stderr).unwrap();
+    assert!(error.contains("Kajo is already using"), "{error}");
+    assert!(error.contains(directory.to_str().unwrap()), "{error}");
+}
+
 #[test]
 fn cli_registers_ordinary_commands_without_a_json_adapter() {
     use std::os::unix::fs::DirBuilderExt;

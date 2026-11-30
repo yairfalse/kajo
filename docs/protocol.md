@@ -4,6 +4,11 @@ The running Kajo app listens on `~/Library/Application Support/Kajo/socket` on m
 
 For isolated runs, set `KAJO_DATA_DIR` to the same dedicated, absolute directory for the app and CLI. Choose a short path in a trusted location; both platforms limit Unix-socket path length. Kajo creates the directory with mode `0700` if absent and rejects a symlink or a directory accessible to other users. This changes both the workspace and socket location.
 
+On either desktop, `KAJO_DATA_DIR=/your/private/directory kajo open` starts a separate
+instance rather than activating the default window. If that directory is
+already locked by a running Kajo, switch to its window or choose another
+directory.
+
 Send one UTF-8 newline-delimited JSON request per connection and read one reply. The only supported protocol version is `1`; unsupported versions fail. For inspection, `kind` is `commit`, `path` or `json`. `value` is a string, including when it contains JSON. Relative path and commit inspection need an explicit absolute local `directory`. A request never infers that a remote path maps to a local one.
 
 Inspection requests can include an optional `pane` hint. Kajo puts a

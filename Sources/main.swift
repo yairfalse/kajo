@@ -158,8 +158,9 @@ final class Workshop: ObservableObject {
         terminals.focus()
     }
 
-    func showCommands() {
+    func showCommands(pluginsOnly: Bool = false) {
         guard !paletteVisible else { return }
+        palette.pluginsOnly = pluginsOnly
         palette.query = ""
         palette.selected = 0
         paletteVisible = true
@@ -650,7 +651,7 @@ struct KajoView: View {
                     action()
                 } else { deck.focus() }
             }) {
-                CommandPalette(commands: commands, choose: { command in
+                CommandPalette(commands: model.palette.pluginsOnly ? model.pluginCommands : commands, choose: { command in
                     model.palette.pending = command.action
                     model.paletteVisible = false
                 }, setShortcut: { command in
@@ -679,7 +680,13 @@ struct KajoView: View {
                     }
                 }
             }
+            Button("Plugins") { model.showCommands(pluginsOnly: true) }
+                .help("Browse and run plugin commands")
+            Button("Git Graph", action: model.openGitGraph)
+                .help("Show commit history and branch lanes")
         }.frame(height: 36)
+            .buttonStyle(.borderless)
+            .padding(.trailing, 12)
             .background(Color(nsColor: InstrumentStyle.field))
     }
 
@@ -826,6 +833,11 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc func previousMatch() { model.terminals.find(forward: false) }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool { confirmClose() }
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        window?.deminiaturize(nil)
+        window?.makeKeyAndOrderFront(nil)
+        return false
+    }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         confirmClose() ? .terminateNow : .terminateCancel
     }
@@ -1093,10 +1105,7 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         try model.terminals.openShell(worktree: root, probe: true, split: true)
         guard let origin = model.terminals.active else { throw KajoError("The probe shell did not open.") }
         model.repository = root
-        guard let provider = try Plugins.load().first(where: { $0.id == "kajo.git" }),
-              let history = provider.commands.first(where: { $0.id == "history" }) else {
-            throw KajoError("The bundled Git History command is missing.")
-        }
+        model.pluginManifests = try Plugins.load()
         func waitFor(_ condition: () -> Bool) async throws -> Bool {
             let deadline = ContinuousClock.now.advanced(by: .seconds(4))
             while !condition() && ContinuousClock.now < deadline {
@@ -1105,7 +1114,7 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return condition()
         }
         func openHistory() async throws {
-            model.openPlugin(provider, command: history)
+            model.openGitGraph()
             guard try await waitFor({ model.pluginPages.last?.reply.title == "Git: History" || model.pluginError != nil }),
                   model.pluginVisible, model.pluginPages.last?.reply.title == "Git: History" else {
                 throw KajoError("Git History did not open: \(model.pluginError ?? "no plugin result").")

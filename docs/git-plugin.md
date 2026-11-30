@@ -84,6 +84,10 @@ present). Add providers explicitly; to switch off the bundled provider, use
 `"disable_bundled_git": true`. Restart Kajo after changing this file. Install
 only executables you trust to run with your user permissions.
 
+The **Plugins** button opens a searchable list of enabled plugin commands
+with the same shortcut controls as the command palette. **Git Graph** opens
+the bundled Git provider’s history view directly.
+
 To define a simple plugin, register an ordinary program and argument list:
 
 ```sh

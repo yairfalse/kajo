@@ -24,11 +24,12 @@ an archive built for your OS and CPU with `make package`. The standalone
 
 - **macOS 14 or later:** Extract the archive. Move `Kajo.app` into
   `~/Applications` and put `kajo` on your `PATH`, for example in
-  `~/.local/bin`. The bundle is ad hoc signed, not notarized.
+  `~/.local/bin`. Drag `Kajo.app` to the Dock to keep it there, or type
+  `kajo` in a shell. The bundle is ad hoc signed, not notarized.
 - **Linux:** Install GTK 4 and VTE GTK 4 (0.76 or later). On Ubuntu 24.04 the
   VTE runtime package is `libvte-2.91-gtk4-0`; on Fedora it is
   `vte291-gtk4`. Extract the archive under `~/.local` and launch Kajo
-  from your application menu or run `~/.local/bin/kajo-desktop`.
+  from your application menu or type `kajo` in a shell.
   Keep `~/.local/bin` on the desktop session's `PATH` for the menu entry.
 
 Git is required for worktree registration and commit inspection. Path metadata
@@ -36,6 +37,7 @@ and JSON inspection do not require it.
 
 ## Quick start
 
+Launch Kajo from your application menu or run `kajo open` (or just `kajo`).
 Try one checkout, two shells, and a Git view. No agent required.
 
 1. **Pick a checkout.** Open the palette with **⌘K** on macOS or
@@ -44,7 +46,7 @@ Try one checkout, two shells, and a Git view. No agent required.
 2. **Split it.** Press **⌘D** or **Ctrl+Shift+D**. Both panes start from
    the same worktree, with separate shells and scrollback. Try `git status`
    in one while the other stays free for a longer job.
-3. **Look, then get back to work.** In the palette, choose **Git: History**.
+3. **Look, then get back to work.** Click **Git Graph** at the top of the window.
    Browse the graph, then press **Esc** while the Git view has focus to
    close it. On macOS, you can also click **Back to Terminal**. Both shells
    keep running.
@@ -89,8 +91,8 @@ kajo plugin add short-status "Short Git Status" --worktree -- /usr/bin/git statu
 kajo plugin list
 ```
 
-Restart Kajo, open a worktree tab, then choose **Short Git Status** in the
-palette. The command runs in that worktree and returns text. Use
+Restart Kajo, open a worktree tab, then click **Plugins** and choose
+**Short Git Status**. The command runs in that worktree and returns text. Use
 `kajo plugin remove short-status` and restart to remove it. `kajo plugin list`
 shows your plugins; Git is already bundled and does not appear in the list.
 
@@ -119,9 +121,10 @@ palette. Kajo resolves it inside that pane's worktree and highlights line 42.
 
 ### Review a checkout with the Git plugin
 
-Choose **Git: Review Worktree** to see staged, unstaged, conflicted, and
-untracked paths. From a home shell with no checkout selected, Kajo asks
-which folder to use. The results open beside the terminal.
+Select a commit in **Git Graph** to open its details. For staged, unstaged,
+conflicted, and untracked paths, click **Plugins** and choose
+**Git: Review Worktree**. From a home shell with no checkout selected, Kajo
+asks which folder to use. The results open beside the terminal.
 
 Stage and unstage operate on one file after confirmation. Kajo does not fetch,
 commit, or push from the workbench.

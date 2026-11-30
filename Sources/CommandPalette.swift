@@ -13,6 +13,7 @@ struct KajoCommand: Identifiable {
 final class PaletteState: ObservableObject {
     @Published var query = ""
     @Published var selected = 0
+    var pluginsOnly = false
     var pending: (() -> Void)?
 }
 
@@ -33,7 +34,7 @@ struct CommandPalette: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            TextField("Run a command or switch session", text: $state.query)
+            TextField(state.pluginsOnly ? "Search plugin commands" : "Run a command or switch session", text: $state.query)
                 .textFieldStyle(.roundedBorder).font(.title3).focused($focused)
                 .onChange(of: state.query) { state.selected = 0 }
                 .onSubmit { if matches.indices.contains(state.selected) { choose(matches[state.selected]) } }
@@ -58,7 +59,12 @@ struct CommandPalette: View {
                     }
                 }.onChange(of: state.selected) { scroll.scrollTo(state.selected) }
             }
-            if matches.isEmpty { Text("No matching commands.").foregroundStyle(.secondary) }
+            if matches.isEmpty {
+                Text(state.pluginsOnly && commands.isEmpty
+                     ? "No plugin commands available. Register one with kajo plugin add, then restart Kajo."
+                     : "No matching commands.")
+                    .foregroundStyle(.secondary)
+            }
             Text("↑ ↓  Select     ↵  Run     Esc  Close").font(.caption).foregroundStyle(.secondary)
         }
         .padding(12).frame(width: 530, height: 390)

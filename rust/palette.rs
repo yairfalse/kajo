@@ -75,13 +75,18 @@ fn populate(list: &gtk::ListBox, entries: &[Entry], query: &str) -> Vec<Entry> {
 pub fn open(
     window: &gtk::ApplicationWindow,
     entries: Vec<Entry>,
+    plugins_only: bool,
     set_shortcut: impl Fn(Entry) + 'static,
     cancelled: impl FnOnce() + 'static,
 ) {
     let dialog = gtk::Dialog::builder()
         .transient_for(window)
         .modal(true)
-        .title("Kajo Commands")
+        .title(if plugins_only {
+            "Kajo Plugins"
+        } else {
+            "Kajo Commands"
+        })
         .default_width(500)
         .default_height(410)
         .build();
@@ -93,7 +98,11 @@ pub fn open(
     content.set_margin_end(10);
     content.set_margin_top(10);
     let search = gtk::Entry::builder()
-        .placeholder_text("Search commands")
+        .placeholder_text(if plugins_only {
+            "Search plugin commands"
+        } else {
+            "Search commands"
+        })
         .build();
     content.append(&search);
     let list = gtk::ListBox::new();
@@ -102,10 +111,21 @@ pub fn open(
         .vexpand(true)
         .build();
     content.append(&scroll);
+    let empty = gtk::Label::new(Some(if plugins_only && entries.is_empty() {
+        "No plugin commands available. Register one with kajo plugin add, then restart Kajo."
+    } else {
+        "No matching commands."
+    }));
+    empty.set_wrap(true);
+    empty.set_visible(entries.is_empty());
+    content.append(&empty);
     let shown = Rc::new(RefCell::new(populate(&list, &entries, "")));
     search.connect_changed({
         let (list, shown) = (list.clone(), shown.clone());
-        move |search| *shown.borrow_mut() = populate(&list, &entries, &search.text())
+        move |search| {
+            *shown.borrow_mut() = populate(&list, &entries, &search.text());
+            empty.set_visible(shown.borrow().is_empty());
+        }
     });
     let selection = Rc::new(RefCell::new(None));
     list.connect_row_activated({
