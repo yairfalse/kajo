@@ -4,36 +4,75 @@
 
 **Your shell. Your instruments.**
 
-Kajo is an open, extensible terminal workbench for macOS and Linux. The shell
-stays primary. Independent tools can publish structured results to native
-views alongside it without moving keyboard focus. Kajo works locally, with
-no daemon, account, or cloud service. Agents are optional.
+A native terminal for macOS and Linux that stays out of your way until a
+tool has something to show you. The shell keeps the keyboard. What your
+tools produce — a JSON result, a commit, a Git history — opens in a native
+view beside it, and focus stays where you were typing. Local only: no
+account, no daemon, no cloud. Agents are welcome, never required.
 
-With the `kajo` CLI on your `PATH`, run this in Kajo’s shell:
+![Kajo on macOS: git log in the shell on the left, Kajo's native Git Graph of the same repository on the right, in the Kajo Ink theme.](assets/branding/screenshots/macos-ink-shell-and-git-graph.png)
+
+*A demo repository: `git log` in the shell, Kajo’s Git Graph of the same history beside it. Kajo Ink theme on macOS.*
+
+[Try it](#try-it-in-one-minute) · [What it does](#what-it-does) · [Install](#install) ·
+[Instruments](#instruments--plugins) · [Agents](#agent-workflows) · [Philosophy](#philosophy) ·
+[Contributing](#contributing)
+
+## Try it in one minute
+
+From the checkout ([build requirements](#contributing)):
+
+```sh
+make install    # the app, plus the kajo CLI in ~/.local/bin
+kajo open       # on Linux this runs Kajo from this terminal; the app menu works too
+```
+
+Then, in Kajo’s shell, pipe any JSON into a native view. Your shell keeps focus:
 
 ```sh
 printf '%s\n' '{"checks":["build","test"],"passed":true}' | kajo view json
 ```
 
-![Kajo on Linux showing a shell pipeline and its native JSON inspector side by side.](assets/branding/screenshots/linux-json-instrument.png)
+| | macOS | Linux |
+| --- | --- | --- |
+| Everything, searchable | **⌘K** | **Ctrl+Shift+K** |
+| New tab · split | **⌘T** · **⌘D** | **Ctrl+Shift+T** · **Ctrl+Shift+D** |
+| Find in scrollback | **⌘F** | **Ctrl+Shift+F** |
+| Jump to what needs you | **⌘⇧N** | **Ctrl+Shift+N** |
+| Back to the shell | **Esc** | **Esc** |
 
-*An ordinary pipeline sends a sample check result to Kajo’s native JSON inspector. The shell keeps keyboard focus.*
+The rest is in the palette, and in [all shortcuts](docs/shortcuts.md).
 
-[Philosophy](#philosophy) · [Install](#install) · [Quick start](#quick-start) · [Instruments & plugins](#instruments--plugins) ·
-[Agent workflows](#agent-workflows) · [Contributing](#contributing)
+## What it does
 
-## Philosophy
+- **A terminal first.** Native SwiftTerm on macOS and VTE on Linux. Tabs and
+  splits are independent shells that start where you are. Font, size,
+  cursor and theme preview live on open panes, and find searches scrollback.
+  [Workspaces](docs/workspaces.md) jumps between live shells and reopens
+  saved layouts.
+- **Instruments beside the shell.** `kajo view json`, `kajo inspect commit`
+  and `kajo inspect path` open native views without moving focus. Plugins are
+  ordinary executables that answer from the palette.
+- **Git that knows where you work.** **Git Graph** follows the focused shell.
+  Outside a checkout it lists the repositories in your shells and workspaces,
+  not a file browser.
+- **Return.** What tools published while you were away, your notes, requests
+  that need you, and Git changes since your last checkpoint. Nothing is
+  guessed from terminal output. [More](docs/return.md)
+- **Instant.** The palette and Workspaces float over the terminal. ⌘K reaches
+  a focused search field in about 30 ms, down from about 330 ms with the
+  old sheet (M4 Pro, [measurements](docs/engineering-round.md#measurements)).
+- **Yours.** **Kajo Ink**, **Kajo Paper**, **Neutral Dark**, or your own
+  colours; the whole window follows the terminal. [Configure](docs/configuration.md)
 
-Unix tools compose because they can exchange data without owning the program
-that consumes it. Kajo brings that idea to the interface: a tool can publish
-a result to a running workbench or answer a request from the palette. The
-tool produces data; Kajo presents it; you decide what happens next.
+| | |
+| --- | --- |
+| ![Kajo Paper theme: the same shell and Git Graph on a cream ground with ink type.](assets/branding/screenshots/macos-paper-shell-and-git-graph.png) | ![Git Graph from a shell outside any repository: a list of kajo-demo, open in a shell, and field-notes, recent, with their branches.](assets/branding/screenshots/macos-repository-chooser.png) |
+| **Kajo Paper.** The same scene, printed. | **Outside a checkout**, Git Graph offers the repositories you work in. |
+| ![The command palette floating over two terminal panes, filtered to Git Graph commands.](assets/branding/screenshots/macos-command-palette.png) | ![Kajo on Linux with GTK 4: the same repository chooser and colours.](assets/branding/screenshots/linux-repository-chooser.png) |
+| **The palette** floats over the terminal and is ready to type in. | **Linux** (GTK 4 and VTE): the same instrument. |
 
-Plan 9 and Acme showed what a coherent working environment can offer without
-absorbing every tool into one program. Emacs treats extensibility as a
-property of the environment itself. Kajo follows those ideas while keeping
-the live shell as the place you work. A checkout is context for a command,
-not permission to run it.
+*Screens are real Kajo windows with disposable demo repositories.*
 
 ## Install
 
@@ -61,30 +100,6 @@ and JSON inspection do not require it.
 **Planned distribution:** prebuilt downloads on GitHub Releases, Homebrew
 installation on macOS, and DEB and RPM packages on Linux. These options are
 not available yet.
-
-## Quick start
-
-1. **Open Kajo.** Launch it from the application menu or run `kajo open`.
-   Try the [JSON pipeline above](#kajo) in the shell that opens.
-2. **Open a working folder.** Press **⌘K** on macOS or **Ctrl+Shift+K** on
-   Linux to open the palette. Choose **Open Directory Shell** for any
-   folder, or **Open Worktree Shell** for a Git checkout. Use **Workshop**
-   if you want to register a checkout for later.
-3. **Look, then get back to work.** Click **Git Graph** to see history from
-   the focused shell’s checkout. Outside a checkout, Kajo lists the
-   repositories in your open shells and workspaces instead. Press **Esc**
-   with the graph focused to close it and return to the shell.
-
-See the [keyboard shortcuts](docs/shortcuts.md) for splitting, searching, and
-working with tabs. Use **Terminal Settings** in the command palette to change
-fonts, colours, scrollback, or the shell used by new panes. See
-[installation and removal](docs/install.md) and [configuration](docs/configuration.md).
-
-Open **Return** from the palette when you want to see what was published
-while you were away, compare Git revisions, or leave a note for yourself.
-See [workspace context and privacy](docs/return.md).
-Use [Workspaces](docs/workspaces.md) to reopen a recent folder, switch between
-live shells, or save a named layout for later.
 
 ## Instruments & plugins
 
@@ -139,8 +154,6 @@ untracked paths, click **Plugins** and choose **Git: Review Worktree**.
 Stage and unstage operate on one file after confirmation. Kajo does not fetch,
 commit, or push from the workbench.
 
-![Kajo’s native Git graph showing four commits and a merge in a demo checkout.](assets/branding/screenshots/linux-git-history.png)
-
 ## Agent workflows
 
 Run an agent in a regular shell, or choose **Start Agent** from a worktree
@@ -153,6 +166,19 @@ A tool in a Kajo shell can call `kajo attention 'Review ready'` without
 stealing focus. **Next Attention** jumps to the tab when you ask. Ohjaa,
 Sykli, and Vessa views are also optional; you can use the shell and its
 instruments without any False Systems integration.
+
+## Philosophy
+
+Unix tools compose because they can exchange data without owning the program
+that consumes it. Kajo brings that idea to the interface: a tool can publish
+a result to a running workbench or answer a request from the palette. The
+tool produces data; Kajo presents it; you decide what happens next.
+
+Plan 9 and Acme showed what a coherent working environment can offer without
+absorbing every tool into one program. Emacs treats extensibility as a
+property of the environment itself. Kajo follows those ideas while keeping
+the live shell as the place you work. A checkout is context for a command,
+not permission to run it.
 
 ## Architecture
 
