@@ -10,6 +10,7 @@ struct KajoError: LocalizedError {
 private struct CoreCall: Encodable {
     var operation: String
     var request: Request? = nil
+    var transport: TransportAction? = nil
     var path: String? = nil
     var workspace: Workspace? = nil
     var name: String? = nil
@@ -278,6 +279,48 @@ struct Request: Codable {
     var value: String
     var directory: String?
     var pane: String? = nil
+}
+
+private struct TransportAction: Encodable {
+    let action: String
+    var ticket: UInt64? = nil
+    var error: String? = nil
+    var directory: String? = nil
+    var request: Request? = nil
+
+    var call: CoreCall { CoreCall(operation: "transport", transport: self) }
+}
+
+enum LocalTransport {
+    struct Publication: Decodable {
+        let ticket: UInt64
+        let request: Request
+    }
+
+    static func directory() throws -> URL {
+        let path: String = try call(CoreCall(operation: "data_directory"))
+        return URL(fileURLWithPath: path, isDirectory: true)
+    }
+
+    static func bind() throws -> Int {
+        try call(TransportAction(action: "bind").call)
+    }
+
+    static func next() throws -> Publication {
+        try call(TransportAction(action: "next").call)
+    }
+
+    static func reply(_ ticket: UInt64, error: String?) throws {
+        let _: Bool = try call(TransportAction(action: "reply", ticket: ticket, error: error).call)
+    }
+
+    static func publish(_ request: Request, directory: URL) throws {
+        let _: Bool = try call(TransportAction(action: "publish", directory: directory.path, request: request).call)
+    }
+
+    static func raiseOpenFileLimit() throws -> UInt64 {
+        try call(TransportAction(action: "raise_open_file_limit").call)
+    }
 }
 
 struct ViewData: Codable, Sendable {

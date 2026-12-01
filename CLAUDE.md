@@ -71,8 +71,9 @@ core so it is made once and tested once.
   `Call` enum with `deny_unknown_fields` so a renamed Swift key fails
   loudly. Stateful parts live here as process globals: the deck
   (`operation: deck`, every reply carries the tab strip) and the socket
-  listener (`operation: transport`: `bind`, `next`, `reply`). It compiles
-  and is tested on Linux too.
+  listener (`operation: transport`: `bind`, `next`, `reply`). macOS
+  dispatches inspections from `Sources/Transport.swift` and uses the
+  same Rust socket implementation as Linux and the CLI.
 
 Binaries: `kajo` (CLI, `cli.rs`), `kajo-git` (bundled Git plugin,
 `git_plugin_main.rs`), `kajo-desktop` (Linux, feature `linux-desktop`).
@@ -92,9 +93,8 @@ change and needs the prose updated with it.
 Logic is being moved out of the desktops into the core (see the
 `feat/shared-core-contract` commits). Not yet moved: the plugin pane's
 page stack and lane geometry, the Return view model, workspace restore
-and picker filtering, the repository chooser and agent-session rows, and
-the Swift socket listener in `Sources/Transport.swift` (superseded by
-`operation: transport`). When touching a feature, check whether the core
+and picker filtering, and the repository chooser and agent-session rows.
+When touching a feature, check whether the core
 already decides it (`deck.rs`, `commands.rs`) before adding a rule to
 `Sources/*.swift` or `rust/desktop.rs`; if both desktops still implement
 it, move it to the core first. Strings shown to users should come from one

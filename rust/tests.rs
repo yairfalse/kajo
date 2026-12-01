@@ -1273,7 +1273,6 @@ impl Drop for DataDir {
 fn bridge_serves_the_publication_socket_and_lets_the_desktop_answer_each_request() {
     use crate::bridge::{dispatch, respond};
     use serde_json::json;
-    use std::time::Duration;
     let fixture = Fixture::new();
     let _guard = DataDir::set(&fixture.0);
     let call = |transport: serde_json::Value| {
@@ -1284,7 +1283,10 @@ fn bridge_serves_the_publication_socket_and_lets_the_desktop_answer_each_request
             dispatch,
         )
     };
-    assert_eq!(call(json!({"action": "bind"})), json!({"value": true}));
+    assert_eq!(
+        call(json!({"action": "bind"})),
+        json!({"value": transport::WORKERS})
+    );
     let again = call(json!({"action": "bind"}));
     assert!(
         again["error"].as_str().unwrap().contains("already running"),
@@ -1299,7 +1301,9 @@ fn bridge_serves_the_publication_socket_and_lets_the_desktop_answer_each_request
     let publish = |value: &str| {
         let directory = fixture.0.clone();
         let request = Request::new(Selection::Json, value.into(), None);
-        thread::spawn(move || transport::publish(&directory, &request))
+        thread::spawn(move || {
+            call(json!({"action": "publish", "directory": directory, "request": request}))
+        })
     };
     let accepted = publish("{\"ok\":true}");
     let next = call(json!({"action": "next", "timeout_ms": 5000}));
@@ -1310,15 +1314,15 @@ fn bridge_serves_the_publication_socket_and_lets_the_desktop_answer_each_request
         call(json!({"action": "reply", "ticket": ticket, "error": null})),
         json!({"value": true})
     );
-    accepted.join().unwrap().unwrap();
+    assert_eq!(accepted.join().unwrap(), json!({"value": true}));
 
     let refused = publish("[]");
     let next = call(json!({"action": "next", "timeout_ms": 5000}));
     let ticket = next["value"]["ticket"].as_u64().unwrap();
     call(json!({"action": "reply", "ticket": ticket, "error": "No pane is active."}));
     assert_eq!(
-        refused.join().unwrap().unwrap_err().to_string(),
-        "No pane is active."
+        refused.join().unwrap(),
+        json!({"error": "No pane is active."})
     );
     let stale = call(json!({"action": "reply", "ticket": ticket, "error": null}));
     assert!(
@@ -1328,7 +1332,6 @@ fn bridge_serves_the_publication_socket_and_lets_the_desktop_answer_each_request
             .contains("no longer waiting"),
         "{stale}"
     );
-    let _ = Duration::ZERO;
 }
 
 #[test]

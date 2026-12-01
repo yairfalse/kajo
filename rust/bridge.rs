@@ -10,7 +10,7 @@ use crate::{context, navigation, preferences};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     ffi::{c_char, CStr, CString},
     path::Path,
     sync::{mpsc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError},
@@ -22,24 +22,26 @@ use std::{
 /// takes requests with `transport.next` and answers them with
 /// `transport.reply`; the transport keeps the authentication, framing,
 /// limits and worker bound in one place.
+#[derive(Default)]
 struct Listener {
-    /// Requests waiting for the desktop, with the ticket that answers each.
-    waiting: Mutex<Vec<(u64, Request)>>,
+    state: Mutex<ListenerState>,
     arrived: Condvar,
+}
+
+#[derive(Default)]
+struct ListenerState {
+    next_ticket: u64,
+    /// Requests waiting for the desktop, with the ticket that answers each.
+    waiting: VecDeque<(u64, Request)>,
     /// Where each handed-out request's answer goes.
-    answers: Mutex<HashMap<u64, mpsc::Sender<Result<()>>>>,
+    answers: HashMap<u64, mpsc::Sender<Result<()>>>,
     /// Why the listener stopped, once it has.
-    stopped: Mutex<Option<String>>,
+    stopped: Option<String>,
 }
 
 fn listener() -> &'static Listener {
     static LISTENER: OnceLock<Listener> = OnceLock::new();
-    LISTENER.get_or_init(|| Listener {
-        waiting: Mutex::new(Vec::new()),
-        arrived: Condvar::new(),
-        answers: Mutex::new(HashMap::new()),
-        stopped: Mutex::new(None),
-    })
+    LISTENER.get_or_init(Listener::default)
 }
 
 impl Listener {
@@ -48,84 +50,88 @@ impl Listener {
         thread::Builder::new()
             .name("kajo-listener".into())
             .spawn(move || {
-                let outcome = server.serve(|request| listener().perform(request));
+                let outcome = server
+                    .serve(|request| listener().perform(request, crate::transport::REPLY_TIMEOUT));
                 let reason = outcome.err().map_or_else(
                     || "Kajo stopped accepting publications.".to_owned(),
                     |error| error.to_string(),
                 );
-                *listener()
-                    .stopped
+                listener()
+                    .state
                     .lock()
-                    .unwrap_or_else(PoisonError::into_inner) = Some(reason);
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .stopped = Some(reason);
                 listener().arrived.notify_all();
             })?;
         Ok(())
     }
 
     /// Hand one request to the desktop and wait for its answer.
-    fn perform(&self, request: Request) -> Result<()> {
-        static NEXT: Mutex<u64> = Mutex::new(0);
-        let ticket = {
-            let mut next = NEXT.lock().unwrap_or_else(PoisonError::into_inner);
-            *next += 1;
-            *next
-        };
+    fn perform(&self, request: Request, timeout: Duration) -> Result<()> {
         let (answer, answered) = mpsc::channel();
-        self.answers
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(ticket, answer);
-        self.waiting
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push((ticket, request));
+        let ticket = {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.next_ticket += 1;
+            let ticket = state.next_ticket;
+            state.waiting.push_back((ticket, request));
+            state.answers.insert(ticket, answer);
+            ticket
+        };
         self.arrived.notify_one();
-        let outcome = answered
-            .recv_timeout(crate::transport::REPLY_TIMEOUT)
-            .unwrap_or_else(|_| Err(Error::new("Kajo did not handle the publication in time.")));
-        self.answers
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&ticket);
-        outcome
-    }
-
-    /// The next request, or `None` after `timeout` with nothing to do.
-    fn next(&self, timeout: Duration) -> Result<Option<(u64, Request)>> {
-        let mut waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
-        loop {
-            if let Some(reason) = self
-                .stopped
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clone()
-            {
-                return Err(Error::new(reason));
-            }
-            if !waiting.is_empty() {
-                return Ok(Some(waiting.remove(0)));
-            }
-            let (guard, result) = self
-                .arrived
-                .wait_timeout(waiting, timeout)
-                .unwrap_or_else(PoisonError::into_inner);
-            waiting = guard;
-            if result.timed_out() {
-                return Ok(None);
+        match answered.recv_timeout(timeout) {
+            Ok(outcome) => outcome,
+            Err(_) => {
+                drop(answered);
+                let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                state.answers.remove(&ticket);
+                state.waiting.retain(|(waiting, _)| *waiting != ticket);
+                Err(Error::new("Kajo did not handle the publication in time."))
             }
         }
     }
 
-    fn reply(&self, ticket: u64, error: Option<String>) -> Result<()> {
-        let answer = self
-            .answers
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&ticket)
-            .ok_or_else(|| Error::new("That publication is no longer waiting for a reply."))?;
-        let _ = answer.send(error.map_or(Ok(()), |error| Err(Error::new(error))));
-        Ok(())
+    /// The next request, or `None` after `timeout` with nothing to do.
+    fn next(&self, timeout: Option<Duration>) -> Result<Option<(u64, Request)>> {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let empty = |state: &mut ListenerState| state.stopped.is_none() && state.waiting.is_empty();
+        let mut state = match timeout {
+            Some(timeout) => {
+                self.arrived
+                    .wait_timeout_while(state, timeout, empty)
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0
+            }
+            None => self
+                .arrived
+                .wait_while(state, empty)
+                .unwrap_or_else(PoisonError::into_inner),
+        };
+        if let Some(reason) = &state.stopped {
+            return Err(Error::new(reason.clone()));
+        }
+        Ok(state.waiting.pop_front())
     }
+
+    fn reply(&self, ticket: u64, error: Option<String>) -> Result<()> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let expired = || Error::new("That publication is no longer waiting for a reply.");
+        state
+            .answers
+            .remove(&ticket)
+            .ok_or_else(expired)?
+            .send(error.map_or(Ok(()), |error| Err(Error::new(error))))
+            .map_err(|_| expired())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn publications_that_expire_in_the_queue_are_never_handed_to_the_desktop() {
+    let listener = Listener::default();
+    let request = Request::new(crate::Selection::Json, "null".into(), None);
+    assert!(listener.perform(request, Duration::ZERO).is_err());
+    assert!(listener.next(Some(Duration::ZERO)).unwrap().is_none());
+    assert!(listener.reply(1, None).is_err());
 }
 
 /// The one deck of the running app. The desktop drives it through `Call::Deck`
@@ -152,6 +158,7 @@ pub(crate) enum Call {
     Transport {
         transport: TransportCall,
     },
+    DataDirectory {},
     Inspect {
         request: Request,
     },
@@ -437,30 +444,45 @@ fn consult(call: CommandsCall) -> Result<Value> {
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum TransportCall {
-    /// Start listening. Fails when another Kajo holds this data directory.
+    /// Start listening and return the worker count. Fails if another instance has the lock.
     Bind {},
-    /// Block up to `timeout_ms` for a request: `{"ticket", "request"}` or null.
-    /// Fails once the listener has stopped, with the reason to show.
-    Next { timeout_ms: u64 },
+    /// Wait for a request: `{"ticket", "request"}` or null if a deadline expires.
+    /// With no timeout, block until a request arrives or the listener stops.
+    Next {
+        timeout_ms: Option<u64>,
+    },
     /// Answer a request; `error` is shown to the publisher and leaves its view alone.
-    Reply { ticket: u64, error: Option<String> },
+    Reply {
+        ticket: u64,
+        error: Option<String>,
+    },
+    Publish {
+        directory: String,
+        request: Request,
+    },
+    RaiseOpenFileLimit {},
 }
 
 fn listen(call: TransportCall) -> Result<Value> {
     Ok(match call {
         TransportCall::Bind {} => {
             listener().bind()?;
-            json!(true)
+            json!(crate::transport::WORKERS)
         }
         TransportCall::Next { timeout_ms } => {
             json!(listener()
-                .next(Duration::from_millis(timeout_ms))?
+                .next(timeout_ms.map(Duration::from_millis))?
                 .map(|(ticket, request)| json!({ "ticket": ticket, "request": request })))
         }
         TransportCall::Reply { ticket, error } => {
             listener().reply(ticket, error)?;
             json!(true)
         }
+        TransportCall::Publish { directory, request } => {
+            crate::transport::publish(Path::new(&directory), &request)?;
+            json!(true)
+        }
+        TransportCall::RaiseOpenFileLimit {} => json!(crate::transport::raise_open_file_limit()?),
     })
 }
 
@@ -522,6 +544,7 @@ pub(crate) fn dispatch(call: Call) -> Result<Value> {
         Call::Deck { deck } => drive(deck)?,
         Call::Commands { commands } => consult(commands)?,
         Call::Transport { transport } => listen(transport)?,
+        Call::DataDirectory {} => serde_json::to_value(crate::Locations::resolve()?.data)?,
         Call::Inspect { request } => serde_json::to_value(inspect(&request)?)?,
         Call::Load { path } => serde_json::to_value(Workspace::load(Path::new(&path))?)?,
         Call::Save { path, workspace } => {
