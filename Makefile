@@ -60,6 +60,11 @@ test-desktop: build
 
 test-terminal: build
 	cargo test --locked --release --features linux-desktop --bin kajo-desktop --test terminal
+
+GHOSTTY ?= ghostty
+.PHONY: compare-terminal
+compare-terminal: build
+	python3 Tests/wayland-output.py .build/kajo-desktop "$(GHOSTTY)"
 else
 build: $(APP_EXECUTABLE) $(CLI)
 

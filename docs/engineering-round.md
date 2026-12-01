@@ -323,3 +323,19 @@ view plus its origin, not a replayable command. The next phase can evaluate
 stable result references, a common return-to-origin contract, and richer
 evidence retention policy when real new instruments need them. It need
 not turn shell activity into recorded events to do that work.
+
+## Fedora Wayland terminal output
+
+On Fedora 45 with GTK 4.24.2, VTE 0.84.1 and GNOME Wayland at 60 Hz,
+`make compare-terminal` ran Kajo from `02f0c79` and Ghostty 1.3.1.
+Each app had two isolated launches and 40 measured PTY writes after
+warm-up. Both used Noto Sans Mono at 13 points and a steady bar cursor.
+
+| Interval | Kajo median / p95 | Ghostty median / p95 |
+| --- | ---: | ---: |
+| PTY write to observed Wayland buffer commit | 1.44 / 1.62 ms | 2.89 / 3.76 ms |
+| PTY write to compositor presentation | 17.87 / 25.44 ms | 21.56 / 38.51 ms |
+
+The probe starts at the PTY write and uses the compositor's monotonic clock
+for presentation. Timing of physical key events, input methods, shell line
+editing and sustained output remains open.
