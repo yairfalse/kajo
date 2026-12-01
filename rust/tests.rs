@@ -1487,7 +1487,12 @@ fn a_corrupt_shortcuts_file_keeps_every_default_and_is_never_overwritten() {
 
     let refused = ask(json!({"action": "assign", "available": available,
         "id": "builtin.new-shell", "choice": {"choice": "clear"}}));
-    assert!(refused["error"].is_string(), "{refused}");
+    assert!(
+        refused["error"]
+            .as_str()
+            .is_some_and(|error| error.starts_with("Shortcuts: ")),
+        "the refusal names the file it could not read: {refused}"
+    );
     assert_eq!(
         fs::read(fixture.0.join("shortcuts.json")).unwrap(),
         corrupt,

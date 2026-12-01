@@ -1,5 +1,5 @@
 use crate::attention::{issue_attention_token, AttentionSignal};
-use crate::commands::{self, Platform, Registry};
+use crate::commands::{self, Platform, Registry, Sources};
 use crate::deck::{self, Deck, PaneId};
 use crate::transport::{FRAME_TIMEOUT, REPLY_TIMEOUT};
 use crate::workbench::{preview_file, work_sessions, ToolView};
@@ -410,34 +410,15 @@ pub(crate) enum CommandsCall {
 
 fn registry(available: &[String]) -> Result<Registry> {
     let available: Vec<&str> = available.iter().map(String::as_str).collect();
-    Ok(Registry::new(
-        Platform::current(),
-        &available,
-        &crate::plugin::load_current()?,
-        crate::plugin::load_bindings(&crate::Locations::resolve()?.data)?,
-    ))
+    Ok(Sources::read_all()?.registry(Platform::current(), &available))
 }
 
 /// Unlike an assignment, a snapshot never fails: what cannot be read is
 /// left out and named in `warnings`, so a corrupt shortcuts file leaves
 /// every default working and the file untouched.
 fn snapshot(available: &[String]) -> commands::Snapshot {
-    let mut warnings = Vec::new();
-    let manifests = crate::plugin::load_current().unwrap_or_else(|error| {
-        warnings.push(format!("Plugins: {error}"));
-        Vec::new()
-    });
-    let bindings = crate::Locations::resolve()
-        .and_then(|paths| crate::plugin::load_bindings(&paths.data))
-        .unwrap_or_else(|error| {
-            warnings.push(format!("Shortcuts: {error}"));
-            crate::plugin::Bindings::new()
-        });
     let available: Vec<&str> = available.iter().map(String::as_str).collect();
-    let mut snapshot =
-        Registry::new(Platform::current(), &available, &manifests, bindings).snapshot();
-    snapshot.warnings = warnings;
-    snapshot
+    Sources::read().snapshot(Platform::current(), &available)
 }
 
 fn consult(call: CommandsCall) -> Result<Value> {

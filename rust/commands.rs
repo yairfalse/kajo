@@ -7,7 +7,7 @@
 //! macOS and Control on Linux) and rendered here as a macOS label, a GTK
 //! accelerator or an `NSMenuItem` key equivalent.
 
-use crate::plugin::{Bindings, Manifest};
+use crate::plugin::{Bindings, Manifest, PluginCommand};
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -350,6 +350,8 @@ builtins! {
         mac: [], linux: [];
     "open-directory-shell", "Open Directory Shell", "Choose a local folder without requiring Git",
         mac: [], linux: [];
+    "open-selected-worktree", "Open Selected Worktree", "Use the registered worktree selected in Workshop",
+        mac: [], linux: [];
     "start-agent", "Start Agent", "Codex or Claude Code via Toimija",
         mac: ["primary+shift+a"], linux: ["primary+shift+a"];
     "next-attention", "Next Attention", "Jump to a marked terminal",
@@ -374,11 +376,19 @@ builtins! {
         mac: [], linux: [];
 }
 
+/// The chord that opens the command palette. `reserved` keeps it.
+pub fn palette_chord(platform: Platform) -> Chord {
+    let stored = match platform {
+        Platform::Mac => "primary+k",
+        Platform::Linux => "primary+shift+k",
+    };
+    Chord::parse(stored).expect("the palette chord parses")
+}
+
 /// Chords the platform keeps for itself. They cannot be given to a command.
 pub fn reserved(platform: Platform) -> Vec<(Chord, &'static str)> {
     let names: &[(&str, &str)] = match platform {
         Platform::Mac => &[
-            ("primary+k", "Commands"),
             ("primary+q", "Quit Kajo"),
             ("primary+c", "Copy"),
             ("primary+v", "Paste"),
@@ -394,15 +404,22 @@ pub fn reserved(platform: Platform) -> Vec<(Chord, &'static str)> {
             ("primary+9", "Last Tab"),
         ],
         Platform::Linux => &[
-            ("primary+shift+k", "Commands"),
             ("primary+shift+c", "Copy"),
             ("primary+shift+v", "Paste"),
         ],
     };
-    names
-        .iter()
-        .map(|(chord, title)| (Chord::parse(chord).expect("reserved chords parse"), *title))
+    std::iter::once((palette_chord(platform), "Commands"))
+        .chain(
+            names
+                .iter()
+                .map(|(chord, title)| (Chord::parse(chord).expect("reserved chords parse"), *title)),
+        )
         .collect()
+}
+
+/// The registry ID of a plugin command.
+pub fn plugin_id(provider: &Manifest, command: &PluginCommand) -> String {
+    format!("{}.{}", provider.id, command.id)
 }
 
 /// The ID a desktop used to derive from a built-in's title. Every
@@ -613,7 +630,7 @@ impl Registry {
                     .iter()
                     .filter(|command| !command.hidden)
                     .map(move |command| Entry {
-                        id: format!("{}.{}", provider.id, command.id),
+                        id: plugin_id(provider, command),
                         title: command.label.clone(),
                         detail: format!(
                             "{} · {}{}",
@@ -820,6 +837,65 @@ impl Registry {
             }
             Platform::Linux => "Press Ctrl+Shift and a letter or number. You can also hold Alt.",
         }
+    }
+}
+
+/// The plugins and shortcuts a registry is built from, as read from the
+/// data directory.
+pub struct Sources {
+    pub manifests: Vec<Manifest>,
+    pub bindings: Bindings,
+    /// What could not be read and was left out, as lines to show the user.
+    pub warnings: Vec<String>,
+}
+
+impl Sources {
+    /// Read plugins and shortcuts for a snapshot. What cannot be read is left
+    /// out and named in `warnings`, so a corrupt shortcuts file leaves every
+    /// default working.
+    pub fn read() -> Self {
+        let mut warnings = Vec::new();
+        let manifests = crate::plugin::load_current().unwrap_or_else(|error| {
+            warnings.push(format!("Plugins: {error}"));
+            Vec::new()
+        });
+        let bindings = Self::bindings().unwrap_or_else(|error| {
+            warnings.push(format!("Shortcuts: {error}"));
+            Bindings::new()
+        });
+        Self {
+            manifests,
+            bindings,
+            warnings,
+        }
+    }
+
+    /// Read plugins and shortcuts for an assignment, or fail when either
+    /// cannot be read, so a file Kajo could not read is never overwritten.
+    pub fn read_all() -> Result<Self> {
+        Ok(Self {
+            manifests: crate::plugin::load_current()
+                .map_err(|error| Error::new(format!("Plugins: {error}")))?,
+            bindings: Self::bindings()
+                .map_err(|error| Error::new(format!("Shortcuts: {error}")))?,
+            warnings: Vec::new(),
+        })
+    }
+
+    fn bindings() -> Result<Bindings> {
+        crate::plugin::load_bindings(&crate::Locations::resolve()?.data)
+    }
+
+    pub fn registry(self, platform: Platform, available: &[&str]) -> Registry {
+        Registry::new(platform, available, &self.manifests, self.bindings)
+    }
+
+    /// The registry's snapshot, carrying what could not be read.
+    pub fn snapshot(&self, platform: Platform, available: &[&str]) -> Snapshot {
+        let mut snapshot =
+            Registry::new(platform, available, &self.manifests, self.bindings.clone()).snapshot();
+        snapshot.warnings = self.warnings.clone();
+        snapshot
     }
 }
 
@@ -1180,6 +1256,11 @@ mod tests {
             .unwrap();
         assert!(!restored.bindings.contains_key("builtin.new-shell"));
 
+        assert_eq!(palette_chord(Platform::Mac).label(Platform::Mac), "⌘K");
+        assert_eq!(
+            palette_chord(Platform::Linux).gtk_accelerator(),
+            "<Control><Shift>k"
+        );
         let linux = self::registry(Platform::Linux, &[]);
         let error = linux
             .assign("builtin.new-shell", &set("primary+shift+k"))
