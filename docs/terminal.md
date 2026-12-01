@@ -55,6 +55,22 @@ presentation. It uses the compositor's monotonic presentation timestamps.
 This measures the output path starting at the PTY, downstream of keyboard
 delivery and shell line editing.
 
+On Linux, `make probe-typing` opens a separate Kajo profile on Wayland
+and starts your shell through a PTY relay. It requires Python 3.11 or
+newer. Try a short line at the shell prompt. Use a second run for the
+terminal app where you notice rough typing. Exit the probe shell to
+display results. The window closes after two minutes if the shell is
+still open.
+
+The probe measures Wayland key delivery to PTY input, PTY input to the
+first child output, and child output to compositor presentation.
+Wayland key timestamps have millisecond resolution. The probe uses a
+steady bar cursor and pairs responses only when the PTY input, output
+and frame submission occur before the next keypress. Background output
+can affect pairing, so start with a quiet shell. The probe retains
+timestamps and event counts in memory. It does not save key identities
+or terminal text.
+
 `make test-terminal` checks keyboard-driven splitting, resizing and focus on
 real PTYs. On Linux use `xvfb-run -a make test-terminal`; this covers X11, not
 Wayland, and verifies Unicode clipboard bytes and bracketed-paste framing.
