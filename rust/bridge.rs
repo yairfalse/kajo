@@ -385,12 +385,37 @@ pub(crate) enum DeckCall {
     },
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SearchRow {
+    index: usize,
+    title: String,
+    detail: String,
+}
+
+impl commands::Searchable for SearchRow {
+    fn title(&self) -> &str {
+        &self.title
+    }
+
+    fn detail(&self) -> &str {
+        &self.detail
+    }
+}
+
 /// A question about the command registry. `available` names the built-ins
-/// this desktop implements; plugins and bindings are read from the data
-/// directory, so the desktop never holds a copy of either.
+/// this desktop implements.
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum CommandsCall {
+    /// Resolve a loaded snapshot for native controls without touching disk.
+    Resolve {
+        available: Vec<String>,
+        manifests: Vec<crate::plugin::Manifest>,
+        bindings: crate::plugin::Bindings,
+    },
+    /// Rank native palette rows, including temporary choices.
+    Rank { rows: Vec<SearchRow>, query: String },
     /// Palette rows matching `query`, best first.
     Entries {
         available: Vec<String>,
@@ -425,6 +450,34 @@ fn registry(available: &[String]) -> Result<Registry> {
 fn consult(call: CommandsCall) -> Result<Value> {
     let platform = Platform::current();
     Ok(match call {
+        CommandsCall::Resolve {
+            available,
+            manifests,
+            bindings,
+        } => {
+            let ids = available.iter().map(String::as_str).collect::<Vec<_>>();
+            let registry = Registry::new(platform, &ids, &manifests, bindings);
+            let defaults = available
+                .iter()
+                .map(|id| {
+                    let keys = registry
+                        .active_defaults(id)
+                        .iter()
+                        .filter_map(Chord::mac_key)
+                        .collect::<Vec<_>>();
+                    (id, keys)
+                })
+                .collect::<HashMap<_, _>>();
+            let custom = registry
+                .custom_shortcuts()
+                .map(|(chord, id)| (chord.label(platform), id))
+                .collect::<HashMap<_, _>>();
+            json!({ "rows": registry.entries(false), "defaults": defaults, "custom": custom })
+        }
+        CommandsCall::Rank { rows, query } => json!(commands::matching(&rows, &query)
+            .into_iter()
+            .map(|row| row.index)
+            .collect::<Vec<_>>()),
         CommandsCall::Entries {
             available,
             plugins_only,

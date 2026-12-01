@@ -36,6 +36,7 @@ mod linux {
     use super::workspace_navigation::Navigator;
     use gtk::{gio, glib, prelude::*};
     use kajo::attention::{issue_attention_token, AttentionSignal};
+    use kajo::commands::{Choice, Chord, Platform, Registry};
     use kajo::context;
     use kajo::plugin::{self, Bindings, Manifest, PluginCommand};
     use kajo::preferences::Preferences;
@@ -1019,7 +1020,6 @@ mod linux {
             }
         });
         window.add_action(&new_shell);
-        app.set_accels_for_action("win.open-terminal", &["<Control><Shift>t"]);
 
         let return_instrument = Instrument::new(&return_button);
         return_button.connect_clicked({
@@ -1495,7 +1495,6 @@ mod linux {
             }
         });
         window.add_action(&agent_sessions);
-        app.set_accels_for_action("win.agent-sessions", &["<Control><Shift>s"]);
         entries.push(palette::Entry::new(
             "Agent Sessions",
             "Toimija · Who’s working, why, and where",
@@ -1503,7 +1502,7 @@ mod linux {
                 agent_sessions.activate(None);
             },
         ));
-        for (title, forward) in [("Next Session", true), ("Previous Session", false)] {
+        for (title, forward) in [("Next Tab", true), ("Previous Tab", false)] {
             let deck = deck.clone();
             entries.push(palette::Entry::new(
                 title,
@@ -1523,20 +1522,10 @@ mod linux {
                 }
             },
         ));
-        for (name, title, shortcut, direction) in [
-            (
-                "find-terminal",
-                "Find in Terminal",
-                "<Control><Shift>f",
-                None,
-            ),
-            ("next-match", "Next Match", "<Control><Shift>g", Some(true)),
-            (
-                "previous-match",
-                "Previous Match",
-                "<Control><Shift><Alt>g",
-                Some(false),
-            ),
+        for (name, title, direction) in [
+            ("find-terminal", "Find in Terminal", None),
+            ("next-match", "Next Match", Some(true)),
+            ("previous-match", "Previous Match", Some(false)),
         ] {
             let action = gio::SimpleAction::new(name, None);
             action.connect_activate({
@@ -1551,27 +1540,16 @@ mod linux {
                 }
             });
             window.add_action(&action);
-            app.set_accels_for_action(&format!("win.{name}"), &[shortcut]);
             entries.push(palette::Entry::new(
                 title,
                 "Search the active tab’s scrollback",
                 move || action.activate(None),
             ));
         }
-        for (name, title, shortcuts, step) in [
-            (
-                "increase-text",
-                "Increase Text Size",
-                &["<Control>plus", "<Control>equal"][..],
-                Some(1),
-            ),
-            (
-                "decrease-text",
-                "Decrease Text Size",
-                &["<Control>minus"][..],
-                Some(-1),
-            ),
-            ("reset-text", "Reset Text Size", &["<Control>0"][..], None),
+        for (name, title, step) in [
+            ("increase-text", "Increase Text Size", Some(1)),
+            ("decrease-text", "Decrease Text Size", Some(-1)),
+            ("reset-text", "Reset Text Size", None),
         ] {
             let action = gio::SimpleAction::new(name, None);
             action.connect_activate({
@@ -1579,7 +1557,6 @@ mod linux {
                 move |_, _| deck.zoom(step)
             });
             window.add_action(&action);
-            app.set_accels_for_action(&format!("win.{name}"), shortcuts);
             entries.push(palette::Entry::new(
                 title,
                 "Change text size in the active terminal",
@@ -1760,28 +1737,24 @@ mod linux {
                 });
             }));
         }
-        for (name, shortcut, button) in [
-            ("commands", "<Control><Shift>k", controls[0].clone()),
-            ("open-file", "<Control><Shift>p", open_file),
-            ("inspect-here", "<Control><Shift>i", inspect_here),
-            ("start-agent", "<Control><Shift>a", agent),
-            ("review-changes", "<Control><Shift>r", review),
-            ("next-attention", "<Control><Shift>n", next_attention),
+        for (name, button) in [
+            ("commands", controls[0].clone()),
+            ("open-file", open_file),
+            ("inspect-here", inspect_here),
+            ("start-agent", agent),
+            ("review-changes", review),
+            ("next-attention", next_attention),
         ] {
             let action = gio::SimpleAction::new(name, None);
             action.connect_activate(move |_, _| button.emit_clicked());
             window.add_action(&action);
-            app.set_accels_for_action(&format!("win.{name}"), &[shortcut]);
         }
-        for (name, shortcut, forward) in [
-            ("next-pane", "<Control><Shift>Page_Down", true),
-            ("previous-pane", "<Control><Shift>Page_Up", false),
-        ] {
+        app.set_accels_for_action("win.commands", &["<Control><Shift>k"]);
+        for (name, forward) in [("next-pane", true), ("previous-pane", false)] {
             let deck = deck.clone();
             let action = gio::SimpleAction::new(name, None);
             action.connect_activate(move |_, _| deck.cycle(forward));
             window.add_action(&action);
-            app.set_accels_for_action(&format!("win.{name}"), &[shortcut]);
         }
         for (name, title, detail, stacked) in [
             (
@@ -1813,7 +1786,6 @@ mod linux {
                 split.activate(None)
             }));
         }
-        app.set_accels_for_action("win.split-terminal", &["<Control><Shift>d"]);
         for (title, offset) in [("Move Tab Left", -1), ("Move Tab Right", 1)] {
             let deck = deck.clone();
             entries.push(palette::Entry::new(
@@ -1822,38 +1794,30 @@ mod linux {
                 move || deck.move_tab(offset),
             ));
         }
-        for (name, title, shortcut, run) in [
+        for (name, title, run) in [
             (
                 "focus-other-pane",
                 "Focus Other Pane",
-                "<Control><Shift>o",
                 Deck::focus_other as fn(&Deck),
             ),
-            (
-                "close-pane",
-                "Close Pane",
-                "<Control><Shift>w",
-                Deck::close_active as fn(&Deck),
-            ),
+            ("close-pane", "Close Pane", Deck::close_active as fn(&Deck)),
         ] {
             let action = gio::SimpleAction::new(name, None);
             let deck = deck.clone();
             action.connect_activate(move |_, _| run(&deck));
             window.add_action(&action);
-            app.set_accels_for_action(&format!("win.{name}"), &[shortcut]);
             entries.push(palette::Entry::new(title, "In the active tab", move || {
                 action.activate(None)
             }));
         }
-        for (name, title, shortcut, amount) in [
-            ("widen-pane", "Widen Pane", "<Control><Alt>equal", 48),
-            ("narrow-pane", "Narrow Pane", "<Control><Alt>minus", -48),
+        for (name, title, amount) in [
+            ("widen-pane", "Widen Pane", 48),
+            ("narrow-pane", "Narrow Pane", -48),
         ] {
             let action = gio::SimpleAction::new(name, None);
             let deck = deck.clone();
             action.connect_activate(move |_, _| deck.resize_pane(amount));
             window.add_action(&action);
-            app.set_accels_for_action(&format!("win.{name}"), &[shortcut]);
             entries.push(palette::Entry::new(
                 title,
                 "Move the terminal divider",
@@ -1994,10 +1958,40 @@ mod linux {
         }
     }
 
-    struct DefaultShortcut {
-        id: &'static str,
-        action: &'static str,
-        keys: Vec<glib::GString>,
+    const NATIVE_SHORTCUTS: &[(&str, &str)] = &[
+        ("builtin.agent-sessions", "win.agent-sessions"),
+        ("builtin.find-in-terminal", "win.find-terminal"),
+        ("builtin.next-match", "win.next-match"),
+        ("builtin.previous-match", "win.previous-match"),
+        ("builtin.increase-text-size", "win.increase-text"),
+        ("builtin.decrease-text-size", "win.decrease-text"),
+        ("builtin.reset-text-size", "win.reset-text"),
+        ("builtin.open-file", "win.open-file"),
+        ("builtin.new-shell", "win.open-terminal"),
+        ("builtin.inspect-commit", "win.inspect-here"),
+        ("builtin.start-agent", "win.start-agent"),
+        ("builtin.review-changes", "win.review-changes"),
+        ("builtin.next-attention", "win.next-attention"),
+        ("builtin.next-tab", "win.next-pane"),
+        ("builtin.previous-tab", "win.previous-pane"),
+        ("builtin.split-terminal", "win.split-terminal"),
+        ("builtin.focus-other-pane", "win.focus-other-pane"),
+        ("builtin.close-pane", "win.close-pane"),
+        ("builtin.widen-pane", "win.widen-pane"),
+        ("builtin.narrow-pane", "win.narrow-pane"),
+    ];
+
+    fn command_registry(
+        entries: &[palette::Entry],
+        manifests: &[Manifest],
+        bindings: Bindings,
+    ) -> Registry {
+        let ids = entries
+            .iter()
+            .filter(|entry| entry.id.starts_with("builtin."))
+            .map(|entry| entry.id.as_str())
+            .collect::<Vec<_>>();
+        Registry::new(Platform::Linux, &ids, manifests, bindings)
     }
 
     fn wire_plugins(
@@ -2049,56 +2043,29 @@ mod linux {
             return;
         };
         let app = &app;
-        let defaults: Rc<Vec<_>> = Rc::new(
-            [
-                ("builtin.agent-sessions", "win.agent-sessions"),
-                ("builtin.find-in-terminal", "win.find-terminal"),
-                ("builtin.next-match", "win.next-match"),
-                ("builtin.previous-match", "win.previous-match"),
-                ("builtin.increase-text-size", "win.increase-text"),
-                ("builtin.decrease-text-size", "win.decrease-text"),
-                ("builtin.reset-text-size", "win.reset-text"),
-                ("builtin.open-file", "win.open-file"),
-                ("builtin.new-shell", "win.open-terminal"),
-                ("builtin.inspect-commit", "win.inspect-here"),
-                ("builtin.start-agent", "win.start-agent"),
-                ("builtin.review-changes", "win.review-changes"),
-                ("builtin.next-attention", "win.next-attention"),
-                ("builtin.next-tab", "win.next-pane"),
-                ("builtin.previous-tab", "win.previous-pane"),
-                ("builtin.split-terminal", "win.split-terminal"),
-                ("builtin.focus-other-pane", "win.focus-other-pane"),
-                ("builtin.close-pane", "win.close-pane"),
-            ]
-            .into_iter()
-            .map(|(id, action)| DefaultShortcut {
-                id,
-                action,
-                keys: app.accels_for_action(action),
-            })
-            .collect(),
-        );
+        let registry = Rc::new(RefCell::new(command_registry(
+            &builtins,
+            &[],
+            Bindings::new(),
+        )));
+        apply_shortcuts(app, &registry.borrow());
         let entries = Rc::new(RefCell::new(builtins));
-        let bindings = Rc::new(RefCell::new(Bindings::new()));
         let keys = gtk::EventControllerKey::new();
         keys.set_propagation_phase(gtk::PropagationPhase::Capture);
         keys.connect_key_pressed({
-            let (entries, bindings) = (entries.clone(), bindings.clone());
+            let (entries, registry) = (entries.clone(), registry.clone());
             move |_, key, _, mods| {
-                let Some(chord) = palette::chord(key, mods) else {
+                let Some(chord) = palette::chord(key, mods).and_then(|chord| Chord::parse(&chord))
+                else {
                     return glib::Propagation::Proceed;
                 };
-                let bindings = bindings.borrow();
-                let action = bindings
-                    .iter()
-                    .find(|(_, value)| **value == chord)
-                    .and_then(|(id, _)| {
-                        entries
-                            .borrow()
-                            .iter()
-                            .find(|entry| &entry.id == id)
-                            .map(|entry| entry.action.clone())
-                    });
+                let action = registry.borrow().custom_command_for(&chord).and_then(|id| {
+                    entries
+                        .borrow()
+                        .iter()
+                        .find(|entry| entry.id == id)
+                        .map(|entry| entry.action.clone())
+                });
                 if let Some(action) = action {
                     action();
                     glib::Propagation::Stop
@@ -2116,14 +2083,12 @@ mod linux {
                 status.clone(),
                 host.clone(),
             );
-            let (entries, bindings, defaults) =
-                (entries.clone(), bindings.clone(), defaults.clone());
+            let (entries, registry) = (entries.clone(), registry.clone());
             move |after: Box<dyn FnOnce()>| {
                 let (app, window, status, host) =
                     (app.clone(), window.clone(), status.clone(), host.clone());
                 let (plugins_button, graph_button) = (plugins_button.clone(), graph_button.clone());
-                let (entries, bindings, defaults) =
-                    (entries.clone(), bindings.clone(), defaults.clone());
+                let (entries, registry) = (entries.clone(), registry.clone());
                 glib::spawn_future_local(async move {
                     let result = gio::spawn_blocking(|| {
                         (
@@ -2147,9 +2112,9 @@ mod linux {
                     plugins_button.set_sensitive(true);
                     graph_button.set_sensitive(false);
                     host.history.replace(None);
-                    match providers {
+                    let manifests = match providers {
                         Ok(providers) => {
-                            for provider in providers {
+                            for provider in &providers {
                                 if provider.id == "kajo.git" {
                                     host.history.replace(
                                         provider
@@ -2196,65 +2161,45 @@ mod linux {
                                     .iter()
                                     .any(|entry| entry.id == "kajo.git.history"),
                             );
+                            providers
                         }
                         Err(error) => {
                             let message = format!("Plugins: {}", safe(&error.to_string()));
                             plugins_button.set_tooltip_text(Some(&message));
                             graph_button.set_tooltip_text(Some(&message));
                             status.set_text(&message);
+                            Vec::new()
                         }
-                    }
-                    match saved {
-                        Ok(saved) => {
-                            apply_shortcuts(&app, &defaults, &entries.borrow(), &saved);
-                            bindings.replace(saved);
-                        }
+                    };
+                    let bindings = match saved {
+                        Ok(saved) => saved,
                         Err(error) => {
-                            apply_shortcuts(&app, &defaults, &entries.borrow(), &bindings.borrow());
                             status.set_text(&format!("Shortcuts: {}", safe(&error.to_string())));
+                            registry.borrow().bindings().clone()
                         }
-                    }
+                    };
+                    let next = command_registry(&entries.borrow(), &manifests, bindings);
+                    apply_shortcuts(&app, &next);
+                    registry.replace(next);
                     after();
                 });
             }
         };
         refresh(Box::new(|| {}));
-        // The palette lists builtins and plugin commands with their current keys.
         let commands = {
-            let (app, entries, bindings, defaults) = (
-                app.downgrade(),
-                entries.clone(),
-                bindings.clone(),
-                defaults.clone(),
-            );
+            let (entries, registry) = (entries.clone(), registry.clone());
             move |plugins_only: bool| -> Vec<palette::Entry> {
-                let Some(app) = app.upgrade() else {
-                    return Vec::new();
-                };
-                entries
+                let entries = entries.borrow();
+                registry
                     .borrow()
-                    .iter()
-                    .filter(|item| !plugins_only || !item.id.starts_with("builtin."))
-                    .cloned()
-                    .map(|mut item| {
-                        let current = bindings.borrow();
-                        let key = match current.get(&item.id) {
-                            Some(key) if key.is_empty() => None,
-                            Some(key) => Some(key.clone()),
-                            None => defaults.iter().find(|entry| entry.id == item.id).and_then(
-                                |entry| {
-                                    app.accels_for_action(entry.action)
-                                        .first()
-                                        .map(ToString::to_string)
-                                },
-                            ),
-                        };
-                        item.shortcut = key.and_then(|key| {
-                            gtk::accelerator_parse(&key).map(|(key, mods)| {
-                                gtk::accelerator_get_label(key, mods).to_string()
-                            })
-                        });
-                        item
+                    .entries(plugins_only)
+                    .into_iter()
+                    .filter_map(|row| {
+                        entries
+                            .iter()
+                            .find(|entry| entry.id == row.id)
+                            .cloned()
+                            .map(|entry| entry.describe(row))
                     })
                     .collect()
             }
@@ -2266,85 +2211,54 @@ mod linux {
                 deck.clone(),
                 status.clone(),
             );
-            let (entries, bindings, defaults) =
-                (entries.clone(), bindings.clone(), defaults.clone());
+            let registry = registry.clone();
             move |command: palette::Entry| {
                 let (Some(app), Some(parent)) = (app.upgrade(), window.upgrade()) else {
                     return;
                 };
-                let (entries, bindings, defaults, deck, status) = (
-                    entries.clone(),
-                    bindings.clone(),
-                    defaults.clone(),
-                    deck.clone(),
-                    status.clone(),
-                );
+                let (registry, deck, status) = (registry.clone(), deck.clone(), status.clone());
                 glib::spawn_future_local(async move {
                     if let Some(choice) = palette::record(&parent, &command.title).await {
-                        let current = bindings.borrow().clone();
-                        let mut next = current.clone();
-                        if let Some(chord) = choice {
-                            if !chord.is_empty() {
-                                let existing = current
-                                    .iter()
-                                    .find(|(id, key)| **id != command.id && **key == chord)
-                                    .map(|(id, _)| id.clone());
-                                let native = app.actions_for_accel(&chord);
-                                let other = existing.or_else(|| {
-                                    native.iter().find_map(|action| {
-                                        defaults
-                                            .iter()
-                                            .find(|entry| {
-                                                entry.action == action.as_str()
-                                                    && entry.id != command.id
-                                            })
-                                            .map(|entry| entry.id.to_owned())
-                                    })
-                                });
-                                if native.iter().any(|action| {
-                                    !defaults.iter().any(|entry| entry.action == action.as_str())
-                                }) {
-                                    status.set_text("This shortcut is reserved for opening the command palette.");
-                                    deck.focus();
-                                    return;
-                                }
-                                if let Some(other) = other {
-                                    let name = entries
-                                        .borrow()
-                                        .iter()
-                                        .find(|entry| entry.id == other)
-                                        .map(|entry| entry.title.clone())
-                                        .unwrap_or_else(|| other.clone());
-                                    let dialog = gtk::MessageDialog::builder()
-                                        .transient_for(&parent)
-                                        .modal(true)
-                                        .text("Replace shortcut?")
-                                        .secondary_text(format!("This shortcut belongs to {name}."))
-                                        .build();
-                                    dialog.add_button("Cancel", gtk::ResponseType::Cancel);
-                                    dialog.add_button("Replace", gtk::ResponseType::Accept);
-                                    let response = dialog.run_future().await;
-                                    dialog.close();
-                                    if response != gtk::ResponseType::Accept {
-                                        deck.focus();
-                                        return;
-                                    }
-                                    next.insert(other, String::new());
-                                }
+                        let choice = match choice {
+                            Some(chord) if chord.is_empty() => Choice::Clear,
+                            Some(chord) => Choice::Set { chord },
+                            None => Choice::Default,
+                        };
+                        let assignment = registry.borrow().assign(&command.id, &choice);
+                        let assignment = match assignment {
+                            Ok(assignment) => assignment,
+                            Err(error) => {
+                                status.set_text(&safe(&error.to_string()));
+                                deck.focus();
+                                return;
                             }
-                            next.insert(command.id, chord);
-                        } else {
-                            next.remove(&command.id);
+                        };
+                        if let Some(name) = assignment.replaces {
+                            let dialog = gtk::MessageDialog::builder()
+                                .transient_for(&parent)
+                                .modal(true)
+                                .text("Replace shortcut?")
+                                .secondary_text(format!("This shortcut belongs to {name}."))
+                                .build();
+                            dialog.add_button("Cancel", gtk::ResponseType::Cancel);
+                            dialog.add_button("Replace", gtk::ResponseType::Accept);
+                            let response = dialog.run_future().await;
+                            dialog.close();
+                            if response != gtk::ResponseType::Accept {
+                                deck.focus();
+                                return;
+                            }
                         }
-                        let saved = next.clone();
+                        let saved = assignment.bindings.clone();
                         match gio::spawn_blocking(move || {
                             plugin::save_bindings(&Locations::resolve()?.data, &saved)
                         })
                         .await
                         {
                             Ok(Ok(())) => {
-                                apply_shortcuts(&app, &defaults, &entries.borrow(), &next);
-                                bindings.replace(next);
+                                let mut registry = registry.borrow_mut();
+                                registry.set_bindings(assignment.bindings);
+                                apply_shortcuts(&app, &registry);
                             }
                             Ok(Err(error)) => status.set_text(&safe(&error.to_string())),
                             Err(_) => status.set_text("Could not save shortcuts."),
@@ -2451,25 +2365,14 @@ mod linux {
         });
     }
 
-    fn apply_shortcuts(
-        app: &gtk::Application,
-        defaults: &[DefaultShortcut],
-        entries: &[palette::Entry],
-        bindings: &Bindings,
-    ) {
-        for default in defaults {
-            let keys: Vec<_> = default
-                .keys
+    pub(super) fn apply_shortcuts(app: &gtk::Application, registry: &Registry) {
+        for (id, action) in NATIVE_SHORTCUTS {
+            let keys = registry
+                .active_defaults(id)
                 .iter()
-                .filter(|key| {
-                    !bindings.contains_key(default.id)
-                        && !bindings.iter().any(|(id, value)| {
-                            value == key.as_str() && entries.iter().any(|entry| &entry.id == id)
-                        })
-                })
-                .map(|key| key.as_str())
-                .collect();
-            app.set_accels_for_action(default.action, &keys);
+                .map(Chord::gtk_accelerator)
+                .collect::<Vec<_>>();
+            app.set_accels_for_action(action, &keys.iter().map(String::as_str).collect::<Vec<_>>());
         }
     }
 
@@ -2916,10 +2819,11 @@ mod linux {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::{
-        linux::{intro_line, intro_wanted, repository_chooser, INTRO_MARKER},
+        linux::{apply_shortcuts, intro_line, intro_wanted, repository_chooser, INTRO_MARKER},
         palette::Palette,
     };
     use gtk::{glib, prelude::*};
+    use kajo::commands::{Chord, Platform, Registry};
     use std::{
         cell::{Cell, RefCell},
         fs,
@@ -2929,6 +2833,32 @@ mod tests {
         rc::Rc,
         time::{Duration, Instant},
     };
+
+    #[test]
+    fn gtk_applies_defaults_and_releases_a_claimed_tab_accelerator() {
+        gtk::test_synced(|| {
+            let app = gtk::Application::builder().build();
+            let mut registry = Registry::new(
+                Platform::Linux,
+                &["builtin.new-shell", "builtin.next-tab"],
+                &[],
+                kajo::plugin::Bindings::new(),
+            );
+            apply_shortcuts(&app, &registry);
+            assert_eq!(app.accels_for_action("win.open-terminal").len(), 1);
+            assert_eq!(app.accels_for_action("win.next-pane").len(), 1);
+
+            registry
+                .set_bindings([("builtin.next-session".into(), "primary+shift+x".into())].into());
+            apply_shortcuts(&app, &registry);
+            assert!(app.accels_for_action("win.next-pane").is_empty());
+            assert_eq!(
+                registry.custom_command_for(&Chord::parse("<Shift><Control>x").unwrap()),
+                Some("builtin.next-tab")
+            );
+            assert_eq!(app.accels_for_action("win.open-terminal").len(), 1);
+        });
+    }
 
     fn repository(path: &Path) {
         fs::create_dir_all(path.join("src")).unwrap();

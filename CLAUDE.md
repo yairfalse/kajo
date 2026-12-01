@@ -92,9 +92,11 @@ change and needs the prose updated with it.
 
 ### Where duplication still lives
 
-Both desktops still run their own tab and pane logic, command palettes
-and shortcut bindings. Wiring them into `deck.rs` and `commands.rs`
-remains open. The plugin pane's page stack and lane geometry, the Return
+Both desktops use `commands.rs` for palette rows, ranking, default
+shortcuts and binding assignments. GTK and AppKit handle input and
+invoke the corresponding native actions. Wiring the desktops into
+`deck.rs` for tab and pane decisions remains open. The plugin pane's
+page stack and lane geometry, the Return
 view model, workspace restore and picker filtering, and the repository
 chooser and agent-session rows also have desktop-specific logic.
 Check the native callers before changing a rule in the core, and keep

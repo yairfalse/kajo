@@ -11,6 +11,7 @@ private struct CoreCall: Encodable {
     var operation: String
     var request: Request? = nil
     var transport: TransportAction? = nil
+    var commands: CommandsAction? = nil
     var path: String? = nil
     var workspace: Workspace? = nil
     var name: String? = nil
@@ -171,6 +172,72 @@ private func call<Value: Decodable>(_ request: CoreCall) throws -> Value {
     if let error = reply.error { throw KajoError(error) }
     guard let value = reply.value else { throw KajoError("Kajo core returned an invalid reply.") }
     return value
+}
+
+private struct CommandsAction: Encodable {
+    let action: String
+    var available: [String]? = nil
+    var manifests: [PluginManifest]? = nil
+    var bindings: [String: String]? = nil
+    var rows: [CommandRegistry.SearchRow]? = nil
+    var query: String? = nil
+    var id: String? = nil
+    var choice: CommandRegistry.Choice? = nil
+
+    var call: CoreCall { CoreCall(operation: "commands", commands: self) }
+}
+
+enum CommandRegistry {
+    struct Row: Decodable {
+        let id: String
+        let title: String
+        let detail: String
+        let shortcut: String?
+    }
+
+    struct MacKey: Decodable {
+        let key_equivalent: String
+        let command: Bool
+        let shift: Bool
+        let option: Bool
+        let control: Bool
+    }
+
+    struct Snapshot: Decodable {
+        let rows: [Row]
+        let defaults: [String: [MacKey]]
+        let custom: [String: String]
+
+        static let empty = Self(rows: [], defaults: [:], custom: [:])
+    }
+
+    struct SearchRow: Encodable {
+        let index: Int
+        let title: String
+        let detail: String
+    }
+
+    struct Choice: Encodable {
+        let choice: String
+        var chord: String? = nil
+    }
+
+    struct Assignment: Decodable {
+        let bindings: [String: String]
+        let replaces: String?
+    }
+
+    static func resolve(_ available: [String], manifests: [PluginManifest], bindings: [String: String]) throws -> Snapshot {
+        try call(CommandsAction(action: "resolve", available: available, manifests: manifests, bindings: bindings).call)
+    }
+
+    static func rank(_ rows: [SearchRow], query: String) throws -> [Int] {
+        try call(CommandsAction(action: "rank", rows: rows, query: query).call)
+    }
+
+    static func assign(_ available: [String], id: String, choice: Choice) throws -> Assignment {
+        try call(CommandsAction(action: "assign", available: available, id: id, choice: choice).call)
+    }
 }
 
 enum Repositories {

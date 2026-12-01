@@ -218,11 +218,7 @@ private struct PluginGraphLane: View {
     }
 }
 
-struct MenuShortcut {
-    let item: NSMenuItem
-    let key: String
-    let modifiers: NSEvent.ModifierFlags
-    var chord: String { Self.label(key, modifiers) }
+enum MenuShortcut {
     static func label(_ key: String, _ mods: NSEvent.ModifierFlags) -> String {
         (mods.contains(.control) ? "⌃" : "") + (mods.contains(.option) ? "⌥" : "")
         + (mods.contains(.shift) ? "⇧" : "") + (mods.contains(.command) ? "⌘" : "") + key.uppercased()
@@ -234,12 +230,27 @@ struct MenuShortcut {
               (97...122).contains(byte) || (48...57).contains(byte) else { return nil }
         return label(key, flags)
     }
-    static func all(_ menu: NSMenu) -> [Self] {
+    @MainActor static func items(_ menu: NSMenu) -> [NSMenuItem] {
         menu.items.flatMap { item in
-            if let submenu = item.submenu { return all(submenu) }
-            return item.keyEquivalent.isEmpty ? [] : [Self(item: item, key: item.keyEquivalent, modifiers: item.keyEquivalentModifierMask)]
+            if let submenu = item.submenu { return items(submenu) }
+            return item.action == nil ? [] : [item]
         }
     }
+
+    @MainActor static func apply(_ key: CommandRegistry.MacKey?, to item: NSMenuItem) {
+        guard let key else {
+            item.keyEquivalent = ""
+            return
+        }
+        var modifiers: NSEvent.ModifierFlags = []
+        if key.command { modifiers.insert(.command) }
+        if key.shift { modifiers.insert(.shift) }
+        if key.option { modifiers.insert(.option) }
+        if key.control { modifiers.insert(.control) }
+        item.keyEquivalent = key.key_equivalent
+        item.keyEquivalentModifierMask = modifiers
+    }
+
 }
 
 extension Workshop {
@@ -262,44 +273,46 @@ extension Workshop {
             provider.commands.filter { !$0.hidden }.map { command in
                 let id = "\(provider.id).\(command.id)"
                 let detail = "\(provider.label) · \(command.context.title)" + (command.confirm ? " · Asks before running" : "")
-                return KajoCommand(title: command.label, detail: detail, identity: id,
-                                   shortcut: bindings[id].flatMap { $0.isEmpty ? nil : $0 }) {
+                let action = KajoCommand(title: command.label, detail: detail, identity: id) {
                     self.openPlugin(provider, command: command)
                 }
+                return describe(action, id: id)
             }
         }
     }
 
-    private func id(for title: String) -> String {
+    func commandID(_ title: String) -> String {
         let name = title == "Inspect Here" ? "Inspect Commit" : title
         return "builtin." + name.lowercased().split { !$0.isASCII || !$0.isLetter && !$0.isNumber }.joined(separator: "-")
     }
 
-    func customize(_ builtins: [KajoCommand]) -> [KajoCommand] {
-        builtins.map { command in
-            var command = command
-            let key = id(for: command.title)
-            command.identity = key
-            let defaultKey = defaultShortcuts.first { shortcut in
-                id(for: shortcut.item.title) == key && !shortcut.item.keyEquivalent.isEmpty
-            }?.chord
-            command.shortcut = bindings[key].map { $0.isEmpty ? nil : $0 } ?? defaultKey
-            if let index = command.detail.range(of: " · ⌘") {
-                command = KajoCommand(title: command.title, detail: String(command.detail[..<index.lowerBound]),
-                                      identity: key, shortcut: command.shortcut, action: command.action)
-            }
-            return command
-        }
+    private func describe(_ command: KajoCommand, id: String) -> KajoCommand {
+        let row = commandSnapshot.rows.first { $0.id == id }
+        return KajoCommand(title: row?.title ?? command.title, detail: row?.detail ?? command.detail,
+                           identity: id, shortcut: row?.shortcut, action: command.action)
     }
 
-    private func applyShortcuts() {
-        let livePluginIDs = Set(pluginCommands.compactMap(\.identity))
-        let claimed = Set(bindings.filter { $0.key.hasPrefix("builtin.") || livePluginIDs.contains($0.key) }.values)
-        for shortcut in defaultShortcuts {
-            let key = id(for: shortcut.item.title)
-            let ownerOverride = bindings[key]
-            shortcut.item.keyEquivalent = ownerOverride != nil || claimed.contains(shortcut.chord) ? "" : shortcut.key
-        }
+    func customize(_ builtins: [KajoCommand]) -> [KajoCommand] {
+        builtins.map { describe($0, id: commandID($0.title)) }
+    }
+
+    private var availableCommands: [String] {
+        KajoView(model: self, deck: terminals).builtinCommands.map { commandID($0.title) }
+    }
+
+    func applyShortcuts() {
+        do {
+            let snapshot = try CommandRegistry.resolve(availableCommands, manifests: pluginManifests, bindings: bindings)
+            commandSnapshot = snapshot
+            var offsets: [String: Int] = [:]
+            for item in shortcutMenuItems {
+                let id = commandID(item.title)
+                guard let keys = snapshot.defaults[id] else { continue }
+                let index = offsets[id, default: 0]
+                offsets[id] = index + 1
+                MenuShortcut.apply(keys.indices.contains(index) ? keys[index] : nil, to: item)
+            }
+        } catch { status = error.localizedDescription }
     }
 
     func setShortcut(_ command: KajoCommand) {
@@ -322,34 +335,28 @@ extension Workshop {
         if let monitor { NSEvent.removeMonitor(monitor) }
         recordingShortcut = false
         defer { terminals.focus() }
-        var next = bindings
+        let choice: CommandRegistry.Choice
         if let captured {
-            let commands = KajoView(model: self, deck: terminals).commands
-            let custom = bindings.first(where: { $0.key != key && $0.value == captured })?.key
-            let original = defaultShortcuts.first { $0.chord == captured && id(for: $0.item.title) != key && !$0.item.keyEquivalent.isEmpty }
-            if let original, !commands.contains(where: { $0.identity == id(for: original.item.title) }) {
-                status = "\(captured) is reserved for \(original.item.title). Choose another shortcut."
-                return
-            }
-            let other = custom.flatMap { id in commands.first(where: { $0.identity == id })?.title ?? id } ?? original?.item.title
-            if let other {
+            choice = .init(choice: "set", chord: captured)
+        } else if response == .alertSecondButtonReturn {
+            choice = .init(choice: "clear")
+        } else if response == .alertThirdButtonReturn {
+            choice = .init(choice: "default")
+        } else { return }
+        do {
+            let assignment = try CommandRegistry.assign(availableCommands, id: key, choice: choice)
+            if let other = assignment.replaces, let captured {
                 let replace = NSAlert()
                 replace.messageText = "Replace \(captured)?"
                 replace.informativeText = "This shortcut belongs to \(other). Replace it with \(command.title)?"
                 replace.addButton(withTitle: "Cancel")
                 replace.addButton(withTitle: "Replace")
                 guard replace.runModal() == .alertSecondButtonReturn else { return }
-                if let custom { next[custom] = "" }
-                else if let original { next[id(for: original.item.title)] = "" }
             }
-            next[key] = captured
-        } else if response == .alertSecondButtonReturn {
-            next[key] = ""
-        } else if response == .alertThirdButtonReturn {
-            next.removeValue(forKey: key)
-        } else { return }
-        do { try Plugins.save(next); bindings = next; applyShortcuts() }
-        catch { status = error.localizedDescription }
+            try Plugins.save(assignment.bindings)
+            bindings = assignment.bindings
+            applyShortcuts()
+        } catch { status = error.localizedDescription }
     }
 
     /// Git Graph is the bundled Git plugin's history view.

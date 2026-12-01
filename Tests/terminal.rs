@@ -435,7 +435,7 @@ fn real_keyboard_pty_vim_resize_and_worktree_switch() {
             kajo::plugin::load_bindings(&data).ok().filter(|bindings| {
                 bindings
                     .get("kajo.git.review")
-                    .is_some_and(|chord| chord.ends_with('j'))
+                    .is_some_and(|chord| chord == "primary+shift+j")
             })
         },
     );
@@ -880,14 +880,22 @@ fn native_return_preserves_the_starting_workspace_after_cd_and_split() {
     fs::write(home.join(".zshrc"), READY_ZSHRC).unwrap();
     let (_app, window) = start(&fixture.0, &home, &data);
     assert_eq!(observed(&fixture.0, "ready"), home.to_str().unwrap());
-    send(&format!("cd '{}'", first.display()));
+    send(&format!(
+        "cd '{}' && pwd > \"$KAJO_TERMINAL_TEST_STATE/first-cwd\"",
+        first.display()
+    ));
+    assert_eq!(observed(&fixture.0, "first-cwd"), first.to_str().unwrap());
     keys(&["key", "ctrl+shift+t"]);
     wait_for("new tab inherits live cwd", || {
         fs::read_to_string(fixture.0.join("ready"))
             .ok()
             .filter(|s| s.lines().last() == first.to_str())
     });
-    send(&format!("cd '{}'", second.display()));
+    send(&format!(
+        "cd '{}' && pwd > \"$KAJO_TERMINAL_TEST_STATE/second-cwd\"",
+        second.display()
+    ));
+    assert_eq!(observed(&fixture.0, "second-cwd"), second.to_str().unwrap());
     keys(&["key", "ctrl+shift+d"]);
     wait_for("split inherits live cwd", || {
         fs::read_to_string(fixture.0.join("ready"))

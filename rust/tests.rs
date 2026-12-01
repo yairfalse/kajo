@@ -1382,6 +1382,24 @@ fn bridge_answers_palette_rows_shortcuts_and_assignments_from_the_registry() {
     assert_eq!(rows[0]["id"], "builtin.find-in-terminal");
     assert_eq!(rows[0]["bindable"], true);
     assert_eq!(rows[0]["shortcut"], find_label);
+    let resolved = call(json!({
+        "action": "resolve", "available": available, "manifests": [],
+        "bindings": {"builtin.find-in-terminal": "primary+shift+f"},
+    }));
+    assert_eq!(resolved["custom"][find_label], "builtin.find-in-terminal");
+    assert_eq!(resolved["defaults"]["builtin.find-in-terminal"], json!([]));
+    assert_eq!(
+        resolved["defaults"]["builtin.next-attention"][0]["key_equivalent"],
+        "n"
+    );
+    let ranked = call(json!({
+        "action": "rank", "query": "find",
+        "rows": [
+            {"index": 20, "title": "Next Match", "detail": "Find the next match"},
+            {"index": 10, "title": "Find in Terminal", "detail": "Search scrollback"},
+        ],
+    }));
+    assert_eq!(ranked, json!([10, 20]));
 
     let shortcuts = call(json!({"action": "shortcuts", "available": available}));
     assert_eq!(

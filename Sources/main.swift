@@ -48,8 +48,9 @@ final class Workshop: ObservableObject {
     @Published var pluginTicket: String?
     @Published var pluginError: String?
     @Published var pluginSetup: PluginSetupMode?
-    @Published var bindings: [String: String] = [:]
-    var defaultShortcuts: [MenuShortcut] = []
+    var bindings: [String: String] = [:]
+    @Published var commandSnapshot = CommandRegistry.Snapshot.empty
+    var shortcutMenuItems: [NSMenuItem] = []
     var recordingShortcut = false
     var pluginOrigin: UUID?
     var pluginSetupChanged = false
@@ -899,10 +900,16 @@ struct KajoView: View {
     @ObservedObject var model: Workshop
     @ObservedObject var deck: TerminalDeck
 
-    var commands: [KajoCommand] {
-        let builtins: [KajoCommand] = [
+    var builtinCommands: [KajoCommand] {
+        [
             .init(title: "New Shell", detail: "Open another terminal in the current local directory",
-                  shortcut: "⌘T", action: model.terminal),
+                  action: model.terminal),
+            .init(title: "Close Pane", detail: "Close the active terminal", action: {
+                if let active = deck.active { model.closeTerminal(active) }
+                else { NSApp.keyWindow?.performClose(nil) }
+            }),
+            .init(title: "Next Tab", detail: "Switch live terminal tabs", action: { deck.cycle(1) }),
+            .init(title: "Previous Tab", detail: "Switch live terminal tabs", action: { deck.cycle(-1) }),
             .init(title: "Rename Tab", detail: "Name the active tab; leave it blank to use the shell title",
                   action: { if let active = deck.active { model.renameTab(active) } }),
             .init(title: "Move Tab Left", detail: "Move the active tab without restarting its shells",
@@ -910,7 +917,7 @@ struct KajoView: View {
             .init(title: "Move Tab Right", detail: "Move the active tab without restarting its shells",
                   action: { deck.moveTab(1) }),
             .init(title: "Split Terminal", detail: "Open a second shell alongside the active pane",
-                  shortcut: "⌘D", action: { model.splitTerminal() }),
+                  action: { model.splitTerminal() }),
             .init(title: "Split Terminal Below", detail: "Open a second shell below the active pane",
                   action: { model.splitTerminal(stacked: true) }),
             .init(title: "Focus Other Pane", detail: "Switch terminals within this tab", action: deck.focusOtherPane),
@@ -935,28 +942,33 @@ struct KajoView: View {
             .init(title: "Previous Workspace", detail: "Switch to the last workspace with an open terminal",
                   action: model.previousWorkspace),
             .init(title: "Terminal Settings", detail: "Font, theme, scrollback, and shell",
-                  shortcut: "⌘,", action: { model.terminalSettingsVisible = true }),
-            .init(title: "Find in Terminal", detail: "Search the active pane’s scrollback", shortcut: "⌘F", action: deck.showFind),
-            .init(title: "Increase Text Size", detail: "Active terminal", shortcut: "⌘+", action: { deck.zoom(1) }),
-            .init(title: "Decrease Text Size", detail: "Active terminal", shortcut: "⌘−", action: { deck.zoom(-1) }),
+                  action: { model.terminalSettingsVisible = true }),
+            .init(title: "Find in Terminal", detail: "Search the active pane’s scrollback", action: deck.showFind),
+            .init(title: "Next Match", detail: "Find the next match in the active pane", action: { deck.find(forward: true) }),
+            .init(title: "Previous Match", detail: "Find the previous match in the active pane", action: { deck.find(forward: false) }),
+            .init(title: "Increase Text Size", detail: "Active terminal", action: { deck.zoom(1) }),
+            .init(title: "Decrease Text Size", detail: "Active terminal", action: { deck.zoom(-1) }),
             .init(title: "Reset Text Size", detail: "Restore the configured terminal font size",
-                  shortcut: "⌘0", action: { deck.zoom(nil) }),
+                  action: { deck.zoom(nil) }),
             .init(title: "Open Worktree Shell", detail: "Choose a Git worktree", action: model.openWorktreeShell),
             .init(title: "Open Directory Shell", detail: "Choose a local folder without requiring Git",
                   action: model.openDirectoryShell),
             .init(title: "Start Agent", detail: "Codex or Claude Code via Toimija", action: model.startAgent),
-            .init(title: "Next Attention", detail: "Jump to a marked terminal", shortcut: "⌘⇧N", action: deck.nextAttention),
+            .init(title: "Next Attention", detail: "Jump to a marked terminal", action: deck.nextAttention),
             .init(title: "Review Changes", detail: "Staged and unstaged Git diff", action: model.review),
-            .init(title: "Open File", detail: "Read-only preview", shortcut: "⌘P", action: model.openFile),
+            .init(title: "Open File", detail: "Read-only preview", action: model.openFile),
             .init(title: "Open File Reference", detail: "Resolve selected path:line in this tab", action: model.openReference),
             .init(title: "Inspect Commit", detail: "Resolve selected Git hash in this tab", action: model.inspectSelection),
             .init(title: "Workshop", detail: "Projects and registered worktrees", action: model.toggleWorkshop),
             .init(title: "Ohjaa · Briefing", detail: "Accepted knowledge for a worktree", action: { model.tool("ohjaa") }),
-            .init(title: "Agent Sessions", detail: "Toimija · Who’s working, why, and where", shortcut: "⌘⇧S", action: model.openSessions),
+            .init(title: "Agent Sessions", detail: "Toimija · Who’s working, why, and where", action: model.openSessions),
             .init(title: "Vessa · Token Usage", detail: "Local recorded usage by UTC day", action: { model.tool("vessa") }),
             .init(title: "Sykli · Proof Status", detail: "Read local proof and review status", action: { model.tool("sykli") }),
         ]
-        return model.customize(builtins) + model.pluginCommands + deck.tabs.map { session in
+    }
+
+    var commands: [KajoCommand] {
+        model.customize(builtinCommands) + model.pluginCommands + deck.tabs.map { session in
             .init(title: "Switch to \(deck.customTabName(for: session) ?? session.displayTitle)", detail: session.startingDirectory,
                   identity: session.id.uuidString,
                   action: { deck.activate(deck.preferredPane(in: session)); deck.focus() })
@@ -1254,12 +1266,13 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         window.center()
         window.makeKeyAndOrderFront(nil)
         self.window = window
-        if let menu = NSApplication.shared.mainMenu { model.defaultShortcuts = MenuShortcut.all(menu) }
+        if let menu = NSApplication.shared.mainMenu { model.shortcutMenuItems = MenuShortcut.items(menu) }
+        model.applyShortcuts()
         shortcutMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self, event.window === self.window, self.window?.attachedSheet == nil,
                   !self.model.recordingShortcut, !self.model.paletteVisible,
                   NSApplication.shared.modalWindow == nil, let chord = MenuShortcut.chord(event),
-                  let key = self.model.bindings.first(where: { $0.value == chord })?.key,
+                  let key = self.model.commandSnapshot.custom[chord],
                   let command = KajoView(model: self.model, deck: self.model.terminals).commands.first(where: { $0.identity == key }) else { return event }
             if !event.isARepeat { command.action() }
             return nil
@@ -2213,7 +2226,7 @@ func runKajo() {
     let application = NSMenuItem()
     application.submenu = NSMenu()
     application.submenu?.addItem(withTitle: "Terminal Settings…", action: #selector(KajoApp.terminalSettings),
-                                 keyEquivalent: ",").target = delegate
+                                 keyEquivalent: "").target = delegate
     application.submenu?.addItem(.separator())
     application.submenu?.addItem(withTitle: "Quit Kajo", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
     menu.addItem(application)
@@ -2224,53 +2237,44 @@ func runKajo() {
     edit.submenu?.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
     let find = NSMenuItem(title: "Find", action: nil, keyEquivalent: "")
     find.submenu = NSMenu(title: "Find")
-    let findShortcuts: [(String, Selector, String, NSEvent.ModifierFlags)] = [
-        ("Find in Terminal", #selector(KajoApp.findInTerminal), "f", .command),
-        ("Next Match", #selector(KajoApp.nextMatch), "g", .command),
-        ("Previous Match", #selector(KajoApp.previousMatch), "g", [.command, .shift])
-    ]
-    for (title, action, key, modifiers) in findShortcuts {
-        let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
-        item.target = delegate
-        item.keyEquivalentModifierMask = modifiers
-        find.submenu?.addItem(item)
+    func addCommandItems(_ commands: [(String, Selector)], to target: NSMenu?) {
+        for (title, action) in commands {
+            target?.addItem(withTitle: title, action: action, keyEquivalent: "").target = delegate
+        }
     }
+
+    addCommandItems([
+        ("Find in Terminal", #selector(KajoApp.findInTerminal)),
+        ("Next Match", #selector(KajoApp.nextMatch)),
+        ("Previous Match", #selector(KajoApp.previousMatch))
+    ], to: find.submenu)
     edit.submenu?.addItem(find)
     menu.addItem(edit)
     let terminalMenu = NSMenuItem()
     terminalMenu.submenu = NSMenu(title: "Terminal")
-    for (title, action, key) in [
-        ("New Shell", #selector(KajoApp.newShell), "t"),
-        ("Open Directory Shell…", #selector(KajoApp.openDirectoryShell), ""),
-        ("Rename Tab", #selector(KajoApp.renameTab), ""),
-        ("Move Tab Left", #selector(KajoApp.moveTabLeft), ""),
-        ("Move Tab Right", #selector(KajoApp.moveTabRight), ""),
-        ("Close Pane", #selector(KajoApp.closeTab), "w"),
-        ("Split Terminal", #selector(KajoApp.splitTerminal), "d"),
-        ("Split Terminal Below", #selector(KajoApp.splitTerminalBelow), ""),
-        ("Commands", #selector(KajoApp.commands), "k"),
-        ("Open File", #selector(KajoApp.openFile), "p")
-    ] {
-        let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
-        item.target = delegate
-        terminalMenu.submenu?.addItem(item)
-    }
-    for (title, action, key) in [
-        ("New Shell", #selector(KajoApp.newShell), "t"),
-        ("Workshop", #selector(KajoApp.workshop), "k"),
-        ("Inspect Here", #selector(KajoApp.inspectHere), "i"),
-        ("Start Agent", #selector(KajoApp.startAgent), "a"),
-        ("Agent Sessions", #selector(KajoApp.agentSessions), "s"),
-        ("Next Attention", #selector(KajoApp.nextAttention), "n"),
-        ("Review Changes", #selector(KajoApp.review), "r"),
-        ("Next Tab", #selector(KajoApp.nextPane), "]"),
-        ("Previous Tab", #selector(KajoApp.previousPane), "[")
-    ] {
-        let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
-        item.keyEquivalentModifierMask = [.command, .shift]
-        item.target = delegate
-        terminalMenu.submenu?.addItem(item)
-    }
+    addCommandItems([
+        ("New Shell", #selector(KajoApp.newShell)),
+        ("Open Directory Shell…", #selector(KajoApp.openDirectoryShell)),
+        ("Rename Tab", #selector(KajoApp.renameTab)),
+        ("Move Tab Left", #selector(KajoApp.moveTabLeft)),
+        ("Move Tab Right", #selector(KajoApp.moveTabRight)),
+        ("Close Pane", #selector(KajoApp.closeTab)),
+        ("Split Terminal", #selector(KajoApp.splitTerminal)),
+        ("Split Terminal Below", #selector(KajoApp.splitTerminalBelow))
+    ], to: terminalMenu.submenu)
+    terminalMenu.submenu?.addItem(withTitle: "Commands", action: #selector(KajoApp.commands),
+                                  keyEquivalent: "k").target = delegate
+    addCommandItems([
+        ("Open File", #selector(KajoApp.openFile)),
+        ("Workshop", #selector(KajoApp.workshop)),
+        ("Inspect Commit", #selector(KajoApp.inspectHere)),
+        ("Start Agent", #selector(KajoApp.startAgent)),
+        ("Agent Sessions", #selector(KajoApp.agentSessions)),
+        ("Next Attention", #selector(KajoApp.nextAttention)),
+        ("Review Changes", #selector(KajoApp.review)),
+        ("Next Tab", #selector(KajoApp.nextPane)),
+        ("Previous Tab", #selector(KajoApp.previousPane))
+    ], to: terminalMenu.submenu)
     let tabs = NSMenuItem(title: "Go to Tab", action: nil, keyEquivalent: "")
     tabs.submenu = NSMenu(title: "Go to Tab")
     for number in 1...9 {
@@ -2281,35 +2285,32 @@ func runKajo() {
         tabs.submenu?.addItem(item)
     }
     terminalMenu.submenu?.addItem(tabs)
-    for (title, action, key) in [
-        ("Widen Pane", #selector(KajoApp.widenPane), "="),
-        ("Narrow Pane", #selector(KajoApp.narrowPane), "-"),
-        ("Focus Other Pane", #selector(KajoApp.focusOtherPane), "o")
-    ] {
-        let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
-        item.keyEquivalentModifierMask = [.command, .option]
-        item.target = delegate
-        terminalMenu.submenu?.addItem(item)
-    }
+    addCommandItems([
+        ("Widen Pane", #selector(KajoApp.widenPane)),
+        ("Narrow Pane", #selector(KajoApp.narrowPane)),
+        ("Focus Other Pane", #selector(KajoApp.focusOtherPane))
+    ], to: terminalMenu.submenu)
     menu.addItem(terminalMenu)
     let viewMenu = NSMenuItem()
     viewMenu.submenu = NSMenu(title: "View")
-    for (title, action, key) in [
-        ("Return", #selector(KajoApp.showReturn), ""),
-        ("Increase Text Size", #selector(KajoApp.increaseText), "+"),
-        ("Increase Text Size", #selector(KajoApp.increaseText), "="),
-        ("Decrease Text Size", #selector(KajoApp.decreaseText), "-"),
-        ("Reset Text Size", #selector(KajoApp.resetText), "0")
-    ] {
-        let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
-        item.target = delegate
-        if key == "=" {
-            item.isHidden = true
-            item.allowsKeyEquivalentWhenHidden = true
-        }
-        viewMenu.submenu?.addItem(item)
-    }
+    addCommandItems([
+        ("Return", #selector(KajoApp.showReturn)),
+        ("Increase Text Size", #selector(KajoApp.increaseText)),
+        ("Decrease Text Size", #selector(KajoApp.decreaseText)),
+        ("Reset Text Size", #selector(KajoApp.resetText))
+    ], to: viewMenu.submenu)
     menu.addItem(viewMenu)
+    // AppKit uses one key equivalent per menu item. Keep the extra slots hidden.
+    for (title, action, submenu) in [
+        ("New Shell", #selector(KajoApp.newShell), terminalMenu.submenu),
+        ("Increase Text Size", #selector(KajoApp.increaseText), viewMenu.submenu)
+    ] {
+        let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
+        item.target = delegate
+        item.isHidden = true
+        item.allowsKeyEquivalentWhenHidden = true
+        submenu?.addItem(item)
+    }
     app.mainMenu = menu
     app.delegate = delegate
     app.run()

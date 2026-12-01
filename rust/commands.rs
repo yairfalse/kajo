@@ -10,7 +10,7 @@
 use crate::plugin::{Bindings, Manifest};
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
-use std::fmt;
+use std::{collections::HashMap, fmt};
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -165,14 +165,16 @@ impl Chord {
         self.super_key || self.hyper || self.meta
     }
 
-    /// Whether the user may record this chord on `platform`. Letters and
-    /// digits only; Linux needs Shift because Control alone belongs to the shell.
+    /// Whether the user may record this chord on `platform`. Linux records
+    /// letters with Shift because Control alone belongs to the shell.
     pub fn recordable(&self, platform: Platform) -> bool {
-        Self::single(&self.key).is_some()
-            && match platform {
-                Platform::Mac => !self.has_linux_modifiers(),
-                Platform::Linux => self.shift && !self.control,
-            }
+        let Some(key) = Self::single(&self.key) else {
+            return false;
+        };
+        match platform {
+            Platform::Mac => !self.has_linux_modifiers(),
+            Platform::Linux => self.shift && !self.control && key.is_ascii_lowercase(),
+        }
     }
 
     /// The chord as the desktop shows it beside a command.
@@ -293,7 +295,7 @@ macro_rules! builtins {
 
 builtins! {
     "new-shell", "New Shell", "Open another terminal in the current local directory",
-        mac: ["primary+t"], linux: ["primary+shift+t"];
+        mac: ["primary+t", "primary+shift+t"], linux: ["primary+shift+t"];
     "close-pane", "Close Pane", "Close the active terminal",
         mac: ["primary+w"], linux: ["primary+shift+w"];
     "rename-tab", "Rename Tab", "Name the active tab; leave it blank to use the shell title",
@@ -346,6 +348,8 @@ builtins! {
     "reset-text-size", "Reset Text Size", "Restore the configured terminal font size",
         mac: ["primary+0"], linux: ["primary+0"];
     "open-worktree-shell", "Open Worktree Shell", "Choose a Git worktree",
+        mac: [], linux: [];
+    "open-selected-worktree", "Open Selected Worktree", "Use the registered worktree selected in Workshop",
         mac: [], linux: [];
     "open-directory-shell", "Open Directory Shell", "Choose a local folder without requiring Git",
         mac: [], linux: [];
@@ -528,6 +532,7 @@ pub struct Registry {
     builtins: Vec<&'static Builtin>,
     plugins: Vec<Entry>,
     bindings: Bindings,
+    custom: HashMap<Chord, String>,
 }
 
 impl Registry {
@@ -564,19 +569,55 @@ impl Registry {
                     })
             })
             .collect();
-        Self {
+        let mut registry = Self {
             platform,
             builtins: BUILTINS
                 .iter()
                 .filter(|builtin| available.contains(&builtin.id))
                 .collect(),
             plugins,
-            bindings,
-        }
+            bindings: Bindings::new(),
+            custom: HashMap::new(),
+        };
+        registry.set_bindings(bindings);
+        registry
     }
 
     pub fn bindings(&self) -> &Bindings {
         &self.bindings
+    }
+
+    pub fn set_bindings(&mut self, mut bindings: Bindings) {
+        for (old, current) in [
+            ("builtin.next-session", "builtin.next-tab"),
+            ("builtin.previous-session", "builtin.previous-tab"),
+        ] {
+            if let Some(value) = bindings.remove(old) {
+                bindings.entry(current.to_owned()).or_insert(value);
+            }
+        }
+        let reserved = reserved(self.platform);
+        self.custom.clear();
+        for (id, value) in &bindings {
+            if !self.known(id) {
+                continue;
+            }
+            if let Some(chord) = Chord::parse(value).filter(|chord| {
+                chord.recordable(self.platform) && !reserved.iter().any(|(held, _)| held == chord)
+            }) {
+                self.custom.entry(chord).or_insert_with(|| id.clone());
+            }
+        }
+        self.bindings = bindings;
+    }
+
+    /// Valid custom chords and the live command each invokes.
+    pub fn custom_shortcuts(&self) -> impl Iterator<Item = (&Chord, &str)> {
+        self.custom.iter().map(|(chord, id)| (chord, id.as_str()))
+    }
+
+    pub fn custom_command_for(&self, chord: &Chord) -> Option<&str> {
+        self.custom.get(chord).map(String::as_str)
     }
 
     fn title_of(&self, id: &str) -> Option<String> {
@@ -597,21 +638,12 @@ impl Registry {
     }
 
     fn override_for(&self, id: &str) -> Option<Option<Chord>> {
-        let chord = Chord::parse(self.bindings.get(id)?);
-        if self.platform == Platform::Mac && chord.as_ref().is_some_and(Chord::has_linux_modifiers)
-        {
-            return None;
+        let value = self.bindings.get(id)?;
+        if value.is_empty() {
+            return Some(None);
         }
-        Some(chord)
-    }
-
-    /// Chords a user binding holds, for any command this desktop has.
-    fn claimed(&self) -> Vec<Chord> {
-        self.bindings
-            .iter()
-            .filter(|(id, _)| self.known(id))
-            .filter_map(|(_, stored)| Chord::parse(stored))
-            .collect()
+        let chord = Chord::parse(value)?;
+        (self.custom_command_for(&chord) == Some(id)).then_some(Some(chord))
     }
 
     /// The default chords of `id` that still apply: none once the user
@@ -620,14 +652,13 @@ impl Registry {
         if self.override_for(id).is_some() {
             return Vec::new();
         }
-        let claimed = self.claimed();
         self.builtins
             .iter()
             .find(|builtin| builtin.id == id)
             .map(|builtin| builtin.defaults(self.platform))
             .unwrap_or_default()
             .into_iter()
-            .filter(|chord| !claimed.contains(chord))
+            .filter(|chord| !self.custom.contains_key(chord))
             .collect()
     }
 
@@ -644,17 +675,14 @@ impl Registry {
         if self.platform == Platform::Mac && chord.has_linux_modifiers() {
             return None;
         }
-        let bound = self
-            .bindings
-            .iter()
-            .find(|(id, stored)| self.known(id) && Chord::parse(stored).as_ref() == Some(chord))
-            .map(|(id, _)| id.clone());
-        bound.or_else(|| {
-            self.builtins
-                .iter()
-                .find(|builtin| self.active_defaults(builtin.id).contains(chord))
-                .map(|builtin| builtin.id.to_owned())
-        })
+        self.custom_command_for(chord)
+            .map(str::to_owned)
+            .or_else(|| {
+                self.builtins
+                    .iter()
+                    .find(|builtin| self.active_defaults(builtin.id).contains(chord))
+                    .map(|builtin| builtin.id.to_owned())
+            })
     }
 
     /// Palette rows in registry order, with the shortcut each shows.
@@ -686,9 +714,9 @@ impl Registry {
     /// platform keeps is refused; one another command holds is reported in
     /// `replaces`, and that command loses it when the result is saved.
     pub fn assign(&self, id: &str, choice: &Choice) -> Result<Assignment> {
-        let title = self
-            .title_of(id)
-            .ok_or_else(|| Error::new("That command is not available."))?;
+        if !self.known(id) {
+            return Err(Error::new("That command is not available."));
+        }
         let mut bindings = self.bindings.clone();
         let mut replaces = None;
         match choice {
@@ -716,10 +744,20 @@ impl Registry {
                     replaces = self.title_of(&other);
                     bindings.insert(other, String::new());
                 }
-                bindings.insert(id.to_owned(), chord.to_string());
+                // Clear every live alias of the chord so a duplicate legacy
+                // spelling cannot reclaim it after the replacement.
+                let stored = chord.to_string();
+                for (other, value) in &mut bindings {
+                    if other != id
+                        && (value == &stored
+                            || self.known(other) && Chord::parse(value).as_ref() == Some(&chord))
+                    {
+                        value.clear();
+                    }
+                }
+                bindings.insert(id.to_owned(), stored);
             }
         }
-        let _ = title;
         Ok(Assignment { bindings, replaces })
     }
 
@@ -729,7 +767,9 @@ impl Registry {
             Platform::Mac => {
                 "Press Command and a letter or number. You can also hold Shift, Option or Control."
             }
-            Platform::Linux => "Press Ctrl+Shift and a letter or number. You can also hold Alt.",
+            Platform::Linux => {
+                "Press Ctrl+Shift and a letter. You can also hold Alt, Super, Hyper, or Meta."
+            }
         }
     }
 }
@@ -947,7 +987,10 @@ mod tests {
     #[test]
     fn shortcuts_show_defaults_until_the_user_overrides_clears_or_claims_them() {
         let open = registry(Platform::Mac, &[]);
-        assert_eq!(open.shortcuts("builtin.new-shell"), [chord("primary+t")]);
+        assert_eq!(
+            open.shortcuts("builtin.new-shell"),
+            [chord("primary+t"), chord("primary+shift+t")]
+        );
         assert_eq!(open.entries(false)[0].shortcut.as_deref(), Some("⌘T"));
         assert_eq!(
             open.command_for(&chord("primary+equal")).as_deref(),
@@ -965,9 +1008,9 @@ mod tests {
                 ("builtin.find-in-terminal", "⌥⌘F"),
             ],
         );
-        assert!(
-            rebound.active_defaults("builtin.new-shell").is_empty(),
-            "a claimed default steps aside"
+        assert_eq!(
+            rebound.active_defaults("builtin.new-shell"),
+            [chord("primary+shift+t")]
         );
         assert_eq!(
             rebound.command_for(&chord("primary+t")).as_deref(),
@@ -1006,7 +1049,7 @@ mod tests {
         let registry = registry(Platform::Mac, &[("gone.plugin.show", "primary+t")]);
         assert_eq!(
             registry.shortcuts("builtin.new-shell"),
-            [chord("primary+t")]
+            [chord("primary+t"), chord("primary+shift+t")]
         );
         assert_eq!(
             registry.command_for(&chord("primary+t")).as_deref(),
@@ -1030,8 +1073,34 @@ mod tests {
         assert_eq!(linux.command_for(&chord("primary+shift+x")), None);
 
         let mac = registry(Platform::Mac, &bindings);
-        assert_eq!(mac.shortcuts("builtin.new-shell"), [chord("primary+t")]);
+        assert_eq!(
+            mac.shortcuts("builtin.new-shell"),
+            [chord("primary+t"), chord("primary+shift+t")]
+        );
         assert_eq!(mac.command_for(&modified), None);
+    }
+
+    #[test]
+    fn legacy_tab_bindings_drive_the_same_actions_and_reserved_keys_keep_their_owner() {
+        let registry = registry(
+            Platform::Linux,
+            &[
+                ("builtin.next-session", "<Shift><Control>x"),
+                ("builtin.previous-session", ""),
+                ("builtin.new-shell", "<Control><Shift>k"),
+            ],
+        );
+        assert_eq!(
+            registry.custom_command_for(&chord("primary+shift+x")),
+            Some("builtin.next-tab")
+        );
+        assert!(registry.active_defaults("builtin.next-tab").is_empty());
+        assert!(registry.shortcuts("builtin.previous-tab").is_empty());
+        assert_eq!(registry.custom_command_for(&chord("primary+shift+k")), None);
+        assert_eq!(
+            registry.shortcuts("builtin.new-shell"),
+            [chord("primary+shift+t")]
+        );
     }
 
     #[test]

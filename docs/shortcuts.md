@@ -56,3 +56,7 @@ the first shortcuts until you choose **Got it**.
 To change a binding, highlight a command in the palette and use **Set
 Shortcut**. Use **Clear Shortcut** to remove a binding or **Use Default**
 to restore the built-in key.
+
+New bindings use the same stored form on both desktops. For example,
+`primary+shift+n` means **⌘⇧N** on macOS and **Ctrl+Shift+N** on Linux.
+Kajo also reads existing macOS and GTK shortcut spellings.

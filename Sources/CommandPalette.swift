@@ -1,3 +1,4 @@
+import Foundation
 import SwiftUI
 
 struct KajoCommand: Identifiable {
@@ -10,38 +11,17 @@ struct KajoCommand: Identifiable {
     var isBindable: Bool { identity?.contains(".") == true }
 
     static func matching(_ query: String, in commands: [Self]) -> [Self] {
-        let terms = query.split(whereSeparator: \.isWhitespace)
-        guard !terms.isEmpty else { return commands }
-        let phrase = terms.joined(separator: " ")
-        var ranked = Array(repeating: [Self](), count: 5)
-        for command in commands {
-            if command.title.compare(phrase, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame {
-                ranked[0].append(command)
-            } else if command.title.range(of: phrase, options: [.anchored, .caseInsensitive, .diacriticInsensitive]) != nil {
-                ranked[1].append(command)
-            } else if terms.allSatisfy({ command.title.localizedStandardContains($0) }) {
-                ranked[2].append(command)
-            } else if terms.allSatisfy({ (command.title + " " + command.detail).localizedStandardContains($0) }) {
-                ranked[3].append(command)
-            } else if terms.count == 1, phrase.count >= 3, isAbbreviation(phrase, of: command.title) {
-                ranked[4].append(command)
-            }
-        }
-        return ranked.flatMap { $0 }
-    }
-
-    private static func isAbbreviation(_ query: String, of title: String) -> Bool {
+        guard !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return commands }
         func folded(_ text: String) -> String {
             text.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
         }
-        var letters = folded(title).makeIterator()
-        return folded(query).allSatisfy { wanted in
-            while let letter = letters.next() {
-                if letter == wanted { return true }
-            }
-            return false
+        let rows = commands.enumerated().map { index, command in
+            CommandRegistry.SearchRow(index: index, title: folded(command.title), detail: folded(command.detail))
         }
+        let matches = (try? CommandRegistry.rank(rows, query: folded(query))) ?? []
+        return matches.compactMap { commands.indices.contains($0) ? commands[$0] : nil }
     }
+
 }
 
 enum PaletteMode {
