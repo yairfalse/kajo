@@ -45,6 +45,11 @@ GTK 4/VTE, `rust/desktop.rs` and the GTK-only modules it declares with
 `mod`). The goal is to make both desktops thin renderers and test their
 shared decisions in the core.
 
+On macOS, `Workshop.swift` is the app model, `KajoView.swift` the window,
+`KajoApp.swift` the delegate and launch, and `main.swift` only starts it.
+Each `*Probe.swift` file is one `kajo --*-probe` self-test (`Probe.swift`
+lists them); none of them ships behaviour the app itself uses.
+
 ### The core (`rust/`, the `kajo` lib)
 
 - **`core.rs`** — `Request`/`inspect`: the publication kinds (`json`,
@@ -74,7 +79,7 @@ shared decisions in the core.
   (`operation: deck`, every reply carries the tab strip) and the socket
   listener (`operation: transport`: `bind`, `next`, `reply`). The macOS
   listener in `Sources/Transport.swift` delivers requests to
-  `Workshop.acceptPublication` in `Sources/main.swift`. The app uses
+  `Workshop.acceptPublication` in `Sources/Workshop.swift`. The app uses
   the same Rust socket implementation as Linux and the CLI.
 
 Binaries: `kajo` (CLI, `cli.rs`), `kajo-git` (bundled Git plugin,
