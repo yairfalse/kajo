@@ -21,6 +21,14 @@ impl Mode {
             Self::Manage => "Manage Plugins…",
         }
     }
+
+    pub fn detail(self) -> &'static str {
+        match self {
+            Self::Add => "Plugins · Run a local executable as a palette command",
+            Self::Import => "Plugins · Add the commands a manifest file declares",
+            Self::Manage => "Plugins · Review or remove registered plugins",
+        }
+    }
 }
 
 pub async fn open(parent: &gtk::ApplicationWindow, mode: Mode) -> Result<Option<String>> {

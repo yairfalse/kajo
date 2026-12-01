@@ -2,8 +2,9 @@
 
 Open **Terminal Settings** from the command palette. Open terminals preview
 font, size, line spacing, cursor and theme as you change them; **Save** keeps
-the change and **Close** restores the saved look. Scrollback applies when saved. Reducing the scrollback limit can
-discard older lines. Changing the shell does not restart any existing shell.
+them, and **Close** or **Cancel** restores the saved look. Scrollback and shell
+changes apply when saved. Reducing the scrollback limit can discard older
+lines. Changing the shell does not restart any existing shell.
 Use **Choose Font** to select an installed monospace family or restore
 **Automatic**. You can still type a family name.
 Use [the palette's shortcut editor](shortcuts.md) for key bindings.
@@ -36,7 +37,7 @@ The file is optional. To make one by hand, start with:
 | `font_family` | Installed monospace family, or `null` for JetBrains Mono where available, then the platform monospace fallback. |
 | `font_size` | 8–48 points; defaults to 13. Per-pane zoom does not write the file. |
 | `line_spacing` | 1.0–1.5 times the normal cell height; defaults to 1.0. |
-| `theme` | `kajo` (**Kajo Ink**: Paper type on warm Ink, the red cursor block), `light` (**Kajo Paper**: the same identity on Paper), or `dark` (**Neutral Dark**: untinted). Defaults to `kajo`. The title bar, tabs, status line and instrument panes follow the theme, and the window uses the matching light or dark appearance. |
+| `theme` | `kajo` (**Kajo Ink**: Paper type on warm Ink, the red cursor block), `light` (**Kajo Paper**: the same identity on Paper), or `dark` (**Neutral Dark**: untinted). Defaults to `kajo`. The title bar, tabs, status line and instrument panes follow the theme, and the window uses the matching light or dark appearance; window controls stay native. |
 | `cursor` | `system`, `block`, `bar`, or `underline`. The explicit shapes are steady. |
 | `colors` | Optional overrides for the selected preset. See below. |
 | `scrollback_lines` | 0–100,000 lines; defaults to 500 on macOS and 10,000 on Linux. Explicit limits travel with the file. |

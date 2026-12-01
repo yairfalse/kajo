@@ -5,7 +5,11 @@ use kajo::{
     theme::Palette,
     Error,
 };
-use std::{cell::RefCell, path::PathBuf};
+use std::{
+    cell::{Cell, RefCell},
+    path::PathBuf,
+    rc::Rc,
+};
 use vte::prelude::*;
 
 pub fn apply(terminal: &vte::Terminal, preferences: &Preferences) {
@@ -100,7 +104,73 @@ fn font_chooser(family: &gtk::Entry) -> gtk::MenuButton {
     button
 }
 
-pub fn open(window: &gtk::ApplicationWindow, deck: Deck, data: PathBuf) {
+/// The settings form. Appearance fields preview on open panes as they change.
+#[derive(Clone)]
+struct Form {
+    family: gtk::Entry,
+    size: gtk::SpinButton,
+    spacing: gtk::SpinButton,
+    theme: gtk::DropDown,
+    cursor: gtk::DropDown,
+    scrollback: gtk::SpinButton,
+    shell: gtk::Entry,
+    custom: gtk::Label,
+    colors: Rc<RefCell<Option<kajo::preferences::Colors>>>,
+}
+
+impl Form {
+    fn show(&self, preferences: &Preferences) {
+        self.family
+            .set_text(preferences.font_family.as_deref().unwrap_or_default());
+        self.size.set_value(preferences.font_size);
+        self.spacing.set_value(preferences.line_spacing);
+        self.theme.set_selected(match preferences.theme {
+            Theme::Kajo => 0,
+            Theme::Light => 1,
+            Theme::Dark => 2,
+        });
+        self.cursor.set_selected(match preferences.cursor {
+            Cursor::System => 0,
+            Cursor::Block => 1,
+            Cursor::Bar => 2,
+            Cursor::Underline => 3,
+        });
+        self.colors.replace(preferences.colors.clone());
+        self.custom.set_visible(preferences.colors.is_some());
+        self.scrollback
+            .set_value(f64::from(preferences.scrollback_lines));
+        self.shell
+            .set_text(preferences.shell.as_deref().unwrap_or_default());
+    }
+
+    fn draft(&self) -> Preferences {
+        let optional = |entry: &gtk::Entry| {
+            let value = entry.text();
+            (!value.trim().is_empty()).then(|| value.to_string())
+        };
+        Preferences {
+            font_family: optional(&self.family),
+            font_size: self.size.value(),
+            line_spacing: self.spacing.value(),
+            theme: match self.theme.selected() {
+                1 => Theme::Light,
+                2 => Theme::Dark,
+                _ => Theme::Kajo,
+            },
+            cursor: match self.cursor.selected() {
+                1 => Cursor::Block,
+                2 => Cursor::Bar,
+                3 => Cursor::Underline,
+                _ => Cursor::System,
+            },
+            colors: self.colors.borrow().clone(),
+            scrollback_lines: self.scrollback.value_as_int() as u32,
+            shell: optional(&self.shell),
+        }
+    }
+}
+
+pub fn open(window: &gtk::ApplicationWindow, deck: Deck, data: PathBuf) -> gtk::Dialog {
     let dialog = gtk::Dialog::builder()
         .transient_for(window)
         .destroy_with_parent(true)
@@ -131,7 +201,7 @@ pub fn open(window: &gtk::ApplicationWindow, deck: Deck, data: PathBuf) {
     size.set_digits(2);
     let spacing = gtk::SpinButton::with_range(1.0, 1.5, 0.05);
     spacing.set_digits(2);
-    let theme = gtk::DropDown::from_strings(&["Kajo", "Light", "Dark"]);
+    let theme = gtk::DropDown::from_strings(&["Kajo Ink", "Kajo Paper", "Neutral Dark"]);
     let cursor = gtk::DropDown::from_strings(&["System", "Block", "Bar", "Underline"]);
     let scrollback = gtk::SpinButton::with_range(0.0, 100_000.0, 500.0);
     let shell = gtk::Entry::builder()
@@ -155,7 +225,9 @@ pub fn open(window: &gtk::ApplicationWindow, deck: Deck, data: PathBuf) {
     custom.set_xalign(0.0);
     body.append(&custom);
     let hint = gtk::Label::new(Some(
-        "Appearance applies to open panes. The shell executable applies only to new terminals.",
+        "Open panes preview appearance as you change it; Cancel restores the saved look. \
+         Reducing scrollback can discard older lines; the shell executable applies only \
+         to new terminals.",
     ));
     hint.set_xalign(0.0);
     hint.set_wrap(true);
@@ -166,60 +238,62 @@ pub fn open(window: &gtk::ApplicationWindow, deck: Deck, data: PathBuf) {
     status.set_wrap(true);
     status.set_selectable(true);
     body.append(&status);
+    let form = Form {
+        family,
+        size,
+        spacing,
+        theme,
+        cursor,
+        scrollback,
+        shell,
+        custom,
+        colors: Rc::default(),
+    };
+    // What is on disk; Cancel and Esc put it back after a preview.
+    let saved = Rc::new(RefCell::new(deck.preferences()));
+    let quiet = Rc::new(Cell::new(true));
+    let preview = {
+        let (form, saved, quiet, deck) = (form.clone(), saved.clone(), quiet.clone(), deck.clone());
+        move || {
+            if quiet.get() {
+                return;
+            }
+            // Scrollback and the shell wait for Save: shrinking scrollback
+            // discards lines, and the shell applies only to new terminals.
+            let saved = saved.borrow();
+            deck.set_preferences(Preferences {
+                scrollback_lines: saved.scrollback_lines,
+                shell: saved.shell.clone(),
+                ..form.draft()
+            });
+        }
+    };
+    let preview = Rc::new(preview);
+    form.family.connect_changed({
+        let preview = preview.clone();
+        move |_| preview()
+    });
+    for spin in [&form.size, &form.spacing] {
+        let preview = preview.clone();
+        spin.connect_value_changed(move |_| preview());
+    }
+    for choice in [&form.theme, &form.cursor] {
+        let preview = preview.clone();
+        choice.connect_selected_notify(move |_| preview());
+    }
+    form.show(&saved.borrow());
+    quiet.set(false);
+    let handle = dialog.clone();
     glib::spawn_future_local(async move {
-        let colors = RefCell::new(None);
-        let show = |preferences: &Preferences| {
-            family.set_text(preferences.font_family.as_deref().unwrap_or_default());
-            size.set_value(preferences.font_size);
-            spacing.set_value(preferences.line_spacing);
-            theme.set_selected(match preferences.theme {
-                Theme::Kajo => 0,
-                Theme::Light => 1,
-                Theme::Dark => 2,
-            });
-            cursor.set_selected(match preferences.cursor {
-                Cursor::System => 0,
-                Cursor::Block => 1,
-                Cursor::Bar => 2,
-                Cursor::Underline => 3,
-            });
-            colors.replace(preferences.colors.clone());
-            custom.set_visible(preferences.colors.is_some());
-            scrollback.set_value(f64::from(preferences.scrollback_lines));
-            shell.set_text(preferences.shell.as_deref().unwrap_or_default());
-        };
-        show(&deck.preferences());
         loop {
             let response = dialog.run_future().await;
             let path = data.clone();
             let error = match response {
                 gtk::ResponseType::Accept => {
-                    let optional = |entry: &gtk::Entry| {
-                        let value = entry.text();
-                        (!value.trim().is_empty()).then(|| value.to_string())
-                    };
-                    size.update();
-                    spacing.update();
-                    scrollback.update();
-                    let preferences = Preferences {
-                        font_family: optional(&family),
-                        font_size: size.value(),
-                        line_spacing: spacing.value(),
-                        theme: match theme.selected() {
-                            1 => Theme::Light,
-                            2 => Theme::Dark,
-                            _ => Theme::Kajo,
-                        },
-                        cursor: match cursor.selected() {
-                            1 => Cursor::Block,
-                            2 => Cursor::Bar,
-                            3 => Cursor::Underline,
-                            _ => Cursor::System,
-                        },
-                        colors: colors.borrow().clone(),
-                        scrollback_lines: scrollback.value_as_int() as u32,
-                        shell: optional(&shell),
-                    };
+                    form.size.update();
+                    form.spacing.update();
+                    form.scrollback.update();
+                    let preferences = form.draft();
                     match gio::spawn_blocking(move || {
                         preferences.save(&path)?;
                         Ok::<_, Error>(preferences)
@@ -227,6 +301,7 @@ pub fn open(window: &gtk::ApplicationWindow, deck: Deck, data: PathBuf) {
                     .await
                     {
                         Ok(Ok(preferences)) => {
+                            saved.replace(preferences.clone());
                             deck.set_preferences(preferences);
                             break;
                         }
@@ -247,7 +322,10 @@ pub fn open(window: &gtk::ApplicationWindow, deck: Deck, data: PathBuf) {
                 gtk::ResponseType::Other(2) => {
                     match gio::spawn_blocking(move || Preferences::load(&path)).await {
                         Ok(Ok(preferences)) => {
-                            show(&preferences);
+                            quiet.set(true);
+                            form.show(&preferences);
+                            quiet.set(false);
+                            saved.replace(preferences.clone());
                             deck.set_preferences(preferences);
                             "Reloaded terminal settings.".into()
                         }
@@ -256,16 +334,21 @@ pub fn open(window: &gtk::ApplicationWindow, deck: Deck, data: PathBuf) {
                     }
                 }
                 gtk::ResponseType::Other(3) => {
-                    show(&Preferences::default());
-                    "Defaults ready. Choose Save to apply them.".into()
+                    form.show(&Preferences::default());
+                    "Open panes show the defaults. Choose Save to keep them.".into()
                 }
-                _ => break,
+                _ => {
+                    // Cancel, Esc or closing the window: put the saved look back.
+                    deck.set_preferences(saved.borrow().clone());
+                    break;
+                }
             };
             status.set_text(&error.replace('\0', "�"));
         }
         dialog.close();
         deck.focus();
     });
+    handle
 }
 
 #[cfg(test)]
@@ -299,6 +382,95 @@ mod tests {
                 .activate_action("font.choose", Some(&"".to_variant()))
                 .unwrap();
             assert!(draft.text().is_empty());
+        });
+    }
+
+    fn find<T: IsA<gtk::Widget>>(root: &gtk::Widget, found: &mut Vec<T>) {
+        if let Some(widget) = root.downcast_ref::<T>() {
+            found.push(widget.clone());
+        }
+        let mut child = root.first_child();
+        while let Some(widget) = child {
+            find(&widget, found);
+            child = widget.next_sibling();
+        }
+    }
+
+    #[test]
+    fn settings_preview_on_open_panes_and_cancel_restores_the_saved_look() {
+        gtk::test_synced(|| {
+            let data = std::env::temp_dir().join(format!("kajo-settings-{}", std::process::id()));
+            std::fs::create_dir_all(&data).unwrap();
+            let deck = Deck::new(&gtk::Label::new(None), Preferences::default());
+            let window = gtk::ApplicationWindow::builder()
+                .child(&deck.widget)
+                .build();
+            window.present();
+            let applied = Rc::new(RefCell::new(Vec::new()));
+            deck.on_preferences_applied({
+                let applied = applied.clone();
+                move |preferences: &Preferences| applied.borrow_mut().push(preferences.clone())
+            });
+            let dialog = open(&window, deck.clone(), data.clone());
+            let context = glib::MainContext::default();
+            let settle = |done: &dyn Fn() -> bool, what: &str| {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                while !done() {
+                    assert!(std::time::Instant::now() < deadline, "{what}");
+                    context.iteration(false);
+                }
+            };
+            settle(&|| dialog.is_visible(), "the dialog did not open");
+            let mut choices: Vec<gtk::DropDown> = Vec::new();
+            find(dialog.upcast_ref(), &mut choices);
+            let theme = choices
+                .iter()
+                .find(|choice| {
+                    choice.model().is_some_and(|model| {
+                        model.n_items() == 3
+                            && model
+                                .item(0)
+                                .and_downcast::<gtk::StringObject>()
+                                .is_some_and(|label| label.string() == "Kajo Ink")
+                    })
+                })
+                .expect("the theme menu names Kajo Ink, Kajo Paper and Neutral Dark");
+            let labels: Vec<_> = (0..3)
+                .filter_map(|index| theme.model()?.item(index))
+                .filter_map(|item| item.downcast::<gtk::StringObject>().ok())
+                .map(|label| label.string().to_string())
+                .collect();
+            assert_eq!(labels, ["Kajo Ink", "Kajo Paper", "Neutral Dark"]);
+            assert!(
+                applied.borrow().is_empty(),
+                "opening the form changed nothing"
+            );
+
+            theme.set_selected(1);
+            assert_eq!(
+                deck.preferences().theme,
+                Theme::Light,
+                "the pane previews Paper"
+            );
+            assert_eq!(applied.borrow().last().map(|p| p.theme), Some(Theme::Light));
+            let mut sizes: Vec<gtk::SpinButton> = Vec::new();
+            find(dialog.upcast_ref(), &mut sizes);
+            sizes[0].set_value(17.0);
+            assert_eq!(deck.preferences().font_size, 17.0, "size previews too");
+
+            dialog.response(gtk::ResponseType::Cancel);
+            settle(&|| !dialog.is_visible(), "Cancel did not close the dialog");
+            assert_eq!(
+                deck.preferences(),
+                Preferences::default(),
+                "Cancel restores"
+            );
+            assert!(
+                !data.join(FILE).exists(),
+                "previewing never writes the settings file"
+            );
+            window.close();
+            std::fs::remove_dir_all(&data).unwrap();
         });
     }
 

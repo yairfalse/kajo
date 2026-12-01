@@ -5,6 +5,8 @@ fn main() {
 }
 
 #[cfg(target_os = "linux")]
+mod chrome;
+#[cfg(target_os = "linux")]
 mod palette;
 #[cfg(target_os = "linux")]
 mod plugin_setup;
@@ -23,6 +25,7 @@ mod workspace_navigation;
 
 #[cfg(target_os = "linux")]
 mod linux {
+    use super::chrome;
     use super::palette;
     use super::plugin_setup;
     use super::plugin_ui;
@@ -36,6 +39,7 @@ mod linux {
     use kajo::context;
     use kajo::plugin::{self, Bindings, Manifest, PluginCommand};
     use kajo::preferences::Preferences;
+    use kajo::repositories::{self, Repository, Source as RepositorySource};
     use kajo::workbench::{preview_file, work_sessions, ToolView, WorkSessions};
     use kajo::{
         agent_context, inspect, resolve_worktree, transport::Server, worktree_changes,
@@ -45,7 +49,10 @@ mod linux {
     use std::{
         cell::{Cell, RefCell},
         io::{Read, Write},
-        os::{fd::AsRawFd, unix::net::UnixStream},
+        os::{
+            fd::AsRawFd,
+            unix::{fs::OpenOptionsExt, net::UnixStream},
+        },
         path::{Path, PathBuf},
         rc::Rc,
         sync::{mpsc, Arc},
@@ -148,41 +155,199 @@ mod linux {
         text.replace('\0', "�")
     }
 
-    fn style_window(window: &gtk::ApplicationWindow) {
-        let css = gtk::CssProvider::new();
-        css.load_from_data(
-            "
-            .kajo-window, .kajo-window .kajo-header, .kajo-window .kajo-tabs > header {
-                background: #282c34;
-                color: #ffffff;
-                box-shadow: none;
-            }
-            .kajo-window .kajo-header { border: none; }
-            .kajo-window .kajo-header button, .kajo-window .kajo-tabs > header button {
-                color: #b8bfcc;
-            }
-            .kajo-window .kajo-header button:hover, .kajo-window .kajo-tabs > header button:hover {
-                background: #323845;
-                color: #ffffff;
-            }
-            .kajo-window .kajo-tabs > header tab { color: #b8bfcc; }
-            .kajo-window .kajo-tabs > header tab:checked {
-                background: #323845;
-                color: #ffffff;
-                border-radius: 6px;
-            }
-            .kajo-window .kajo-screen { padding: 4px 8px; }
-            .kajo-window .kajo-status { background: #323845; color: #ffffff; padding: 4px 8px; }
-            .kajo-window .kajo-find { background: #323845; color: #ffffff; border-radius: 8px; padding: 5px; }
-            .kajo-window .kajo-find entry, .kajo-window .kajo-find button { color: #ffffff; background: #282c34; }
-            ",
-        );
-        gtk::style_context_add_provider_for_display(
-            &gtk::prelude::WidgetExt::display(window),
-            &css,
-            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
-        );
+    /// Install the theme-derived chrome for this window's display.
+    fn style_window(
+        window: &gtk::ApplicationWindow,
+        preferences: &Preferences,
+    ) -> Rc<chrome::Look> {
+        let look = chrome::Look::install(&gtk::prelude::WidgetExt::display(window));
+        look.apply(preferences);
         window.add_css_class("kajo-window");
+        Rc::new(look)
+    }
+
+    /// When a tab is split, a 2px focus bar marks the active pane. The bar is
+    /// an overlay, so it never changes a terminal's grid.
+    fn mark_active_pane(surface: &gtk::Overlay, deck: &Deck) -> Rc<dyn Fn()> {
+        let bar = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        bar.add_css_class("kajo-pane-focus");
+        bar.set_can_target(false);
+        bar.set_visible(false);
+        surface.add_overlay(&bar);
+        let split_active = {
+            let deck = deck.clone();
+            move || {
+                let terminal = deck.active()?;
+                let page = terminal.parent().and_downcast::<gtk::Paned>()?;
+                (page.start_child().is_some() && page.end_child().is_some()).then_some(terminal)
+            }
+        };
+        surface.connect_get_child_position({
+            let (bar, split_active) = (bar.downgrade(), split_active.clone());
+            move |overlay, child| {
+                if bar
+                    .upgrade()
+                    .as_ref()
+                    .map(|bar| bar.upcast_ref::<gtk::Widget>())
+                    != Some(child)
+                {
+                    return None;
+                }
+                let bounds = split_active()?.compute_bounds(overlay)?;
+                Some(gtk::gdk::Rectangle::new(
+                    bounds.x().round() as i32,
+                    bounds.y().round() as i32,
+                    bounds.width().round() as i32,
+                    2,
+                ))
+            }
+        });
+        let refresh: Rc<dyn Fn()> = Rc::new({
+            let (bar, overlay) = (bar.downgrade(), surface.downgrade());
+            move || {
+                if let (Some(bar), Some(overlay)) = (bar.upgrade(), overlay.upgrade()) {
+                    bar.set_visible(split_active().is_some());
+                    overlay.queue_allocate();
+                }
+            }
+        });
+        deck.widget.connect_page_added({
+            let refresh = refresh.clone();
+            move |_, page, _| {
+                if let Some(page) = page.downcast_ref::<gtk::Paned>() {
+                    for property in ["end-child", "position", "orientation"] {
+                        let refresh = refresh.clone();
+                        page.connect_notify_local(Some(property), move |_, _| refresh());
+                    }
+                }
+            }
+        });
+        for signal in ["page-removed", "switch-page"] {
+            let refresh = refresh.clone();
+            deck.widget.connect_local(signal, true, move |_| {
+                let refresh = refresh.clone();
+                glib::idle_add_local_once(move || refresh());
+                None
+            });
+        }
+        refresh
+    }
+
+    /// Created in Kajo's data directory when the keyboard hints are dismissed.
+    pub(super) const INTRO_MARKER: &str = "intro-dismissed";
+
+    /// Whether to show the one-line keyboard hints: only for a resolved data
+    /// directory, never for an isolated profile (KAJO_DATA_DIR, which tests
+    /// and probes use), and never again after "Got it".
+    pub(super) fn intro_wanted(data: Option<&Path>, isolated: bool) -> bool {
+        !isolated
+            && data.is_some_and(|data| std::fs::symlink_metadata(data.join(INTRO_MARKER)).is_err())
+    }
+
+    /// A line of keyboard hints under the shell. A status message takes its
+    /// place while one is shown; "Got it" hides it for good.
+    pub(super) fn intro_line(
+        data: &Path,
+        wanted: bool,
+        status: &gtk::Label,
+        focus: impl Fn() + 'static,
+    ) -> gtk::Box {
+        let line = gtk::Box::new(gtk::Orientation::Horizontal, 14);
+        line.add_css_class("kajo-intro");
+        line.update_property(&[gtk::accessible::Property::Label("Keyboard hints")]);
+        for (keys, label) in [
+            ("Ctrl+Shift+K", "commands"),
+            ("Ctrl+Shift+T", "new tab"),
+            ("Ctrl+Shift+D", "split"),
+            ("Ctrl+Shift+F", "find"),
+        ] {
+            let pair = gtk::Box::new(gtk::Orientation::Horizontal, 5);
+            let key = gtk::Label::new(Some(keys));
+            key.add_css_class("kajo-key");
+            pair.append(&key);
+            pair.append(&gtk::Label::new(Some(label)));
+            line.append(&pair);
+        }
+        let settings = gtk::Label::new(Some("settings in the palette"));
+        settings.set_hexpand(true);
+        settings.set_xalign(0.0);
+        line.append(&settings);
+        let got_it = gtk::Button::with_label("Got it");
+        got_it.set_focus_on_click(false);
+        got_it.set_tooltip_text(Some(
+            "Hide these hints. The command palette lists everything.",
+        ));
+        line.append(&got_it);
+        let wanted = Rc::new(Cell::new(wanted));
+        let update = {
+            let (line, wanted) = (line.downgrade(), wanted.clone());
+            move |status: &gtk::Label| {
+                if let Some(line) = line.upgrade() {
+                    line.set_visible(wanted.get() && status.label().is_empty());
+                }
+            }
+        };
+        update(status);
+        status.connect_label_notify(update.clone());
+        got_it.connect_clicked({
+            let (data, status) = (data.to_owned(), status.downgrade());
+            move |_| {
+                wanted.set(false);
+                let remembered = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .mode(0o600)
+                    .custom_flags(libc::O_NOFOLLOW)
+                    .open(data.join(INTRO_MARKER));
+                if let Some(status) = status.upgrade() {
+                    if let Err(error) = remembered {
+                        status.set_text(&safe(&format!(
+                            "The hints are hidden for now; Kajo could not remember that: {error}"
+                        )));
+                    }
+                    update(&status);
+                }
+                focus();
+            }
+        });
+        line
+    }
+
+    /// A title bar action that shows the focus bar while its instrument is open.
+    #[derive(Clone)]
+    struct Instrument {
+        button: glib::WeakRef<gtk::Button>,
+        open: Rc<Cell<u32>>,
+    }
+
+    impl Instrument {
+        fn new(button: &gtk::Button) -> Self {
+            Self {
+                button: button.downgrade(),
+                open: Rc::default(),
+            }
+        }
+
+        fn track(&self, window: &gtk::Window) {
+            self.open.set(self.open.get() + 1);
+            self.show();
+            let instrument = self.clone();
+            window.connect_destroy(move |_| {
+                instrument.open.set(instrument.open.get().saturating_sub(1));
+                instrument.show();
+            });
+        }
+
+        fn show(&self) {
+            if let Some(button) = self.button.upgrade() {
+                if self.open.get() > 0 {
+                    button.add_css_class("kajo-active");
+                } else {
+                    button.remove_css_class("kajo-active");
+                }
+            }
+        }
     }
 
     fn button(label: &str, row: &gtk::Box) -> gtk::Button {
@@ -191,7 +356,7 @@ mod linux {
         button
     }
 
-    async fn choose_path(window: &gtk::ApplicationWindow, folder: bool) -> Option<PathBuf> {
+    async fn choose_path(window: &impl IsA<gtk::Window>, folder: bool) -> Option<PathBuf> {
         let (title, action) = if folder {
             (
                 "Choose a Local Folder",
@@ -432,12 +597,8 @@ mod linux {
             .default_height(580)
             .build();
         window.set_icon_name(Some(APP_ID));
-        style_window(&window);
         let layout = gtk::Box::new(gtk::Orientation::Vertical, 8);
-        layout.set_margin_top(12);
-        layout.set_margin_bottom(12);
-        layout.set_margin_start(12);
-        layout.set_margin_end(12);
+        layout.add_css_class("kajo-instrument");
 
         let projects = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         let project = gtk::ComboBoxText::new();
@@ -498,6 +659,7 @@ mod linux {
                 status.set_text(&safe(&format!("Terminal settings: {error}")));
                 Preferences::default()
             });
+        let look = style_window(&window, &preferences);
         let (
             deck,
             panel,
@@ -508,8 +670,11 @@ mod linux {
             controls,
             find_bar,
             return_button,
+            pane_bar,
+            palette,
         ) = {
             let heading = gtk::Label::new(None);
+            heading.add_css_class("kajo-heading");
             heading.set_ellipsize(gtk::pango::EllipsizeMode::End);
             heading.set_max_width_chars(52);
             heading.connect_label_notify({
@@ -527,6 +692,7 @@ mod linux {
                 }
             });
             let deck = Deck::new(&heading, preferences);
+            deck.on_preferences_applied(move |preferences| look.apply(preferences));
             let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
             let inspect_here = gtk::Button::with_label("Inspect Here");
             let agent = gtk::Button::with_label("Start Agent");
@@ -536,6 +702,7 @@ mod linux {
             let surface = gtk::Overlay::new();
             surface.set_child(Some(&deck.widget));
             let find_bar = FindBar::install(&surface, &deck.widget);
+            let pane_bar = mark_active_pane(&surface, &deck);
             panel.set_start_child(Some(&surface));
             panel.set_end_child(Some(&layout));
             panel.set_resize_start_child(true);
@@ -547,29 +714,71 @@ mod linux {
             let header = gtk::HeaderBar::new();
             header.add_css_class("kajo-header");
             header.set_title_widget(Some(&heading));
-            let commands_button = gtk::Button::from_icon_name("system-run-symbolic");
-            commands_button.add_css_class("flat");
-            commands_button.set_tooltip_text(Some("Commands (Ctrl+Shift+K)"));
+            // Without a tab strip, a hairline separates the title bar from the shell.
+            let ruled = {
+                let header = header.downgrade();
+                move |heading: &gtk::Label| {
+                    if let Some(header) = header.upgrade() {
+                        if heading.is_visible() {
+                            header.add_css_class("kajo-ruled");
+                        } else {
+                            header.remove_css_class("kajo-ruled");
+                        }
+                    }
+                }
+            };
+            ruled(&heading);
+            heading.connect_visible_notify(ruled);
+            // Title bar actions, spaced and labelled; the active instrument's
+            // button carries the focus bar.
+            let action = |label: &str, tooltip: &str| {
+                let button = gtk::Button::with_label(label);
+                button.add_css_class("kajo-action");
+                button.set_focus_on_click(false);
+                button.set_tooltip_text(Some(tooltip));
+                header.pack_start(&button);
+                button
+            };
+            let plugins = action("Plugins", "Loading plugins…");
+            plugins.set_sensitive(false);
+            let return_button = action(
+                "Return",
+                "What changed in this workspace since you last looked",
+            );
+            let graph = action("Git Graph", "Loading plugins…");
+            graph.set_sensitive(false);
+            let commands_button = gtk::Button::new();
+            let commands = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            commands.append(&gtk::Label::new(Some("Commands")));
+            let keycap = gtk::Label::new(Some("Ctrl+Shift+K"));
+            keycap.add_css_class("kajo-keycap");
+            keycap.set_valign(gtk::Align::Center);
+            commands.append(&keycap);
+            commands_button.set_child(Some(&commands));
+            commands_button.add_css_class("kajo-action");
+            commands_button.set_focus_on_click(false);
+            commands_button.set_tooltip_text(Some("Open the command palette (Ctrl+Shift+K)"));
             commands_button.update_property(&[gtk::accessible::Property::Label("Commands")]);
             header.pack_end(&commands_button);
-            let plugins = gtk::Button::with_label("Plugins");
-            plugins.add_css_class("flat");
-            plugins.set_sensitive(false);
-            plugins.set_tooltip_text(Some("Loading plugins…"));
-            header.pack_start(&plugins);
-            let graph = gtk::Button::with_label("Git Graph");
-            graph.add_css_class("flat");
-            graph.set_sensitive(false);
-            graph.set_tooltip_text(Some("Loading plugins…"));
-            header.pack_start(&graph);
-            let return_button = gtk::Button::with_label("Return");
-            return_button.add_css_class("flat");
-            return_button
-                .set_tooltip_text(Some("Review context for this pane’s starting workspace"));
-            header.pack_start(&return_button);
             window.set_titlebar(Some(&header));
+            let isolated = std::env::var_os("KAJO_DATA_DIR").is_some();
+            root.append(&intro_line(
+                &data,
+                intro_wanted(Some(&data), isolated),
+                &status,
+                {
+                    let deck = deck.clone();
+                    move || deck.focus()
+                },
+            ));
             root.append(&status);
-            window.set_child(Some(&root));
+            let shell = gtk::Overlay::new();
+            shell.set_child(Some(&root));
+            window.set_child(Some(&shell));
+            let palette = palette::Palette::install(&shell, {
+                let deck = deck.clone();
+                move || deck.focus()
+            });
             (
                 deck,
                 layout.clone(),
@@ -580,6 +789,8 @@ mod linux {
                 [commands_button, plugins, graph],
                 find_bar,
                 return_button,
+                pane_bar,
+                palette,
             )
         };
         deck.on_pane_focus({
@@ -588,6 +799,7 @@ mod linux {
                 if let Some(bar) = bar.upgrade() {
                     bar.pane_focused(terminal);
                 }
+                pane_bar();
             }
         });
         let navigation = Navigator::new(&window, &deck, &status, &data);
@@ -809,6 +1021,7 @@ mod linux {
         window.add_action(&new_shell);
         app.set_accels_for_action("win.open-terminal", &["<Control><Shift>t"]);
 
+        let return_instrument = Instrument::new(&return_button);
         return_button.connect_clicked({
             let (window, deck, data) = (window.downgrade(), deck.clone(), data.clone());
             let (panel, inspector, status) = (panel.clone(), inspector.clone(), status.clone());
@@ -893,6 +1106,8 @@ mod linux {
                         }
                     },
                 );
+                return_window.add_css_class("kajo-instrument");
+                return_instrument.track(&return_window);
                 opened.replace(Some((workspace, return_window.downgrade())));
             }
         });
@@ -1645,7 +1860,18 @@ mod linux {
                 move || action.activate(None),
             ));
         }
-        wire_plugins(app, &window, &controls, &repo, &deck, &status, entries);
+        let host = PluginHost {
+            window: window.downgrade(),
+            repo: repo.clone(),
+            deck: deck.clone(),
+            status: status.clone(),
+            plugins: Instrument::new(&controls[1]),
+            graph: Instrument::new(&controls[2]),
+            palette: palette.clone(),
+            data: data.clone(),
+            history: Rc::default(),
+        };
+        wire_plugins(&window, &controls, &host, entries);
         window.connect_close_request({
             let deck = deck.clone();
             let confirm = Rc::new(std::cell::Cell::new(None));
@@ -1775,14 +2001,54 @@ mod linux {
     }
 
     fn wire_plugins(
-        app: &gtk::Application,
         window: &gtk::ApplicationWindow,
         controls: &[gtk::Button; 3],
-        repo: &gtk::ComboBoxText,
-        deck: &Deck,
-        status: &gtk::Label,
-        builtins: Vec<palette::Entry>,
+        host: &PluginHost,
+        mut builtins: Vec<palette::Entry>,
     ) {
+        let (deck, status, palette) = (&host.deck, &host.status, &host.palette);
+        builtins.push(palette::Entry::new(
+            "Git Graph",
+            "History of this shell’s repository, or pick one you work in",
+            {
+                let graph = controls[2].downgrade();
+                move || {
+                    if let Some(graph) = graph.upgrade() {
+                        graph.emit_clicked();
+                    }
+                }
+            },
+        ));
+        builtins.push(palette::Entry::new(
+            "Git Graph for Another Repository",
+            "Choose from repositories in your shells, workspaces and Workshop",
+            {
+                let host = host.clone();
+                move || {
+                    let Some(window) = host.window.upgrade() else {
+                        return;
+                    };
+                    let Some((provider, command)) = host.history.borrow().clone() else {
+                        host.status
+                            .set_text("Git Graph requires the bundled Git plugin.");
+                        return;
+                    };
+                    let opener = host.clone();
+                    choose_repository(
+                        &host.palette,
+                        window.upcast_ref(),
+                        &host,
+                        Rc::new(move |root| {
+                            open_plugin_at(&opener, provider.clone(), command.clone(), Some(root))
+                        }),
+                    );
+                }
+            },
+        ));
+        let Some(app) = window.application() else {
+            return;
+        };
+        let app = &app;
         let defaults: Rc<Vec<_>> = Rc::new(
             [
                 ("builtin.agent-sessions", "win.agent-sessions"),
@@ -1844,23 +2110,17 @@ mod linux {
         window.add_controller(keys);
         let refresh = {
             let (plugins_button, graph_button) = (controls[1].clone(), controls[2].clone());
-            let (app, window, repo, deck, status) = (
+            let (app, window, status, host) = (
                 app.downgrade(),
                 window.downgrade(),
-                repo.clone(),
-                deck.clone(),
                 status.clone(),
+                host.clone(),
             );
             let (entries, bindings, defaults) =
                 (entries.clone(), bindings.clone(), defaults.clone());
             move |after: Box<dyn FnOnce()>| {
-                let (app, window, repo, deck, status) = (
-                    app.clone(),
-                    window.clone(),
-                    repo.clone(),
-                    deck.clone(),
-                    status.clone(),
-                );
+                let (app, window, status, host) =
+                    (app.clone(), window.clone(), status.clone(), host.clone());
                 let (plugins_button, graph_button) = (plugins_button.clone(), graph_button.clone());
                 let (entries, bindings, defaults) =
                     (entries.clone(), bindings.clone(), defaults.clone());
@@ -1873,11 +2133,12 @@ mod linux {
                         )
                     })
                     .await;
-                    let (Some(app), Some(window)) = (app.upgrade(), window.upgrade()) else {
+                    let (Some(app), Some(_)) = (app.upgrade(), window.upgrade()) else {
                         return;
                     };
                     let Ok((providers, saved)) = result else {
                         status.set_text("Could not load plugins.");
+                        after();
                         return;
                     };
                     entries
@@ -1885,9 +2146,21 @@ mod linux {
                         .retain(|item| item.id.starts_with("builtin."));
                     plugins_button.set_sensitive(true);
                     graph_button.set_sensitive(false);
+                    host.history.replace(None);
                     match providers {
                         Ok(providers) => {
                             for provider in providers {
+                                if provider.id == "kajo.git" {
+                                    host.history.replace(
+                                        provider
+                                            .commands
+                                            .iter()
+                                            .find(|command| {
+                                                command.id == "history" && !command.hidden
+                                            })
+                                            .map(|command| (provider.clone(), command.clone())),
+                                    );
+                                }
                                 for command in
                                     provider.commands.iter().filter(|command| !command.hidden)
                                 {
@@ -1903,34 +2176,20 @@ mod linux {
                                             ""
                                         }
                                     );
-                                    let (provider, command, window, repo, deck, status) = (
-                                        provider.clone(),
-                                        command.clone(),
-                                        window.downgrade(),
-                                        repo.clone(),
-                                        deck.clone(),
-                                        status.clone(),
-                                    );
+                                    let (provider, command, host) =
+                                        (provider.clone(), command.clone(), host.clone());
                                     entries.borrow_mut().push(
                                         palette::Entry::new(&title, &detail, move || {
-                                            if let Some(window) = window.upgrade() {
-                                                open_plugin(
-                                                    window,
-                                                    provider.clone(),
-                                                    command.clone(),
-                                                    repo.clone(),
-                                                    deck.clone(),
-                                                    status.clone(),
-                                                );
-                                            }
+                                            open_plugin(&host, provider.clone(), command.clone())
                                         })
                                         .plugin(&id, &key),
                                     );
                                 }
                             }
                             plugins_button.set_tooltip_text(Some("Browse and run plugin commands"));
-                            graph_button
-                                .set_tooltip_text(Some("Show commit history and branch lanes"));
+                            graph_button.set_tooltip_text(Some(
+                                "History of the repository this shell is in, or one you work in",
+                            ));
                             graph_button.set_sensitive(
                                 entries
                                     .borrow()
@@ -1960,21 +2219,19 @@ mod linux {
             }
         };
         refresh(Box::new(|| {}));
-        let open_palette = {
-            let (app, window, deck, status) = (
+        // The palette lists builtins and plugin commands with their current keys.
+        let commands = {
+            let (app, entries, bindings, defaults) = (
                 app.downgrade(),
-                window.downgrade(),
-                deck.clone(),
-                status.clone(),
+                entries.clone(),
+                bindings.clone(),
+                defaults.clone(),
             );
-            let (entries, bindings, defaults) =
-                (entries.clone(), bindings.clone(), defaults.clone());
-            let plugin_button = controls[1].downgrade();
-            move |plugins_only: bool| {
-                let (Some(window), Some(app)) = (window.upgrade(), app.upgrade()) else {
-                    return;
+            move |plugins_only: bool| -> Vec<palette::Entry> {
+                let Some(app) = app.upgrade() else {
+                    return Vec::new();
                 };
-                let commands: Vec<_> = entries
+                entries
                     .borrow()
                     .iter()
                     .filter(|item| !plugins_only || !item.id.starts_with("builtin."))
@@ -1999,165 +2256,183 @@ mod linux {
                         });
                         item
                     })
-                    .collect();
-                let (entries, bindings, defaults, deck, status, parent) = (
+                    .collect()
+            }
+        };
+        let set_shortcut: Rc<dyn Fn(palette::Entry)> = Rc::new({
+            let (app, window, deck, status) = (
+                app.downgrade(),
+                window.downgrade(),
+                deck.clone(),
+                status.clone(),
+            );
+            let (entries, bindings, defaults) =
+                (entries.clone(), bindings.clone(), defaults.clone());
+            move |command: palette::Entry| {
+                let (Some(app), Some(parent)) = (app.upgrade(), window.upgrade()) else {
+                    return;
+                };
+                let (entries, bindings, defaults, deck, status) = (
                     entries.clone(),
                     bindings.clone(),
                     defaults.clone(),
                     deck.clone(),
                     status.clone(),
-                    window.clone(),
                 );
-                let cancel = deck.clone();
-                let origin =
-                    gtk::prelude::GtkWindowExt::focus(&window).map(|widget| widget.downgrade());
-                let (setup_window, setup_status, setup_deck, setup_button) = (
-                    window.clone(),
-                    status.clone(),
-                    deck.clone(),
-                    plugin_button.clone(),
-                );
-                palette::open(
-                    &window,
-                    commands,
-                    plugins_only,
-                    move |command| {
-                        let (app, entries, bindings, defaults, deck, status, parent) = (
-                            app.clone(),
-                            entries.clone(),
-                            bindings.clone(),
-                            defaults.clone(),
-                            deck.clone(),
-                            status.clone(),
-                            parent.clone(),
-                        );
-                        glib::spawn_future_local(async move {
-                            if let Some(choice) = palette::record(&parent, &command.title).await {
-                                let current = bindings.borrow().clone();
-                                let mut next = current.clone();
-                                if let Some(chord) = choice {
-                                    if !chord.is_empty() {
-                                        let existing = current
+                glib::spawn_future_local(async move {
+                    if let Some(choice) = palette::record(&parent, &command.title).await {
+                        let current = bindings.borrow().clone();
+                        let mut next = current.clone();
+                        if let Some(chord) = choice {
+                            if !chord.is_empty() {
+                                let existing = current
+                                    .iter()
+                                    .find(|(id, key)| **id != command.id && **key == chord)
+                                    .map(|(id, _)| id.clone());
+                                let native = app.actions_for_accel(&chord);
+                                let other = existing.or_else(|| {
+                                    native.iter().find_map(|action| {
+                                        defaults
                                             .iter()
-                                            .find(|(id, key)| **id != command.id && **key == chord)
-                                            .map(|(id, _)| id.clone());
-                                        let native = app.actions_for_accel(&chord);
-                                        let other = existing.or_else(|| {
-                                            native.iter().find_map(|action| {
-                                                defaults
-                                                    .iter()
-                                                    .find(|entry| {
-                                                        entry.action == action.as_str()
-                                                            && entry.id != command.id
-                                                    })
-                                                    .map(|entry| entry.id.to_owned())
+                                            .find(|entry| {
+                                                entry.action == action.as_str()
+                                                    && entry.id != command.id
                                             })
-                                        });
-                                        if native.iter().any(|action| {
-                                            !defaults
-                                                .iter()
-                                                .any(|entry| entry.action == action.as_str())
-                                        }) {
-                                            status.set_text("This shortcut is reserved for opening the command palette.");
-                                            deck.focus();
-                                            return;
-                                        }
-                                        if let Some(other) = other {
-                                            let name = entries
-                                                .borrow()
-                                                .iter()
-                                                .find(|entry| entry.id == other)
-                                                .map(|entry| entry.title.clone())
-                                                .unwrap_or_else(|| other.clone());
-                                            let dialog = gtk::MessageDialog::builder()
-                                                .transient_for(&parent)
-                                                .modal(true)
-                                                .text("Replace shortcut?")
-                                                .secondary_text(format!(
-                                                    "This shortcut belongs to {name}."
-                                                ))
-                                                .build();
-                                            dialog.add_button("Cancel", gtk::ResponseType::Cancel);
-                                            dialog.add_button("Replace", gtk::ResponseType::Accept);
-                                            let response = dialog.run_future().await;
-                                            dialog.close();
-                                            if response != gtk::ResponseType::Accept {
-                                                deck.focus();
-                                                return;
-                                            }
-                                            next.insert(other, String::new());
-                                        }
-                                    }
-                                    next.insert(command.id, chord);
-                                } else {
-                                    next.remove(&command.id);
+                                            .map(|entry| entry.id.to_owned())
+                                    })
+                                });
+                                if native.iter().any(|action| {
+                                    !defaults.iter().any(|entry| entry.action == action.as_str())
+                                }) {
+                                    status.set_text("This shortcut is reserved for opening the command palette.");
+                                    deck.focus();
+                                    return;
                                 }
-                                let saved = next.clone();
-                                match gio::spawn_blocking(move || {
-                                    plugin::save_bindings(&Locations::resolve()?.data, &saved)
-                                })
-                                .await
-                                {
-                                    Ok(Ok(())) => {
-                                        apply_shortcuts(&app, &defaults, &entries.borrow(), &next);
-                                        bindings.replace(next);
-                                    }
-                                    Ok(Err(error)) => status.set_text(&safe(&error.to_string())),
-                                    Err(_) => status.set_text("Could not save shortcuts."),
-                                }
-                            }
-                            deck.focus();
-                        });
-                    },
-                    move |mode| {
-                        let (window, status, deck, button) = (
-                            setup_window.clone(),
-                            setup_status.clone(),
-                            setup_deck.clone(),
-                            setup_button.clone(),
-                        );
-                        glib::spawn_future_local(async move {
-                            match plugin_setup::open(&window, mode).await {
-                                Ok(Some(message)) => {
-                                    status.set_text(&safe(&message));
-                                    if let Some(button) = button.upgrade() {
-                                        button.emit_clicked();
+                                if let Some(other) = other {
+                                    let name = entries
+                                        .borrow()
+                                        .iter()
+                                        .find(|entry| entry.id == other)
+                                        .map(|entry| entry.title.clone())
+                                        .unwrap_or_else(|| other.clone());
+                                    let dialog = gtk::MessageDialog::builder()
+                                        .transient_for(&parent)
+                                        .modal(true)
+                                        .text("Replace shortcut?")
+                                        .secondary_text(format!("This shortcut belongs to {name}."))
+                                        .build();
+                                    dialog.add_button("Cancel", gtk::ResponseType::Cancel);
+                                    dialog.add_button("Replace", gtk::ResponseType::Accept);
+                                    let response = dialog.run_future().await;
+                                    dialog.close();
+                                    if response != gtk::ResponseType::Accept {
+                                        deck.focus();
                                         return;
                                     }
-                                }
-                                Ok(None) => {}
-                                Err(error) => {
-                                    let dialog = gtk::MessageDialog::builder()
-                                        .transient_for(&window)
-                                        .modal(true)
-                                        .text("Could not configure plugin")
-                                        .secondary_text(safe(&error.to_string()))
-                                        .buttons(gtk::ButtonsType::Close)
-                                        .build();
-                                    dialog.run_future().await;
-                                    dialog.close();
+                                    next.insert(other, String::new());
                                 }
                             }
-                            deck.focus();
-                        });
-                    },
-                    move || {
-                        if !origin
-                            .and_then(|widget| widget.upgrade())
-                            .filter(gtk::prelude::WidgetExt::is_mapped)
-                            .is_some_and(|widget| widget.grab_focus())
-                        {
-                            cancel.focus();
+                            next.insert(command.id, chord);
+                        } else {
+                            next.remove(&command.id);
                         }
-                    },
-                );
+                        let saved = next.clone();
+                        match gio::spawn_blocking(move || {
+                            plugin::save_bindings(&Locations::resolve()?.data, &saved)
+                        })
+                        .await
+                        {
+                            Ok(Ok(())) => {
+                                apply_shortcuts(&app, &defaults, &entries.borrow(), &next);
+                                bindings.replace(next);
+                            }
+                            Ok(Err(error)) => status.set_text(&safe(&error.to_string())),
+                            Err(_) => status.set_text("Could not save shortcuts."),
+                        }
+                    }
+                    deck.focus();
+                });
             }
+        });
+        let setup = Rc::new({
+            let (window, status, deck, button) = (
+                window.downgrade(),
+                status.clone(),
+                deck.clone(),
+                controls[1].downgrade(),
+            );
+            move |mode: plugin_setup::Mode| {
+                let Some(window) = window.upgrade() else {
+                    return;
+                };
+                let (status, deck, button) = (status.clone(), deck.clone(), button.clone());
+                glib::spawn_future_local(async move {
+                    match plugin_setup::open(&window, mode).await {
+                        Ok(Some(message)) => {
+                            status.set_text(&safe(&message));
+                            if let Some(button) = button.upgrade() {
+                                button.emit_clicked();
+                                return;
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            let dialog = gtk::MessageDialog::builder()
+                                .transient_for(&window)
+                                .modal(true)
+                                .text("Could not configure plugin")
+                                .secondary_text(safe(&error.to_string()))
+                                .buttons(gtk::ButtonsType::Close)
+                                .build();
+                            dialog.run_future().await;
+                            dialog.close();
+                        }
+                    }
+                    deck.focus();
+                });
+            }
+        });
+        // Plugin setup sits under the plugin commands as rows of its own.
+        let setup_rows = move || -> Vec<palette::Entry> {
+            plugin_setup::Mode::ALL
+                .into_iter()
+                .map(|mode| {
+                    let setup = setup.clone();
+                    palette::Entry::new(mode.label(), mode.detail(), move || setup(mode))
+                        .choice(&format!("setup.{}", mode.label()))
+                })
+                .collect()
         };
-        let open_plugins = open_palette.clone();
-        controls[0].connect_clicked(move |_| open_palette(false));
-        controls[1].connect_clicked(move |_| {
-            let open = open_plugins.clone();
-            refresh(Box::new(move || open(true)));
+        controls[0].connect_clicked({
+            let (palette, commands, set_shortcut) =
+                (palette.clone(), commands.clone(), set_shortcut.clone());
+            move |_| {
+                palette.show(
+                    palette::Mode::Commands,
+                    commands(false),
+                    Some(set_shortcut.clone()),
+                )
+            }
+        });
+        controls[1].connect_clicked({
+            let palette = palette.clone();
+            move |_| {
+                // Open now and fill once providers reload, so new or removed
+                // plugins show without restarting Kajo.
+                let token = palette.show_loading(
+                    palette::Mode::Plugins,
+                    setup_rows(),
+                    Some(set_shortcut.clone()),
+                    "Loading plugin commands…",
+                );
+                let (palette, commands, setup_rows) =
+                    (palette.clone(), commands.clone(), setup_rows.clone());
+                refresh(Box::new(move || {
+                    let mut entries = commands(true);
+                    entries.extend(setup_rows());
+                    palette.fill(token, entries);
+                }));
+            }
         });
         controls[2].connect_clicked({
             let (entries, status) = (entries.clone(), status.clone());
@@ -2198,14 +2473,44 @@ mod linux {
         }
     }
 
-    fn open_plugin(
-        window: gtk::ApplicationWindow,
-        provider: Manifest,
-        command: PluginCommand,
+    /// What a plugin command needs from the main window.
+    #[derive(Clone)]
+    struct PluginHost {
+        window: glib::WeakRef<gtk::ApplicationWindow>,
         repo: gtk::ComboBoxText,
         deck: Deck,
         status: gtk::Label,
+        plugins: Instrument,
+        graph: Instrument,
+        palette: Rc<palette::Palette>,
+        data: PathBuf,
+        /// The bundled Git plugin's history command, once providers load.
+        history: Rc<RefCell<Option<(Manifest, PluginCommand)>>>,
+    }
+
+    fn open_plugin(host: &PluginHost, provider: Manifest, command: PluginCommand) {
+        open_plugin_at(host, provider, command, None);
+    }
+
+    /// Run a plugin command. Git Graph uses `explicit` when the person chose
+    /// a repository; otherwise it follows the focused shell's live directory
+    /// and, outside a checkout, offers the repositories Kajo knows about.
+    fn open_plugin_at(
+        host: &PluginHost,
+        provider: Manifest,
+        command: PluginCommand,
+        explicit: Option<String>,
     ) {
+        let Some(window) = host.window.upgrade() else {
+            return;
+        };
+        let (repo, deck, status) = (&host.repo, host.deck.clone(), host.status.clone());
+        let history = provider.id == "kajo.git" && command.id == "history";
+        let instrument = if history {
+            host.graph.clone()
+        } else {
+            host.plugins.clone()
+        };
         let origin = deck.active();
         let input = if command.context.needs_selection() {
             match origin
@@ -2222,8 +2527,8 @@ mod linux {
         } else {
             serde_json::Value::Null
         };
-        let history = provider.id == "kajo.git" && command.id == "history";
-        let directory = if history {
+        // Use the local PTY child's directory (/proc), never an OSC report.
+        let directory = if history && explicit.is_none() {
             origin
                 .as_ref()
                 .and_then(|terminal| deck.child_directory(terminal))
@@ -2242,9 +2547,40 @@ mod linux {
                     .map(|worktree| PathBuf::from(worktree.as_str()))
             });
         let origin = origin.map(|terminal| terminal.downgrade());
+        let host = host.clone();
+        let needs_worktree = command.context.needs_worktree();
+        let needs_selection = command.context.needs_selection();
         glib::spawn_future_local(async move {
             let still_active =
                 || deck.active() == origin.as_ref().and_then(|origin| origin.upgrade());
+            let show = {
+                let (window, deck, origin) = (window.clone(), deck.clone(), origin.clone());
+                let host = host.clone();
+                move |worktree: Option<String>| {
+                    let exit = {
+                        let (window, deck) = (window.downgrade(), deck.clone());
+                        move || {
+                            if let Some(window) = window.upgrade() {
+                                window.present();
+                            }
+                            if !origin
+                                .and_then(|origin| origin.upgrade())
+                                .is_some_and(|origin| deck.activate(&origin))
+                            {
+                                deck.focus();
+                            }
+                        }
+                    };
+                    let switch = history.then(|| repository_switch(&host));
+                    let view =
+                        plugin_ui::open(&window, provider, command, worktree, input, exit, switch);
+                    instrument.track(&view);
+                }
+            };
+            if let Some(root) = explicit {
+                show(Some(root));
+                return;
+            }
             let live_root = if let Some(directory) = directory.as_ref() {
                 let directory = directory.clone();
                 let result = gio::spawn_blocking(move || resolve_worktree(&directory)).await;
@@ -2261,12 +2597,26 @@ mod linux {
             } else {
                 None
             };
-            let worktree = if live_root.is_some() || !command.context.needs_worktree() {
+            let worktree = if live_root.is_some() || !needs_worktree {
                 live_root
+            } else if history && (directory.is_some() || path.is_none()) {
+                // Outside a checkout: offer the repositories Kajo knows about.
+                let show = RefCell::new(Some(show));
+                choose_repository(
+                    &host.palette,
+                    window.upcast_ref(),
+                    &host,
+                    Rc::new(move |root| {
+                        if let Some(show) = show.take() {
+                            show(Some(root));
+                        }
+                    }),
+                );
+                return;
             } else {
                 let Some(path) = (if let Some(path) = path.filter(|_| directory.is_none()) {
                     Some(path)
-                } else if command.context.needs_selection() {
+                } else if needs_selection {
                     status.set_text("Open a terminal in the commit’s Git worktree first.");
                     None
                 } else {
@@ -2292,21 +2642,129 @@ mod linux {
             if history && !still_active() {
                 return;
             }
-            plugin_ui::open(&window, provider, command, worktree, input, {
-                let window = window.downgrade();
-                move || {
-                    if let Some(window) = window.upgrade() {
-                        window.present();
-                    }
-                    if !origin
-                        .and_then(|origin| origin.upgrade())
-                        .is_some_and(|origin| deck.activate(&origin))
-                    {
-                        deck.focus();
-                    }
-                }
-            });
+            show(worktree);
         });
+    }
+
+    /// The Git Graph view's "Repositories" button: choose again, in place.
+    fn repository_switch(host: &PluginHost) -> plugin_ui::Switch {
+        let host = host.clone();
+        Rc::new(move |window, palette, open| choose_repository(palette, window, &host, open))
+    }
+
+    /// Offer the repositories from live shells, saved and recent workspaces
+    /// and Workshop in `palette`, most relevant first. "Choose Folder…" is
+    /// last, and the only route when Kajo knows of no repository yet. The
+    /// palette opens at once and fills when the list is ready.
+    fn choose_repository(
+        palette: &Rc<palette::Palette>,
+        window: &gtk::Window,
+        host: &PluginHost,
+        open: Rc<dyn Fn(String)>,
+    ) {
+        let live = host.deck.live_directories();
+        repository_chooser(palette, window, &host.data, live, &host.status, open);
+    }
+
+    pub(super) fn repository_chooser(
+        palette: &Rc<palette::Palette>,
+        window: &gtk::Window,
+        data: &Path,
+        live: Vec<String>,
+        status: &gtk::Label,
+        open: Rc<dyn Fn(String)>,
+    ) {
+        let browse: Rc<dyn Fn()> = Rc::new({
+            let (window, status, open) = (window.downgrade(), status.clone(), open.clone());
+            move || {
+                let (window, status, open) = (window.clone(), status.clone(), open.clone());
+                glib::spawn_future_local(async move {
+                    let Some(window) = window.upgrade() else {
+                        return;
+                    };
+                    let Some(path) = choose_path(&window, true).await else {
+                        return;
+                    };
+                    match gio::spawn_blocking(move || resolve_worktree(&path)).await {
+                        Ok(Ok(root)) => open(root),
+                        Ok(Err(error)) => status.set_text(&safe(&error.to_string())),
+                        Err(_) => status.set_text("Could not resolve the worktree."),
+                    }
+                });
+            }
+        });
+        let choose_folder = {
+            let browse = browse.clone();
+            palette::Entry::new(
+                "Choose Folder…",
+                "Browse for another Git worktree",
+                move || browse(),
+            )
+            .choice("repository:choose")
+        };
+        let token = palette.show_loading(
+            palette::Mode::Repositories,
+            vec![choose_folder.clone()],
+            None,
+            "Finding the repositories you work in…",
+        );
+        let (data, status, palette) = (data.to_owned(), status.clone(), palette.clone());
+        glib::spawn_future_local(async move {
+            let found = match gio::spawn_blocking(move || repositories::gather(&data, &live)).await
+            {
+                Ok(found) => found,
+                Err(_) => {
+                    status.set_text("Could not list repositories.");
+                    Vec::new()
+                }
+            };
+            if found.is_empty() {
+                palette.dismiss();
+                browse();
+                return;
+            }
+            let home = std::env::var_os("HOME").map(PathBuf::from);
+            let mut choices: Vec<_> = found
+                .into_iter()
+                .map(|repository| repository_entry(repository, home.as_deref(), open.clone()))
+                .collect();
+            choices.push(choose_folder);
+            palette.fill(token, choices);
+        });
+    }
+
+    fn repository_entry(
+        repository: Repository,
+        home: Option<&Path>,
+        open: Rc<dyn Fn(String)>,
+    ) -> palette::Entry {
+        let source = match repository.source {
+            RepositorySource::Live => "Open in a shell",
+            RepositorySource::Saved => "Saved workspace",
+            RepositorySource::Recent => "Recent",
+            RepositorySource::Registered => "Workshop",
+        };
+        // Shorten the home folder for display only.
+        let shown = home
+            .and_then(|home| Path::new(&repository.root).strip_prefix(home).ok())
+            .map(|rest| {
+                if rest.as_os_str().is_empty() {
+                    "~".to_owned()
+                } else {
+                    format!("~/{}", rest.display())
+                }
+            })
+            .unwrap_or_else(|| repository.root.clone());
+        let detail = format!(
+            "{} · {shown} · {source}",
+            repository.branch.as_deref().unwrap_or("No branch")
+        );
+        let id = format!("repository:{}", repository.root);
+        let root = repository.root;
+        palette::Entry::new(&safe(&repository.name), &safe(&detail), move || {
+            open(root.clone())
+        })
+        .choice(&id)
     }
 
     fn local_tool(program: &str) -> Option<PathBuf> {
@@ -2452,6 +2910,182 @@ mod linux {
             Ok(Err(error)) => status.set_text(&safe(&error.to_string())),
             Err(_) => status.set_text("The command could not finish."),
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::{
+        linux::{intro_line, intro_wanted, repository_chooser, INTRO_MARKER},
+        palette::Palette,
+    };
+    use gtk::{glib, prelude::*};
+    use std::{
+        cell::{Cell, RefCell},
+        fs,
+        os::unix::fs::DirBuilderExt,
+        path::Path,
+        process::Command,
+        rc::Rc,
+        time::{Duration, Instant},
+    };
+
+    fn repository(path: &Path) {
+        fs::create_dir_all(path.join("src")).unwrap();
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &[
+                "-c",
+                "user.name=Kajo",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "start",
+            ],
+        ] {
+            let status = Command::new("/usr/bin/git")
+                .arg("-C")
+                .arg(path)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+    }
+
+    #[test]
+    fn the_keyboard_hint_shows_once_yields_to_status_and_got_it_is_remembered() {
+        gtk::test_synced(|| {
+            let data = std::env::temp_dir().join(format!("kajo-intro-{}", std::process::id()));
+            fs::DirBuilder::new().mode(0o700).create(&data).unwrap();
+            assert!(!intro_wanted(None, false), "no data directory, no hint");
+            assert!(
+                !intro_wanted(Some(&data), true),
+                "isolated profiles skip it"
+            );
+            assert!(intro_wanted(Some(&data), false));
+
+            let status = gtk::Label::new(None);
+            let focused = Rc::new(Cell::new(false));
+            let line = intro_line(&data, true, &status, {
+                let focused = focused.clone();
+                move || focused.set(true)
+            });
+            let mut texts = Vec::new();
+            let mut button = None;
+            let mut child = line.first_child();
+            while let Some(widget) = child {
+                if let Some(found) = widget.downcast_ref::<gtk::Button>() {
+                    button = Some(found.clone());
+                } else if let Some(label) = widget.downcast_ref::<gtk::Label>() {
+                    texts.push(label.text().to_string());
+                } else {
+                    let mut part = widget.first_child();
+                    let mut pair = Vec::new();
+                    while let Some(label) = part.and_downcast::<gtk::Label>() {
+                        pair.push(label.text().to_string());
+                        part = label.next_sibling();
+                    }
+                    texts.push(pair.join(" "));
+                }
+                child = widget.next_sibling();
+            }
+            assert_eq!(
+                texts.join(" · "),
+                "Ctrl+Shift+K commands · Ctrl+Shift+T new tab · Ctrl+Shift+D split · \
+                 Ctrl+Shift+F find · settings in the palette"
+            );
+            assert!(line.is_visible());
+            status.set_text("Working…");
+            assert!(!line.is_visible(), "a status message takes the line");
+            status.set_text("");
+            assert!(line.is_visible());
+
+            button.expect("a Got it button").emit_clicked();
+            assert!(!line.is_visible() && focused.get());
+            let marker = fs::metadata(data.join(INTRO_MARKER)).unwrap();
+            assert!(
+                marker.is_file() && marker.len() == 0,
+                "an empty marker file"
+            );
+            assert!(!intro_wanted(Some(&data), false), "dismissal persists");
+            status.set_text("Later");
+            status.set_text("");
+            assert!(!line.is_visible(), "gone for good");
+            fs::remove_dir_all(&data).unwrap();
+        });
+    }
+
+    #[test]
+    fn the_repository_chooser_lists_a_live_repo_then_a_recent_one_and_opens_the_choice() {
+        gtk::test_synced(|| {
+            let root = std::env::temp_dir().join(format!("kajo-chooser-{}", std::process::id()));
+            fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+            let root = root.canonicalize().unwrap();
+            let (live, recent, data) = (
+                root.join("live-repo"),
+                root.join("recent-repo"),
+                root.join("data"),
+            );
+            repository(&live);
+            repository(&recent);
+            fs::DirBuilder::new().mode(0o700).create(&data).unwrap();
+            kajo::navigation::remember(&data, recent.to_str().unwrap()).unwrap();
+
+            let window = gtk::Window::new();
+            let overlay = gtk::Overlay::new();
+            overlay.set_child(Some(&gtk::Label::new(None)));
+            window.set_child(Some(&overlay));
+            window.present();
+            let palette = Palette::install(&overlay, || {});
+            let opened = Rc::new(RefCell::new(Vec::new()));
+            // A shell in a subdirectory still names its repository.
+            let shell = live.join("src").to_str().unwrap().to_owned();
+            repository_chooser(
+                &palette,
+                &window,
+                &data,
+                vec![shell],
+                &gtk::Label::new(None),
+                Rc::new({
+                    let opened = opened.clone();
+                    move |root| opened.borrow_mut().push(root)
+                }),
+            );
+            assert!(
+                palette.is_open(),
+                "the chooser opens before the list is ready"
+            );
+            let context = glib::MainContext::default();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while palette.shown().len() < 3 {
+                assert!(
+                    Instant::now() < deadline,
+                    "repositories were not listed: {:?}",
+                    palette.shown()
+                );
+                while context.iteration(false) {}
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let shown = palette.shown();
+            let titles: Vec<_> = shown.iter().map(|(title, _)| title.as_str()).collect();
+            assert_eq!(titles, ["live-repo", "recent-repo", "Choose Folder…"]);
+            assert_eq!(
+                shown[0].1,
+                format!("main · {} · Open in a shell", live.display())
+            );
+            assert_eq!(shown[1].1, format!("main · {} · Recent", recent.display()));
+            palette.activate_row(1);
+            assert_eq!(*opened.borrow(), [recent.to_str().unwrap()]);
+            assert!(!palette.is_open());
+            window.close();
+            fs::remove_dir_all(&root).unwrap();
+        });
     }
 }
 
