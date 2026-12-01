@@ -166,14 +166,15 @@ impl Chord {
         self.super_key || self.hyper || self.meta
     }
 
-    /// Whether the user may record this chord on `platform`. Letters and
-    /// digits only; Linux needs Shift because Control alone belongs to the shell.
+    /// Whether the user may record this chord on `platform`: a letter or
+    /// digit on macOS. Linux needs Shift, because Control alone belongs to
+    /// the shell, and so a letter: GTK never matches a digit that Shift
+    /// turns into a symbol.
     pub fn recordable(&self, platform: Platform) -> bool {
-        Self::single(&self.key).is_some()
-            && match platform {
-                Platform::Mac => !self.has_linux_modifiers(),
-                Platform::Linux => self.shift && !self.control,
-            }
+        Self::single(&self.key).is_some_and(|key| match platform {
+            Platform::Mac => !self.has_linux_modifiers(),
+            Platform::Linux => self.shift && !self.control && key.is_ascii_lowercase(),
+        })
     }
 
     /// The chord as the desktop shows it beside a command.
@@ -832,7 +833,7 @@ impl Registry {
             Platform::Mac => {
                 "Press Command and a letter or number. You can also hold Shift, Option or Control."
             }
-            Platform::Linux => "Press Ctrl+Shift and a letter or number. You can also hold Alt.",
+            Platform::Linux => "Press Ctrl+Shift and a letter. You can also hold Alt.",
         }
     }
 }
@@ -1043,6 +1044,19 @@ mod tests {
             "Ctrl+T belongs to the shell"
         );
         assert!(!chord("primary+control+shift+t").recordable(Platform::Linux));
+        assert!(
+            !chord("primary+shift+5").recordable(Platform::Linux),
+            "GTK never matches a digit Shift turns into a symbol"
+        );
+        assert!(chord("primary+shift+5").recordable(Platform::Mac));
+        assert!(!platform_hint_names_numbers(Platform::Linux));
+        assert!(platform_hint_names_numbers(Platform::Mac));
+    }
+
+    fn platform_hint_names_numbers(platform: Platform) -> bool {
+        Registry::new(platform, &[], &[], Bindings::new())
+            .recording_hint()
+            .contains("number")
     }
 
     #[test]
