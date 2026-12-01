@@ -1,6 +1,8 @@
 pub mod attention;
+pub mod commands;
 pub mod context;
 mod core;
+pub mod deck;
 pub mod git_workbench;
 pub mod navigation;
 mod paths;
@@ -15,7 +17,6 @@ pub mod workbench;
 pub use core::*;
 pub use paths::*;
 
-#[cfg(target_os = "macos")]
 mod bridge;
 
 #[cfg(test)]

@@ -1,0 +1,74 @@
+{
+  "about": "Plugin replies, version 1. Each case runs a provider that prints `stdout` for the `show` command of a manifest declaring `show` and a hidden `open`. A passing reply becomes `view`, with defaults filled in.",
+  "cases": [
+    {
+      "case": "a view with rows, lanes and an action",
+      "stdout": {"version": 1, "view": {"title": "Review", "text": "One result", "rows": [
+        {"group": "Checks", "label": "Local check", "detail": "Passed", "lanes": ["* ", "|\\"],
+         "actions": [{"command": "open", "label": "Open", "input": {"id": 7}}]}
+      ]}},
+      "view": {"title": "Review", "text": "One result", "rows": [
+        {"group": "Checks", "label": "Local check", "detail": "Passed", "lanes": ["* ", "|\\"],
+         "actions": [{"command": "open", "label": "Open", "input": {"id": 7}}]}
+      ]}
+    },
+    {
+      "case": "omitted fields take their defaults",
+      "stdout": {"version": 1, "view": {"title": "Bare", "rows": [{"label": "Only a label"}]}},
+      "view": {"title": "Bare", "text": "", "rows": [
+        {"group": "", "label": "Only a label", "detail": "", "actions": []}
+      ]}
+    },
+    {
+      "case": "a provider error is shown as its own message",
+      "stdout": {"version": 1, "error": "Repository unavailable."},
+      "error": "Repository unavailable."
+    },
+    {
+      "case": "a reply carries a view or an error, not both",
+      "stdout": {"version": 1, "view": {"title": "Both"}, "error": "Also failed."},
+      "error": "Invalid plugin reply."
+    },
+    {
+      "case": "another reply version is refused",
+      "stdout": {"version": 2, "view": {"title": "Future"}},
+      "error": "Invalid plugin reply."
+    },
+    {
+      "case": "an action names a command in the same manifest",
+      "stdout": {"version": 1, "view": {"title": "Review", "rows": [
+        {"label": "Row", "actions": [{"command": "delete-everything", "label": "Go"}]}
+      ]}},
+      "error": "Invalid plugin view."
+    },
+    {
+      "case": "lanes are topology characters, not markup",
+      "stdout": {"version": 1, "view": {"title": "Graph", "rows": [{"label": "Row", "lanes": ["<b>*</b>"]}]}},
+      "error": "Invalid plugin view."
+    },
+    {
+      "case": "a view has a title",
+      "stdout": {"version": 1, "view": {"title": " "}},
+      "error": "Invalid plugin view."
+    },
+    {
+      "case": "a row has at most six actions",
+      "stdout": {"version": 1, "view": {"title": "Busy", "rows": [{"label": "Row", "actions": [
+        {"command": "open", "label": "1"}, {"command": "open", "label": "2"}, {"command": "open", "label": "3"},
+        {"command": "open", "label": "4"}, {"command": "open", "label": "5"}, {"command": "open", "label": "6"},
+        {"command": "open", "label": "7"}
+      ]}]}},
+      "error": "Invalid plugin view."
+    },
+    {
+      "case": "replies cannot carry HTML or code",
+      "stdout": {"version": 1, "view": {"title": "Page", "html": "<script>alert(1)</script>"}},
+      "error": "*"
+    },
+    {
+      "case": "output that is not JSON is an error",
+      "stdout": "Everything is fine\n",
+      "error": "*"
+    }
+  ]
+}

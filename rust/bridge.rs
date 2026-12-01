@@ -1,4 +1,7 @@
 use crate::attention::{issue_attention_token, AttentionSignal};
+use crate::commands::{self, Chord, Platform, Registry};
+use crate::deck::{self, Deck, PaneId};
+use crate::transport::{FRAME_TIMEOUT, REPLY_TIMEOUT};
 use crate::workbench::{preview_file, work_sessions, ToolView};
 use crate::{
     agent_context, inspect, resolve_worktree, worktree_changes, AgentContext, AgentTool, Error,
@@ -8,9 +11,163 @@ use crate::{context, navigation, preferences};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
+    collections::{HashMap, VecDeque},
     ffi::{c_char, CStr, CString},
     path::Path,
+    sync::{mpsc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError},
+    thread,
+    time::{Duration, Instant},
 };
+
+// Leave time to write an error before the publisher's reply deadline.
+const PUBLICATION_TIMEOUT: Duration = REPLY_TIMEOUT.saturating_sub(FRAME_TIMEOUT);
+
+/// The publication socket, served by the shared transport. The desktop
+/// takes requests with `transport.next` and answers them with
+/// `transport.reply`; the transport keeps the authentication, framing,
+/// limits and worker bound in one place.
+#[derive(Default)]
+struct Listener {
+    state: Mutex<ListenerState>,
+    arrived: Condvar,
+}
+
+#[derive(Default)]
+struct ListenerState {
+    next_ticket: u64,
+    /// Requests waiting for the desktop, with the ticket that answers each.
+    waiting: VecDeque<WaitingPublication>,
+    /// Where each handed-out request's answer goes.
+    answers: HashMap<u64, mpsc::Sender<Result<()>>>,
+    /// Why the listener stopped, once it has.
+    stopped: Option<String>,
+}
+
+struct WaitingPublication {
+    ticket: u64,
+    request: Request,
+    deadline: Instant,
+}
+
+fn listener() -> &'static Listener {
+    static LISTENER: OnceLock<Listener> = OnceLock::new();
+    LISTENER.get_or_init(Listener::default)
+}
+
+impl Listener {
+    fn bind(&'static self) -> Result<()> {
+        let server = crate::transport::Server::bind(&crate::Locations::resolve()?.runtime)?;
+        thread::Builder::new()
+            .name("kajo-listener".into())
+            .spawn(move || {
+                let outcome = server.serve(|request| self.perform(request, PUBLICATION_TIMEOUT));
+                let reason = outcome.err().map_or_else(
+                    || "Kajo stopped accepting publications.".to_owned(),
+                    |error| error.to_string(),
+                );
+                self.state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .stopped = Some(reason);
+                self.arrived.notify_all();
+            })?;
+        Ok(())
+    }
+
+    /// Hand one request to the desktop and wait for its answer.
+    fn perform(&self, request: Request, timeout: Duration) -> Result<()> {
+        let (answer, answered) = mpsc::channel();
+        let deadline = Instant::now() + timeout;
+        let ticket = {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.next_ticket += 1;
+            let ticket = state.next_ticket;
+            state.waiting.push_back(WaitingPublication {
+                ticket,
+                request,
+                deadline,
+            });
+            state.answers.insert(ticket, answer);
+            ticket
+        };
+        self.arrived.notify_one();
+        match answered.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(outcome) => outcome,
+            Err(_) => {
+                drop(answered);
+                let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                state.answers.remove(&ticket);
+                state.waiting.retain(|waiting| waiting.ticket != ticket);
+                Err(Error::new("Kajo did not handle the publication in time."))
+            }
+        }
+    }
+
+    /// The next request, or `None` after `timeout` with nothing to do.
+    fn next(&self, timeout: Option<Duration>) -> Result<Option<(u64, Request)>> {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let empty = |state: &mut ListenerState| {
+            let now = Instant::now();
+            state.waiting.retain(|item| item.deadline > now);
+            state.stopped.is_none() && state.waiting.is_empty()
+        };
+        let mut state = match timeout {
+            Some(timeout) => {
+                self.arrived
+                    .wait_timeout_while(state, timeout, empty)
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0
+            }
+            None => self
+                .arrived
+                .wait_while(state, empty)
+                .unwrap_or_else(PoisonError::into_inner),
+        };
+        if let Some(reason) = &state.stopped {
+            return Err(Error::new(reason.clone()));
+        }
+        Ok(state
+            .waiting
+            .pop_front()
+            .map(|item| (item.ticket, item.request)))
+    }
+
+    fn reply(&self, ticket: u64, error: Option<String>) -> Result<()> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let expired = || Error::new("That publication is no longer waiting for a reply.");
+        state
+            .answers
+            .remove(&ticket)
+            .ok_or_else(expired)?
+            .send(error.map_or(Ok(()), |error| Err(Error::new(error))))
+            .map_err(|_| expired())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn publications_that_expire_in_the_queue_are_never_handed_to_the_desktop() {
+    let listener = Listener::default();
+    let request = Request::new(crate::Selection::Json, "null".into(), None);
+    assert_eq!(
+        listener
+            .perform(request, Duration::ZERO)
+            .unwrap_err()
+            .to_string(),
+        "Kajo did not handle the publication in time."
+    );
+    assert!(listener.next(Some(Duration::ZERO)).unwrap().is_none());
+    assert!(listener.reply(1, None).is_err());
+}
+
+/// The one deck of the running app. The desktop drives it through `Call::Deck`
+/// and redraws from the view that every reply carries.
+fn the_deck() -> MutexGuard<'static, Deck> {
+    static DECK: OnceLock<Mutex<Deck>> = OnceLock::new();
+    DECK.get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
 
 /// One request from the macOS app. Unknown keys are refused, so a renamed
 /// Swift field fails loudly instead of being read as absent. Variants without
@@ -18,6 +175,16 @@ use std::{
 #[derive(Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Call {
+    Deck {
+        deck: DeckCall,
+    },
+    Commands {
+        commands: CommandsCall,
+    },
+    Transport {
+        transport: TransportCall,
+    },
+    DataDirectory {},
     Inspect {
         request: Request,
     },
@@ -151,8 +318,275 @@ pub(crate) enum Call {
     },
 }
 
+/// One change to the deck. Every reply is `{"result": ..., "view": ...}`:
+/// the operation's own result and the whole tab strip to draw afterwards.
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum DeckCall {
+    View {},
+    Open {
+        open: deck::Open,
+    },
+    Activate {
+        pane: PaneId,
+    },
+    Close {
+        pane: PaneId,
+    },
+    CloseAll {},
+    Finished {
+        pane: PaneId,
+    },
+    Cycle {
+        forward: bool,
+    },
+    MoveTab {
+        offset: isize,
+    },
+    OtherPane {},
+    SetProgramTitle {
+        pane: PaneId,
+        title: String,
+    },
+    SetTabName {
+        pane: PaneId,
+        name: String,
+    },
+    ReturnTitle {
+        pane: PaneId,
+    },
+    PaneByToken {
+        pane_token: String,
+    },
+    NoteAttention {
+        request: Request,
+        receipt: String,
+    },
+    DismissAttention {
+        workspace: String,
+        context_source: context::Source,
+    },
+    NextAttention {},
+    LiveWorkspaceRoots {},
+    WorkspacePane {
+        root: String,
+    },
+    PreviousWorkspacePane {},
+    Layout {
+        root: String,
+        /// Each live shell's current directory, by pane.
+        directories: HashMap<PaneId, String>,
+    },
+    PrepareLayout {
+        entry: navigation::Entry,
+    },
+    Inherit {
+        child_directory: Option<String>,
+    },
+}
+
+/// A question about the command registry. `available` names the built-ins
+/// this desktop implements; plugins and bindings are read from the data
+/// directory, so the desktop never holds a copy of either.
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum CommandsCall {
+    /// Palette rows matching `query`, best first.
+    Entries {
+        available: Vec<String>,
+        plugins_only: bool,
+        query: String,
+    },
+    /// Every chord that runs each available built-in, for menus and accelerators.
+    Shortcuts { available: Vec<String> },
+    /// The command a pressed chord runs.
+    CommandFor {
+        available: Vec<String>,
+        chord: String,
+    },
+    /// The bindings that give `id` the user's choice, to confirm and then save.
+    Assign {
+        available: Vec<String>,
+        id: String,
+        choice: commands::Choice,
+    },
+}
+
+fn registry(available: &[String]) -> Result<Registry> {
+    let available: Vec<&str> = available.iter().map(String::as_str).collect();
+    Ok(Registry::new(
+        Platform::current(),
+        &available,
+        &crate::plugin::load_current()?,
+        crate::plugin::load_bindings(&crate::Locations::resolve()?.data)?,
+    ))
+}
+
+fn consult(call: CommandsCall) -> Result<Value> {
+    let platform = Platform::current();
+    Ok(match call {
+        CommandsCall::Entries {
+            available,
+            plugins_only,
+            query,
+        } => {
+            let entries = registry(&available)?.entries(plugins_only);
+            json!(commands::matching(&entries, &query))
+        }
+        CommandsCall::Shortcuts { available } => {
+            let registry = registry(&available)?;
+            json!(available
+                .iter()
+                .map(|id| {
+                    let chords: Vec<Value> = registry
+                        .shortcuts(id)
+                        .iter()
+                        .map(|chord| {
+                            json!({
+                                "stored": chord.to_string(),
+                                "label": chord.label(platform),
+                                "gtk": chord.gtk_accelerator(),
+                                "mac": chord.mac_key(),
+                            })
+                        })
+                        .collect();
+                    (id.clone(), chords)
+                })
+                .collect::<HashMap<_, _>>())
+        }
+        CommandsCall::CommandFor { available, chord } => match Chord::parse(&chord) {
+            Some(chord) => json!(registry(&available)?.command_for(&chord)),
+            None => Value::Null,
+        },
+        CommandsCall::Assign {
+            available,
+            id,
+            choice,
+        } => json!(registry(&available)?.assign(&id, &choice)?),
+    })
+}
+
+/// The publication socket, driven by the desktop.
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum TransportCall {
+    /// Start listening and return the worker count. Fails if another instance has the lock.
+    Bind {},
+    /// Wait for a request: `{"ticket", "request"}` or null if a deadline expires.
+    /// With no timeout, block until a request arrives or return `{"stopped": "..."}`.
+    Next {
+        timeout_ms: Option<u64>,
+    },
+    /// Answer a request; `error` is shown to the publisher and leaves its view alone.
+    Reply {
+        ticket: u64,
+        error: Option<String>,
+    },
+    Publish {
+        directory: String,
+        request: Request,
+    },
+    RaiseOpenFileLimit {},
+}
+
+fn listen(call: TransportCall) -> Result<Value> {
+    Ok(match call {
+        TransportCall::Bind {} => {
+            listener().bind()?;
+            json!(crate::transport::WORKERS)
+        }
+        TransportCall::Next { timeout_ms } => {
+            match listener().next(timeout_ms.map(Duration::from_millis)) {
+                Ok(Some((ticket, request))) => json!({ "ticket": ticket, "request": request }),
+                Ok(None) => Value::Null,
+                Err(error) => json!({ "stopped": error.to_string() }),
+            }
+        }
+        TransportCall::Reply { ticket, error } => {
+            listener().reply(ticket, error)?;
+            json!(true)
+        }
+        TransportCall::Publish { directory, request } => {
+            crate::transport::publish(Path::new(&directory), &request)?;
+            json!(true)
+        }
+        TransportCall::RaiseOpenFileLimit {} => json!(crate::transport::raise_open_file_limit()?),
+    })
+}
+
+fn drive(call: DeckCall) -> Result<Value> {
+    let call = match call {
+        DeckCall::PrepareLayout { entry } => {
+            let layout = deck::Layout::prepare(entry, |path| Path::new(path).is_dir())?;
+            let deck = the_deck();
+            deck.check_room(&layout)?;
+            return Ok(json!({ "result": layout, "view": deck.view() }));
+        }
+        DeckCall::Inherit { child_directory } => {
+            let (active, view) = {
+                let deck = the_deck();
+                (deck.active().cloned(), deck.view())
+            };
+            let inherited = active
+                .map(|pane| pane.inherit(child_directory.as_deref()))
+                .unwrap_or_default();
+            return Ok(json!({ "result": inherited, "view": view }));
+        }
+        other => other,
+    };
+    let mut deck = the_deck();
+    let result = match call {
+        DeckCall::View {} => Value::Null,
+        DeckCall::Open { open } => json!(deck.open(open)?),
+        DeckCall::Activate { pane } => json!(deck.activate(pane)),
+        DeckCall::Close { pane } => json!(deck.close(pane)),
+        DeckCall::CloseAll {} => {
+            deck.close_all();
+            Value::Null
+        }
+        DeckCall::Finished { pane } => {
+            deck.finished(pane);
+            Value::Null
+        }
+        DeckCall::Cycle { forward } => json!(deck.cycle(forward)),
+        DeckCall::MoveTab { offset } => json!(deck.move_tab(offset)),
+        DeckCall::OtherPane {} => json!(deck.other_pane()),
+        DeckCall::SetProgramTitle { pane, title } => json!(deck.set_program_title(pane, &title)),
+        DeckCall::SetTabName { pane, name } => json!(deck.set_tab_name(pane, &name)),
+        DeckCall::ReturnTitle { pane } => json!(deck.return_title(pane)),
+        DeckCall::PaneByToken { pane_token } => json!(deck.pane_by_token(&pane_token)),
+        DeckCall::NoteAttention { request, receipt } => {
+            let (workspace, source) =
+                deck.note_attention(AttentionSignal::read(request)?, receipt)?;
+            json!({ "workspace": workspace, "source": source })
+        }
+        DeckCall::DismissAttention {
+            workspace,
+            context_source,
+        } => {
+            deck.dismiss_attention(&workspace, &context_source);
+            Value::Null
+        }
+        DeckCall::NextAttention {} => json!(deck
+            .next_attention()
+            .map(|(pane, reason)| json!({ "pane": pane, "reason": reason }))),
+        DeckCall::LiveWorkspaceRoots {} => json!(deck.live_workspace_roots()),
+        DeckCall::WorkspacePane { root } => json!(deck.workspace_pane(&root)),
+        DeckCall::PreviousWorkspacePane {} => json!(deck.previous_workspace_pane()),
+        DeckCall::Layout { root, directories } => {
+            json!(deck.layout(&root, |pane| directories.get(&pane.id).cloned()))
+        }
+        DeckCall::PrepareLayout { .. } | DeckCall::Inherit { .. } => unreachable!(),
+    };
+    Ok(json!({ "result": result, "view": deck.view() }))
+}
+
 pub(crate) fn dispatch(call: Call) -> Result<Value> {
     Ok(match call {
+        Call::Deck { deck } => drive(deck)?,
+        Call::Commands { commands } => consult(commands)?,
+        Call::Transport { transport } => listen(transport)?,
+        Call::DataDirectory {} => serde_json::to_value(crate::Locations::resolve()?.data)?,
         Call::Inspect { request } => serde_json::to_value(inspect(&request)?)?,
         Call::Load { path } => serde_json::to_value(Workspace::load(Path::new(&path))?)?,
         Call::Save { path, workspace } => {

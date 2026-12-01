@@ -59,66 +59,77 @@ final class Workshop: ObservableObject {
     let palette = PaletteState()
     let terminals = TerminalDeck()
     private var directory: URL?
-    private var server: LocalServer?
     private var extraSessionRoot: String?
     private nonisolated static let contextLog = Logger(subsystem: "app.kajo.instrument", category: "return")
     private let exitQueue = DispatchQueue(label: "app.kajo.return.exits", qos: .utility)
     private let exitSlots = DispatchSemaphore(value: 16)
 
     func start() {
+        terminals.onNaturalExit = { [weak self] workspace, code in
+            self?.recordExit(workspace: workspace, code: code)
+        }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            do {
+            let loaded = Result {
                 let directory = try LocalTransport.directory()
-                let server = try LocalServer(directory: directory)
-                let loaded = Result { try Workspace.load(from: directory.appendingPathComponent("workspace.json")) }
-                DispatchQueue.main.async {
-                    guard let self else { return }
-                    self.server = server
-                    self.terminals.onNaturalExit = { [weak self] workspace, code in
-                        self?.recordExit(workspace: workspace, code: code)
-                    }
-                    switch loaded {
-                    case let .success(workspace):
-                        self.directory = directory
-                        self.workspace = workspace
-                        self.project = workspace.projects.first?.id
-                        self.repository = self.repositories.first
-                    case let .failure(error):
-                        self.status = "Workshop unavailable: \(error.localizedDescription)"
-                    }
-                    self.loadPlugins()
-                    server.serve(stopped: { [weak self] message in DispatchQueue.main.async { self?.status = message } }) { [weak self] request in
-                        if request.kind == .attention {
-                            let signal = try AttentionSignal.read(request)
-                            let receipt = UUID().uuidString.replacingOccurrences(of: "-", with: "")
-                            let (workspace, source) = try DispatchQueue.main.sync {
-                                guard let self else { throw KajoError("Kajo is closing.") }
-                                return try self.terminals.note(signal, receipt: receipt)
-                            }
-                            self?.recordContext {
-                                try ContextSnapshot.recordAttention(workspace: workspace, reason: signal.reason, source: source)
-                            }
-                        } else {
-                            let view = try Inspector.inspect(request)
-                            let route: (String, ContextSource)? = DispatchQueue.main.sync {
-                                guard let self else { return nil }
-                                let origin = request.pane.flatMap(self.terminals.pane)
-                                self.showPublication(view, from: origin ?? self.terminals.active)
-                                return origin.flatMap {
-                                    $0.finished || ($0.terminal.process?.shellPid ?? 0) <= 0 ? nil :
-                                        ($0.workspaceKey, ContextSource(terminal: $0.sourceID, receipt: nil))
-                                }
-                            }
-                            if let (workspace, source) = route {
-                                self?.recordContext {
-                                    try ContextSnapshot.recordPublication(workspace: workspace, view: view, source: source)
-                                }
-                            }
-                        }
-                    }
+                let workspace = try Workspace.load(from: directory.appendingPathComponent("workspace.json"))
+                return (directory, workspace)
+            }
+            let publicationListener = Result { try PublicationListener() }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                var failures: [String] = []
+                switch loaded {
+                case let .success((directory, workspace)):
+                    self.directory = directory
+                    self.workspace = workspace
+                    self.project = workspace.projects.first?.id
+                    self.repository = self.repositories.first
+                case let .failure(error):
+                    failures.append("Workshop unavailable: \(error.localizedDescription)")
                 }
-            } catch {
-                DispatchQueue.main.async { self?.status = "Workshop unavailable: \(error.localizedDescription)" }
+                self.loadPlugins()
+                switch publicationListener {
+                case let .success(listener):
+                    listener.serve(report: { [weak self] message in
+                        DispatchQueue.main.async { self?.status = message }
+                    }) { [weak self] request in
+                        guard let self else { throw KajoError("Kajo is closing.") }
+                        try self.acceptPublication(request)
+                    }
+                case let .failure(error):
+                    failures.append("Publications unavailable: \(error.localizedDescription)")
+                }
+                if !failures.isEmpty {
+                    self.status = failures.joined(separator: " · ")
+                }
+            }
+        }
+    }
+
+    private nonisolated func acceptPublication(_ request: Request) throws {
+        if request.kind == .attention {
+            let signal = try AttentionSignal.read(request)
+            let receipt = UUID().uuidString.replacingOccurrences(of: "-", with: "")
+            let (workspace, source) = try DispatchQueue.main.sync {
+                try terminals.note(signal, receipt: receipt)
+            }
+            recordContext {
+                try ContextSnapshot.recordAttention(workspace: workspace, reason: signal.reason, source: source)
+            }
+        } else {
+            let view = try Inspector.inspect(request)
+            let route: (String, ContextSource)? = DispatchQueue.main.sync {
+                let origin = request.pane.flatMap(terminals.pane)
+                showPublication(view, from: origin ?? terminals.active)
+                return origin.flatMap {
+                    $0.finished || ($0.terminal.process?.shellPid ?? 0) <= 0 ? nil :
+                        ($0.workspaceKey, ContextSource(terminal: $0.sourceID, receipt: nil))
+                }
+            }
+            if let (workspace, source) = route {
+                recordContext {
+                    try ContextSnapshot.recordPublication(workspace: workspace, view: view, source: source)
+                }
             }
         }
     }
@@ -1937,8 +1948,8 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             throw KajoError("The probe's local publication socket did not start.")
         }
         let request = Request(kind: .json, value: "{\"source\":\"other pane\"}", directory: nil, pane: peer.paneToken)
-        let published = try await Task.detached { try LocalTransport.call(request, directory: directory) }.value
-        guard published.error == nil, model.pluginVisible, !model.resultVisible, window.firstResponder === graph else {
+        try await Task.detached { try LocalTransport.publish(request, directory: directory) }.value
+        guard model.pluginVisible, !model.resultVisible, window.firstResponder === graph else {
             throw KajoError("A background publication displaced the focused Git graph.")
         }
         model.terminals.activate(peer)
@@ -2039,13 +2050,12 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
                   try ContextSnapshot.evidence(workspace: workspace, id: recorded.id).tree != nil else {
                 throw KajoError("A tagged socket publication was not stored as evidence.")
             }
-            let untagged = try LocalTransport.call(Request(kind: .json, value: "null"), directory: directory)
+            try LocalTransport.publish(Request(kind: .json, value: "null"), directory: directory)
             let reason = try JSONSerialization.data(withJSONObject: ["token": token, "reason": "Return probe"])
-            let attention = try LocalTransport.call(Request(kind: .attention, value: String(decoding: reason, as: UTF8.self)),
-                                                    directory: directory)
+            try LocalTransport.publish(Request(kind: .attention, value: String(decoding: reason, as: UTF8.self)),
+                                       directory: directory)
             let after = try ContextSnapshot.load(workspace: workspace)
-            guard untagged.error == nil, attention.error == nil,
-                  after.records.filter({ $0.kind == .publication }).count == before.records.filter({ $0.kind == .publication }).count,
+            guard after.records.filter({ $0.kind == .publication }).count == before.records.filter({ $0.kind == .publication }).count,
                   after.records.contains(where: { $0.kind == .attention && $0.outstanding }),
                   try ContextSnapshot.load(workspace: linked).records.isEmpty else {
                 throw KajoError("Return stored an unattributed publication or lost an authorized attention request.")
@@ -2066,9 +2076,8 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let (older, newer) = try await Task.detached {
             for reason in ["Older review", "Newer review"] {
                 let signal = try JSONSerialization.data(withJSONObject: ["token": token, "reason": reason])
-                let reply = try LocalTransport.call(Request(kind: .attention, value: String(decoding: signal, as: UTF8.self)),
-                                                    directory: directory)
-                if let error = reply.error { throw KajoError(error) }
+                try LocalTransport.publish(Request(kind: .attention, value: String(decoding: signal, as: UTF8.self)),
+                                           directory: directory)
             }
             let records = try ContextSnapshot.load(workspace: workspace).records
             guard let older = records.first(where: { $0.text == "Older review" }),
@@ -2104,11 +2113,11 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             throw KajoError("Return did not include the other live pane or the Git counts.")
         }
         let shellPid = destination.terminal.process.shellPid
-        let deferred = try await Task.detached {
-            try LocalTransport.call(Request(kind: .json, value: "{\"marker\":\"return-jump-publication\"}"),
-                                    directory: directory)
+        try await Task.detached {
+            try LocalTransport.publish(Request(kind: .json, value: "{\"marker\":\"return-jump-publication\"}"),
+                                       directory: directory)
         }.value
-        guard deferred.error == nil, !model.resultVisible, model.returnTarget == refreshedTarget else {
+        guard !model.resultVisible, model.returnTarget == refreshedTarget else {
             throw KajoError("An untagged publication interrupted Return instead of waiting.")
         }
         model.jumpFromReturn(to: other.id, target: refreshedTarget)
@@ -2193,7 +2202,7 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
 @MainActor
 func runKajo() {
-    LocalTransport.raiseOpenFileLimit()
+    _ = try? LocalTransport.raiseOpenFileLimit()
     let app = NSApplication.shared
     let probe = CommandLine.arguments.count == 2 &&
         ["--terminal-probe", "--typing-probe", "--git-review-probe", "--workspace-probe",

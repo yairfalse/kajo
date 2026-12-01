@@ -11,7 +11,9 @@ func rejects(_ message: String, _ body: () throws -> Void) throws {
 }
 
 func withTestDirectory(_ body: (URL) throws -> Void) throws {
-    let dir = try LocalTransport.directory(environment: ["KAJO_DATA_DIR": "/tmp/kajo-test-\(UUID().uuidString)"])
+    let dir = URL(fileURLWithPath: "/tmp/kajo-test-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false,
+                                            attributes: [.posixPermissions: 0o700])
     defer { try? FileManager.default.removeItem(at: dir) }
     try body(dir)
 }
@@ -193,20 +195,31 @@ func verifyRemainingBridgeCalls(in dir: URL) throws {
 }
 
 func verify(in dir: URL, coreOnly: Bool) throws {
+    let previous = ProcessInfo.processInfo.environment["KAJO_DATA_DIR"]
+    func resolveDirectory(_ path: String) throws -> URL {
+        setenv("KAJO_DATA_DIR", path, 1)
+        defer {
+            if let previous { setenv("KAJO_DATA_DIR", previous, 1) }
+            else { unsetenv("KAJO_DATA_DIR") }
+        }
+        return try LocalTransport.directory()
+    }
     try rejects("A relative data directory was accepted") {
-        _ = try LocalTransport.directory(environment: ["KAJO_DATA_DIR": "relative"])
+        _ = try resolveDirectory("relative")
     }
     let unsafe = dir.appendingPathComponent("unsafe", isDirectory: true)
     try FileManager.default.createDirectory(at: unsafe, withIntermediateDirectories: false)
     try require(chmod(unsafe.path, 0o755) == 0, "Could not prepare unsafe directory test")
     try rejects("A data directory accessible by others was accepted") {
-        _ = try LocalTransport.directory(environment: ["KAJO_DATA_DIR": unsafe.path])
+        _ = try resolveDirectory(unsafe.path)
     }
     let linked = dir.appendingPathComponent("link", isDirectory: true)
     try FileManager.default.createSymbolicLink(at: linked, withDestinationURL: dir)
     try rejects("A symlink was accepted as the data directory") {
-        _ = try LocalTransport.directory(environment: ["KAJO_DATA_DIR": linked.path])
+        _ = try resolveDirectory(linked.path)
     }
+    let resolved = try resolveDirectory(dir.path)
+    try require(resolved.path == dir.path, "The Swift bridge returned the wrong data directory")
     print("PASS explicit, owner-only data directory")
 
     let storage = dir.appendingPathComponent("workspace.json")
@@ -256,100 +269,86 @@ func verify(in dir: URL, coreOnly: Bool) throws {
                 "Display paths did not shorten only the home folder")
     print("PASS display paths shorten only the home folder")
 
-    var pair = [Int32](repeating: -1, count: 2)
-    try require(socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0, "Could not create socket pair")
-    defer { pair.forEach { close($0) } }
-    try LocalTransport.configure(pair[0])
-    try LocalTransport.configure(pair[1])
-    try LocalTransport.checkPeer(pair[1])
-    try LocalTransport.writeFrame(pair[0], Request(kind: .json, value: "[\n1\n]"))
-    let decoded = try LocalTransport.readFrame(pair[1], Request.self)
-    try require(decoded.value == "[\n1\n]", "Embedded newlines broke frame decoding")
-    try rejects("Oversized frame was sent") {
-        try LocalTransport.writeFrame(pair[0], Request(kind: .json, value: String(repeating: "x", count: LocalTransport.frameLimit + 1)))
-    }
-    print("PASS same-user credentials, framing, and frame bound")
-
-    try LocalTransport.writeFrame(pair[0], request)
-    try LocalServer.handle(pair[1]) { _ = try Inspector.inspect($0) }
-    let valid = try LocalTransport.readFrame(pair[0], Reply.self)
-    try require(valid.error == nil && valid.version == 1, "Server did not acknowledge a valid inspection")
-    try LocalTransport.writeFrame(pair[0], Request(kind: .json, value: "bad json"))
-    try LocalServer.handle(pair[1]) { _ = try Inspector.inspect($0) }
-    let invalid = try LocalTransport.readFrame(pair[0], Reply.self)
-    try require(invalid.error != nil, "Server accepted invalid publisher data")
-    print("PASS handler validates and acknowledges real requests")
-
     if coreOnly { return }
 
+    let delivery = try JSONDecoder().decode(LocalTransport.Delivery.self,
+        from: Data(#"{"ticket":9,"request":{"version":1,"kind":"future_kind","value":""}}"#.utf8))
+    guard case .publication(9, .failure) = delivery else {
+        throw KajoError("An unreadable publication lost its reply ticket.")
+    }
+
+    setenv("KAJO_DATA_DIR", dir.path, 1)
+    defer {
+        if let previous { setenv("KAJO_DATA_DIR", previous, 1) }
+        else { unsetenv("KAJO_DATA_DIR") }
+    }
     let lock = dir.appendingPathComponent("socket.lock")
     try Data().write(to: lock)
     try require(chmod(lock.path, 0o644) == 0, "Could not prepare unsafe instance lock")
-    try rejects("An instance lock readable by other users was accepted") {
-        _ = try LocalServer(directory: dir)
-    }
+    try rejects("An instance lock readable by other users was accepted") { _ = try PublicationListener() }
     try FileManager.default.removeItem(at: lock)
 
-    let server = try LocalServer(directory: dir)
-    server.serve { _ = try Inspector.inspect($0) }
-    let reply = try LocalTransport.call(request, directory: dir)
-    try require(reply.error == nil && reply.version == 1, "Real server did not acknowledge valid Git inspection")
-    let badReply = try LocalTransport.call(Request(kind: .json, value: "bad json"), directory: dir)
-    try require(badReply.error != nil, "Real server acknowledged invalid publisher data")
-    try rejects("Two servers acquired the same socket") { _ = try LocalServer(directory: dir) }
-    print("PASS real Unix socket publication, invalid data, lock permissions, and instance exclusion")
-
-    try verifyListenerSurvivesDescriptorExhaustion(in: dir, request: request)
-    try verifyConcurrentPublications(in: dir)
-}
-
-private final class Failures: @unchecked Sendable {
-    private let lock = NSLock()
-    private var messages: [String] = []
-    func add(_ message: String) { lock.withLock { messages.append(message) } }
-    var all: [String] { lock.withLock { messages } }
-}
-
-func verifyConcurrentPublications(in dir: URL) throws {
-    let directory = try LocalTransport.directory(environment: ["KAJO_DATA_DIR": dir.appendingPathComponent("busy").path])
-    let server = try LocalServer(directory: directory)
+    let listener = try PublicationListener()
     let started = DispatchSemaphore(value: 0)
     let release = DispatchSemaphore(value: 0)
-    server.serve { request in
-        if request.value == "slow" {
+    listener.serve(report: { message in fputs("\(message)\n", stderr) }) { request in
+        if request.value == #""slow""# {
             started.signal()
-            _ = release.wait(timeout: .now() + 30)
+            _ = release.wait(timeout: .now() + 10)
         }
+        _ = try Inspector.inspect(request)
     }
-    let publishers = DispatchGroup()
-    let failures = Failures()
-    func publishInBackground(_ value: String) {
-        DispatchQueue.global().async(group: publishers) {
-            do {
-                let reply = try LocalTransport.call(Request(kind: .json, value: value), directory: directory)
-                if let error = reply.error { failures.add(error) }
-            } catch { failures.add(error.localizedDescription) }
-        }
+    try LocalTransport.publish(request, directory: dir)
+    try LocalTransport.publish(Request(kind: .json, value: "[\n1\n]"), directory: dir)
+    try rejects("Real server acknowledged invalid publisher data") {
+        try LocalTransport.publish(Request(kind: .json, value: "bad json"), directory: dir)
     }
-    publishInBackground("slow")
+    try rejects("Oversized frame was sent") {
+        try LocalTransport.publish(Request(kind: .json, value: String(repeating: "x", count: 1024 * 1024)), directory: dir)
+    }
+    try rejects("Two servers acquired the same socket") { _ = try PublicationListener() }
+    print("PASS real Swift-to-Rust socket publication, framing, rejection, and instance exclusion")
+
+    try verifyListenerSurvivesDescriptorExhaustion(in: dir, request: request)
+    let acknowledged = DispatchSemaphore(value: 0)
+    DispatchQueue.global().async {
+        do {
+            try LocalTransport.publish(Request(kind: .json, value: #""slow""#), directory: dir)
+            acknowledged.signal()
+        } catch { fputs("\(error.localizedDescription)\n", stderr) }
+    }
     try require(started.wait(timeout: .now() + 5) == .success, "The slow publication did not start")
     let begun = ProcessInfo.processInfo.systemUptime
-    let fast = try LocalTransport.call(Request(kind: .json, value: "fast"), directory: directory)
-    try require(fast.error == nil && ProcessInfo.processInfo.systemUptime - begun < 2,
-                "A fast publication waited for a slow one")
-    for _ in 1..<LocalServer.workers {
-        // One at a time: a burst could overflow the listen backlog of four.
-        publishInBackground("slow")
-        try require(started.wait(timeout: .now() + 5) == .success, "A slow publication did not start")
-    }
-    publishInBackground("slow")
-    try require(started.wait(timeout: .now() + 0.5) == .timedOut, "More requests ran at once than the worker bound")
+    try LocalTransport.publish(Request(kind: .json, value: #""fast""#), directory: dir)
+    try require(ProcessInfo.processInfo.systemUptime - begun < 2, "A fast publication waited for a slow one")
     release.signal()
-    try require(started.wait(timeout: .now() + 5) == .success, "A queued publication did not run when a worker freed")
-    for _ in 0..<LocalServer.workers { release.signal() }
-    try require(publishers.wait(timeout: .now() + 10) == .success, "Slow publications did not finish")
-    try require(failures.all.isEmpty, "Publications failed: \(failures.all)")
-    print("PASS a slow publication does not hold up others, and concurrent requests stay bounded")
+    try require(acknowledged.wait(timeout: .now() + 5) == .success, "The slow publication failed")
+    print("PASS a slow publication does not hold up the Swift publication handler")
+}
+
+/// Connect without sending a frame, for descriptor and peer PID checks.
+private func connectToListener(at directory: URL) throws -> Int32 {
+    var address = sockaddr_un()
+    let path = Array(directory.appendingPathComponent("socket").path.utf8CString)
+    guard path.count <= MemoryLayout.size(ofValue: address.sun_path) else {
+        throw KajoError("Kajo's runtime socket path is too long.")
+    }
+    let length = MemoryLayout<sockaddr_un>.size
+    address.sun_len = UInt8(length)
+    address.sun_family = sa_family_t(AF_UNIX)
+    withUnsafeMutableBytes(of: &address.sun_path) { dest in
+        path.withUnsafeBytes { dest.copyBytes(from: $0) }
+    }
+    let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+    guard fd >= 0 else { throw KajoError("Could not create a test socket.") }
+    let connected = withUnsafePointer(to: &address) {
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, socklen_t(length)) }
+    }
+    guard connected == 0 else {
+        close(fd)
+        throw KajoError("Could not connect to Kajo's test socket.")
+    }
+    return fd
 }
 
 func verifyListenerSurvivesDescriptorExhaustion(in dir: URL, request: Request) throws {
@@ -358,11 +357,12 @@ func verifyListenerSurvivesDescriptorExhaustion(in dir: URL, request: Request) t
     var lowered = original
     lowered.rlim_cur = 256
     try require(setrlimit(RLIMIT_NOFILE, &lowered) == 0, "Could not lower the open-file limit")
-    let raised = LocalTransport.raiseOpenFileLimit()
+    let raised = try LocalTransport.raiseOpenFileLimit()
     var current = rlimit()
     try require(getrlimit(RLIMIT_NOFILE, &current) == 0 && current.rlim_cur == raised &&
                 raised == min(4096, original.rlim_max), "Kajo did not raise its open-file limit toward the hard limit")
-    try require(LocalTransport.raiseOpenFileLimit() == raised, "Raising the open-file limit again changed it")
+    let raisedAgain = try LocalTransport.raiseOpenFileLimit()
+    try require(raisedAgain == raised, "Raising the open-file limit again changed it")
     try require(setrlimit(RLIMIT_NOFILE, &lowered) == 0, "Could not lower the open-file limit")
     var spare: [Int32] = []
     var restored = false
@@ -383,24 +383,15 @@ func verifyListenerSurvivesDescriptorExhaustion(in dir: URL, request: Request) t
     try require(errno == EMFILE && !spare.isEmpty, "Could not exhaust descriptors for the listener test")
     close(spare.removeLast())
     // The client takes the last descriptor, so Kajo's accept fails with EMFILE.
-    let starved = try LocalTransport.makeSocket()
+    let starved = try connectToListener(at: dir)
     defer { close(starved) }
-    try LocalTransport.configure(starved)
-    let connected = try LocalTransport.withAddress(dir) { connect(starved, $0, $1) }
-    try require(connected == 0, "Could not queue a connection while descriptors were exhausted")
     Thread.sleep(forTimeInterval: 0.2)
     restore()
     // XNU closes a connection whose accept fails with EMFILE.
     var byte: UInt8 = 0
     try require(recv(starved, &byte, 1, MSG_DONTWAIT) == 0,
                 "The connection that arrived without a free descriptor stayed open; EMFILE was not exercised")
-    let reply = try LocalTransport.call(request, directory: dir)
-    try require(reply.error == nil && reply.version == 1, "The listener did not recover after EMFILE")
-    try require(LocalServer.listenerSurvives(EMFILE) && LocalServer.listenerSurvives(ECONNABORTED) &&
-                LocalServer.listenerSurvives(ENOBUFS) && LocalServer.listenerSurvives(ENOMEM) &&
-                LocalServer.listenerSurvives(ENFILE) && LocalServer.listenerSurvives(EAGAIN) &&
-                !LocalServer.listenerSurvives(EBADF) && !LocalServer.listenerSurvives(EINVAL),
-                "Accept failures were classified as permanent or transient incorrectly")
+    try LocalTransport.publish(request, directory: dir)
     print("PASS the listener paused through descriptor exhaustion and kept serving")
 }
 
@@ -464,10 +455,10 @@ func verifyDesktop(appExecutable: URL, cliExecutable: URL, in dir: URL) throws {
     let ready = wait(upTo: 10) {
         if !app.isRunning { return true }
         guard FileManager.default.fileExists(atPath: socket),
-              let reply = try? LocalTransport.call(Request(kind: .json, value: "null"), directory: dir) else {
+              (try? LocalTransport.publish(Request(kind: .json, value: "null"), directory: dir)) != nil else {
             return false
         }
-        return reply.version == 1 && reply.error == nil
+        return true
     }
     guard app.isRunning else {
         let kind = app.terminationReason == .uncaughtSignal ? "signal" : "status"
@@ -522,11 +513,9 @@ func stopListener(at directory: URL, waiting seconds: Double) {
     let deadline = ProcessInfo.processInfo.systemUptime + seconds
     var pid: pid_t = 0
     while pid <= 0 && ProcessInfo.processInfo.systemUptime < deadline {
-        if let fd = try? LocalTransport.makeSocket() {
-            if (try? LocalTransport.withAddress(directory) { connect(fd, $0, $1) }) == 0 {
-                var size = socklen_t(MemoryLayout<pid_t>.size)
-                if getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &size) != 0 { pid = 0 }
-            }
+        if let fd = try? connectToListener(at: directory) {
+            var size = socklen_t(MemoryLayout<pid_t>.size)
+            if getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &size) != 0 { pid = 0 }
             close(fd)
         }
         if pid <= 0 { Thread.sleep(forTimeInterval: 0.05) }

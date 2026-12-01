@@ -17,7 +17,7 @@ use std::{
 };
 
 const FRAME_LIMIT: usize = 1024 * 1024;
-const FRAME_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a publisher waits for Kajo's reply: the longest inspection, plus
 /// time to read the request, show the result and write the reply.
 pub const REPLY_TIMEOUT: Duration =

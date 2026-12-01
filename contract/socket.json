@@ -1,0 +1,116 @@
+{
+  "about": "Local publication socket, protocol version 1. Each case sends one raw frame and expects one reply line. See docs/protocol.md.",
+  "cases": [
+    {
+      "case": "a JSON publication installs a tree and replies with the version alone",
+      "send": "{\"version\":1,\"kind\":\"json\",\"value\":\"{\\\"runs\\\":[1,2]}\"}",
+      "reply": {"version": 1},
+      "view": {
+        "title": "JSON",
+        "text": "",
+        "tree": {"key": "$", "value": "Object (1)", "children": [
+          {"key": "runs", "value": "Array (2)", "children": [
+            {"key": "0", "value": "1", "children": []},
+            {"key": "1", "value": "2", "children": []}
+          ]}
+        ]}
+      }
+    },
+    {
+      "case": "object members keep source order",
+      "send": "{\"version\":1,\"kind\":\"json\",\"value\":\"{\\\"b\\\":1,\\\"a\\\":2}\"}",
+      "reply": {"version": 1},
+      "view": {
+        "title": "JSON",
+        "text": "",
+        "tree": {"key": "$", "value": "Object (2)", "children": [
+          {"key": "b", "value": "1", "children": []},
+          {"key": "a", "value": "2", "children": []}
+        ]}
+      }
+    },
+    {
+      "case": "every member of a repeated key is shown and marked",
+      "send": "{\"version\":1,\"kind\":\"json\",\"value\":\"{\\\"a\\\":1,\\\"a\\\":2}\"}",
+      "reply": {"version": 1},
+      "view": {
+        "title": "JSON",
+        "text": "",
+        "tree": {"key": "$", "value": "Object (2)", "children": [
+          {"key": "a (duplicate key)", "value": "1", "children": []},
+          {"key": "a (duplicate key)", "value": "2", "children": []}
+        ]}
+      }
+    },
+    {
+      "case": "large numbers keep their exact spelling",
+      "send": "{\"version\":1,\"kind\":\"json\",\"value\":\"[12345678901234567890123, 1.50]\"}",
+      "reply": {"version": 1},
+      "view": {
+        "title": "JSON",
+        "text": "",
+        "tree": {"key": "$", "value": "Array (2)", "children": [
+          {"key": "0", "value": "12345678901234567890123", "children": []},
+          {"key": "1", "value": "1.50", "children": []}
+        ]}
+      }
+    },
+    {
+      "case": "a pane hint is accepted and carries no permission",
+      "send": "{\"version\":1,\"kind\":\"json\",\"value\":\"true\",\"pane\":\"any-token\"}",
+      "reply": {"version": 1},
+      "view": {"title": "JSON", "text": "", "tree": {"key": "$", "value": "true", "children": []}}
+    },
+    {
+      "case": "unknown request fields are ignored",
+      "send": "{\"version\":1,\"kind\":\"json\",\"value\":\"null\",\"future\":true}",
+      "reply": {"version": 1},
+      "view": {"title": "JSON", "text": "", "tree": {"key": "$", "value": "null", "children": []}}
+    },
+    {
+      "case": "another protocol version is refused",
+      "send": "{\"version\":2,\"kind\":\"json\",\"value\":\"1\"}",
+      "reply": {"version": 1, "error": "Unsupported protocol version."}
+    },
+    {
+      "case": "the value must be valid JSON",
+      "send": "{\"version\":1,\"kind\":\"json\",\"value\":\"{\"}",
+      "reply": {"version": 1, "error": "*"}
+    },
+    {
+      "case": "the value is a string even when it contains JSON",
+      "send": "{\"version\":1,\"kind\":\"json\",\"value\":{\"runs\":1}}",
+      "reply": {"version": 1, "error": "*"}
+    },
+    {
+      "case": "there is no command execution kind",
+      "send": "{\"version\":1,\"kind\":\"exec\",\"value\":\"rm -rf /\"}",
+      "reply": {"version": 1, "error": "*"}
+    },
+    {
+      "case": "a relative path needs an explicit local directory",
+      "send": "{\"version\":1,\"kind\":\"path\",\"value\":\"README.md\"}",
+      "reply": {"version": 1, "error": "Relative paths need an explicit local directory."}
+    },
+    {
+      "case": "a commit needs an explicit repository",
+      "send": "{\"version\":1,\"kind\":\"commit\",\"value\":\"0123456789abcdef\"}",
+      "reply": {"version": 1, "error": "Choose the repository containing the commit."}
+    },
+    {
+      "case": "a commit ID is at least seven hexadecimal digits",
+      "send": "{\"version\":1,\"kind\":\"commit\",\"value\":\"abc\",\"directory\":\"/\"}",
+      "reply": {"version": 1, "error": "Select a hexadecimal commit ID (at least seven digits)."}
+    },
+    {
+      "case": "a commit ID never reaches Git as an option or expression",
+      "send": "{\"version\":1,\"kind\":\"commit\",\"value\":\"--output=/tmp/x\",\"directory\":\"/\"}",
+      "reply": {"version": 1, "error": "Select a hexadecimal commit ID (at least seven digits)."}
+    },
+    {
+      "case": "malformed frames get an error reply, not a dropped connection",
+      "send": "not json",
+      "reply": {"version": 1, "error": "*"}
+    }
+  ]
+}

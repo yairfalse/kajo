@@ -1161,7 +1161,6 @@ fn persists_project_identity_and_rejects_corruption() {
     assert!(Workspace::load(&path).is_err());
 }
 
-#[cfg(target_os = "macos")]
 #[test]
 fn bridge_refuses_unknown_keys_and_reports_a_panic_as_an_error() {
     use crate::bridge::{dispatch, respond};
@@ -1190,6 +1189,249 @@ fn bridge_refuses_unknown_keys_and_reports_a_panic_as_an_error() {
         call(r#"{"operation":"plugin_cancel","ticket":"after-panic"}"#),
         serde_json::json!({"value": true})
     );
+}
+
+#[test]
+fn bridge_drives_the_deck_and_returns_the_tab_strip_with_every_reply() {
+    use crate::bridge::{dispatch, respond};
+    use serde_json::json;
+    let call = |input: serde_json::Value| respond(input.to_string().as_bytes(), dispatch);
+    let deck = |action: serde_json::Value| {
+        let mut request = json!({"operation": "deck"});
+        request["deck"] = action;
+        let reply = call(request);
+        assert!(reply.get("error").is_none(), "{reply}");
+        reply["value"].clone()
+    };
+    deck(json!({"action": "close_all"}));
+    let opened = deck(
+        json!({"action": "open", "open": {"directory": "/tmp/bridge-a", "worktree": null, "workspace": null, "agent": null, "split": null}}),
+    );
+    let first = opened["result"].as_u64().unwrap();
+    let opened =
+        deck(json!({"action": "open", "open": {"directory": "/tmp/bridge-b", "split": "stacked"}}));
+    let second = opened["result"].as_u64().unwrap();
+    assert_eq!(opened["view"]["active"], second);
+    assert_eq!(opened["view"]["tabs"].as_array().unwrap().len(), 1);
+    assert_eq!(opened["view"]["tabs"][0]["title"], "bridge-a");
+    assert_eq!(opened["view"]["tabs"][0]["split"], second);
+    assert_eq!(opened["view"]["tabs"][0]["stacked"], true);
+
+    let token = opened["view"]["panes"][1]["attention_token"]
+        .as_str()
+        .unwrap();
+    let request = crate::attention::AttentionSignal::request(token, "Ready").unwrap();
+    let noted = deck(json!({"action": "note_attention", "request": request, "receipt": "r1"}));
+    assert_eq!(noted["result"]["workspace"], "/tmp/bridge-b");
+    assert_eq!(noted["view"]["tabs"][0]["attention"], true);
+    let next = deck(json!({"action": "next_attention"}));
+    assert_eq!(next["result"]["pane"], second);
+    assert_eq!(next["result"]["reason"], "Ready");
+    assert_eq!(next["view"]["tabs"][0]["attention"], false);
+
+    let closed = deck(json!({"action": "close", "pane": second}));
+    assert_eq!(closed["result"], first);
+    assert_eq!(closed["view"]["tabs"][0]["split"], serde_json::Value::Null);
+
+    let reply = call(
+        json!({"operation": "deck", "deck": {"action": "open", "open": {"directory": "relative"}}}),
+    );
+    assert_eq!(
+        reply["error"],
+        "The shell needs an absolute starting directory."
+    );
+    let reply = call(json!({"operation": "deck", "deck": {"action": "activate", "panee": 1}}));
+    assert!(reply["error"].as_str().unwrap().contains("unknown field"));
+    deck(json!({"action": "close_all"}));
+}
+
+/// Points the core at a scratch data directory for one test at a time. No
+/// other in-process test resolves locations, so the variable is safe while
+/// the guards take turns.
+struct DataDir {
+    _turn: std::sync::MutexGuard<'static, ()>,
+}
+
+impl DataDir {
+    fn set(path: &std::path::Path) -> Self {
+        static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let turn = TURN
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::env::set_var("KAJO_DATA_DIR", path);
+        Self { _turn: turn }
+    }
+}
+
+impl Drop for DataDir {
+    fn drop(&mut self) {
+        std::env::remove_var("KAJO_DATA_DIR");
+    }
+}
+
+#[test]
+fn bridge_serves_the_publication_socket_and_lets_the_desktop_answer_each_request() {
+    use crate::bridge::{dispatch, respond};
+    use serde_json::json;
+    let fixture = Fixture::new();
+    let _guard = DataDir::set(&fixture.0);
+    let call = |transport: serde_json::Value| {
+        respond(
+            json!({"operation": "transport", "transport": transport})
+                .to_string()
+                .as_bytes(),
+            dispatch,
+        )
+    };
+    assert_eq!(
+        call(json!({"action": "bind"})),
+        json!({"value": transport::WORKERS})
+    );
+    let again = call(json!({"action": "bind"}));
+    assert!(
+        again["error"].as_str().unwrap().contains("already running"),
+        "{again}"
+    );
+    assert_eq!(
+        call(json!({"action": "next", "timeout_ms": 50})),
+        json!({"value": null}),
+        "nothing published yet"
+    );
+
+    let publish = |value: &str| {
+        let directory = fixture.0.clone();
+        let request = Request::new(Selection::Json, value.into(), None);
+        thread::spawn(move || {
+            call(json!({"action": "publish", "directory": directory, "request": request}))
+        })
+    };
+    let accepted = publish("{\"ok\":true}");
+    let next = call(json!({"action": "next", "timeout_ms": 5000}));
+    let ticket = next["value"]["ticket"].as_u64().unwrap();
+    assert_eq!(next["value"]["request"]["kind"], "json");
+    assert_eq!(next["value"]["request"]["value"], "{\"ok\":true}");
+    assert_eq!(
+        call(json!({"action": "reply", "ticket": ticket, "error": null})),
+        json!({"value": true})
+    );
+    assert_eq!(accepted.join().unwrap(), json!({"value": true}));
+
+    let refused = publish("[]");
+    let next = call(json!({"action": "next", "timeout_ms": 5000}));
+    let ticket = next["value"]["ticket"].as_u64().unwrap();
+    call(json!({"action": "reply", "ticket": ticket, "error": "No pane is active."}));
+    assert_eq!(
+        refused.join().unwrap(),
+        json!({"error": "No pane is active."})
+    );
+    let stale = call(json!({"action": "reply", "ticket": ticket, "error": null}));
+    assert!(
+        stale["error"]
+            .as_str()
+            .unwrap()
+            .contains("no longer waiting"),
+        "{stale}"
+    );
+}
+
+#[test]
+fn bridge_answers_palette_rows_shortcuts_and_assignments_from_the_registry() {
+    use crate::bridge::{dispatch, respond};
+    use crate::commands::Platform;
+    use serde_json::json;
+    let (find_label, commands_chord, reserved_error) = match Platform::current() {
+        Platform::Mac => (
+            "⇧⌘F",
+            "primary+k",
+            "⌘K is reserved for Commands. Choose another shortcut.",
+        ),
+        Platform::Linux => (
+            "Ctrl+Shift+F",
+            "primary+shift+k",
+            "Ctrl+Shift+K is reserved for Commands. Choose another shortcut.",
+        ),
+    };
+    let fixture = Fixture::new();
+    // Bindings and plugins come from the data directory, not from the caller.
+    fs::write(
+        fixture.0.join("shortcuts.json"),
+        br#"{"builtin.new-shell": "", "builtin.find-in-terminal": "primary+shift+f"}"#,
+    )
+    .unwrap();
+    let _guard = DataDir::set(&fixture.0);
+    let call = |commands: serde_json::Value| {
+        let reply = respond(
+            json!({"operation": "commands", "commands": commands})
+                .to_string()
+                .as_bytes(),
+            dispatch,
+        );
+        assert!(reply.get("error").is_none(), "{reply}");
+        reply["value"].clone()
+    };
+    let available = json!([
+        "builtin.new-shell",
+        "builtin.find-in-terminal",
+        "builtin.next-attention"
+    ]);
+
+    let rows = call(
+        json!({"action": "entries", "available": available, "plugins_only": false, "query": "find"}),
+    );
+    assert_eq!(rows.as_array().unwrap().len(), 1);
+    assert_eq!(rows[0]["id"], "builtin.find-in-terminal");
+    assert_eq!(rows[0]["bindable"], true);
+    assert_eq!(rows[0]["shortcut"], find_label);
+
+    let shortcuts = call(json!({"action": "shortcuts", "available": available}));
+    assert_eq!(
+        shortcuts["builtin.new-shell"],
+        json!([]),
+        "a cleared command has no shortcut"
+    );
+    assert_eq!(
+        shortcuts["builtin.find-in-terminal"][0]["stored"],
+        "primary+shift+f"
+    );
+    assert_eq!(
+        shortcuts["builtin.find-in-terminal"][0]["gtk"],
+        "<Control><Shift>f"
+    );
+    assert_eq!(
+        shortcuts["builtin.find-in-terminal"][0]["mac"]["key_equivalent"],
+        "f"
+    );
+    assert_eq!(
+        shortcuts["builtin.next-attention"][0]["stored"],
+        "primary+shift+n"
+    );
+
+    let runs = call(
+        json!({"action": "command_for", "available": available, "chord": "<Control><Shift>n"}),
+    );
+    assert_eq!(runs, "builtin.next-attention");
+    let runs =
+        call(json!({"action": "command_for", "available": available, "chord": "primary+shift+zz"}));
+    assert_eq!(runs, serde_json::Value::Null);
+
+    let assignment = call(
+        json!({"action": "assign", "available": available, "id": "builtin.new-shell",
+        "choice": {"choice": "set", "chord": "primary+shift+n"}}),
+    );
+    assert_eq!(assignment["replaces"], "Next Attention");
+    assert_eq!(assignment["bindings"]["builtin.next-attention"], "");
+    assert_eq!(
+        assignment["bindings"]["builtin.new-shell"],
+        "primary+shift+n"
+    );
+    let reply = respond(
+        json!({"operation": "commands", "commands": {"action": "assign", "available": available,
+            "id": "builtin.new-shell", "choice": {"choice": "set", "chord": commands_chord}}})
+        .to_string()
+        .as_bytes(),
+        dispatch,
+    );
+    assert_eq!(reply["error"], reserved_error, "{reply}");
 }
 
 #[test]
