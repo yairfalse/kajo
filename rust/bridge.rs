@@ -1,4 +1,5 @@
 use crate::attention::{issue_attention_token, AttentionSignal};
+use crate::deck::{self, Deck, PaneId};
 use crate::workbench::{preview_file, work_sessions, ToolView};
 use crate::{
     agent_context, inspect, resolve_worktree, worktree_changes, AgentContext, AgentTool, Error,
@@ -8,9 +9,20 @@ use crate::{context, navigation, preferences};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
+    collections::HashMap,
     ffi::{c_char, CStr, CString},
     path::Path,
+    sync::{Mutex, MutexGuard, OnceLock, PoisonError},
 };
+
+/// The one deck of the running app. The desktop drives it through `Call::Deck`
+/// and redraws from the view that every reply carries.
+fn the_deck() -> MutexGuard<'static, Deck> {
+    static DECK: OnceLock<Mutex<Deck>> = OnceLock::new();
+    DECK.get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
 
 /// One request from the macOS app. Unknown keys are refused, so a renamed
 /// Swift field fails loudly instead of being read as absent. Variants without
@@ -18,6 +30,9 @@ use std::{
 #[derive(Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Call {
+    Deck {
+        deck: DeckCall,
+    },
     Inspect {
         request: Request,
     },
@@ -151,8 +166,129 @@ pub(crate) enum Call {
     },
 }
 
+/// One change to the deck. Every reply is `{"result": ..., "view": ...}`:
+/// the operation's own result and the whole tab strip to draw afterwards.
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum DeckCall {
+    View {},
+    Open {
+        open: deck::Open,
+    },
+    Activate {
+        pane: PaneId,
+    },
+    Close {
+        pane: PaneId,
+    },
+    CloseAll {},
+    Finished {
+        pane: PaneId,
+    },
+    Cycle {
+        forward: bool,
+    },
+    MoveTab {
+        offset: isize,
+    },
+    OtherPane {},
+    SetProgramTitle {
+        pane: PaneId,
+        title: String,
+    },
+    SetTabName {
+        pane: PaneId,
+        name: String,
+    },
+    ReturnTitle {
+        pane: PaneId,
+    },
+    PaneByToken {
+        pane_token: String,
+    },
+    NoteAttention {
+        request: Request,
+        receipt: String,
+    },
+    DismissAttention {
+        workspace: String,
+        context_source: context::Source,
+    },
+    NextAttention {},
+    LiveWorkspaceRoots {},
+    WorkspacePane {
+        root: String,
+    },
+    PreviousWorkspacePane {},
+    Layout {
+        root: String,
+        /// Each live shell's current directory, by pane.
+        directories: HashMap<PaneId, String>,
+    },
+    PrepareLayout {
+        entry: navigation::Entry,
+    },
+    Inherit {
+        child_directory: Option<String>,
+    },
+}
+
+fn drive(call: DeckCall) -> Result<Value> {
+    let mut deck = the_deck();
+    let result = match call {
+        DeckCall::View {} => Value::Null,
+        DeckCall::Open { open } => json!(deck.open(open)?),
+        DeckCall::Activate { pane } => json!(deck.activate(pane)),
+        DeckCall::Close { pane } => json!(deck.close(pane)),
+        DeckCall::CloseAll {} => {
+            deck.close_all();
+            Value::Null
+        }
+        DeckCall::Finished { pane } => {
+            deck.finished(pane);
+            Value::Null
+        }
+        DeckCall::Cycle { forward } => json!(deck.cycle(forward)),
+        DeckCall::MoveTab { offset } => json!(deck.move_tab(offset)),
+        DeckCall::OtherPane {} => json!(deck.other_pane()),
+        DeckCall::SetProgramTitle { pane, title } => json!(deck.set_program_title(pane, &title)),
+        DeckCall::SetTabName { pane, name } => json!(deck.set_tab_name(pane, &name)),
+        DeckCall::ReturnTitle { pane } => json!(deck.return_title(pane)),
+        DeckCall::PaneByToken { pane_token } => json!(deck.pane_by_token(&pane_token)),
+        DeckCall::NoteAttention { request, receipt } => {
+            let (workspace, source) =
+                deck.note_attention(AttentionSignal::read(request)?, receipt)?;
+            json!({ "workspace": workspace, "source": source })
+        }
+        DeckCall::DismissAttention {
+            workspace,
+            context_source,
+        } => {
+            deck.dismiss_attention(&workspace, &context_source);
+            Value::Null
+        }
+        DeckCall::NextAttention {} => json!(deck
+            .next_attention()
+            .map(|(pane, reason)| json!({ "pane": pane, "reason": reason }))),
+        DeckCall::LiveWorkspaceRoots {} => json!(deck.live_workspace_roots()),
+        DeckCall::WorkspacePane { root } => json!(deck.workspace_pane(&root)),
+        DeckCall::PreviousWorkspacePane {} => json!(deck.previous_workspace_pane()),
+        DeckCall::Layout { root, directories } => {
+            json!(deck.layout(&root, |pane| directories.get(&pane.id).cloned()))
+        }
+        DeckCall::PrepareLayout { entry } => {
+            let layout = deck::Layout::prepare(entry, |path| Path::new(path).is_dir())?;
+            deck.check_room(&layout)?;
+            json!(layout)
+        }
+        DeckCall::Inherit { child_directory } => json!(deck.inherit(child_directory.as_deref())),
+    };
+    Ok(json!({ "result": result, "view": deck.view() }))
+}
+
 pub(crate) fn dispatch(call: Call) -> Result<Value> {
     Ok(match call {
+        Call::Deck { deck } => drive(deck)?,
         Call::Inspect { request } => serde_json::to_value(inspect(&request)?)?,
         Call::Load { path } => serde_json::to_value(Workspace::load(Path::new(&path))?)?,
         Call::Save { path, workspace } => {

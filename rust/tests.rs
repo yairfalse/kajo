@@ -1161,7 +1161,6 @@ fn persists_project_identity_and_rejects_corruption() {
     assert!(Workspace::load(&path).is_err());
 }
 
-#[cfg(target_os = "macos")]
 #[test]
 fn bridge_refuses_unknown_keys_and_reports_a_panic_as_an_error() {
     use crate::bridge::{dispatch, respond};
@@ -1190,6 +1189,60 @@ fn bridge_refuses_unknown_keys_and_reports_a_panic_as_an_error() {
         call(r#"{"operation":"plugin_cancel","ticket":"after-panic"}"#),
         serde_json::json!({"value": true})
     );
+}
+
+#[test]
+fn bridge_drives_the_deck_and_returns_the_tab_strip_with_every_reply() {
+    use crate::bridge::{dispatch, respond};
+    use serde_json::json;
+    let call = |input: serde_json::Value| respond(input.to_string().as_bytes(), dispatch);
+    let deck = |action: serde_json::Value| {
+        let mut request = json!({"operation": "deck"});
+        request["deck"] = action;
+        let reply = call(request);
+        assert!(reply.get("error").is_none(), "{reply}");
+        reply["value"].clone()
+    };
+    deck(json!({"action": "close_all"}));
+    let opened = deck(
+        json!({"action": "open", "open": {"directory": "/tmp/bridge-a", "worktree": null, "workspace": null, "agent": null, "split": null}}),
+    );
+    let first = opened["result"].as_u64().unwrap();
+    let opened =
+        deck(json!({"action": "open", "open": {"directory": "/tmp/bridge-b", "split": "stacked"}}));
+    let second = opened["result"].as_u64().unwrap();
+    assert_eq!(opened["view"]["active"], second);
+    assert_eq!(opened["view"]["tabs"].as_array().unwrap().len(), 1);
+    assert_eq!(opened["view"]["tabs"][0]["title"], "bridge-a");
+    assert_eq!(opened["view"]["tabs"][0]["split"], second);
+    assert_eq!(opened["view"]["tabs"][0]["stacked"], true);
+
+    let token = opened["view"]["panes"][1]["attention_token"]
+        .as_str()
+        .unwrap();
+    let request = crate::attention::AttentionSignal::request(token, "Ready").unwrap();
+    let noted = deck(json!({"action": "note_attention", "request": request, "receipt": "r1"}));
+    assert_eq!(noted["result"]["workspace"], "/tmp/bridge-b");
+    assert_eq!(noted["view"]["tabs"][0]["attention"], true);
+    let next = deck(json!({"action": "next_attention"}));
+    assert_eq!(next["result"]["pane"], second);
+    assert_eq!(next["result"]["reason"], "Ready");
+    assert_eq!(next["view"]["tabs"][0]["attention"], false);
+
+    let closed = deck(json!({"action": "close", "pane": second}));
+    assert_eq!(closed["result"], first);
+    assert_eq!(closed["view"]["tabs"][0]["split"], serde_json::Value::Null);
+
+    let reply = call(
+        json!({"operation": "deck", "deck": {"action": "open", "open": {"directory": "relative"}}}),
+    );
+    assert_eq!(
+        reply["error"],
+        "The shell needs an absolute starting directory."
+    );
+    let reply = call(json!({"operation": "deck", "deck": {"action": "activate", "panee": 1}}));
+    assert!(reply["error"].as_str().unwrap().contains("unknown field"));
+    deck(json!({"action": "close_all"}));
 }
 
 #[test]
