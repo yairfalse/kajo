@@ -1,4 +1,5 @@
 pub mod attention;
+pub mod commands;
 pub mod context;
 mod core;
 pub mod deck;

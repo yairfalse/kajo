@@ -1245,6 +1245,115 @@ fn bridge_drives_the_deck_and_returns_the_tab_strip_with_every_reply() {
     deck(json!({"action": "close_all"}));
 }
 
+/// Points the core at a scratch data directory for one test. No other
+/// in-process test resolves locations, so the process-wide variable is safe.
+struct DataDir;
+
+impl DataDir {
+    fn set(path: &std::path::Path) -> Self {
+        std::env::set_var("KAJO_DATA_DIR", path);
+        Self
+    }
+}
+
+impl Drop for DataDir {
+    fn drop(&mut self) {
+        std::env::remove_var("KAJO_DATA_DIR");
+    }
+}
+
+#[test]
+fn bridge_answers_palette_rows_shortcuts_and_assignments_from_the_registry() {
+    use crate::bridge::{dispatch, respond};
+    use serde_json::json;
+    let fixture = Fixture::new();
+    // Bindings and plugins come from the data directory, not from the caller.
+    fs::write(
+        fixture.0.join("shortcuts.json"),
+        br#"{"builtin.new-shell": "", "builtin.find-in-terminal": "primary+shift+f"}"#,
+    )
+    .unwrap();
+    let _guard = DataDir::set(&fixture.0);
+    let call = |commands: serde_json::Value| {
+        let reply = respond(
+            json!({"operation": "commands", "commands": commands})
+                .to_string()
+                .as_bytes(),
+            dispatch,
+        );
+        assert!(reply.get("error").is_none(), "{reply}");
+        reply["value"].clone()
+    };
+    let available = json!([
+        "builtin.new-shell",
+        "builtin.find-in-terminal",
+        "builtin.next-attention"
+    ]);
+
+    let rows = call(
+        json!({"action": "entries", "available": available, "plugins_only": false, "query": "find"}),
+    );
+    assert_eq!(rows.as_array().unwrap().len(), 1);
+    assert_eq!(rows[0]["id"], "builtin.find-in-terminal");
+    assert_eq!(rows[0]["bindable"], true);
+    let label = rows[0]["shortcut"].as_str().unwrap();
+    assert!(label == "⇧⌘F" || label == "Ctrl+Shift+F", "{label}");
+
+    let shortcuts = call(json!({"action": "shortcuts", "available": available}));
+    assert_eq!(
+        shortcuts["builtin.new-shell"],
+        json!([]),
+        "a cleared command has no shortcut"
+    );
+    assert_eq!(
+        shortcuts["builtin.find-in-terminal"][0]["stored"],
+        "primary+shift+f"
+    );
+    assert_eq!(
+        shortcuts["builtin.find-in-terminal"][0]["gtk"],
+        "<Control><Shift>f"
+    );
+    assert_eq!(
+        shortcuts["builtin.find-in-terminal"][0]["mac"]["key_equivalent"],
+        "f"
+    );
+    assert_eq!(
+        shortcuts["builtin.next-attention"][0]["stored"],
+        "primary+shift+n"
+    );
+
+    let runs = call(
+        json!({"action": "command_for", "available": available, "chord": "<Control><Shift>n"}),
+    );
+    assert_eq!(runs, "builtin.next-attention");
+    let runs =
+        call(json!({"action": "command_for", "available": available, "chord": "primary+shift+zz"}));
+    assert_eq!(runs, serde_json::Value::Null);
+
+    let assignment = call(
+        json!({"action": "assign", "available": available, "id": "builtin.new-shell",
+        "choice": {"choice": "set", "chord": "primary+shift+n"}}),
+    );
+    assert_eq!(assignment["replaces"], "Next Attention");
+    assert_eq!(assignment["bindings"]["builtin.next-attention"], "");
+    assert_eq!(
+        assignment["bindings"]["builtin.new-shell"],
+        "primary+shift+n"
+    );
+    let reply = respond(
+        json!({"operation": "commands", "commands": {"action": "assign", "available": available,
+            "id": "builtin.new-shell", "choice": {"choice": "set", "chord": "primary+shift+k"}}})
+        .to_string()
+        .as_bytes(),
+        dispatch,
+    );
+    let error = reply["error"].as_str().unwrap();
+    assert!(
+        error.contains("reserved for Commands") || error.contains("Press"),
+        "{error}"
+    );
+}
+
 #[test]
 fn json_inspector_keeps_member_order_and_shows_every_duplicate_key() {
     let tree = |json: &str| {
