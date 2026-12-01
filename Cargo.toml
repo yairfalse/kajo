@@ -25,6 +25,10 @@ name = "git_plugin"
 path = "Tests/git_plugin.rs"
 
 [[test]]
+name = "contract"
+path = "Tests/contract.rs"
+
+[[test]]
 name = "desktop"
 path = "Tests/desktop.rs"
 required-features = ["linux-desktop"]

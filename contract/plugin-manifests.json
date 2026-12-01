@@ -1,0 +1,95 @@
+{
+  "about": "Plugin manifest registration, version 1. \"ok\" means `kajo plugin import --apply` accepts it. See docs/git-plugin.md#public-plugin-contract.",
+  "cases": [
+    {
+      "case": "a minimal manifest registers",
+      "manifest": {"version": 1, "id": "example.review", "label": "Example Review", "executable": "/bin/cat",
+                   "commands": [{"id": "show", "label": "Show Review"}]},
+      "expect": "ok"
+    },
+    {
+      "case": "every context, hidden actions and confirmation are declarable",
+      "manifest": {"version": 1, "id": "example.full", "label": "Full", "executable": "/bin/cat",
+                   "arguments": ["--literal", "no shell expansion: $HOME"],
+                   "output": "text",
+                   "commands": [
+                     {"id": "none", "label": "None", "context": "none"},
+                     {"id": "tree", "label": "Tree", "context": "worktree"},
+                     {"id": "sel", "label": "Selection", "context": "selection"},
+                     {"id": "both", "label": "Both", "context": "worktree_selection", "hidden": true, "confirm": true}
+                   ]},
+      "expect": "ok"
+    },
+    {
+      "case": "the bundled Git ID is reserved",
+      "manifest": {"version": 1, "id": "kajo.git", "label": "Git", "executable": "/bin/cat",
+                   "commands": [{"id": "show", "label": "Show"}]},
+      "expect": {"error": "That plugin ID is reserved by Kajo."}
+    },
+    {
+      "case": "the builtin namespace is reserved",
+      "manifest": {"version": 1, "id": "builtin.palette", "label": "Palette", "executable": "/bin/cat",
+                   "commands": [{"id": "show", "label": "Show"}]},
+      "expect": {"error": "That plugin ID is reserved by Kajo."}
+    },
+    {
+      "case": "plugin IDs are lowercase ASCII",
+      "manifest": {"version": 1, "id": "Example", "label": "Example", "executable": "/bin/cat",
+                   "commands": [{"id": "show", "label": "Show"}]},
+      "expect": {"error": "Use a plugin ID of 1–80 lowercase ASCII letters, digits, dots or hyphens."}
+    },
+    {
+      "case": "labels have no control characters",
+      "manifest": {"version": 1, "id": "example", "label": "Two\nLines", "executable": "/bin/cat",
+                   "commands": [{"id": "show", "label": "Show"}]},
+      "expect": {"error": "Use a nonempty plugin name of up to 160 bytes without control characters."}
+    },
+    {
+      "case": "the executable path is absolute; nothing is looked up on PATH",
+      "manifest": {"version": 1, "id": "example", "label": "Example", "executable": "cat",
+                   "commands": [{"id": "show", "label": "Show"}]},
+      "expect": {"error": "Use an absolute path to the plugin executable."}
+    },
+    {
+      "case": "the executable is installed",
+      "manifest": {"version": 1, "id": "example", "label": "Example", "executable": "/nonexistent/kajo-plugin",
+                   "commands": [{"id": "show", "label": "Show"}]},
+      "expect": {"error": "Choose an installed executable file."}
+    },
+    {
+      "case": "command IDs contain no dots",
+      "manifest": {"version": 1, "id": "example", "label": "Example", "executable": "/bin/cat",
+                   "commands": [{"id": "a.b", "label": "Show"}]},
+      "expect": {"error": "Invalid plugin manifest."}
+    },
+    {
+      "case": "command IDs are unique",
+      "manifest": {"version": 1, "id": "example", "label": "Example", "executable": "/bin/cat",
+                   "commands": [{"id": "show", "label": "One"}, {"id": "show", "label": "Two"}]},
+      "expect": {"error": "Invalid plugin manifest."}
+    },
+    {
+      "case": "a manifest declares at least one command",
+      "manifest": {"version": 1, "id": "example", "label": "Example", "executable": "/bin/cat", "commands": []},
+      "expect": {"error": "Invalid plugin manifest."}
+    },
+    {
+      "case": "another manifest version is refused",
+      "manifest": {"version": 2, "id": "example", "label": "Example", "executable": "/bin/cat",
+                   "commands": [{"id": "show", "label": "Show"}]},
+      "expect": {"error": "Invalid plugin manifest."}
+    },
+    {
+      "case": "unknown manifest fields are refused",
+      "manifest": {"version": 1, "id": "example", "label": "Example", "executable": "/bin/cat", "shell": true,
+                   "commands": [{"id": "show", "label": "Show"}]},
+      "expect": {"error": "*"}
+    },
+    {
+      "case": "unknown contexts are refused",
+      "manifest": {"version": 1, "id": "example", "label": "Example", "executable": "/bin/cat",
+                   "commands": [{"id": "show", "label": "Show", "context": "transcript"}]},
+      "expect": {"error": "*"}
+    }
+  ]
+}

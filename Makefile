@@ -53,7 +53,7 @@ package: build
 		mv "$$stage/kajo.tar.gz" ".build/kajo-linux-$(ARCH).tar.gz"
 
 test-core test:
-	cargo test --locked --lib --test git_plugin
+	cargo test --locked --lib --test git_plugin --test contract
 
 test-desktop: build
 	cargo test --locked --release --features linux-desktop --test desktop
@@ -83,7 +83,7 @@ run: $(APP_EXECUTABLE)
 	open $(APP)
 
 test: .build/kajo-tests
-	cargo test --locked --lib --test git_plugin
+	cargo test --locked --lib --test git_plugin --test contract
 	.build/kajo-tests
 
 test-core: .build/kajo-tests
