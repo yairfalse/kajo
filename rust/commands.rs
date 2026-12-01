@@ -294,7 +294,7 @@ macro_rules! builtins {
 
 builtins! {
     "new-shell", "New Shell", "Open another terminal in the current local directory",
-        mac: ["primary+t"], linux: ["primary+shift+t"];
+        mac: ["primary+t", "primary+shift+t"], linux: ["primary+shift+t"];
     "close-pane", "Close Pane", "Close the active terminal",
         mac: ["primary+w"], linux: ["primary+shift+w"];
     "rename-tab", "Rename Tab", "Name the active tab; leave it blank to use the shell title",
@@ -582,6 +582,9 @@ pub struct Snapshot {
     pub keys: BTreeMap<String, Vec<Key>>,
     /// What to tell the user before recording a chord.
     pub hint: &'static str,
+    /// What could not be read, such as a corrupt shortcuts file. The
+    /// snapshot still serves every default, so the desktop stays usable.
+    pub warnings: Vec<String>,
 }
 
 /// The built-in and plugin commands available in one desktop, with the
@@ -764,6 +767,7 @@ impl Registry {
             entries,
             keys,
             hint: self.recording_hint(),
+            warnings: Vec::new(),
         }
     }
 
@@ -1032,7 +1036,10 @@ mod tests {
     #[test]
     fn shortcuts_show_defaults_until_the_user_overrides_clears_or_claims_them() {
         let open = registry(Platform::Mac, &[]);
-        assert_eq!(open.shortcuts("builtin.new-shell"), [chord("primary+t")]);
+        assert_eq!(
+            open.shortcuts("builtin.new-shell"),
+            [chord("primary+t"), chord("primary+shift+t")]
+        );
         assert_eq!(open.entries(false)[0].shortcut.as_deref(), Some("⌘T"));
         assert_eq!(
             open.command_for(&chord("primary+equal")).as_deref(),
@@ -1050,9 +1057,10 @@ mod tests {
                 ("builtin.find-in-terminal", "⌥⌘F"),
             ],
         );
-        assert!(
-            rebound.active_defaults("builtin.new-shell").is_empty(),
-            "a claimed default steps aside"
+        assert_eq!(
+            rebound.active_defaults("builtin.new-shell"),
+            [chord("primary+shift+t")],
+            "only the claimed default steps aside"
         );
         assert_eq!(
             rebound.command_for(&chord("primary+t")).as_deref(),
@@ -1091,7 +1099,7 @@ mod tests {
         let registry = registry(Platform::Mac, &[("gone.plugin.show", "primary+t")]);
         assert_eq!(
             registry.shortcuts("builtin.new-shell"),
-            [chord("primary+t")]
+            [chord("primary+t"), chord("primary+shift+t")]
         );
         assert_eq!(
             registry.command_for(&chord("primary+t")).as_deref(),
@@ -1115,7 +1123,10 @@ mod tests {
         assert_eq!(linux.command_for(&chord("primary+shift+x")), None);
 
         let mac = registry(Platform::Mac, &bindings);
-        assert_eq!(mac.shortcuts("builtin.new-shell"), [chord("primary+t")]);
+        assert_eq!(
+            mac.shortcuts("builtin.new-shell"),
+            [chord("primary+t"), chord("primary+shift+t")]
+        );
         assert_eq!(mac.command_for(&modified), None);
     }
 

@@ -418,9 +418,31 @@ fn registry(available: &[String]) -> Result<Registry> {
     ))
 }
 
+/// Unlike an assignment, a snapshot never fails: what cannot be read is
+/// left out and named in `warnings`, so a corrupt shortcuts file leaves
+/// every default working and the file untouched.
+fn snapshot(available: &[String]) -> commands::Snapshot {
+    let mut warnings = Vec::new();
+    let manifests = crate::plugin::load_current().unwrap_or_else(|error| {
+        warnings.push(format!("Plugins: {error}"));
+        Vec::new()
+    });
+    let bindings = crate::Locations::resolve()
+        .and_then(|paths| crate::plugin::load_bindings(&paths.data))
+        .unwrap_or_else(|error| {
+            warnings.push(format!("Shortcuts: {error}"));
+            crate::plugin::Bindings::new()
+        });
+    let available: Vec<&str> = available.iter().map(String::as_str).collect();
+    let mut snapshot =
+        Registry::new(Platform::current(), &available, &manifests, bindings).snapshot();
+    snapshot.warnings = warnings;
+    snapshot
+}
+
 fn consult(call: CommandsCall) -> Result<Value> {
     Ok(match call {
-        CommandsCall::Snapshot { available } => json!(registry(&available)?.snapshot()),
+        CommandsCall::Snapshot { available } => json!(snapshot(&available)),
         CommandsCall::Rank { rows, query } => json!(commands::rank(&rows, &query)),
         CommandsCall::Assign {
             available,

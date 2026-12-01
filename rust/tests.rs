@@ -1455,6 +1455,47 @@ fn bridge_answers_snapshots_rankings_and_assignments_from_the_registry() {
 }
 
 #[test]
+fn a_corrupt_shortcuts_file_keeps_every_default_and_is_never_overwritten() {
+    use crate::bridge::{dispatch, respond};
+    use serde_json::json;
+    let fixture = Fixture::new();
+    let corrupt = br#"{"builtin.new-shell": "#;
+    fs::write(fixture.0.join("shortcuts.json"), corrupt).unwrap();
+    let _guard = DataDir::set(&fixture.0);
+    let ask = |commands: serde_json::Value| {
+        respond(
+            json!({"operation": "commands", "commands": commands})
+                .to_string()
+                .as_bytes(),
+            dispatch,
+        )
+    };
+    let available = json!(["builtin.new-shell", "builtin.next-attention"]);
+
+    let reply = ask(json!({"action": "snapshot", "available": available}));
+    let snapshot = &reply["value"];
+    assert_eq!(
+        snapshot["keys"]["builtin.next-attention"][0]["stored"], "primary+shift+n",
+        "defaults still apply: {reply}"
+    );
+    let warnings = snapshot["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 1, "{reply}");
+    assert!(
+        warnings[0].as_str().unwrap().starts_with("Shortcuts: "),
+        "{reply}"
+    );
+
+    let refused = ask(json!({"action": "assign", "available": available,
+        "id": "builtin.new-shell", "choice": {"choice": "clear"}}));
+    assert!(refused["error"].is_string(), "{refused}");
+    assert_eq!(
+        fs::read(fixture.0.join("shortcuts.json")).unwrap(),
+        corrupt,
+        "the user's file is left as it was"
+    );
+}
+
+#[test]
 fn json_inspector_keeps_member_order_and_shows_every_duplicate_key() {
     let tree = |json: &str| {
         inspect(&Request::new(Selection::Json, json.into(), None)).map(|view| view.tree.unwrap())
