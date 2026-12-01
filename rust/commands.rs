@@ -411,6 +411,15 @@ pub fn reserved(platform: Platform) -> Vec<(Chord, &'static str)> {
         .collect()
 }
 
+/// "A", "A and B", "A, B and C".
+fn spoken_list(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [only] => only.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
 /// The ID a desktop used to derive from a built-in's title. Every
 /// `BUILTINS` entry still satisfies it, so saved bindings keep working.
 pub fn builtin_id(title: &str) -> String {
@@ -743,15 +752,21 @@ impl Registry {
                     .collect::<BTreeSet<_>>();
                 conflicts.extend(self.command_for(&chord).filter(|other| other != id));
                 if !conflicts.is_empty() {
-                    let names = conflicts
-                        .into_iter()
-                        .map(|other| {
-                            let name = self.title_of(&other).unwrap_or_else(|| other.clone());
-                            bindings.insert(other, String::new());
-                            name
-                        })
-                        .collect::<Vec<_>>();
-                    replaces = Some(names.join(", "));
+                    let mut names = Vec::new();
+                    let mut elsewhere = 0;
+                    for other in conflicts {
+                        match self.title_of(&other) {
+                            Some(title) => names.push(title),
+                            None => elsewhere += 1,
+                        }
+                        bindings.insert(other, String::new());
+                    }
+                    match elsewhere {
+                        0 => {}
+                        1 => names.push("a command not available here".to_owned()),
+                        count => names.push(format!("{count} commands not available here")),
+                    }
+                    replaces = Some(spoken_list(&names));
                 }
                 bindings.insert(id.to_owned(), chord.to_string());
             }
@@ -1077,6 +1092,45 @@ mod tests {
     }
 
     #[test]
+    fn a_replacement_names_known_commands_and_counts_the_rest() {
+        let registry = Registry::new(
+            Platform::Linux,
+            &["builtin.new-shell", "builtin.next-attention"],
+            &[],
+            [("gone.plugin.show".to_owned(), "primary+shift+j".to_owned())].into(),
+        );
+        let set = Choice::Set {
+            chord: "primary+shift+n".into(),
+        };
+        let taken = registry.assign("builtin.new-shell", &set).unwrap();
+        assert_eq!(taken.replaces.as_deref(), Some("Next Attention"));
+
+        let both = Registry::new(
+            Platform::Linux,
+            &["builtin.new-shell", "builtin.next-attention"],
+            &[],
+            [
+                (
+                    "builtin.next-attention".to_owned(),
+                    "primary+shift+j".to_owned(),
+                ),
+                ("gone.plugin.show".to_owned(), "primary+shift+j".to_owned()),
+            ]
+            .into(),
+        );
+        let set = Choice::Set {
+            chord: "primary+shift+j".into(),
+        };
+        let assignment = both.assign("builtin.new-shell", &set).unwrap();
+        assert_eq!(
+            assignment.replaces.as_deref(),
+            Some("Next Attention and a command not available here")
+        );
+        assert_eq!(assignment.bindings["gone.plugin.show"], "");
+        assert_eq!(assignment.bindings["builtin.next-attention"], "");
+    }
+
+    #[test]
     fn reassigning_reports_all_saved_owners_before_displacing_disabled_plugins() {
         let entries = [
             ("example.review.show", "⇧⌘J"),
@@ -1105,7 +1159,8 @@ mod tests {
             .unwrap();
         assert_eq!(
             assignment.replaces.as_deref(),
-            Some("example.review.show, gone.plugin.show, old.plugin.show")
+            Some("3 commands not available here"),
+            "the user never sees an internal ID"
         );
         assert_eq!(active.bindings()["example.review.show"], "⇧⌘J");
         for id in ["example.review.show", "gone.plugin.show", "old.plugin.show"] {
