@@ -403,16 +403,13 @@ pub fn reserved(platform: Platform) -> Vec<(Chord, &'static str)> {
             ("primary+8", "Tab 8"),
             ("primary+9", "Last Tab"),
         ],
-        Platform::Linux => &[
-            ("primary+shift+c", "Copy"),
-            ("primary+shift+v", "Paste"),
-        ],
+        Platform::Linux => &[("primary+shift+c", "Copy"), ("primary+shift+v", "Paste")],
     };
     std::iter::once((palette_chord(platform), "Commands"))
         .chain(
-            names
-                .iter()
-                .map(|(chord, title)| (Chord::parse(chord).expect("reserved chords parse"), *title)),
+            names.iter().map(|(chord, title)| {
+                (Chord::parse(chord).expect("reserved chords parse"), *title)
+            }),
         )
         .collect()
 }
