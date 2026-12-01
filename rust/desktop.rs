@@ -49,7 +49,10 @@ mod linux {
     use std::{
         cell::{Cell, RefCell},
         io::{Read, Write},
-        os::{fd::AsRawFd, unix::net::UnixStream},
+        os::{
+            fd::AsRawFd,
+            unix::{fs::OpenOptionsExt, net::UnixStream},
+        },
         path::{Path, PathBuf},
         rc::Rc,
         sync::{mpsc, Arc},
@@ -227,6 +230,87 @@ mod linux {
             });
         }
         refresh
+    }
+
+    /// Created in Kajo's data directory when the keyboard hints are dismissed.
+    pub(super) const INTRO_MARKER: &str = "intro-dismissed";
+
+    /// Whether to show the one-line keyboard hints: only for a resolved data
+    /// directory, never for an isolated profile (KAJO_DATA_DIR, which tests
+    /// and probes use), and never again after "Got it".
+    pub(super) fn intro_wanted(data: Option<&Path>, isolated: bool) -> bool {
+        !isolated
+            && data.is_some_and(|data| std::fs::symlink_metadata(data.join(INTRO_MARKER)).is_err())
+    }
+
+    /// A line of keyboard hints under the shell. A status message takes its
+    /// place while one is shown; "Got it" hides it for good.
+    pub(super) fn intro_line(
+        data: &Path,
+        wanted: bool,
+        status: &gtk::Label,
+        focus: impl Fn() + 'static,
+    ) -> gtk::Box {
+        let line = gtk::Box::new(gtk::Orientation::Horizontal, 14);
+        line.add_css_class("kajo-intro");
+        line.update_property(&[gtk::accessible::Property::Label("Keyboard hints")]);
+        for (keys, label) in [
+            ("Ctrl+Shift+K", "commands"),
+            ("Ctrl+Shift+T", "new tab"),
+            ("Ctrl+Shift+D", "split"),
+            ("Ctrl+Shift+F", "find"),
+        ] {
+            let pair = gtk::Box::new(gtk::Orientation::Horizontal, 5);
+            let key = gtk::Label::new(Some(keys));
+            key.add_css_class("kajo-key");
+            pair.append(&key);
+            pair.append(&gtk::Label::new(Some(label)));
+            line.append(&pair);
+        }
+        let settings = gtk::Label::new(Some("settings in the palette"));
+        settings.set_hexpand(true);
+        settings.set_xalign(0.0);
+        line.append(&settings);
+        let got_it = gtk::Button::with_label("Got it");
+        got_it.set_focus_on_click(false);
+        got_it.set_tooltip_text(Some(
+            "Hide these hints. The command palette lists everything.",
+        ));
+        line.append(&got_it);
+        let wanted = Rc::new(Cell::new(wanted));
+        let update = {
+            let (line, wanted) = (line.downgrade(), wanted.clone());
+            move |status: &gtk::Label| {
+                if let Some(line) = line.upgrade() {
+                    line.set_visible(wanted.get() && status.label().is_empty());
+                }
+            }
+        };
+        update(status);
+        status.connect_label_notify(update.clone());
+        got_it.connect_clicked({
+            let (data, status) = (data.to_owned(), status.downgrade());
+            move |_| {
+                wanted.set(false);
+                let remembered = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .mode(0o600)
+                    .custom_flags(libc::O_NOFOLLOW)
+                    .open(data.join(INTRO_MARKER));
+                if let Some(status) = status.upgrade() {
+                    if let Err(error) = remembered {
+                        status.set_text(&safe(&format!(
+                            "The hints are hidden for now; Kajo could not remember that: {error}"
+                        )));
+                    }
+                    update(&status);
+                }
+                focus();
+            }
+        });
+        line
     }
 
     /// A title bar action that shows the focus bar while its instrument is open.
@@ -676,6 +760,16 @@ mod linux {
             commands_button.update_property(&[gtk::accessible::Property::Label("Commands")]);
             header.pack_end(&commands_button);
             window.set_titlebar(Some(&header));
+            let isolated = std::env::var_os("KAJO_DATA_DIR").is_some();
+            root.append(&intro_line(
+                &data,
+                intro_wanted(Some(&data), isolated),
+                &status,
+                {
+                    let deck = deck.clone();
+                    move || deck.focus()
+                },
+            ));
             root.append(&status);
             let shell = gtk::Overlay::new();
             shell.set_child(Some(&root));
@@ -2820,10 +2914,13 @@ mod linux {
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
-    use super::{linux::repository_chooser, palette::Palette};
+    use super::{
+        linux::{intro_line, intro_wanted, repository_chooser, INTRO_MARKER},
+        palette::Palette,
+    };
     use gtk::{glib, prelude::*};
     use std::{
-        cell::RefCell,
+        cell::{Cell, RefCell},
         fs,
         os::unix::fs::DirBuilderExt,
         path::Path,
@@ -2858,6 +2955,69 @@ mod tests {
                 .unwrap();
             assert!(status.success());
         }
+    }
+
+    #[test]
+    fn the_keyboard_hint_shows_once_yields_to_status_and_got_it_is_remembered() {
+        gtk::test_synced(|| {
+            let data = std::env::temp_dir().join(format!("kajo-intro-{}", std::process::id()));
+            fs::DirBuilder::new().mode(0o700).create(&data).unwrap();
+            assert!(!intro_wanted(None, false), "no data directory, no hint");
+            assert!(
+                !intro_wanted(Some(&data), true),
+                "isolated profiles skip it"
+            );
+            assert!(intro_wanted(Some(&data), false));
+
+            let status = gtk::Label::new(None);
+            let focused = Rc::new(Cell::new(false));
+            let line = intro_line(&data, true, &status, {
+                let focused = focused.clone();
+                move || focused.set(true)
+            });
+            let mut texts = Vec::new();
+            let mut button = None;
+            let mut child = line.first_child();
+            while let Some(widget) = child {
+                if let Some(found) = widget.downcast_ref::<gtk::Button>() {
+                    button = Some(found.clone());
+                } else if let Some(label) = widget.downcast_ref::<gtk::Label>() {
+                    texts.push(label.text().to_string());
+                } else {
+                    let mut part = widget.first_child();
+                    let mut pair = Vec::new();
+                    while let Some(label) = part.and_downcast::<gtk::Label>() {
+                        pair.push(label.text().to_string());
+                        part = label.next_sibling();
+                    }
+                    texts.push(pair.join(" "));
+                }
+                child = widget.next_sibling();
+            }
+            assert_eq!(
+                texts.join(" · "),
+                "Ctrl+Shift+K commands · Ctrl+Shift+T new tab · Ctrl+Shift+D split · \
+                 Ctrl+Shift+F find · settings in the palette"
+            );
+            assert!(line.is_visible());
+            status.set_text("Working…");
+            assert!(!line.is_visible(), "a status message takes the line");
+            status.set_text("");
+            assert!(line.is_visible());
+
+            button.expect("a Got it button").emit_clicked();
+            assert!(!line.is_visible() && focused.get());
+            let marker = fs::metadata(data.join(INTRO_MARKER)).unwrap();
+            assert!(
+                marker.is_file() && marker.len() == 0,
+                "an empty marker file"
+            );
+            assert!(!intro_wanted(Some(&data), false), "dismissal persists");
+            status.set_text("Later");
+            status.set_text("");
+            assert!(!line.is_visible(), "gone for good");
+            fs::remove_dir_all(&data).unwrap();
+        });
     }
 
     #[test]
