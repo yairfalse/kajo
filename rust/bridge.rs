@@ -1,5 +1,5 @@
 use crate::attention::{issue_attention_token, AttentionSignal};
-use crate::commands::{self, Chord, Platform, Registry};
+use crate::commands::{self, Platform, Registry};
 use crate::deck::{self, Deck, PaneId};
 use crate::transport::{FRAME_TIMEOUT, REPLY_TIMEOUT};
 use crate::workbench::{preview_file, work_sessions, ToolView};
@@ -417,25 +417,14 @@ pub(crate) enum CommandsCall {
     },
     /// Rank native palette rows, including temporary choices.
     Rank { rows: Vec<SearchRow>, query: String },
-    /// Palette rows matching `query`, best first.
-    Entries {
-        available: Vec<String>,
-        plugins_only: bool,
-        query: String,
-    },
-    /// Every chord that runs each available built-in, for menus and accelerators.
-    Shortcuts { available: Vec<String> },
-    /// The command a pressed chord runs.
-    CommandFor {
-        available: Vec<String>,
-        chord: String,
-    },
-    /// The bindings that give `id` the user's choice, to confirm and then save.
+    /// The bindings that give `id` the user's choice, to confirm and then
+    /// save. `loaded` is what the desktop read, so the answer matches what
+    /// the user sees; the save checks the file has not changed since.
     Assign {
         available: Vec<String>,
         id: String,
         choice: commands::Choice,
-        loaded: Option<CommandInputs>,
+        loaded: CommandInputs,
     },
 }
 
@@ -444,16 +433,6 @@ pub(crate) enum CommandsCall {
 pub(crate) struct CommandInputs {
     manifests: Vec<crate::plugin::Manifest>,
     bindings: crate::plugin::Bindings,
-}
-
-fn registry(available: &[String]) -> Result<Registry> {
-    let available: Vec<&str> = available.iter().map(String::as_str).collect();
-    Ok(Registry::new(
-        Platform::current(),
-        &available,
-        &crate::plugin::load_current()?,
-        crate::plugin::load_bindings(&crate::Locations::resolve()?.data)?,
-    ))
 }
 
 fn command_keys(registry: &Registry, platform: Platform, id: &str) -> Vec<Value> {
@@ -495,38 +474,14 @@ fn consult(call: CommandsCall) -> Result<Value> {
             .into_iter()
             .map(|row| row.index)
             .collect::<Vec<_>>()),
-        CommandsCall::Entries {
-            available,
-            plugins_only,
-            query,
-        } => {
-            let entries = registry(&available)?.entries(plugins_only);
-            json!(commands::matching(&entries, &query))
-        }
-        CommandsCall::Shortcuts { available } => {
-            let registry = registry(&available)?;
-            json!(available
-                .iter()
-                .map(|id| (id, command_keys(&registry, platform, id)))
-                .collect::<HashMap<_, _>>())
-        }
-        CommandsCall::CommandFor { available, chord } => match Chord::parse(&chord) {
-            Some(chord) => json!(registry(&available)?.command_for(&chord)),
-            None => Value::Null,
-        },
         CommandsCall::Assign {
             available,
             id,
             choice,
             loaded,
         } => {
-            let registry = match loaded {
-                Some(loaded) => {
-                    let ids = available.iter().map(String::as_str).collect::<Vec<_>>();
-                    Registry::new(platform, &ids, &loaded.manifests, loaded.bindings)
-                }
-                None => registry(&available)?,
-            };
+            let ids = available.iter().map(String::as_str).collect::<Vec<_>>();
+            let registry = Registry::new(platform, &ids, &loaded.manifests, loaded.bindings);
             json!(registry.assign(&id, &choice)?)
         }
     })
