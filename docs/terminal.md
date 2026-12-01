@@ -44,6 +44,17 @@ run `.build/kajo-tests --compare-kajo BASELINE_EXECUTABLE CANDIDATE_EXECUTABLE`.
 The harness also samples idle CPU and the app's physical footprint before
 and after output; this is not total child or peak memory.
 
+On Linux, run `make compare-terminal` from a Wayland session with Python 3,
+Noto Sans Mono, Ghostty and a compositor that supports `wp_presentation`.
+It opens isolated Kajo and Ghostty windows in alternating order. Keep the
+comparison windows visible. Both
+apps run the same PTY workload with a 13-point font and a steady bar cursor.
+The probe reports the median, 95th percentile and maximum time from a PTY
+write to the buffer commit observed in the Wayland trace and to compositor
+presentation. It uses the compositor's monotonic presentation timestamps.
+This measures the output path starting at the PTY, downstream of keyboard
+delivery and shell line editing.
+
 `make test-terminal` checks keyboard-driven splitting, resizing and focus on
 real PTYs. On Linux use `xvfb-run -a make test-terminal`; this covers X11, not
 Wayland, and verifies Unicode clipboard bytes and bracketed-paste framing.
