@@ -45,11 +45,6 @@ GTK 4/VTE, `rust/desktop.rs` and the GTK-only modules it declares with
 `mod`). The goal is to make both desktops thin renderers and test their
 shared decisions in the core.
 
-On macOS, `Workshop.swift` is the app model, `KajoView.swift` the window,
-`KajoApp.swift` the delegate and launch, and `main.swift` only starts it.
-Each `*Probe.swift` file is one `kajo --*-probe` self-test (`Probe.swift`
-lists them); none of them ships behaviour the app itself uses.
-
 ### The core (`rust/`, the `kajo` lib)
 
 - **`core.rs`** — `Request`/`inspect`: the publication kinds (`json`,
@@ -66,7 +61,8 @@ lists them); none of them ships behaviour the app itself uses.
   plugin rows from manifests, palette ranking, and binding resolution
   (`Registry`). The registry writes chords in a canonical form such as
   `primary+shift+n`, where primary is Command on macOS and Control on
-  Linux. It can read the spellings the desktops currently save.
+  Linux. It reads legacy spellings, keeps the local owner when two legacy
+  bindings collide, and includes disabled providers in replacement prompts.
 - **`plugin.rs`** — manifests, `plugins.json`, invoking a provider process
   (stdin request → stdout reply, limits, cancel tickets), `shortcuts.json`.
 - **`context.rs`** (Return records), **`navigation.rs`** (workspaces),
@@ -79,7 +75,7 @@ lists them); none of them ships behaviour the app itself uses.
   (`operation: deck`, every reply carries the tab strip) and the socket
   listener (`operation: transport`: `bind`, `next`, `reply`). The macOS
   listener in `Sources/Transport.swift` delivers requests to
-  `Workshop.acceptPublication` in `Sources/Workshop.swift`. The app uses
+  `Workshop.acceptPublication` in `Sources/main.swift`. The app uses
   the same Rust socket implementation as Linux and the CLI.
 
 Binaries: `kajo` (CLI, `cli.rs`), `kajo-git` (bundled Git plugin,
@@ -97,11 +93,14 @@ change and needs the prose updated with it.
 
 ### Where duplication still lives
 
-The macOS app takes commands, titles, keys, palette ranking and
-rebinding from `commands.rs` (`Sources/Commands.swift` maps IDs to
-actions; `Sources/MainMenu.swift` only places them). The Linux desktop
-still keeps its own command table and bindings. Both still run their own
-tab and pane logic; wiring that into `deck.rs` remains open. The plugin pane's page stack and lane geometry, the Return
+Both desktops use `commands.rs` for palette rows, ranking, default
+shortcuts, the palette key (`palette_chord`) and binding assignments.
+On Linux every command is a window action named by its registry ID with
+the registry's keys (`apply_registry` in `desktop.rs`), so GTK's own
+accelerators run them all. On macOS `Sources/Commands.swift` maps IDs to
+actions and `Sources/MainMenu.swift` only places them in the menu bar. Wiring the desktops into
+`deck.rs` for tab and pane decisions remains open. The plugin pane's
+page stack and lane geometry, the Return
 view model, workspace restore and picker filtering, and the repository
 chooser and agent-session rows also have desktop-specific logic.
 Check the native callers before changing a rule in the core, and keep

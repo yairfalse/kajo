@@ -92,28 +92,23 @@ extension Workshop {
         registryCommands.filter { !$0.id.hasPrefix("builtin.") }
     }
 
-    /// Read the registry now, then show its titles and keys in the menu bar.
-    /// Called at launch and after a binding is saved; plugin reloads call
-    /// `apply(_:)` from their own queue.
+    /// Resolve loaded bindings and manifests, then update the native controls.
     func reloadCommands() {
-        apply(Result { try CommandRegistry.load(available: builtinIDs) })
-    }
-
-    func apply(_ loaded: Result<CommandRegistry, Error>) {
-        switch loaded {
-        case .success(let registry):
-            self.registry = registry
-            if let warning = registry.warnings.first { status = warning }
-        case .failure(let error):
+        do {
+            registry = try CommandRegistry.resolve(available: builtinIDs, manifests: pluginManifests,
+                                                   bindings: shortcutBindings)
+            applyShortcuts()
+        } catch {
             status = "Shortcuts: \(error.localizedDescription)"
         }
-        applyShortcuts()
     }
 
     /// Put each command's title and first key on its menu item, add hidden
     /// items for its other keys, and leave every other bound key to the
     /// window's key monitor.
     private func applyShortcuts() {
+        NSMenuItem.everyItem(in: NSApp.mainMenu).first { $0.identifier == .commandPalette }?
+            .show(registry.palette?.mac)
         var shown = Set<String>()
         for item in CommandMenuItem.all(in: NSApp.mainMenu) {
             if item.isAlias {
@@ -176,17 +171,34 @@ extension Workshop {
         else if response == .alertSecondButtonReturn { choice = .clear }
         else if response == .alertThirdButtonReturn { choice = .reset }
         else { return }
+        commitShortcut(id: id, title: command.title, choice) { other in
+            let replace = NSAlert()
+            replace.messageText = "Replace \(captured ?? "shortcut")?"
+            replace.informativeText = "This shortcut will move from \(other) to \(command.title)."
+            replace.addButton(withTitle: "Cancel")
+            replace.addButton(withTitle: "Replace")
+            return replace.runModal() == .alertSecondButtonReturn
+        }
+    }
+
+    /// Save the user's choice for a command as the core decides it, asking
+    /// `confirm` before a chord moves from another command. The file is read
+    /// first and saved only if it is unchanged, so an unreadable or newer
+    /// shortcuts file is never overwritten.
+    func commitShortcut(id: String, title: String, _ choice: CommandRegistry.Choice,
+                        confirm: (_ owner: String) -> Bool) {
+        let previous: [String: String]
+        do { previous = try Plugins.bindings() }
+        catch {
+            status = "Shortcuts: \(error.localizedDescription)"
+            return
+        }
         do {
-            let assignment = try CommandRegistry.assign(available: builtinIDs, id: id, choice: choice)
-            if let other = assignment.replaces, let captured {
-                let replace = NSAlert()
-                replace.messageText = "Replace \(captured)?"
-                replace.informativeText = "This shortcut belongs to \(other). Replace it with \(command.title)?"
-                replace.addButton(withTitle: "Cancel")
-                replace.addButton(withTitle: "Replace")
-                guard replace.runModal() == .alertSecondButtonReturn else { return }
-            }
-            try Plugins.save(assignment.bindings)
+            let assignment = try CommandRegistry.assign(available: builtinIDs, manifests: pluginManifests,
+                                                        bindings: previous, id: id, choice: choice)
+            if let other = assignment.replaces, !confirm(other) { return }
+            try Plugins.save(assignment.bindings, replacing: previous)
+            shortcutBindings = assignment.bindings
             reloadCommands()
         } catch {
             status = error.localizedDescription
@@ -213,6 +225,20 @@ final class CommandMenuItem: NSMenuItem {
     @available(*, unavailable)
     required init(coder: NSCoder) { fatalError("Menu items are built in code.") }
 
+    static func all(in menu: NSMenu?) -> [CommandMenuItem] {
+        (menu?.items ?? []).flatMap { item -> [CommandMenuItem] in
+            if let submenu = item.submenu { return all(in: submenu) }
+            return (item as? CommandMenuItem).map { [$0] } ?? []
+        }
+    }
+}
+
+extension NSUserInterfaceItemIdentifier {
+    /// The menu item that opens the palette; its key comes from the registry.
+    static let commandPalette = NSUserInterfaceItemIdentifier("kajo.command-palette")
+}
+
+extension NSMenuItem {
     func show(_ key: CommandRegistry.Key?) {
         keyEquivalent = key?.key_equivalent ?? ""
         var modifiers: NSEvent.ModifierFlags = []
@@ -223,11 +249,9 @@ final class CommandMenuItem: NSMenuItem {
         keyEquivalentModifierMask = modifiers
     }
 
-    static func all(in menu: NSMenu?) -> [CommandMenuItem] {
-        (menu?.items ?? []).flatMap { item -> [CommandMenuItem] in
-            if let submenu = item.submenu { return all(in: submenu) }
-            return (item as? CommandMenuItem).map { [$0] } ?? []
-        }
+    /// Every item in `menu` and its submenus.
+    static func everyItem(in menu: NSMenu?) -> [NSMenuItem] {
+        (menu?.items ?? []).flatMap { item in [item] + everyItem(in: item.submenu) }
     }
 }
 

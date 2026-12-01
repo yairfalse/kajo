@@ -220,15 +220,21 @@ private struct PluginGraphLane: View {
 
 extension Workshop {
     func loadPlugins() {
-        let available = builtinIDs
         pluginLoadQueue.async { [weak self] in
             let manifests = Result { try Plugins.load() }
-            let registry = Result { try CommandRegistry.load(available: available) }
+            let bindings = Result { try Plugins.bindings() }
             DispatchQueue.main.async {
                 guard let self else { return }
+                var failures: [String] = []
                 do { self.pluginManifests = try manifests.get() }
-                catch { self.pluginManifests = []; self.status = "Plugins: \(error.localizedDescription)" }
-                self.apply(registry)
+                catch {
+                    self.pluginManifests = []
+                    failures.append("Plugins: \(error.localizedDescription)")
+                }
+                do { self.shortcutBindings = try bindings.get() }
+                catch { failures.append("Shortcuts: \(error.localizedDescription)") }
+                self.reloadCommands()
+                if !failures.isEmpty { self.status = failures.joined(separator: " · ") }
             }
         }
     }

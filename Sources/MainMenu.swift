@@ -23,7 +23,8 @@ func mainMenu(delegate: KajoApp) -> NSMenu {
         return item
     }
 
-    let palette = fixed("Commands", #selector(KajoApp.commands), "k", target: delegate)
+    let palette = fixed("Commands", #selector(KajoApp.commands), "", target: delegate)
+    palette.identifier = .commandPalette
     let tabs = (1...9).map { number in
         let item = fixed(number == 9 ? "Last Tab" : "Tab \(number)", #selector(KajoApp.selectTab(_:)), "\(number)",
                          target: delegate)

@@ -31,15 +31,7 @@ impl Entry {
         Self {
             title: title.into(),
             detail: detail.into(),
-            id: format!(
-                "builtin.{}",
-                title
-                    .to_ascii_lowercase()
-                    .split(|c: char| !c.is_ascii_alphanumeric())
-                    .filter(|word| !word.is_empty())
-                    .collect::<Vec<_>>()
-                    .join("-")
-            ),
+            id: kajo::commands::builtin_id(title),
             shortcut: None,
             bindable: true,
             action: Rc::new(action),
@@ -48,6 +40,14 @@ impl Entry {
 
     pub fn plugin(mut self, provider: &str, command: &str) -> Self {
         self.id = format!("{provider}.{command}");
+        self
+    }
+
+    pub fn describe(mut self, row: kajo::commands::Entry) -> Self {
+        self.title = row.title;
+        self.detail = row.detail;
+        self.shortcut = row.shortcut;
+        self.bindable = row.bindable;
         self
     }
 
@@ -497,49 +497,21 @@ impl Palette {
     }
 }
 
-fn matching(entries: &[Entry], query: &str) -> Vec<Entry> {
-    let query = query.to_lowercase();
-    let terms: Vec<_> = query.split_whitespace().collect();
-    let phrase = terms.join(" ");
-    let mut results: Vec<_> = entries
-        .iter()
-        .filter_map(|entry| {
-            let title = entry.title.to_lowercase();
-            let rank = if terms.is_empty() || title == phrase {
-                0
-            } else if terms.iter().all(|term| title.contains(term)) {
-                1
-            } else {
-                let detail = entry.detail.to_lowercase();
-                if terms
-                    .iter()
-                    .all(|term| title.contains(term) || detail.contains(term))
-                {
-                    2
-                } else if terms.len() == 1
-                    && phrase.chars().count() >= 3
-                    && abbreviation(&phrase, &title)
-                {
-                    3
-                } else {
-                    return None;
-                }
-            };
-            Some((rank, entry))
-        })
-        .collect();
-    results.sort_by_key(|(rank, _)| *rank);
-    results
-        .into_iter()
-        .map(|(_, entry)| entry.clone())
-        .collect()
+impl kajo::commands::Searchable for Entry {
+    fn title(&self) -> &str {
+        &self.title
+    }
+
+    fn detail(&self) -> &str {
+        &self.detail
+    }
 }
 
-fn abbreviation(query: &str, title: &str) -> bool {
-    let mut letters = title.chars();
-    query
-        .chars()
-        .all(|wanted| letters.any(|letter| letter == wanted))
+fn matching(entries: &[Entry], query: &str) -> Vec<Entry> {
+    kajo::commands::matching(entries, query)
+        .into_iter()
+        .cloned()
+        .collect()
 }
 pub fn chord(key: gdk::Key, mods: gdk::ModifierType) -> Option<String> {
     let mods = mods & gtk::accelerator_get_default_mod_mask();
@@ -562,7 +534,9 @@ pub async fn record(window: &gtk::ApplicationWindow, title: &str) -> Option<Opti
         .modal(true)
         .title("Set Shortcut")
         .text(format!("Set shortcut for {title}"))
-        .secondary_text("Press Ctrl+Shift and a letter. You may also hold Alt.")
+        .secondary_text(
+            "Press Ctrl+Shift and a letter. You can also hold Alt, Super, Hyper, or Meta.",
+        )
         .build();
     dialog.add_button("Cancel", gtk::ResponseType::Cancel);
     dialog.add_button("Clear Shortcut", gtk::ResponseType::Other(1));

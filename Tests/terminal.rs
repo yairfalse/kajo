@@ -435,7 +435,7 @@ fn real_keyboard_pty_vim_resize_and_worktree_switch() {
             kajo::plugin::load_bindings(&data).ok().filter(|bindings| {
                 bindings
                     .get("kajo.git.review")
-                    .is_some_and(|chord| chord.ends_with('j'))
+                    .is_some_and(|chord| chord == "primary+shift+j")
             })
         },
     );
@@ -862,6 +862,67 @@ fn real_keyboard_pty_vim_resize_and_worktree_switch() {
 }
 
 #[test]
+fn a_corrupt_shortcuts_file_keeps_every_default_key_and_is_never_overwritten() {
+    let _display = DISPLAY.lock().unwrap_or_else(|error| error.into_inner());
+    let root =
+        PathBuf::from("/tmp").join(format!("kajo-gtk-corrupt-shortcuts-{}", std::process::id()));
+    DirBuilder::new().mode(0o700).create(&root).unwrap();
+    let fixture = Fixture(root);
+    let home = fixture.0.join("home");
+    let data = fixture.0.join("data");
+    fs::create_dir(&home).unwrap();
+    DirBuilder::new().mode(0o700).create(&data).unwrap();
+    fs::write(home.join(".zshrc"), READY_ZSHRC).unwrap();
+    let shortcuts = data.join("shortcuts.json");
+    let corrupt = br#"{"builtin.new-shell": "#;
+    fs::write(&shortcuts, corrupt).unwrap();
+
+    let (_app, window) = start(&fixture.0, &home, &data);
+    observed(&fixture.0, "ready");
+    let shells =
+        || fs::read_to_string(fixture.0.join("ready")).map_or(0, |text| text.lines().count());
+    // Give a key a moment to do something it must not do.
+    let settle = || thread::sleep(Duration::from_millis(600));
+    keys(&["windowfocus", "--sync", &window]);
+    keys(&["key", "ctrl+shift+t"]);
+    wait_for(
+        "the default New Shell key with a corrupt shortcuts file",
+        || (shells() == 2).then_some(()),
+    );
+
+    // Set Shortcut must refuse rather than save over a file it cannot read.
+    keys(&["windowfocus", "--sync", &window]);
+    keys(&["key", "ctrl+shift+k"]);
+    keys(&["type", "--delay", "7", "New Shell"]);
+    keys(&["key", "alt+s"]);
+    let dialog = wait_for("shortcut recording dialog", || {
+        visible_window("^Set Shortcut$")
+    });
+    keys(&["windowfocus", "--sync", &dialog]);
+    keys(&["key", "ctrl+shift+y"]);
+    wait_for("the recording dialog closes", || {
+        visible_window("^Set Shortcut$").is_none().then_some(())
+    });
+    settle();
+    assert_eq!(
+        fs::read(&shortcuts).unwrap(),
+        corrupt,
+        "an unreadable shortcuts file was overwritten"
+    );
+    keys(&["windowfocus", "--sync", &window]);
+    keys(&["key", "ctrl+shift+y"]);
+    settle();
+    assert_eq!(shells(), 2, "a refused binding ran its command");
+    keys(&["key", "ctrl+shift+t"]);
+    wait_for("the default key after the refused binding", || {
+        (shells() == 3).then_some(())
+    });
+    println!(
+        "PASS a corrupt shortcuts file kept every default key, refused a new binding and was never overwritten"
+    );
+}
+
+#[test]
 fn native_return_preserves_the_starting_workspace_after_cd_and_split() {
     use kajo::context::{snapshot, RecordKind};
     let _display = DISPLAY.lock().unwrap_or_else(|error| error.into_inner());
@@ -880,14 +941,22 @@ fn native_return_preserves_the_starting_workspace_after_cd_and_split() {
     fs::write(home.join(".zshrc"), READY_ZSHRC).unwrap();
     let (_app, window) = start(&fixture.0, &home, &data);
     assert_eq!(observed(&fixture.0, "ready"), home.to_str().unwrap());
-    send(&format!("cd '{}'", first.display()));
+    send(&format!(
+        "cd '{}' && pwd > \"$KAJO_TERMINAL_TEST_STATE/first-cwd\"",
+        first.display()
+    ));
+    assert_eq!(observed(&fixture.0, "first-cwd"), first.to_str().unwrap());
     keys(&["key", "ctrl+shift+t"]);
     wait_for("new tab inherits live cwd", || {
         fs::read_to_string(fixture.0.join("ready"))
             .ok()
             .filter(|s| s.lines().last() == first.to_str())
     });
-    send(&format!("cd '{}'", second.display()));
+    send(&format!(
+        "cd '{}' && pwd > \"$KAJO_TERMINAL_TEST_STATE/second-cwd\"",
+        second.display()
+    ));
+    assert_eq!(observed(&fixture.0, "second-cwd"), second.to_str().unwrap());
     keys(&["key", "ctrl+shift+d"]);
     wait_for("split inherits live cwd", || {
         fs::read_to_string(fixture.0.join("ready"))

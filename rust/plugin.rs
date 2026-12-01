@@ -21,6 +21,7 @@ const REPLY_LIMIT: usize = 1024 * 1024;
 const BUNDLED_GIT: &str = "kajo.git";
 const CONFIG_LIMIT: usize = 64 * 1024;
 const PLUGIN_LIMIT: usize = 32;
+static BINDINGS_WRITE: Mutex<()> = Mutex::new(());
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -641,6 +642,29 @@ pub fn load_bindings(directory: &Path) -> Result<Bindings> {
 }
 
 pub fn save_bindings(directory: &Path, bindings: &Bindings) -> Result<()> {
+    write_bindings(directory, bindings, None)
+}
+
+/// Save an edit only while the file still matches the bindings it was based on.
+pub fn replace_bindings(directory: &Path, previous: &Bindings, bindings: &Bindings) -> Result<()> {
+    write_bindings(directory, bindings, Some(previous))
+}
+
+fn write_bindings(
+    directory: &Path,
+    bindings: &Bindings,
+    previous: Option<&Bindings>,
+) -> Result<()> {
+    let _guard = BINDINGS_WRITE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if let Some(previous) = previous {
+        if load_bindings(directory)? != *previous {
+            return Err(Error::new(
+                "Shortcuts changed on disk. Try setting the shortcut again.",
+            ));
+        }
+    }
     validate_bindings(bindings)?;
     crate::core::save_json(&directory.join("shortcuts.json"), bindings)
 }

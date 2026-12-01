@@ -56,13 +56,19 @@ the first shortcuts until you choose **Got it**.
 To change a binding, highlight a command in the palette and use **Set
 Shortcut**. Use **Clear Shortcut** to remove a binding or **Use Default**
 to restore the built-in key. On macOS, record **⌘** with a letter or
-digit, optionally with **⇧**, **⌥** or **⌃**. Keys the system or the
-palette keep, such as **⌘K**, **⌘C** and **⌘1–9**, are refused. If another
-command already has the key, Kajo names it and asks before moving it.
+digit, optionally with **⇧**, **⌥** or **⌃**. On Linux, record
+**Ctrl+Shift** with a letter, optionally with **Alt**: Shift turns a digit
+into a symbol, which GTK would never match. The palette's own key and the
+copy, paste and tab keys are refused.
 
-The palette, the menu bar and the hints show each command's current key.
-Both desktops take their commands, default keys and conflict rules from
-one list in the core, so they cannot disagree. Bindings are saved in
-`shortcuts.json` in the [data directory](configuration.md). If that file
-cannot be read, every default still works, the status line names the
-problem, and Kajo will not overwrite the file until it can read it.
+New bindings use the same stored form on both desktops. For example,
+`primary+shift+n` means **⌘⇧N** on macOS and **Ctrl+Shift+N** on Linux.
+Kajo also reads existing macOS and GTK shortcut spellings. If a file gives
+one key to two commands, only one of them gets it; reassign the key to
+choose.
+
+Before a key moves from another command, Kajo names that command, or says
+how many commands are not available here (such as those of a disabled
+plugin), and asks first. If Kajo cannot read `shortcuts.json`, every
+default shortcut still works and the status line reports the error. Set
+Shortcut then refuses, so the file is never overwritten; repair it first.
