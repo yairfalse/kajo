@@ -10,10 +10,12 @@ struct PluginPage {
 }
 
 struct PluginPane: View {
+    @Environment(\.kajoChrome) private var chrome
     @ObservedObject var model: Workshop
     @FocusState private var rowsFocused: Bool
 
     var body: some View {
+        let _ = chrome // redraw on theme change
         let page = model.pluginPages.last
         VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 8) {

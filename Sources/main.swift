@@ -736,6 +736,7 @@ extension JSONNode {
 }
 
 struct TerminalTab: View {
+    @Environment(\.kajoChrome) private var chrome
     @ObservedObject var session: TerminalSession
     let customName: String?
     let selected: Bool
@@ -748,6 +749,7 @@ struct TerminalTab: View {
     private var title: String { customName ?? session.displayTitle }
 
     var body: some View {
+        let _ = chrome // redraw on theme change
         HStack(spacing: 0) {
             Button(action: activate) {
                 HStack(spacing: 7) {
@@ -792,6 +794,7 @@ final class Hover: ObservableObject {
 
 /// A quiet text action in the title bar. Active instruments read in full ink.
 private struct ChromeAction: View {
+    @Environment(\.kajoChrome) private var chrome
     let title: String
     var active = false
     let help: String
@@ -800,6 +803,7 @@ private struct ChromeAction: View {
     private var hovering: Bool { hover.on }
 
     var body: some View {
+        let _ = chrome // redraw on theme change
         Button(action: action) {
             Text(title).font(.system(size: 12, weight: active ? .medium : .regular))
                 .foregroundStyle(Color(nsColor: active || hovering ? InstrumentStyle.paper : InstrumentStyle.detail))
@@ -832,9 +836,11 @@ private struct TitlebarDragRegion: NSViewRepresentable {
 
 /// Shown once the shell is ready, never in front of it, and gone for good when dismissed.
 struct IntroLine: View {
+    @Environment(\.kajoChrome) private var chrome
     let dismiss: () -> Void
 
     var body: some View {
+        let _ = chrome // redraw on theme change
         HStack(spacing: 14) {
             ForEach([("⌘K", "commands"), ("⌘T", "new tab"), ("⌘D", "split"), ("⌘F", "find"),
                      ("⌘,", "settings")], id: \.0) { key, label in
@@ -858,11 +864,13 @@ struct IntroLine: View {
 }
 
 struct TerminalNotice: View {
+    @Environment(\.kajoChrome) private var chrome
     @ObservedObject var session: TerminalSession
     let openShell: () -> Void
 
     @ViewBuilder
     var body: some View {
+        let _ = chrome // redraw on theme change
         if let failure = session.failure {
             Text(failure).foregroundStyle(Color(nsColor: InstrumentStyle.attention))
         } else if session.pending != nil {
@@ -1056,6 +1064,8 @@ struct KajoView: View {
             }) { mode in
                 PluginSetupView(model: model, mode: mode)
             }
+            // Last, so overlays and sheets inherit it too.
+            .environment(\.kajoChrome, deck.palette.chrome)
     }
 
     private func paneViews(_ active: TerminalSession, stacked: Bool) -> some View {

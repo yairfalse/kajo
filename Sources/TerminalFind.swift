@@ -1,10 +1,12 @@
 import SwiftUI
 
 struct TerminalFind: View {
+    @Environment(\.kajoChrome) private var chrome
     @ObservedObject var deck: TerminalDeck
     @FocusState private var entryFocused: Bool
 
     var body: some View {
+        let _ = chrome // redraw on theme change
         HStack(spacing: 8) {
             Image(systemName: "magnifyingglass").accessibilityHidden(true)
             TextField("Find in Terminal", text: $deck.findQuery)
