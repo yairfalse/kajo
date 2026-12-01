@@ -7,6 +7,7 @@ struct ReturnTarget: Equatable {
 }
 
 struct ReturnPane: View {
+    @Environment(\.kajoChrome) private var chrome
     struct LiveShell: Identifiable {
         let id: UUID
         let sourceID: String
@@ -44,6 +45,7 @@ struct ReturnPane: View {
     }
 
     var body: some View {
+        let _ = chrome // redraw on theme change
         VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 6) {
                 HStack {

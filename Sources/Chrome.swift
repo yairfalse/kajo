@@ -43,3 +43,18 @@ extension NSColor {
 extension SwiftUI.Color {
     init(rgb: UInt32) { self.init(nsColor: NSColor(rgb: rgb)) }
 }
+
+/// The chrome in use, published through the environment so every view that
+/// draws with InstrumentStyle is redrawn when the theme changes. (Views whose
+/// inputs look unchanged, such as a button given a method reference, would
+/// otherwise keep the previous theme's colours.)
+private struct ChromeKey: EnvironmentKey {
+    static let defaultValue = CorePalette.fallback.chrome
+}
+
+extension EnvironmentValues {
+    var kajoChrome: CoreChrome {
+        get { self[ChromeKey.self] }
+        set { self[ChromeKey.self] = newValue }
+    }
+}

@@ -250,6 +250,11 @@ func verify(in dir: URL, coreOnly: Bool) throws {
         _ = try Inspector.inspect(Request(version: 2, kind: .json, value: "null"))
     }
     print("PASS JSON tree and validation")
+    let home = ProcessInfo.processInfo.environment["HOME"] ?? NSHomeDirectory()
+    try require(displayPath(home) == "~" && displayPath(home + "/src/kajo") == "~/src/kajo"
+                && displayPath(home + "x/src") == home + "x/src" && displayPath("/private/tmp/a") == "/private/tmp/a",
+                "Display paths did not shorten only the home folder")
+    print("PASS display paths shorten only the home folder")
 
     var pair = [Int32](repeating: -1, count: 2)
     try require(socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0, "Could not create socket pair")
