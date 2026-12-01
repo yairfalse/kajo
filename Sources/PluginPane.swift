@@ -41,7 +41,7 @@ struct PluginPane: View {
                 if let page, page.hasGitSummary {
                     let lines = page.reply.text.split(separator: "\n", maxSplits: 1).map(String.init)
                     if let path = lines.first {
-                        Text(path).font(.system(.caption, design: .monospaced))
+                        Text(displayPath(path)).font(.system(.caption, design: .monospaced))
                             .lineLimit(1).truncationMode(.middle).help(path)
                     }
                     if lines.count == 2 { Text(lines[1]).font(.caption).foregroundStyle(.secondary) }
