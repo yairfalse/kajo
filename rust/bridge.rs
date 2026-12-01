@@ -13,8 +13,120 @@ use std::{
     collections::HashMap,
     ffi::{c_char, CStr, CString},
     path::Path,
-    sync::{Mutex, MutexGuard, OnceLock, PoisonError},
+    sync::{mpsc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError},
+    thread,
+    time::Duration,
 };
+
+/// The publication socket, served by the shared transport. The desktop
+/// takes requests with `transport.next` and answers them with
+/// `transport.reply`; the transport keeps the authentication, framing,
+/// limits and worker bound in one place.
+struct Listener {
+    /// Requests waiting for the desktop, with the ticket that answers each.
+    waiting: Mutex<Vec<(u64, Request)>>,
+    arrived: Condvar,
+    /// Where each handed-out request's answer goes.
+    answers: Mutex<HashMap<u64, mpsc::Sender<Result<()>>>>,
+    /// Why the listener stopped, once it has.
+    stopped: Mutex<Option<String>>,
+}
+
+fn listener() -> &'static Listener {
+    static LISTENER: OnceLock<Listener> = OnceLock::new();
+    LISTENER.get_or_init(|| Listener {
+        waiting: Mutex::new(Vec::new()),
+        arrived: Condvar::new(),
+        answers: Mutex::new(HashMap::new()),
+        stopped: Mutex::new(None),
+    })
+}
+
+impl Listener {
+    fn bind(&self) -> Result<()> {
+        let server = crate::transport::Server::bind(&crate::Locations::resolve()?.runtime)?;
+        thread::Builder::new()
+            .name("kajo-listener".into())
+            .spawn(move || {
+                let outcome = server.serve(|request| listener().perform(request));
+                let reason = outcome.err().map_or_else(
+                    || "Kajo stopped accepting publications.".to_owned(),
+                    |error| error.to_string(),
+                );
+                *listener()
+                    .stopped
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = Some(reason);
+                listener().arrived.notify_all();
+            })?;
+        Ok(())
+    }
+
+    /// Hand one request to the desktop and wait for its answer.
+    fn perform(&self, request: Request) -> Result<()> {
+        static NEXT: Mutex<u64> = Mutex::new(0);
+        let ticket = {
+            let mut next = NEXT.lock().unwrap_or_else(PoisonError::into_inner);
+            *next += 1;
+            *next
+        };
+        let (answer, answered) = mpsc::channel();
+        self.answers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(ticket, answer);
+        self.waiting
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((ticket, request));
+        self.arrived.notify_one();
+        let outcome = answered
+            .recv_timeout(crate::transport::REPLY_TIMEOUT)
+            .unwrap_or_else(|_| Err(Error::new("Kajo did not handle the publication in time.")));
+        self.answers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&ticket);
+        outcome
+    }
+
+    /// The next request, or `None` after `timeout` with nothing to do.
+    fn next(&self, timeout: Duration) -> Result<Option<(u64, Request)>> {
+        let mut waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if let Some(reason) = self
+                .stopped
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+            {
+                return Err(Error::new(reason));
+            }
+            if !waiting.is_empty() {
+                return Ok(Some(waiting.remove(0)));
+            }
+            let (guard, result) = self
+                .arrived
+                .wait_timeout(waiting, timeout)
+                .unwrap_or_else(PoisonError::into_inner);
+            waiting = guard;
+            if result.timed_out() {
+                return Ok(None);
+            }
+        }
+    }
+
+    fn reply(&self, ticket: u64, error: Option<String>) -> Result<()> {
+        let answer = self
+            .answers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&ticket)
+            .ok_or_else(|| Error::new("That publication is no longer waiting for a reply."))?;
+        let _ = answer.send(error.map_or(Ok(()), |error| Err(Error::new(error))));
+        Ok(())
+    }
+}
 
 /// The one deck of the running app. The desktop drives it through `Call::Deck`
 /// and redraws from the view that every reply carries.
@@ -36,6 +148,9 @@ pub(crate) enum Call {
     },
     Commands {
         commands: CommandsCall,
+    },
+    Transport {
+        transport: TransportCall,
     },
     Inspect {
         request: Request,
@@ -318,6 +433,37 @@ fn consult(call: CommandsCall) -> Result<Value> {
     })
 }
 
+/// The publication socket, driven by the desktop.
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum TransportCall {
+    /// Start listening. Fails when another Kajo holds this data directory.
+    Bind {},
+    /// Block up to `timeout_ms` for a request: `{"ticket", "request"}` or null.
+    /// Fails once the listener has stopped, with the reason to show.
+    Next { timeout_ms: u64 },
+    /// Answer a request; `error` is shown to the publisher and leaves its view alone.
+    Reply { ticket: u64, error: Option<String> },
+}
+
+fn listen(call: TransportCall) -> Result<Value> {
+    Ok(match call {
+        TransportCall::Bind {} => {
+            listener().bind()?;
+            json!(true)
+        }
+        TransportCall::Next { timeout_ms } => {
+            json!(listener()
+                .next(Duration::from_millis(timeout_ms))?
+                .map(|(ticket, request)| json!({ "ticket": ticket, "request": request })))
+        }
+        TransportCall::Reply { ticket, error } => {
+            listener().reply(ticket, error)?;
+            json!(true)
+        }
+    })
+}
+
 fn drive(call: DeckCall) -> Result<Value> {
     let mut deck = the_deck();
     let result = match call {
@@ -375,6 +521,7 @@ pub(crate) fn dispatch(call: Call) -> Result<Value> {
     Ok(match call {
         Call::Deck { deck } => drive(deck)?,
         Call::Commands { commands } => consult(commands)?,
+        Call::Transport { transport } => listen(transport)?,
         Call::Inspect { request } => serde_json::to_value(inspect(&request)?)?,
         Call::Load { path } => serde_json::to_value(Workspace::load(Path::new(&path))?)?,
         Call::Save { path, workspace } => {

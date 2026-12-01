@@ -1245,14 +1245,21 @@ fn bridge_drives_the_deck_and_returns_the_tab_strip_with_every_reply() {
     deck(json!({"action": "close_all"}));
 }
 
-/// Points the core at a scratch data directory for one test. No other
-/// in-process test resolves locations, so the process-wide variable is safe.
-struct DataDir;
+/// Points the core at a scratch data directory for one test at a time. No
+/// other in-process test resolves locations, so the variable is safe while
+/// the guards take turns.
+struct DataDir {
+    _turn: std::sync::MutexGuard<'static, ()>,
+}
 
 impl DataDir {
     fn set(path: &std::path::Path) -> Self {
+        static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let turn = TURN
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         std::env::set_var("KAJO_DATA_DIR", path);
-        Self
+        Self { _turn: turn }
     }
 }
 
@@ -1260,6 +1267,68 @@ impl Drop for DataDir {
     fn drop(&mut self) {
         std::env::remove_var("KAJO_DATA_DIR");
     }
+}
+
+#[test]
+fn bridge_serves_the_publication_socket_and_lets_the_desktop_answer_each_request() {
+    use crate::bridge::{dispatch, respond};
+    use serde_json::json;
+    use std::time::Duration;
+    let fixture = Fixture::new();
+    let _guard = DataDir::set(&fixture.0);
+    let call = |transport: serde_json::Value| {
+        respond(
+            json!({"operation": "transport", "transport": transport})
+                .to_string()
+                .as_bytes(),
+            dispatch,
+        )
+    };
+    assert_eq!(call(json!({"action": "bind"})), json!({"value": true}));
+    let again = call(json!({"action": "bind"}));
+    assert!(
+        again["error"].as_str().unwrap().contains("already running"),
+        "{again}"
+    );
+    assert_eq!(
+        call(json!({"action": "next", "timeout_ms": 50})),
+        json!({"value": null}),
+        "nothing published yet"
+    );
+
+    let publish = |value: &str| {
+        let directory = fixture.0.clone();
+        let request = Request::new(Selection::Json, value.into(), None);
+        thread::spawn(move || transport::publish(&directory, &request))
+    };
+    let accepted = publish("{\"ok\":true}");
+    let next = call(json!({"action": "next", "timeout_ms": 5000}));
+    let ticket = next["value"]["ticket"].as_u64().unwrap();
+    assert_eq!(next["value"]["request"]["kind"], "json");
+    assert_eq!(next["value"]["request"]["value"], "{\"ok\":true}");
+    assert_eq!(
+        call(json!({"action": "reply", "ticket": ticket, "error": null})),
+        json!({"value": true})
+    );
+    accepted.join().unwrap().unwrap();
+
+    let refused = publish("[]");
+    let next = call(json!({"action": "next", "timeout_ms": 5000}));
+    let ticket = next["value"]["ticket"].as_u64().unwrap();
+    call(json!({"action": "reply", "ticket": ticket, "error": "No pane is active."}));
+    assert_eq!(
+        refused.join().unwrap().unwrap_err().to_string(),
+        "No pane is active."
+    );
+    let stale = call(json!({"action": "reply", "ticket": ticket, "error": null}));
+    assert!(
+        stale["error"]
+            .as_str()
+            .unwrap()
+            .contains("no longer waiting"),
+        "{stale}"
+    );
+    let _ = Duration::ZERO;
 }
 
 #[test]
