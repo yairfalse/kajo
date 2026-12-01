@@ -1,7 +1,4 @@
-use crate::{
-    palette,
-    terminal::{Deck, WorkspaceLayout},
-};
+use crate::terminal::{Deck, WorkspaceLayout};
 use gtk::{gdk, gio, glib, prelude::*};
 use kajo::{
     context,
@@ -11,7 +8,11 @@ use kajo::{
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
+    rc::Rc,
 };
+
+/// A command by registry ID and what it does.
+pub type Command = (&'static str, Rc<dyn Fn()>);
 
 const FORGET: gtk::ResponseType = gtk::ResponseType::Other(1);
 
@@ -38,37 +39,31 @@ impl Navigator {
         }
     }
 
-    pub fn commands(&self) -> [palette::Entry; 3] {
+    /// What Workspaces, Save Workspace and Previous Workspace do, by
+    /// registry ID.
+    pub fn commands(&self) -> [Command; 3] {
         [
-            palette::Entry::new("Workspaces", "Open a saved or recent workspace", {
+            ("builtin.workspaces", {
                 let navigator = self.clone();
-                move || {
+                Rc::new(move || {
                     let navigator = navigator.clone();
                     glib::spawn_future_local(async move { navigator.browse().await });
-                }
+                })
             }),
-            palette::Entry::new(
-                "Save Workspace",
-                "Name this workspace and save its shell layout",
-                {
-                    let navigator = self.clone();
-                    move || {
-                        let navigator = navigator.clone();
-                        glib::spawn_future_local(async move { navigator.save().await });
-                    }
-                },
-            ),
-            palette::Entry::new(
-                "Previous Workspace",
-                "Return to the last other live workspace",
-                {
-                    let navigator = self.clone();
-                    move || match navigator.deck.previous_workspace() {
-                        Ok(()) => navigator.status.set_text(""),
-                        Err(error) => navigator.error(&error),
-                    }
-                },
-            ),
+            ("builtin.save-workspace", {
+                let navigator = self.clone();
+                Rc::new(move || {
+                    let navigator = navigator.clone();
+                    glib::spawn_future_local(async move { navigator.save().await });
+                })
+            }),
+            ("builtin.previous-workspace", {
+                let navigator = self.clone();
+                Rc::new(move || match navigator.deck.previous_workspace() {
+                    Ok(()) => navigator.status.set_text(""),
+                    Err(error) => navigator.error(&error),
+                })
+            }),
         ]
     }
 

@@ -7,6 +7,7 @@
 //! the palette was opened from.
 
 use gtk::{gdk, glib, prelude::*};
+use kajo::commands::{self, Searchable};
 use std::{
     cell::{Cell, RefCell},
     rc::{Rc, Weak},
@@ -15,6 +16,9 @@ use std::{
 const WIDTH: i32 = 560;
 const TOP: i32 = 12;
 
+/// One palette row. Commands come from the registry (`kajo::commands`);
+/// choices, such as a repository, are rows the desktop makes itself. Both
+/// rank by the registry's rules.
 #[derive(Clone)]
 pub struct Entry {
     pub title: String,
@@ -27,35 +31,37 @@ pub struct Entry {
 }
 
 impl Entry {
-    pub fn new(title: &str, detail: &str, action: impl Fn() + 'static) -> Self {
+    /// A registry command, with the title, detail and key the registry gives it.
+    pub fn command(row: &commands::Entry, action: impl Fn() + 'static) -> Self {
         Self {
-            title: title.into(),
-            detail: detail.into(),
-            id: format!(
-                "builtin.{}",
-                title
-                    .to_ascii_lowercase()
-                    .split(|c: char| !c.is_ascii_alphanumeric())
-                    .filter(|word| !word.is_empty())
-                    .collect::<Vec<_>>()
-                    .join("-")
-            ),
-            shortcut: None,
-            bindable: true,
+            title: row.title.clone(),
+            detail: row.detail.clone(),
+            id: row.id.clone(),
+            shortcut: row.shortcut.clone(),
+            bindable: row.bindable,
             action: Rc::new(action),
         }
     }
 
-    pub fn plugin(mut self, provider: &str, command: &str) -> Self {
-        self.id = format!("{provider}.{command}");
-        self
-    }
-
     /// A one-off choice: it runs, but cannot take a keyboard shortcut.
-    pub fn choice(mut self, id: &str) -> Self {
-        self.id = id.into();
-        self.bindable = false;
-        self
+    pub fn choice(id: &str, title: &str, detail: &str, action: impl Fn() + 'static) -> Self {
+        Self {
+            title: title.into(),
+            detail: detail.into(),
+            id: id.into(),
+            shortcut: None,
+            bindable: false,
+            action: Rc::new(action),
+        }
+    }
+}
+
+impl Searchable for Entry {
+    fn title(&self) -> &str {
+        &self.title
+    }
+    fn detail(&self) -> &str {
+        &self.detail
     }
 }
 
@@ -277,6 +283,23 @@ impl Palette {
             .collect()
     }
 
+    /// Type `query` into the search field.
+    #[cfg(test)]
+    pub fn search_for(&self, query: &str) {
+        self.search.set_text(query);
+    }
+
+    /// The key each row on screen shows, in order.
+    #[cfg(test)]
+    pub fn shown_shortcuts(&self) -> Vec<Option<String>> {
+        self.state
+            .borrow()
+            .shown
+            .iter()
+            .map(|entry| entry.shortcut.clone())
+            .collect()
+    }
+
     /// Activate a row the way a click or Enter on it would.
     #[cfg(test)]
     pub fn activate_row(&self, index: i32) {
@@ -386,7 +409,10 @@ impl Palette {
                 return;
             }
             (
-                matching(&state.entries, &self.search.text()),
+                commands::matching(&state.entries, &self.search.text())
+                    .into_iter()
+                    .cloned()
+                    .collect::<Vec<_>>(),
                 state.loading.is_some(),
             )
         };
@@ -497,102 +523,6 @@ impl Palette {
     }
 }
 
-fn matching(entries: &[Entry], query: &str) -> Vec<Entry> {
-    let query = query.to_lowercase();
-    let terms: Vec<_> = query.split_whitespace().collect();
-    let phrase = terms.join(" ");
-    let mut results: Vec<_> = entries
-        .iter()
-        .filter_map(|entry| {
-            let title = entry.title.to_lowercase();
-            let rank = if terms.is_empty() || title == phrase {
-                0
-            } else if terms.iter().all(|term| title.contains(term)) {
-                1
-            } else {
-                let detail = entry.detail.to_lowercase();
-                if terms
-                    .iter()
-                    .all(|term| title.contains(term) || detail.contains(term))
-                {
-                    2
-                } else if terms.len() == 1
-                    && phrase.chars().count() >= 3
-                    && abbreviation(&phrase, &title)
-                {
-                    3
-                } else {
-                    return None;
-                }
-            };
-            Some((rank, entry))
-        })
-        .collect();
-    results.sort_by_key(|(rank, _)| *rank);
-    results
-        .into_iter()
-        .map(|(_, entry)| entry.clone())
-        .collect()
-}
-
-fn abbreviation(query: &str, title: &str) -> bool {
-    let mut letters = title.chars();
-    query
-        .chars()
-        .all(|wanted| letters.any(|letter| letter == wanted))
-}
-pub fn chord(key: gdk::Key, mods: gdk::ModifierType) -> Option<String> {
-    let mods = mods & gtk::accelerator_get_default_mod_mask();
-    if !mods.contains(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::SHIFT_MASK) {
-        return None;
-    }
-    let key = key.to_lower();
-    if !key
-        .to_unicode()
-        .is_some_and(|letter| letter.is_ascii_alphabetic())
-    {
-        return None;
-    }
-    Some(gtk::accelerator_name(key, mods).into())
-}
-
-pub async fn record(window: &gtk::ApplicationWindow, title: &str) -> Option<Option<String>> {
-    let dialog = gtk::MessageDialog::builder()
-        .transient_for(window)
-        .modal(true)
-        .title("Set Shortcut")
-        .text(format!("Set shortcut for {title}"))
-        .secondary_text("Press Ctrl+Shift and a letter. You may also hold Alt.")
-        .build();
-    dialog.add_button("Cancel", gtk::ResponseType::Cancel);
-    dialog.add_button("Clear Shortcut", gtk::ResponseType::Other(1));
-    dialog.add_button("Use Default", gtk::ResponseType::Other(2));
-    let captured = Rc::new(RefCell::new(None));
-    let keys = gtk::EventControllerKey::new();
-    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
-    keys.connect_key_pressed({
-        let (dialog, captured) = (dialog.downgrade(), captured.clone());
-        move |_, key, _, mods| {
-            if let (Some(value), Some(dialog)) = (chord(key, mods), dialog.upgrade()) {
-                captured.replace(Some(value));
-                dialog.response(gtk::ResponseType::Accept);
-                glib::Propagation::Stop
-            } else {
-                glib::Propagation::Proceed
-            }
-        }
-    });
-    dialog.add_controller(keys);
-    let response = dialog.run_future().await;
-    dialog.close();
-    match response {
-        gtk::ResponseType::Accept => Some(captured.take()),
-        gtk::ResponseType::Other(1) => Some(Some(String::new())),
-        gtk::ResponseType::Other(2) => Some(None),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -627,7 +557,11 @@ mod tests {
                 })
             };
 
-            palette.show(Mode::Commands, vec![Entry::new("One", "", || {})], None);
+            palette.show(
+                Mode::Commands,
+                vec![Entry::choice("one", "One", "", || {})],
+                None,
+            );
             assert!(palette.card.is_visible() && typing_in_palette());
             palette.dismiss();
             assert!(!palette.card.is_visible());
@@ -641,8 +575,8 @@ mod tests {
             palette.show(
                 Mode::Commands,
                 vec![
-                    Entry::new("Other", "", || {}),
-                    Entry::new("Two", "", record),
+                    Entry::choice("other", "Other", "", || {}),
+                    Entry::choice("two", "Two", "", record),
                 ],
                 None,
             );
@@ -663,7 +597,7 @@ mod tests {
             assert!(palette.card.is_visible() && !ran.get());
             palette.fill(
                 token,
-                vec![Entry::new("Three", "", {
+                vec![Entry::choice("three", "Three", "", {
                     let ran = ran.clone();
                     move || ran.set(true)
                 })],
@@ -673,37 +607,5 @@ mod tests {
             assert_eq!(fallbacks.get(), 0, "the shell was available every time");
             window.close();
         });
-    }
-
-    #[test]
-    fn exact_and_title_matches_precede_description_matches() {
-        let entries = [
-            Entry::new("Workshop", "Find in terminal", || {}),
-            Entry::new("Terminal Find Next", "", || {}),
-            Entry::new("Find in Terminal", "", || {}),
-        ];
-        let titles: Vec<_> = matching(&entries, "  FIND in terminal ")
-            .into_iter()
-            .map(|entry| entry.title)
-            .collect();
-        assert_eq!(
-            titles,
-            ["Find in Terminal", "Terminal Find Next", "Workshop"]
-        );
-        assert!(matching(&entries, "find unrelated").is_empty());
-    }
-
-    #[test]
-    fn an_ordered_abbreviation_is_a_fallback_below_literal_matches() {
-        let entries = [
-            Entry::new("Open Directory Shell", "", || {}),
-            Entry::new("Open File", "Example: odsh", || {}),
-        ];
-        let titles: Vec<_> = matching(&entries, "odsh")
-            .into_iter()
-            .map(|entry| entry.title)
-            .collect();
-        assert_eq!(titles, ["Open File", "Open Directory Shell"]);
-        assert!(matching(&entries, "odhs").is_empty());
     }
 }

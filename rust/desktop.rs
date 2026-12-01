@@ -5,6 +5,8 @@ fn main() {
 }
 
 #[cfg(target_os = "linux")]
+mod actions;
+#[cfg(target_os = "linux")]
 mod chrome;
 #[cfg(target_os = "linux")]
 mod palette;
@@ -25,6 +27,7 @@ mod workspace_navigation;
 
 #[cfg(target_os = "linux")]
 mod linux {
+    use super::actions::{self, Commands, Run};
     use super::chrome;
     use super::palette;
     use super::plugin_setup;
@@ -36,8 +39,9 @@ mod linux {
     use super::workspace_navigation::Navigator;
     use gtk::{gio, glib, prelude::*};
     use kajo::attention::{issue_attention_token, AttentionSignal};
+    use kajo::commands::Sources;
     use kajo::context;
-    use kajo::plugin::{self, Bindings, Manifest, PluginCommand};
+    use kajo::plugin::{Manifest, PluginCommand};
     use kajo::preferences::Preferences;
     use kajo::repositories::{self, Repository, Source as RepositorySource};
     use kajo::workbench::{preview_file, work_sessions, ToolView, WorkSessions};
@@ -255,19 +259,6 @@ mod linux {
         let line = gtk::Box::new(gtk::Orientation::Horizontal, 14);
         line.add_css_class("kajo-intro");
         line.update_property(&[gtk::accessible::Property::Label("Keyboard hints")]);
-        for (keys, label) in [
-            ("Ctrl+Shift+K", "commands"),
-            ("Ctrl+Shift+T", "new tab"),
-            ("Ctrl+Shift+D", "split"),
-            ("Ctrl+Shift+F", "find"),
-        ] {
-            let pair = gtk::Box::new(gtk::Orientation::Horizontal, 5);
-            let key = gtk::Label::new(Some(keys));
-            key.add_css_class("kajo-key");
-            pair.append(&key);
-            pair.append(&gtk::Label::new(Some(label)));
-            line.append(&pair);
-        }
         let settings = gtk::Label::new(Some("settings in the palette"));
         settings.set_hexpand(true);
         settings.set_xalign(0.0);
@@ -312,6 +303,45 @@ mod linux {
             }
         });
         line
+    }
+
+    /// The commands the keyboard hints name, by registry ID.
+    const INTRO_COMMANDS: [(&str, &str); 3] = [
+        ("builtin.new-shell", "new tab"),
+        ("builtin.split-terminal", "split"),
+        ("builtin.find-in-terminal", "find"),
+    ];
+
+    /// The hints' keys as the registry gives them now: the palette's own
+    /// chord, then each hinted command that still has a key.
+    pub(super) fn intro_hints(commands: &Commands) -> Vec<(String, &'static str)> {
+        std::iter::once((actions::palette_label(), "commands"))
+            .chain(
+                INTRO_COMMANDS
+                    .iter()
+                    .filter_map(|(id, what)| Some((commands.label(id)?, *what))),
+            )
+            .collect()
+    }
+
+    /// Show `hints` at the start of the keyboard hint line, replacing those
+    /// it showed before.
+    pub(super) fn intro_keys(line: &gtk::Box, hints: &[(String, &str)]) {
+        while let Some(pair) = line
+            .first_child()
+            .filter(|child| child.has_css_class("kajo-intro-pair"))
+        {
+            line.remove(&pair);
+        }
+        for (keys, what) in hints.iter().rev() {
+            let pair = gtk::Box::new(gtk::Orientation::Horizontal, 5);
+            pair.add_css_class("kajo-intro-pair");
+            let key = gtk::Label::new(Some(keys));
+            key.add_css_class("kajo-key");
+            pair.append(&key);
+            pair.append(&gtk::Label::new(Some(what)));
+            line.prepend(&pair);
+        }
     }
 
     /// A title bar action that shows the focus bar while its instrument is open.
@@ -618,7 +648,11 @@ mod linux {
         worktrees.append(&gtk::Label::new(Some("Worktree")));
         worktrees.append(&repo);
         let register = button("Register…", &worktrees);
-        let terminal = button("Open Selected Worktree", &worktrees);
+        let terminal = button(
+            actions::builtin("builtin.open-selected-worktree").title,
+            &worktrees,
+        );
+        terminal.set_action_name(Some("win.builtin.open-selected-worktree"));
         layout.append(&worktrees);
 
         let inputs = gtk::Box::new(gtk::Orientation::Horizontal, 8);
@@ -637,7 +671,8 @@ mod linux {
         let paste_button = button("Paste & Inspect", &inputs);
         layout.append(&inputs);
 
-        let back_to_terminal = button("Back to Terminal", &layout);
+        let back_to_terminal = button(actions::builtin("builtin.back-to-terminal").title, &layout);
+        back_to_terminal.set_action_name(Some("win.builtin.back-to-terminal"));
         let inspector = Rc::new(Inspector::new(&layout));
         let status = gtk::Label::new(None);
         status.set_xalign(0.0);
@@ -660,19 +695,7 @@ mod linux {
                 Preferences::default()
             });
         let look = style_window(&window, &preferences);
-        let (
-            deck,
-            panel,
-            inspect_here,
-            agent,
-            review,
-            next_attention,
-            controls,
-            find_bar,
-            return_button,
-            pane_bar,
-            palette,
-        ) = {
+        let (deck, panel, controls, find_bar, return_button, pane_bar, palette, intro) = {
             let heading = gtk::Label::new(None);
             heading.add_css_class("kajo-heading");
             heading.set_ellipsize(gtk::pango::EllipsizeMode::End);
@@ -694,10 +717,6 @@ mod linux {
             let deck = Deck::new(&heading, preferences);
             deck.on_preferences_applied(move |preferences| look.apply(preferences));
             let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
-            let inspect_here = gtk::Button::with_label("Inspect Here");
-            let agent = gtk::Button::with_label("Start Agent");
-            let review = gtk::Button::with_label("Review Changes");
-            let next_attention = gtk::Button::with_label("Next Attention");
             let panel = gtk::Paned::new(gtk::Orientation::Horizontal);
             let surface = gtk::Overlay::new();
             surface.set_child(Some(&deck.widget));
@@ -741,36 +760,36 @@ mod linux {
             };
             let plugins = action("Plugins", "Loading plugins…");
             plugins.set_sensitive(false);
-            let return_button = action(
-                "Return",
-                "What changed in this workspace since you last looked",
+            let returning = actions::builtin("builtin.return");
+            let return_button = action(returning.title, returning.detail);
+            return_button.set_action_name(Some("win.builtin.return"));
+            let graph = action(
+                actions::builtin("builtin.git-graph").title,
+                "Loading plugins…",
             );
-            let graph = action("Git Graph", "Loading plugins…");
             graph.set_sensitive(false);
             let commands_button = gtk::Button::new();
             let commands = gtk::Box::new(gtk::Orientation::Horizontal, 6);
             commands.append(&gtk::Label::new(Some("Commands")));
-            let keycap = gtk::Label::new(Some("Ctrl+Shift+K"));
+            let palette_key = actions::palette_label();
+            let keycap = gtk::Label::new(Some(&palette_key));
             keycap.add_css_class("kajo-keycap");
             keycap.set_valign(gtk::Align::Center);
             commands.append(&keycap);
             commands_button.set_child(Some(&commands));
             commands_button.add_css_class("kajo-action");
             commands_button.set_focus_on_click(false);
-            commands_button.set_tooltip_text(Some("Open the command palette (Ctrl+Shift+K)"));
+            commands_button
+                .set_tooltip_text(Some(&format!("Open the command palette ({palette_key})")));
             commands_button.update_property(&[gtk::accessible::Property::Label("Commands")]);
             header.pack_end(&commands_button);
             window.set_titlebar(Some(&header));
             let isolated = std::env::var_os("KAJO_DATA_DIR").is_some();
-            root.append(&intro_line(
-                &data,
-                intro_wanted(Some(&data), isolated),
-                &status,
-                {
-                    let deck = deck.clone();
-                    move || deck.focus()
-                },
-            ));
+            let intro = intro_line(&data, intro_wanted(Some(&data), isolated), &status, {
+                let deck = deck.clone();
+                move || deck.focus()
+            });
+            root.append(&intro);
             root.append(&status);
             let shell = gtk::Overlay::new();
             shell.set_child(Some(&root));
@@ -782,15 +801,12 @@ mod linux {
             (
                 deck,
                 layout.clone(),
-                inspect_here,
-                agent,
-                review,
-                next_attention,
                 [commands_button, plugins, graph],
                 find_bar,
                 return_button,
                 pane_bar,
                 palette,
+                intro,
             )
         };
         deck.on_pane_focus({
@@ -825,7 +841,6 @@ mod linux {
             }
         });
         layout.add_controller(escape);
-        back_to_terminal.connect_clicked(move |_| dismiss());
         let (queue, receiver) = mpsc::sync_channel(8);
         let (wake_reader, wake_writer) = UnixStream::pair()
             .and_then(|(reader, writer)| {
@@ -994,282 +1009,6 @@ mod linux {
             }
         });
 
-        terminal.connect_clicked({
-            let (repo, status, navigation) = (repo.clone(), status.clone(), navigation.clone());
-            move |_| {
-                let Some(path) = repo.active_id() else {
-                    status.set_text("Select a registered worktree first.");
-                    return;
-                };
-                let navigation = navigation.clone();
-                glib::spawn_future_local(async move {
-                    navigation.open_folder(PathBuf::from(path), true).await;
-                });
-            }
-        });
-        let new_shell = gio::SimpleAction::new("open-terminal", None);
-        new_shell.connect_activate({
-            let (window, deck, status) = (window.downgrade(), deck.clone(), status.clone());
-            move |_, _| {
-                if let Some(window) = window.upgrade() {
-                    if let Err(error) = deck.open_here(&window, &status) {
-                        status.set_text(&safe(&error.to_string()));
-                    }
-                }
-            }
-        });
-        window.add_action(&new_shell);
-        app.set_accels_for_action("win.open-terminal", &["<Control><Shift>t"]);
-
-        let return_instrument = Instrument::new(&return_button);
-        return_button.connect_clicked({
-            let (window, deck, data) = (window.downgrade(), deck.clone(), data.clone());
-            let (panel, inspector, status) = (panel.clone(), inspector.clone(), status.clone());
-            let opened = RefCell::new(None::<(String, glib::WeakRef<gtk::Window>)>);
-            move |_| {
-                let Some(window) = window.upgrade() else {
-                    return;
-                };
-                let Some((workspace, origin)) = deck.active_workspace().zip(deck.active()) else {
-                    status.set_text("Open a terminal to review its workspace in Return.");
-                    return;
-                };
-                if let Some((root, previous)) = opened.borrow().as_ref() {
-                    if let Some(previous) = previous.upgrade() {
-                        if root == &workspace {
-                            previous.present();
-                            return;
-                        }
-                        previous.close();
-                    }
-                }
-                let (close_deck, close_origin) = (deck.clone(), origin.downgrade());
-                let close_workspace = workspace.clone();
-                let evidence_origin = origin.downgrade();
-                let live_deck = deck.clone();
-                let live_workspace = workspace.clone();
-                let live_status = status.clone();
-                let dismiss_deck = deck.clone();
-                let dismiss_workspace = workspace.clone();
-                let (evidence_panel, evidence_inspector, evidence_status) =
-                    (panel.clone(), inspector.clone(), status.clone());
-                let return_window = return_pane::open(
-                    &window,
-                    data.clone(),
-                    workspace.clone(),
-                    move |view| {
-                        let origin = evidence_origin
-                            .upgrade()
-                            .filter(|terminal| terminal.parent().is_some());
-                        evidence_inspector.present(&view, origin.as_ref());
-                        evidence_panel.set_visible(true);
-                        evidence_status.set_text("Showing a saved tool publication.");
-                    },
-                    move || {
-                        live_deck
-                            .live_workspace_panes(&live_workspace)
-                            .into_iter()
-                            .map(|(terminal, source_id, title)| {
-                                let terminal = terminal.downgrade();
-                                let (deck, workspace, status) = (
-                                    live_deck.clone(),
-                                    live_workspace.clone(),
-                                    live_status.clone(),
-                                );
-                                return_pane::LiveShell {
-                                    title,
-                                    source_id,
-                                    focus: Rc::new(move || {
-                                        if terminal.upgrade().is_some_and(|terminal| {
-                                            deck.focus_live_workspace_pane(&terminal, &workspace)
-                                        }) {
-                                            true
-                                        } else {
-                                            status.set_text("That terminal is no longer live.");
-                                            false
-                                        }
-                                    }),
-                                }
-                            })
-                            .collect()
-                    },
-                    move |source| dismiss_deck.dismiss_attention(&dismiss_workspace, source),
-                    move || {
-                        if close_deck.active_workspace().as_deref() != Some(&close_workspace) {
-                            return;
-                        }
-                        if !close_origin
-                            .upgrade()
-                            .is_some_and(|origin| close_deck.activate(&origin))
-                        {
-                            close_deck.focus();
-                        }
-                    },
-                );
-                return_window.add_css_class("kajo-instrument");
-                return_instrument.track(&return_window);
-                opened.replace(Some((workspace, return_window.downgrade())));
-            }
-        });
-        agent.connect_clicked({
-            let (repo, panel, status, deck, window) = (
-                repo.clone(),
-                panel.clone(),
-                status.clone(),
-                deck.clone(),
-                window.downgrade(),
-            );
-            move |button| {
-                let Some(window) = window.upgrade() else {
-                    return;
-                };
-                let active = || deck.active_worktree().ok().map(|(_, path)| path.into());
-                let worktree = if panel.is_visible() {
-                    repo.active_id().or_else(active)
-                } else {
-                    active().or_else(|| repo.active_id())
-                };
-                if !button.is_sensitive() {
-                    return;
-                }
-                let (deck, status, button) = (deck.clone(), status.clone(), button.clone());
-                button.set_sensitive(false);
-                glib::spawn_future_local(async move {
-                    let worktree = match worktree {
-                        Some(path) => Some(path.to_string()),
-                        None => choose_path(&window, true)
-                            .await
-                            .and_then(|path| path.into_os_string().into_string().ok()),
-                    };
-                    if let Some(worktree) = worktree {
-                        if let Err(error) = launch_agent(&window, &deck, worktree, &status).await {
-                            status.set_text(&safe(&error.to_string()));
-                        }
-                    }
-                    deck.focus();
-                    button.set_sensitive(true);
-                });
-            }
-        });
-        next_attention.connect_clicked({
-            let (deck, status) = (deck.clone(), status.clone());
-            move |_| {
-                match deck.next_attention() {
-                    Some(reason) => status.set_text(&format!("Attention: {reason}")),
-                    None => status.set_text("No tabs have requested attention."),
-                }
-                deck.focus();
-            }
-        });
-        review.connect_clicked({
-            let (window, panel, inspector, deck, status) = (
-                window.downgrade(),
-                panel.clone(),
-                inspector.clone(),
-                deck.clone(),
-                status.clone(),
-            );
-            move |button| {
-                let Some(window) = window.upgrade() else {
-                    return;
-                };
-                let terminal = deck.active();
-                let directory = deck
-                    .active_worktree()
-                    .ok()
-                    .map(|(_, path)| PathBuf::from(path));
-                if !button.is_sensitive() {
-                    return;
-                }
-                let (panel, inspector, deck, status, button) = (
-                    panel.clone(),
-                    inspector.clone(),
-                    deck.clone(),
-                    status.clone(),
-                    button.clone(),
-                );
-                button.set_sensitive(false);
-                glib::spawn_future_local(async move {
-                    let directory = if directory.is_some() {
-                        directory
-                    } else {
-                        choose_path(&window, true).await
-                    };
-                    if let Some(directory) = directory {
-                        let result =
-                            gio::spawn_blocking(move || worktree_changes(&directory)).await;
-                        if deck.active() == terminal {
-                            show_workbench(result, &panel, &inspector, &status, terminal.as_ref());
-                        }
-                    }
-                    deck.focus();
-                    button.set_sensitive(true);
-                });
-            }
-        });
-        inspect_here.connect_clicked({
-            let (window, panel, inspector, deck, status) = (
-                window.downgrade(),
-                panel.clone(),
-                inspector.clone(),
-                deck.clone(),
-                status.clone(),
-            );
-            move |button| {
-                let Some(window) = window.upgrade() else {
-                    return;
-                };
-                let selected = match deck.selected_commit() {
-                    Ok(selected) => selected,
-                    Err(error) => {
-                        status.set_text(&safe(&error.to_string()));
-                        return;
-                    }
-                };
-                let (panel, inspector, deck, status, button) = (
-                    panel.clone(),
-                    inspector.clone(),
-                    deck.clone(),
-                    status.clone(),
-                    button.clone(),
-                );
-                button.set_sensitive(false);
-                glib::spawn_future_local(async move {
-                    let dialog = gtk::MessageDialog::builder()
-                        .transient_for(&window)
-                        .modal(true)
-                        .text(format!("Inspect commit {} locally?", selected.hash))
-                        .secondary_text(format!(
-                            "Worktree: {}\nNo terminal command will be run.",
-                            selected.worktree
-                        ))
-                        .buttons(gtk::ButtonsType::OkCancel)
-                        .build();
-                    let confirmed = dialog.run_future().await == gtk::ResponseType::Ok;
-                    dialog.close();
-                    if confirmed && deck.is_active(&selected.terminal) {
-                        let request =
-                            Request::new(Selection::Commit, selected.hash, Some(selected.worktree));
-                        let result = gio::spawn_blocking(move || inspect(&request)).await;
-                        if deck.is_active(&selected.terminal) {
-                            match result {
-                                Ok(Ok(view)) => {
-                                    panel.set_visible(true);
-                                    inspector.present(&view, Some(&selected.terminal));
-                                    status.set_text(&safe(&format!("Inspecting {}.", view.title)));
-                                }
-                                Ok(Err(error)) => status.set_text(&safe(&error.to_string())),
-                                Err(_) => status.set_text("Inspection failed."),
-                            }
-                        }
-                    }
-                    if deck.is_active(&selected.terminal) {
-                        deck.focus();
-                    }
-                    button.set_sensitive(true);
-                });
-            }
-        });
         inspect_button.connect_clicked({
             let (entry, repo, status, sender, deck) = (
                 entry.clone(),
@@ -1327,311 +1066,304 @@ mod linux {
                     });
             }
         });
-        let open_file = gtk::Button::with_label("Open File");
-        open_file.connect_clicked({
-            let (window, panel, inspector, deck, status) = (
-                window.downgrade(),
-                panel.clone(),
-                inspector.clone(),
-                deck.clone(),
-                status.clone(),
-            );
-            move |_| {
-                let Some(window) = window.upgrade() else {
-                    return;
-                };
-                let (panel, inspector, deck, status) = (
-                    panel.clone(),
-                    inspector.clone(),
-                    deck.clone(),
-                    status.clone(),
-                );
-                let origin = deck.active();
-                glib::spawn_future_local(async move {
-                    if let Some(path) = choose_path(&window, false).await {
-                        let result = gio::spawn_blocking(move || preview_file(&path, None)).await;
-                        show_workbench(result, &panel, &inspector, &status, origin.as_ref());
-                    }
-                    deck.focus();
-                });
-            }
-        });
-        let mut entries = vec![palette::Entry::new(
-            "New Shell",
-            "Start another shell in the current local directory when available",
-            move || new_shell.activate(None),
-        )];
-        entries.extend(navigation.commands());
-        for (title, detail, target) in [
-            (
-                "Open Selected Worktree",
-                "Use the registered worktree selected in Workshop",
-                &terminal,
-            ),
-            ("Start Agent", "Codex or Claude Code via Toimija", &agent),
-            (
-                "Next Attention",
-                "Jump to a marked terminal",
-                &next_attention,
-            ),
-            ("Review Changes", "Staged and unstaged Git diff", &review),
-            ("Open File", "Preview a local UTF-8 file", &open_file),
-            (
-                "Inspect Commit",
-                "Resolve the selected Git commit",
-                &inspect_here,
-            ),
-        ] {
-            let target = target.clone();
-            entries.push(palette::Entry::new(title, detail, move || {
-                target.emit_clicked()
-            }));
-        }
-        entries.push(palette::Entry::new(
-            "Return",
-            "Review attention, changes, tool publications and notes for this workspace",
-            move || return_button.emit_clicked(),
-        ));
-        entries.push(palette::Entry::new(
-            "Terminal Settings",
-            "Configure the font, theme, scrollback and shell",
-            {
-                let (window, deck, data) = (window.downgrade(), deck.clone(), data.clone());
-                move || {
+        let return_instrument = Instrument::new(&return_button);
+        let host = PluginHost {
+            window: window.downgrade(),
+            repo: repo.clone(),
+            deck: deck.clone(),
+            status: status.clone(),
+            plugins: Instrument::new(&controls[1]),
+            graph: Instrument::new(&controls[2]),
+            palette: palette.clone(),
+            data: data.clone(),
+            history: Rc::default(),
+        };
+        // What each built-in does on Linux, by registry ID. The registry
+        // (kajo::commands) gives each its title, detail, keys and rank.
+        let mut builtins: Vec<(&'static str, Run)> = vec![
+            ("builtin.new-shell", {
+                let (window, deck, status) = (window.downgrade(), deck.clone(), status.clone());
+                does(move || {
                     if let Some(window) = window.upgrade() {
-                        terminal_settings::open(&window, deck.clone(), data.clone());
-                    }
-                }
-            },
-        ));
-        entries.push(palette::Entry::new(
-            "Workshop",
-            "Projects and registered worktrees",
-            {
-                let (panel, deck, inspector) = (panel.clone(), deck.clone(), inspector.clone());
-                move || {
-                    if panel.is_visible() {
-                        inspector.dismiss(&panel, &deck);
-                    } else {
-                        panel.set_visible(true);
-                        deck.focus();
-                    }
-                }
-            },
-        ));
-        entries.push(palette::Entry::new(
-            "Back to Terminal",
-            "Dismiss the inspector",
-            move || back_to_terminal.emit_clicked(),
-        ));
-        let agent_sessions = gio::SimpleAction::new("agent-sessions", None);
-        agent_sessions.connect_activate({
-            let (window, deck, state, status, repo) = (
-                window.downgrade(),
-                deck.clone(),
-                state.clone(),
-                status.clone(),
-                repo.clone(),
-            );
-            move |action, _| {
-                let Some(window) = window.upgrade() else {
-                    return;
-                };
-                let Some(executable) = local_tool("toimija") else {
-                    status.set_text("Toimija isn’t installed or isn’t on Kajo’s PATH.");
-                    return;
-                };
-                let mut roots: Vec<String> = deck
-                    .active_worktree()
-                    .ok()
-                    .map(|(_, path)| path)
-                    .into_iter()
-                    .chain(repo.active_id().map(|id| id.to_string()))
-                    .collect();
-                roots.extend(deck.worktree_paths());
-                roots.extend(
-                    state
-                        .borrow()
-                        .workspace
-                        .projects
-                        .iter()
-                        .flat_map(|project| project.repositories.iter().cloned()),
-                );
-                let (deck, status, action) = (deck.clone(), status.clone(), action.clone());
-                action.set_enabled(false);
-                glib::spawn_future_local(async move {
-                    if roots.is_empty() {
-                        roots.extend(
-                            choose_path(&window, true)
-                                .await
-                                .and_then(|path| path.into_os_string().into_string().ok()),
-                        );
-                    }
-                    if !roots.is_empty() {
-                        loop {
-                            status.set_text("Looking up Toimija sessions…");
-                            let (paths, path) = (roots.clone(), executable.clone());
-                            match gio::spawn_blocking(move || work_sessions(&path, &paths)).await {
-                                Ok(Ok(report)) => {
-                                    status.set_text("");
-                                    if !show_sessions(&window, &deck, &report).await {
-                                        break;
-                                    }
-                                }
-                                Ok(Err(error)) => {
-                                    status.set_text(&safe(&error.to_string()));
-                                    break;
-                                }
-                                Err(_) => {
-                                    status.set_text("The session lookup could not finish.");
-                                    break;
-                                }
-                            }
+                        if let Err(error) = deck.open_here(&window, &status) {
+                            status.set_text(&safe(&error.to_string()));
                         }
                     }
-                    deck.focus();
-                    action.set_enabled(true);
-                });
-            }
-        });
-        window.add_action(&agent_sessions);
-        app.set_accels_for_action("win.agent-sessions", &["<Control><Shift>s"]);
-        entries.push(palette::Entry::new(
-            "Agent Sessions",
-            "Toimija · Who’s working, why, and where",
-            move || {
-                agent_sessions.activate(None);
-            },
-        ));
-        for (title, forward) in [("Next Session", true), ("Previous Session", false)] {
-            let deck = deck.clone();
-            entries.push(palette::Entry::new(
-                title,
-                "Switch live terminal tabs",
-                move || deck.cycle(forward),
-            ));
-        }
-        entries.push(palette::Entry::new(
-            "Rename Tab",
-            "Name the active tab; leave it blank to use the shell title",
-            {
+                })
+            }),
+            ("builtin.close-pane", {
+                let deck = deck.clone();
+                does(move || deck.close_active())
+            }),
+            ("builtin.rename-tab", {
                 let (window, deck) = (window.downgrade(), deck.clone());
-                move || {
+                does(move || {
                     if let Some(window) = window.upgrade() {
                         deck.rename_tab(&window);
                     }
-                }
-            },
-        ));
-        for (name, title, shortcut, direction) in [
+                })
+            }),
+            ("builtin.move-tab-left", {
+                let deck = deck.clone();
+                does(move || deck.move_tab(-1))
+            }),
+            ("builtin.move-tab-right", {
+                let deck = deck.clone();
+                does(move || deck.move_tab(1))
+            }),
+            ("builtin.next-tab", {
+                let deck = deck.clone();
+                does(move || deck.cycle(true))
+            }),
+            ("builtin.previous-tab", {
+                let deck = deck.clone();
+                does(move || deck.cycle(false))
+            }),
             (
-                "find-terminal",
-                "Find in Terminal",
-                "<Control><Shift>f",
-                None,
+                "builtin.split-terminal",
+                split(&window, &deck, &status, false),
             ),
-            ("next-match", "Next Match", "<Control><Shift>g", Some(true)),
             (
-                "previous-match",
-                "Previous Match",
-                "<Control><Shift><Alt>g",
-                Some(false),
+                "builtin.split-terminal-below",
+                split(&window, &deck, &status, true),
             ),
-        ] {
-            let action = gio::SimpleAction::new(name, None);
-            action.connect_activate({
-                let (deck, bar) = (deck.clone(), find_bar.clone());
-                move |_, _| match direction {
-                    Some(forward) if bar.is_open() => bar.find(forward),
-                    _ => {
-                        if let Some(terminal) = deck.active() {
-                            bar.open(terminal);
+            ("builtin.focus-other-pane", {
+                let deck = deck.clone();
+                does(move || deck.focus_other())
+            }),
+            ("builtin.widen-pane", {
+                let deck = deck.clone();
+                does(move || deck.resize_pane(48))
+            }),
+            ("builtin.narrow-pane", {
+                let deck = deck.clone();
+                does(move || deck.resize_pane(-48))
+            }),
+            ("builtin.back-to-terminal", does(dismiss)),
+            ("builtin.return", {
+                let (window, deck, data) = (window.downgrade(), deck.clone(), data.clone());
+                let (panel, inspector, status) = (panel.clone(), inspector.clone(), status.clone());
+                let opened = RefCell::new(None::<(String, glib::WeakRef<gtk::Window>)>);
+                does(move || {
+                    let Some(window) = window.upgrade() else {
+                        return;
+                    };
+                    let Some((workspace, origin)) = deck.active_workspace().zip(deck.active())
+                    else {
+                        status.set_text("Open a terminal to review its workspace in Return.");
+                        return;
+                    };
+                    if let Some((root, previous)) = opened.borrow().as_ref() {
+                        if let Some(previous) = previous.upgrade() {
+                            if root == &workspace {
+                                previous.present();
+                                return;
+                            }
+                            previous.close();
                         }
                     }
-                }
-            });
-            window.add_action(&action);
-            app.set_accels_for_action(&format!("win.{name}"), &[shortcut]);
-            entries.push(palette::Entry::new(
-                title,
-                "Search the active tab’s scrollback",
-                move || action.activate(None),
-            ));
-        }
-        for (name, title, shortcuts, step) in [
+                    let (close_deck, close_origin) = (deck.clone(), origin.downgrade());
+                    let close_workspace = workspace.clone();
+                    let evidence_origin = origin.downgrade();
+                    let live_deck = deck.clone();
+                    let live_workspace = workspace.clone();
+                    let live_status = status.clone();
+                    let dismiss_deck = deck.clone();
+                    let dismiss_workspace = workspace.clone();
+                    let (evidence_panel, evidence_inspector, evidence_status) =
+                        (panel.clone(), inspector.clone(), status.clone());
+                    let return_window = return_pane::open(
+                        &window,
+                        data.clone(),
+                        workspace.clone(),
+                        move |view| {
+                            let origin = evidence_origin
+                                .upgrade()
+                                .filter(|terminal| terminal.parent().is_some());
+                            evidence_inspector.present(&view, origin.as_ref());
+                            evidence_panel.set_visible(true);
+                            evidence_status.set_text("Showing a saved tool publication.");
+                        },
+                        move || {
+                            live_deck
+                                .live_workspace_panes(&live_workspace)
+                                .into_iter()
+                                .map(|(terminal, source_id, title)| {
+                                    let terminal = terminal.downgrade();
+                                    let (deck, workspace, status) = (
+                                        live_deck.clone(),
+                                        live_workspace.clone(),
+                                        live_status.clone(),
+                                    );
+                                    return_pane::LiveShell {
+                                        title,
+                                        source_id,
+                                        focus: Rc::new(move || {
+                                            if terminal.upgrade().is_some_and(|terminal| {
+                                                deck.focus_live_workspace_pane(
+                                                    &terminal, &workspace,
+                                                )
+                                            }) {
+                                                true
+                                            } else {
+                                                status.set_text("That terminal is no longer live.");
+                                                false
+                                            }
+                                        }),
+                                    }
+                                })
+                                .collect()
+                        },
+                        move |source| dismiss_deck.dismiss_attention(&dismiss_workspace, source),
+                        move || {
+                            if close_deck.active_workspace().as_deref() != Some(&close_workspace) {
+                                return;
+                            }
+                            if !close_origin
+                                .upgrade()
+                                .is_some_and(|origin| close_deck.activate(&origin))
+                            {
+                                close_deck.focus();
+                            }
+                        },
+                    );
+                    return_window.add_css_class("kajo-instrument");
+                    return_instrument.track(&return_window);
+                    opened.replace(Some((workspace, return_window.downgrade())));
+                })
+            }),
+            ("builtin.git-graph", {
+                let (window, status) = (window.downgrade(), status.clone());
+                does(move || {
+                    let Some(window) = window.upgrade() else {
+                        return;
+                    };
+                    if window.lookup_action(GIT_HISTORY).is_some() {
+                        gio::prelude::ActionGroupExt::activate_action(&window, GIT_HISTORY, None);
+                    } else {
+                        status.set_text("Git Graph requires the bundled Git plugin.");
+                    }
+                })
+            }),
+            ("builtin.git-graph-for-another-repository", {
+                let host = host.clone();
+                does(move || {
+                    let Some(window) = host.window.upgrade() else {
+                        return;
+                    };
+                    let Some((provider, command)) = host.history.borrow().clone() else {
+                        host.status
+                            .set_text("Git Graph requires the bundled Git plugin.");
+                        return;
+                    };
+                    let opener = host.clone();
+                    choose_repository(
+                        &host.palette,
+                        window.upcast_ref(),
+                        &host,
+                        Rc::new(move |root| {
+                            open_plugin_at(&opener, provider.clone(), command.clone(), Some(root))
+                        }),
+                    );
+                })
+            }),
+            ("builtin.terminal-settings", {
+                let (window, deck, data) = (window.downgrade(), deck.clone(), data.clone());
+                does(move || {
+                    if let Some(window) = window.upgrade() {
+                        terminal_settings::open(&window, deck.clone(), data.clone());
+                    }
+                })
+            }),
+            ("builtin.find-in-terminal", find(&deck, &find_bar, None)),
+            ("builtin.next-match", find(&deck, &find_bar, Some(true))),
             (
-                "increase-text",
-                "Increase Text Size",
-                &["<Control>plus", "<Control>equal"][..],
-                Some(1),
+                "builtin.previous-match",
+                find(&deck, &find_bar, Some(false)),
             ),
-            (
-                "decrease-text",
-                "Decrease Text Size",
-                &["<Control>minus"][..],
-                Some(-1),
-            ),
-            ("reset-text", "Reset Text Size", &["<Control>0"][..], None),
-        ] {
-            let action = gio::SimpleAction::new(name, None);
-            action.connect_activate({
+            ("builtin.increase-text-size", {
                 let deck = deck.clone();
-                move |_, _| deck.zoom(step)
-            });
-            window.add_action(&action);
-            app.set_accels_for_action(&format!("win.{name}"), shortcuts);
-            entries.push(palette::Entry::new(
-                title,
-                "Change text size in the active terminal",
-                move || action.activate(None),
-            ));
-        }
-        entries.push(palette::Entry::new(
-            "Open Directory Shell",
-            "Choose any local folder as the starting workspace",
-            {
-                let (window, deck, navigation) =
-                    (window.downgrade(), deck.clone(), navigation.clone());
-                move || {
+                does(move || deck.zoom(Some(1)))
+            }),
+            ("builtin.decrease-text-size", {
+                let deck = deck.clone();
+                does(move || deck.zoom(Some(-1)))
+            }),
+            ("builtin.reset-text-size", {
+                let deck = deck.clone();
+                does(move || deck.zoom(None))
+            }),
+            (
+                "builtin.open-worktree-shell",
+                open_folder(&window, &deck, &navigation, true),
+            ),
+            (
+                "builtin.open-directory-shell",
+                open_folder(&window, &deck, &navigation, false),
+            ),
+            ("builtin.open-selected-worktree", {
+                let (repo, status, navigation) = (repo.clone(), status.clone(), navigation.clone());
+                does(move || {
+                    let Some(path) = repo.active_id() else {
+                        status.set_text("Select a registered worktree first.");
+                        return;
+                    };
+                    let navigation = navigation.clone();
+                    glib::spawn_future_local(async move {
+                        navigation.open_folder(PathBuf::from(path), true).await;
+                    });
+                })
+            }),
+            ("builtin.start-agent", {
+                let (repo, panel, status, deck, window) = (
+                    repo.clone(),
+                    panel.clone(),
+                    status.clone(),
+                    deck.clone(),
+                    window.downgrade(),
+                );
+                Rc::new(move |action: &gio::SimpleAction| {
                     let Some(window) = window.upgrade() else {
                         return;
                     };
-                    let (deck, navigation) = (deck.clone(), navigation.clone());
-                    glib::spawn_future_local(async move {
-                        if let Some(path) = choose_path(&window, true).await {
-                            navigation.open_folder(path, false).await;
-                        } else {
-                            deck.focus();
-                        }
-                    });
-                }
-            },
-        ));
-        entries.push(palette::Entry::new(
-            "Open Worktree Shell",
-            "Choose a Git worktree",
-            {
-                let (window, deck, navigation) =
-                    (window.downgrade(), deck.clone(), navigation.clone());
-                move || {
-                    let Some(window) = window.upgrade() else {
-                        return;
+                    let active = || deck.active_worktree().ok().map(|(_, path)| path.into());
+                    let worktree = if panel.is_visible() {
+                        repo.active_id().or_else(active)
+                    } else {
+                        active().or_else(|| repo.active_id())
                     };
-                    let (deck, navigation) = (deck.clone(), navigation.clone());
+                    let (deck, status, action) = (deck.clone(), status.clone(), action.clone());
+                    action.set_enabled(false);
                     glib::spawn_future_local(async move {
-                        if let Some(path) = choose_path(&window, true).await {
-                            navigation.open_folder(path, true).await;
-                        } else {
-                            deck.focus();
+                        let worktree = match worktree {
+                            Some(path) => Some(path.to_string()),
+                            None => choose_path(&window, true)
+                                .await
+                                .and_then(|path| path.into_os_string().into_string().ok()),
+                        };
+                        if let Some(worktree) = worktree {
+                            if let Err(error) =
+                                launch_agent(&window, &deck, worktree, &status).await
+                            {
+                                status.set_text(&safe(&error.to_string()));
+                            }
                         }
+                        deck.focus();
+                        action.set_enabled(true);
                     });
-                }
-            },
-        ));
-        entries.push(palette::Entry::new(
-            "Open File Reference",
-            "Resolve selected path:line in this tab",
-            {
+                })
+            }),
+            ("builtin.next-attention", {
+                let (deck, status) = (deck.clone(), status.clone());
+                does(move || {
+                    match deck.next_attention() {
+                        Some(reason) => status.set_text(&format!("Attention: {reason}")),
+                        None => status.set_text("No tabs have requested attention."),
+                    }
+                    deck.focus();
+                })
+            }),
+            ("builtin.review-changes", {
                 let (window, panel, inspector, deck, status) = (
                     window.downgrade(),
                     panel.clone(),
@@ -1639,7 +1371,85 @@ mod linux {
                     deck.clone(),
                     status.clone(),
                 );
-                move || {
+                Rc::new(move |action: &gio::SimpleAction| {
+                    let Some(window) = window.upgrade() else {
+                        return;
+                    };
+                    let terminal = deck.active();
+                    let directory = deck
+                        .active_worktree()
+                        .ok()
+                        .map(|(_, path)| PathBuf::from(path));
+                    let (panel, inspector, deck, status, action) = (
+                        panel.clone(),
+                        inspector.clone(),
+                        deck.clone(),
+                        status.clone(),
+                        action.clone(),
+                    );
+                    action.set_enabled(false);
+                    glib::spawn_future_local(async move {
+                        let directory = if directory.is_some() {
+                            directory
+                        } else {
+                            choose_path(&window, true).await
+                        };
+                        if let Some(directory) = directory {
+                            let result =
+                                gio::spawn_blocking(move || worktree_changes(&directory)).await;
+                            if deck.active() == terminal {
+                                show_workbench(
+                                    result,
+                                    &panel,
+                                    &inspector,
+                                    &status,
+                                    terminal.as_ref(),
+                                );
+                            }
+                        }
+                        deck.focus();
+                        action.set_enabled(true);
+                    });
+                })
+            }),
+            ("builtin.open-file", {
+                let (window, panel, inspector, deck, status) = (
+                    window.downgrade(),
+                    panel.clone(),
+                    inspector.clone(),
+                    deck.clone(),
+                    status.clone(),
+                );
+                does(move || {
+                    let Some(window) = window.upgrade() else {
+                        return;
+                    };
+                    let (panel, inspector, deck, status) = (
+                        panel.clone(),
+                        inspector.clone(),
+                        deck.clone(),
+                        status.clone(),
+                    );
+                    let origin = deck.active();
+                    glib::spawn_future_local(async move {
+                        if let Some(path) = choose_path(&window, false).await {
+                            let result =
+                                gio::spawn_blocking(move || preview_file(&path, None)).await;
+                            show_workbench(result, &panel, &inspector, &status, origin.as_ref());
+                        }
+                        deck.focus();
+                    });
+                })
+            }),
+            ("builtin.open-file-reference", {
+                let (window, panel, inspector, deck, status) = (
+                    window.downgrade(),
+                    panel.clone(),
+                    inspector.clone(),
+                    deck.clone(),
+                    status.clone(),
+                );
+                does(move || {
                     let Ok((terminal, root)) = deck.active_worktree() else {
                         status.set_text(
                             "Open a worktree shell before resolving a terminal reference.",
@@ -1690,25 +1500,164 @@ mod linux {
                         }
                         deck.focus();
                     });
-                }
-            },
-        ));
-        for (name, detail, tool) in [
-            (
-                "Ohjaa · Briefing",
-                "Accepted knowledge for a worktree",
-                ToolView::Ohjaa,
-            ),
-            (
-                "Vessa · Token Usage",
-                "Local recorded usage by UTC day",
-                ToolView::Vessa,
-            ),
-            (
-                "Sykli · Proof Status",
-                "Read local proof and review status",
-                ToolView::Sykli,
-            ),
+                })
+            }),
+            ("builtin.inspect-commit", {
+                let (window, panel, inspector, deck, status) = (
+                    window.downgrade(),
+                    panel.clone(),
+                    inspector.clone(),
+                    deck.clone(),
+                    status.clone(),
+                );
+                Rc::new(move |action: &gio::SimpleAction| {
+                    let Some(window) = window.upgrade() else {
+                        return;
+                    };
+                    let selected = match deck.selected_commit() {
+                        Ok(selected) => selected,
+                        Err(error) => {
+                            status.set_text(&safe(&error.to_string()));
+                            return;
+                        }
+                    };
+                    let (panel, inspector, deck, status, action) = (
+                        panel.clone(),
+                        inspector.clone(),
+                        deck.clone(),
+                        status.clone(),
+                        action.clone(),
+                    );
+                    action.set_enabled(false);
+                    glib::spawn_future_local(async move {
+                        let dialog = gtk::MessageDialog::builder()
+                            .transient_for(&window)
+                            .modal(true)
+                            .text(format!("Inspect commit {} locally?", selected.hash))
+                            .secondary_text(format!(
+                                "Worktree: {}\nNo terminal command will be run.",
+                                selected.worktree
+                            ))
+                            .buttons(gtk::ButtonsType::OkCancel)
+                            .build();
+                        let confirmed = dialog.run_future().await == gtk::ResponseType::Ok;
+                        dialog.close();
+                        if confirmed && deck.is_active(&selected.terminal) {
+                            let request = Request::new(
+                                Selection::Commit,
+                                selected.hash,
+                                Some(selected.worktree),
+                            );
+                            let result = gio::spawn_blocking(move || inspect(&request)).await;
+                            if deck.is_active(&selected.terminal) {
+                                match result {
+                                    Ok(Ok(view)) => {
+                                        panel.set_visible(true);
+                                        inspector.present(&view, Some(&selected.terminal));
+                                        status.set_text(&safe(&format!(
+                                            "Inspecting {}.",
+                                            view.title
+                                        )));
+                                    }
+                                    Ok(Err(error)) => status.set_text(&safe(&error.to_string())),
+                                    Err(_) => status.set_text("Inspection failed."),
+                                }
+                            }
+                        }
+                        if deck.is_active(&selected.terminal) {
+                            deck.focus();
+                        }
+                        action.set_enabled(true);
+                    });
+                })
+            }),
+            ("builtin.workshop", {
+                let (panel, deck, inspector) = (panel.clone(), deck.clone(), inspector.clone());
+                does(move || {
+                    if panel.is_visible() {
+                        inspector.dismiss(&panel, &deck);
+                    } else {
+                        panel.set_visible(true);
+                        deck.focus();
+                    }
+                })
+            }),
+            ("builtin.agent-sessions", {
+                let (window, deck, state, status, repo) = (
+                    window.downgrade(),
+                    deck.clone(),
+                    state.clone(),
+                    status.clone(),
+                    repo.clone(),
+                );
+                Rc::new(move |action: &gio::SimpleAction| {
+                    let Some(window) = window.upgrade() else {
+                        return;
+                    };
+                    let Some(executable) = local_tool("toimija") else {
+                        status.set_text("Toimija isn’t installed or isn’t on Kajo’s PATH.");
+                        return;
+                    };
+                    let mut roots: Vec<String> = deck
+                        .active_worktree()
+                        .ok()
+                        .map(|(_, path)| path)
+                        .into_iter()
+                        .chain(repo.active_id().map(|id| id.to_string()))
+                        .collect();
+                    roots.extend(deck.worktree_paths());
+                    roots.extend(
+                        state
+                            .borrow()
+                            .workspace
+                            .projects
+                            .iter()
+                            .flat_map(|project| project.repositories.iter().cloned()),
+                    );
+                    let (deck, status, action) = (deck.clone(), status.clone(), action.clone());
+                    action.set_enabled(false);
+                    glib::spawn_future_local(async move {
+                        if roots.is_empty() {
+                            roots.extend(
+                                choose_path(&window, true)
+                                    .await
+                                    .and_then(|path| path.into_os_string().into_string().ok()),
+                            );
+                        }
+                        if !roots.is_empty() {
+                            loop {
+                                status.set_text("Looking up Toimija sessions…");
+                                let (paths, path) = (roots.clone(), executable.clone());
+                                match gio::spawn_blocking(move || work_sessions(&path, &paths))
+                                    .await
+                                {
+                                    Ok(Ok(report)) => {
+                                        status.set_text("");
+                                        if !show_sessions(&window, &deck, &report).await {
+                                            break;
+                                        }
+                                    }
+                                    Ok(Err(error)) => {
+                                        status.set_text(&safe(&error.to_string()));
+                                        break;
+                                    }
+                                    Err(_) => {
+                                        status.set_text("The session lookup could not finish.");
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        deck.focus();
+                        action.set_enabled(true);
+                    });
+                })
+            }),
+        ];
+        for (id, tool) in [
+            ("builtin.ohjaa-briefing", ToolView::Ohjaa),
+            ("builtin.vessa-token-usage", ToolView::Vessa),
+            ("builtin.sykli-proof-status", ToolView::Sykli),
         ] {
             let (window, panel, repo, inspector, deck, status) = (
                 window.downgrade(),
@@ -1718,160 +1667,72 @@ mod linux {
                 deck.clone(),
                 status.clone(),
             );
-            entries.push(palette::Entry::new(name, detail, move || {
-                let Some(window) = window.upgrade() else {
-                    return;
-                };
-                let (program, _) = tool.command();
-                let executable = local_tool(program);
-                let Some(executable) = executable else {
-                    status.set_text(&format!(
-                        "{program} isn’t installed or isn’t on Kajo’s PATH."
-                    ));
-                    return;
-                };
-                let path = deck
-                    .active_worktree()
-                    .ok()
-                    .map(|(_, path)| PathBuf::from(path))
-                    .or_else(|| repo.active_id().map(|id| PathBuf::from(id.as_str())));
-                let (panel, inspector, deck, status) = (
-                    panel.clone(),
-                    inspector.clone(),
-                    deck.clone(),
-                    status.clone(),
-                );
-                let origin = deck.active();
-                glib::spawn_future_local(async move {
-                    let directory = if matches!(tool, ToolView::Vessa) {
-                        std::env::var_os("HOME").map(PathBuf::from)
-                    } else if path.is_some() {
-                        path
-                    } else {
-                        choose_path(&window, true).await
+            builtins.push((
+                id,
+                does(move || {
+                    let Some(window) = window.upgrade() else {
+                        return;
                     };
-                    if let Some(directory) = directory {
-                        status.set_text("Working…");
-                        let result =
-                            gio::spawn_blocking(move || tool.read(&executable, &directory)).await;
-                        show_workbench(result, &panel, &inspector, &status, origin.as_ref());
-                    }
-                    deck.focus();
-                });
-            }));
-        }
-        for (name, shortcut, button) in [
-            ("commands", "<Control><Shift>k", controls[0].clone()),
-            ("open-file", "<Control><Shift>p", open_file),
-            ("inspect-here", "<Control><Shift>i", inspect_here),
-            ("start-agent", "<Control><Shift>a", agent),
-            ("review-changes", "<Control><Shift>r", review),
-            ("next-attention", "<Control><Shift>n", next_attention),
-        ] {
-            let action = gio::SimpleAction::new(name, None);
-            action.connect_activate(move |_, _| button.emit_clicked());
-            window.add_action(&action);
-            app.set_accels_for_action(&format!("win.{name}"), &[shortcut]);
-        }
-        for (name, shortcut, forward) in [
-            ("next-pane", "<Control><Shift>Page_Down", true),
-            ("previous-pane", "<Control><Shift>Page_Up", false),
-        ] {
-            let deck = deck.clone();
-            let action = gio::SimpleAction::new(name, None);
-            action.connect_activate(move |_, _| deck.cycle(forward));
-            window.add_action(&action);
-            app.set_accels_for_action(&format!("win.{name}"), &[shortcut]);
-        }
-        for (name, title, detail, stacked) in [
-            (
-                "split-terminal",
-                "Split Terminal",
-                "Open a second shell alongside the active pane",
-                false,
-            ),
-            (
-                "split-terminal-below",
-                "Split Terminal Below",
-                "Open a second shell below the active pane",
-                true,
-            ),
-        ] {
-            let split = gio::SimpleAction::new(name, None);
-            split.connect_activate({
-                let (window, deck, status) = (window.downgrade(), deck.clone(), status.clone());
-                move |_, _| {
-                    if let Some(window) = window.upgrade() {
-                        if let Err(error) = deck.split(&window, &status, stacked) {
-                            status.set_text(&safe(&error.to_string()));
+                    let (program, _) = tool.command();
+                    let Some(executable) = local_tool(program) else {
+                        status.set_text(&format!(
+                            "{program} isn’t installed or isn’t on Kajo’s PATH."
+                        ));
+                        return;
+                    };
+                    let path = deck
+                        .active_worktree()
+                        .ok()
+                        .map(|(_, path)| PathBuf::from(path))
+                        .or_else(|| repo.active_id().map(|id| PathBuf::from(id.as_str())));
+                    let (panel, inspector, deck, status) = (
+                        panel.clone(),
+                        inspector.clone(),
+                        deck.clone(),
+                        status.clone(),
+                    );
+                    let origin = deck.active();
+                    glib::spawn_future_local(async move {
+                        let directory = if matches!(tool, ToolView::Vessa) {
+                            std::env::var_os("HOME").map(PathBuf::from)
+                        } else if path.is_some() {
+                            path
+                        } else {
+                            choose_path(&window, true).await
+                        };
+                        if let Some(directory) = directory {
+                            status.set_text("Working…");
+                            let result =
+                                gio::spawn_blocking(move || tool.read(&executable, &directory))
+                                    .await;
+                            show_workbench(result, &panel, &inspector, &status, origin.as_ref());
                         }
-                    }
+                        deck.focus();
+                    });
+                }),
+            ));
+        }
+        builtins.extend(
+            navigation
+                .commands()
+                .map(|(id, command)| (id, does(move || command()))),
+        );
+        let commands = Commands::install(
+            app,
+            &window,
+            builtins,
+            Box::new({
+                let host = host.clone();
+                move |provider, command| {
+                    let host = host.clone();
+                    Rc::new(move |_: &gio::SimpleAction| {
+                        open_plugin(&host, provider.clone(), command.clone())
+                    })
                 }
-            });
-            window.add_action(&split);
-            entries.push(palette::Entry::new(title, detail, move || {
-                split.activate(None)
-            }));
-        }
-        app.set_accels_for_action("win.split-terminal", &["<Control><Shift>d"]);
-        for (title, offset) in [("Move Tab Left", -1), ("Move Tab Right", 1)] {
-            let deck = deck.clone();
-            entries.push(palette::Entry::new(
-                title,
-                "Move the active tab without restarting its shells",
-                move || deck.move_tab(offset),
-            ));
-        }
-        for (name, title, shortcut, run) in [
-            (
-                "focus-other-pane",
-                "Focus Other Pane",
-                "<Control><Shift>o",
-                Deck::focus_other as fn(&Deck),
-            ),
-            (
-                "close-pane",
-                "Close Pane",
-                "<Control><Shift>w",
-                Deck::close_active as fn(&Deck),
-            ),
-        ] {
-            let action = gio::SimpleAction::new(name, None);
-            let deck = deck.clone();
-            action.connect_activate(move |_, _| run(&deck));
-            window.add_action(&action);
-            app.set_accels_for_action(&format!("win.{name}"), &[shortcut]);
-            entries.push(palette::Entry::new(title, "In the active tab", move || {
-                action.activate(None)
-            }));
-        }
-        for (name, title, shortcut, amount) in [
-            ("widen-pane", "Widen Pane", "<Control><Alt>equal", 48),
-            ("narrow-pane", "Narrow Pane", "<Control><Alt>minus", -48),
-        ] {
-            let action = gio::SimpleAction::new(name, None);
-            let deck = deck.clone();
-            action.connect_activate(move |_, _| deck.resize_pane(amount));
-            window.add_action(&action);
-            app.set_accels_for_action(&format!("win.{name}"), &[shortcut]);
-            entries.push(palette::Entry::new(
-                title,
-                "Move the terminal divider",
-                move || action.activate(None),
-            ));
-        }
-        let host = PluginHost {
-            window: window.downgrade(),
-            repo: repo.clone(),
-            deck: deck.clone(),
-            status: status.clone(),
-            plugins: Instrument::new(&controls[1]),
-            graph: Instrument::new(&controls[2]),
-            palette: palette.clone(),
-            data: data.clone(),
-            history: Rc::default(),
-        };
-        wire_plugins(&window, &controls, &host, entries);
+            }),
+        );
+        intro_keys(&intro, &intro_hints(&commands));
+        wire_plugins(app, &window, &controls, &host, &commands, &intro);
         window.connect_close_request({
             let deck = deck.clone();
             let confirm = Rc::new(std::cell::Cell::new(None));
@@ -1921,9 +1782,7 @@ mod linux {
                 Ok(Event::Attention(signal, receipt, ack)) => {
                     let result = attention_deck.note_attention(signal, receipt);
                     if result.is_ok() {
-                        status.set_text(
-                            "A terminal requested attention. Press Ctrl+Shift+N to go there.",
-                        );
+                        status.set_text(&attention_hint(&commands));
                     }
                     let _ = ack.send(result);
                 }
@@ -1994,361 +1853,181 @@ mod linux {
         }
     }
 
-    struct DefaultShortcut {
-        id: &'static str,
-        action: &'static str,
-        keys: Vec<glib::GString>,
+    /// Reload plugins and shortcuts, then run what follows.
+    type Refresh = Rc<dyn Fn(Box<dyn FnOnce()>)>;
+
+    /// The registry ID of the bundled Git plugin's history command.
+    const GIT_HISTORY: &str = "kajo.git.history";
+
+    fn does(command: impl Fn() + 'static) -> Run {
+        Rc::new(move |_| command())
+    }
+
+    fn split(
+        window: &gtk::ApplicationWindow,
+        deck: &Deck,
+        status: &gtk::Label,
+        stacked: bool,
+    ) -> Run {
+        let (window, deck, status) = (window.downgrade(), deck.clone(), status.clone());
+        does(move || {
+            if let Some(window) = window.upgrade() {
+                if let Err(error) = deck.split(&window, &status, stacked) {
+                    status.set_text(&safe(&error.to_string()));
+                }
+            }
+        })
+    }
+
+    /// Open the find bar, or with `direction`, step through its matches
+    /// once it is open.
+    fn find(deck: &Deck, bar: &Rc<FindBar>, direction: Option<bool>) -> Run {
+        let (deck, bar) = (deck.clone(), bar.clone());
+        does(move || match direction {
+            Some(forward) if bar.is_open() => bar.find(forward),
+            _ => {
+                if let Some(terminal) = deck.active() {
+                    bar.open(terminal);
+                }
+            }
+        })
+    }
+
+    /// Choose a local folder, then open a shell there; `worktree` resolves
+    /// it to its Git worktree first.
+    fn open_folder(
+        window: &gtk::ApplicationWindow,
+        deck: &Deck,
+        navigation: &Navigator,
+        worktree: bool,
+    ) -> Run {
+        let (window, deck, navigation) = (window.downgrade(), deck.clone(), navigation.clone());
+        does(move || {
+            let Some(window) = window.upgrade() else {
+                return;
+            };
+            let (deck, navigation) = (deck.clone(), navigation.clone());
+            glib::spawn_future_local(async move {
+                if let Some(path) = choose_path(&window, true).await {
+                    navigation.open_folder(path, worktree).await;
+                } else {
+                    deck.focus();
+                }
+            });
+        })
+    }
+
+    /// What to say when a terminal asks for attention, naming the key that
+    /// goes there if Next Attention has one.
+    pub(super) fn attention_hint(commands: &Commands) -> String {
+        match commands.label("builtin.next-attention") {
+            Some(key) => format!("A terminal requested attention. Press {key} to go there."),
+            None => format!(
+                "A terminal requested attention. Run {} from the command palette to go there.",
+                actions::builtin("builtin.next-attention").title
+            ),
+        }
     }
 
     fn wire_plugins(
+        app: &gtk::Application,
         window: &gtk::ApplicationWindow,
         controls: &[gtk::Button; 3],
         host: &PluginHost,
-        mut builtins: Vec<palette::Entry>,
+        commands: &Rc<Commands>,
+        intro: &gtk::Box,
     ) {
         let (deck, status, palette) = (&host.deck, &host.status, &host.palette);
-        builtins.push(palette::Entry::new(
-            "Git Graph",
-            "History of this shell’s repository, or pick one you work in",
-            {
-                let graph = controls[2].downgrade();
-                move || {
-                    if let Some(graph) = graph.upgrade() {
-                        graph.emit_clicked();
-                    }
-                }
-            },
-        ));
-        builtins.push(palette::Entry::new(
-            "Git Graph for Another Repository",
-            "Choose from repositories in your shells, workspaces and Workshop",
-            {
-                let host = host.clone();
-                move || {
-                    let Some(window) = host.window.upgrade() else {
-                        return;
-                    };
-                    let Some((provider, command)) = host.history.borrow().clone() else {
-                        host.status
-                            .set_text("Git Graph requires the bundled Git plugin.");
-                        return;
-                    };
-                    let opener = host.clone();
-                    choose_repository(
-                        &host.palette,
-                        window.upcast_ref(),
-                        &host,
-                        Rc::new(move |root| {
-                            open_plugin_at(&opener, provider.clone(), command.clone(), Some(root))
-                        }),
-                    );
-                }
-            },
-        ));
-        let Some(app) = window.application() else {
-            return;
-        };
-        let app = &app;
-        let defaults: Rc<Vec<_>> = Rc::new(
-            [
-                ("builtin.agent-sessions", "win.agent-sessions"),
-                ("builtin.find-in-terminal", "win.find-terminal"),
-                ("builtin.next-match", "win.next-match"),
-                ("builtin.previous-match", "win.previous-match"),
-                ("builtin.increase-text-size", "win.increase-text"),
-                ("builtin.decrease-text-size", "win.decrease-text"),
-                ("builtin.reset-text-size", "win.reset-text"),
-                ("builtin.open-file", "win.open-file"),
-                ("builtin.new-shell", "win.open-terminal"),
-                ("builtin.inspect-commit", "win.inspect-here"),
-                ("builtin.start-agent", "win.start-agent"),
-                ("builtin.review-changes", "win.review-changes"),
-                ("builtin.next-attention", "win.next-attention"),
-                ("builtin.next-tab", "win.next-pane"),
-                ("builtin.previous-tab", "win.previous-pane"),
-                ("builtin.split-terminal", "win.split-terminal"),
-                ("builtin.focus-other-pane", "win.focus-other-pane"),
-                ("builtin.close-pane", "win.close-pane"),
-            ]
-            .into_iter()
-            .map(|(id, action)| DefaultShortcut {
-                id,
-                action,
-                keys: app.accels_for_action(action),
-            })
-            .collect(),
-        );
-        let entries = Rc::new(RefCell::new(builtins));
-        let bindings = Rc::new(RefCell::new(Bindings::new()));
-        let keys = gtk::EventControllerKey::new();
-        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
-        keys.connect_key_pressed({
-            let (entries, bindings) = (entries.clone(), bindings.clone());
-            move |_, key, _, mods| {
-                let Some(chord) = palette::chord(key, mods) else {
-                    return glib::Propagation::Proceed;
-                };
-                let bindings = bindings.borrow();
-                let action = bindings
-                    .iter()
-                    .find(|(_, value)| **value == chord)
-                    .and_then(|(id, _)| {
-                        entries
-                            .borrow()
-                            .iter()
-                            .find(|entry| &entry.id == id)
-                            .map(|entry| entry.action.clone())
-                    });
-                if let Some(action) = action {
-                    action();
-                    glib::Propagation::Stop
-                } else {
-                    glib::Propagation::Proceed
-                }
-            }
-        });
-        window.add_controller(keys);
-        let refresh = {
-            let (plugins_button, graph_button) = (controls[1].clone(), controls[2].clone());
-            let (app, window, status, host) = (
-                app.downgrade(),
+        // Read plugins and shortcuts off the main thread, then rebuild every
+        // action, key and hint from the registry. What cannot be read is
+        // named in the status line; the defaults keep working.
+        let refresh: Refresh = Rc::new({
+            let (plugins_button, graph_button) = (controls[1].downgrade(), controls[2].downgrade());
+            let (window, status, host, commands, intro) = (
                 window.downgrade(),
                 status.clone(),
                 host.clone(),
+                commands.clone(),
+                intro.downgrade(),
             );
-            let (entries, bindings, defaults) =
-                (entries.clone(), bindings.clone(), defaults.clone());
             move |after: Box<dyn FnOnce()>| {
-                let (app, window, status, host) =
-                    (app.clone(), window.clone(), status.clone(), host.clone());
+                let (window, status, host, commands, intro) = (
+                    window.clone(),
+                    status.clone(),
+                    host.clone(),
+                    commands.clone(),
+                    intro.clone(),
+                );
                 let (plugins_button, graph_button) = (plugins_button.clone(), graph_button.clone());
-                let (entries, bindings, defaults) =
-                    (entries.clone(), bindings.clone(), defaults.clone());
                 glib::spawn_future_local(async move {
-                    let result = gio::spawn_blocking(|| {
-                        (
-                            plugin::load_current(),
-                            Locations::resolve()
-                                .and_then(|paths| plugin::load_bindings(&paths.data)),
-                        )
-                    })
-                    .await;
-                    let (Some(app), Some(_)) = (app.upgrade(), window.upgrade()) else {
+                    let result = gio::spawn_blocking(Sources::read).await;
+                    if window.upgrade().is_none() {
                         return;
-                    };
-                    let Ok((providers, saved)) = result else {
+                    }
+                    let Ok(sources) = result else {
                         status.set_text("Could not load plugins.");
                         after();
                         return;
                     };
-                    entries
-                        .borrow_mut()
-                        .retain(|item| item.id.starts_with("builtin."));
-                    plugins_button.set_sensitive(true);
-                    graph_button.set_sensitive(false);
-                    host.history.replace(None);
-                    match providers {
-                        Ok(providers) => {
-                            for provider in providers {
-                                if provider.id == "kajo.git" {
-                                    host.history.replace(
-                                        provider
-                                            .commands
-                                            .iter()
-                                            .find(|command| {
-                                                command.id == "history" && !command.hidden
-                                            })
-                                            .map(|command| (provider.clone(), command.clone())),
-                                    );
-                                }
-                                for command in
-                                    provider.commands.iter().filter(|command| !command.hidden)
-                                {
-                                    let (id, key) = (provider.id.clone(), command.id.clone());
-                                    let title = command.label.clone();
-                                    let detail = format!(
-                                        "{} · {}{}",
-                                        provider.label,
-                                        command.context.description(),
-                                        if command.confirm {
-                                            " · Asks before running"
-                                        } else {
-                                            ""
-                                        }
-                                    );
-                                    let (provider, command, host) =
-                                        (provider.clone(), command.clone(), host.clone());
-                                    entries.borrow_mut().push(
-                                        palette::Entry::new(&title, &detail, move || {
-                                            open_plugin(&host, provider.clone(), command.clone())
-                                        })
-                                        .plugin(&id, &key),
-                                    );
-                                }
-                            }
-                            plugins_button.set_tooltip_text(Some("Browse and run plugin commands"));
-                            graph_button.set_tooltip_text(Some(
-                                "History of the repository this shell is in, or one you work in",
-                            ));
-                            graph_button.set_sensitive(
-                                entries
-                                    .borrow()
+                    commands.apply(&sources);
+                    host.history.replace(
+                        sources
+                            .manifests
+                            .iter()
+                            .flat_map(|provider| {
+                                provider
+                                    .commands
                                     .iter()
-                                    .any(|entry| entry.id == "kajo.git.history"),
-                            );
-                        }
-                        Err(error) => {
-                            let message = format!("Plugins: {}", safe(&error.to_string()));
-                            plugins_button.set_tooltip_text(Some(&message));
-                            graph_button.set_tooltip_text(Some(&message));
-                            status.set_text(&message);
-                        }
+                                    .map(move |command| (provider, command))
+                            })
+                            .find(|(provider, command)| {
+                                kajo::commands::plugin_id(provider, command) == GIT_HISTORY
+                            })
+                            .filter(|_| commands.has(GIT_HISTORY))
+                            .map(|(provider, command)| (provider.clone(), command.clone())),
+                    );
+                    if let Some(button) = plugins_button.upgrade() {
+                        button.set_sensitive(true);
+                        button.set_tooltip_text(Some("Browse and run plugin commands"));
                     }
-                    match saved {
-                        Ok(saved) => {
-                            apply_shortcuts(&app, &defaults, &entries.borrow(), &saved);
-                            bindings.replace(saved);
-                        }
-                        Err(error) => {
-                            apply_shortcuts(&app, &defaults, &entries.borrow(), &bindings.borrow());
-                            status.set_text(&format!("Shortcuts: {}", safe(&error.to_string())));
-                        }
+                    if let Some(button) = graph_button.upgrade() {
+                        let available = commands.has(GIT_HISTORY);
+                        button.set_sensitive(available);
+                        button.set_tooltip_text(Some(&if available {
+                            actions::builtin("builtin.git-graph").detail.to_owned()
+                        } else {
+                            "Git Graph requires the bundled Git plugin.".to_owned()
+                        }));
+                    }
+                    if let Some(intro) = intro.upgrade() {
+                        intro_keys(&intro, &intro_hints(&commands));
+                    }
+                    let warnings = commands.warnings();
+                    if !warnings.is_empty() {
+                        status.set_text(&safe(&warnings.join("\n")));
                     }
                     after();
                 });
             }
-        };
+        });
         refresh(Box::new(|| {}));
-        // The palette lists builtins and plugin commands with their current keys.
-        let commands = {
-            let (app, entries, bindings, defaults) = (
-                app.downgrade(),
-                entries.clone(),
-                bindings.clone(),
-                defaults.clone(),
-            );
-            move |plugins_only: bool| -> Vec<palette::Entry> {
-                let Some(app) = app.upgrade() else {
-                    return Vec::new();
-                };
-                entries
-                    .borrow()
-                    .iter()
-                    .filter(|item| !plugins_only || !item.id.starts_with("builtin."))
-                    .cloned()
-                    .map(|mut item| {
-                        let current = bindings.borrow();
-                        let key = match current.get(&item.id) {
-                            Some(key) if key.is_empty() => None,
-                            Some(key) => Some(key.clone()),
-                            None => defaults.iter().find(|entry| entry.id == item.id).and_then(
-                                |entry| {
-                                    app.accels_for_action(entry.action)
-                                        .first()
-                                        .map(ToString::to_string)
-                                },
-                            ),
-                        };
-                        item.shortcut = key.and_then(|key| {
-                            gtk::accelerator_parse(&key).map(|(key, mods)| {
-                                gtk::accelerator_get_label(key, mods).to_string()
-                            })
-                        });
-                        item
-                    })
-                    .collect()
-            }
-        };
         let set_shortcut: Rc<dyn Fn(palette::Entry)> = Rc::new({
-            let (app, window, deck, status) = (
-                app.downgrade(),
-                window.downgrade(),
-                deck.clone(),
+            let (commands, refresh, status, deck) = (
+                commands.clone(),
+                refresh.clone(),
                 status.clone(),
+                deck.clone(),
             );
-            let (entries, bindings, defaults) =
-                (entries.clone(), bindings.clone(), defaults.clone());
-            move |command: palette::Entry| {
-                let (Some(app), Some(parent)) = (app.upgrade(), window.upgrade()) else {
-                    return;
-                };
-                let (entries, bindings, defaults, deck, status) = (
-                    entries.clone(),
-                    bindings.clone(),
-                    defaults.clone(),
-                    deck.clone(),
+            move |row: palette::Entry| {
+                let (commands, refresh, status, deck) = (
+                    commands.clone(),
+                    refresh.clone(),
                     status.clone(),
+                    deck.clone(),
                 );
                 glib::spawn_future_local(async move {
-                    if let Some(choice) = palette::record(&parent, &command.title).await {
-                        let current = bindings.borrow().clone();
-                        let mut next = current.clone();
-                        if let Some(chord) = choice {
-                            if !chord.is_empty() {
-                                let existing = current
-                                    .iter()
-                                    .find(|(id, key)| **id != command.id && **key == chord)
-                                    .map(|(id, _)| id.clone());
-                                let native = app.actions_for_accel(&chord);
-                                let other = existing.or_else(|| {
-                                    native.iter().find_map(|action| {
-                                        defaults
-                                            .iter()
-                                            .find(|entry| {
-                                                entry.action == action.as_str()
-                                                    && entry.id != command.id
-                                            })
-                                            .map(|entry| entry.id.to_owned())
-                                    })
-                                });
-                                if native.iter().any(|action| {
-                                    !defaults.iter().any(|entry| entry.action == action.as_str())
-                                }) {
-                                    status.set_text("This shortcut is reserved for opening the command palette.");
-                                    deck.focus();
-                                    return;
-                                }
-                                if let Some(other) = other {
-                                    let name = entries
-                                        .borrow()
-                                        .iter()
-                                        .find(|entry| entry.id == other)
-                                        .map(|entry| entry.title.clone())
-                                        .unwrap_or_else(|| other.clone());
-                                    let dialog = gtk::MessageDialog::builder()
-                                        .transient_for(&parent)
-                                        .modal(true)
-                                        .text("Replace shortcut?")
-                                        .secondary_text(format!("This shortcut belongs to {name}."))
-                                        .build();
-                                    dialog.add_button("Cancel", gtk::ResponseType::Cancel);
-                                    dialog.add_button("Replace", gtk::ResponseType::Accept);
-                                    let response = dialog.run_future().await;
-                                    dialog.close();
-                                    if response != gtk::ResponseType::Accept {
-                                        deck.focus();
-                                        return;
-                                    }
-                                    next.insert(other, String::new());
-                                }
-                            }
-                            next.insert(command.id, chord);
-                        } else {
-                            next.remove(&command.id);
-                        }
-                        let saved = next.clone();
-                        match gio::spawn_blocking(move || {
-                            plugin::save_bindings(&Locations::resolve()?.data, &saved)
-                        })
-                        .await
-                        {
-                            Ok(Ok(())) => {
-                                apply_shortcuts(&app, &defaults, &entries.borrow(), &next);
-                                bindings.replace(next);
-                            }
-                            Ok(Err(error)) => status.set_text(&safe(&error.to_string())),
-                            Err(_) => status.set_text("Could not save shortcuts."),
-                        }
+                    if commands.set_shortcut(&row, &status).await {
+                        refresh(Box::new(|| {}));
                     }
                     deck.focus();
                 });
@@ -2398,8 +2077,12 @@ mod linux {
                 .into_iter()
                 .map(|mode| {
                     let setup = setup.clone();
-                    palette::Entry::new(mode.label(), mode.detail(), move || setup(mode))
-                        .choice(&format!("setup.{}", mode.label()))
+                    palette::Entry::choice(
+                        &format!("setup.{}", mode.label()),
+                        mode.label(),
+                        mode.detail(),
+                        move || setup(mode),
+                    )
                 })
                 .collect()
         };
@@ -2409,13 +2092,13 @@ mod linux {
             move |_| {
                 palette.show(
                     palette::Mode::Commands,
-                    commands(false),
+                    commands.rows(false),
                     Some(set_shortcut.clone()),
                 )
             }
         });
         controls[1].connect_clicked({
-            let palette = palette.clone();
+            let (palette, commands) = (palette.clone(), commands.clone());
             move |_| {
                 // Open now and fill once providers reload, so new or removed
                 // plugins show without restarting Kajo.
@@ -2428,49 +2111,28 @@ mod linux {
                 let (palette, commands, setup_rows) =
                     (palette.clone(), commands.clone(), setup_rows.clone());
                 refresh(Box::new(move || {
-                    let mut entries = commands(true);
+                    let mut entries = commands.rows(true);
                     entries.extend(setup_rows());
                     palette.fill(token, entries);
                 }));
             }
         });
         controls[2].connect_clicked({
-            let (entries, status) = (entries.clone(), status.clone());
-            move |_| {
-                let action = entries
-                    .borrow()
-                    .iter()
-                    .find(|entry| entry.id == "kajo.git.history")
-                    .map(|entry| entry.action.clone());
-                if let Some(action) = action {
-                    action();
-                } else {
-                    status.set_text("Git Graph requires the bundled Git plugin.");
+            let commands = commands.clone();
+            move |_| commands.run("builtin.git-graph")
+        });
+        // The palette's own key, which the registry keeps for it.
+        let open_palette = gio::SimpleAction::new("commands", None);
+        open_palette.connect_activate({
+            let button = controls[0].downgrade();
+            move |_, _| {
+                if let Some(button) = button.upgrade() {
+                    button.emit_clicked();
                 }
             }
         });
-    }
-
-    fn apply_shortcuts(
-        app: &gtk::Application,
-        defaults: &[DefaultShortcut],
-        entries: &[palette::Entry],
-        bindings: &Bindings,
-    ) {
-        for default in defaults {
-            let keys: Vec<_> = default
-                .keys
-                .iter()
-                .filter(|key| {
-                    !bindings.contains_key(default.id)
-                        && !bindings.iter().any(|(id, value)| {
-                            value == key.as_str() && entries.iter().any(|entry| &entry.id == id)
-                        })
-                })
-                .map(|key| key.as_str())
-                .collect();
-            app.set_accels_for_action(default.action, &keys);
-        }
+        window.add_action(&open_palette);
+        app.set_accels_for_action("win.commands", &[&actions::palette_accelerator()]);
     }
 
     /// What a plugin command needs from the main window.
@@ -2695,12 +2357,12 @@ mod linux {
         });
         let choose_folder = {
             let browse = browse.clone();
-            palette::Entry::new(
+            palette::Entry::choice(
+                "repository:choose",
                 "Choose Folder…",
                 "Browse for another Git worktree",
                 move || browse(),
             )
-            .choice("repository:choose")
         };
         let token = palette.show_loading(
             palette::Mode::Repositories,
@@ -2761,10 +2423,9 @@ mod linux {
         );
         let id = format!("repository:{}", repository.root);
         let root = repository.root;
-        palette::Entry::new(&safe(&repository.name), &safe(&detail), move || {
+        palette::Entry::choice(&id, &safe(&repository.name), &safe(&detail), move || {
             open(root.clone())
         })
-        .choice(&id)
     }
 
     fn local_tool(program: &str) -> Option<PathBuf> {
@@ -2916,10 +2577,15 @@ mod linux {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::{
-        linux::{intro_line, intro_wanted, repository_chooser, INTRO_MARKER},
+        actions::{test_application, Commands, Run},
+        linux::{
+            attention_hint, intro_hints, intro_keys, intro_line, intro_wanted, repository_chooser,
+            INTRO_MARKER,
+        },
         palette::Palette,
     };
     use gtk::{glib, prelude::*};
+    use kajo::commands::{Sources, BUILTINS};
     use std::{
         cell::{Cell, RefCell},
         fs,
@@ -2929,6 +2595,32 @@ mod tests {
         rc::Rc,
         time::{Duration, Instant},
     };
+
+    /// The desktop's command layer over every built-in, each doing nothing.
+    fn commands() -> (gtk::ApplicationWindow, std::rc::Rc<Commands>) {
+        let app = test_application();
+        let window = gtk::ApplicationWindow::new(&app);
+        let builtins = BUILTINS
+            .iter()
+            .map(|builtin| {
+                let run: Run = Rc::new(|_| {});
+                (builtin.id, run)
+            })
+            .collect();
+        let commands = Commands::install(&app, &window, builtins, Box::new(|_, _| Rc::new(|_| {})));
+        (window, commands)
+    }
+
+    fn bindings(pairs: &[(&str, &str)]) -> Sources {
+        Sources {
+            manifests: Vec::new(),
+            bindings: pairs
+                .iter()
+                .map(|(id, chord)| (id.to_string(), chord.to_string()))
+                .collect(),
+            warnings: Vec::new(),
+        }
+    }
 
     fn repository(path: &Path) {
         fs::create_dir_all(path.join("src")).unwrap();
@@ -2976,30 +2668,48 @@ mod tests {
                 let focused = focused.clone();
                 move || focused.set(true)
             });
-            let mut texts = Vec::new();
-            let mut button = None;
-            let mut child = line.first_child();
-            while let Some(widget) = child {
-                if let Some(found) = widget.downcast_ref::<gtk::Button>() {
-                    button = Some(found.clone());
-                } else if let Some(label) = widget.downcast_ref::<gtk::Label>() {
-                    texts.push(label.text().to_string());
-                } else {
-                    let mut part = widget.first_child();
-                    let mut pair = Vec::new();
-                    while let Some(label) = part.and_downcast::<gtk::Label>() {
-                        pair.push(label.text().to_string());
-                        part = label.next_sibling();
+            let (window, commands) = commands();
+            let read = |line: &gtk::Box| {
+                let mut texts = Vec::new();
+                let mut button = None;
+                let mut child = line.first_child();
+                while let Some(widget) = child {
+                    if let Some(found) = widget.downcast_ref::<gtk::Button>() {
+                        button = Some(found.clone());
+                    } else if let Some(label) = widget.downcast_ref::<gtk::Label>() {
+                        texts.push(label.text().to_string());
+                    } else {
+                        let mut part = widget.first_child();
+                        let mut pair = Vec::new();
+                        while let Some(label) = part.and_downcast::<gtk::Label>() {
+                            pair.push(label.text().to_string());
+                            part = label.next_sibling();
+                        }
+                        texts.push(pair.join(" "));
                     }
-                    texts.push(pair.join(" "));
+                    child = widget.next_sibling();
                 }
-                child = widget.next_sibling();
-            }
+                (texts.join(" · "), button)
+            };
+            intro_keys(&line, &intro_hints(&commands));
             assert_eq!(
-                texts.join(" · "),
+                read(&line).0,
                 "Ctrl+Shift+K commands · Ctrl+Shift+T new tab · Ctrl+Shift+D split · \
                  Ctrl+Shift+F find · settings in the palette"
             );
+            // The hints follow the registry: a rebound key moves, a cleared one goes.
+            commands.apply(&bindings(&[
+                ("builtin.new-shell", "primary+shift+y"),
+                ("builtin.find-in-terminal", ""),
+            ]));
+            intro_keys(&line, &intro_hints(&commands));
+            let (texts, button) = read(&line);
+            assert_eq!(
+                texts,
+                "Ctrl+Shift+K commands · Ctrl+Shift+Y new tab · Ctrl+Shift+D split · \
+                 settings in the palette"
+            );
+            window.destroy();
             assert!(line.is_visible());
             status.set_text("Working…");
             assert!(!line.is_visible(), "a status message takes the line");
@@ -3018,6 +2728,32 @@ mod tests {
             status.set_text("");
             assert!(!line.is_visible(), "gone for good");
             fs::remove_dir_all(&data).unwrap();
+        });
+    }
+
+    #[test]
+    fn the_attention_notice_names_the_key_next_attention_has_now() {
+        gtk::test_synced(|| {
+            let (window, commands) = commands();
+            assert_eq!(
+                attention_hint(&commands),
+                "A terminal requested attention. Press Ctrl+Shift+N to go there."
+            );
+            commands.apply(&bindings(&[(
+                "builtin.next-attention",
+                "primary+alt+shift+n",
+            )]));
+            assert_eq!(
+                attention_hint(&commands),
+                "A terminal requested attention. Press Ctrl+Alt+Shift+N to go there."
+            );
+            commands.apply(&bindings(&[("builtin.next-attention", "")]));
+            assert_eq!(
+                attention_hint(&commands),
+                "A terminal requested attention. Run Next Attention from the command palette \
+                 to go there."
+            );
+            window.destroy();
         });
     }
 
