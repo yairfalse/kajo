@@ -63,6 +63,26 @@ func verifyPluginBridge(in dir: URL, commit: String) throws {
     try Plugins.save(["kajo.git.history": "⌘J"])
     let restored = try Plugins.bindings()
     try require(restored["kajo.git.history"] == "⌘J", "The Git shortcut was not restored")
+    let available = ["builtin.new-shell", "builtin.find-in-terminal"]
+    let commands = try CommandRegistry.resolve(available: available, manifests: providers, bindings: restored)
+    let shellKeys = commands.keys["builtin.new-shell"]?.compactMap(\.mac) ?? []
+    try require(shellKeys.map(\.key_equivalent) == ["t", "t"] && shellKeys.map(\.shift) == [false, true],
+                "The command bridge lost one of the New Shell key equivalents")
+    try require(commands.keys["kajo.git.history"]?.first?.label == "⌘J", "The registry lost a legacy macOS plugin binding")
+    try require(commands.palette?.label == "⌘K" && commands.palette?.mac
+                == CommandRegistry.Key(key_equivalent: "k", command: true, shift: false, option: false, control: false),
+                "The registry did not name ⌘K as the palette key")
+    let ranked = try CommandRegistry.rank([
+        ("Next Match", "Find the next match"),
+        ("Find in Terminal", "Search scrollback"),
+    ], query: "find")
+    try require(ranked == [1, 0], "The command bridge ranked a detail match before a title prefix")
+    let assignment = try CommandRegistry.assign(available: available, manifests: providers, bindings: restored,
+                                                id: "builtin.new-shell", choice: .set("⌘J"))
+    let historyTitle = commands.entries.first { $0.id == "kajo.git.history" }?.title
+    try require(assignment.bindings["builtin.new-shell"] == "primary+j" &&
+                assignment.bindings["kajo.git.history"] == "" && historyTitle != nil && assignment.replaces == historyTitle,
+                "The command bridge did not canonicalize and displace the recorded shortcut: \(String(describing: assignment.replaces))")
     print("PASS Swift-to-Rust plugin bridge, real Git history and diff, and shortcut persistence")
 
     let initial = try ContextSnapshot.load(workspace: dir.path)

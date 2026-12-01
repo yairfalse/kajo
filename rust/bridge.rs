@@ -1,5 +1,5 @@
 use crate::attention::{issue_attention_token, AttentionSignal};
-use crate::commands::{self, Chord, Platform, Registry};
+use crate::commands::{self, Platform, Registry};
 use crate::deck::{self, Deck, PaneId};
 use crate::transport::{FRAME_TIMEOUT, REPLY_TIMEOUT};
 use crate::workbench::{preview_file, work_sessions, ToolView};
@@ -315,6 +315,7 @@ pub(crate) enum Call {
     LoadBindings {},
     SaveBindings {
         bindings: crate::plugin::Bindings,
+        previous_bindings: Option<crate::plugin::Bindings>,
     },
 }
 
@@ -385,84 +386,111 @@ pub(crate) enum DeckCall {
     },
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SearchRow {
+    index: usize,
+    title: String,
+    detail: String,
+}
+
+impl commands::Searchable for SearchRow {
+    fn title(&self) -> &str {
+        &self.title
+    }
+
+    fn detail(&self) -> &str {
+        &self.detail
+    }
+}
+
 /// A question about the command registry. `available` names the built-ins
-/// this desktop implements; plugins and bindings are read from the data
-/// directory, so the desktop never holds a copy of either.
+/// this desktop implements.
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum CommandsCall {
-    /// Palette rows matching `query`, best first.
-    Entries {
+    /// Resolve a loaded snapshot for native controls without touching disk.
+    Resolve {
         available: Vec<String>,
-        plugins_only: bool,
-        query: String,
+        manifests: Vec<crate::plugin::Manifest>,
+        bindings: crate::plugin::Bindings,
     },
-    /// Every chord that runs each available built-in, for menus and accelerators.
-    Shortcuts { available: Vec<String> },
-    /// The command a pressed chord runs.
-    CommandFor {
-        available: Vec<String>,
-        chord: String,
-    },
-    /// The bindings that give `id` the user's choice, to confirm and then save.
+    /// Rank native palette rows, including temporary choices.
+    Rank { rows: Vec<SearchRow>, query: String },
+    /// The bindings that give `id` the user's choice, to confirm and then
+    /// save. `loaded` is what the desktop read, so the answer matches what
+    /// the user sees; the save checks the file has not changed since.
     Assign {
         available: Vec<String>,
         id: String,
         choice: commands::Choice,
+        loaded: CommandInputs,
     },
 }
 
-fn registry(available: &[String]) -> Result<Registry> {
-    let available: Vec<&str> = available.iter().map(String::as_str).collect();
-    Ok(Registry::new(
-        Platform::current(),
-        &available,
-        &crate::plugin::load_current()?,
-        crate::plugin::load_bindings(&crate::Locations::resolve()?.data)?,
-    ))
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CommandInputs {
+    manifests: Vec<crate::plugin::Manifest>,
+    bindings: crate::plugin::Bindings,
+}
+
+fn chord_key(chord: &commands::Chord, platform: Platform) -> Value {
+    json!({
+        "stored": chord.to_string(),
+        "label": chord.label(platform),
+        "gtk": chord.gtk_accelerator(),
+        "mac": chord.mac_key(),
+    })
+}
+
+fn command_keys(registry: &Registry, platform: Platform, id: &str) -> Vec<Value> {
+    registry
+        .shortcuts(id)
+        .iter()
+        .map(|chord| chord_key(chord, platform))
+        .collect()
 }
 
 fn consult(call: CommandsCall) -> Result<Value> {
     let platform = Platform::current();
     Ok(match call {
-        CommandsCall::Entries {
+        CommandsCall::Resolve {
             available,
-            plugins_only,
-            query,
+            manifests,
+            bindings,
         } => {
-            let entries = registry(&available)?.entries(plugins_only);
-            json!(commands::matching(&entries, &query))
-        }
-        CommandsCall::Shortcuts { available } => {
-            let registry = registry(&available)?;
-            json!(available
+            let ids = available.iter().map(String::as_str).collect::<Vec<_>>();
+            let registry = Registry::new(platform, &ids, &manifests, bindings);
+            let entries = registry.entries(false);
+            let keys = entries
                 .iter()
-                .map(|id| {
-                    let chords: Vec<Value> = registry
-                        .shortcuts(id)
-                        .iter()
-                        .map(|chord| {
-                            json!({
-                                "stored": chord.to_string(),
-                                "label": chord.label(platform),
-                                "gtk": chord.gtk_accelerator(),
-                                "mac": chord.mac_key(),
-                            })
-                        })
-                        .collect();
-                    (id.clone(), chords)
+                .filter_map(|entry| {
+                    let keys = command_keys(&registry, platform, &entry.id);
+                    (!keys.is_empty()).then_some((&entry.id, keys))
                 })
-                .collect::<HashMap<_, _>>())
+                .collect::<HashMap<_, _>>();
+            json!({
+                "entries": entries,
+                "keys": keys,
+                "palette": chord_key(&commands::palette_chord(platform), platform),
+                "hint": registry.recording_hint(),
+            })
         }
-        CommandsCall::CommandFor { available, chord } => match Chord::parse(&chord) {
-            Some(chord) => json!(registry(&available)?.command_for(&chord)),
-            None => Value::Null,
-        },
+        CommandsCall::Rank { rows, query } => json!(commands::matching(&rows, &query)
+            .into_iter()
+            .map(|row| row.index)
+            .collect::<Vec<_>>()),
         CommandsCall::Assign {
             available,
             id,
             choice,
-        } => json!(registry(&available)?.assign(&id, &choice)?),
+            loaded,
+        } => {
+            let ids = available.iter().map(String::as_str).collect::<Vec<_>>();
+            let registry = Registry::new(platform, &ids, &loaded.manifests, loaded.bindings);
+            json!(registry.assign(&id, &choice)?)
+        }
     })
 }
 
@@ -777,8 +805,17 @@ pub(crate) fn dispatch(call: Call) -> Result<Value> {
         Call::LoadBindings {} => serde_json::to_value(crate::plugin::load_bindings(
             &crate::Locations::resolve()?.data,
         )?)?,
-        Call::SaveBindings { bindings } => {
-            crate::plugin::save_bindings(&crate::Locations::resolve()?.data, &bindings)?;
+        Call::SaveBindings {
+            bindings,
+            previous_bindings,
+        } => {
+            let directory = crate::Locations::resolve()?.data;
+            match previous_bindings {
+                Some(previous) => {
+                    crate::plugin::replace_bindings(&directory, &previous, &bindings)?
+                }
+                None => crate::plugin::save_bindings(&directory, &bindings)?,
+            }
             json!(true)
         }
     })

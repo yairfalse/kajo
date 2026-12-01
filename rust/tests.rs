@@ -1335,7 +1335,7 @@ fn bridge_serves_the_publication_socket_and_lets_the_desktop_answer_each_request
 }
 
 #[test]
-fn bridge_answers_palette_rows_shortcuts_and_assignments_from_the_registry() {
+fn bridge_resolves_ranks_and_assigns_from_what_the_desktop_loaded() {
     use crate::bridge::{dispatch, respond};
     use crate::commands::Platform;
     use serde_json::json;
@@ -1351,14 +1351,10 @@ fn bridge_answers_palette_rows_shortcuts_and_assignments_from_the_registry() {
             "Ctrl+Shift+K is reserved for Commands. Choose another shortcut.",
         ),
     };
+    // The desktop passes what it loaded; the registry never reads the disk here.
     let fixture = Fixture::new();
-    // Bindings and plugins come from the data directory, not from the caller.
-    fs::write(
-        fixture.0.join("shortcuts.json"),
-        br#"{"builtin.new-shell": "", "builtin.find-in-terminal": "primary+shift+f"}"#,
-    )
-    .unwrap();
     let _guard = DataDir::set(&fixture.0);
+    let loaded = json!({"builtin.new-shell": "", "builtin.find-in-terminal": "primary+shift+f"});
     let call = |commands: serde_json::Value| {
         let reply = respond(
             json!({"operation": "commands", "commands": commands})
@@ -1375,49 +1371,59 @@ fn bridge_answers_palette_rows_shortcuts_and_assignments_from_the_registry() {
         "builtin.next-attention"
     ]);
 
-    let rows = call(
-        json!({"action": "entries", "available": available, "plugins_only": false, "query": "find"}),
-    );
-    assert_eq!(rows.as_array().unwrap().len(), 1);
-    assert_eq!(rows[0]["id"], "builtin.find-in-terminal");
-    assert_eq!(rows[0]["bindable"], true);
-    assert_eq!(rows[0]["shortcut"], find_label);
-
-    let shortcuts = call(json!({"action": "shortcuts", "available": available}));
+    let resolved = call(json!({
+        "action": "resolve", "available": available, "manifests": [], "bindings": loaded,
+    }));
+    let ids: Vec<_> = resolved["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["id"].as_str().unwrap())
+        .collect();
     assert_eq!(
-        shortcuts["builtin.new-shell"],
-        json!([]),
-        "a cleared command has no shortcut"
+        ids,
+        [
+            "builtin.new-shell",
+            "builtin.find-in-terminal",
+            "builtin.next-attention"
+        ]
     );
-    assert_eq!(
-        shortcuts["builtin.find-in-terminal"][0]["stored"],
-        "primary+shift+f"
+    assert_eq!(resolved["entries"][1]["bindable"], true);
+    assert_eq!(resolved["entries"][1]["shortcut"], find_label);
+    let keys = &resolved["keys"];
+    assert!(
+        keys.get("builtin.new-shell").is_none(),
+        "a cleared command has no keys: {keys}"
     );
+    let find = &keys["builtin.find-in-terminal"][0];
+    assert_eq!(find["label"], find_label);
+    assert_eq!(find["stored"], "primary+shift+f");
+    assert_eq!(find["gtk"], "<Control><Shift>f");
+    assert_eq!(find["mac"]["key_equivalent"], "f");
     assert_eq!(
-        shortcuts["builtin.find-in-terminal"][0]["gtk"],
-        "<Control><Shift>f"
-    );
-    assert_eq!(
-        shortcuts["builtin.find-in-terminal"][0]["mac"]["key_equivalent"],
-        "f"
-    );
-    assert_eq!(
-        shortcuts["builtin.next-attention"][0]["stored"],
+        keys["builtin.next-attention"][0]["stored"],
         "primary+shift+n"
     );
-
-    let runs = call(
-        json!({"action": "command_for", "available": available, "chord": "<Control><Shift>n"}),
+    assert_eq!(
+        keys["builtin.next-attention"][0]["mac"]["key_equivalent"],
+        "n"
     );
-    assert_eq!(runs, "builtin.next-attention");
-    let runs =
-        call(json!({"action": "command_for", "available": available, "chord": "primary+shift+zz"}));
-    assert_eq!(runs, serde_json::Value::Null);
+    assert!(resolved["hint"]
+        .as_str()
+        .is_some_and(|hint| !hint.is_empty()));
+    assert_eq!(resolved["palette"]["stored"], commands_chord);
+    let ranked = call(json!({
+        "action": "rank", "query": "find",
+        "rows": [
+            {"index": 20, "title": "Next Match", "detail": "Find the next match"},
+            {"index": 10, "title": "Find in Terminal", "detail": "Search scrollback"},
+        ],
+    }));
+    assert_eq!(ranked, json!([10, 20]));
 
-    let assignment = call(
-        json!({"action": "assign", "available": available, "id": "builtin.new-shell",
-        "choice": {"choice": "set", "chord": "primary+shift+n"}}),
-    );
+    let assignment = call(json!({"action": "assign", "available": available,
+        "loaded": {"manifests": [], "bindings": loaded}, "id": "builtin.new-shell",
+        "choice": {"choice": "set", "chord": "primary+shift+n"}}));
     assert_eq!(assignment["replaces"], "Next Attention");
     assert_eq!(assignment["bindings"]["builtin.next-attention"], "");
     assert_eq!(
@@ -1426,12 +1432,67 @@ fn bridge_answers_palette_rows_shortcuts_and_assignments_from_the_registry() {
     );
     let reply = respond(
         json!({"operation": "commands", "commands": {"action": "assign", "available": available,
+            "loaded": {"manifests": [], "bindings": loaded},
             "id": "builtin.new-shell", "choice": {"choice": "set", "chord": commands_chord}}})
         .to_string()
         .as_bytes(),
         dispatch,
     );
     assert_eq!(reply["error"], reserved_error, "{reply}");
+}
+
+#[test]
+fn bridge_edits_builtin_bindings_with_a_broken_plugin_file() {
+    use crate::bridge::{dispatch, respond};
+    use serde_json::json;
+
+    let fixture = Fixture::new();
+    let _guard = DataDir::set(&fixture.0);
+    let config = fixture.0.join("plugins.json");
+    fs::write(&config, b"{").unwrap();
+    let call = |request: serde_json::Value| respond(request.to_string().as_bytes(), dispatch);
+    let bindings = json!({"builtin.find-in-terminal": "primary+shift+j"});
+    let binding_file = fixture.0.join("shortcuts.json");
+    fs::write(&binding_file, bindings.to_string()).unwrap();
+
+    let reply = call(json!({"operation": "commands", "commands": {
+        "action": "assign", "available": ["builtin.new-shell", "builtin.find-in-terminal"],
+        "loaded": {"manifests": [], "bindings": bindings},
+        "id": "builtin.new-shell", "choice": {"choice": "clear"}
+    }}));
+    let proposed = json!({"builtin.find-in-terminal": "primary+shift+j", "builtin.new-shell": ""});
+    assert_eq!(reply["value"]["bindings"], proposed, "{reply}");
+    let saved = call(json!({
+        "operation": "save_bindings", "bindings": proposed, "previous_bindings": bindings
+    }));
+    assert_eq!(saved["value"], true, "{saved}");
+    assert_eq!(fs::read(&config).unwrap(), b"{");
+    assert_eq!(
+        call(json!({"operation": "load_bindings"}))["value"],
+        proposed
+    );
+
+    let changed = call(json!({
+        "operation": "save_bindings", "bindings": bindings, "previous_bindings": bindings
+    }));
+    assert!(
+        changed["error"]
+            .as_str()
+            .unwrap()
+            .contains("changed on disk"),
+        "{changed}"
+    );
+    assert_eq!(
+        call(json!({"operation": "load_bindings"}))["value"],
+        proposed
+    );
+
+    fs::write(&binding_file, b"{").unwrap();
+    let corrupt = call(json!({
+        "operation": "save_bindings", "bindings": bindings, "previous_bindings": proposed
+    }));
+    assert!(corrupt["error"].is_string(), "{corrupt}");
+    assert_eq!(fs::read(&binding_file).unwrap(), b"{");
 }
 
 #[test]

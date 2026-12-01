@@ -11,6 +11,7 @@ private struct CoreCall: Encodable {
     var operation: String
     var request: Request? = nil
     var transport: TransportAction? = nil
+    var commands: CommandsAction? = nil
     var path: String? = nil
     var workspace: Workspace? = nil
     var name: String? = nil
@@ -28,6 +29,7 @@ private struct CoreCall: Encodable {
     var confirmed: Bool? = nil
     var ticket: String? = nil
     var bindings: [String: String]? = nil
+    var previous_bindings: [String: String]? = nil
     var manifest: PluginManifest? = nil
     var arguments: [String]? = nil
     var plugin_context: PluginCommand.Context? = nil
@@ -130,8 +132,8 @@ struct PluginImport: Decodable {
 enum Plugins {
     static func load() throws -> [PluginManifest] { try call(CoreCall(operation: "plugins")) }
     static func bindings() throws -> [String: String] { try call(CoreCall(operation: "load_bindings")) }
-    static func save(_ bindings: [String: String]) throws {
-        let _: Bool = try call(CoreCall(operation: "save_bindings", bindings: bindings))
+    static func save(_ bindings: [String: String], replacing previous: [String: String]? = nil) throws {
+        let _: Bool = try call(CoreCall(operation: "save_bindings", bindings: bindings, previous_bindings: previous))
     }
     static func run(_ manifest: PluginManifest, _ command: String, path: String?, input: PluginValue, confirmed: Bool, ticket: String) throws -> PluginReply {
         try call(CoreCall(operation: "plugin_invoke", path: path, command: command,
@@ -171,6 +173,107 @@ private func call<Value: Decodable>(_ request: CoreCall) throws -> Value {
     if let error = reply.error { throw KajoError(error) }
     guard let value = reply.value else { throw KajoError("Kajo core returned an invalid reply.") }
     return value
+}
+
+private struct CommandsAction: Encodable {
+    let action: String
+    var available: [String]? = nil
+    var manifests: [PluginManifest]? = nil
+    var bindings: [String: String]? = nil
+    var loaded: CommandRegistry.Inputs? = nil
+    var rows: [CommandRegistry.SearchRow]? = nil
+    var query: String? = nil
+    var id: String? = nil
+    var choice: CommandRegistry.Choice? = nil
+
+    var call: CoreCall { CoreCall(operation: "commands", commands: self) }
+}
+
+/// The core's command registry as this desktop sees it: which commands
+/// exist, what they are called, and which keys run them. The app keeps a
+/// snapshot until plugins or bindings change, so no keypress waits on disk.
+struct CommandRegistry: Decodable {
+    struct Row: Decodable, Equatable {
+        let id: String
+        let title: String
+        let detail: String
+        let shortcut: String?
+        let bindable: Bool
+    }
+
+    /// A chord as an `NSMenuItem` key equivalent with its modifiers.
+    struct Key: Decodable, Hashable {
+        let key_equivalent: String
+        let command: Bool
+        let shift: Bool
+        let option: Bool
+        let control: Bool
+    }
+
+    struct Chord: Decodable, Equatable {
+        let stored: String
+        let label: String
+        /// `nil` when macOS cannot express the chord.
+        let mac: Key?
+    }
+
+    struct Assignment: Decodable {
+        let bindings: [String: String]
+        /// Names or IDs of the commands that lose the chord, for the user to confirm.
+        let replaces: String?
+    }
+
+    enum Choice: Encodable {
+        case set(String), clear, reset
+
+        private enum Field: String, CodingKey { case choice, chord }
+        func encode(to encoder: Encoder) throws {
+            var container = encoder.container(keyedBy: Field.self)
+            switch self {
+            case .set(let chord):
+                try container.encode("set", forKey: .choice)
+                try container.encode(chord, forKey: .chord)
+            case .clear: try container.encode("clear", forKey: .choice)
+            case .reset: try container.encode("default", forKey: .choice)
+            }
+        }
+    }
+
+    let entries: [Row]
+    /// Every chord that runs each command, first chord first.
+    let keys: [String: [Chord]]
+    /// What to tell the user before recording a chord.
+    let hint: String
+    /// The reserved chord that opens the palette; `nil` until the first resolve.
+    let palette: Chord?
+
+    static let empty = CommandRegistry(entries: [], keys: [:], hint: "", palette: nil)
+
+    struct Inputs: Encodable {
+        let manifests: [PluginManifest]
+        let bindings: [String: String]
+    }
+
+    struct SearchRow: Encodable {
+        let index: Int
+        let title: String
+        let detail: String
+    }
+
+    static func resolve(available: [String], manifests: [PluginManifest], bindings: [String: String]) throws -> Self {
+        try call(CommandsAction(action: "resolve", available: available, manifests: manifests, bindings: bindings).call)
+    }
+
+    static func rank(_ rows: [(title: String, detail: String)], query: String) throws -> [Int] {
+        let search = rows.enumerated().map { SearchRow(index: $0.offset, title: $0.element.title, detail: $0.element.detail) }
+        return try call(CommandsAction(action: "rank", rows: search, query: query).call)
+    }
+
+    static func assign(available: [String], manifests: [PluginManifest], bindings: [String: String],
+                       id: String, choice: Choice) throws -> Assignment {
+        let loaded = Inputs(manifests: manifests, bindings: bindings)
+        return try call(CommandsAction(action: "assign", available: available, loaded: loaded, id: id, choice: choice).call)
+    }
 }
 
 enum Repositories {
