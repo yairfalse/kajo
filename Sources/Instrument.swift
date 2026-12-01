@@ -292,9 +292,22 @@ private struct TransportAction: Encodable {
 }
 
 enum LocalTransport {
-    struct Publication: Decodable {
-        let ticket: UInt64
-        let request: Request
+    enum Delivery: Decodable {
+        case publication(ticket: UInt64, request: Result<Request, Error>)
+        case stopped(String)
+
+        private enum Key: String, CodingKey { case ticket, request, stopped }
+
+        init(from decoder: Decoder) throws {
+            let fields = try decoder.container(keyedBy: Key.self)
+            if let reason = try fields.decodeIfPresent(String.self, forKey: .stopped) {
+                self = .stopped(reason)
+            } else {
+                let ticket = try fields.decode(UInt64.self, forKey: .ticket)
+                // Keep the ticket even when this version of Swift cannot read the request.
+                self = .publication(ticket: ticket, request: Result { try fields.decode(Request.self, forKey: .request) })
+            }
+        }
     }
 
     static func directory() throws -> URL {
@@ -306,7 +319,7 @@ enum LocalTransport {
         try call(TransportAction(action: "bind").call)
     }
 
-    static func next() throws -> Publication {
+    static func next() throws -> Delivery {
         try call(TransportAction(action: "next").call)
     }
 

@@ -44,11 +44,14 @@ const KEYS: &[(&str, char)] = &[
 
 /// A keyboard chord independent of the toolkit. Every chord holds the
 /// primary modifier; `control` is the extra Control key on macOS only.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Chord {
     pub control: bool,
     pub alt: bool,
     pub shift: bool,
+    pub super_key: bool,
+    pub hyper: bool,
+    pub meta: bool,
     /// A letter, a digit, or a name from `KEYS`.
     pub key: String,
 }
@@ -78,12 +81,7 @@ impl Chord {
             return Self::parse_mac(text);
         }
         let mut parts = text.split('+').peekable();
-        let mut chord = Self {
-            control: false,
-            alt: false,
-            shift: false,
-            key: String::new(),
-        };
+        let mut chord = Self::default();
         if parts.next()? != "primary" {
             return None;
         }
@@ -96,6 +94,9 @@ impl Chord {
                 "control" if !chord.control => chord.control = true,
                 "alt" if !chord.alt => chord.alt = true,
                 "shift" if !chord.shift => chord.shift = true,
+                "super" if !chord.super_key => chord.super_key = true,
+                "hyper" if !chord.hyper => chord.hyper = true,
+                "meta" if !chord.meta => chord.meta = true,
                 _ => return None,
             }
         }
@@ -103,12 +104,7 @@ impl Chord {
     }
 
     fn parse_gtk(text: &str) -> Option<Self> {
-        let mut chord = Self {
-            control: false,
-            alt: false,
-            shift: false,
-            key: String::new(),
-        };
+        let mut chord = Self::default();
         let mut rest = text;
         let mut primary = false;
         while let Some(end) = rest.strip_prefix('<').and(rest.find('>')) {
@@ -116,6 +112,9 @@ impl Chord {
                 "Control" | "Primary" | "Ctrl" => primary = true,
                 "Shift" => chord.shift = true,
                 "Alt" => chord.alt = true,
+                "Super" => chord.super_key = true,
+                "Hyper" => chord.hyper = true,
+                "Meta" => chord.meta = true,
                 _ => return None,
             }
             rest = &rest[end + 1..];
@@ -125,12 +124,7 @@ impl Chord {
     }
 
     fn parse_mac(text: &str) -> Option<Self> {
-        let mut chord = Self {
-            control: false,
-            alt: false,
-            shift: false,
-            key: String::new(),
-        };
+        let mut chord = Self::default();
         let mut primary = false;
         let key = text.trim_start_matches(|ch| {
             match ch {
@@ -167,12 +161,16 @@ impl Chord {
         })
     }
 
+    fn has_linux_modifiers(&self) -> bool {
+        self.super_key || self.hyper || self.meta
+    }
+
     /// Whether the user may record this chord on `platform`. Letters and
     /// digits only; Linux needs Shift because Control alone belongs to the shell.
     pub fn recordable(&self, platform: Platform) -> bool {
         Self::single(&self.key).is_some()
             && match platform {
-                Platform::Mac => true,
+                Platform::Mac => !self.has_linux_modifiers(),
                 Platform::Linux => self.shift && !self.control,
             }
     }
@@ -193,9 +191,12 @@ impl Chord {
                 if self.shift { "⇧" } else { "" },
             ),
             Platform::Linux => format!(
-                "Ctrl+{}{}{key}",
+                "Ctrl+{}{}{}{}{}{key}",
                 if self.alt { "Alt+" } else { "" },
                 if self.shift { "Shift+" } else { "" },
+                if self.super_key { "Super+" } else { "" },
+                if self.hyper { "Hyper+" } else { "" },
+                if self.meta { "Meta+" } else { "" },
             ),
         }
     }
@@ -208,21 +209,24 @@ impl Chord {
             key => key,
         };
         format!(
-            "<Control>{}{}{key}",
+            "<Control>{}{}{}{}{}{key}",
             if self.alt { "<Alt>" } else { "" },
             if self.shift { "<Shift>" } else { "" },
+            if self.super_key { "<Super>" } else { "" },
+            if self.hyper { "<Hyper>" } else { "" },
+            if self.meta { "<Meta>" } else { "" },
         )
     }
 
     /// The key equivalent and modifier flags for an `NSMenuItem`.
-    pub fn mac_key(&self) -> MacKey {
-        MacKey {
+    pub fn mac_key(&self) -> Option<MacKey> {
+        (!self.has_linux_modifiers()).then(|| MacKey {
             key_equivalent: self.symbol().to_string(),
             command: true,
             shift: self.shift,
             option: self.alt,
             control: self.control,
-        }
+        })
     }
 }
 
@@ -231,10 +235,13 @@ impl fmt::Display for Chord {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "primary+{}{}{}{}",
+            "primary+{}{}{}{}{}{}{}",
             if self.control { "control+" } else { "" },
             if self.alt { "alt+" } else { "" },
             if self.shift { "shift+" } else { "" },
+            if self.super_key { "super+" } else { "" },
+            if self.hyper { "hyper+" } else { "" },
+            if self.meta { "meta+" } else { "" },
             self.key
         )
     }
@@ -590,9 +597,12 @@ impl Registry {
     }
 
     fn override_for(&self, id: &str) -> Option<Option<Chord>> {
-        self.bindings
-            .get(id)
-            .map(|stored| Chord::parse(stored).filter(|_| !stored.is_empty()))
+        let chord = Chord::parse(self.bindings.get(id)?);
+        if self.platform == Platform::Mac && chord.as_ref().is_some_and(Chord::has_linux_modifiers)
+        {
+            return None;
+        }
+        Some(chord)
     }
 
     /// Chords a user binding holds, for any command this desktop has.
@@ -631,6 +641,9 @@ impl Registry {
 
     /// The command a pressed chord runs, if any. User bindings win over defaults.
     pub fn command_for(&self, chord: &Chord) -> Option<String> {
+        if self.platform == Platform::Mac && chord.has_linux_modifiers() {
+            return None;
+        }
         let bound = self
             .bindings
             .iter()
@@ -811,14 +824,34 @@ mod tests {
         );
         assert_eq!(
             chord("primary+shift+bracketright").mac_key(),
-            MacKey {
+            Some(MacKey {
                 key_equivalent: "]".into(),
                 command: true,
                 shift: true,
                 option: false,
                 control: false,
-            }
+            })
         );
+        for (modifier, stored_modifier) in
+            [("Super", "super"), ("Hyper", "hyper"), ("Meta", "meta")]
+        {
+            let gtk = format!("<Shift><Control><{modifier}>x");
+            let saved = format!("primary+shift+{stored_modifier}+x");
+            let parsed = chord(&gtk);
+            assert_eq!(parsed.to_string(), saved);
+            assert_eq!(Chord::parse(&saved), Some(parsed.clone()));
+            assert_eq!(
+                parsed.gtk_accelerator(),
+                format!("<Control><Shift><{modifier}>x")
+            );
+            assert_eq!(
+                parsed.label(Platform::Linux),
+                format!("Ctrl+Shift+{modifier}+X")
+            );
+            assert!(parsed.recordable(Platform::Linux));
+            assert!(!parsed.recordable(Platform::Mac));
+            assert_eq!(parsed.mac_key(), None);
+        }
         for bad in [
             "",
             "n",
@@ -979,6 +1012,26 @@ mod tests {
             registry.command_for(&chord("primary+t")).as_deref(),
             Some("builtin.new-shell")
         );
+    }
+
+    #[test]
+    fn a_legacy_super_binding_runs_on_linux_and_mac_keeps_its_default() {
+        let bindings = [("builtin.new-shell", "<Shift><Control><Super>x")];
+        let modified = chord("primary+shift+super+x");
+        let linux = registry(Platform::Linux, &bindings);
+        assert_eq!(
+            linux.shortcuts("builtin.new-shell").as_slice(),
+            std::slice::from_ref(&modified)
+        );
+        assert_eq!(
+            linux.command_for(&modified).as_deref(),
+            Some("builtin.new-shell")
+        );
+        assert_eq!(linux.command_for(&chord("primary+shift+x")), None);
+
+        let mac = registry(Platform::Mac, &bindings);
+        assert_eq!(mac.shortcuts("builtin.new-shell"), [chord("primary+t")]);
+        assert_eq!(mac.command_for(&modified), None);
     }
 
     #[test]

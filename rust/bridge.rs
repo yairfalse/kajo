@@ -1,6 +1,7 @@
 use crate::attention::{issue_attention_token, AttentionSignal};
 use crate::commands::{self, Chord, Platform, Registry};
 use crate::deck::{self, Deck, PaneId};
+use crate::transport::{FRAME_TIMEOUT, REPLY_TIMEOUT};
 use crate::workbench::{preview_file, work_sessions, ToolView};
 use crate::{
     agent_context, inspect, resolve_worktree, worktree_changes, AgentContext, AgentTool, Error,
@@ -15,8 +16,11 @@ use std::{
     path::Path,
     sync::{mpsc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
+
+// Leave time to write an error before the publisher's reply deadline.
+const PUBLICATION_TIMEOUT: Duration = REPLY_TIMEOUT.saturating_sub(FRAME_TIMEOUT);
 
 /// The publication socket, served by the shared transport. The desktop
 /// takes requests with `transport.next` and answers them with
@@ -32,11 +36,17 @@ struct Listener {
 struct ListenerState {
     next_ticket: u64,
     /// Requests waiting for the desktop, with the ticket that answers each.
-    waiting: VecDeque<(u64, Request)>,
+    waiting: VecDeque<WaitingPublication>,
     /// Where each handed-out request's answer goes.
     answers: HashMap<u64, mpsc::Sender<Result<()>>>,
     /// Why the listener stopped, once it has.
     stopped: Option<String>,
+}
+
+struct WaitingPublication {
+    ticket: u64,
+    request: Request,
+    deadline: Instant,
 }
 
 fn listener() -> &'static Listener {
@@ -45,23 +55,21 @@ fn listener() -> &'static Listener {
 }
 
 impl Listener {
-    fn bind(&self) -> Result<()> {
+    fn bind(&'static self) -> Result<()> {
         let server = crate::transport::Server::bind(&crate::Locations::resolve()?.runtime)?;
         thread::Builder::new()
             .name("kajo-listener".into())
             .spawn(move || {
-                let outcome = server
-                    .serve(|request| listener().perform(request, crate::transport::REPLY_TIMEOUT));
+                let outcome = server.serve(|request| self.perform(request, PUBLICATION_TIMEOUT));
                 let reason = outcome.err().map_or_else(
                     || "Kajo stopped accepting publications.".to_owned(),
                     |error| error.to_string(),
                 );
-                listener()
-                    .state
+                self.state
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .stopped = Some(reason);
-                listener().arrived.notify_all();
+                self.arrived.notify_all();
             })?;
         Ok(())
     }
@@ -69,22 +77,27 @@ impl Listener {
     /// Hand one request to the desktop and wait for its answer.
     fn perform(&self, request: Request, timeout: Duration) -> Result<()> {
         let (answer, answered) = mpsc::channel();
+        let deadline = Instant::now() + timeout;
         let ticket = {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             state.next_ticket += 1;
             let ticket = state.next_ticket;
-            state.waiting.push_back((ticket, request));
+            state.waiting.push_back(WaitingPublication {
+                ticket,
+                request,
+                deadline,
+            });
             state.answers.insert(ticket, answer);
             ticket
         };
         self.arrived.notify_one();
-        match answered.recv_timeout(timeout) {
+        match answered.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             Ok(outcome) => outcome,
             Err(_) => {
                 drop(answered);
                 let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
                 state.answers.remove(&ticket);
-                state.waiting.retain(|(waiting, _)| *waiting != ticket);
+                state.waiting.retain(|waiting| waiting.ticket != ticket);
                 Err(Error::new("Kajo did not handle the publication in time."))
             }
         }
@@ -93,7 +106,11 @@ impl Listener {
     /// The next request, or `None` after `timeout` with nothing to do.
     fn next(&self, timeout: Option<Duration>) -> Result<Option<(u64, Request)>> {
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let empty = |state: &mut ListenerState| state.stopped.is_none() && state.waiting.is_empty();
+        let empty = |state: &mut ListenerState| {
+            let now = Instant::now();
+            state.waiting.retain(|item| item.deadline > now);
+            state.stopped.is_none() && state.waiting.is_empty()
+        };
         let mut state = match timeout {
             Some(timeout) => {
                 self.arrived
@@ -109,7 +126,10 @@ impl Listener {
         if let Some(reason) = &state.stopped {
             return Err(Error::new(reason.clone()));
         }
-        Ok(state.waiting.pop_front())
+        Ok(state
+            .waiting
+            .pop_front()
+            .map(|item| (item.ticket, item.request)))
     }
 
     fn reply(&self, ticket: u64, error: Option<String>) -> Result<()> {
@@ -129,7 +149,13 @@ impl Listener {
 fn publications_that_expire_in_the_queue_are_never_handed_to_the_desktop() {
     let listener = Listener::default();
     let request = Request::new(crate::Selection::Json, "null".into(), None);
-    assert!(listener.perform(request, Duration::ZERO).is_err());
+    assert_eq!(
+        listener
+            .perform(request, Duration::ZERO)
+            .unwrap_err()
+            .to_string(),
+        "Kajo did not handle the publication in time."
+    );
     assert!(listener.next(Some(Duration::ZERO)).unwrap().is_none());
     assert!(listener.reply(1, None).is_err());
 }
@@ -447,7 +473,7 @@ pub(crate) enum TransportCall {
     /// Start listening and return the worker count. Fails if another instance has the lock.
     Bind {},
     /// Wait for a request: `{"ticket", "request"}` or null if a deadline expires.
-    /// With no timeout, block until a request arrives or the listener stops.
+    /// With no timeout, block until a request arrives or return `{"stopped": "..."}`.
     Next {
         timeout_ms: Option<u64>,
     },
@@ -470,9 +496,11 @@ fn listen(call: TransportCall) -> Result<Value> {
             json!(crate::transport::WORKERS)
         }
         TransportCall::Next { timeout_ms } => {
-            json!(listener()
-                .next(timeout_ms.map(Duration::from_millis))?
-                .map(|(ticket, request)| json!({ "ticket": ticket, "request": request })))
+            match listener().next(timeout_ms.map(Duration::from_millis)) {
+                Ok(Some((ticket, request))) => json!({ "ticket": ticket, "request": request }),
+                Ok(None) => Value::Null,
+                Err(error) => json!({ "stopped": error.to_string() }),
+            }
         }
         TransportCall::Reply { ticket, error } => {
             listener().reply(ticket, error)?;
@@ -487,6 +515,25 @@ fn listen(call: TransportCall) -> Result<Value> {
 }
 
 fn drive(call: DeckCall) -> Result<Value> {
+    let call = match call {
+        DeckCall::PrepareLayout { entry } => {
+            let layout = deck::Layout::prepare(entry, |path| Path::new(path).is_dir())?;
+            let deck = the_deck();
+            deck.check_room(&layout)?;
+            return Ok(json!({ "result": layout, "view": deck.view() }));
+        }
+        DeckCall::Inherit { child_directory } => {
+            let (active, view) = {
+                let deck = the_deck();
+                (deck.active().cloned(), deck.view())
+            };
+            let inherited = active
+                .map(|pane| pane.inherit(child_directory.as_deref()))
+                .unwrap_or_default();
+            return Ok(json!({ "result": inherited, "view": view }));
+        }
+        other => other,
+    };
     let mut deck = the_deck();
     let result = match call {
         DeckCall::View {} => Value::Null,
@@ -529,12 +576,7 @@ fn drive(call: DeckCall) -> Result<Value> {
         DeckCall::Layout { root, directories } => {
             json!(deck.layout(&root, |pane| directories.get(&pane.id).cloned()))
         }
-        DeckCall::PrepareLayout { entry } => {
-            let layout = deck::Layout::prepare(entry, |path| Path::new(path).is_dir())?;
-            deck.check_room(&layout)?;
-            json!(layout)
-        }
-        DeckCall::Inherit { child_directory } => json!(deck.inherit(child_directory.as_deref())),
+        DeckCall::PrepareLayout { .. } | DeckCall::Inherit { .. } => unreachable!(),
     };
     Ok(json!({ "result": result, "view": deck.view() }))
 }

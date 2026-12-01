@@ -271,6 +271,12 @@ func verify(in dir: URL, coreOnly: Bool) throws {
 
     if coreOnly { return }
 
+    let delivery = try JSONDecoder().decode(LocalTransport.Delivery.self,
+        from: Data(#"{"ticket":9,"request":{"version":1,"kind":"future_kind","value":""}}"#.utf8))
+    guard case .publication(9, .failure) = delivery else {
+        throw KajoError("An unreadable publication lost its reply ticket.")
+    }
+
     setenv("KAJO_DATA_DIR", dir.path, 1)
     defer {
         if let previous { setenv("KAJO_DATA_DIR", previous, 1) }
@@ -285,7 +291,7 @@ func verify(in dir: URL, coreOnly: Bool) throws {
     let listener = try PublicationListener()
     let started = DispatchSemaphore(value: 0)
     let release = DispatchSemaphore(value: 0)
-    listener.serve(stopped: { message in fputs("\(message)\n", stderr) }) { request in
+    listener.serve(report: { message in fputs("\(message)\n", stderr) }) { request in
         if request.value == #""slow""# {
             started.signal()
             _ = release.wait(timeout: .now() + 10)

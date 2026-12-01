@@ -116,6 +116,28 @@ impl Pane {
     pub fn attention(&self) -> Option<&str> {
         self.pending.as_ref().map(|pending| pending.reason.as_str())
     }
+
+    pub(crate) fn inherit(&self, child_directory: Option<&str>) -> Inherited {
+        let directory = [child_directory, Some(self.directory.as_str())]
+            .into_iter()
+            .flatten()
+            .find(|path| Path::new(path).is_dir())
+            .map(str::to_owned);
+        let worktree = self
+            .worktree
+            .clone()
+            .filter(|root| Path::new(root).is_dir())
+            .filter(|root| {
+                directory
+                    .as_deref()
+                    .is_none_or(|directory| belongs(Path::new(directory), Path::new(root)))
+            });
+        Inherited {
+            directory,
+            worktree,
+            workspace: Some(self.workspace.clone()),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -683,28 +705,9 @@ impl Deck {
     /// What a shell opened from the active pane inherits. `child_directory`
     /// is the active shell's current directory, if the desktop can read it.
     pub fn inherit(&self, child_directory: Option<&str>) -> Inherited {
-        let Some(active) = self.active() else {
-            return Inherited::default();
-        };
-        let directory = [child_directory, Some(active.directory.as_str())]
-            .into_iter()
-            .flatten()
-            .find(|path| Path::new(path).is_dir())
-            .map(str::to_owned);
-        let worktree = active
-            .worktree
-            .clone()
-            .filter(|root| Path::new(root).is_dir())
-            .filter(|root| {
-                directory
-                    .as_deref()
-                    .is_none_or(|directory| belongs(Path::new(directory), Path::new(root)))
-            });
-        Inherited {
-            directory,
-            worktree,
-            workspace: Some(active.workspace.clone()),
-        }
+        self.active()
+            .map(|pane| pane.inherit(child_directory))
+            .unwrap_or_default()
     }
 }
 

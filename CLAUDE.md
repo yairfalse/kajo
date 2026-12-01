@@ -42,8 +42,8 @@ processes. Never run two in-process tests that set it without the guard.
 Kajo is a terminal workbench with **one Rust core and two native shells**:
 the macOS app (Swift + SwiftTerm, `Sources/`) and the Linux app (Rust +
 GTK 4/VTE, `rust/desktop.rs` and the GTK-only modules it declares with
-`mod`). Both are meant to be thin renderers; every decision belongs in the
-core so it is made once and tested once.
+`mod`). The goal is to make both desktops thin renderers and test their
+shared decisions in the core.
 
 ### The core (`rust/`, the `kajo` lib)
 
@@ -55,12 +55,13 @@ core so it is made once and tested once.
   it; both desktops serve it.
 - **`deck.rs`** — the tab/pane model: pane limit, one split per tab, focus
   on close/cycle, titles and their cleaning, workspace focus order, saved
-  layouts, the attention queue. Pure: no widgets, no PTYs. Desktops map a
-  `PaneId` to a widget and redraw from `Deck::view()`.
+  layouts, the attention queue. The model exposes pane IDs and
+  `Deck::view()` for desktop integration.
 - **`commands.rs`** — every built-in command, default chords per platform,
   plugin rows from manifests, palette ranking, and binding resolution
-  (`Registry`). Chords have one stored form, `primary+shift+n` (primary =
-  Command on macOS, Control on Linux); both legacy spellings still parse.
+  (`Registry`). The registry writes chords in a canonical form such as
+  `primary+shift+n`, where primary is Command on macOS and Control on
+  Linux. It can read the spellings the desktops currently save.
 - **`plugin.rs`** — manifests, `plugins.json`, invoking a provider process
   (stdin request → stdout reply, limits, cancel tickets), `shortcuts.json`.
 - **`context.rs`** (Return records), **`navigation.rs`** (workspaces),
@@ -71,9 +72,10 @@ core so it is made once and tested once.
   `Call` enum with `deny_unknown_fields` so a renamed Swift key fails
   loudly. Stateful parts live here as process globals: the deck
   (`operation: deck`, every reply carries the tab strip) and the socket
-  listener (`operation: transport`: `bind`, `next`, `reply`). macOS
-  dispatches inspections from `Sources/Transport.swift` and uses the
-  same Rust socket implementation as Linux and the CLI.
+  listener (`operation: transport`: `bind`, `next`, `reply`). The macOS
+  listener in `Sources/Transport.swift` delivers requests to
+  `Workshop.acceptPublication` in `Sources/main.swift`. The app uses
+  the same Rust socket implementation as Linux and the CLI.
 
 Binaries: `kajo` (CLI, `cli.rs`), `kajo-git` (bundled Git plugin,
 `git_plugin_main.rs`), `kajo-desktop` (Linux, feature `linux-desktop`).
@@ -90,16 +92,14 @@ change and needs the prose updated with it.
 
 ### Where duplication still lives
 
-Logic is being moved out of the desktops into the core (see the
-`feat/shared-core-contract` commits). Not yet moved: the plugin pane's
-page stack and lane geometry, the Return view model, workspace restore
-and picker filtering, and the repository chooser and agent-session rows.
-When touching a feature, check whether the core
-already decides it (`deck.rs`, `commands.rs`) before adding a rule to
-`Sources/*.swift` or `rust/desktop.rs`; if both desktops still implement
-it, move it to the core first. Strings shown to users should come from one
-place. `docs/engineering-round.md` is the per-round measurement log
-(launch, draw and verification numbers), the place to record such numbers.
+Both desktops still run their own tab and pane logic, command palettes
+and shortcut bindings. Wiring them into `deck.rs` and `commands.rs`
+remains open. The plugin pane's page stack and lane geometry, the Return
+view model, workspace restore and picker filtering, and the repository
+chooser and agent-session rows also have desktop-specific logic.
+Check the native callers before changing a rule in the core, and keep
+shared user-facing strings in one place. Record launch, draw and
+verification measurements in `docs/engineering-round.md`.
 
 ## Conventions worth knowing
 

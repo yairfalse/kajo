@@ -1337,7 +1337,20 @@ fn bridge_serves_the_publication_socket_and_lets_the_desktop_answer_each_request
 #[test]
 fn bridge_answers_palette_rows_shortcuts_and_assignments_from_the_registry() {
     use crate::bridge::{dispatch, respond};
+    use crate::commands::Platform;
     use serde_json::json;
+    let (find_label, commands_chord, reserved_error) = match Platform::current() {
+        Platform::Mac => (
+            "⇧⌘F",
+            "primary+k",
+            "⌘K is reserved for Commands. Choose another shortcut.",
+        ),
+        Platform::Linux => (
+            "Ctrl+Shift+F",
+            "primary+shift+k",
+            "Ctrl+Shift+K is reserved for Commands. Choose another shortcut.",
+        ),
+    };
     let fixture = Fixture::new();
     // Bindings and plugins come from the data directory, not from the caller.
     fs::write(
@@ -1368,8 +1381,7 @@ fn bridge_answers_palette_rows_shortcuts_and_assignments_from_the_registry() {
     assert_eq!(rows.as_array().unwrap().len(), 1);
     assert_eq!(rows[0]["id"], "builtin.find-in-terminal");
     assert_eq!(rows[0]["bindable"], true);
-    let label = rows[0]["shortcut"].as_str().unwrap();
-    assert!(label == "⇧⌘F" || label == "Ctrl+Shift+F", "{label}");
+    assert_eq!(rows[0]["shortcut"], find_label);
 
     let shortcuts = call(json!({"action": "shortcuts", "available": available}));
     assert_eq!(
@@ -1414,16 +1426,12 @@ fn bridge_answers_palette_rows_shortcuts_and_assignments_from_the_registry() {
     );
     let reply = respond(
         json!({"operation": "commands", "commands": {"action": "assign", "available": available,
-            "id": "builtin.new-shell", "choice": {"choice": "set", "chord": "primary+shift+k"}}})
+            "id": "builtin.new-shell", "choice": {"choice": "set", "chord": commands_chord}}})
         .to_string()
         .as_bytes(),
         dispatch,
     );
-    let error = reply["error"].as_str().unwrap();
-    assert!(
-        error.contains("reserved for Commands") || error.contains("Press"),
-        "{error}"
-    );
+    assert_eq!(reply["error"], reserved_error, "{reply}");
 }
 
 #[test]

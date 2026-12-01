@@ -8,12 +8,13 @@ use std::{
     fs::{self, DirBuilder},
     io::{BufRead, BufReader, Write},
     os::unix::{fs::DirBuilderExt, net::UnixStream},
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc, Mutex,
     },
     thread,
+    time::Duration,
 };
 
 struct Scratch(PathBuf);
@@ -39,9 +40,13 @@ impl Drop for Scratch {
 }
 
 fn cases(name: &str) -> Vec<Value> {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("contract")
-        .join(name);
+    let cwd = std::env::current_dir().expect("read the contract test's working directory");
+    let directory = cwd
+        .ancestors()
+        .map(|path| path.join("contract"))
+        .find(|path| path.is_dir())
+        .unwrap_or_else(|| panic!("no contract directory above {}", cwd.display()));
+    let path = directory.join(name);
     let text = fs::read_to_string(&path).unwrap_or_else(|error| panic!("{path:?}: {error}"));
     let fixture: Value =
         serde_json::from_str(&text).unwrap_or_else(|error| panic!("{path:?}: {error}"));
@@ -78,9 +83,14 @@ fn socket_requests_get_the_documented_replies_and_views() {
         let name = &case["case"];
         *shown.lock().unwrap() = None;
         let mut stream = UnixStream::connect(&socket).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
         writeln!(stream, "{}", case["send"].as_str().expect("send")).unwrap();
         let mut line = String::new();
-        BufReader::new(&stream).read_line(&mut line).unwrap();
+        BufReader::new(&stream)
+            .read_line(&mut line)
+            .unwrap_or_else(|error| panic!("{name}: read socket reply: {error}"));
         let reply: Value = serde_json::from_str(&line).unwrap_or_else(|_| panic!("{name}: {line}"));
         assert_eq!(reply["version"], 1, "{name}");
         let expected = &case["reply"];

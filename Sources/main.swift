@@ -65,35 +65,43 @@ final class Workshop: ObservableObject {
     private let exitSlots = DispatchSemaphore(value: 16)
 
     func start() {
+        terminals.onNaturalExit = { [weak self] workspace, code in
+            self?.recordExit(workspace: workspace, code: code)
+        }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            do {
+            let loaded = Result {
                 let directory = try LocalTransport.directory()
-                let listener = try PublicationListener()
-                let loaded = Result { try Workspace.load(from: directory.appendingPathComponent("workspace.json")) }
-                DispatchQueue.main.async {
-                    guard let self else { return }
-                    self.terminals.onNaturalExit = { [weak self] workspace, code in
-                        self?.recordExit(workspace: workspace, code: code)
-                    }
-                    switch loaded {
-                    case let .success(workspace):
-                        self.directory = directory
-                        self.workspace = workspace
-                        self.project = workspace.projects.first?.id
-                        self.repository = self.repositories.first
-                    case let .failure(error):
-                        self.status = "Workshop unavailable: \(error.localizedDescription)"
-                    }
-                    self.loadPlugins()
-                    listener.serve(stopped: { [weak self] message in
+                let workspace = try Workspace.load(from: directory.appendingPathComponent("workspace.json"))
+                return (directory, workspace)
+            }
+            let publicationListener = Result { try PublicationListener() }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                var failures: [String] = []
+                switch loaded {
+                case let .success((directory, workspace)):
+                    self.directory = directory
+                    self.workspace = workspace
+                    self.project = workspace.projects.first?.id
+                    self.repository = self.repositories.first
+                case let .failure(error):
+                    failures.append("Workshop unavailable: \(error.localizedDescription)")
+                }
+                self.loadPlugins()
+                switch publicationListener {
+                case let .success(listener):
+                    listener.serve(report: { [weak self] message in
                         DispatchQueue.main.async { self?.status = message }
                     }) { [weak self] request in
                         guard let self else { throw KajoError("Kajo is closing.") }
                         try self.acceptPublication(request)
                     }
+                case let .failure(error):
+                    failures.append("Publications unavailable: \(error.localizedDescription)")
                 }
-            } catch {
-                DispatchQueue.main.async { self?.status = "Workshop unavailable: \(error.localizedDescription)" }
+                if !failures.isEmpty {
+                    self.status = failures.joined(separator: " · ")
+                }
             }
         }
     }
