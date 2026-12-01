@@ -5,42 +5,15 @@ struct KajoCommand: Identifiable {
     let detail: String
     var identity: String? = nil
     var shortcut: String? = nil
+    /// Whether Set Shortcut applies; the registry decides.
+    var bindable = false
     let action: () -> Void
     var id: String { identity ?? title + detail }
-    var isBindable: Bool { identity?.contains(".") == true }
 
-    static func matching(_ query: String, in commands: [Self]) -> [Self] {
-        let terms = query.split(whereSeparator: \.isWhitespace)
-        guard !terms.isEmpty else { return commands }
-        let phrase = terms.joined(separator: " ")
-        var ranked = Array(repeating: [Self](), count: 5)
-        for command in commands {
-            if command.title.compare(phrase, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame {
-                ranked[0].append(command)
-            } else if command.title.range(of: phrase, options: [.anchored, .caseInsensitive, .diacriticInsensitive]) != nil {
-                ranked[1].append(command)
-            } else if terms.allSatisfy({ command.title.localizedStandardContains($0) }) {
-                ranked[2].append(command)
-            } else if terms.allSatisfy({ (command.title + " " + command.detail).localizedStandardContains($0) }) {
-                ranked[3].append(command)
-            } else if terms.count == 1, phrase.count >= 3, isAbbreviation(phrase, of: command.title) {
-                ranked[4].append(command)
-            }
-        }
-        return ranked.flatMap { $0 }
-    }
-
-    private static func isAbbreviation(_ query: String, of title: String) -> Bool {
-        func folded(_ text: String) -> String {
-            text.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
-        }
-        var letters = folded(title).makeIterator()
-        return folded(query).allSatisfy { wanted in
-            while let letter = letters.next() {
-                if letter == wanted { return true }
-            }
-            return false
-        }
+    /// The commands that match `query`, best first, ranked by the core so
+    /// both desktops agree.
+    static func ranked(_ query: String, in commands: [Self]) throws -> [Self] {
+        try CommandRegistry.rank(commands.map { ($0.title, $0.detail) }, query: query).map { commands[$0] }
     }
 }
 
@@ -78,8 +51,8 @@ struct CommandPalette: View {
     @ObservedObject var state: PaletteState
     @FocusState private var focused: Bool
 
-    private var matches: [KajoCommand] {
-        KajoCommand.matching(state.query, in: commands)
+    private var matches: Result<[KajoCommand], Error> {
+        Result { try KajoCommand.ranked(state.query, in: commands) }
     }
 
     private func selected(in commands: [KajoCommand]) -> String? {
@@ -91,7 +64,8 @@ struct CommandPalette: View {
 
     var body: some View {
         let _ = chrome // redraw on theme change
-        let visibleCommands = matches
+        let ranking = matches
+        let visibleCommands = (try? ranking.get()) ?? []
         let selection = selected(in: visibleCommands)
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 10) {
@@ -127,9 +101,7 @@ struct CommandPalette: View {
                     .onChange(of: state.query) { if let id = visibleCommands.first?.id { scroll.scrollTo(id, anchor: .top) } }
             }.frame(maxHeight: 340)
             if visibleCommands.isEmpty {
-                Text(state.pluginsOnly && commands.isEmpty
-                     ? "No plugin commands yet. Add a command or import a manifest above."
-                     : "Nothing matches “\(state.query)”.")
+                Text(emptyMessage(ranking))
                     .font(.system(size: 12)).foregroundStyle(detail).padding(14)
             }
             Rectangle().fill(Color(nsColor: InstrumentStyle.rule)).frame(height: 1)
@@ -153,7 +125,7 @@ struct CommandPalette: View {
                 Text(command.detail).font(.system(size: 11)).foregroundStyle(detail).lineLimit(1)
                     .truncationMode(.middle)
             }.frame(maxWidth: .infinity, alignment: .leading)
-            if selected && command.isBindable {
+            if selected && command.bindable {
                 Button(command.shortcut == nil ? "Set Shortcut" : "Change") { setShortcut(command) }
                     .buttonStyle(.plain).font(.system(size: 11)).foregroundStyle(detail)
                     .accessibilityLabel("Set shortcut for \(command.title)")
@@ -173,8 +145,15 @@ struct CommandPalette: View {
         .accessibilityAddTraits(selected ? [.isSelected, .isButton] : .isButton)
     }
 
+    private func emptyMessage(_ ranking: Result<[KajoCommand], Error>) -> String {
+        if case .failure(let error) = ranking { return "Could not search commands: \(error.localizedDescription)" }
+        return state.pluginsOnly && commands.isEmpty
+            ? "No plugin commands yet. Add a command or import a manifest above."
+            : "Nothing matches “\(state.query)”."
+    }
+
     private func move(_ direction: Int) {
-        let matches = self.matches
+        guard let matches = try? self.matches.get() else { return }
         guard !matches.isEmpty else { return }
         let selection = selected(in: matches)
         let index = matches.firstIndex { $0.id == selection } ?? 0

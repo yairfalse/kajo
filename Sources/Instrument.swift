@@ -212,8 +212,10 @@ struct CommandRegistry: Decodable {
     let keys: [String: [Chord]]
     /// What to tell the user before recording a chord.
     let hint: String
+    /// What could not be read; every default still applies.
+    let warnings: [String]
 
-    static let empty = CommandRegistry(entries: [], keys: [:], hint: "")
+    static let empty = CommandRegistry(entries: [], keys: [:], hint: "", warnings: [])
 
     /// `available` names the built-in commands this app implements.
     static func load(available: [String]) throws -> Self {

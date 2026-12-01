@@ -218,138 +218,19 @@ private struct PluginGraphLane: View {
     }
 }
 
-struct MenuShortcut {
-    let item: NSMenuItem
-    let key: String
-    let modifiers: NSEvent.ModifierFlags
-    var chord: String { Self.label(key, modifiers) }
-    static func label(_ key: String, _ mods: NSEvent.ModifierFlags) -> String {
-        (mods.contains(.control) ? "⌃" : "") + (mods.contains(.option) ? "⌥" : "")
-        + (mods.contains(.shift) ? "⇧" : "") + (mods.contains(.command) ? "⌘" : "") + key.uppercased()
-    }
-    static func chord(_ event: NSEvent) -> String? {
-        let flags = event.modifierFlags
-        guard flags.contains(.command), let key = event.characters(byApplyingModifiers: [])?.lowercased(),
-              key.utf8.count == 1, let byte = key.utf8.first,
-              (97...122).contains(byte) || (48...57).contains(byte) else { return nil }
-        return label(key, flags)
-    }
-    static func all(_ menu: NSMenu) -> [Self] {
-        menu.items.flatMap { item in
-            if let submenu = item.submenu { return all(submenu) }
-            return item.keyEquivalent.isEmpty ? [] : [Self(item: item, key: item.keyEquivalent, modifiers: item.keyEquivalentModifierMask)]
-        }
-    }
-}
-
 extension Workshop {
     func loadPlugins() {
+        let available = builtinIDs
         pluginLoadQueue.async { [weak self] in
             let manifests = Result { try Plugins.load() }
-            let keys = Result { try Plugins.bindings() }
+            let registry = Result { try CommandRegistry.load(available: available) }
             DispatchQueue.main.async {
                 guard let self else { return }
                 do { self.pluginManifests = try manifests.get() }
                 catch { self.pluginManifests = []; self.status = "Plugins: \(error.localizedDescription)" }
-                do { self.bindings = try keys.get(); self.applyShortcuts() }
-                catch { self.applyShortcuts(); self.status = "Shortcuts: \(error.localizedDescription)" }
+                self.apply(registry)
             }
         }
-    }
-
-    var pluginCommands: [KajoCommand] {
-        pluginManifests.flatMap { provider in
-            provider.commands.filter { !$0.hidden }.map { command in
-                let id = "\(provider.id).\(command.id)"
-                let detail = "\(provider.label) · \(command.context.title)" + (command.confirm ? " · Asks before running" : "")
-                return KajoCommand(title: command.label, detail: detail, identity: id,
-                                   shortcut: bindings[id].flatMap { $0.isEmpty ? nil : $0 }) {
-                    self.openPlugin(provider, command: command)
-                }
-            }
-        }
-    }
-
-    private func id(for title: String) -> String {
-        let name = title == "Inspect Here" ? "Inspect Commit" : title
-        return "builtin." + name.lowercased().split { !$0.isASCII || !$0.isLetter && !$0.isNumber }.joined(separator: "-")
-    }
-
-    func customize(_ builtins: [KajoCommand]) -> [KajoCommand] {
-        builtins.map { command in
-            var command = command
-            let key = id(for: command.title)
-            command.identity = key
-            let defaultKey = defaultShortcuts.first { shortcut in
-                id(for: shortcut.item.title) == key && !shortcut.item.keyEquivalent.isEmpty
-            }?.chord
-            command.shortcut = bindings[key].map { $0.isEmpty ? nil : $0 } ?? defaultKey
-            if let index = command.detail.range(of: " · ⌘") {
-                command = KajoCommand(title: command.title, detail: String(command.detail[..<index.lowerBound]),
-                                      identity: key, shortcut: command.shortcut, action: command.action)
-            }
-            return command
-        }
-    }
-
-    private func applyShortcuts() {
-        let livePluginIDs = Set(pluginCommands.compactMap(\.identity))
-        let claimed = Set(bindings.filter { $0.key.hasPrefix("builtin.") || livePluginIDs.contains($0.key) }.values)
-        for shortcut in defaultShortcuts {
-            let key = id(for: shortcut.item.title)
-            let ownerOverride = bindings[key]
-            shortcut.item.keyEquivalent = ownerOverride != nil || claimed.contains(shortcut.chord) ? "" : shortcut.key
-        }
-    }
-
-    func setShortcut(_ command: KajoCommand) {
-        guard let key = command.identity else { return }
-        let prompt = NSAlert()
-        prompt.messageText = "Set shortcut for \(command.title)"
-        prompt.informativeText = "Press Command and a letter or number. You can also hold Shift, Option or Control."
-        prompt.addButton(withTitle: "Cancel")
-        prompt.addButton(withTitle: "Clear Shortcut")
-        prompt.addButton(withTitle: "Use Default")
-        var captured: String?
-        recordingShortcut = true
-        let monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-            guard let chord = MenuShortcut.chord(event) else { return event }
-            captured = chord
-            NSApplication.shared.stopModal(withCode: .OK)
-            return nil
-        }
-        let response = prompt.runModal()
-        if let monitor { NSEvent.removeMonitor(monitor) }
-        recordingShortcut = false
-        defer { terminals.focus() }
-        var next = bindings
-        if let captured {
-            let commands = KajoView(model: self, deck: terminals).commands
-            let custom = bindings.first(where: { $0.key != key && $0.value == captured })?.key
-            let original = defaultShortcuts.first { $0.chord == captured && id(for: $0.item.title) != key && !$0.item.keyEquivalent.isEmpty }
-            if let original, !commands.contains(where: { $0.identity == id(for: original.item.title) }) {
-                status = "\(captured) is reserved for \(original.item.title). Choose another shortcut."
-                return
-            }
-            let other = custom.flatMap { id in commands.first(where: { $0.identity == id })?.title ?? id } ?? original?.item.title
-            if let other {
-                let replace = NSAlert()
-                replace.messageText = "Replace \(captured)?"
-                replace.informativeText = "This shortcut belongs to \(other). Replace it with \(command.title)?"
-                replace.addButton(withTitle: "Cancel")
-                replace.addButton(withTitle: "Replace")
-                guard replace.runModal() == .alertSecondButtonReturn else { return }
-                if let custom { next[custom] = "" }
-                else if let original { next[id(for: original.item.title)] = "" }
-            }
-            next[key] = captured
-        } else if response == .alertSecondButtonReturn {
-            next[key] = ""
-        } else if response == .alertThirdButtonReturn {
-            next.removeValue(forKey: key)
-        } else { return }
-        do { try Plugins.save(next); bindings = next; applyShortcuts() }
-        catch { status = error.localizedDescription }
     }
 
     /// Git Graph is the bundled Git plugin's history view.

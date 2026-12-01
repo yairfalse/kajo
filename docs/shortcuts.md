@@ -55,4 +55,14 @@ the first shortcuts until you choose **Got it**.
 
 To change a binding, highlight a command in the palette and use **Set
 Shortcut**. Use **Clear Shortcut** to remove a binding or **Use Default**
-to restore the built-in key.
+to restore the built-in key. On macOS, record **⌘** with a letter or
+digit, optionally with **⇧**, **⌥** or **⌃**. Keys the system or the
+palette keep, such as **⌘K**, **⌘C** and **⌘1–9**, are refused. If another
+command already has the key, Kajo names it and asks before moving it.
+
+The palette, the menu bar and the hints show each command's current key.
+Both desktops take their commands, default keys and conflict rules from
+one list in the core, so they cannot disagree. Bindings are saved in
+`shortcuts.json` in the [data directory](configuration.md). If that file
+cannot be read, every default still works, the status line names the
+problem, and Kajo will not overwrite the file until it can read it.

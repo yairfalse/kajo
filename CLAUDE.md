@@ -92,9 +92,11 @@ change and needs the prose updated with it.
 
 ### Where duplication still lives
 
-Both desktops still run their own tab and pane logic, command palettes
-and shortcut bindings. Wiring them into `deck.rs` and `commands.rs`
-remains open. The plugin pane's page stack and lane geometry, the Return
+The macOS app takes commands, titles, keys, palette ranking and
+rebinding from `commands.rs` (`Sources/Commands.swift` maps IDs to
+actions; `Sources/MainMenu.swift` only places them). The Linux desktop
+still keeps its own command table and bindings. Both still run their own
+tab and pane logic; wiring that into `deck.rs` remains open. The plugin pane's page stack and lane geometry, the Return
 view model, workspace restore and picker filtering, and the repository
 chooser and agent-session rows also have desktop-specific logic.
 Check the native callers before changing a rule in the core, and keep
