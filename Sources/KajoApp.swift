@@ -1,0 +1,120 @@
+import AppKit
+import Combine
+import SwiftUI
+
+@MainActor
+final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
+    private(set) var window: NSWindow?
+    let model = Workshop()
+    private let probeMode = Probe.current
+    private var probe: Bool { probeMode == .terminal }
+    private var gitReviewProbe: Bool { probeMode == .gitReview }
+    private var shortcutMonitor: Any?
+    private var paletteObserver: AnyCancellable?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 580),
+                              styleMask: [.titled, .closable, .resizable, .miniaturizable, .fullSizeContentView],
+                              backing: .buffered, defer: false)
+        window.title = "Kajo"
+        window.appearance = NSAppearance(named: InstrumentStyle.chrome.dark ? .darkAqua : .aqua)
+        window.backgroundColor = InstrumentStyle.field
+        window.titlebarAppearsTransparent = true
+        window.titleVisibility = .hidden
+        window.delegate = self
+        if probeMode == nil {
+            do {
+                let settings = try TerminalPreferences.load()
+                model.terminals.applyPreferences(settings)
+                if let shell = settings.shell, !TerminalDeck.canLaunch(shell) {
+                    model.status = "The configured shell is unavailable. Using the default shell."
+                }
+            }
+            catch { model.status = "Terminal settings could not be loaded: \(error.localizedDescription)" }
+        }
+        do { try model.terminals.openShell(probe: probeMode != nil) }
+        catch { model.status = error.localizedDescription }
+        // Native controls and the frame follow the terminal theme's lightness.
+        paletteObserver = model.terminals.$palette.sink { [weak window] palette in
+            window?.appearance = NSAppearance(named: palette.chrome.dark ? .darkAqua : .aqua)
+            window?.backgroundColor = NSColor(rgb: palette.chrome.ground)
+        }
+        let probing = probeMode != nil
+        model.introVisible = !probing && !UserDefaults.standard.bool(forKey: Workshop.introDismissedKey)
+        window.contentView = NSHostingView(rootView: KajoView(model: model, deck: model.terminals))
+        window.center()
+        window.makeKeyAndOrderFront(nil)
+        self.window = window
+        model.probeShells = probe || gitReviewProbe
+        model.reloadCommands()
+        // Keys bound to commands without a menu item, such as plugin commands.
+        shortcutMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self, event.window === self.window, self.window?.attachedSheet == nil,
+                  !self.model.recordingShortcut, !self.model.paletteVisible,
+                  NSApplication.shared.modalWindow == nil, let key = CommandRegistry.Key(event),
+                  let id = self.model.monitoredKeys[key] else { return event }
+            if !event.isARepeat { self.model.run(id) }
+            return nil
+        }
+        switch probeMode {
+        case .repository: runRepositoryProbe(window)
+        case .shortcut: runShortcutProbe(window)
+        case .workspace: runWorkspaceProbe(window)
+        case .gitReview:
+            model.start()
+            runGitReviewProbe()
+        case .typing: runTypingProbe()
+        case .terminal: runProbe(window)
+        case nil:
+            model.start()
+            NSApplication.shared.activate(ignoringOtherApps: true)
+        }
+    }
+
+    /// Every registry command in the menu bar runs through here.
+    @objc func runCommand(_ sender: NSMenuItem) {
+        guard let item = sender as? CommandMenuItem else { return }
+        model.run(item.commandID)
+    }
+    @objc func selectTab(_ sender: NSMenuItem) {
+        let tabs = model.terminals.tabs
+        let target = sender.tag == 9 ? tabs.last : (tabs.indices.contains(sender.tag - 1) ? tabs[sender.tag - 1] : nil)
+        if let target { model.terminals.activate(model.terminals.preferredPane(in: target)) }
+        model.terminals.focus()
+    }
+    @objc func commands() { model.showCommands() }
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool { confirmClose() }
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        window?.deminiaturize(nil)
+        window?.makeKeyAndOrderFront(nil)
+        return false
+    }
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        confirmClose() ? .terminateNow : .terminateCancel
+    }
+
+    private func confirmClose() -> Bool {
+        guard model.terminals.hasLiveSessions else { return true }
+        let alert = NSAlert()
+        alert.messageText = "Close Kajo and its local terminal sessions?"
+        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: "Close Kajo")
+        guard alert.runModal() == .alertSecondButtonReturn else { return false }
+        model.terminals.stopAll()
+        return true
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+}
+
+@MainActor
+func runKajo() {
+    _ = try? LocalTransport.raiseOpenFileLimit()
+    let app = NSApplication.shared
+    _ = app.setActivationPolicy(Probe.current == nil ? .regular : .accessory)
+    let delegate = KajoApp()
+    app.mainMenu = mainMenu(delegate: delegate)
+    app.delegate = delegate
+    app.run()
+}
