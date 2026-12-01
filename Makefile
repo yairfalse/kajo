@@ -104,6 +104,7 @@ test-terminal: build
 	$(APP_EXECUTABLE) --terminal-probe
 	$(APP_EXECUTABLE) --workspace-probe
 	$(APP_EXECUTABLE) --repository-probe
+	$(APP_EXECUTABLE) --shortcut-probe
 
 GHOSTTY ?= /Applications/Ghostty.app/Contents/MacOS/ghostty
 .PHONY: compare-terminal

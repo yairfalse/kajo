@@ -59,4 +59,11 @@ to restore the built-in key.
 
 New bindings use the same stored form on both desktops. For example,
 `primary+shift+n` means **⌘⇧N** on macOS and **Ctrl+Shift+N** on Linux.
-Kajo also reads existing macOS and GTK shortcut spellings.
+Kajo also reads existing macOS and GTK shortcut spellings. If both desktops
+previously saved the same key for different commands, each keeps the command
+recorded there until you reassign the key.
+
+Kajo names every command whose saved shortcut would be replaced, including
+commands from disabled plugins, and asks before saving. If Kajo cannot read
+`shortcuts.json` on startup, the default shortcuts still work and the status
+line reports the error. Repair the file before editing shortcuts.

@@ -10,7 +10,10 @@
 use crate::plugin::{Bindings, Manifest};
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, fmt};
+use std::{
+    collections::{BTreeSet, HashMap},
+    fmt,
+};
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -521,12 +524,13 @@ pub enum Choice {
 pub struct Assignment {
     /// Bindings to save, once any replacement is confirmed.
     pub bindings: Bindings,
-    /// The command that holds the chord now, which the user must agree to displace.
+    /// Names or IDs of the commands the user must agree to displace.
     pub replaces: Option<String>,
 }
 
 /// The built-in and plugin commands available in one desktop, with the
 /// user's bindings applied.
+#[derive(Clone)]
 pub struct Registry {
     platform: Platform,
     builtins: Vec<&'static Builtin>,
@@ -596,24 +600,35 @@ impl Registry {
                 bindings.entry(current.to_owned()).or_insert(value);
             }
         }
-        let reserved = reserved(self.platform);
+        let platform = self.platform;
+        let precedence = |value: &str| match platform {
+            Platform::Mac if value.contains('⌘') => 2,
+            Platform::Linux if value.starts_with('<') => 2,
+            _ if value.starts_with("primary+") => 1,
+            _ => 0,
+        };
+        let reserved = reserved(platform);
         self.custom.clear();
         for (id, value) in &bindings {
             if !self.known(id) {
                 continue;
             }
             if let Some(chord) = Chord::parse(value).filter(|chord| {
-                chord.recordable(self.platform) && !reserved.iter().any(|(held, _)| held == chord)
+                chord.recordable(platform) && !reserved.iter().any(|(held, _)| held == chord)
             }) {
-                self.custom.entry(chord).or_insert_with(|| id.clone());
+                // Preserve the local shortcut when a profile contains legacy
+                // bindings recorded on both desktops for the same chord.
+                self.custom
+                    .entry(chord)
+                    .and_modify(|owner| {
+                        if precedence(value) > precedence(&bindings[owner.as_str()]) {
+                            owner.clone_from(id);
+                        }
+                    })
+                    .or_insert_with(|| id.clone());
             }
         }
         self.bindings = bindings;
-    }
-
-    /// Valid custom chords and the live command each invokes.
-    pub fn custom_shortcuts(&self) -> impl Iterator<Item = (&Chord, &str)> {
-        self.custom.iter().map(|(chord, id)| (chord, id.as_str()))
     }
 
     pub fn custom_command_for(&self, chord: &Chord) -> Option<&str> {
@@ -739,23 +754,27 @@ impl Registry {
                         chord.label(self.platform)
                     )));
                 }
-                let other = self.command_for(&chord).filter(|other| other != id);
-                if let Some(other) = other {
-                    replaces = self.title_of(&other);
-                    bindings.insert(other, String::new());
+                let mut conflicts = self
+                    .bindings
+                    .iter()
+                    .filter(|(other, value)| {
+                        other.as_str() != id && Chord::parse(value).as_ref() == Some(&chord)
+                    })
+                    .map(|(other, _)| other.clone())
+                    .collect::<BTreeSet<_>>();
+                conflicts.extend(self.command_for(&chord).filter(|other| other != id));
+                if !conflicts.is_empty() {
+                    let names = conflicts
+                        .into_iter()
+                        .map(|other| {
+                            let name = self.title_of(&other).unwrap_or_else(|| other.clone());
+                            bindings.insert(other, String::new());
+                            name
+                        })
+                        .collect::<Vec<_>>();
+                    replaces = Some(names.join(", "));
                 }
-                // Clear every live alias of the chord so a duplicate legacy
-                // spelling cannot reclaim it after the replacement.
-                let stored = chord.to_string();
-                for (other, value) in &mut bindings {
-                    if other != id
-                        && (value == &stored
-                            || self.known(other) && Chord::parse(value).as_ref() == Some(&chord))
-                    {
-                        value.clear();
-                    }
-                }
-                bindings.insert(id.to_owned(), stored);
+                bindings.insert(id.to_owned(), chord.to_string());
             }
         }
         Ok(Assignment { bindings, replaces })
@@ -1053,6 +1072,75 @@ mod tests {
         );
         assert_eq!(
             registry.command_for(&chord("primary+t")).as_deref(),
+            Some("builtin.new-shell")
+        );
+    }
+
+    #[test]
+    fn a_mixed_legacy_profile_keeps_each_desktops_shortcut_owner() {
+        let bindings = [
+            ("builtin.new-shell", "⇧⌘J"),
+            ("example.review.show", "<Shift><Control>j"),
+        ];
+        let pressed = chord("primary+shift+j");
+        let mac = registry(Platform::Mac, &bindings);
+        assert_eq!(mac.custom_command_for(&pressed), Some("builtin.new-shell"));
+        assert!(mac.shortcuts("example.review.show").is_empty());
+
+        let linux = registry(Platform::Linux, &bindings);
+        assert_eq!(
+            linux.custom_command_for(&pressed),
+            Some("example.review.show")
+        );
+        assert_eq!(
+            linux.shortcuts("builtin.new-shell"),
+            [chord("primary+shift+t")]
+        );
+    }
+
+    #[test]
+    fn reassigning_reports_all_saved_owners_before_displacing_disabled_plugins() {
+        let entries = [
+            ("example.review.show", "⇧⌘J"),
+            ("gone.plugin.show", "primary+shift+j"),
+            ("old.plugin.show", "<Shift><Control>j"),
+            ("another.plugin.show", "<Shift><Control>y"),
+        ];
+        let active = Registry::new(
+            Platform::Linux,
+            &["builtin.new-shell"],
+            &[],
+            entries
+                .iter()
+                .map(|(id, key)| ((*id).into(), (*key).into()))
+                .collect(),
+        );
+        let pressed = chord("primary+shift+j");
+        assert_eq!(active.custom_command_for(&pressed), None);
+        let assignment = active
+            .assign(
+                "builtin.new-shell",
+                &Choice::Set {
+                    chord: pressed.to_string(),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            assignment.replaces.as_deref(),
+            Some("example.review.show, gone.plugin.show, old.plugin.show")
+        );
+        assert_eq!(active.bindings()["example.review.show"], "⇧⌘J");
+        for id in ["example.review.show", "gone.plugin.show", "old.plugin.show"] {
+            assert_eq!(assignment.bindings[id], "");
+        }
+        assert_eq!(
+            assignment.bindings["another.plugin.show"],
+            "<Shift><Control>y"
+        );
+        let mut reenabled = registry(Platform::Linux, &[]);
+        reenabled.set_bindings(assignment.bindings);
+        assert_eq!(
+            reenabled.custom_command_for(&pressed),
             Some("builtin.new-shell")
         );
     }

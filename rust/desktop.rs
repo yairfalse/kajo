@@ -2224,7 +2224,27 @@ mod linux {
                             Some(chord) => Choice::Set { chord },
                             None => Choice::Default,
                         };
-                        let assignment = registry.borrow().assign(&command.id, &choice);
+                        let loaded = gio::spawn_blocking(|| -> kajo::Result<_> {
+                            let directory = Locations::resolve()?.data;
+                            let bindings = plugin::load_bindings(&directory)?;
+                            Ok((directory, bindings))
+                        })
+                        .await
+                        .unwrap_or_else(|_| Err(kajo::Error::new("Could not load shortcuts.")));
+                        let (directory, previous) = match loaded {
+                            Ok(loaded) => loaded,
+                            Err(error) => {
+                                status
+                                    .set_text(&format!("Shortcuts: {}", safe(&error.to_string())));
+                                deck.focus();
+                                return;
+                            }
+                        };
+                        let assignment = {
+                            let mut draft = registry.borrow().clone();
+                            draft.set_bindings(previous.clone());
+                            draft.assign(&command.id, &choice)
+                        };
                         let assignment = match assignment {
                             Ok(assignment) => assignment,
                             Err(error) => {
@@ -2238,7 +2258,10 @@ mod linux {
                                 .transient_for(&parent)
                                 .modal(true)
                                 .text("Replace shortcut?")
-                                .secondary_text(format!("This shortcut belongs to {name}."))
+                                .secondary_text(format!(
+                                    "This shortcut will move from {name} to {}.",
+                                    command.title
+                                ))
                                 .build();
                             dialog.add_button("Cancel", gtk::ResponseType::Cancel);
                             dialog.add_button("Replace", gtk::ResponseType::Accept);
@@ -2251,7 +2274,7 @@ mod linux {
                         }
                         let saved = assignment.bindings.clone();
                         match gio::spawn_blocking(move || {
-                            plugin::save_bindings(&Locations::resolve()?.data, &saved)
+                            plugin::replace_bindings(&directory, &previous, &saved)
                         })
                         .await
                         {

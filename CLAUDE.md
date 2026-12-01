@@ -61,7 +61,8 @@ shared decisions in the core.
   plugin rows from manifests, palette ranking, and binding resolution
   (`Registry`). The registry writes chords in a canonical form such as
   `primary+shift+n`, where primary is Command on macOS and Control on
-  Linux. It can read the spellings the desktops currently save.
+  Linux. It reads legacy spellings, keeps the local owner when two legacy
+  bindings collide, and includes disabled providers in replacement prompts.
 - **`plugin.rs`** — manifests, `plugins.json`, invoking a provider process
   (stdin request → stdout reply, limits, cancel tickets), `shortcuts.json`.
 - **`context.rs`** (Return records), **`navigation.rs`** (workspaces),

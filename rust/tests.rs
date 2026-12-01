@@ -1386,12 +1386,21 @@ fn bridge_answers_palette_rows_shortcuts_and_assignments_from_the_registry() {
         "action": "resolve", "available": available, "manifests": [],
         "bindings": {"builtin.find-in-terminal": "primary+shift+f"},
     }));
-    assert_eq!(resolved["custom"][find_label], "builtin.find-in-terminal");
-    assert_eq!(resolved["defaults"]["builtin.find-in-terminal"], json!([]));
     assert_eq!(
-        resolved["defaults"]["builtin.next-attention"][0]["key_equivalent"],
+        resolved["keys"]["builtin.find-in-terminal"][0]["label"],
+        find_label
+    );
+    assert_eq!(
+        resolved["keys"]["builtin.find-in-terminal"][0]["stored"],
+        "primary+shift+f"
+    );
+    assert_eq!(
+        resolved["keys"]["builtin.next-attention"][0]["mac"]["key_equivalent"],
         "n"
     );
+    assert!(resolved["hint"]
+        .as_str()
+        .is_some_and(|hint| !hint.is_empty()));
     let ranked = call(json!({
         "action": "rank", "query": "find",
         "rows": [
@@ -1450,6 +1459,60 @@ fn bridge_answers_palette_rows_shortcuts_and_assignments_from_the_registry() {
         dispatch,
     );
     assert_eq!(reply["error"], reserved_error, "{reply}");
+}
+
+#[test]
+fn bridge_edits_builtin_bindings_with_a_broken_plugin_file() {
+    use crate::bridge::{dispatch, respond};
+    use serde_json::json;
+
+    let fixture = Fixture::new();
+    let _guard = DataDir::set(&fixture.0);
+    let config = fixture.0.join("plugins.json");
+    fs::write(&config, b"{").unwrap();
+    let call = |request: serde_json::Value| respond(request.to_string().as_bytes(), dispatch);
+    let bindings = json!({"builtin.find-in-terminal": "primary+shift+j"});
+    let binding_file = fixture.0.join("shortcuts.json");
+    fs::write(&binding_file, bindings.to_string()).unwrap();
+
+    let reply = call(json!({"operation": "commands", "commands": {
+        "action": "assign", "available": ["builtin.new-shell", "builtin.find-in-terminal"],
+        "loaded": {"manifests": [], "bindings": bindings},
+        "id": "builtin.new-shell", "choice": {"choice": "clear"}
+    }}));
+    let proposed = json!({"builtin.find-in-terminal": "primary+shift+j", "builtin.new-shell": ""});
+    assert_eq!(reply["value"]["bindings"], proposed, "{reply}");
+    let saved = call(json!({
+        "operation": "save_bindings", "bindings": proposed, "previous_bindings": bindings
+    }));
+    assert_eq!(saved["value"], true, "{saved}");
+    assert_eq!(fs::read(&config).unwrap(), b"{");
+    assert_eq!(
+        call(json!({"operation": "load_bindings"}))["value"],
+        proposed
+    );
+
+    let changed = call(json!({
+        "operation": "save_bindings", "bindings": bindings, "previous_bindings": bindings
+    }));
+    assert!(
+        changed["error"]
+            .as_str()
+            .unwrap()
+            .contains("changed on disk"),
+        "{changed}"
+    );
+    assert_eq!(
+        call(json!({"operation": "load_bindings"}))["value"],
+        proposed
+    );
+
+    fs::write(&binding_file, b"{").unwrap();
+    let corrupt = call(json!({
+        "operation": "save_bindings", "bindings": bindings, "previous_bindings": proposed
+    }));
+    assert!(corrupt["error"].is_string(), "{corrupt}");
+    assert_eq!(fs::read(&binding_file).unwrap(), b"{");
 }
 
 #[test]

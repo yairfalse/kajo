@@ -315,6 +315,7 @@ pub(crate) enum Call {
     LoadBindings {},
     SaveBindings {
         bindings: crate::plugin::Bindings,
+        previous_bindings: Option<crate::plugin::Bindings>,
     },
 }
 
@@ -434,7 +435,15 @@ pub(crate) enum CommandsCall {
         available: Vec<String>,
         id: String,
         choice: commands::Choice,
+        loaded: Option<CommandInputs>,
     },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CommandInputs {
+    manifests: Vec<crate::plugin::Manifest>,
+    bindings: crate::plugin::Bindings,
 }
 
 fn registry(available: &[String]) -> Result<Registry> {
@@ -447,6 +456,21 @@ fn registry(available: &[String]) -> Result<Registry> {
     ))
 }
 
+fn command_keys(registry: &Registry, platform: Platform, id: &str) -> Vec<Value> {
+    registry
+        .shortcuts(id)
+        .iter()
+        .map(|chord| {
+            json!({
+                "stored": chord.to_string(),
+                "label": chord.label(platform),
+                "gtk": chord.gtk_accelerator(),
+                "mac": chord.mac_key(),
+            })
+        })
+        .collect()
+}
+
 fn consult(call: CommandsCall) -> Result<Value> {
     let platform = Platform::current();
     Ok(match call {
@@ -457,22 +481,15 @@ fn consult(call: CommandsCall) -> Result<Value> {
         } => {
             let ids = available.iter().map(String::as_str).collect::<Vec<_>>();
             let registry = Registry::new(platform, &ids, &manifests, bindings);
-            let defaults = available
+            let entries = registry.entries(false);
+            let keys = entries
                 .iter()
-                .map(|id| {
-                    let keys = registry
-                        .active_defaults(id)
-                        .iter()
-                        .filter_map(Chord::mac_key)
-                        .collect::<Vec<_>>();
-                    (id, keys)
+                .filter_map(|entry| {
+                    let keys = command_keys(&registry, platform, &entry.id);
+                    (!keys.is_empty()).then_some((&entry.id, keys))
                 })
                 .collect::<HashMap<_, _>>();
-            let custom = registry
-                .custom_shortcuts()
-                .map(|(chord, id)| (chord.label(platform), id))
-                .collect::<HashMap<_, _>>();
-            json!({ "rows": registry.entries(false), "defaults": defaults, "custom": custom })
+            json!({ "entries": entries, "keys": keys, "hint": registry.recording_hint() })
         }
         CommandsCall::Rank { rows, query } => json!(commands::matching(&rows, &query)
             .into_iter()
@@ -490,21 +507,7 @@ fn consult(call: CommandsCall) -> Result<Value> {
             let registry = registry(&available)?;
             json!(available
                 .iter()
-                .map(|id| {
-                    let chords: Vec<Value> = registry
-                        .shortcuts(id)
-                        .iter()
-                        .map(|chord| {
-                            json!({
-                                "stored": chord.to_string(),
-                                "label": chord.label(platform),
-                                "gtk": chord.gtk_accelerator(),
-                                "mac": chord.mac_key(),
-                            })
-                        })
-                        .collect();
-                    (id.clone(), chords)
-                })
+                .map(|id| (id, command_keys(&registry, platform, id)))
                 .collect::<HashMap<_, _>>())
         }
         CommandsCall::CommandFor { available, chord } => match Chord::parse(&chord) {
@@ -515,7 +518,17 @@ fn consult(call: CommandsCall) -> Result<Value> {
             available,
             id,
             choice,
-        } => json!(registry(&available)?.assign(&id, &choice)?),
+            loaded,
+        } => {
+            let registry = match loaded {
+                Some(loaded) => {
+                    let ids = available.iter().map(String::as_str).collect::<Vec<_>>();
+                    Registry::new(platform, &ids, &loaded.manifests, loaded.bindings)
+                }
+                None => registry(&available)?,
+            };
+            json!(registry.assign(&id, &choice)?)
+        }
     })
 }
 
@@ -830,8 +843,17 @@ pub(crate) fn dispatch(call: Call) -> Result<Value> {
         Call::LoadBindings {} => serde_json::to_value(crate::plugin::load_bindings(
             &crate::Locations::resolve()?.data,
         )?)?,
-        Call::SaveBindings { bindings } => {
-            crate::plugin::save_bindings(&crate::Locations::resolve()?.data, &bindings)?;
+        Call::SaveBindings {
+            bindings,
+            previous_bindings,
+        } => {
+            let directory = crate::Locations::resolve()?.data;
+            match previous_bindings {
+                Some(previous) => {
+                    crate::plugin::replace_bindings(&directory, &previous, &bindings)?
+                }
+                None => crate::plugin::save_bindings(&directory, &bindings)?,
+            }
             json!(true)
         }
     })

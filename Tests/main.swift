@@ -64,18 +64,18 @@ func verifyPluginBridge(in dir: URL, commit: String) throws {
     let restored = try Plugins.bindings()
     try require(restored["kajo.git.history"] == "⌘J", "The Git shortcut was not restored")
     let available = ["builtin.new-shell", "builtin.find-in-terminal"]
-    let commands = try CommandRegistry.resolve(available, manifests: providers, bindings: restored)
-    let shellKeys = commands.defaults["builtin.new-shell"] ?? []
+    let commands = try CommandRegistry.resolve(available: available, manifests: providers, bindings: restored)
+    let shellKeys = commands.keys["builtin.new-shell"]?.compactMap(\.mac) ?? []
     try require(shellKeys.map(\.key_equivalent) == ["t", "t"] && shellKeys.map(\.shift) == [false, true],
                 "The command bridge lost one of the New Shell key equivalents")
-    try require(commands.custom["⌘J"] == "kajo.git.history", "The registry lost a legacy macOS plugin binding")
+    try require(commands.keys["kajo.git.history"]?.first?.label == "⌘J", "The registry lost a legacy macOS plugin binding")
     let ranked = try CommandRegistry.rank([
-        .init(index: 0, title: "Next Match", detail: "Find the next match"),
-        .init(index: 1, title: "Find in Terminal", detail: "Search scrollback"),
+        ("Next Match", "Find the next match"),
+        ("Find in Terminal", "Search scrollback"),
     ], query: "find")
     try require(ranked == [1, 0], "The command bridge ranked a detail match before a title prefix")
-    let assignment = try CommandRegistry.assign(available, id: "builtin.new-shell",
-                                                choice: .init(choice: "set", chord: "⌘J"))
+    let assignment = try CommandRegistry.assign(available: available, manifests: providers, bindings: restored,
+                                                id: "builtin.new-shell", choice: .set("⌘J"))
     try require(assignment.bindings["builtin.new-shell"] == "primary+j" &&
                 assignment.bindings["kajo.git.history"] == "" && assignment.replaces != nil,
                 "The command bridge did not canonicalize and displace the recorded shortcut")
