@@ -94,8 +94,11 @@ change and needs the prose updated with it.
 ### Where duplication still lives
 
 Both desktops use `commands.rs` for palette rows, ranking, default
-shortcuts and binding assignments. GTK and AppKit handle input and
-invoke the corresponding native actions. Wiring the desktops into
+shortcuts, the palette key (`palette_chord`) and binding assignments.
+On Linux every command is a window action named by its registry ID with
+the registry's keys (`apply_registry` in `desktop.rs`), so GTK's own
+accelerators run them all. On macOS `Sources/Commands.swift` maps IDs to
+actions and `Sources/MainMenu.swift` only places them in the menu bar. Wiring the desktops into
 `deck.rs` for tab and pane decisions remains open. The plugin pane's
 page stack and lane geometry, the Return
 view model, workspace restore and picker filtering, and the repository

@@ -171,18 +171,32 @@ extension Workshop {
         else if response == .alertSecondButtonReturn { choice = .clear }
         else if response == .alertThirdButtonReturn { choice = .reset }
         else { return }
+        commitShortcut(id: id, title: command.title, choice) { other in
+            let replace = NSAlert()
+            replace.messageText = "Replace \(captured ?? "shortcut")?"
+            replace.informativeText = "This shortcut will move from \(other) to \(command.title)."
+            replace.addButton(withTitle: "Cancel")
+            replace.addButton(withTitle: "Replace")
+            return replace.runModal() == .alertSecondButtonReturn
+        }
+    }
+
+    /// Save the user's choice for a command as the core decides it, asking
+    /// `confirm` before a chord moves from another command. The file is read
+    /// first and saved only if it is unchanged, so an unreadable or newer
+    /// shortcuts file is never overwritten.
+    func commitShortcut(id: String, title: String, _ choice: CommandRegistry.Choice,
+                        confirm: (_ owner: String) -> Bool) {
+        let previous: [String: String]
+        do { previous = try Plugins.bindings() }
+        catch {
+            status = "Shortcuts: \(error.localizedDescription)"
+            return
+        }
         do {
-            let previous = try Plugins.bindings()
             let assignment = try CommandRegistry.assign(available: builtinIDs, manifests: pluginManifests,
                                                         bindings: previous, id: id, choice: choice)
-            if let other = assignment.replaces, let captured {
-                let replace = NSAlert()
-                replace.messageText = "Replace \(captured)?"
-                replace.informativeText = "This shortcut will move from \(other) to \(command.title)."
-                replace.addButton(withTitle: "Cancel")
-                replace.addButton(withTitle: "Replace")
-                guard replace.runModal() == .alertSecondButtonReturn else { return }
-            }
+            if let other = assignment.replaces, !confirm(other) { return }
             try Plugins.save(assignment.bindings, replacing: previous)
             shortcutBindings = assignment.bindings
             reloadCommands()

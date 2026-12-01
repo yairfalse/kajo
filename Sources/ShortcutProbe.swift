@@ -75,6 +75,28 @@ extension KajoApp {
             throw KajoError("A command that opens a dialog lost its ellipsis.")
         }
 
+        // A corrupt shortcuts file: every default keeps working, the status line
+        // names the file, and saving refuses rather than overwrite it.
+        guard let directory = ProcessInfo.processInfo.environment["KAJO_DATA_DIR"] else {
+            throw KajoError("The shortcut probe has no data directory.")
+        }
+        let file = URL(fileURLWithPath: directory).appendingPathComponent("shortcuts.json")
+        let corrupt = Data(#"{"builtin.new-shell": "#.utf8)
+        try corrupt.write(to: file)
+        model.status = ""
+        model.loadPlugins()
+        try await waitFor("the corrupt shortcuts file to be reported") { model.status.hasPrefix("Shortcuts: ") }
+        guard newShell.keyEquivalent == "t", newShell.keyEquivalentModifierMask == .command else {
+            throw KajoError("New Shell lost ⌘T because the shortcuts file is corrupt.")
+        }
+        model.status = ""
+        model.commitShortcut(id: "builtin.new-shell", title: "New Shell", .set("⇧⌘Y")) { _ in true }
+        guard model.status.hasPrefix("Shortcuts: "), try Data(contentsOf: file) == corrupt,
+              newShell.keyEquivalent == "t" else {
+            throw KajoError("Set Shortcut saved over an unreadable shortcuts file (status: \(model.status)).")
+        }
+        try FileManager.default.removeItem(at: file)
+
         // Rebind New Shell and give a plugin command a key; the menu and the monitor follow.
         try Plugins.add(id: "probe-echo", name: "Probe Echo", executable: "/bin/echo", arguments: ["shortcut ran"],
                         context: .none, confirm: false)
@@ -100,6 +122,6 @@ extension KajoApp {
         }
         guard model.terminals.tabs.count == tabs else { throw KajoError("⌘J also opened a shell.") }
         model.closePlugin()
-        print("PASS Kajo.app: menu titles and keys follow the registry; a rebound command frees its old key, and a key bound to a plugin runs it.")
+        print("PASS Kajo.app: menu titles and keys follow the registry; a corrupt shortcuts file keeps every default and is never overwritten; a rebound command frees its old key, and a key bound to a plugin runs it.")
     }
 }
