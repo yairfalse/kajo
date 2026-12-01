@@ -244,8 +244,10 @@ struct CommandRegistry: Decodable {
     let keys: [String: [Chord]]
     /// What to tell the user before recording a chord.
     let hint: String
+    /// The reserved chord that opens the palette; `nil` until the first resolve.
+    let palette: Chord?
 
-    static let empty = CommandRegistry(entries: [], keys: [:], hint: "")
+    static let empty = CommandRegistry(entries: [], keys: [:], hint: "", palette: nil)
 
     struct Inputs: Encodable {
         let manifests: [PluginManifest]

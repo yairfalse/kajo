@@ -107,6 +107,8 @@ extension Workshop {
     /// items for its other keys, and leave every other bound key to the
     /// window's key monitor.
     private func applyShortcuts() {
+        NSMenuItem.everyItem(in: NSApp.mainMenu).first { $0.identifier == .commandPalette }?
+            .show(registry.palette?.mac)
         var shown = Set<String>()
         for item in CommandMenuItem.all(in: NSApp.mainMenu) {
             if item.isAlias {
@@ -209,6 +211,20 @@ final class CommandMenuItem: NSMenuItem {
     @available(*, unavailable)
     required init(coder: NSCoder) { fatalError("Menu items are built in code.") }
 
+    static func all(in menu: NSMenu?) -> [CommandMenuItem] {
+        (menu?.items ?? []).flatMap { item -> [CommandMenuItem] in
+            if let submenu = item.submenu { return all(in: submenu) }
+            return (item as? CommandMenuItem).map { [$0] } ?? []
+        }
+    }
+}
+
+extension NSUserInterfaceItemIdentifier {
+    /// The menu item that opens the palette; its key comes from the registry.
+    static let commandPalette = NSUserInterfaceItemIdentifier("kajo.command-palette")
+}
+
+extension NSMenuItem {
     func show(_ key: CommandRegistry.Key?) {
         keyEquivalent = key?.key_equivalent ?? ""
         var modifiers: NSEvent.ModifierFlags = []
@@ -219,11 +235,9 @@ final class CommandMenuItem: NSMenuItem {
         keyEquivalentModifierMask = modifiers
     }
 
-    static func all(in menu: NSMenu?) -> [CommandMenuItem] {
-        (menu?.items ?? []).flatMap { item -> [CommandMenuItem] in
-            if let submenu = item.submenu { return all(in: submenu) }
-            return (item as? CommandMenuItem).map { [$0] } ?? []
-        }
+    /// Every item in `menu` and its submenus.
+    static func everyItem(in menu: NSMenu?) -> [NSMenuItem] {
+        (menu?.items ?? []).flatMap { item in [item] + everyItem(in: item.submenu) }
     }
 }
 

@@ -435,18 +435,20 @@ pub(crate) struct CommandInputs {
     bindings: crate::plugin::Bindings,
 }
 
+fn chord_key(chord: &commands::Chord, platform: Platform) -> Value {
+    json!({
+        "stored": chord.to_string(),
+        "label": chord.label(platform),
+        "gtk": chord.gtk_accelerator(),
+        "mac": chord.mac_key(),
+    })
+}
+
 fn command_keys(registry: &Registry, platform: Platform, id: &str) -> Vec<Value> {
     registry
         .shortcuts(id)
         .iter()
-        .map(|chord| {
-            json!({
-                "stored": chord.to_string(),
-                "label": chord.label(platform),
-                "gtk": chord.gtk_accelerator(),
-                "mac": chord.mac_key(),
-            })
-        })
+        .map(|chord| chord_key(chord, platform))
         .collect()
 }
 
@@ -468,7 +470,12 @@ fn consult(call: CommandsCall) -> Result<Value> {
                     (!keys.is_empty()).then_some((&entry.id, keys))
                 })
                 .collect::<HashMap<_, _>>();
-            json!({ "entries": entries, "keys": keys, "hint": registry.recording_hint() })
+            json!({
+                "entries": entries,
+                "keys": keys,
+                "palette": chord_key(&commands::palette_chord(platform), platform),
+                "hint": registry.recording_hint(),
+            })
         }
         CommandsCall::Rank { rows, query } => json!(commands::matching(&rows, &query)
             .into_iter()

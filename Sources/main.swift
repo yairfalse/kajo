@@ -913,8 +913,9 @@ struct KajoView: View {
 
     /// The first keys a new user needs, as they are bound now.
     private var introHints: [(key: String, label: String)] {
-        [("⌘K", "commands")] + [("new-shell", "new tab"), ("split-terminal", "split"),
-                                ("find-in-terminal", "find"), ("terminal-settings", "settings")]
+        [(model.registry.palette?.label, "commands")].compactMap { key, label in key.map { ($0, label) } }
+            + [("new-shell", "new tab"), ("split-terminal", "split"),
+               ("find-in-terminal", "find"), ("terminal-settings", "settings")]
             .compactMap { id, label in model.shortcutLabel("builtin." + id).map { ($0, label) } }
     }
 
@@ -1090,12 +1091,15 @@ struct KajoView: View {
                 Button { model.showCommands() } label: {
                     HStack(spacing: 6) {
                         Text("Commands")
-                        Text("⌘K").font(.system(size: 11, design: .monospaced))
-                            .padding(.horizontal, 4).padding(.vertical, 1)
-                            .overlay(Rectangle().stroke(Color(nsColor: InstrumentStyle.rule), lineWidth: 1))
+                        if let key = model.registry.palette?.label {
+                            Text(key).font(.system(size: 11, design: .monospaced))
+                                .padding(.horizontal, 4).padding(.vertical, 1)
+                                .overlay(Rectangle().stroke(Color(nsColor: InstrumentStyle.rule), lineWidth: 1))
+                        }
                     }.font(.system(size: 12)).foregroundStyle(Color(nsColor: InstrumentStyle.detail))
                         .frame(height: 36).contentShape(Rectangle())
-                }.buttonStyle(.plain).help("Open the command palette (⌘K)")
+                }.buttonStyle(.plain)
+                    .help(model.registry.palette.map { "Open the command palette (\($0.label))" } ?? "Open the command palette")
             }.padding(.leading, 12)
         }.frame(height: 36)
             .padding(.trailing, 14)

@@ -36,7 +36,7 @@ mod linux {
     use super::workspace_navigation::Navigator;
     use gtk::{gio, glib, prelude::*};
     use kajo::attention::{issue_attention_token, AttentionSignal};
-    use kajo::commands::{Choice, Chord, Platform, Registry};
+    use kajo::commands::{self, Choice, Chord, Platform, Registry};
     use kajo::context;
     use kajo::plugin::{self, Bindings, Manifest, PluginCommand};
     use kajo::preferences::Preferences;
@@ -49,6 +49,7 @@ mod linux {
     };
     use std::{
         cell::{Cell, RefCell},
+        collections::BTreeSet,
         io::{Read, Write},
         os::{
             fd::AsRawFd,
@@ -245,25 +246,66 @@ mod linux {
             && data.is_some_and(|data| std::fs::symlink_metadata(data.join(INTRO_MARKER)).is_err())
     }
 
+    /// Labels that show a command's current key, refreshed whenever the
+    /// registry changes. A hint whose command has no key is hidden.
+    #[derive(Clone, Default)]
+    pub(super) struct KeyHints(Rc<RefCell<Vec<Hint>>>);
+
+    /// A command ID and the label that shows its first key.
+    type Hint = (&'static str, glib::WeakRef<gtk::Label>);
+
+    impl KeyHints {
+        fn add(&self, id: &'static str, label: &gtk::Label) {
+            self.0.borrow_mut().push((id, label.downgrade()));
+        }
+
+        pub(super) fn show(&self, registry: &Registry) {
+            for (id, label) in self.0.borrow().iter() {
+                let Some(label) = label.upgrade() else {
+                    continue;
+                };
+                let key = registry
+                    .shortcuts(id)
+                    .first()
+                    .map(|chord| chord.label(Platform::Linux));
+                if let Some(pair) = label.parent() {
+                    pair.set_visible(key.is_some());
+                }
+                label.set_text(key.as_deref().unwrap_or_default());
+            }
+        }
+    }
+
+    /// The palette's reserved key as the desktop shows it.
+    fn palette_label() -> String {
+        commands::palette_chord(Platform::Linux).label(Platform::Linux)
+    }
+
     /// A line of keyboard hints under the shell. A status message takes its
-    /// place while one is shown; "Got it" hides it for good.
+    /// place while one is shown; "Got it" hides it for good. The keys come
+    /// from the registry through `hints`.
     pub(super) fn intro_line(
         data: &Path,
         wanted: bool,
         status: &gtk::Label,
+        hints: &KeyHints,
         focus: impl Fn() + 'static,
     ) -> gtk::Box {
         let line = gtk::Box::new(gtk::Orientation::Horizontal, 14);
         line.add_css_class("kajo-intro");
         line.update_property(&[gtk::accessible::Property::Label("Keyboard hints")]);
-        for (keys, label) in [
-            ("Ctrl+Shift+K", "commands"),
-            ("Ctrl+Shift+T", "new tab"),
-            ("Ctrl+Shift+D", "split"),
-            ("Ctrl+Shift+F", "find"),
+        for (id, label) in [
+            (None, "commands"),
+            (Some("builtin.new-shell"), "new tab"),
+            (Some("builtin.split-terminal"), "split"),
+            (Some("builtin.find-in-terminal"), "find"),
         ] {
             let pair = gtk::Box::new(gtk::Orientation::Horizontal, 5);
-            let key = gtk::Label::new(Some(keys));
+            let key = gtk::Label::new(None);
+            match id {
+                None => key.set_text(&palette_label()),
+                Some(id) => hints.add(id, &key),
+            }
             key.add_css_class("kajo-key");
             pair.append(&key);
             pair.append(&gtk::Label::new(Some(label)));
@@ -661,6 +703,7 @@ mod linux {
                 Preferences::default()
             });
         let look = style_window(&window, &preferences);
+        let hints = KeyHints::default();
         let (
             deck,
             panel,
@@ -751,14 +794,17 @@ mod linux {
             let commands_button = gtk::Button::new();
             let commands = gtk::Box::new(gtk::Orientation::Horizontal, 6);
             commands.append(&gtk::Label::new(Some("Commands")));
-            let keycap = gtk::Label::new(Some("Ctrl+Shift+K"));
+            let keycap = gtk::Label::new(Some(&palette_label()));
             keycap.add_css_class("kajo-keycap");
             keycap.set_valign(gtk::Align::Center);
             commands.append(&keycap);
             commands_button.set_child(Some(&commands));
             commands_button.add_css_class("kajo-action");
             commands_button.set_focus_on_click(false);
-            commands_button.set_tooltip_text(Some("Open the command palette (Ctrl+Shift+K)"));
+            commands_button.set_tooltip_text(Some(&format!(
+                "Open the command palette ({})",
+                palette_label()
+            )));
             commands_button.update_property(&[gtk::accessible::Property::Label("Commands")]);
             header.pack_end(&commands_button);
             window.set_titlebar(Some(&header));
@@ -767,6 +813,7 @@ mod linux {
                 &data,
                 intro_wanted(Some(&data), isolated),
                 &status,
+                &hints,
                 {
                     let deck = deck.clone();
                     move || deck.focus()
@@ -1749,7 +1796,10 @@ mod linux {
             action.connect_activate(move |_, _| button.emit_clicked());
             window.add_action(&action);
         }
-        app.set_accels_for_action("win.commands", &["<Control><Shift>k"]);
+        app.set_accels_for_action(
+            "win.commands",
+            &[&commands::palette_chord(Platform::Linux).gtk_accelerator()],
+        );
         for (name, forward) in [("next-pane", true), ("previous-pane", false)] {
             let deck = deck.clone();
             let action = gio::SimpleAction::new(name, None);
@@ -1834,6 +1884,7 @@ mod linux {
             palette: palette.clone(),
             data: data.clone(),
             history: Rc::default(),
+            hints: hints.clone(),
         };
         wire_plugins(&window, &controls, &host, entries);
         window.connect_close_request({
@@ -1958,29 +2009,6 @@ mod linux {
         }
     }
 
-    const NATIVE_SHORTCUTS: &[(&str, &str)] = &[
-        ("builtin.agent-sessions", "win.agent-sessions"),
-        ("builtin.find-in-terminal", "win.find-terminal"),
-        ("builtin.next-match", "win.next-match"),
-        ("builtin.previous-match", "win.previous-match"),
-        ("builtin.increase-text-size", "win.increase-text"),
-        ("builtin.decrease-text-size", "win.decrease-text"),
-        ("builtin.reset-text-size", "win.reset-text"),
-        ("builtin.open-file", "win.open-file"),
-        ("builtin.new-shell", "win.open-terminal"),
-        ("builtin.inspect-commit", "win.inspect-here"),
-        ("builtin.start-agent", "win.start-agent"),
-        ("builtin.review-changes", "win.review-changes"),
-        ("builtin.next-attention", "win.next-attention"),
-        ("builtin.next-tab", "win.next-pane"),
-        ("builtin.previous-tab", "win.previous-pane"),
-        ("builtin.split-terminal", "win.split-terminal"),
-        ("builtin.focus-other-pane", "win.focus-other-pane"),
-        ("builtin.close-pane", "win.close-pane"),
-        ("builtin.widen-pane", "win.widen-pane"),
-        ("builtin.narrow-pane", "win.narrow-pane"),
-    ];
-
     fn command_registry(
         entries: &[palette::Entry],
         manifests: &[Manifest],
@@ -2048,33 +2076,16 @@ mod linux {
             &[],
             Bindings::new(),
         )));
-        apply_shortcuts(app, &registry.borrow());
         let entries = Rc::new(RefCell::new(builtins));
-        let keys = gtk::EventControllerKey::new();
-        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
-        keys.connect_key_pressed({
-            let (entries, registry) = (entries.clone(), registry.clone());
-            move |_, key, _, mods| {
-                let Some(chord) = palette::chord(key, mods).and_then(|chord| Chord::parse(&chord))
-                else {
-                    return glib::Propagation::Proceed;
-                };
-                let action = registry.borrow().custom_command_for(&chord).and_then(|id| {
-                    entries
-                        .borrow()
-                        .iter()
-                        .find(|entry| entry.id == id)
-                        .map(|entry| entry.action.clone())
-                });
-                if let Some(action) = action {
-                    action();
-                    glib::Propagation::Stop
-                } else {
-                    glib::Propagation::Proceed
-                }
-            }
-        });
-        window.add_controller(keys);
+        let installed = Rc::new(RefCell::new(BTreeSet::new()));
+        apply_registry(
+            app,
+            window,
+            &registry.borrow(),
+            &entries,
+            &installed,
+            &host.hints,
+        );
         let refresh = {
             let (plugins_button, graph_button) = (controls[1].clone(), controls[2].clone());
             let (app, window, status, host) = (
@@ -2083,12 +2094,14 @@ mod linux {
                 status.clone(),
                 host.clone(),
             );
-            let (entries, registry) = (entries.clone(), registry.clone());
+            let (entries, registry, installed) =
+                (entries.clone(), registry.clone(), installed.clone());
             move |after: Box<dyn FnOnce()>| {
                 let (app, window, status, host) =
                     (app.clone(), window.clone(), status.clone(), host.clone());
                 let (plugins_button, graph_button) = (plugins_button.clone(), graph_button.clone());
-                let (entries, registry) = (entries.clone(), registry.clone());
+                let (entries, registry, installed) =
+                    (entries.clone(), registry.clone(), installed.clone());
                 glib::spawn_future_local(async move {
                     let result = gio::spawn_blocking(|| {
                         (
@@ -2098,7 +2111,7 @@ mod linux {
                         )
                     })
                     .await;
-                    let (Some(app), Some(_)) = (app.upgrade(), window.upgrade()) else {
+                    let (Some(app), Some(window)) = (app.upgrade(), window.upgrade()) else {
                         return;
                     };
                     let Ok((providers, saved)) = result else {
@@ -2179,7 +2192,7 @@ mod linux {
                         }
                     };
                     let next = command_registry(&entries.borrow(), &manifests, bindings);
-                    apply_shortcuts(&app, &next);
+                    apply_registry(&app, &window, &next, &entries, &installed, &host.hints);
                     registry.replace(next);
                     after();
                 });
@@ -2211,12 +2224,19 @@ mod linux {
                 deck.clone(),
                 status.clone(),
             );
-            let registry = registry.clone();
+            let (registry, entries, installed, hints) = (
+                registry.clone(),
+                entries.clone(),
+                installed.clone(),
+                host.hints.clone(),
+            );
             move |command: palette::Entry| {
                 let (Some(app), Some(parent)) = (app.upgrade(), window.upgrade()) else {
                     return;
                 };
                 let (registry, deck, status) = (registry.clone(), deck.clone(), status.clone());
+                let (entries, installed, hints) =
+                    (entries.clone(), installed.clone(), hints.clone());
                 glib::spawn_future_local(async move {
                     if let Some(choice) = palette::record(&parent, &command.title).await {
                         let choice = match choice {
@@ -2281,7 +2301,9 @@ mod linux {
                             Ok(Ok(())) => {
                                 let mut registry = registry.borrow_mut();
                                 registry.set_bindings(assignment.bindings);
-                                apply_shortcuts(&app, &registry);
+                                apply_registry(
+                                    &app, &parent, &registry, &entries, &installed, &hints,
+                                );
                             }
                             Ok(Err(error)) => status.set_text(&safe(&error.to_string())),
                             Err(_) => status.set_text("Could not save shortcuts."),
@@ -2388,15 +2410,59 @@ mod linux {
         });
     }
 
-    pub(super) fn apply_shortcuts(app: &gtk::Application, registry: &Registry) {
-        for (id, action) in NATIVE_SHORTCUTS {
-            let keys = registry
-                .active_defaults(id)
+    /// Give every command the registry lists a window action named by its
+    /// ID (`win.builtin.new-shell`, `win.kajo.git.history`) with the keys the
+    /// registry assigns, drop the actions of commands that are gone, and
+    /// refresh the key hints. GTK's own accelerators then run every command,
+    /// plugin commands included, so there is one path from a key to a command.
+    pub(super) fn apply_registry(
+        app: &gtk::Application,
+        actions: &impl IsA<gio::ActionMap>,
+        registry: &Registry,
+        entries: &Rc<RefCell<Vec<palette::Entry>>>,
+        installed: &RefCell<BTreeSet<String>>,
+        hints: &KeyHints,
+    ) {
+        let ids: BTreeSet<String> = registry
+            .entries(false)
+            .into_iter()
+            .map(|row| row.id)
+            .collect();
+        let mut installed = installed.borrow_mut();
+        for gone in installed.difference(&ids) {
+            app.set_accels_for_action(&format!("win.{gone}"), &[]);
+            actions.remove_action(gone);
+        }
+        for id in &ids {
+            if !installed.contains(id) {
+                let action = gio::SimpleAction::new(id, None);
+                let (entries, id) = (Rc::downgrade(entries), id.clone());
+                action.connect_activate(move |_, _| {
+                    let run = entries.upgrade().and_then(|entries| {
+                        entries
+                            .borrow()
+                            .iter()
+                            .find(|entry| entry.id == id)
+                            .map(|entry| entry.action.clone())
+                    });
+                    if let Some(run) = run {
+                        run();
+                    }
+                });
+                actions.add_action(&action);
+            }
+            let keys: Vec<String> = registry
+                .shortcuts(id)
                 .iter()
                 .map(Chord::gtk_accelerator)
-                .collect::<Vec<_>>();
-            app.set_accels_for_action(action, &keys.iter().map(String::as_str).collect::<Vec<_>>());
+                .collect();
+            app.set_accels_for_action(
+                &format!("win.{id}"),
+                &keys.iter().map(String::as_str).collect::<Vec<_>>(),
+            );
         }
+        *installed = ids;
+        hints.show(registry);
     }
 
     /// What a plugin command needs from the main window.
@@ -2412,6 +2478,8 @@ mod linux {
         data: PathBuf,
         /// The bundled Git plugin's history command, once providers load.
         history: Rc<RefCell<Option<(Manifest, PluginCommand)>>>,
+        /// Key labels that follow the registry.
+        hints: KeyHints,
     }
 
     fn open_plugin(host: &PluginHost, provider: Manifest, command: PluginCommand) {
@@ -2842,13 +2910,17 @@ mod linux {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::{
-        linux::{apply_shortcuts, intro_line, intro_wanted, repository_chooser, INTRO_MARKER},
-        palette::Palette,
+        linux::{
+            apply_registry, intro_line, intro_wanted, repository_chooser, KeyHints, INTRO_MARKER,
+        },
+        palette::{self, Palette},
     };
-    use gtk::{glib, prelude::*};
+    use gtk::{gio, glib, prelude::*};
     use kajo::commands::{Chord, Platform, Registry};
+    use kajo::plugin::{Bindings, Manifest, PluginCommand};
     use std::{
         cell::{Cell, RefCell},
+        collections::BTreeSet,
         fs,
         os::unix::fs::DirBuilderExt,
         path::Path,
@@ -2858,27 +2930,96 @@ mod tests {
     };
 
     #[test]
-    fn gtk_applies_defaults_and_releases_a_claimed_tab_accelerator() {
+    fn every_command_runs_from_its_registry_keys_and_a_rebind_frees_the_old_one() {
+        use kajo::plugin::{Context, OutputFormat};
         gtk::test_synced(|| {
             let app = gtk::Application::builder().build();
+            let actions = gio::SimpleActionGroup::new();
+            let ran = Rc::new(Cell::new(0));
+            let entries = Rc::new(RefCell::new(vec![
+                palette::Entry::new("New Shell", "", || {}),
+                palette::Entry::new("Next Tab", "", || {}),
+                palette::Entry::new("Show Review", "", {
+                    let ran = ran.clone();
+                    move || ran.set(ran.get() + 1)
+                })
+                .plugin("example.review", "show"),
+            ]));
+            let review = Manifest {
+                version: 1,
+                id: "example.review".into(),
+                label: "Example".into(),
+                executable: "/bin/cat".into(),
+                arguments: vec![],
+                output: OutputFormat::Json,
+                commands: vec![PluginCommand {
+                    id: "show".into(),
+                    label: "Show Review".into(),
+                    context: Context::None,
+                    hidden: false,
+                    confirm: false,
+                }],
+            };
+            let available = ["builtin.new-shell", "builtin.next-tab"];
+            let installed = RefCell::new(BTreeSet::new());
+            let hints = KeyHints::default();
+            let keys = |id: &str| -> Vec<Chord> {
+                app.accels_for_action(&format!("win.{id}"))
+                    .iter()
+                    .map(|accel| Chord::parse(accel).unwrap())
+                    .collect()
+            };
+            let chord = |text: &str| Chord::parse(text).unwrap();
+
             let mut registry = Registry::new(
                 Platform::Linux,
-                &["builtin.new-shell", "builtin.next-tab"],
-                &[],
-                kajo::plugin::Bindings::new(),
+                &available,
+                std::slice::from_ref(&review),
+                Bindings::new(),
             );
-            apply_shortcuts(&app, &registry);
-            assert_eq!(app.accels_for_action("win.open-terminal").len(), 1);
-            assert_eq!(app.accels_for_action("win.next-pane").len(), 1);
+            apply_registry(&app, &actions, &registry, &entries, &installed, &hints);
+            assert_eq!(keys("builtin.new-shell"), [chord("primary+shift+t")]);
+            assert_eq!(keys("builtin.next-tab"), [chord("primary+shift+page_down")]);
+            assert!(keys("example.review.show").is_empty());
+            assert!(actions.has_action("example.review.show"));
 
-            registry.set_bindings([("builtin.next-tab".into(), "primary+shift+x".into())].into());
-            apply_shortcuts(&app, &registry);
-            assert!(app.accels_for_action("win.next-pane").is_empty());
-            assert_eq!(
-                registry.custom_command_for(&Chord::parse("<Shift><Control>x").unwrap()),
-                Some("builtin.next-tab")
+            registry.set_bindings(
+                [
+                    ("builtin.new-shell".to_owned(), "primary+shift+y".to_owned()),
+                    (
+                        "example.review.show".to_owned(),
+                        "primary+shift+t".to_owned(),
+                    ),
+                ]
+                .into(),
             );
-            assert_eq!(app.accels_for_action("win.open-terminal").len(), 1);
+            apply_registry(&app, &actions, &registry, &entries, &installed, &hints);
+            assert_eq!(keys("builtin.new-shell"), [chord("primary+shift+y")]);
+            assert_eq!(
+                keys("example.review.show"),
+                [chord("primary+shift+t")],
+                "a plugin command takes the key New Shell gave up"
+            );
+            actions.activate_action("example.review.show", None);
+            assert_eq!(ran.get(), 1, "the plugin action runs its command");
+
+            let without_plugin = Registry::new(
+                Platform::Linux,
+                &available,
+                &[],
+                registry.bindings().clone(),
+            );
+            apply_registry(
+                &app,
+                &actions,
+                &without_plugin,
+                &entries,
+                &installed,
+                &hints,
+            );
+            assert!(!actions.has_action("example.review.show"));
+            assert!(keys("example.review.show").is_empty());
+            assert_eq!(keys("builtin.new-shell"), [chord("primary+shift+y")]);
         });
     }
 
@@ -2924,33 +3065,59 @@ mod tests {
 
             let status = gtk::Label::new(None);
             let focused = Rc::new(Cell::new(false));
-            let line = intro_line(&data, true, &status, {
+            let hints = KeyHints::default();
+            let line = intro_line(&data, true, &status, &hints, {
                 let focused = focused.clone();
                 move || focused.set(true)
             });
-            let mut texts = Vec::new();
-            let mut button = None;
-            let mut child = line.first_child();
-            while let Some(widget) = child {
-                if let Some(found) = widget.downcast_ref::<gtk::Button>() {
-                    button = Some(found.clone());
-                } else if let Some(label) = widget.downcast_ref::<gtk::Label>() {
-                    texts.push(label.text().to_string());
-                } else {
-                    let mut part = widget.first_child();
-                    let mut pair = Vec::new();
-                    while let Some(label) = part.and_downcast::<gtk::Label>() {
-                        pair.push(label.text().to_string());
-                        part = label.next_sibling();
+            let shown = |line: &gtk::Box| {
+                let mut texts = Vec::new();
+                let mut button = None;
+                let mut child = line.first_child();
+                while let Some(widget) = child {
+                    if let Some(found) = widget.downcast_ref::<gtk::Button>() {
+                        button = Some(found.clone());
+                    } else if let Some(label) = widget.downcast_ref::<gtk::Label>() {
+                        texts.push(label.text().to_string());
+                    } else if widget.is_visible() {
+                        let mut part = widget.first_child();
+                        let mut pair = Vec::new();
+                        while let Some(label) = part.and_downcast::<gtk::Label>() {
+                            pair.push(label.text().to_string());
+                            part = label.next_sibling();
+                        }
+                        texts.push(pair.join(" "));
                     }
-                    texts.push(pair.join(" "));
+                    child = widget.next_sibling();
                 }
-                child = widget.next_sibling();
-            }
+                (texts.join(" · "), button)
+            };
+            let ids = [
+                "builtin.new-shell",
+                "builtin.split-terminal",
+                "builtin.find-in-terminal",
+            ];
+            let mut registry = Registry::new(Platform::Linux, &ids, &[], Bindings::new());
+            hints.show(&registry);
+            let (texts, button) = shown(&line);
             assert_eq!(
-                texts.join(" · "),
+                texts,
                 "Ctrl+Shift+K commands · Ctrl+Shift+T new tab · Ctrl+Shift+D split · \
                  Ctrl+Shift+F find · settings in the palette"
+            );
+            registry.set_bindings(
+                [
+                    ("builtin.new-shell".to_owned(), "primary+shift+y".to_owned()),
+                    ("builtin.find-in-terminal".to_owned(), String::new()),
+                ]
+                .into(),
+            );
+            hints.show(&registry);
+            assert_eq!(
+                shown(&line).0,
+                "Ctrl+Shift+K commands · Ctrl+Shift+Y new tab · Ctrl+Shift+D split · \
+                 settings in the palette",
+                "hints follow a rebound key and hide a cleared one"
             );
             assert!(line.is_visible());
             status.set_text("Working…");

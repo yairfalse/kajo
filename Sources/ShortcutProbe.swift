@@ -60,6 +60,10 @@ extension KajoApp {
               newShell.keyEquivalent == "t", newShell.keyEquivalentModifierMask == .command else {
             throw KajoError("New Shell did not take its title and ⌘T from the registry.")
         }
+        guard let palette = NSMenuItem.everyItem(in: NSApp.mainMenu).first(where: { $0.identifier == .commandPalette }),
+              palette.keyEquivalent == "k", palette.keyEquivalentModifierMask == .command else {
+            throw KajoError("Commands did not take ⌘K from the registry.")
+        }
         guard items("builtin.new-shell").map(\.keyEquivalentModifierMask) == [.command, [.command, .shift]] else {
             throw KajoError("New Shell lost ⇧⌘T as its hidden second key.")
         }

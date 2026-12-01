@@ -1411,6 +1411,7 @@ fn bridge_resolves_ranks_and_assigns_from_what_the_desktop_loaded() {
     assert!(resolved["hint"]
         .as_str()
         .is_some_and(|hint| !hint.is_empty()));
+    assert_eq!(resolved["palette"]["stored"], commands_chord);
     let ranked = call(json!({
         "action": "rank", "query": "find",
         "rows": [

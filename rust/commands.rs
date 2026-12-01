@@ -381,10 +381,19 @@ builtins! {
 }
 
 /// Chords the platform keeps for itself. They cannot be given to a command.
+/// The chord that opens the command palette. It is reserved, so no binding
+/// can take it, and each desktop shows and binds it from here.
+pub fn palette_chord(platform: Platform) -> Chord {
+    Chord::parse(match platform {
+        Platform::Mac => "primary+k",
+        Platform::Linux => "primary+shift+k",
+    })
+    .expect("the palette chord parses")
+}
+
 pub fn reserved(platform: Platform) -> Vec<(Chord, &'static str)> {
     let names: &[(&str, &str)] = match platform {
         Platform::Mac => &[
-            ("primary+k", "Commands"),
             ("primary+q", "Quit Kajo"),
             ("primary+c", "Copy"),
             ("primary+v", "Paste"),
@@ -399,15 +408,14 @@ pub fn reserved(platform: Platform) -> Vec<(Chord, &'static str)> {
             ("primary+8", "Tab 8"),
             ("primary+9", "Last Tab"),
         ],
-        Platform::Linux => &[
-            ("primary+shift+k", "Commands"),
-            ("primary+shift+c", "Copy"),
-            ("primary+shift+v", "Paste"),
-        ],
+        Platform::Linux => &[("primary+shift+c", "Copy"), ("primary+shift+v", "Paste")],
     };
-    names
-        .iter()
-        .map(|(chord, title)| (Chord::parse(chord).expect("reserved chords parse"), *title))
+    std::iter::once((palette_chord(platform), "Commands"))
+        .chain(
+            names.iter().map(|(chord, title)| {
+                (Chord::parse(chord).expect("reserved chords parse"), *title)
+            }),
+        )
         .collect()
 }
 
