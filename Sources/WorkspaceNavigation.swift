@@ -12,6 +12,7 @@ enum WorkspaceNavigationIO {
 }
 
 struct WorkspaceNavigator: View {
+    @Environment(\.kajoChrome) private var chrome
     private final class NavigatorState: ObservableObject {
         @Published var entries: [NavigationEntry] = []
         @Published var query = ""
@@ -52,6 +53,7 @@ struct WorkspaceNavigator: View {
     private var rule: some View { Rectangle().fill(Color(nsColor: InstrumentStyle.rule)).frame(height: 1) }
 
     var body: some View {
+        let _ = chrome // redraw on theme change
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 10) {
                 Rectangle().fill(Color(nsColor: InstrumentStyle.focus)).frame(width: 8, height: 18)

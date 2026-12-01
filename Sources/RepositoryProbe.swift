@@ -4,6 +4,9 @@ import AppKit
 /// chooser, the palette overlay and a theme change, in disposable fixtures.
 /// With KAJO_PROBE_SNAPSHOTS=1 it pauses at each view and prints `SNAPSHOT <name>`
 /// so a screenshot can be taken from outside; it never captures the screen itself.
+/// Snapshot runs also stage a presentable scene (a larger window, named tabs and a
+/// colour `git log`), and KAJO_PROBE_REPOSITORIES can place the demo repositories,
+/// for example under a disposable HOME, so paths read as `~/src/kajo-demo`.
 extension KajoApp {
     @MainActor
     func runRepositoryProbe(_ window: NSWindow) {
@@ -48,12 +51,12 @@ extension KajoApp {
                 try await Task.sleep(for: .milliseconds(5))
             }
         }
-        func repository(_ name: String) throws -> String {
-            let path = fixture.appendingPathComponent(name).path
+        let parent = ProcessInfo.processInfo.environment["KAJO_PROBE_REPOSITORIES"]
+            .flatMap { $0.hasPrefix("/") ? URL(fileURLWithPath: $0, isDirectory: true) : nil } ?? fixture
+        func repository(_ name: String, _ history: [[String]]) throws -> String {
+            let path = parent.appendingPathComponent(name).path
             try FileManager.default.createDirectory(atPath: path + "/src", withIntermediateDirectories: true)
-            for arguments in [["init", "-q", "-b", "main"],
-                              ["commit", "-q", "--allow-empty", "-m", "Start \(name)"],
-                              ["commit", "-q", "--allow-empty", "-m", "Shape \(name)"]] {
+            for arguments in history {
                 let git = Process()
                 git.executableURL = URL(fileURLWithPath: "/usr/bin/git")
                 git.currentDirectoryURL = URL(fileURLWithPath: path)
@@ -69,8 +72,17 @@ extension KajoApp {
             return String(cString: real)
         }
 
-        let alpha = try repository("alpha")
-        let beta = try repository("beta")
+        func commit(_ message: String) -> [String] { ["commit", "-q", "--allow-empty", "-m", message] }
+        let alpha = try repository("kajo-demo", [
+            ["init", "-q", "-b", "main"], commit("Start the instrument"), commit("Speak through a red cursor block"),
+            ["checkout", "-q", "-b", "palette"], commit("Draw the palette over the terminal"),
+            commit("Return focus to the shell on Esc"), ["checkout", "-q", "main"], commit("Name the colour roles"),
+            ["merge", "-q", "--no-ff", "palette", "-m", "Merge the palette overlay"],
+            commit("Offer the repositories you work in"),
+        ])
+        let beta = try repository("field-notes", [
+            ["init", "-q", "-b", "notes"], commit("Begin field notes"), commit("Note what changed while away"),
+        ])
         let store = fixture.appendingPathComponent("store/navigation.json")
         let recent = try JSONSerialization.data(withJSONObject: [
             "version": 1, "entries": [["root": beta, "name": NSNull(), "tabs": []]],
@@ -80,6 +92,12 @@ extension KajoApp {
         let deck = model.terminals
         guard let origin = deck.active else { throw KajoError("The probe shell did not open.") }
         try await waitFor("the probe shell") { origin.hasOutput }
+        if snapshots {
+            window.setContentSize(NSSize(width: 1180, height: 720))
+            window.center()
+            origin.terminal.send(txt: "cd ~ && clear\r")
+            try? await Task.sleep(for: .milliseconds(400))
+        }
         guard (try? Workspace.resolveWorktree(URL(fileURLWithPath: origin.childDirectory ?? "/"))) == nil else {
             throw KajoError("The probe shell must start outside a Git repository.")
         }
@@ -94,17 +112,35 @@ extension KajoApp {
         try await waitFor("a split pane") { deck.visiblePanes.count == 2 }
         deck.activate(origin)
         deck.focus()
+        if snapshots {
+            deck.setTabName("kajo-demo", for: work)
+            deck.setTabName("home", for: origin)
+            deck.activate(work)
+            deck.focus()
+            work.terminal.send(txt: "cd .. && clear && git --no-pager log --oneline --graph --decorate --color=always\r")
+            try? await Task.sleep(for: .milliseconds(600))
+            model.openGitGraph()
+            try await waitFor("Git Graph beside the shell") {
+                model.gitGraphVisible && model.pluginPages.last?.reply.rows.isEmpty == false
+            }
+            await snapshot("hero")
+            model.closePlugin()
+            try await waitFor("focus back after the hero") { !model.pluginVisible }
+            deck.activate(origin)
+            deck.focus()
+        }
         await snapshot("tabs-and-split")
 
         // From a shell outside any repository, Git Graph lists the repositories in use.
         model.openGitGraph()
         try await waitFor("the repository chooser") { model.paletteVisible && model.palette.mode == .repositories }
         let titles = model.palette.choices.map(\.title)
-        guard titles == ["alpha", "beta", "Choose Folder…"] else {
+        guard titles == ["kajo-demo", "field-notes", "Choose Folder…"] else {
             throw KajoError("The chooser offered \(titles), not the live then recent repositories.")
         }
         guard model.palette.choices[0].detail.hasPrefix("main"),
               model.palette.choices[0].detail.hasSuffix("Open in a shell"),
+              model.palette.choices[1].detail.hasPrefix("notes"),
               model.palette.choices[1].detail.hasSuffix("Recent") else {
             throw KajoError("Repository details did not name the branch and source: \(model.palette.choices.map(\.detail))")
         }
@@ -112,7 +148,7 @@ extension KajoApp {
         await snapshot("repository-chooser")
         model.palette.pending = model.palette.choices[0].action
         model.paletteVisible = false
-        try await waitFor("Git Graph for alpha") {
+        try await waitFor("Git Graph for kajo-demo") {
             model.gitGraphVisible && model.pluginPages.last?.worktree == alpha
                 && model.pluginPages.last?.reply.rows.isEmpty == false
         }
@@ -122,12 +158,12 @@ extension KajoApp {
         // Inside Git Graph, switch to another repository without leaving it.
         model.switchGitGraphRepository()
         try await waitFor("the chooser from Git Graph") { model.paletteVisible && model.palette.mode == .repositories }
-        guard let second = model.palette.choices.first(where: { $0.title == "beta" }) else {
-            throw KajoError("The chooser from Git Graph did not list beta.")
+        guard let second = model.palette.choices.first(where: { $0.title == "field-notes" }) else {
+            throw KajoError("The chooser from Git Graph did not list field-notes.")
         }
         model.palette.pending = second.action
         model.paletteVisible = false
-        try await waitFor("Git Graph for beta") { model.gitGraphVisible && model.pluginPages.last?.worktree == beta }
+        try await waitFor("Git Graph for field-notes") { model.gitGraphVisible && model.pluginPages.last?.worktree == beta }
         model.closePlugin()
         try await waitFor("focus back in the originating shell") {
             !model.pluginVisible && window.firstResponder === deck.active?.terminal && deck.active === origin
@@ -175,6 +211,17 @@ extension KajoApp {
             await snapshot("paper-palette")
             model.paletteVisible = false
             try await waitFor("focus back after the Paper palette") { window.firstResponder === origin.terminal }
+            deck.activate(work)
+            deck.focus()
+            model.openGitGraph()
+            try await waitFor("Git Graph on Paper") {
+                model.gitGraphVisible && model.pluginPages.last?.reply.rows.isEmpty == false
+            }
+            await snapshot("paper-hero")
+            model.closePlugin()
+            try await waitFor("Git Graph closed on Paper") { !model.pluginVisible }
+            deck.activate(origin)
+            deck.focus()
         }
         var ink = paper
         ink.theme = .kajo

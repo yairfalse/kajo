@@ -492,10 +492,19 @@ struct RepositoryEntry: Decodable, Identifiable, Equatable, Sendable {
     var id: String { root }
 
     /// The path with the home folder shortened, for display only.
-    var displayRoot: String {
-        let home = NSHomeDirectory()
-        return root == home ? "~" : root.hasPrefix(home + "/") ? "~" + root.dropFirst(home.count) : root
-    }
+    var displayRoot: String { displayPath(root) }
+}
+
+/// A path for display only, with the home folder shortened to "~" the way
+/// the shell's prompt shows it: `HOME` when it is an absolute path, otherwise
+/// the account's home.
+func displayPath(_ path: String) -> String {
+    let environment = ProcessInfo.processInfo.environment["HOME"].flatMap { $0.hasPrefix("/") ? $0 : nil }
+    var home = environment ?? NSHomeDirectory()
+    while home.count > 1 && home.hasSuffix("/") { home.removeLast() }
+    guard home.count > 1 else { return path }
+    if path == home { return "~" }
+    return path.hasPrefix(home + "/") ? "~" + path.dropFirst(home.count) : path
 }
 
 enum TerminalTheme: String, Codable, CaseIterable, Sendable {

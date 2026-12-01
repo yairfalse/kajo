@@ -69,6 +69,7 @@ final class PaletteState: ObservableObject {
 /// The command palette floats over the terminal and appears in the next frame:
 /// no sheet animation, no window-modal state. Esc or a click outside closes it.
 struct CommandPalette: View {
+    @Environment(\.kajoChrome) private var chrome
     let commands: [KajoCommand]
     let choose: (KajoCommand) -> Void
     let setShortcut: (KajoCommand) -> Void
@@ -89,6 +90,7 @@ struct CommandPalette: View {
     private var detail: Color { Color(nsColor: InstrumentStyle.detail) }
 
     var body: some View {
+        let _ = chrome // redraw on theme change
         let visibleCommands = matches
         let selection = selected(in: visibleCommands)
         VStack(alignment: .leading, spacing: 0) {

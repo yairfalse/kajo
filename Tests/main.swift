@@ -263,6 +263,11 @@ func verify(in dir: URL, coreOnly: Bool) throws {
         _ = try Inspector.inspect(Request(version: 2, kind: .json, value: "null"))
     }
     print("PASS JSON tree and validation")
+    let home = ProcessInfo.processInfo.environment["HOME"] ?? NSHomeDirectory()
+    try require(displayPath(home) == "~" && displayPath(home + "/src/kajo") == "~/src/kajo"
+                && displayPath(home + "x/src") == home + "x/src" && displayPath("/private/tmp/a") == "/private/tmp/a",
+                "Display paths did not shorten only the home folder")
+    print("PASS display paths shorten only the home folder")
 
     if coreOnly { return }
 
