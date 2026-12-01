@@ -1335,7 +1335,7 @@ fn bridge_serves_the_publication_socket_and_lets_the_desktop_answer_each_request
 }
 
 #[test]
-fn bridge_answers_palette_rows_shortcuts_and_assignments_from_the_registry() {
+fn bridge_answers_snapshots_rankings_and_assignments_from_the_registry() {
     use crate::bridge::{dispatch, respond};
     use crate::commands::Platform;
     use serde_json::json;
@@ -1375,44 +1375,64 @@ fn bridge_answers_palette_rows_shortcuts_and_assignments_from_the_registry() {
         "builtin.next-attention"
     ]);
 
-    let rows = call(
-        json!({"action": "entries", "available": available, "plugins_only": false, "query": "find"}),
-    );
-    assert_eq!(rows.as_array().unwrap().len(), 1);
-    assert_eq!(rows[0]["id"], "builtin.find-in-terminal");
-    assert_eq!(rows[0]["bindable"], true);
-    assert_eq!(rows[0]["shortcut"], find_label);
-
-    let shortcuts = call(json!({"action": "shortcuts", "available": available}));
+    let snapshot = call(json!({"action": "snapshot", "available": available}));
+    let ids: Vec<_> = snapshot["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["id"].as_str().unwrap())
+        .collect();
     assert_eq!(
-        shortcuts["builtin.new-shell"],
-        json!([]),
-        "a cleared command has no shortcut"
+        ids,
+        [
+            "builtin.new-shell",
+            "builtin.find-in-terminal",
+            "builtin.next-attention"
+        ],
+        "rows follow the registry, not the caller's order"
+    );
+    let find = &snapshot["entries"][1];
+    assert_eq!(find["bindable"], true);
+    assert_eq!(find["shortcut"], find_label);
+    let keys = &snapshot["keys"];
+    assert!(
+        keys.get("builtin.new-shell").is_none(),
+        "a cleared command has no keys: {keys}"
     );
     assert_eq!(
-        shortcuts["builtin.find-in-terminal"][0]["stored"],
+        keys["builtin.find-in-terminal"][0]["stored"],
         "primary+shift+f"
     );
     assert_eq!(
-        shortcuts["builtin.find-in-terminal"][0]["gtk"],
+        keys["builtin.find-in-terminal"][0]["gtk"],
         "<Control><Shift>f"
     );
     assert_eq!(
-        shortcuts["builtin.find-in-terminal"][0]["mac"]["key_equivalent"],
+        keys["builtin.find-in-terminal"][0]["mac"]["key_equivalent"],
         "f"
     );
     assert_eq!(
-        shortcuts["builtin.next-attention"][0]["stored"],
+        keys["builtin.next-attention"][0]["stored"],
         "primary+shift+n"
     );
+    assert!(!snapshot["hint"].as_str().unwrap().is_empty());
 
-    let runs = call(
-        json!({"action": "command_for", "available": available, "chord": "<Control><Shift>n"}),
+    // Ranking is pure: the desktop's own rows, such as tabs, rank by the
+    // registry's rules without touching the data directory.
+    let order = call(json!({"action": "rank", "query": "sh", "rows": [
+        {"title": "Switch to logs", "detail": "~/projects/shop"},
+        {"title": "New Shell", "detail": "Open another terminal"},
+        {"title": "Shell History", "detail": ""},
+    ]}));
+    assert_eq!(order, json!([2, 1, 0]));
+    let everything = call(json!({"action": "rank", "query": " ", "rows": [
+        {"title": "B", "detail": ""}, {"title": "A", "detail": ""}
+    ]}));
+    assert_eq!(
+        everything,
+        json!([0, 1]),
+        "an empty query keeps every row in order"
     );
-    assert_eq!(runs, "builtin.next-attention");
-    let runs =
-        call(json!({"action": "command_for", "available": available, "chord": "primary+shift+zz"}));
-    assert_eq!(runs, serde_json::Value::Null);
 
     let assignment = call(
         json!({"action": "assign", "available": available, "id": "builtin.new-shell",

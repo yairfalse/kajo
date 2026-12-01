@@ -137,6 +137,49 @@ func verifyPluginBridge(in dir: URL, commit: String) throws {
     print("PASS Swift import registered the reviewed snapshot, not the edited file")
     print("PASS Removed or replaced plugin registrations cannot run from a stale action")
     try verifyRemainingBridgeCalls(in: dir)
+    try verifyCommandRegistry()
+}
+
+/// The app takes every command's title, detail and keys from the core, ranks
+/// its palette there, and asks it before saving a recorded chord.
+func verifyCommandRegistry() throws {
+    let available = ["builtin.new-shell", "builtin.workshop", "builtin.find-in-terminal"]
+    let registry = try CommandRegistry.load(available: available)
+    let builtins = registry.entries.filter { $0.id.hasPrefix("builtin.") }
+    try require(builtins.map(\.id) == ["builtin.new-shell", "builtin.find-in-terminal", "builtin.workshop"]
+                && builtins.allSatisfy(\.bindable),
+                "The registry did not list the app's built-ins in registry order: \(builtins.map(\.id))")
+    try require(builtins[2].title == "Workshop" && builtins[2].shortcut == "⇧⌘K",
+                "Workshop lost its title or macOS label: \(builtins[2])")
+    try require(registry.keys["builtin.workshop"]?.first?.mac
+                == CommandRegistry.Key(key_equivalent: "k", command: true, shift: true, option: false, control: false),
+                "Workshop's key equivalent did not survive the bridge")
+    try require(registry.entries.contains { $0.id == "kajo.git.history" && $0.bindable },
+                "Plugin commands did not join the registry")
+    try require(!registry.hint.isEmpty, "The recording hint was lost")
+
+    let rows = [("Switch to logs", "~/projects/shop"), ("New Shell", "Open another terminal"), ("Shell History", "")]
+    let ranked = try CommandRegistry.rank(rows, query: "sh")
+    try require(ranked == [2, 1, 0], "Palette ranking did not prefer a title prefix, then a title word, then the detail: \(ranked)")
+    let unfiltered = try CommandRegistry.rank(rows, query: "")
+    try require(unfiltered == [0, 1, 2], "An empty query reordered the palette: \(unfiltered)")
+
+    try rejects("⌘K was accepted although Commands keeps it") {
+        _ = try CommandRegistry.assign(available: available, id: "builtin.new-shell", choice: .set("⌘K"))
+    }
+    let taken = try CommandRegistry.assign(available: available, id: "builtin.new-shell", choice: .set("⇧⌘K"))
+    try require(taken.replaces == "Workshop" && taken.bindings["builtin.workshop"] == ""
+                && taken.bindings["builtin.new-shell"] == "primary+shift+k",
+                "Taking Workshop's chord did not name it or clear it: \(taken)")
+    let cleared = try CommandRegistry.assign(available: available, id: "builtin.workshop", choice: .clear)
+    try require(cleared.replaces == nil && cleared.bindings["builtin.workshop"] == "", "Clearing a shortcut was lost")
+    try Plugins.save(taken.bindings)
+    let rebound = try CommandRegistry.load(available: available)
+    try require(rebound.keys["builtin.new-shell"]?.map(\.label) == ["⇧⌘K"] && rebound.keys["builtin.workshop"] == nil,
+                "A saved assignment did not move the chord in the next snapshot")
+    let reset = try CommandRegistry.assign(available: available, id: "builtin.workshop", choice: .reset)
+    try require(reset.bindings["builtin.workshop"] == nil, "Use Default kept the override")
+    print("PASS command registry: titles, keys, ranking and reassignment come from the core")
 }
 
 /// The core refuses unknown request keys, so every operation the app sends

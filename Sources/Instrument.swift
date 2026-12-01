@@ -40,6 +40,7 @@ private struct CoreCall: Encodable {
     var preferences: TerminalPreferences? = nil
     var navigation_tabs: [NavigationTab]? = nil
     var live: [String]? = nil
+    var commands: CommandRegistry.Query? = nil
 }
 
 enum PluginValue: Codable {
@@ -153,6 +154,97 @@ enum Plugins {
     }
     static func remove(_ id: String) throws {
         let _: Bool = try call(CoreCall(operation: "plugin_remove", provider: id))
+    }
+}
+
+/// The core's command registry as this desktop sees it: which commands
+/// exist, what they are called, and which keys run them. The app keeps a
+/// snapshot until plugins or bindings change, so no keypress waits on disk.
+struct CommandRegistry: Decodable {
+    struct Row: Decodable, Equatable {
+        let id: String
+        let title: String
+        let detail: String
+        let shortcut: String?
+        let bindable: Bool
+    }
+
+    /// A chord as an `NSMenuItem` key equivalent with its modifiers.
+    struct Key: Decodable, Hashable {
+        let key_equivalent: String
+        let command: Bool
+        let shift: Bool
+        let option: Bool
+        let control: Bool
+    }
+
+    struct Chord: Decodable, Equatable {
+        let stored: String
+        let label: String
+        /// `nil` when macOS cannot express the chord.
+        let mac: Key?
+    }
+
+    struct Assignment: Decodable {
+        let bindings: [String: String]
+        /// The title of the command that loses the chord, for the user to confirm.
+        let replaces: String?
+    }
+
+    enum Choice: Encodable {
+        case set(String), clear, reset
+
+        private enum Field: String, CodingKey { case choice, chord }
+        func encode(to encoder: Encoder) throws {
+            var container = encoder.container(keyedBy: Field.self)
+            switch self {
+            case .set(let chord):
+                try container.encode("set", forKey: .choice)
+                try container.encode(chord, forKey: .chord)
+            case .clear: try container.encode("clear", forKey: .choice)
+            case .reset: try container.encode("default", forKey: .choice)
+            }
+        }
+    }
+
+    let entries: [Row]
+    /// Every chord that runs each command, first chord first.
+    let keys: [String: [Chord]]
+    /// What to tell the user before recording a chord.
+    let hint: String
+
+    static let empty = CommandRegistry(entries: [], keys: [:], hint: "")
+
+    /// `available` names the built-in commands this app implements.
+    static func load(available: [String]) throws -> Self {
+        try call(CoreCall(operation: "commands", commands: Query(action: "snapshot", available: available)))
+    }
+
+    /// The positions of `rows` that match `query`, best first, by the same
+    /// rules on both desktops.
+    static func rank(_ rows: [(title: String, detail: String)], query: String) throws -> [Int] {
+        try call(CoreCall(operation: "commands", commands: Query(
+            action: "rank", rows: rows.map { RankRow(title: $0.title, detail: $0.detail) }, query: query)))
+    }
+
+    /// The bindings that give `id` the user's choice, to confirm and then save.
+    static func assign(available: [String], id: String, choice: Choice) throws -> Assignment {
+        try call(CoreCall(operation: "commands", commands: Query(
+            action: "assign", available: available, id: id, choice: choice)))
+    }
+
+    fileprivate struct RankRow: Encodable {
+        let title: String
+        let detail: String
+    }
+
+    fileprivate struct Query: Encodable {
+        var action: String
+        var available: [String]? = nil
+        var rows: [RankRow]? = nil
+        var query: String? = nil
+        var id: String? = nil
+        var choice: Choice? = nil
     }
 }
 

@@ -10,6 +10,7 @@
 use crate::plugin::{Bindings, Manifest};
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fmt;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -450,19 +451,47 @@ impl Searchable for Entry {
     }
 }
 
+/// A palette row the desktop made itself, such as a tab or a repository
+/// choice, ranked by the same rules as the registry's commands.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Row {
+    pub title: String,
+    pub detail: String,
+}
+
+impl Searchable for Row {
+    fn title(&self) -> &str {
+        &self.title
+    }
+    fn detail(&self) -> &str {
+        &self.detail
+    }
+}
+
 /// Palette rows that match `query`, best first: an exact title, a title
 /// starting with the query, every word in the title, every word in the
 /// title or detail, then a single word abbreviating the title.
 pub fn matching<'a, T: Searchable>(entries: &'a [T], query: &str) -> Vec<&'a T> {
+    rank(entries, query)
+        .into_iter()
+        .map(|index| &entries[index])
+        .collect()
+}
+
+/// The positions in `entries` that match `query`, best first, by the rules
+/// of [`matching`]. Rows of equal rank keep their order.
+pub fn rank<T: Searchable>(entries: &[T], query: &str) -> Vec<usize> {
     let query = query.to_lowercase();
     let terms: Vec<&str> = query.split_whitespace().collect();
     if terms.is_empty() {
-        return entries.iter().collect();
+        return (0..entries.len()).collect();
     }
     let phrase = terms.join(" ");
-    let mut ranked: Vec<(u8, &T)> = entries
+    let mut ranked: Vec<(u8, usize)> = entries
         .iter()
-        .filter_map(|entry| {
+        .enumerate()
+        .filter_map(|(index, entry)| {
             let title = entry.title().to_lowercase();
             let rank = if title == phrase {
                 0
@@ -486,11 +515,11 @@ pub fn matching<'a, T: Searchable>(entries: &'a [T], query: &str) -> Vec<&'a T> 
                     return None;
                 }
             };
-            Some((rank, entry))
+            Some((rank, index))
         })
         .collect();
     ranked.sort_by_key(|(rank, _)| *rank);
-    ranked.into_iter().map(|(_, entry)| entry).collect()
+    ranked.into_iter().map(|(_, index)| index).collect()
 }
 
 fn abbreviates(query: &str, title: &str) -> bool {
@@ -519,6 +548,40 @@ pub struct Assignment {
     pub bindings: Bindings,
     /// The command that holds the chord now, which the user must agree to displace.
     pub replaces: Option<String>,
+}
+
+/// One chord that runs a command, in every form a desktop needs.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct Key {
+    pub stored: String,
+    pub label: String,
+    pub gtk: String,
+    /// `None` when macOS cannot express the chord.
+    pub mac: Option<MacKey>,
+}
+
+impl Key {
+    fn new(chord: &Chord, platform: Platform) -> Self {
+        Self {
+            stored: chord.to_string(),
+            label: chord.label(platform),
+            gtk: chord.gtk_accelerator(),
+            mac: chord.mac_key(),
+        }
+    }
+}
+
+/// Everything a desktop draws and binds, read once whenever plugins or
+/// bindings change, so no keypress waits on the file system.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct Snapshot {
+    /// Palette rows in registry order, each with the shortcut it shows.
+    pub entries: Vec<Entry>,
+    /// Every chord that runs each command, first chord first. A command
+    /// with no chord is absent.
+    pub keys: BTreeMap<String, Vec<Key>>,
+    /// What to tell the user before recording a chord.
+    pub hint: &'static str,
 }
 
 /// The built-in and plugin commands available in one desktop, with the
@@ -680,6 +743,28 @@ impl Registry {
                 entry
             })
             .collect()
+    }
+
+    /// The palette rows and every command's chords, for a desktop to keep
+    /// until plugins or bindings change.
+    pub fn snapshot(&self) -> Snapshot {
+        let entries = self.entries(false);
+        let keys = entries
+            .iter()
+            .filter_map(|entry| {
+                let keys: Vec<Key> = self
+                    .shortcuts(&entry.id)
+                    .iter()
+                    .map(|chord| Key::new(chord, self.platform))
+                    .collect();
+                (!keys.is_empty()).then(|| (entry.id.clone(), keys))
+            })
+            .collect();
+        Snapshot {
+            entries,
+            keys,
+            hint: self.recording_hint(),
+        }
     }
 
     /// Work out the bindings that give `id` the user's choice. A chord the

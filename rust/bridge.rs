@@ -1,5 +1,5 @@
 use crate::attention::{issue_attention_token, AttentionSignal};
-use crate::commands::{self, Chord, Platform, Registry};
+use crate::commands::{self, Platform, Registry};
 use crate::deck::{self, Deck, PaneId};
 use crate::transport::{FRAME_TIMEOUT, REPLY_TIMEOUT};
 use crate::workbench::{preview_file, work_sessions, ToolView};
@@ -391,18 +391,14 @@ pub(crate) enum DeckCall {
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum CommandsCall {
-    /// Palette rows matching `query`, best first.
-    Entries {
-        available: Vec<String>,
-        plugins_only: bool,
+    /// Palette rows and every command's chords, for the desktop to keep
+    /// until plugins or bindings change.
+    Snapshot { available: Vec<String> },
+    /// The positions of `rows` that match `query`, best first. Pure, so a
+    /// desktop can rank its palette on every keystroke.
+    Rank {
+        rows: Vec<commands::Row>,
         query: String,
-    },
-    /// Every chord that runs each available built-in, for menus and accelerators.
-    Shortcuts { available: Vec<String> },
-    /// The command a pressed chord runs.
-    CommandFor {
-        available: Vec<String>,
-        chord: String,
     },
     /// The bindings that give `id` the user's choice, to confirm and then save.
     Assign {
@@ -423,41 +419,9 @@ fn registry(available: &[String]) -> Result<Registry> {
 }
 
 fn consult(call: CommandsCall) -> Result<Value> {
-    let platform = Platform::current();
     Ok(match call {
-        CommandsCall::Entries {
-            available,
-            plugins_only,
-            query,
-        } => {
-            let entries = registry(&available)?.entries(plugins_only);
-            json!(commands::matching(&entries, &query))
-        }
-        CommandsCall::Shortcuts { available } => {
-            let registry = registry(&available)?;
-            json!(available
-                .iter()
-                .map(|id| {
-                    let chords: Vec<Value> = registry
-                        .shortcuts(id)
-                        .iter()
-                        .map(|chord| {
-                            json!({
-                                "stored": chord.to_string(),
-                                "label": chord.label(platform),
-                                "gtk": chord.gtk_accelerator(),
-                                "mac": chord.mac_key(),
-                            })
-                        })
-                        .collect();
-                    (id.clone(), chords)
-                })
-                .collect::<HashMap<_, _>>())
-        }
-        CommandsCall::CommandFor { available, chord } => match Chord::parse(&chord) {
-            Some(chord) => json!(registry(&available)?.command_for(&chord)),
-            None => Value::Null,
-        },
+        CommandsCall::Snapshot { available } => json!(registry(&available)?.snapshot()),
+        CommandsCall::Rank { rows, query } => json!(commands::rank(&rows, &query)),
         CommandsCall::Assign {
             available,
             id,
