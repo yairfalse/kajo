@@ -591,41 +591,20 @@ impl Registry {
         &self.bindings
     }
 
-    pub fn set_bindings(&mut self, mut bindings: Bindings) {
-        for (old, current) in [
-            ("builtin.next-session", "builtin.next-tab"),
-            ("builtin.previous-session", "builtin.previous-tab"),
-        ] {
-            if let Some(value) = bindings.remove(old) {
-                bindings.entry(current.to_owned()).or_insert(value);
-            }
-        }
-        let platform = self.platform;
-        let precedence = |value: &str| match platform {
-            Platform::Mac if value.contains('⌘') => 2,
-            Platform::Linux if value.starts_with('<') => 2,
-            _ if value.starts_with("primary+") => 1,
-            _ => 0,
-        };
-        let reserved = reserved(platform);
+    /// Apply saved bindings. Each chord runs one command: when two saved
+    /// bindings name the same chord, the first command ID wins. Saving
+    /// through `assign` never writes such a pair.
+    pub fn set_bindings(&mut self, bindings: Bindings) {
+        let reserved = reserved(self.platform);
         self.custom.clear();
         for (id, value) in &bindings {
             if !self.known(id) {
                 continue;
             }
             if let Some(chord) = Chord::parse(value).filter(|chord| {
-                chord.recordable(platform) && !reserved.iter().any(|(held, _)| held == chord)
+                chord.recordable(self.platform) && !reserved.iter().any(|(held, _)| held == chord)
             }) {
-                // Preserve the local shortcut when a profile contains legacy
-                // bindings recorded on both desktops for the same chord.
-                self.custom
-                    .entry(chord)
-                    .and_modify(|owner| {
-                        if precedence(value) > precedence(&bindings[owner.as_str()]) {
-                            owner.clone_from(id);
-                        }
-                    })
-                    .or_insert_with(|| id.clone());
+                self.custom.entry(chord).or_insert_with(|| id.clone());
             }
         }
         self.bindings = bindings;
@@ -1077,25 +1056,24 @@ mod tests {
     }
 
     #[test]
-    fn a_mixed_legacy_profile_keeps_each_desktops_shortcut_owner() {
+    fn two_saved_bindings_for_one_chord_give_it_to_the_first_command() {
         let bindings = [
-            ("builtin.new-shell", "⇧⌘J"),
             ("example.review.show", "<Shift><Control>j"),
+            ("builtin.new-shell", "⇧⌘J"),
         ];
         let pressed = chord("primary+shift+j");
-        let mac = registry(Platform::Mac, &bindings);
-        assert_eq!(mac.custom_command_for(&pressed), Some("builtin.new-shell"));
-        assert!(mac.shortcuts("example.review.show").is_empty());
-
-        let linux = registry(Platform::Linux, &bindings);
-        assert_eq!(
-            linux.custom_command_for(&pressed),
-            Some("example.review.show")
-        );
-        assert_eq!(
-            linux.shortcuts("builtin.new-shell"),
-            [chord("primary+shift+t")]
-        );
+        for platform in [Platform::Mac, Platform::Linux] {
+            let registry = registry(platform, &bindings);
+            assert_eq!(
+                registry.custom_command_for(&pressed),
+                Some("builtin.new-shell"),
+                "{platform:?}"
+            );
+            assert!(
+                registry.shortcuts("example.review.show").is_empty(),
+                "{platform:?}"
+            );
+        }
     }
 
     #[test]
@@ -1169,12 +1147,13 @@ mod tests {
     }
 
     #[test]
-    fn legacy_tab_bindings_drive_the_same_actions_and_reserved_keys_keep_their_owner() {
+    fn tab_bindings_drive_their_actions_and_unknown_ids_or_reserved_keys_bind_nothing() {
         let registry = registry(
             Platform::Linux,
             &[
-                ("builtin.next-session", "<Shift><Control>x"),
-                ("builtin.previous-session", ""),
+                ("builtin.next-tab", "<Shift><Control>x"),
+                ("builtin.previous-tab", ""),
+                ("builtin.next-session", "<Shift><Control>u"),
                 ("builtin.new-shell", "<Control><Shift>k"),
             ],
         );
@@ -1184,6 +1163,7 @@ mod tests {
         );
         assert!(registry.active_defaults("builtin.next-tab").is_empty());
         assert!(registry.shortcuts("builtin.previous-tab").is_empty());
+        assert_eq!(registry.command_for(&chord("primary+shift+u")), None);
         assert_eq!(registry.custom_command_for(&chord("primary+shift+k")), None);
         assert_eq!(
             registry.shortcuts("builtin.new-shell"),

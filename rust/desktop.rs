@@ -2871,8 +2871,7 @@ mod tests {
             assert_eq!(app.accels_for_action("win.open-terminal").len(), 1);
             assert_eq!(app.accels_for_action("win.next-pane").len(), 1);
 
-            registry
-                .set_bindings([("builtin.next-session".into(), "primary+shift+x".into())].into());
+            registry.set_bindings([("builtin.next-tab".into(), "primary+shift+x".into())].into());
             apply_shortcuts(&app, &registry);
             assert!(app.accels_for_action("win.next-pane").is_empty());
             assert_eq!(
