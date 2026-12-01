@@ -43,6 +43,37 @@ fallbacks for hosted media and native app controls. Do not ship a font just
 to make a panel look like the README. Use a real heading hierarchy and allow
 room for longer labels.
 
+## In the application
+
+The palette is defined once, in `rust/theme.rs`, and both desktops render
+from it. Tests there hold every preset to 7:1 for terminal text, 4.5:1 for
+ANSI colours and secondary labels, and 3:1 for the cursor and focus marks.
+
+| Role | Kajo Ink (default) | Kajo Paper | Meaning |
+| --- | --- | --- | --- |
+| Ground | warm Ink `#191816` | Paper | Terminal field, title bar, tabs, status line |
+| Text | Paper | Ink | Terminal and native text |
+| Cursor | Signal block | Signal block | Where typing goes (the masthead's red cursor) |
+| Focus | Sun | Ink | Active tab, active pane, selected row: a 2 px bar |
+| Attention | Signal | dark Signal | A tool asked for attention; always beside words |
+| Selection | Machine | Machine tint | Selected terminal text; an instrument's primary action |
+| Detail | Neutral (mixed) | mixed | Inactive tabs, paths, hints, key caps |
+
+The frame is derived from the terminal colours, so custom colours carry the
+window with them. **Neutral Dark** keeps the same roles without the warmth.
+
+- The terminal dominates. Chrome is one 36 pt bar, a hairline, and a status
+  line only when there is something to say. No pills, cards or gradients.
+- The palette and Workspaces float over the terminal and appear in the next
+  frame. There is no slide-in animation, and Esc always returns focus to the
+  pane that had it.
+- Native type for interface text (11–13 pt), monospace for paths, revisions
+  and key caps. One cursor block (Sun) marks where typing goes in a search field.
+- Keyboard first, discoverable second: the title bar shows **Commands ⌘K**,
+  and a one-line hint lists the first shortcuts until dismissed.
+- When an instrument needs a target, offer what Kajo already knows (open
+  shells, workspaces) before a file browser.
+
 ## Interfaces and writing
 
 - Leave the terminal unobstructed and let it keep its conventional keys.

@@ -71,8 +71,9 @@ not available yet.
    folder, or **Open Worktree Shell** for a Git checkout. Use **Workshop**
    if you want to register a checkout for later.
 3. **Look, then get back to work.** Click **Git Graph** to see history from
-   the focused shell’s checkout. Press **Esc** with the graph focused to
-   close it and return to the shell.
+   the focused shell’s checkout. Outside a checkout, Kajo lists the
+   repositories in your open shells and workspaces instead. Press **Esc**
+   with the graph focused to close it and return to the shell.
 
 See the [keyboard shortcuts](docs/shortcuts.md) for splitting, searching, and
 working with tabs. Use **Terminal Settings** in the command palette to change
@@ -128,8 +129,11 @@ instrument in an afternoon.
 
 **Git Graph** follows the focused local shell, including after you `cd` into
 another checkout. It starts at that worktree's HEAD; select a commit and
-press **Enter** to open its details. If Kajo cannot find a worktree in that
-shell, it asks which folder to use. For staged, unstaged, conflicted, and
+press **Enter** to open its details. If that shell is not in a worktree,
+Kajo offers the repositories you are working in: those of your open
+shells first, then saved and recent workspaces and Workshop, with
+**Choose Folder…** last. The graph's **Repositories** button switches
+repository in place. For staged, unstaged, conflicted, and
 untracked paths, click **Plugins** and choose **Git: Review Worktree**.
 
 Stage and unstage operate on one file after confirmation. Kajo does not fetch,

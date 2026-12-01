@@ -72,6 +72,9 @@ func verifyPluginBridge(in dir: URL, commit: String) throws {
     try ContextSnapshot.change(workspace: dir.path, action: examined.markReviewed)
     let returned = try ContextSnapshot.load(workspace: dir.path)
     guard let newest = returned.records.first else { throw KajoError("Return lost the publication") }
+    try require(returned.groups.map(\.kind) == ["new_publications", "notes"] &&
+                returned.groups.first?.title == "New Tool Publications" && returned.groups.first?.records == [newest.id],
+                "Return's shared groups were lost across the bridge")
     try require(examined.changes != nil && returned.checkpoint?.changes == examined.changes,
                 "The review checkpoint lost the Git status counts across the bridge")
     try require(newest.kind == .publication && newest.hasEvidence && newest.id > (returned.checkpoint?.through ?? 0),
@@ -131,6 +134,62 @@ func verifyPluginBridge(in dir: URL, commit: String) throws {
     try Plugins.remove("preview-test")
     print("PASS Swift import registered the reviewed snapshot, not the edited file")
     print("PASS Removed or replaced plugin registrations cannot run from a stale action")
+    try verifyRemainingBridgeCalls(in: dir)
+}
+
+/// The core refuses unknown request keys, so every operation the app sends
+/// must decode exactly. These are the ones not exercised above.
+func verifyRemainingBridgeCalls(in dir: URL) throws {
+    let workspace = try Workspace().addingProject("Bridge")
+    guard let project = workspace.projects.first?.id else { throw KajoError("Adding a project lost it across the bridge") }
+    let root = try Workspace.resolveWorktree(dir)
+    let registered = try workspace.registering(root, in: project)
+    try require(registered.projects.first?.repositories == [root], "Registering a worktree lost it across the bridge")
+    let agent = try AgentContext.load(dir.path)
+    let arguments = try agent.arguments(tool: "codex", task: "Check the bridge")
+    try require(agent.worktree == root && arguments.last == "codex", "Agent context or arguments were lost across the bridge")
+    let ink = try TerminalPreferences.defaults.palette()
+    try require(ink.background == 0x191816 && ink.cursor == 0xE83B18 && ink.ansi.count == 16
+                && ink.chrome.dark && ink.chrome.focus == 0xF4C300, "The Kajo Ink palette was lost across the bridge")
+    var paperPreferences = TerminalPreferences.defaults
+    paperPreferences.theme = .light
+    let paper = try paperPreferences.palette()
+    try require(paper.background == 0xF2E8D5 && !paper.chrome.dark && paper.chrome.ground == paper.background,
+                "The Kajo Paper palette was lost across the bridge")
+    let repositories = try Repositories.gather(live: [dir.path])
+    try require(repositories.first?.root == root && repositories.first?.source == .live,
+                "The live repository was lost across the bridge: \(repositories)")
+    let changes = try Inspector.changes(dir.path)
+    try require(changes.text.contains("Worktree: \(root)"), "Review Changes was lost across the bridge")
+    let preview = try Inspector.preview(dir.appendingPathComponent("hello.txt").path)
+    try require(preview.text.contains("Hello from a real worktree."), "File preview was lost across the bridge")
+    let tools = dir.appendingPathComponent("bridge-tools", isDirectory: true)
+    try FileManager.default.createDirectory(at: tools, withIntermediateDirectories: false)
+    for name in ["sykli", "toimija"] {
+        try FileManager.default.createSymbolicLink(atPath: tools.appendingPathComponent(name).path,
+                                                   withDestinationPath: "/usr/bin/false")
+    }
+    let tool = try Inspector.tool("sykli", executable: tools.appendingPathComponent("sykli").path, directory: dir.path)
+    try require(tool.text.contains("Exit: 1"), "A tool view was lost across the bridge")
+    let sessions = try Inspector.workSessions(tools.appendingPathComponent("toimija").path, worktrees: [dir.path])
+    try require(sessions.partial && sessions.sessions.isEmpty, "Work sessions were lost across the bridge")
+    let token = try AttentionSignal.issue()
+    let payload = try JSONSerialization.data(withJSONObject: ["token": token, "reason": "Bridge check"])
+    let signal = try AttentionSignal.read(Request(kind: .attention, value: String(decoding: payload, as: UTF8.self), directory: nil))
+    try require(signal.reason == "Bridge check", "An attention signal was lost across the bridge")
+    try ContextSnapshot.recordAttention(workspace: dir.path, reason: "Bridge check")
+    try ContextSnapshot.recordTerminalExit(workspace: dir.path, code: 3)
+    let roots = try WorkspaceNavigation.attentionRoots()
+    let recorded = try ContextSnapshot.load(workspace: dir.path)
+    try require(roots.contains(dir.path) && recorded.records.contains { $0.kind == .terminalExit && $0.text.contains("status 3") },
+                "Attention or a terminal exit was lost across the bridge")
+    try Plugins.add(id: "bridge-check", name: "Bridge Check", executable: "/bin/echo", arguments: ["checked"],
+                    context: .none, confirm: false)
+    let added = try Plugins.load()
+    try require(added.contains { $0.id == "bridge-check" }, "A plugin added across the bridge was not saved")
+    try Plugins.remove("bridge-check")
+    Plugins.cancel("bridge-check-ticket")
+    print("PASS every remaining Swift bridge call decodes under the core's strict request keys")
 }
 
 func verify(in dir: URL, coreOnly: Bool) throws {
@@ -234,6 +293,110 @@ func verify(in dir: URL, coreOnly: Bool) throws {
     try require(badReply.error != nil, "Real server acknowledged invalid publisher data")
     try rejects("Two servers acquired the same socket") { _ = try LocalServer(directory: dir) }
     print("PASS real Unix socket publication, invalid data, lock permissions, and instance exclusion")
+
+    try verifyListenerSurvivesDescriptorExhaustion(in: dir, request: request)
+    try verifyConcurrentPublications(in: dir)
+}
+
+private final class Failures: @unchecked Sendable {
+    private let lock = NSLock()
+    private var messages: [String] = []
+    func add(_ message: String) { lock.withLock { messages.append(message) } }
+    var all: [String] { lock.withLock { messages } }
+}
+
+func verifyConcurrentPublications(in dir: URL) throws {
+    let directory = try LocalTransport.directory(environment: ["KAJO_DATA_DIR": dir.appendingPathComponent("busy").path])
+    let server = try LocalServer(directory: directory)
+    let started = DispatchSemaphore(value: 0)
+    let release = DispatchSemaphore(value: 0)
+    server.serve { request in
+        if request.value == "slow" {
+            started.signal()
+            _ = release.wait(timeout: .now() + 30)
+        }
+    }
+    let publishers = DispatchGroup()
+    let failures = Failures()
+    func publishInBackground(_ value: String) {
+        DispatchQueue.global().async(group: publishers) {
+            do {
+                let reply = try LocalTransport.call(Request(kind: .json, value: value), directory: directory)
+                if let error = reply.error { failures.add(error) }
+            } catch { failures.add(error.localizedDescription) }
+        }
+    }
+    publishInBackground("slow")
+    try require(started.wait(timeout: .now() + 5) == .success, "The slow publication did not start")
+    let begun = ProcessInfo.processInfo.systemUptime
+    let fast = try LocalTransport.call(Request(kind: .json, value: "fast"), directory: directory)
+    try require(fast.error == nil && ProcessInfo.processInfo.systemUptime - begun < 2,
+                "A fast publication waited for a slow one")
+    for _ in 1..<LocalServer.workers {
+        // One at a time: a burst could overflow the listen backlog of four.
+        publishInBackground("slow")
+        try require(started.wait(timeout: .now() + 5) == .success, "A slow publication did not start")
+    }
+    publishInBackground("slow")
+    try require(started.wait(timeout: .now() + 0.5) == .timedOut, "More requests ran at once than the worker bound")
+    release.signal()
+    try require(started.wait(timeout: .now() + 5) == .success, "A queued publication did not run when a worker freed")
+    for _ in 0..<LocalServer.workers { release.signal() }
+    try require(publishers.wait(timeout: .now() + 10) == .success, "Slow publications did not finish")
+    try require(failures.all.isEmpty, "Publications failed: \(failures.all)")
+    print("PASS a slow publication does not hold up others, and concurrent requests stay bounded")
+}
+
+func verifyListenerSurvivesDescriptorExhaustion(in dir: URL, request: Request) throws {
+    var original = rlimit()
+    try require(getrlimit(RLIMIT_NOFILE, &original) == 0, "Could not read the open-file limit")
+    var lowered = original
+    lowered.rlim_cur = 256
+    try require(setrlimit(RLIMIT_NOFILE, &lowered) == 0, "Could not lower the open-file limit")
+    let raised = LocalTransport.raiseOpenFileLimit()
+    var current = rlimit()
+    try require(getrlimit(RLIMIT_NOFILE, &current) == 0 && current.rlim_cur == raised &&
+                raised == min(4096, original.rlim_max), "Kajo did not raise its open-file limit toward the hard limit")
+    try require(LocalTransport.raiseOpenFileLimit() == raised, "Raising the open-file limit again changed it")
+    try require(setrlimit(RLIMIT_NOFILE, &lowered) == 0, "Could not lower the open-file limit")
+    var spare: [Int32] = []
+    var restored = false
+    func restore() {
+        if restored { return }
+        restored = true
+        spare.forEach { close($0) }
+        spare = []
+        var limit = original
+        setrlimit(RLIMIT_NOFILE, &limit)
+    }
+    defer { restore() }
+    while true {
+        let fd = dup(STDERR_FILENO)
+        if fd < 0 { break }
+        spare.append(fd)
+    }
+    try require(errno == EMFILE && !spare.isEmpty, "Could not exhaust descriptors for the listener test")
+    close(spare.removeLast())
+    // The client takes the last descriptor, so Kajo's accept fails with EMFILE.
+    let starved = try LocalTransport.makeSocket()
+    defer { close(starved) }
+    try LocalTransport.configure(starved)
+    let connected = try LocalTransport.withAddress(dir) { connect(starved, $0, $1) }
+    try require(connected == 0, "Could not queue a connection while descriptors were exhausted")
+    Thread.sleep(forTimeInterval: 0.2)
+    restore()
+    // XNU closes a connection whose accept fails with EMFILE.
+    var byte: UInt8 = 0
+    try require(recv(starved, &byte, 1, MSG_DONTWAIT) == 0,
+                "The connection that arrived without a free descriptor stayed open; EMFILE was not exercised")
+    let reply = try LocalTransport.call(request, directory: dir)
+    try require(reply.error == nil && reply.version == 1, "The listener did not recover after EMFILE")
+    try require(LocalServer.listenerSurvives(EMFILE) && LocalServer.listenerSurvives(ECONNABORTED) &&
+                LocalServer.listenerSurvives(ENOBUFS) && LocalServer.listenerSurvives(ENOMEM) &&
+                LocalServer.listenerSurvives(ENFILE) && LocalServer.listenerSurvives(EAGAIN) &&
+                !LocalServer.listenerSurvives(EBADF) && !LocalServer.listenerSurvives(EINVAL),
+                "Accept failures were classified as permanent or transient incorrectly")
+    print("PASS the listener paused through descriptor exhaustion and kept serving")
 }
 
 func verifyDesktop(appExecutable: URL, cliExecutable: URL, in dir: URL) throws {
@@ -332,6 +495,47 @@ func verifyDesktop(appExecutable: URL, cliExecutable: URL, in dir: URL) throws {
     try require(keptWorkspace == broken && keptPreferences == prefs, "Startup rewrote optional state")
     print("PASS built app acknowledged JSON and Git and rejected malformed JSON and forged attention")
     print("PASS corrupt Workshop state and an unavailable configured shell left real shell and IPC usable")
+
+    // `kajo open` starts a separate instance for an isolated KAJO_DATA_DIR and
+    // must not return before that instance accepts publications.
+    let opened = dir.appendingPathComponent("opened", isDirectory: true)
+    try FileManager.default.createDirectory(at: opened, withIntermediateDirectories: false,
+                                            attributes: [.posixPermissions: 0o700])
+    environment["KAJO_DATA_DIR"] = opened.path
+    defer { stopListener(at: opened, waiting: 15) }
+    let opener = try launch(cliExecutable, ["open"])
+    defer { stop(opener) }
+    try require(wait(upTo: 20, for: { !opener.isRunning }), "kajo open did not return")
+    try require(opener.terminationReason == .exit && opener.terminationStatus == 0, "kajo open failed")
+    try publish(["view", "json"], input: #"["published right after kajo open"]"#)
+    print("PASS kajo open returned only after the new instance accepted publications")
+}
+
+/// Stop the app listening at an isolated test directory, identified by the
+/// kernel's peer PID for its socket rather than by process name.
+func stopListener(at directory: URL, waiting seconds: Double) {
+    let deadline = ProcessInfo.processInfo.systemUptime + seconds
+    var pid: pid_t = 0
+    while pid <= 0 && ProcessInfo.processInfo.systemUptime < deadline {
+        if let fd = try? LocalTransport.makeSocket() {
+            if (try? LocalTransport.withAddress(directory) { connect(fd, $0, $1) }) == 0 {
+                var size = socklen_t(MemoryLayout<pid_t>.size)
+                if getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &size) != 0 { pid = 0 }
+            }
+            close(fd)
+        }
+        if pid <= 0 { Thread.sleep(forTimeInterval: 0.05) }
+    }
+    guard pid > 0 else {
+        fputs("WARN: no Kajo instance answered at \(directory.path); nothing to stop.\n", stderr)
+        return
+    }
+    kill(pid, SIGTERM)
+    let stopBy = ProcessInfo.processInfo.systemUptime + 5
+    while kill(pid, 0) == 0 && ProcessInfo.processInfo.systemUptime < stopBy {
+        Thread.sleep(forTimeInterval: 0.05)
+    }
+    if kill(pid, 0) == 0 { kill(pid, SIGKILL) }
 }
 
 private struct TerminalDrain: Codable {

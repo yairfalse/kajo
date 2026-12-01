@@ -33,12 +33,14 @@ pub struct Deck {
     panes: Panes,
     on_focus: PaneFocus,
     on_exit: PaneExit,
+    on_appearance: Appearance,
     preferences: Rc<RefCell<Preferences>>,
 }
 
 type Panes = Rc<RefCell<Vec<Pane>>>;
 type PaneFocus = Rc<RefCell<Option<Box<dyn Fn(&vte::Terminal)>>>>;
 type PaneExit = Rc<RefCell<Option<Box<dyn Fn(&str, Option<u8>)>>>>;
+type Appearance = Rc<RefCell<Option<Box<dyn Fn(&Preferences)>>>>;
 pub type SourceRoute = (String, Source);
 
 struct Pane {
@@ -201,7 +203,7 @@ struct AttentionTabs {
 
 struct AttentionTab {
     widget: glib::WeakRef<vte::Terminal>,
-    mark: glib::WeakRef<gtk::Label>,
+    mark: glib::WeakRef<gtk::Box>,
     token: String,
     launcher: Rc<Cell<Option<(i32, u64)>>>,
     pending: Option<PendingAttention>,
@@ -265,6 +267,7 @@ impl Deck {
             panes,
             on_focus: Rc::default(),
             on_exit: Rc::default(),
+            on_appearance: Rc::default(),
             preferences: Rc::new(RefCell::new(preferences)),
         }
     }
@@ -581,9 +584,12 @@ impl Deck {
         terminal.add_controller(keys);
 
         let label = gtk::Label::new(Some(&title));
-        label.set_ellipsize(gtk::pango::EllipsizeMode::End);
-        label.set_max_width_chars(30);
-        let mark = gtk::Label::new(Some("●"));
+        fit_tab_label(&label);
+        // A request shows a small square; the tab's description carries the words.
+        let mark = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        mark.add_css_class("kajo-attention");
+        mark.set_valign(gtk::Align::Center);
+        mark.set_tooltip_text(Some("Needs attention"));
         mark.set_visible(false);
         let token = issue_attention_token()?;
         let pane_token = issue_attention_token()?;
@@ -656,8 +662,7 @@ impl Deck {
         } else {
             let tabs = gtk::Box::new(gtk::Orientation::Horizontal, 6);
             let name = gtk::Label::new(None);
-            name.set_ellipsize(gtk::pango::EllipsizeMode::End);
-            name.set_max_width_chars(35);
+            fit_tab_label(&name);
             name.set_visible(false);
             bind_tab_title(&name, &label);
             tabs.append(&name);
@@ -695,8 +700,10 @@ impl Deck {
         update_tabs(&self.widget, &self.heading);
         self.widget.set_current_page(Some(index));
         set_heading(&self.widget, split_page.upcast_ref(), &self.heading, &title);
-        gtk::prelude::GtkWindowExt::set_focus(window, Some(&terminal));
-        terminal.grab_focus();
+        if !palette_has_focus(window.upcast_ref()) {
+            gtk::prelude::GtkWindowExt::set_focus(window, Some(&terminal));
+            terminal.grab_focus();
+        }
         let in_progress = Rc::new(std::cell::Cell::new(true));
         label.connect_label_notify({
             let (notebook, terminal, heading, panes) = (
@@ -754,7 +761,7 @@ impl Deck {
                 child_pid.set(None);
                 terminal.set_input_enabled(false);
                 if let Some(mark) = mark.upgrade() {
-                    mark.set_visible(false);
+                    show_attention(&mark, false);
                 }
                 if let Some(label) = label.upgrade() {
                     label.set_text(&format!("{} (ended)", label.text()));
@@ -1077,6 +1084,14 @@ impl Deck {
     }
 
     pub fn focus(&self) {
+        if self
+            .widget
+            .root()
+            .and_downcast::<gtk::Window>()
+            .is_some_and(|window| palette_has_focus(&window))
+        {
+            return;
+        }
         if let Some(terminal) = self.active() {
             terminal.grab_focus();
         }
@@ -1103,6 +1118,15 @@ impl Deck {
                 (current + count - 1) % count
             };
             self.widget.set_current_page(Some(next));
+            // Focus the new tab now rather than in the switch handler's idle
+            // callback, so keys typed right after the switch reach it.
+            if let Some((terminal, _)) = self
+                .widget
+                .nth_page(Some(next))
+                .and_then(|page| active_in(&self.panes, &page))
+            {
+                terminal.grab_focus();
+            }
         }
     }
 
@@ -1142,7 +1166,16 @@ impl Deck {
                 terminal_settings::apply(&terminal, &preferences);
             }
         }
+        if let Some(callback) = self.on_appearance.borrow().as_ref() {
+            callback(&preferences);
+        }
         self.preferences.replace(preferences);
+    }
+
+    /// Called with the new settings whenever open panes are restyled, so
+    /// the window chrome can follow the terminal theme.
+    pub fn on_preferences_applied(&self, callback: impl Fn(&Preferences) + 'static) {
+        self.on_appearance.replace(Some(Box::new(callback)));
     }
 
     pub fn note_attention(&self, signal: AttentionSignal, receipt: String) -> Result<SourceRoute> {
@@ -1176,7 +1209,7 @@ impl Deck {
             reason: signal.reason,
             receipt,
         });
-        mark.set_visible(true);
+        show_attention(&mark, true);
         Ok(route)
     }
 
@@ -1202,7 +1235,7 @@ impl Deck {
         }) {
             tab.pending = None;
             if let Some(mark) = tab.mark.upgrade() {
-                mark.set_visible(false);
+                show_attention(&mark, false);
             }
         }
     }
@@ -1223,7 +1256,7 @@ impl Deck {
                 .min_by_key(|tab| tab.pending.as_ref().map(|pending| pending.order))?;
             let reason = tab.pending.take()?.reason;
             if let Some(mark) = tab.mark.upgrade() {
-                mark.set_visible(false);
+                show_attention(&mark, false);
             }
             (tab.widget.upgrade()?, reason)
         };
@@ -1349,6 +1382,26 @@ impl Deck {
         })
     }
 
+    /// Working directories of live shells from /proc (never OSC 7): the
+    /// active pane first, then the others, most recently focused first.
+    pub fn live_directories(&self) -> Vec<String> {
+        let active = self.active();
+        let others: Vec<_> = self
+            .panes
+            .borrow()
+            .iter()
+            .rev()
+            .filter_map(|pane| pane.terminal.upgrade())
+            .filter(|terminal| Some(terminal) != active.as_ref())
+            .collect();
+        active
+            .into_iter()
+            .chain(others)
+            .filter_map(|terminal| self.child_directory(&terminal))
+            .filter_map(|path| path.into_os_string().into_string().ok())
+            .collect()
+    }
+
     pub fn child_directory(&self, terminal: &vte::Terminal) -> Option<PathBuf> {
         let pid = self.panes.borrow().iter().find_map(|pane| {
             (pane.terminal.upgrade().as_ref() == Some(terminal))
@@ -1378,12 +1431,53 @@ impl Deck {
     }
 }
 
+/// Show or clear a tab's attention square. Colour is never the only cue:
+/// the square is a shape, and the tab carries the words for assistive tools.
+fn show_attention(mark: &gtk::Box, pending: bool) {
+    mark.set_visible(pending);
+    if let Some(tab) = mark.parent() {
+        if pending {
+            tab.update_property(&[gtk::accessible::Property::Description("Needs attention")]);
+        } else {
+            tab.reset_property(gtk::AccessibleProperty::Description);
+        }
+    }
+}
+
+/// The command palette keeps the keyboard while it is open: work that
+/// finishes in the background (a shell starting, a workspace opening) must
+/// not pull typing out of it. The palette is the widget styled `kajo-palette`.
+fn palette_has_focus(window: &gtk::Window) -> bool {
+    let mut widget = gtk::prelude::GtkWindowExt::focus(window);
+    while let Some(current) = widget {
+        if current.has_css_class("kajo-palette") {
+            return current.is_visible();
+        }
+        widget = current.parent();
+    }
+    false
+}
+
 fn pane_orientation(stacked: bool) -> gtk::Orientation {
     if stacked {
         gtk::Orientation::Vertical
     } else {
         gtk::Orientation::Horizontal
     }
+}
+
+/// GTK gives notebook tabs their minimum width, which for an ellipsized
+/// label is a lone "…". Ask for the title's own width, up to a limit.
+fn fit_tab_label(label: &gtk::Label) {
+    const LIMIT: usize = 28;
+    label.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+    label.set_max_width_chars(LIMIT as i32);
+    let fit = |label: &gtk::Label| {
+        let chars = label.text().chars().count().clamp(1, LIMIT);
+        label.set_width_chars(chars as i32);
+    };
+    fit(label);
+    label.connect_label_notify(fit);
 }
 
 fn bind_tab_title(name: &gtk::Label, automatic: &gtk::Label) {
@@ -1415,6 +1509,59 @@ fn login_shell() -> Result<String> {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn background_focus_requests_leave_an_open_palette_alone() {
+        gtk::test_synced(|| {
+            let deck = Deck::new(&gtk::Label::new(None), Preferences::default());
+            let overlay = gtk::Overlay::new();
+            overlay.set_child(Some(&deck.widget));
+            let window = gtk::ApplicationWindow::builder().child(&overlay).build();
+            window.present();
+            let shell = vec!["/bin/sh".into(), "-c".into(), "sleep 5".into()];
+            let status = gtk::Label::new(None);
+            deck.start(
+                &window,
+                ShellDirectory::default(),
+                &status,
+                shell.clone(),
+                None,
+                None,
+            )
+            .unwrap();
+            let palette = crate::palette::Palette::install(&overlay, {
+                let deck = deck.clone();
+                move || deck.focus()
+            });
+            palette.show(crate::palette::Mode::Commands, Vec::new(), None);
+            let in_palette = || palette_has_focus(window.upcast_ref());
+            assert!(in_palette());
+
+            // A workspace finishing in the background asks the deck for focus,
+            // and a shell started meanwhile would take it too.
+            deck.focus();
+            deck.start(
+                &window,
+                ShellDirectory::default(),
+                &status,
+                shell,
+                None,
+                None,
+            )
+            .unwrap();
+            assert!(in_palette(), "background work took the keyboard");
+
+            // The first shell's tab is hidden now, so closing the palette
+            // falls back to the active shell instead of staying in it.
+            palette.dismiss();
+            let focus = gtk::prelude::GtkWindowExt::focus(&window);
+            assert!(focus
+                .as_ref()
+                .is_some_and(|widget| widget.is::<vte::Terminal>()));
+            assert_eq!(focus, deck.active().map(|terminal| terminal.upcast()));
+            window.close();
+        });
+    }
 
     #[test]
     fn early_attention_routes_before_the_pty_pid_and_dismisses_only_the_matching_badge() {

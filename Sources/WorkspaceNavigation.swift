@@ -25,7 +25,8 @@ struct WorkspaceNavigator: View {
 
     let liveRoots: [String]
     let open: (NavigationEntry) async throws -> Void
-    @Environment(\.dismiss) private var dismiss
+    /// The picker floats over the terminal like the palette; closing returns focus to the shell.
+    let dismiss: () -> Void
     @FocusState private var searchFocused: Bool
     @StateObject private var state = NavigatorState()
 
@@ -46,62 +47,64 @@ struct WorkspaceNavigator: View {
     private var selected: NavigationEntry? { matches.first { $0.root == state.selection } }
     private var canForget: Bool { state.entries.contains { $0.root == state.selection } }
 
+    private var ink: Color { Color(nsColor: InstrumentStyle.paper) }
+    private var detail: Color { Color(nsColor: InstrumentStyle.detail) }
+    private var rule: some View { Rectangle().fill(Color(nsColor: InstrumentStyle.rule)).frame(height: 1) }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("Workspaces").font(.headline)
-            TextField("Search by name or directory", text: $state.query)
-                .textFieldStyle(.roundedBorder).focused($searchFocused)
-                .onChange(of: state.query) { state.selection = matches.first?.root }
-                .onKeyPress(.downArrow, phases: [.down, .repeat]) { _ in move(1); return .handled }
-                .onKeyPress(.upArrow, phases: [.down, .repeat]) { _ in move(-1); return .handled }
-                .onSubmit(openSelected)
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 10) {
+                Rectangle().fill(Color(nsColor: InstrumentStyle.focus)).frame(width: 8, height: 18)
+                    .accessibilityHidden(true)
+                TextField("Workspaces · search by name or folder", text: $state.query)
+                    .textFieldStyle(.plain).font(.system(size: 15)).foregroundStyle(ink).focused($searchFocused)
+                    .onChange(of: state.query) { state.selection = matches.first?.root }
+                    .onKeyPress(.downArrow, phases: [.down, .repeat]) { _ in move(1); return .handled }
+                    .onKeyPress(.upArrow, phases: [.down, .repeat]) { _ in move(-1); return .handled }
+                    .onKeyPress(.escape) { close(); return .handled }
+                    .onSubmit(openSelected)
+                    .accessibilityLabel("Search workspaces")
+            }.padding(.horizontal, 14).frame(height: 46)
+            rule
             ScrollViewReader { scroll in
-                List(selection: $state.selection) {
-                    ForEach(matches) { entry in
-                        VStack(alignment: .leading, spacing: 3) {
-                            HStack {
-                                Text(entry.name ?? URL(fileURLWithPath: entry.root).lastPathComponent)
-                                if liveRoots.contains(entry.root) {
-                                    Text("Open terminal").font(.caption).foregroundStyle(.secondary)
-                                }
-                                if state.attentionRoots.contains(entry.root) {
-                                    Text("Needs attention").font(.caption.weight(.semibold))
-                                }
-                            }
-                            Text(entry.root).font(.caption.monospaced()).foregroundStyle(.secondary)
-                                .lineLimit(1).truncationMode(.middle).help(entry.root)
-                        }
-                        .tag(entry.root)
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        ForEach(matches) { entry in row(entry) }
+                    }.padding(.vertical, 4)
+                }.frame(height: 300)
+                    .onChange(of: state.selection) {
+                        if let selection = state.selection { scroll.scrollTo(selection) }
                     }
-                }
-                .listStyle(.bordered)
-                .onChange(of: state.selection) {
-                    if let selection = state.selection { scroll.scrollTo(selection) }
-                }
+                    .overlay {
+                        if state.busy && !state.loaded { ProgressView().controlSize(.small) }
+                        else if state.loaded && matches.isEmpty {
+                            Text(entries.isEmpty ? "Open a local folder or save a workspace to see it here."
+                                 : "No matching workspaces.").font(.system(size: 12)).foregroundStyle(detail).padding()
+                        }
+                    }
             }
-            .overlay {
-                if state.busy && !state.loaded { ProgressView("Loading workspaces…") }
-                else if state.loaded && matches.isEmpty {
-                    Text(entries.isEmpty ? "Open a local folder or save a workspace to see it here."
-                         : "No matching workspaces.").foregroundStyle(.secondary).padding()
-                }
+            if let error = state.error {
+                Text(error).font(.system(size: 12)).foregroundStyle(Color(nsColor: InstrumentStyle.attention))
+                    .textSelection(.enabled).padding(.horizontal, 14).padding(.bottom, 6)
             }
-            if let error = state.error { Text(error).font(.callout).foregroundStyle(.secondary).textSelection(.enabled) }
             if state.attentionUnavailable {
-                Text("Attention status is unavailable.").font(.caption).foregroundStyle(.secondary)
+                Text("Attention status is unavailable.").font(.system(size: 11)).foregroundStyle(detail)
+                    .padding(.horizontal, 14).padding(.bottom, 6)
             }
-            HStack {
+            rule
+            HStack(spacing: 16) {
+                Text("↑↓  select     ↵  open     esc  close").font(.system(size: 11, design: .monospaced))
+                Spacer()
                 Button("Forget", action: forgetSelected)
                     .help("Remove this entry and its saved layout. Open terminals and Return history stay.")
                     .disabled(state.busy || !canForget)
-                Spacer()
-                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction).disabled(state.busy && state.loaded)
-                Button("Open", action: openSelected).keyboardShortcut(.defaultAction)
-                    .disabled(state.busy || selected == nil)
-            }
+            }.buttonStyle(.plain).font(.system(size: 11)).foregroundStyle(detail)
+                .padding(.horizontal, 14).frame(height: 28)
         }
-        .padding(16).frame(width: 540, height: 390)
-        .interactiveDismissDisabled(state.busy && state.loaded)
+        .frame(width: 560)
+        .background(Color(nsColor: InstrumentStyle.rail))
+        .overlay(Rectangle().stroke(Color(nsColor: InstrumentStyle.rule), lineWidth: 1))
+        .shadow(color: .black.opacity(0.28), radius: 18, y: 8)
         .task {
             searchFocused = true
             defer { state.busy = false }
@@ -116,6 +119,45 @@ struct WorkspaceNavigator: View {
                 state.loaded = true
             } catch { state.error = "Could not load workspaces: \(error.localizedDescription)" }
         }
+    }
+
+    private func row(_ entry: NavigationEntry) -> some View {
+        let isSelected = entry.root == state.selection
+        let live = liveRoots.contains(entry.root)
+        let attention = state.attentionRoots.contains(entry.root)
+        return HStack(spacing: 10) {
+            Rectangle().fill(isSelected ? Color(nsColor: InstrumentStyle.focus) : .clear).frame(width: 2)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 8) {
+                    Text(entry.name ?? URL(fileURLWithPath: entry.root).lastPathComponent)
+                        .font(.system(size: 13, weight: isSelected ? .medium : .regular)).foregroundStyle(ink)
+                    if attention {
+                        HStack(spacing: 5) {
+                            Rectangle().fill(Color(nsColor: InstrumentStyle.attention)).frame(width: 6, height: 6)
+                            Text("Needs attention")
+                        }.font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(Color(nsColor: InstrumentStyle.attention))
+                    }
+                    if live { Text("Open terminal").font(.system(size: 11)).foregroundStyle(detail) }
+                }
+                Text(entry.root).font(.system(size: 11, design: .monospaced)).foregroundStyle(detail)
+                    .lineLimit(1).truncationMode(.middle).help(entry.root)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.trailing, 14).padding(.vertical, 6).frame(minHeight: 40)
+        .background(isSelected ? Color(nsColor: InstrumentStyle.field).opacity(0.55) : .clear)
+        .contentShape(Rectangle())
+        .onTapGesture { state.selection = entry.root; openSelected() }
+        .id(entry.root)
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(isSelected ? [.isSelected, .isButton] : .isButton)
+    }
+
+    private func close() {
+        guard !(state.busy && state.loaded) else { return }
+        dismiss()
     }
 
     private func move(_ offset: Int) {

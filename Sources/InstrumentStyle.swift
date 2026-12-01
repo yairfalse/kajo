@@ -1,44 +1,29 @@
 import AppKit
-import SwiftTerm
 
+/// The window chrome currently in use. It follows the terminal theme, so the
+/// title bar, tabs and status line always match the field they frame.
+@MainActor
 enum InstrumentStyle {
-    static let fontSize: CGFloat = 13
-    static let field = color(0x282C34)
-    static let rail = color(0x323845)
-    static let paper = color(0xFFFFFF)
-    static let detail = color(0xB8BFCC)
-    static let cursor = paper
-    static let selection = color(0x4A5D78)
-    static let attention = color(0xF0C674)
+    nonisolated static let fontSize: CGFloat = 13
+    static var chrome = CorePalette.resolve(.defaults).chrome
 
-    // Ghostty's stock ANSI colors; the engine fills the 256-color cube and ramp.
-    private static let ansi: [UInt32] = [
-        0x1D1F21, 0xCC6666, 0xB5BD68, 0xF0C674, 0x81A2BE, 0xB294BB, 0x8ABEB7, 0xC5C8C6,
-        0x666666, 0xD54E53, 0xB9CA4A, 0xE7C547, 0x7AA6DA, 0xC397D8, 0x70C0B1, 0xEAEAEA
-    ]
+    /// Title bar, tab strip and status line.
+    static var field: NSColor { NSColor(rgb: chrome.ground) }
+    /// The active tab and quiet rails.
+    static var rail: NSColor { NSColor(rgb: chrome.raised) }
+    static var rule: NSColor { NSColor(rgb: chrome.rule) }
+    static var paper: NSColor { NSColor(rgb: chrome.text) }
+    static var detail: NSColor { NSColor(rgb: chrome.detail) }
+    /// The active tab and active pane mark (Sun on dark grounds).
+    static var focus: NSColor { NSColor(rgb: chrome.focus) }
+    /// A tool asked for attention (Signal). Always paired with words.
+    static var attention: NSColor { NSColor(rgb: chrome.attention) }
+    /// Machine blue: selection in instruments and their primary action (a data path).
+    static let machine = NSColor(rgb: 0x17469E)
 
-    private static func color(_ rgb: UInt32) -> NSColor {
-        NSColor(srgbRed: CGFloat((rgb >> 16) & 255) / 255,
-                green: CGFloat((rgb >> 8) & 255) / 255,
-                blue: CGFloat(rgb & 255) / 255, alpha: 1)
-    }
-
-    @MainActor
-    static func apply(to terminal: LocalProcessTerminalView) {
-        terminal.font = NSFont(name: "JetBrainsMono-Regular", size: fontSize)
-            ?? NSFont(name: "Menlo-Regular", size: fontSize)
-            ?? NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
-        terminal.nativeBackgroundColor = field
-        terminal.nativeForegroundColor = paper
-        terminal.caretColor = cursor
-        terminal.caretTextColor = field
-        terminal.selectedTextBackgroundColor = selection
-        terminal.selectedTextForegroundColor = paper
-        terminal.setCursorStyle(.blinkBlock)
-        terminal.installColors(ansi.map { rgb in
-            SwiftTerm.Color(red: UInt16((rgb >> 16) & 255) * 257,
-                            green: UInt16((rgb >> 8) & 255) * 257,
-                            blue: UInt16(rgb & 255) * 257)
-        })
+    static func defaultFont(size: CGFloat = fontSize) -> NSFont {
+        NSFont(name: "JetBrainsMono-Regular", size: size)
+            ?? NSFont(name: "Menlo-Regular", size: size)
+            ?? NSFont.monospacedSystemFont(ofSize: size, weight: .regular)
     }
 }

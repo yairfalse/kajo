@@ -105,7 +105,7 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProc
     private(set) var launchedAt: UInt64?
 
     init(title: String, directory: String, worktree: String?, workspaceKey: String, executable: String,
-         arguments: [String], isAgent: Bool, token: String, preferences: TerminalPreferences) {
+         arguments: [String], isAgent: Bool, token: String, preferences: TerminalPreferences, palette: CorePalette) {
         self.title = title
         self.startingDirectory = directory
         self.worktree = worktree
@@ -113,8 +113,8 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProc
         self.isAgent = isAgent
         self.token = token
         super.init()
-        InstrumentStyle.apply(to: terminal)
-        apply(preferences)
+        terminal.font = InstrumentStyle.defaultFont()
+        apply(preferences, palette: palette)
         terminal.terminalDelegate = boundary
         terminal.processDelegate = self
         let firstOutput = OSAllocatedUnfairLock(initialState: false)
@@ -153,13 +153,10 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProc
     }
 
     @MainActor
-    func apply(_ preferences: TerminalPreferences, replacing previous: TerminalPreferences? = nil) {
+    func apply(_ preferences: TerminalPreferences, palette: CorePalette, replacing previous: TerminalPreferences? = nil) {
         let baseline = previous ?? .defaults
         let themeChanged = preferences.theme != baseline.theme || preferences.colors != baseline.colors
-        if themeChanged {
-            preferences.theme.apply(to: terminal)
-            preferences.applyColors(to: terminal)
-        }
+        if previous == nil || themeChanged { palette.apply(to: terminal) }
         if previous == nil || themeChanged || preferences.cursor != baseline.cursor {
             preferences.applyCursor(to: terminal)
         }
@@ -231,6 +228,8 @@ struct TerminalSurface: NSViewRepresentable {
 @MainActor
 final class TerminalDeck: ObservableObject {
     @Published private(set) var preferences = TerminalPreferences.defaults
+    /// Resolved once per settings change and shared by every pane and the window chrome.
+    @Published private(set) var palette = CorePalette.resolve(.defaults)
     @Published private(set) var sessions: [TerminalSession] = []
     @Published private(set) var active: TerminalSession?
     @Published private var tabNames: [UUID: String] = [:]
@@ -282,7 +281,10 @@ final class TerminalDeck: ObservableObject {
 
     func applyPreferences(_ settings: TerminalPreferences) {
         guard settings != preferences else { return }
-        for session in sessions { session.apply(settings, replacing: preferences) }
+        let palette = CorePalette.resolve(settings)
+        InstrumentStyle.chrome = palette.chrome
+        for session in sessions { session.apply(settings, palette: palette, replacing: preferences) }
+        self.palette = palette
         preferences = settings
     }
 
@@ -331,7 +333,8 @@ final class TerminalDeck: ObservableObject {
         let session = TerminalSession(title: title, directory: directory, worktree: worktree,
                                       workspaceKey: key,
                                       executable: executable, arguments: arguments, isAgent: titlePrefix != nil,
-                                      token: try AttentionSignal.issue(), preferences: preferences)
+                                      token: try AttentionSignal.issue(), preferences: preferences,
+                                      palette: palette)
         session.onNaturalExit = { [weak self, weak session] workspace, code in
             DispatchQueue.main.async {
                 guard let self else { return }

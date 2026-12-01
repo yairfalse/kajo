@@ -38,6 +38,7 @@ private struct CoreCall: Encodable {
     var exit_code: UInt8? = nil
     var preferences: TerminalPreferences? = nil
     var navigation_tabs: [NavigationTab]? = nil
+    var live: [String]? = nil
 }
 
 enum PluginValue: Codable {
@@ -169,6 +170,13 @@ private func call<Value: Decodable>(_ request: CoreCall) throws -> Value {
     if let error = reply.error { throw KajoError(error) }
     guard let value = reply.value else { throw KajoError("Kajo core returned an invalid reply.") }
     return value
+}
+
+enum Repositories {
+    /// Repositories from live shells, workspaces and Workshop, most relevant first.
+    static func gather(live: [String]) throws -> [RepositoryEntry] {
+        try call(CoreCall(operation: "repositories", live: live))
+    }
 }
 
 struct Project: Codable, Equatable, Identifiable {
@@ -334,6 +342,7 @@ struct WorktreeChanges: Codable, Equatable, Sendable {
 }
 
 struct ContextSnapshot: Decodable, Sendable {
+    struct Group: Decodable, Sendable { let kind: String; let title: String; let records: [UInt64] }
     struct Checkpoint: Decodable, Sendable {
         let through: UInt64
         let timestamp: UInt64
@@ -361,10 +370,11 @@ struct ContextSnapshot: Decodable, Sendable {
     let revisionStatus: String
     let changes: WorktreeChanges?
     let records: [Record]
+    let groups: [Group]
     let historyTrimmed: Bool
 
     private enum CodingKeys: String, CodingKey {
-        case through, checkpoint, revision, changes, records
+        case through, checkpoint, revision, changes, records, groups
         case revisionStatus = "revision_status", historyTrimmed = "history_trimmed"
     }
 
@@ -387,6 +397,61 @@ struct ContextSnapshot: Decodable, Sendable {
     }
     static func evidence(workspace: String, id: UInt64) throws -> ViewData {
         try call(CoreCall(operation: "context_evidence", root: workspace, record_id: id))
+    }
+}
+
+/// Window colours derived by the shared core from the terminal theme.
+struct CoreChrome: Decodable, Equatable, Sendable {
+    let dark: Bool
+    let ground: UInt32
+    let raised: UInt32
+    let rule: UInt32
+    let text: UInt32
+    let detail: UInt32
+    let focus: UInt32
+    let attention: UInt32
+}
+
+/// A resolved terminal theme. The table lives in rust/theme.rs so both desktops agree.
+struct CorePalette: Decodable, Equatable, Sendable {
+    let foreground: UInt32
+    let background: UInt32
+    let selection: UInt32
+    let cursor: UInt32
+    let cursorText: UInt32
+    let ansi: [UInt32]
+    let chrome: CoreChrome
+
+    private enum CodingKeys: String, CodingKey {
+        case foreground, background, selection, cursor, ansi, chrome
+        case cursorText = "cursor_text"
+    }
+}
+
+struct RepositoryEntry: Decodable, Identifiable, Equatable, Sendable {
+    enum Source: String, Decodable, Sendable {
+        case live, saved, recent, registered
+
+        var label: String {
+            switch self {
+            case .live: "Open in a shell"
+            case .saved: "Saved workspace"
+            case .recent: "Recent"
+            case .registered: "Workshop"
+            }
+        }
+    }
+
+    let root: String
+    let name: String
+    let branch: String?
+    let source: Source
+    var id: String { root }
+
+    /// The path with the home folder shortened, for display only.
+    var displayRoot: String {
+        let home = NSHomeDirectory()
+        return root == home ? "~" : root.hasPrefix(home + "/") ? "~" + root.dropFirst(home.count) : root
     }
 }
 
@@ -424,6 +489,8 @@ struct TerminalPreferences: Codable, Equatable, Sendable {
     }
 
     static func load() throws -> Self { try call(CoreCall(operation: "load_preferences")) }
+    /// Terminal and window colours, resolved by the shared core for both desktops.
+    func palette() throws -> CorePalette { try call(CoreCall(operation: "resolve_palette", preferences: self)) }
     func save() throws {
         let _: Bool = try call(CoreCall(operation: "save_preferences", preferences: self))
     }

@@ -7,6 +7,8 @@ mod paths;
 pub mod plugin;
 pub mod preferences;
 mod process;
+pub mod repositories;
+pub mod theme;
 pub mod transport;
 pub mod workbench;
 

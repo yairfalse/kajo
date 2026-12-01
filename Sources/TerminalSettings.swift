@@ -5,69 +5,15 @@ import SwiftUI
 extension TerminalTheme {
     var label: String {
         switch self {
-        case .kajo: "Kajo"
-        case .light: "Light"
-        case .dark: "Dark"
+        case .kajo: "Kajo Ink"
+        case .light: "Kajo Paper"
+        case .dark: "Neutral Dark"
         }
-    }
-
-    var background: NSColor {
-        switch self {
-        case .kajo: InstrumentStyle.field
-        case .light: Self.color(0xF8F6F0)
-        case .dark: Self.color(0x171717)
-        }
-    }
-
-    private static func color(_ rgb: UInt32) -> NSColor {
-        NSColor(srgbRed: CGFloat((rgb >> 16) & 255) / 255,
-                green: CGFloat((rgb >> 8) & 255) / 255,
-                blue: CGFloat(rgb & 255) / 255, alpha: 1)
-    }
-
-    @MainActor
-    func apply(to terminal: MountedTerminal) {
-        if case .kajo = self {
-            let font = terminal.font
-            InstrumentStyle.apply(to: terminal)
-            terminal.font = font
-            return
-        }
-        let light = self == .light
-        let text = light ? Self.color(0x171717) : Self.color(0xEAEAEA)
-        terminal.nativeBackgroundColor = background
-        terminal.nativeForegroundColor = text
-        terminal.caretColor = text
-        terminal.caretTextColor = background
-        terminal.selectedTextBackgroundColor = Self.color(light ? 0xC7D7ED : 0x384F70)
-        terminal.selectedTextForegroundColor = text
-        let colors: [UInt32] = light
-            ? [0x212121, 0x9A272C, 0x376315, 0x785900, 0x204BA8, 0x793F83, 0x00676D, 0x535353,
-               0x626262, 0xA3292F, 0x42682B, 0x795626, 0x205AA2, 0x894584, 0x016B68, 0x414141]
-            : [0x282828, 0xE87979, 0xA9C87E, 0xE1C16E, 0x8AB4F8, 0xC89ADC, 0x7AC4BF, 0xCCCCCC,
-               0x818181, 0xFF9898, 0xBCDB99, 0xF3D690, 0xA8C8FF, 0xE0B7F3, 0x9AE0DA, 0xFFFFFF]
-        terminal.installColors(colors.map {
-            SwiftTerm.Color(red: UInt16(($0 >> 16) & 255) * 257,
-                            green: UInt16(($0 >> 8) & 255) * 257,
-                            blue: UInt16($0 & 255) * 257)
-        })
     }
 }
 
 extension TerminalPreferences {
-    var background: NSColor { Self.color(colors?.background) ?? theme.background }
-
-    private static func rgb(_ hex: String?) -> UInt32? {
-        guard let hex, hex.first == "#", hex.count == 7 else { return nil }
-        return UInt32(hex.dropFirst(), radix: 16)
-    }
-
-    private static func color(_ hex: String?) -> NSColor? {
-        guard let rgb = rgb(hex) else { return nil }
-        return NSColor(srgbRed: CGFloat((rgb >> 16) & 255) / 255,
-                       green: CGFloat((rgb >> 8) & 255) / 255,
-                       blue: CGFloat(rgb & 255) / 255, alpha: 1)
-    }
+    var background: NSColor { NSColor(rgb: CorePalette.resolve(self).background) }
 
     @MainActor
     func applyCursor(to terminal: MountedTerminal) {
@@ -81,40 +27,13 @@ extension TerminalPreferences {
     }
 
     @MainActor
-    func applyColors(to terminal: MountedTerminal) {
-        guard let colors else { return }
-        if let foreground = Self.color(colors.foreground) {
-            terminal.nativeForegroundColor = foreground
-            terminal.caretColor = foreground
-            terminal.selectedTextForegroundColor = foreground
-        }
-        if let background = Self.color(colors.background) {
-            terminal.nativeBackgroundColor = background
-            terminal.caretTextColor = background
-        }
-        if let selection = Self.color(colors.selection) { terminal.selectedTextBackgroundColor = selection }
-        if let ansi = colors.ansi {
-            let entries = ansi.compactMap { Self.rgb($0) }
-            if entries.count == 16 {
-                terminal.installColors(entries.map {
-                    SwiftTerm.Color(red: UInt16(($0 >> 16) & 255) * 257,
-                                    green: UInt16(($0 >> 8) & 255) * 257,
-                                    blue: UInt16($0 & 255) * 257)
-                })
-            }
-        }
-    }
-
-    @MainActor
     func font(at size: CGFloat) -> NSFont {
         if let family = fontFamily {
             let font = NSFont(name: family, size: size)
                 ?? NSFontManager.shared.font(withFamily: family, traits: .fixedPitchFontMask, weight: 5, size: size)
             if let font, font.isFixedPitch { return font }
         }
-        return NSFont(name: "JetBrainsMono-Regular", size: size)
-            ?? NSFont(name: "Menlo-Regular", size: size)
-            ?? NSFont.monospacedSystemFont(ofSize: size, weight: .regular)
+        return InstrumentStyle.defaultFont(size: size)
     }
 }
 
@@ -136,6 +55,8 @@ struct TerminalSettings: View {
         @Published var working = true
         @Published var loaded = false
         @Published var error: String?
+        /// The settings on disk; Close restores them after a preview.
+        var saved: TerminalPreferences?
     }
 
     var body: some View {
@@ -172,10 +93,15 @@ struct TerminalSettings: View {
                 TextField("Scrollback lines", text: $state.scrollback)
                 TextField("Shell executable", text: $state.shell, prompt: Text("Use the default shell"))
             }.disabled(!state.loaded || state.working)
+                .onChange(of: state.theme) { preview() }
+                .onChange(of: state.cursor) { preview() }
+                .onChange(of: state.font) { preview() }
+                .onChange(of: state.size) { preview() }
+                .onChange(of: state.spacing) { preview() }
             if state.colors != nil {
                 Text("Custom colors from the settings file override this preset.").foregroundStyle(.secondary)
             }
-            Text("Appearance updates open panes. Unavailable fonts fall back to Automatic. Reducing scrollback can discard older lines; the shell path applies only to new shells.")
+            Text("Open panes preview appearance as you change it; Close restores the saved look. Unavailable fonts fall back to Automatic. Reducing scrollback can discard older lines; the shell path applies only to new shells.")
                 .font(.callout).foregroundStyle(.secondary)
             if let error = state.error {
                 Label(error, systemImage: "exclamationmark.triangle")
@@ -186,12 +112,13 @@ struct TerminalSettings: View {
                 Button("Open Settings File", action: openFile).disabled(state.working)
                 Spacer()
                 if state.working { ProgressView().controlSize(.small) }
-                Button("Close") { dismiss() }.keyboardShortcut(.cancelAction).disabled(state.working)
+                Button("Close", action: close).keyboardShortcut(.cancelAction).disabled(state.working)
                 Button("Save", action: save).keyboardShortcut(.defaultAction).disabled(!state.loaded || state.working)
             }
         }
         .padding(20).frame(width: 535)
         .interactiveDismissDisabled(state.working)
+        .onExitCommand(perform: close)
         .task {
             reload()
             let manager = NSFontManager.shared
@@ -224,6 +151,7 @@ struct TerminalSettings: View {
                 switch result {
                 case let .success(settings):
                     show(settings)
+                    state.saved = settings
                     state.loaded = true
                     apply(settings)
                 case let .failure(failure):
@@ -234,17 +162,40 @@ struct TerminalSettings: View {
         }
     }
 
-    private func save() {
+    /// The draft as settings, or nil while a number field is incomplete.
+    private var draft: TerminalPreferences? {
         guard let points = Double(state.size.trimmingCharacters(in: .whitespaces)), points.isFinite,
               let spacing = Double(state.spacing.trimmingCharacters(in: .whitespaces)), spacing.isFinite,
-              let lines = UInt32(state.scrollback.trimmingCharacters(in: .whitespaces)) else {
+              let lines = UInt32(state.scrollback.trimmingCharacters(in: .whitespaces)) else { return nil }
+        return TerminalPreferences(fontFamily: state.font.isEmpty ? nil : state.font, fontSize: points,
+                                   theme: state.theme, scrollbackLines: lines,
+                                   shell: state.shell.isEmpty ? nil : state.shell,
+                                   cursor: state.cursor, colors: state.colors, lineSpacing: spacing)
+    }
+
+    /// Show appearance changes on open panes without saving them. Scrollback
+    /// is left alone because shrinking it can discard lines.
+    private func preview() {
+        guard state.loaded, !state.working, var settings = draft,
+              (8...48).contains(settings.fontSize), (1...1.5).contains(settings.lineSpacing) else { return }
+        if let saved = state.saved {
+            settings.scrollbackLines = saved.scrollbackLines
+            settings.shell = saved.shell
+        }
+        apply(settings)
+    }
+
+    private func close() {
+        guard !state.working else { return }
+        if let saved = state.saved { apply(saved) }
+        dismiss()
+    }
+
+    private func save() {
+        guard let settings = draft else {
             state.error = "Enter a valid font size, line spacing, and whole number of scrollback lines."
             return
         }
-        let settings = TerminalPreferences(fontFamily: state.font.isEmpty ? nil : state.font, fontSize: points,
-                                            theme: state.theme, scrollbackLines: lines,
-                                            shell: state.shell.isEmpty ? nil : state.shell,
-                                            cursor: state.cursor, colors: state.colors, lineSpacing: spacing)
         state.working = true
         state.error = nil
         DispatchQueue.global(qos: .userInitiated).async {
@@ -252,7 +203,7 @@ struct TerminalSettings: View {
             DispatchQueue.main.async {
                 state.working = false
                 switch result {
-                case .success: apply(settings); dismiss()
+                case .success: state.saved = settings; apply(settings); dismiss()
                 case let .failure(failure): state.error = failure.localizedDescription
                 }
             }

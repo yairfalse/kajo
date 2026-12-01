@@ -1,4 +1,95 @@
-# Everyday terminal and Return verification
+# Look, speed and repositories (PR #13)
+
+Baseline: `149521f`. Everyday terminal work, Return, workspaces and live
+settings already worked on both desktops, and the native probes passed.
+What was missing was the visual identity and responsiveness. The app wore
+Atom's One Dark whatever theme was chosen. Swift and GTK carried separate,
+already drifted palettes. The title bar read "PluginsReturnGit Graph", and
+the palette and Workspaces were sliding sheets. Git Graph opened a folder
+browser whenever the focused shell was outside a checkout. A code review
+also found eight defects, listed below.
+
+## Changes
+
+- **One palette** in `rust/theme.rs`: Kajo Ink (default), Kajo Paper and
+  Neutral Dark. Window chrome is derived from the final terminal colours, so
+  custom colours carry the frame with them. Both desktops render from it.
+  See [DESIGN.md](../DESIGN.md#in-the-application) for the colour roles.
+- **Chrome**: theme-following title bar, flat tabs and a 2 px focus bar on
+  the active tab and pane. Spaced title-bar actions plus a **Commands** key
+  cap, and a one-line keyboard hint until "Got it". Instrument panes sit on
+  the raised rail.
+- **Overlays**: the palette and Workspaces float over the terminal, take
+  focus at once and return it to the originating pane.
+- **Repositories** in `rust/repositories.rs`: the worktrees of live shells,
+  then saved and recent workspaces, then Workshop. Git Graph offers them
+  instead of a folder browser and can switch repository in place.
+- **Settings** preview appearance on open panes; Close restores the saved look.
+- **Review fixes**:
+  - Review Changes refuses repo-configured Git filters (`git status` alone ran them).
+  - The listener survives transient `accept` errors.
+  - Inspections share one 10 s Git deadline, and the CLI waits 20 s.
+  - Eight bounded workers serve publishers concurrently.
+  - `kajo open` returns only when the app accepts publications.
+  - A full Return store evicts old tool output across workspaces before refusing.
+  - JSON keeps member order and marks duplicate keys.
+  - The bridge refuses unknown keys and contains Rust panics.
+  - The core decides Return's sections and labels for both desktops.
+
+## Measurements
+
+macOS 27.2.1, Apple M4 Pro, 24 GiB, arm64, Swift 6.4.2. Baseline is the
+installed `149521f` bundle; candidate is this branch.
+
+| Interaction | Baseline | Candidate |
+| --- | ---: | ---: |
+| ⌘K to palette search field focused (3 runs) | 330.5, 337.6, 559.7 ms (sheet) | 22.1–32.6 ms (overlay) |
+| Workspaces to search field focused | sheet (not timed) | 13.1–33.3 ms |
+
+Both figures come from probes in the real app that poll every 5 ms. The
+baseline was measured with a timing line added to its own terminal probe,
+in a throwaway worktree. `kajo-tests --compare-kajo` (five alternating
+isolated launches per build, run twice) found PTY readiness of
+216.0/241.6 ms median for the baseline and 229.1/221.4 ms for the
+candidate, with overlapping ranges. Idle CPU was 0.00–0.05% for both.
+Metal-renderer footprints varied between runs (37–157 MiB). No startup or
+memory change is claimed. The candidate grid has one row fewer on first
+launch because the keyboard hint line is visible.
+
+## Verification
+
+- macOS: `cargo fmt --check` and Clippy with warnings denied. `make test`:
+  38 core tests, 9 Git plugin tests, and the Swift harness, which now
+  decodes every bridge call under the strict schema, including the palette
+  and repositories. `make test-terminal`: 14 native checks, including
+  `--repository-probe` for the chooser, the in-place switch, overlay focus
+  and theme following. `make test-desktop`: 15 checks, including `kajo open`
+  readiness.
+- Linux, aarch64 Lima guest, X11 under Xvfb, on merge `9153af8`: `cargo fmt
+  --check`, Clippy with `linux-desktop` and warnings denied, 37 core and
+  8 Git plugin tests (the reftable case needs a newer Git), and `xvfb-run
+  make test-desktop test-terminal` with 1 + 13 + 3 tests. New GTK tests
+  cover Ink and Paper chrome, the repository chooser, palette focus, the
+  settings preview and the hint line.
+- Each new check was broken once and seen to fail.
+
+## Limits
+
+Wayland, Intel Macs and GNOME Shell window management were not tested. The
+macOS list selection keeps the system accent colour, which is the platform
+convention. Shells now inherit a raised open-file limit (see
+[terminal](terminal.md#shells-and-layouts)). On Linux the Git Graph window
+hosts its own chooser. Clicking Git Graph outside a checkout on Linux is
+covered by a screenshot; its probe uses **Git Graph for Another Repository**.
+
+## For future instruments
+
+Offering known targets (open shells, workspaces) beat asking for a path.
+A future instrument contract could declare "needs a worktree" and let the
+host supply this list. The palette now serves as a generic chooser
+(`PaletteMode`), which is a natural seam for instrument arguments.
+
+# Earlier round: everyday terminal and Return verification
 
 Baseline: `e56fb47`, the previous default-branch tip. It already had native
 SwiftTerm and VTE terminals, independent panes, terminal find, authenticated
