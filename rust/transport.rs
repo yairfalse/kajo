@@ -96,7 +96,13 @@ fn read_frame<T: DeserializeOwned>(
             Err(error) => return Err(error.into()),
         };
         if data.is_empty() {
-            return Err(Error::new("Incomplete protocol frame."));
+            // Nothing read at all: the other side closed without replying,
+            // which is not a framing problem.
+            return Err(Error::new(if frame.is_empty() {
+                CLOSED
+            } else {
+                "Incomplete protocol frame."
+            }));
         }
         let newline = data.iter().position(|byte| *byte == b'\n');
         let size = newline.unwrap_or(data.len());
@@ -141,12 +147,22 @@ fn wait_readable(stream: &UnixStream, deadline: Instant, late: &str) -> Result<(
 
 const CLOSED: &str = "The other side closed the connection.";
 
-/// Once the other side has closed, macOS refuses socket options and writes
-/// fail; say that instead of passing on the raw error.
+/// Once the other side has closed, writes fail; say that instead of passing
+/// on the raw error.
 fn closed_or(error: io::Error) -> Error {
     match error.raw_os_error() {
-        Some(libc::EINVAL | libc::EPIPE | libc::ECONNRESET | libc::ENOTCONN) => Error::new(CLOSED),
+        Some(libc::EPIPE | libc::ECONNRESET | libc::ENOTCONN) => Error::new(CLOSED),
         _ => error.into(),
+    }
+}
+
+/// macOS also refuses socket options on a closed connection, with EINVAL.
+/// Only a socket option call means "closed" by it; on a write it is a real
+/// argument error.
+fn option_closed_or(error: io::Error) -> Error {
+    match error.raw_os_error() {
+        Some(libc::EINVAL) => Error::new(CLOSED),
+        _ => closed_or(error),
     }
 }
 
@@ -161,7 +177,7 @@ fn write_frame<T: Serialize>(mut stream: &UnixStream, value: &T) -> Result<()> {
     while !data.is_empty() {
         stream
             .set_write_timeout(Some(remaining(deadline, FRAME_LATE)?))
-            .map_err(closed_or)?;
+            .map_err(option_closed_or)?;
         match stream.write(data) {
             Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero).into()),
             Ok(size) => data = &data[size..],
@@ -474,6 +490,16 @@ mod tests {
             panic!("half a frame was read as a reply");
         };
         assert_eq!(error.to_string(), "Incomplete protocol frame.");
+    }
+
+    #[test]
+    fn a_close_before_any_reply_says_the_other_side_closed() {
+        let (reader, writer) = UnixStream::pair().unwrap();
+        drop(writer);
+        let Err(error) = read_frame::<Reply>(&reader, REPLY_TIMEOUT, "late") else {
+            panic!("an empty stream was read as a reply");
+        };
+        assert_eq!(error.to_string(), CLOSED);
     }
 
     #[test]

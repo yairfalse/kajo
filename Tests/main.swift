@@ -375,7 +375,12 @@ private func connectToListener(at directory: URL) throws -> Int32 {
 func runInOwnProcess(_ mode: String) throws {
     let check = Process()
     let output = Pipe()
-    check.executableURL = URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL
+    // The running binary itself, not argv[0], which may be a bare name found
+    // through PATH or relative to a directory the harness has since left.
+    guard let executable = Bundle.main.executableURL else {
+        throw KajoError("Could not find the test binary to run \(mode)")
+    }
+    check.executableURL = executable
     check.arguments = [mode]
     check.standardOutput = output
     check.standardError = output
@@ -732,6 +737,10 @@ do {
     case nil: try withTestDirectory { try verify(in: $0, coreOnly: false) }
     case "--core-only" where args.count == 1: try withTestDirectory { try verify(in: $0, coreOnly: true) }
     case "--descriptor-exhaustion" where args.count == 1:
+        // stdout goes to the parent's pipe, where it would be fully buffered
+        // while stderr is not; line-buffer it so PASS and failure lines keep
+        // their order.
+        setvbuf(stdout, nil, _IOLBF, 0)
         try withTestDirectory { try verifyListenerSurvivesDescriptorExhaustion(in: $0) }
     case "--desktop" where args.count == 3:
         try withTestDirectory { try verifyDesktop(appExecutable: URL(fileURLWithPath: args[1]),
