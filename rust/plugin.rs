@@ -228,16 +228,24 @@ pub fn registered_plugins(directory: &Path) -> Result<Vec<Manifest>> {
     Ok(load_config(directory)?.plugins)
 }
 
-/// Registrations made before Kajo refused IDs ending in .json: kajo plugin
-/// run reads such a name as a manifest file, so none is used until removed.
+/// Registrations Kajo cannot use, but can still list and remove: an ID
+/// ending in .json, which kajo plugin run reads as a manifest file, and a
+/// bundled plugin's ID. None is used until removed.
 fn refuse_manifest_names(config: &Config) -> Result<()> {
-    match config.plugins.iter().find(|plugin| plugin.id.ends_with(".json")) {
-        Some(plugin) => Err(Error::new(format!(
-            "plugins.json entry {0}: a plugin ID cannot end in .json, which kajo plugin run reads as a manifest file. Remove it with kajo plugin remove {0} and register it under another ID.",
+    for plugin in &config.plugins {
+        let why = if plugin.id.ends_with(".json") {
+            "a plugin ID cannot end in .json, which kajo plugin run reads as a manifest file"
+        } else if BUNDLED.contains(&plugin.id.as_str()) {
+            "that ID belongs to a plugin bundled with Kajo"
+        } else {
+            continue;
+        };
+        return Err(Error::new(format!(
+            "plugins.json entry {0}: {why}. Remove it with kajo plugin remove {0} and register it under another ID.",
             plugin.id
-        ))),
-        None => Ok(()),
+        )));
     }
+    Ok(())
 }
 
 fn load_config(directory: &Path) -> Result<Config> {
@@ -261,7 +269,7 @@ fn load_config(directory: &Path) -> Result<Config> {
     if config.version != VERSION || config.plugins.len() > PLUGIN_LIMIT {
         return Err(Error::new("Unsupported plugin configuration."));
     }
-    let mut seen = HashSet::from(BUNDLED.map(String::from));
+    let mut seen = HashSet::new();
     for manifest in &config.plugins {
         manifest.validate()?;
         if manifest.id == "builtin"

@@ -1221,3 +1221,68 @@ fn no_registration_can_take_a_bundled_plugins_id() {
     }
     assert!(!data.join("plugins.json").exists());
 }
+
+#[test]
+fn a_registration_with_a_bundled_id_is_refused_until_removed() {
+    let scratch = Scratch::new();
+    let data = private_folder(scratch.0.join("data"));
+    let echo: Value =
+        serde_json::from_str(&fs::read_to_string(echo_plugin(&scratch)).unwrap()).unwrap();
+    for id in ["kajo.workflow", "kajo.git"] {
+        // Written by hand, or registered before Kajo bundled a plugin by that ID.
+        let mine = json!({"version": 1, "id": id, "label": "Mine", "executable": "/bin/cat",
+                          "commands": [{"id": "show", "label": "Show"}]});
+        fs::write(
+            data.join("plugins.json"),
+            json!({"version": 1, "plugins": [echo.clone(), mine]}).to_string(),
+        )
+        .unwrap();
+        let refused = kajo(&data, &scratch.0, &["plugin", "run", "example.echo"]);
+        assert_eq!(
+            stderr_text(&refused),
+            format!(
+                "kajo: plugins.json entry {id}: that ID belongs to a plugin bundled with Kajo. Remove it with kajo plugin remove {id} and register it under another ID.\n"
+            )
+        );
+        // It can still be listed and removed.
+        let list = kajo(&data, &scratch.0, &["plugin", "list"]);
+        assert!(
+            String::from_utf8_lossy(&list.stdout).contains(&format!("{id}\tMine")),
+            "{id}"
+        );
+        assert!(
+            kajo(&data, &scratch.0, &["plugin", "remove", id])
+                .status
+                .success(),
+            "{id}"
+        );
+        let reply = stdout_json(&kajo(&data, &scratch.0, &["plugin", "run", "example.echo"]));
+        assert_eq!(reply["view"]["title"], "Echo");
+    }
+}
+
+#[test]
+fn the_workflow_plugin_keeps_what_a_tool_said_beside_a_usable_report() {
+    let workflow = Workflow::new();
+    workflow.says("toimija", &sessions_report().to_string(), 4);
+    workflow.says_on_stderr(
+        "toimija",
+        "\ntoimija: 1 session marker could not be read\n\n",
+    );
+    let said = row(
+        SESSIONS,
+        "toimija said",
+        "toimija: 1 session marker could not be read",
+    );
+    let sessions = workflow.rows_of(SESSIONS);
+    assert!(sessions.contains(&said), "{sessions:?}");
+    workflow.says_on_stderr("sykli", "sykli: origin was last fetched 3 days ago\n");
+    assert_eq!(
+        workflow.rows_of(PROOF)[0],
+        row(
+            PROOF,
+            "sykli said",
+            "sykli: origin was last fetched 3 days ago"
+        )
+    );
+}

@@ -254,7 +254,7 @@ async fn manage(parent: &gtk::ApplicationWindow) -> Result<Option<String>> {
     }
     if users.is_empty() {
         content.append(&caption(
-            "No user plugins registered. Bundled Git is managed by Kajo.",
+            "No user plugins registered. Kajo manages its bundled Git and Workflow plugins.",
         ));
         dialog.set_response_sensitive(gtk::ResponseType::Accept, false);
     } else {

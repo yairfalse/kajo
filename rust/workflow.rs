@@ -219,6 +219,19 @@ impl Part {
             _ => self.status.push(notice),
         }
     }
+
+    /// Each line `tool` wrote on stderr beside a report it could give,
+    /// kept and cut with its warnings.
+    fn said(&mut self, group: &str, tool: &str, stderr: &str) {
+        let label = format!("{tool} said");
+        for line in stderr
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+        {
+            self.warnings.push(row(group, &label, line));
+        }
+    }
 }
 
 /// The rows that fit Kajo's limits: status notices first, then warnings,
@@ -265,24 +278,35 @@ fn fit(part: Part, heading: usize) -> Vec<Row> {
     rows
 }
 
-/// Run a tool in `directory` and read its JSON. Also gives what the tool
-/// said on stderr, to explain a failure.
+/// What a tool gave: its exit code, its JSON and what it wrote on stderr.
+struct Report {
+    code: Option<i32>,
+    json: Value,
+    stderr: String,
+}
+
+/// Run a tool in `directory` and read its JSON.
 fn tool_json(
     tool: &str,
     executable: &Path,
     args: &[&str],
     directory: &Path,
-) -> std::result::Result<(Option<i32>, Value, String), String> {
+) -> std::result::Result<Report, String> {
     let output = Command::new(executable)
         .args(args)
         .current_dir(directory)
         .output()
         .map_err(|error| format!("Could not run {tool}: {error}"))?;
     let code = output.status.code();
-    let said = said(&output.stderr);
-    let value = serde_json::from_slice(&output.stdout)
-        .map_err(|_| format!("{tool} printed no JSON (exit {}){said}", exit(code)))?;
-    Ok((code, value, said))
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    let json = serde_json::from_slice(&output.stdout).map_err(|_| {
+        format!(
+            "{tool} printed no JSON (exit {}){}",
+            exit(code),
+            said(&stderr)
+        )
+    })?;
+    Ok(Report { code, json, stderr })
 }
 
 fn exit(code: Option<i32>) -> String {
@@ -290,9 +314,8 @@ fn exit(code: Option<i32>) -> String {
 }
 
 /// Stderr as ": <text>", trimmed and at most 1 KiB, or nothing when empty.
-fn said(stderr: &[u8]) -> String {
-    let text = String::from_utf8_lossy(stderr);
-    let text = text.trim();
+fn said(stderr: &str) -> String {
+    let text = stderr.trim();
     if text.is_empty() {
         return String::new();
     }
@@ -306,21 +329,30 @@ fn said(stderr: &[u8]) -> String {
 fn sessions(toimija: &Path, worktree: &Path) -> Part {
     const GROUP: &str = "Sessions · toimija";
     let mut part = Part::default();
-    let mut notice = |label: &str, detail: &str| part.notice(GROUP, label, detail);
     let (code, report) = match tool_json("toimija", toimija, &["sessions", "--json"], worktree) {
-        Ok((code @ Some(0 | 4), report, _)) => (code, report),
-        Ok((code, _, said)) => {
-            notice(
+        Ok(
+            report @ Report {
+                code: Some(0 | 4), ..
+            },
+        ) => {
+            part.said(GROUP, "toimija", &report.stderr);
+            (report.code, report.json)
+        }
+        Ok(report) => {
+            let (code, said) = (exit(report.code), said(&report.stderr));
+            part.notice(
+                GROUP,
                 "Unknown",
-                &format!("toimija exited with {}{said}", exit(code)),
+                &format!("toimija exited with {code}{said}"),
             );
             return part;
         }
         Err(why) => {
-            notice("Unknown", &why);
+            part.notice(GROUP, "Unknown", &why);
             return part;
         }
     };
+    let mut notice = |label: &str, detail: &str| part.notice(GROUP, label, detail);
     // Exit 4 or a coverage other than "available": some sessions may be missing.
     let partial = code == Some(4) || report["coverage"]["status"] != "available";
     if partial {
@@ -383,22 +415,26 @@ fn sessions(toimija: &Path, worktree: &Path) -> Part {
 fn proof(sykli: &Path, worktree: &Path) -> Part {
     const GROUP: &str = "Proof · sykli";
     let mut part = Part::default();
-    let mut notice = |label: &str, detail: &str| part.notice(GROUP, label, detail);
     let report = match tool_json("sykli", sykli, &["status", "--json"], worktree) {
-        Ok((Some(0), report, _)) if report["schema"] == "sykli-branch-status.v1" => report,
-        Ok((code, report, said)) => {
-            let schema = &report["schema"];
-            notice(
-                "Unknown",
-                &format!("sykli exited with {}, schema {schema}{said}", exit(code)),
-            );
+        Ok(report)
+            if report.code == Some(0) && report.json["schema"] == "sykli-branch-status.v1" =>
+        {
+            part.said(GROUP, "sykli", &report.stderr);
+            report.json
+        }
+        Ok(report) => {
+            let (code, said) = (exit(report.code), said(&report.stderr));
+            let schema = &report.json["schema"];
+            let detail = format!("sykli exited with {code}, schema {schema}{said}");
+            part.notice(GROUP, "Unknown", &detail);
             return part;
         }
         Err(why) => {
-            notice("Unknown", &why);
+            part.notice(GROUP, "Unknown", &why);
             return part;
         }
     };
+    let mut notice = |label: &str, detail: &str| part.notice(GROUP, label, detail);
     for warning in report["warnings"].as_array().into_iter().flatten() {
         notice("Warning", &text(warning));
     }
