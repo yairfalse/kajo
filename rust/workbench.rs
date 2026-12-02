@@ -31,7 +31,9 @@ impl ToolView {
         }
     }
 
-    pub fn read(&self, executable: &Path, directory: &Path) -> Result<ViewData> {
+    /// Run the tool in `directory` until `deadline`, in the caller's process
+    /// group: the Workflow plugin's, which Kajo stops as one.
+    pub fn read(&self, executable: &Path, directory: &Path, deadline: Instant) -> Result<ViewData> {
         let (name, args) = self.command();
         if !executable.is_absolute()
             || executable.file_name().and_then(|name| name.to_str()) != Some(name)
@@ -42,7 +44,6 @@ impl ToolView {
             Self::Vessa => directory.canonicalize()?,
             Self::Ohjaa => PathBuf::from(resolve_worktree(directory)?),
         };
-        let timeout = if matches!(self, Self::Vessa) { 45 } else { 10 };
         // Vessa prints the oldest day first; keep the newest when it is long.
         let keep = if matches!(self, Self::Vessa) {
             Keep::Last
@@ -53,9 +54,10 @@ impl ToolView {
             executable,
             args,
             &directory,
-            Instant::now() + Duration::from_secs(timeout),
+            deadline,
             keep,
             PREVIEW_LIMIT,
+            false,
         )?;
         let code = exit_label(output.code);
         let heading = if output.code == Some(4) {
@@ -196,7 +198,10 @@ impl Stream {
 }
 
 /// Run a tool, keeping at most `limit` bytes of its stdout as `keep` says
-/// and the first `PREVIEW_LIMIT` bytes of its stderr.
+/// and the first `PREVIEW_LIMIT` bytes of its stderr. With `own_group` the
+/// tool leads a process group of its own, which a timeout stops whole;
+/// without it the tool stays in the caller's group, for the caller's
+/// supervisor to stop.
 pub(crate) fn capture(
     executable: &Path,
     args: &[&str],
@@ -204,6 +209,7 @@ pub(crate) fn capture(
     deadline: Instant,
     keep: Keep,
     limit: usize,
+    own_group: bool,
 ) -> Result<ToolOutput> {
     let (out_read, out_write) = io::pipe()?;
     let (err_read, err_write) = io::pipe()?;
@@ -215,9 +221,10 @@ pub(crate) fn capture(
         .env("TERM", "dumb")
         .stdin(Stdio::null())
         .stdout(out_write)
-        .stderr(err_write)
-        // Its own process group, so a timeout stops what it started too.
-        .process_group(0);
+        .stderr(err_write);
+    if own_group {
+        command.process_group(0);
+    }
     let mut child = command.spawn()?;
     // Close this process's write ends so each pipe ends with the tool.
     drop(command);
@@ -291,12 +298,15 @@ pub(crate) fn capture(
         })
     })();
     if result.is_err() {
-        // The tool leads a process group with its PID; no unrelated process
-        // is targeted. Give Git and the like a moment to remove lockfiles.
-        let group = -(child.id() as libc::pid_t);
-        unsafe { libc::kill(group, libc::SIGTERM) };
-        std::thread::sleep(Duration::from_millis(50));
-        unsafe { libc::kill(group, libc::SIGKILL) };
+        if own_group {
+            // The tool leads a process group with its PID; no unrelated
+            // process is targeted. Give Git and the like a moment to remove
+            // lockfiles.
+            let group = -(child.id() as libc::pid_t);
+            unsafe { libc::kill(group, libc::SIGTERM) };
+            std::thread::sleep(Duration::from_millis(50));
+            unsafe { libc::kill(group, libc::SIGKILL) };
+        }
         let _ = child.kill();
         let _ = child.wait();
     }
@@ -401,6 +411,8 @@ pub fn work_sessions(executable: &Path, worktrees: &[String]) -> Result<WorkSess
                 deadline,
                 Keep::First,
                 PREVIEW_LIMIT,
+                // In the app, nothing else would stop what toimija starts.
+                true,
             )?;
             if output.truncated {
                 return Err(Error::new(

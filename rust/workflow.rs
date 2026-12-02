@@ -47,14 +47,13 @@ impl Tool {
         }
     }
 
-    /// The command that reads this tool. Each deadline leaves the tool's own
-    /// (`ToolView`'s 10 and 45 seconds) time to say it timed out.
+    /// The command that reads this tool, with the deadline Kajo keeps.
     fn command(self) -> PluginCommand {
         let (id, label, context, seconds) = match self {
             Self::Toimija => ("sessions", "Toimija: Sessions", Context::Worktree, 20),
             Self::Sykli => ("proof", "Sykli: Proof Status", Context::Worktree, 20),
-            Self::Ohjaa => ("briefing", "Ohjaa: Briefing", Context::Worktree, 15),
-            Self::Vessa => ("usage", "Vessa: Token Usage", Context::None, 50),
+            Self::Ohjaa => ("briefing", "Ohjaa: Briefing", Context::Worktree, 10),
+            Self::Vessa => ("usage", "Vessa: Token Usage", Context::None, 45),
         };
         PluginCommand {
             id: id.into(),
@@ -171,21 +170,30 @@ pub fn invoke(request: Invocation, tools: &Tools) -> Result<View> {
     let executable = tools
         .path(tool)
         .ok_or_else(|| Error::new(format!("{} is not installed.", tool.name())))?;
+    // Kajo stops the plugin's process group, and with it the tool and what
+    // the tool started, at the command's deadline or when its view closes.
+    // The tools stay in that group; this deadline only backs Kajo's up when
+    // the plugin runs on its own.
+    let deadline = Instant::now() + tool.command().timeout() + Duration::from_secs(5);
     if tool == Tool::Vessa {
         // Usage is recorded per user, not per checkout.
         let home = env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from);
-        return Ok(text_view(ToolView::Vessa.read(executable, &home)?));
+        return Ok(text_view(
+            ToolView::Vessa.read(executable, &home, deadline)?,
+        ));
     }
     let worktree = request
         .worktree
         .ok_or_else(|| Error::new("Run this from a tab in a Git worktree."))?;
     let worktree = Path::new(&worktree);
-    // Stop the tool in time to say so before Kajo stops the plugin.
-    let deadline = Instant::now() + tool.command().timeout() - Duration::from_secs(2);
     let part = match tool {
         Tool::Toimija => sessions(executable, worktree, deadline),
         Tool::Sykli => proof(executable, worktree, deadline),
-        _ => return Ok(text_view(ToolView::Ohjaa.read(executable, worktree)?)),
+        _ => {
+            return Ok(text_view(
+                ToolView::Ohjaa.read(executable, worktree, deadline)?,
+            ))
+        }
     };
     let text = format!("Worktree: {}", worktree.display());
     // Count the text as Kajo reads it: JSON, where a quote, a backslash or a
@@ -309,6 +317,7 @@ fn tool_json(
         deadline,
         Keep::First,
         REPORT_LIMIT,
+        false,
     )
     .map_err(|error| format!("Could not run {tool}: {error}"))?;
     let code = output.code;
