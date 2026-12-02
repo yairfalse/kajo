@@ -66,15 +66,27 @@ impl ToolView {
         } else {
             format!("Worktree: {}", directory.display())
         };
-        let body = plain_output(&output.bytes);
-        let text = match (output.truncated, keep) {
-            (false, _) => format!("{scope}\n{heading}\n\n{body}"),
-            (true, Keep::First) => format!("{scope}\n{heading}\n\n{body}\n[Output truncated]"),
-            (true, Keep::Last) => format!(
-                "{scope}\n{heading}\n\n[Earlier output cut: showing the last {} KiB]\n{body}",
+        // What the tool said on stderr (warnings, errors) comes first and whole;
+        // only its report on stdout is cut.
+        let mut text = format!("{scope}\n{heading}\n\n");
+        let messages = plain_output(&output.stderr);
+        if !messages.trim().is_empty() {
+            text.push_str(messages.trim_end());
+            text.push('\n');
+            if output.stderr_truncated {
+                text.push_str("[Messages truncated]\n");
+            }
+            text.push('\n');
+        }
+        let body = plain_output(&output.stdout);
+        match (output.truncated, keep) {
+            (false, _) => text.push_str(&body),
+            (true, Keep::First) => text.push_str(&format!("{body}\n[Output truncated]")),
+            (true, Keep::Last) => text.push_str(&format!(
+                "[Earlier output cut: showing the last {} KiB]\n{body}",
                 PREVIEW_LIMIT / 1024
-            ),
-        };
+            )),
+        }
         Ok(ViewData {
             title: format!("{name} {}", args.join(" ")),
             text,
@@ -103,11 +115,65 @@ enum Keep {
 }
 
 struct ToolOutput {
-    bytes: Vec<u8>,
+    stdout: Vec<u8>,
     truncated: bool,
+    stderr: Vec<u8>,
+    stderr_truncated: bool,
     code: Option<i32>,
 }
 
+/// One output stream, kept within `PREVIEW_LIMIT`.
+struct Stream {
+    bytes: Vec<u8>,
+    truncated: bool,
+    keep: Keep,
+}
+
+impl Stream {
+    fn new(keep: Keep) -> Self {
+        Self {
+            bytes: Vec::new(),
+            truncated: false,
+            keep,
+        }
+    }
+
+    fn take(&mut self, chunk: &[u8]) {
+        match self.keep {
+            Keep::First => {
+                let kept = chunk.len().min(PREVIEW_LIMIT - self.bytes.len());
+                self.bytes.extend_from_slice(&chunk[..kept]);
+                self.truncated |= kept < chunk.len();
+            }
+            Keep::Last => {
+                self.bytes.extend_from_slice(chunk);
+                // Drop the oldest bytes in batches, not on every read.
+                if self.bytes.len() > 2 * PREVIEW_LIMIT {
+                    self.bytes.drain(..self.bytes.len() - PREVIEW_LIMIT);
+                    self.truncated = true;
+                }
+            }
+        }
+    }
+
+    fn finish(mut self) -> (Vec<u8>, bool) {
+        if matches!(self.keep, Keep::Last) {
+            if self.bytes.len() > PREVIEW_LIMIT {
+                self.bytes.drain(..self.bytes.len() - PREVIEW_LIMIT);
+                self.truncated = true;
+            }
+            // Start on a whole line rather than in the middle of one.
+            if self.truncated {
+                if let Some(newline) = self.bytes.iter().position(|&byte| byte == b'\n') {
+                    self.bytes.drain(..=newline);
+                }
+            }
+        }
+        (self.bytes, self.truncated)
+    }
+}
+
+/// Run a tool, keeping its stdout as `keep` says and the start of its stderr.
 fn capture(
     executable: &Path,
     args: &[&str],
@@ -115,7 +181,8 @@ fn capture(
     deadline: Instant,
     keep: Keep,
 ) -> Result<ToolOutput> {
-    let (mut input, output) = io::pipe()?;
+    let (out_read, out_write) = io::pipe()?;
+    let (err_read, err_write) = io::pipe()?;
     let mut command = Command::new(executable);
     command
         .args(args)
@@ -123,27 +190,33 @@ fn capture(
         .env("NO_COLOR", "1")
         .env("TERM", "dumb")
         .stdin(Stdio::null())
-        .stdout(output.try_clone()?)
-        .stderr(output);
+        .stdout(out_write)
+        .stderr(err_write);
     let mut child = command.spawn()?;
+    // Close this process's write ends so each pipe ends with the tool.
     drop(command);
     let result = (|| {
-        let mut bytes = Vec::new();
+        let mut readers = [Some(out_read), Some(err_read)];
+        let mut streams = [Stream::new(keep), Stream::new(Keep::First)];
         let mut chunk = [0; 8192];
-        let mut truncated = false;
-        loop {
+        while readers.iter().any(Option::is_some) {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 return Err(Error::new("The tool timed out."));
             }
-            let mut descriptor = libc::pollfd {
-                fd: input.as_raw_fd(),
+            let mut descriptors = readers.each_ref().map(|reader| libc::pollfd {
+                fd: reader.as_ref().map_or(-1, |reader| reader.as_raw_fd()),
                 events: libc::POLLIN,
                 revents: 0,
+            });
+            // Poll only the read ends of the pipes owned by this invocation.
+            let ready = unsafe {
+                libc::poll(
+                    descriptors.as_mut_ptr(),
+                    descriptors.len() as _,
+                    remaining.as_millis().max(1) as i32,
+                )
             };
-            // Poll only the read end of the pipe owned by this invocation.
-            let ready =
-                unsafe { libc::poll(&mut descriptor, 1, remaining.as_millis().max(1) as i32) };
             if ready == 0 {
                 return Err(Error::new("The tool timed out."));
             }
@@ -154,34 +227,17 @@ fn capture(
                 }
                 return Err(error.into());
             }
-            let count = input.read(&mut chunk)?;
-            if count == 0 {
-                break;
-            }
-            match keep {
-                Keep::First => {
-                    let kept = count.min(PREVIEW_LIMIT - bytes.len());
-                    bytes.extend_from_slice(&chunk[..kept]);
-                    truncated |= kept < count;
+            for (index, descriptor) in descriptors.iter().enumerate() {
+                if descriptor.revents == 0 {
+                    continue;
                 }
-                Keep::Last => {
-                    bytes.extend_from_slice(&chunk[..count]);
-                    // Drop the oldest bytes in batches, not on every read.
-                    if bytes.len() > 2 * PREVIEW_LIMIT {
-                        bytes.drain(..bytes.len() - PREVIEW_LIMIT);
-                        truncated = true;
-                    }
+                let Some(reader) = readers[index].as_mut() else {
+                    continue;
+                };
+                match reader.read(&mut chunk)? {
+                    0 => readers[index] = None,
+                    count => streams[index].take(&chunk[..count]),
                 }
-            }
-        }
-        if matches!(keep, Keep::Last) && bytes.len() > PREVIEW_LIMIT {
-            bytes.drain(..bytes.len() - PREVIEW_LIMIT);
-            truncated = true;
-        }
-        if truncated && matches!(keep, Keep::Last) {
-            // Start on a whole line rather than in the middle of one.
-            if let Some(newline) = bytes.iter().position(|&byte| byte == b'\n') {
-                bytes.drain(..=newline);
             }
         }
         let exit = loop {
@@ -193,9 +249,14 @@ fn capture(
             }
             std::thread::sleep(Duration::from_millis(10));
         };
+        let [stdout, stderr] = streams;
+        let (stdout, truncated) = stdout.finish();
+        let (stderr, stderr_truncated) = stderr.finish();
         Ok(ToolOutput {
-            bytes,
+            stdout,
             truncated,
+            stderr,
+            stderr_truncated,
             code: exit.code(),
         })
     })();
@@ -287,14 +348,17 @@ pub fn work_sessions(executable: &Path, worktrees: &[String]) -> Result<WorkSess
                 ));
             }
             if !matches!(output.code, Some(0 | 4)) {
+                let said = match plain_output(&output.stderr).trim() {
+                    "" => plain_output(&output.stdout).trim().to_string(),
+                    said => said.to_string(),
+                };
                 return Err(Error::new(format!(
-                    "Toimija exited with {}: {}",
-                    exit_label(output.code),
-                    plain_output(&output.bytes).trim()
+                    "Toimija exited with {}: {said}",
+                    exit_label(output.code)
                 )));
             }
             let report: SourceSessions =
-                serde_json::from_slice(&output.bytes).map_err(|error| {
+                serde_json::from_slice(&output.stdout).map_err(|error| {
                     Error::new(format!(
                         "Toimija returned an invalid session report (exit {}): {error}",
                         exit_label(output.code)

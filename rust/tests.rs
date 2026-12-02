@@ -759,6 +759,46 @@ fn workbench_tool_preserves_nonzero_exit_and_explicit_worktree() {
 }
 
 #[test]
+fn vessa_warnings_stay_whole_above_a_cut_history() {
+    use crate::workbench::ToolView;
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = Fixture::new();
+    let history = fixture.0.join("usage.txt");
+    let lines: String = (0..4000)
+        .map(|day| format!("day {day:05} · {}\n", "x".repeat(60)))
+        .collect();
+    fs::write(&history, &lines).unwrap();
+    // Like vessa: warnings on stderr first, then the history on stdout.
+    let command = fixture.0.join("vessa");
+    fs::write(
+        &command,
+        format!(
+            "#!/bin/sh\necho 'warning: 3 sessions could not be read' >&2\n/bin/cat '{}'\nexit 4\n",
+            history.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&command, fs::Permissions::from_mode(0o755)).unwrap();
+    let view = ToolView::Vessa.read(&command, &fixture.0).unwrap();
+    let warning = view
+        .text
+        .find("warning: 3 sessions could not be read")
+        .expect("the warning was cut");
+    let cut = view
+        .text
+        .find("[Earlier output cut: showing the last 128 KiB]")
+        .expect("the cut is stated");
+    assert!(warning < cut, "the warning is not above the history");
+    assert!(view
+        .text
+        .starts_with("Local recorded usage, grouped by UTC day\nPartial coverage (exit 4)\n"));
+    assert!(view
+        .text
+        .contains(&format!("day 03999 · {}\n", "x".repeat(60))));
+    assert!(!view.text.contains("day 00000 ·"));
+}
+
+#[test]
 fn long_vessa_usage_keeps_the_newest_days_and_says_earlier_ones_were_cut() {
     use crate::workbench::ToolView;
     use std::os::unix::fs::PermissionsExt;
