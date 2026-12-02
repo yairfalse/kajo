@@ -8,10 +8,14 @@
   "required": ["version"],
   "properties": {
     "version": {"const": 1},
-    "view": {"$ref": "#/$defs/view"},
-    "error": {"description": "A message Kajo shows in place of the view.", "type": "string"}
+    "view": {"oneOf": [{"$ref": "#/$defs/view"}, {"type": "null"}]},
+    "error": {"description": "A message Kajo shows in place of the view.", "type": ["string", "null"]}
   },
-  "oneOf": [{"required": ["view"]}, {"required": ["error"]}],
+  "$comment": "Exactly one of view and error; Kajo reads null as absent.",
+  "oneOf": [
+    {"required": ["view"], "properties": {"view": {"type": "object"}, "error": {"type": "null"}}},
+    {"required": ["error"], "properties": {"error": {"type": "string"}, "view": {"type": "null"}}}
+  ],
   "$defs": {
     "label": {
       "description": "1–160 bytes, not blank, without control characters.",

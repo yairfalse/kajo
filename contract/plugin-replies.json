@@ -25,6 +25,16 @@
       "error": "Repository unavailable."
     },
     {
+      "case": "a null error beside a view is no error",
+      "stdout": {"version": 1, "view": {"title": "Fine"}, "error": null},
+      "view": {"title": "Fine", "text": "", "rows": []}
+    },
+    {
+      "case": "a null view beside an error is no view",
+      "stdout": {"version": 1, "view": null, "error": "Not today."},
+      "error": "Not today."
+    },
+    {
       "case": "a reply carries a view or an error, not both",
       "stdout": {"version": 1, "view": {"title": "Both"}, "error": "Also failed."},
       "error": "Invalid plugin reply: give a view or an error, not both."
