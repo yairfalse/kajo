@@ -861,3 +861,38 @@ fn the_workflow_example_says_branch_proof_is_unknown_without_a_branch_list() {
         );
     }
 }
+
+#[test]
+fn the_workflow_example_cuts_list_rows_before_any_warning() {
+    let workflow = Workflow::new();
+    let mut sessions = sessions_report();
+    let session = sessions["sessions"][0].clone();
+    sessions["sessions"] = (0..300)
+        .map(|index| {
+            let mut session = session.clone();
+            session["intent"] = json!(format!("{index:03} {}", "i".repeat(4000)));
+            session
+        })
+        .collect();
+    sessions["warnings"] =
+        json!([{"severity": "warning", "message": "two sessions share a branch"}]);
+    workflow.says("toimija", &sessions.to_string(), 0);
+    let mut branches = branch_report(&["main", "feature"]);
+    branches["warnings"] = json!(["proof store unreadable"]);
+    workflow.says("sykli", &branches.to_string(), 0);
+    let (_, rows) = workflow.run();
+    for warning in [
+        row(SESSIONS, "Warning", "two sessions share a branch"),
+        row(PROOF, "Warning", "proof store unreadable"),
+    ] {
+        assert!(rows.contains(&warning), "{warning:?} was cut");
+    }
+    let last = rows.last().unwrap();
+    assert_eq!((last.0.as_str(), last.1.as_str()), ("Kajo", "More rows"));
+    // 300 sessions here, 1 elsewhere and 2 branches; every row not shown is counted.
+    let listed = rows
+        .iter()
+        .filter(|row| row.1 != "Warning" && row.0 != "Kajo")
+        .count();
+    assert_eq!(last.2, format!("{} not shown", 303 - listed));
+}

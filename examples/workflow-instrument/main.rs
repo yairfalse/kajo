@@ -48,28 +48,54 @@ fn run() -> Result<Value, String> {
                 "Add \"{flag}\" and an absolute path to the manifest's arguments."
             ))
     };
-    let mut rows = Vec::new();
-    sessions(&tool("--toimija")?, &mut rows);
-    proof(&tool("--sykli")?, &mut rows);
+    let parts = [sessions(&tool("--toimija")?), proof(&tool("--sykli")?)];
     let text = format!("Worktree: {worktree}");
-    // Keep the rows that fit both limits, with room for the title, the text
-    // and a last row that says how many were left out.
-    let mut used = text.len() + 1024;
-    let mut kept = 0;
-    for row in &rows {
+    Ok(json!({"title": "Workflow", "text": text, "rows": fit(parts, text.len())}))
+}
+
+/// What one tool said: notices (unknowns, partial coverage, warnings) that
+/// must be seen, and its list, which is cut first when the view is too big.
+#[derive(Default)]
+struct Part {
+    notices: Vec<Value>,
+    list: Vec<Value>,
+}
+
+/// The rows that fit Kajo's limits, each part's notices before its list.
+/// Notices are kept first, then list rows in order; a last row says how many
+/// were left out.
+fn fit<const N: usize>(parts: [Part; N], text: usize) -> Vec<Value> {
+    let notices = parts.iter().flat_map(|part| &part.notices);
+    let lists = parts.iter().flat_map(|part| &part.list);
+    let total = notices.clone().count() + lists.clone().count();
+    let mut used = text + 1024;
+    let mut fits = 0;
+    for row in notices.clone().chain(lists) {
         used += row.to_string().len() + 1;
-        if kept == ROW_LIMIT || used > REPLY_LIMIT {
+        if fits == ROW_LIMIT || used > REPLY_LIMIT {
             break;
         }
-        kept += 1;
+        fits += 1;
     }
-    if kept < rows.len() {
-        kept = kept.min(ROW_LIMIT - 1);
-        let hidden = rows.len() - kept;
-        rows.truncate(kept);
-        rows.push(row("Kajo", "More rows", &format!("{hidden} not shown")));
+    if fits < total {
+        fits = fits.min(ROW_LIMIT - 1);
     }
-    Ok(json!({"title": "Workflow", "text": text, "rows": rows}))
+    let mut notices_left = fits.min(notices.count());
+    let mut list_left = fits - notices_left;
+    let mut rows = Vec::new();
+    for part in parts {
+        let notices = part.notices.len().min(notices_left);
+        let list = part.list.len().min(list_left);
+        notices_left -= notices;
+        list_left -= list;
+        rows.extend(part.notices.into_iter().take(notices));
+        rows.extend(part.list.into_iter().take(list));
+    }
+    if fits < total {
+        let hidden = format!("{} not shown", total - fits);
+        rows.push(row("Kajo", "More rows", &hidden));
+    }
+    rows
 }
 
 /// Run a tool in the current directory, which is the worktree, and read its JSON.
@@ -84,18 +110,20 @@ fn tool_json(program: &str, args: &[&str]) -> Result<(Option<i32>, Value), Strin
     Ok((code, value))
 }
 
-fn sessions(toimija: &str, rows: &mut Vec<Value>) {
+fn sessions(toimija: &str) -> Part {
     const GROUP: &str = "Sessions · toimija";
+    let mut part = Part::default();
+    let mut notice = |label: &str, detail: &str| part.notices.push(row(GROUP, label, detail));
     let (code, report) = match tool_json(toimija, &["sessions", "--json"]) {
         Ok((code @ Some(0 | 4), report)) => (code, report),
         Ok((code, _)) => {
-            return rows.push(row(
-                GROUP,
-                "Unknown",
-                &format!("toimija exited with {code:?}"),
-            ))
+            notice("Unknown", &format!("toimija exited with {code:?}"));
+            return part;
         }
-        Err(why) => return rows.push(row(GROUP, "Unknown", &why)),
+        Err(why) => {
+            notice("Unknown", &why);
+            return part;
+        }
     };
     // Exit 4 or a coverage other than "available": some sessions may be missing.
     let partial = code == Some(4) || report["coverage"]["status"] != "available";
@@ -105,11 +133,10 @@ fn sessions(toimija: &str, rows: &mut Vec<Value>) {
         let reason = report["coverage"]["reason"].as_str();
         let reason = reason.unwrap_or("toimija gave no reason");
         let exit = code.map_or("unknown".into(), |code| code.to_string());
-        let detail = format!("{reason} (exit {exit})");
-        rows.push(row(GROUP, "Coverage is partial", &detail));
+        notice("Coverage is partial", &format!("{reason} (exit {exit})"));
     }
     for warning in report["warnings"].as_array().into_iter().flatten() {
-        rows.push(row(GROUP, "Warning", &text(&warning["message"])));
+        notice("Warning", &text(&warning["message"]));
     }
     // Without its lists the report says nothing about who is working.
     // `elsewhere` is left out when empty.
@@ -119,12 +146,14 @@ fn sessions(toimija: &str, rows: &mut Vec<Value>) {
         value => value.as_array().map(Vec::as_slice),
     };
     let (Some(listed), Some(elsewhere)) = (listed, elsewhere) else {
-        let why = "toimija's report has no list of sessions";
-        return rows.push(row(GROUP, "Unknown", why));
+        notice("Unknown", "toimija's report has no list of sessions");
+        return part;
     };
+    if listed.is_empty() && elsewhere.is_empty() && !partial {
+        notice("No sessions", "toimija lists none for this repository");
+    }
     // This worktree's sessions, then those in the clone's other worktrees or
     // started outside any repository with this one in scope.
-    let before = rows.len();
     for session in listed.iter().chain(elsewhere) {
         let label = format!(
             "{} · {}",
@@ -137,33 +166,36 @@ fn sessions(toimija: &str, rows: &mut Vec<Value>) {
             text(&session["branch"]),
             text(&session["worktree"])
         );
-        rows.push(row(GROUP, &label, &detail));
+        part.list.push(row(GROUP, &label, &detail));
     }
-    if rows.len() == before && !partial {
-        rows.push(row(
-            GROUP,
-            "No sessions",
-            "toimija lists none for this repository",
-        ));
-    }
+    part
 }
 
-fn proof(sykli: &str, rows: &mut Vec<Value>) {
+fn proof(sykli: &str) -> Part {
     const GROUP: &str = "Proof · sykli";
+    let mut part = Part::default();
+    let mut notice = |label: &str, detail: &str| part.notices.push(row(GROUP, label, detail));
     let report = match tool_json(sykli, &["status", "--json"]) {
         Ok((Some(0), report)) if report["schema"] == "sykli-branch-status.v1" => report,
         Ok((code, report)) => {
-            let detail = format!("sykli exited with {code:?}, schema {}", report["schema"]);
-            return rows.push(row(GROUP, "Unknown", &detail));
+            let schema = &report["schema"];
+            notice(
+                "Unknown",
+                &format!("sykli exited with {code:?}, schema {schema}"),
+            );
+            return part;
         }
-        Err(why) => return rows.push(row(GROUP, "Unknown", &why)),
+        Err(why) => {
+            notice("Unknown", &why);
+            return part;
+        }
     };
     for warning in report["warnings"].as_array().into_iter().flatten() {
-        rows.push(row(GROUP, "Warning", &text(warning)));
+        notice("Warning", &text(warning));
     }
     let Some(branches) = report["branches"].as_array() else {
-        let why = "sykli's report has no list of branches";
-        return rows.push(row(GROUP, "Unknown", why));
+        notice("Unknown", "sykli's report has no list of branches");
+        return part;
     };
     for branch in branches {
         let current = if branch["current"] == true {
@@ -171,6 +203,7 @@ fn proof(sykli: &str, rows: &mut Vec<Value>) {
         } else {
             ""
         };
+        let label = format!("{}{current}", text(&branch["branch"]));
         let detail = format!(
             "proof {} · review {} · {} ahead, {} behind",
             text(&branch["proof"]),
@@ -178,12 +211,9 @@ fn proof(sykli: &str, rows: &mut Vec<Value>) {
             text(&branch["ahead"]),
             text(&branch["behind"])
         );
-        rows.push(row(
-            GROUP,
-            &format!("{}{current}", text(&branch["branch"])),
-            &detail,
-        ));
+        part.list.push(row(GROUP, &label, &detail));
     }
+    part
 }
 
 /// A field as text. Anything missing or null is "unknown".
