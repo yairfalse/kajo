@@ -16,11 +16,36 @@ use std::{
 };
 
 pub const VERSION: u32 = 1;
+
+// The plugin limits. contract/*.schema.json states the same numbers, and
+// Tests/plugin_host.rs fails when the two disagree.
+/// Bytes in one request, including its trailing newline.
 pub const INPUT_LIMIT: usize = 32 * 1024;
-const REPLY_LIMIT: usize = 1024 * 1024;
+/// Bytes of stdout in one reply.
+pub const REPLY_LIMIT: usize = 1024 * 1024;
+/// Bytes of one row action's `input`, serialized as compact JSON.
+pub const ACTION_INPUT_LIMIT: usize = INPUT_LIMIT / 2;
+pub const ROW_LIMIT: usize = 1000;
+pub const ACTION_LIMIT: usize = 6;
+pub const LANE_LIMIT: usize = 128;
+/// Bytes in a view title and in plugin, command and action labels.
+pub const TITLE_BYTES: usize = 160;
+pub const ROW_LABEL_BYTES: usize = 4096;
+pub const GROUP_BYTES: usize = 160;
+pub const DETAIL_BYTES: usize = 8192;
+pub const LANE_BYTES: usize = 160;
+pub const LANE_CHARACTERS: &str = " *|/\\-_.";
+/// Bytes in a plugin or command ID.
+pub const ID_BYTES: usize = 80;
+pub const ARGUMENT_LIMIT: usize = 64;
+pub const ARGUMENT_BYTES: usize = 4096;
+pub const COMMAND_LIMIT: usize = 64;
+/// Plugin runs at once, across all plugins.
+pub const RUN_LIMIT: usize = 4;
+/// User plugins in plugins.json, besides bundled Git.
+pub const PLUGIN_LIMIT: usize = 32;
 const BUNDLED_GIT: &str = "kajo.git";
 const CONFIG_LIMIT: usize = 64 * 1024;
-const PLUGIN_LIMIT: usize = 32;
 /// How long a command may run when its manifest does not say.
 pub const DEFAULT_TIMEOUT_SECONDS: u64 = 8;
 /// The longest deadline a command may declare.
@@ -359,9 +384,6 @@ impl Manifest {
         if !self.executable.is_absolute() {
             return Err(Error::new("Use an absolute path to the plugin executable."));
         }
-        if !self.commands.iter().all(PluginCommand::valid_timeout) {
-            return Err(Error::new("Use a command timeout_seconds of 1–60."));
-        }
         self.validate()?;
         if !fs::metadata(&self.executable)
             .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
@@ -412,29 +434,65 @@ impl Manifest {
     }
 
     fn validate(&self) -> Result<()> {
-        let mut seen = HashSet::new();
-        if self.version != VERSION
-            || !identifier(&self.id)
-            || !label(&self.label)
-            || !self.executable.is_absolute()
-            || self.arguments.len() > 64
-            || self
-                .arguments
-                .iter()
-                .any(|arg| arg.len() > 4096 || arg.contains('\0'))
-            || self.commands.is_empty()
-            || self.commands.len() > 64
-            || !self.commands.iter().all(|cmd| {
-                identifier(&cmd.id)
-                    && !cmd.id.contains('.')
-                    && label(&cmd.label)
-                    && cmd.valid_timeout()
-                    && seen.insert(&cmd.id)
-            })
-        {
-            return Err(Error::new("Invalid plugin manifest."));
+        match self.problem() {
+            Some(problem) => Err(Error::new(format!("Invalid plugin manifest: {problem}."))),
+            None => Ok(()),
         }
-        Ok(())
+    }
+
+    /// The first rule this manifest breaks, if any.
+    fn problem(&self) -> Option<String> {
+        if self.version != VERSION {
+            return Some(format!("version must be {VERSION}"));
+        }
+        if !identifier(&self.id) {
+            return Some(format!(
+                "id must be 1–{ID_BYTES} lowercase ASCII letters, digits, dots or hyphens"
+            ));
+        }
+        if !label(&self.label) {
+            return Some(format!("label {LABEL_RULE}"));
+        }
+        if !self.executable.is_absolute() {
+            return Some("executable must be an absolute path".into());
+        }
+        if self.arguments.len() > ARGUMENT_LIMIT {
+            return Some(format!("at most {ARGUMENT_LIMIT} arguments"));
+        }
+        if let Some(index) = self
+            .arguments
+            .iter()
+            .position(|arg| arg.len() > ARGUMENT_BYTES || arg.contains('\0'))
+        {
+            return Some(format!(
+                "arguments[{index}] must be at most {ARGUMENT_BYTES} bytes without NUL"
+            ));
+        }
+        if self.commands.is_empty() || self.commands.len() > COMMAND_LIMIT {
+            return Some(format!("declare 1–{COMMAND_LIMIT} commands"));
+        }
+        let mut seen = HashSet::new();
+        for (index, command) in self.commands.iter().enumerate() {
+            if !identifier(&command.id) || command.id.contains('.') {
+                return Some(format!(
+                    "commands[{index}].id must be 1–{ID_BYTES} lowercase ASCII letters, digits or hyphens"
+                ));
+            }
+            if !label(&command.label) {
+                return Some(format!("commands[{index}].label {LABEL_RULE}"));
+            }
+            if !command.valid_timeout() {
+                return Some(format!(
+                    "commands[{index}].timeout_seconds must be 1–{TIMEOUT_LIMIT_SECONDS}"
+                ));
+            }
+            if !seen.insert(&command.id) {
+                return Some(format!(
+                    "commands[{index}].id repeats an earlier command ID"
+                ));
+            }
+        }
+        None
     }
 
     pub fn invoke_registered(
@@ -547,53 +605,107 @@ impl Manifest {
             self.validate_view(&view)?;
             return Ok(view);
         }
-        let reply: Reply = serde_json::from_slice(&output.stdout)?;
+        let reply: Reply = serde_json::from_slice(&output.stdout)
+            .map_err(|error| Error::new(format!("Invalid plugin reply: {error}.")))?;
         match (reply.version, reply.view, reply.error) {
             (VERSION, Some(view), None) => {
                 self.validate_view(&view)?;
                 Ok(view)
             }
             (VERSION, None, Some(error)) => Err(Error::new(error)),
-            _ => Err(Error::new("Invalid plugin reply.")),
+            (VERSION, Some(_), Some(_)) => Err(Error::new(
+                "Invalid plugin reply: give a view or an error, not both.",
+            )),
+            (VERSION, None, None) => {
+                Err(Error::new("Invalid plugin reply: give a view or an error."))
+            }
+            _ => Err(Error::new(format!(
+                "Invalid plugin reply: version must be {VERSION}."
+            ))),
         }
     }
 
     fn validate_view(&self, view: &View) -> Result<()> {
-        if !label(&view.title)
-            || view.rows.len() > 1000
-            || view.rows.iter().any(|row| {
-                row.actions.len() > 6
-                    || row.label.len() > 4096
-                    || row.group.len() > 160
-                    || row.detail.len() > 8192
-                    || row.lanes.len() > 128
-                    || row.lanes.iter().any(|line| {
-                        line.len() > 160 || !line.bytes().all(|byte| b" *|/\\-_.".contains(&byte))
-                    })
-                    || row.actions.iter().any(|action| {
-                        !label(&action.label)
-                            || self.command(&action.command).is_err()
-                            || serde_json::to_vec(&action.input)
-                                .map_or(true, |bytes| bytes.len() > INPUT_LIMIT / 2)
-                    })
-            })
-        {
-            return Err(Error::new("Invalid plugin view."));
+        match self.view_problem(view) {
+            Some(problem) => Err(Error::new(format!("Invalid plugin view: {problem}."))),
+            None => Ok(()),
         }
-        Ok(())
+    }
+
+    /// The first rule this view breaks, if any.
+    fn view_problem(&self, view: &View) -> Option<String> {
+        if !label(&view.title) {
+            return Some(format!("title {LABEL_RULE}"));
+        }
+        if view.rows.len() > ROW_LIMIT {
+            return Some(format!("{} rows; at most {ROW_LIMIT}", view.rows.len()));
+        }
+        for (index, row) in view.rows.iter().enumerate() {
+            for (field, value, limit) in [
+                ("label", &row.label, ROW_LABEL_BYTES),
+                ("group", &row.group, GROUP_BYTES),
+                ("detail", &row.detail, DETAIL_BYTES),
+            ] {
+                if value.len() > limit {
+                    return Some(format!(
+                        "rows[{index}].{field} is {} bytes; at most {limit}",
+                        value.len()
+                    ));
+                }
+            }
+            if row.lanes.len() > LANE_LIMIT {
+                return Some(format!(
+                    "rows[{index}] has {} lanes; at most {LANE_LIMIT}",
+                    row.lanes.len()
+                ));
+            }
+            if let Some(lane) = row.lanes.iter().position(|line| {
+                line.len() > LANE_BYTES || !line.chars().all(|ch| LANE_CHARACTERS.contains(ch))
+            }) {
+                return Some(format!(
+                    "rows[{index}].lanes[{lane}] may hold only spaces and {} in at most {LANE_BYTES} bytes",
+                    LANE_CHARACTERS.trim_start()
+                ));
+            }
+            if row.actions.len() > ACTION_LIMIT {
+                return Some(format!(
+                    "rows[{index}] has {} actions; at most {ACTION_LIMIT}",
+                    row.actions.len()
+                ));
+            }
+            for (number, action) in row.actions.iter().enumerate() {
+                let at = format!("rows[{index}].actions[{number}]");
+                if !label(&action.label) {
+                    return Some(format!("{at}.label {LABEL_RULE}"));
+                }
+                if self.command(&action.command).is_err() {
+                    return Some(format!("{at}.command names no command in this manifest"));
+                }
+                let size =
+                    serde_json::to_vec(&action.input).map_or(usize::MAX, |bytes| bytes.len());
+                if size > ACTION_INPUT_LIMIT {
+                    return Some(format!(
+                        "{at}.input is {size} bytes as JSON; at most {ACTION_INPUT_LIMIT}"
+                    ));
+                }
+            }
+        }
+        None
     }
 }
 
+const LABEL_RULE: &str = "must be 1–160 bytes, not blank, without control characters";
+
 fn identifier(value: &str) -> bool {
     !value.is_empty()
-        && value.len() <= 80
+        && value.len() <= ID_BYTES
         && value
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b".-".contains(&b))
 }
 
 fn label(value: &str) -> bool {
-    !value.trim().is_empty() && value.len() <= 160 && !value.chars().any(char::is_control)
+    !value.trim().is_empty() && value.len() <= TITLE_BYTES && !value.chars().any(char::is_control)
 }
 
 type RunningMap = Mutex<BTreeMap<String, Arc<AtomicBool>>>;
@@ -609,7 +721,11 @@ struct Running<'a> {
 impl<'a> Running<'a> {
     fn start(ticket: &'a str) -> Result<Self> {
         let mut map = running().lock().expect("plugin registry");
-        if ticket.is_empty() || ticket.len() > 80 || map.len() >= 4 || map.contains_key(ticket) {
+        if ticket.is_empty()
+            || ticket.len() > 80
+            || map.len() >= RUN_LIMIT
+            || map.contains_key(ticket)
+        {
             return Err(Error::new(
                 "Too many plugin requests or invalid invocation ID.",
             ));

@@ -27,29 +27,29 @@
     {
       "case": "a reply carries a view or an error, not both",
       "stdout": {"version": 1, "view": {"title": "Both"}, "error": "Also failed."},
-      "error": "Invalid plugin reply."
+      "error": "Invalid plugin reply: give a view or an error, not both."
     },
     {
       "case": "another reply version is refused",
       "stdout": {"version": 2, "view": {"title": "Future"}},
-      "error": "Invalid plugin reply."
+      "error": "Invalid plugin reply: version must be 1."
     },
     {
       "case": "an action names a command in the same manifest",
       "stdout": {"version": 1, "view": {"title": "Review", "rows": [
         {"label": "Row", "actions": [{"command": "delete-everything", "label": "Go"}]}
       ]}},
-      "error": "Invalid plugin view."
+      "error": "Invalid plugin view: rows[0].actions[0].command names no command in this manifest."
     },
     {
       "case": "lanes are topology characters, not markup",
       "stdout": {"version": 1, "view": {"title": "Graph", "rows": [{"label": "Row", "lanes": ["<b>*</b>"]}]}},
-      "error": "Invalid plugin view."
+      "error": "Invalid plugin view: rows[0].lanes[0] may hold only spaces and *|/\\-_. in at most 160 bytes."
     },
     {
       "case": "a view has a title",
       "stdout": {"version": 1, "view": {"title": " "}},
-      "error": "Invalid plugin view."
+      "error": "Invalid plugin view: title must be 1–160 bytes, not blank, without control characters."
     },
     {
       "case": "a row has at most six actions",
@@ -58,7 +58,12 @@
         {"command": "open", "label": "4"}, {"command": "open", "label": "5"}, {"command": "open", "label": "6"},
         {"command": "open", "label": "7"}
       ]}]}},
-      "error": "Invalid plugin view."
+      "error": "Invalid plugin view: rows[0] has 7 actions; at most 6."
+    },
+    {
+      "case": "a reply without a view or an error is refused",
+      "stdout": {"version": 1},
+      "error": "Invalid plugin reply: give a view or an error."
     },
     {
       "case": "replies cannot carry HTML or code",

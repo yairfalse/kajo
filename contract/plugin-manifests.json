@@ -60,24 +60,24 @@
       "case": "command IDs contain no dots",
       "manifest": {"version": 1, "id": "example", "label": "Example", "executable": "/bin/cat",
                    "commands": [{"id": "a.b", "label": "Show"}]},
-      "expect": {"error": "Invalid plugin manifest."}
+      "expect": {"error": "Invalid plugin manifest: commands[0].id must be 1–80 lowercase ASCII letters, digits or hyphens."}
     },
     {
       "case": "command IDs are unique",
       "manifest": {"version": 1, "id": "example", "label": "Example", "executable": "/bin/cat",
                    "commands": [{"id": "show", "label": "One"}, {"id": "show", "label": "Two"}]},
-      "expect": {"error": "Invalid plugin manifest."}
+      "expect": {"error": "Invalid plugin manifest: commands[1].id repeats an earlier command ID."}
     },
     {
       "case": "a manifest declares at least one command",
       "manifest": {"version": 1, "id": "example", "label": "Example", "executable": "/bin/cat", "commands": []},
-      "expect": {"error": "Invalid plugin manifest."}
+      "expect": {"error": "Invalid plugin manifest: declare 1–64 commands."}
     },
     {
       "case": "another manifest version is refused",
       "manifest": {"version": 2, "id": "example", "label": "Example", "executable": "/bin/cat",
                    "commands": [{"id": "show", "label": "Show"}]},
-      "expect": {"error": "Invalid plugin manifest."}
+      "expect": {"error": "Invalid plugin manifest: version must be 1."}
     },
     {
       "case": "unknown manifest fields are refused",
@@ -102,13 +102,13 @@
       "case": "a command's deadline is at least one second",
       "manifest": {"version": 1, "id": "example", "label": "Example", "executable": "/bin/cat",
                    "commands": [{"id": "show", "label": "Show", "timeout_seconds": 0}]},
-      "expect": {"error": "Use a command timeout_seconds of 1–60."}
+      "expect": {"error": "Invalid plugin manifest: commands[0].timeout_seconds must be 1–60."}
     },
     {
       "case": "a command's deadline is at most 60 seconds",
       "manifest": {"version": 1, "id": "example", "label": "Example", "executable": "/bin/cat",
                    "commands": [{"id": "show", "label": "Show", "timeout_seconds": 61}]},
-      "expect": {"error": "Use a command timeout_seconds of 1–60."}
+      "expect": {"error": "Invalid plugin manifest: commands[0].timeout_seconds must be 1–60."}
     }
   ]
 }
