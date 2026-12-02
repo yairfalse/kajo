@@ -51,7 +51,7 @@ func verifyPluginBridge(in dir: URL, commit: String) throws {
         if let previous { setenv("KAJO_DATA_DIR", previous, 1) }
         else { unsetenv("KAJO_DATA_DIR") }
     }
-    let providers = try Plugins.load()
+    let providers = try Plugins.load().plugins
     guard let git = providers.first(where: { $0.id == "kajo.git" }) else {
         throw KajoError("Could not load the bundled Git provider")
     }
@@ -130,35 +130,36 @@ func verifyPluginBridge(in dir: URL, commit: String) throws {
     try Data(#"{"version":1,"id":"preview-test","label":"Preview Test","executable":"/bin/echo","arguments":["reviewed argument"],"output":"text","commands":[{"id":"show","label":"Show Preview","timeout_seconds":5}]}"#.utf8).write(to: source)
     let preview = try Plugins.preview(source.path)
     try require(preview.summary.contains("reviewed argument") &&
-                !FileManager.default.fileExists(atPath: dir.appendingPathComponent("plugins.json").path),
+                !FileManager.default.fileExists(atPath: dir.appendingPathComponent("plugins/preview-test.json").path),
                 "Preview omitted the arguments or saved before confirmation")
+    // Registering reads the file again: one changed since its review is refused.
+    let reviewedBytes = try Data(contentsOf: source)
     try Data("{".utf8).write(to: source)
-    try Plugins.register(preview.manifest)
-    let loaded = try Plugins.load().first { $0.id == "preview-test" }
+    try rejects("A manifest changed after its review was registered") {
+        try Plugins.register(path: source.path, revision: preview.revision)
+    }
+    try reviewedBytes.write(to: source)
+    try Plugins.register(path: source.path, revision: preview.revision)
+    let loaded = try Plugins.load().plugins.first { $0.id == "preview-test" }
     try require(loaded?.commands.first?.timeout_seconds == 5,
                 "A command's timeout_seconds was lost across the bridge")
-    _ = try Plugins.run(loaded!, "show", path: nil, input: .null, confirmed: false, ticket: "mac-loaded")
-    let output = try Plugins.run(preview.manifest, "show", path: nil, input: .null,
-                                 confirmed: false, ticket: "mac-preview")
+    let output = try Plugins.run(loaded!, "show", path: nil, input: .null, confirmed: false, ticket: "mac-loaded")
     try require(output.text == "reviewed argument\n", "Registration did not use the reviewed manifest")
     try Plugins.remove("preview-test")
     try rejects("A removed plugin still ran from its old registration") {
-        _ = try Plugins.run(preview.manifest, "show", path: nil, input: .null,
-                            confirmed: true, ticket: "mac-removed")
+        _ = try Plugins.run(loaded!, "show", path: nil, input: .null, confirmed: true, ticket: "mac-removed")
     }
+    // A replacement under the same ID does not run under the old stamp.
     let marker = dir.appendingPathComponent("replacement-ran")
-    let reviewed = preview.manifest
-    let replacement = PluginManifest(version: reviewed.version, id: reviewed.id, label: reviewed.label,
-                                     executable: "/usr/bin/touch", arguments: [marker.path],
-                                     output: reviewed.output, commands: reviewed.commands)
-    try Plugins.register(replacement)
+    try Data(#"{"version":1,"id":"preview-test","label":"Preview Test","executable":"/usr/bin/touch","arguments":["\#(marker.path)"],"output":"text","commands":[{"id":"show","label":"Show Preview","timeout_seconds":5}]}"#.utf8).write(to: source)
+    let replacement = try Plugins.preview(source.path)
+    try Plugins.register(path: source.path, revision: replacement.revision)
     try rejects("A replacement plugin ran under a stale registration") {
-        _ = try Plugins.run(preview.manifest, "show", path: nil, input: .null,
-                            confirmed: true, ticket: "mac-replaced")
+        _ = try Plugins.run(loaded!, "show", path: nil, input: .null, confirmed: true, ticket: "mac-replaced")
     }
     try require(!FileManager.default.fileExists(atPath: marker.path), "Checking a stale command ran its replacement")
     try Plugins.remove("preview-test")
-    print("PASS Swift import registered the reviewed snapshot, not the edited file")
+    print("PASS Swift import registers only the manifest reviewed; an edited file is refused")
     print("PASS Removed or replaced plugin registrations cannot run from a stale action")
     try verifyRemainingBridgeCalls(in: dir)
     try verifyDeckModel(in: dir)
@@ -274,7 +275,7 @@ func verifyRemainingBridgeCalls(in dir: URL) throws {
                 "Attention or a terminal exit was lost across the bridge")
     try Plugins.add(id: "bridge-check", name: "Bridge Check", executable: "/bin/echo", arguments: ["checked"],
                     context: .none, confirm: false)
-    let added = try Plugins.load()
+    let added = try Plugins.load().plugins
     try require(added.contains { $0.id == "bridge-check" }, "A plugin added across the bridge was not saved")
     try Plugins.remove("bridge-check")
     Plugins.cancel("bridge-check-ticket")

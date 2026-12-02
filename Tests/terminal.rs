@@ -222,8 +222,9 @@ fn real_keyboard_pty_vim_resize_and_worktree_switch() {
     let workspace_file = data.join("workspace.json");
     workspace.save(&workspace_file).unwrap();
 
-    // Hold provider loading until after the toolbar is visible.
-    let config = data.join("plugins.json");
+    // Hold provider loading until after the toolbar is visible: loading
+    // reads the list of plugins switched off first.
+    let config = data.join("disabled-plugins.json");
     assert!(Command::new("mkfifo")
         .arg(&config)
         .status()
@@ -532,26 +533,10 @@ fn real_keyboard_pty_vim_resize_and_worktree_switch() {
     println!("PASS native history followed the shell into a linked checkout and opened its HEAD");
 
     // The repository chooser lists this shell's linked checkout and the
-    // recently opened worktree, and opens the one picked by name.
+    // recently opened worktree: Repositories (Alt+R) switches the open graph
+    // in place to the one picked by name.
     let repo_head = git(&repo, &["rev-parse", "HEAD"]);
     let commit = |head: &str| format!("^Kajo Workbench — Commit {}$", head.trim());
-    keys(&["windowfocus", "--sync", &window]);
-    keys(&["key", "ctrl+shift+k"]);
-    send("Git Graph for Another Repository");
-    send("my worktree");
-    let chosen = wait_for("Git Graph opened the chosen repository", || {
-        visible_window("^Kajo Workbench — Git: History$")
-    });
-    keys(&["windowfocus", "--sync", &chosen]);
-    keys(&["key", "Return"]);
-    wait_for("history of the chosen repository", || {
-        visible_window(&commit(&repo_head))
-    });
-    keys(&["key", "Escape"]);
-    wait_for("Escape closes the chosen history", || {
-        visible_window("^Kajo Workbench").is_none().then_some(())
-    });
-    // Repositories (Alt+R) switches the open graph in place.
     keys(&["windowfocus", "--sync", &window]);
     keys(&["mousemove", "--window", &window, "192", "23", "click", "1"]);
     let graph = wait_for("history of the linked checkout", || {
@@ -571,7 +556,7 @@ fn real_keyboard_pty_vim_resize_and_worktree_switch() {
     wait_for("Escape closes the switched graph", || {
         visible_window("^Kajo Workbench").is_none().then_some(())
     });
-    println!("PASS Git Graph listed known repositories, opened the chosen one, and switched another graph in place");
+    println!("PASS Git Graph listed known repositories and switched in place to the one chosen");
 
     keys(&["windowfocus", "--sync", &window]);
     send(r#"cd - >/dev/null"#);

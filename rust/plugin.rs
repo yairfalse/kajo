@@ -5,7 +5,7 @@ use std::{
     collections::{BTreeMap, HashSet},
     fs::{self, File, OpenOptions},
     io::{self, Read},
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     process::Command,
     sync::{
@@ -42,11 +42,17 @@ pub const ARGUMENT_BYTES: usize = 4096;
 pub const COMMAND_LIMIT: usize = 64;
 /// Plugin runs at once, across all plugins.
 pub const RUN_LIMIT: usize = 4;
-/// User plugins in plugins.json, besides the bundled ones.
+/// Your plugins in the plugins folder, besides the bundled ones.
 pub const PLUGIN_LIMIT: usize = 32;
-const BUNDLED_GIT: &str = "kajo.git";
-/// The bundled plugins' IDs, which no registration can take.
-const BUNDLED: [&str; 2] = [BUNDLED_GIT, crate::workflow::ID];
+/// Tools one manifest, or one command, may require.
+pub const REQUIRE_LIMIT: usize = 16;
+/// Environment variables one manifest may receive.
+pub const ENVIRONMENT_LIMIT: usize = 32;
+/// Pinned commands Kajo shows in its title bar, bundled plugins first.
+pub const PINNED_LIMIT: usize = 3;
+/// Bytes in a view's `partial` reason.
+pub const PARTIAL_BYTES: usize = DETAIL_BYTES;
+/// Bytes in one manifest file, and in the list of plugins switched off.
 const CONFIG_LIMIT: usize = 64 * 1024;
 /// How long a command may run when its manifest does not say.
 pub const DEFAULT_TIMEOUT_SECONDS: u64 = 8;
@@ -68,6 +74,16 @@ pub struct PluginCommand {
     /// Seconds before Kajo stops the command, 1–60; 8 when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_seconds: Option<u64>,
+    /// Added after the manifest's `arguments` when this command runs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub arguments: Vec<String>,
+    /// Tools this command reads, besides the manifest's. It is offered only
+    /// when Kajo finds them all.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requires: Vec<String>,
+    /// Also a button in Kajo's title bar.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
 }
 
 impl PluginCommand {
@@ -120,6 +136,14 @@ pub struct Manifest {
     pub arguments: Vec<String>,
     #[serde(default, skip_serializing_if = "OutputFormat::is_json")]
     pub output: OutputFormat,
+    /// Tools every command reads. Kajo finds each the way it finds a
+    /// program named without a path, and passes their paths in the request.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requires: Vec<String>,
+    /// Environment variables Kajo passes when they are set, besides the
+    /// few every plugin gets.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub environment: Vec<String>,
     pub commands: Vec<PluginCommand>,
 }
 
@@ -145,6 +169,9 @@ pub struct Invocation {
     pub worktree: Option<String>,
     #[serde(default)]
     pub input: Value,
+    /// The command's required tools, by absolute path.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tools: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -178,6 +205,13 @@ pub struct View {
     pub text: String,
     #[serde(default)]
     pub rows: Vec<Row>,
+    /// Why the view may be incomplete. Kajo shows it above the view.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partial: Option<String>,
+    /// Show `text` as a one-line summary above the rows, each row on one or
+    /// two lines.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub compact: bool,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -190,96 +224,344 @@ pub struct Reply {
     pub error: Option<String>,
 }
 
+/// Which plugins are switched off, bundled ones included: `kajo plugin
+/// disable` writes it. A plugin that is off keeps its saved shortcuts.
 #[derive(Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Config {
+struct Switches {
     version: u32,
     #[serde(default)]
-    disable_bundled_git: bool,
-    #[serde(default)]
-    plugins: Vec<Manifest>,
+    disabled: Vec<String>,
 }
 
-/// The plugins to offer: bundled Git, bundled Workflow when a tool it reads
-/// is installed, then the registrations in `directory`. The bundled
-/// executables sit beside `kajo`, Kajo's own executable.
-pub fn manifests(directory: &Path, kajo: &Path) -> Result<Vec<Manifest>> {
-    let mut config = load_config(directory)?;
-    refuse_manifest_names(&config)?;
-    let workflow = kajo.with_file_name(crate::workflow::EXECUTABLE);
-    if workflow.is_file() {
-        let tools = crate::workflow::Tools::installed();
-        if let Some(manifest) = crate::workflow::manifest(&workflow, &tools) {
-            config.plugins.insert(0, manifest);
+/// The plugins that come with Kajo: ordinary manifests, built in. Their
+/// programs are installed beside `kajo` and found only there.
+const BUNDLED_MANIFESTS: [&str; 2] = [
+    include_str!("../plugins/git.json"),
+    include_str!("../plugins/workflow.json"),
+];
+
+/// The bundled manifests, as declared.
+pub fn bundled() -> Vec<Manifest> {
+    BUNDLED_MANIFESTS
+        .iter()
+        .map(|text| {
+            let manifest: Manifest = serde_json::from_str(text).expect("a bundled manifest parses");
+            manifest.validate().expect("a bundled manifest is valid");
+            manifest
+        })
+        .collect()
+}
+
+/// Whether a plugin that comes with Kajo has this ID.
+pub fn is_bundled(id: &str) -> bool {
+    bundled().iter().any(|manifest| manifest.id == id)
+}
+
+/// The plugins Kajo offers, and why any manifest in the plugins folder could
+/// not be read. A broken manifest is skipped; the others still load.
+#[derive(Debug, Default)]
+pub struct Loaded {
+    pub plugins: Vec<Manifest>,
+    pub problems: Vec<String>,
+}
+
+/// One plugin as `kajo plugin list` shows it.
+#[derive(Debug)]
+pub struct Listing {
+    pub manifest: Manifest,
+    pub bundled: bool,
+    pub enabled: bool,
+    /// The labels of the commands Kajo offers.
+    pub offered: Vec<String>,
+    /// The program or tools Kajo could not find.
+    pub missing: Vec<String>,
+}
+
+/// The folder of your plugins' manifests, one `<id>.json` each.
+pub fn folder(directory: &Path) -> PathBuf {
+    directory.join("plugins")
+}
+
+/// The plugins to offer: the bundled ones, then yours in ID order, less
+/// those switched off. `kajo` is Kajo's own executable: bundled programs sit
+/// beside it.
+pub fn load(directory: &Path, kajo: &Path) -> Result<Loaded> {
+    let disabled = load_switches(directory)?.disabled;
+    let (yours, problems) = read_folder(directory)?;
+    let home = kajo.parent();
+    let mut plugins: Vec<Manifest> = bundled()
+        .into_iter()
+        .map(|manifest| (manifest, true))
+        .chain(yours.into_iter().map(|manifest| (manifest, false)))
+        .filter(|(manifest, _)| !disabled.contains(&manifest.id))
+        .filter_map(|(manifest, bundled)| offer(&manifest, bundled, home).0)
+        .collect();
+    // The title bar has room for a few; the rest stay in the palette.
+    let mut pinned = 0;
+    for command in plugins
+        .iter_mut()
+        .flat_map(|plugin| plugin.commands.iter_mut())
+        .filter(|command| command.pinned)
+    {
+        pinned += 1;
+        command.pinned = pinned <= PINNED_LIMIT;
+    }
+    Ok(Loaded { plugins, problems })
+}
+
+/// Every plugin, on or off, with what it offers and what it is missing, and
+/// why any manifest could not be read.
+pub fn list(directory: &Path, kajo: &Path) -> Result<(Vec<Listing>, Vec<String>)> {
+    let disabled = load_switches(directory)?.disabled;
+    let (yours, problems) = read_folder(directory)?;
+    let home = kajo.parent();
+    let listings = bundled()
+        .into_iter()
+        .map(|manifest| (manifest, true))
+        .chain(yours.into_iter().map(|manifest| (manifest, false)))
+        .map(|(manifest, bundled)| {
+            let (offered, missing) = offer(&manifest, bundled, home);
+            let offered = offered
+                .map(|plugin| plugin.commands)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|command| !command.hidden)
+                .map(|command| command.label)
+                .collect();
+            Listing {
+                enabled: !disabled.contains(&manifest.id),
+                manifest,
+                bundled,
+                offered,
+                missing,
+            }
+        })
+        .collect();
+    Ok((listings, problems))
+}
+
+/// The manifest as Kajo can run it, its program found and only the commands
+/// whose tools are installed, or none; and what Kajo could not find.
+fn offer(
+    manifest: &Manifest,
+    bundled: bool,
+    home: Option<&Path>,
+) -> (Option<Manifest>, Vec<String>) {
+    fn note(missing: &mut Vec<String>, name: &str) {
+        if !missing.iter().any(|known| known == name) {
+            missing.push(name.to_string());
         }
     }
-    let git = kajo.with_file_name("kajo-git");
-    if !config.disable_bundled_git && git.is_file() {
-        config
-            .plugins
-            .insert(0, crate::git_workbench::manifest(&git));
+    let mut missing = Vec::new();
+    let program = if bundled {
+        home.map(|home| home.join(&manifest.executable))
+            .filter(|path| is_executable(path))
+    } else {
+        find_program(&manifest.executable, home)
+    };
+    let Some(program) = program else {
+        note(&mut missing, &manifest.executable.to_string_lossy());
+        return (None, missing);
+    };
+    let installed = |tool: &str| find_program(Path::new(tool), home).is_some();
+    for tool in manifest.requires.iter().filter(|tool| !installed(tool)) {
+        note(&mut missing, tool);
     }
-    Ok(config.plugins)
+    if !missing.is_empty() {
+        return (None, missing);
+    }
+    let mut commands = Vec::new();
+    for command in &manifest.commands {
+        let absent: Vec<&String> = command
+            .requires
+            .iter()
+            .filter(|tool| !installed(tool))
+            .collect();
+        if absent.is_empty() {
+            commands.push(command.clone());
+        }
+        for tool in absent {
+            note(&mut missing, tool);
+        }
+    }
+    if commands.iter().all(|command| command.hidden) {
+        return (None, missing);
+    }
+    let offered = Manifest {
+        executable: program,
+        commands,
+        ..manifest.clone()
+    };
+    (Some(offered), missing)
 }
 
-/// The user registrations as saved, to list or remove them, including any
-/// that `manifests` refuses to use.
-pub fn registered_plugins(directory: &Path) -> Result<Vec<Manifest>> {
-    Ok(load_config(directory)?.plugins)
+fn is_executable(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
 }
 
-/// Registrations Kajo cannot use, but can still list and remove: an ID
-/// ending in .json, which kajo plugin run reads as a manifest file, and a
-/// bundled plugin's ID. None is used until removed.
-fn refuse_manifest_names(config: &Config) -> Result<()> {
-    for plugin in &config.plugins {
-        let why = if plugin.id.ends_with(".json") {
-            "a plugin ID cannot end in .json, which kajo plugin run reads as a manifest file"
-        } else if BUNDLED.contains(&plugin.id.as_str()) {
-            "that ID belongs to a plugin bundled with Kajo"
-        } else {
+/// Where Kajo looks for a program named without a path, after the folder of
+/// its own executable: `PATH`, then where tools are usually installed when
+/// Kajo starts from the desktop with a short `PATH`.
+pub fn program_folders(home: Option<&Path>) -> Vec<PathBuf> {
+    let mut folders: Vec<PathBuf> = home.map(Path::to_path_buf).into_iter().collect();
+    if let Some(path) = std::env::var_os("PATH") {
+        folders.extend(std::env::split_paths(&path));
+    }
+    if let Some(user) = std::env::var_os("HOME").map(PathBuf::from) {
+        folders.extend([user.join(".local/bin"), user.join(".cargo/bin")]);
+    }
+    folders.extend(["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from));
+    folders
+}
+
+/// The program at an absolute path, or the first executable file `name` in
+/// `folders`, absolute folders only. Paths that are not UTF-8 are skipped:
+/// a request carries them as text.
+pub fn find_in(name: &Path, folders: &[PathBuf]) -> Option<PathBuf> {
+    if name.is_absolute() {
+        return is_executable(name).then(|| name.to_path_buf());
+    }
+    let name = name.to_str().filter(|name| tool_name(name))?;
+    folders
+        .iter()
+        .filter(|folder| folder.is_absolute())
+        .map(|folder| folder.join(name))
+        .filter(|path| path.to_str().is_some())
+        .find(|path| is_executable(path))
+}
+
+/// `name` as Kajo finds it, given the folder of Kajo's own executable.
+pub fn find_program(name: &Path, home: Option<&Path>) -> Option<PathBuf> {
+    find_in(name, &program_folders(home))
+}
+
+/// The folder of the running Kajo executable.
+fn kajo_home() -> Option<PathBuf> {
+    let kajo = fs::canonicalize(std::env::current_exe().ok()?).ok()?;
+    kajo.parent().map(Path::to_path_buf)
+}
+
+/// Your manifests in the plugins folder, in ID order, and why any could not
+/// be read.
+fn read_folder(directory: &Path) -> Result<(Vec<Manifest>, Vec<String>)> {
+    let folder = folder(directory);
+    let entries = match fs::read_dir(&folder) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok((Vec::new(), Vec::new()))
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let mut names = Vec::new();
+    for entry in entries {
+        // Only `<id>.json` is a plugin; Kajo's own temporary files start with a dot.
+        if let Some(name) = entry?
+            .file_name()
+            .to_str()
+            .filter(|name| name.ends_with(".json") && !name.starts_with('.'))
+        {
+            names.push(name.to_string());
+        }
+    }
+    names.sort();
+    let (mut plugins, mut problems) = (Vec::new(), Vec::new());
+    for name in names {
+        let id = name.strip_suffix(".json").unwrap_or(&name).to_string();
+        if plugins.len() == PLUGIN_LIMIT {
+            problems.push(format!(
+                "plugins/{name}: Kajo reads at most {PLUGIN_LIMIT} plugins. Remove one with kajo plugin remove to use this one."
+            ));
             continue;
-        };
+        }
+        match read_registered(&folder.join(&name), &id) {
+            Ok(manifest) => plugins.push(manifest),
+            Err(error) => problems.push(format!(
+                "plugins/{name}: {error} Fix it, or remove it with kajo plugin remove {id}."
+            )),
+        }
+    }
+    Ok((plugins, problems))
+}
+
+/// A manifest from the plugins folder: valid, not taking a bundled or
+/// reserved ID, in a file named after its ID.
+fn read_registered(path: &Path, id: &str) -> Result<Manifest> {
+    let manifest = read_manifest_file(path)?;
+    refuse_reserved(&manifest.id)?;
+    manifest.validate()?;
+    if manifest.id != id {
         return Err(Error::new(format!(
-            "plugins.json entry {0}: {why}. Remove it with kajo plugin remove {0} and register it under another ID.",
-            plugin.id
+            "It declares the ID {0}; its file must be named {0}.json.",
+            manifest.id
         )));
+    }
+    Ok(manifest)
+}
+
+fn refuse_reserved(id: &str) -> Result<()> {
+    if is_bundled(id) || id == "builtin" || id.starts_with("builtin.") {
+        return Err(Error::new("That plugin ID is reserved by Kajo."));
+    }
+    // kajo plugin run takes a word ending in .json for a manifest file.
+    if id.ends_with(".json") {
+        return Err(Error::new(
+            "A plugin ID cannot end in .json: kajo plugin run reads that as a manifest file.",
+        ));
     }
     Ok(())
 }
 
-fn load_config(directory: &Path) -> Result<Config> {
-    let path = directory.join("plugins.json");
-    let config: Config = match File::open(path) {
+/// Your registered plugins that Kajo can read, to list or remove them.
+pub fn registered_plugins(directory: &Path) -> Result<Vec<Manifest>> {
+    Ok(read_folder(directory)?.0)
+}
+
+fn load_switches(directory: &Path) -> Result<Switches> {
+    let path = directory.join("disabled-plugins.json");
+    let switches: Switches = match File::open(&path) {
         Ok(file) => {
             let mut bytes = Vec::new();
             file.take((CONFIG_LIMIT + 1) as u64)
                 .read_to_end(&mut bytes)?;
             if bytes.len() > CONFIG_LIMIT {
-                return Err(Error::new("Plugin configuration is too large."));
+                return Err(Error::new("disabled-plugins.json is too large."));
             }
-            serde_json::from_slice(&bytes)?
+            serde_json::from_slice(&bytes)
+                .map_err(|error| Error::new(format!("disabled-plugins.json: {error}.")))?
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Config {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Switches {
             version: VERSION,
-            ..Config::default()
+            ..Switches::default()
         },
         Err(error) => return Err(error.into()),
     };
-    if config.version != VERSION || config.plugins.len() > PLUGIN_LIMIT {
-        return Err(Error::new("Unsupported plugin configuration."));
+    if switches.version != VERSION {
+        return Err(Error::new("disabled-plugins.json: unsupported version."));
     }
-    let mut seen = HashSet::new();
-    for manifest in &config.plugins {
-        manifest.validate()?;
-        if manifest.id == "builtin"
-            || manifest.id.starts_with("builtin.")
-            || !seen.insert(manifest.id.clone())
-        {
-            return Err(Error::new("Duplicate or reserved plugin ID."));
-        }
+    Ok(switches)
+}
+
+/// Switch a plugin, bundled or yours, on or off.
+pub fn set_enabled(directory: &Path, id: &str, enabled: bool) -> Result<()> {
+    let known = is_bundled(id)
+        || registered_plugins(directory)?
+            .iter()
+            .any(|plugin| plugin.id == id);
+    let _lock = lock_config(directory)?;
+    let mut switches = load_switches(directory)?;
+    let off = switches.disabled.iter().any(|disabled| disabled == id);
+    if enabled == !off {
+        return Ok(());
     }
-    Ok(config)
+    if enabled {
+        switches.disabled.retain(|disabled| disabled != id);
+    } else if known {
+        switches.disabled.push(id.to_string());
+    } else {
+        return Err(Error::new(format!("No plugin has the ID {id}.")));
+    }
+    crate::core::save_json(&directory.join("disabled-plugins.json"), &switches)
 }
 
 pub fn add_text_plugin(
@@ -312,6 +594,8 @@ pub fn text_manifest(
         executable,
         arguments,
         output: OutputFormat::Text,
+        requires: Vec::new(),
+        environment: Vec::new(),
         commands: vec![PluginCommand {
             id: "run".into(),
             label: label.into(),
@@ -319,6 +603,9 @@ pub fn text_manifest(
             hidden: false,
             confirm,
             timeout_seconds: None,
+            arguments: Vec::new(),
+            requires: Vec::new(),
+            pinned: false,
         }],
     }
 }
@@ -339,6 +626,13 @@ pub fn suggested_id(label: &str) -> String {
 }
 
 pub fn read_manifest(path: &Path) -> Result<Manifest> {
+    let manifest = read_manifest_file(path)?;
+    manifest.validate_registration()?;
+    Ok(manifest)
+}
+
+/// A manifest file, parsed but not yet checked.
+fn read_manifest_file(path: &Path) -> Result<Manifest> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK)
@@ -352,43 +646,60 @@ pub fn read_manifest(path: &Path) -> Result<Manifest> {
     if bytes.len() > CONFIG_LIMIT {
         return Err(Error::new("Plugin manifest exceeds 64 KiB."));
     }
-    let manifest: Manifest = serde_json::from_slice(&bytes)?;
-    manifest.validate_registration()?;
-    Ok(manifest)
+    serde_json::from_slice(&bytes)
+        .map_err(|error| Error::new(format!("Invalid plugin manifest: {error}.")))
 }
 
+/// Copy `manifest` into the plugins folder as `<id>.json`.
 pub fn register(directory: &Path, manifest: Manifest) -> Result<()> {
     manifest.validate_registration()?;
     let _lock = lock_config(directory)?;
-    let mut config = load_config(directory)?;
-    refuse_manifest_names(&config)?;
-    if config.plugins.iter().any(|plugin| plugin.id == manifest.id) {
+    let folder = folder(directory);
+    match fs::DirBuilder::new().mode(0o700).create(&folder) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error.into()),
+    }
+    let path = folder.join(format!("{}.json", manifest.id));
+    if fs::symlink_metadata(&path).is_ok() {
         return Err(Error::new(
             "That plugin ID is already registered. Remove it before replacing it.",
         ));
     }
-    if config.plugins.len() >= PLUGIN_LIMIT {
+    let count = fs::read_dir(&folder)?
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.ends_with(".json") && !name.starts_with('.'))
+        })
+        .count();
+    if count >= PLUGIN_LIMIT {
         return Err(Error::new(
             "Kajo supports up to 32 user plugins. Remove one before adding another.",
         ));
     }
-    config.plugins.push(manifest);
-    if serde_json::to_vec_pretty(&config)?.len() >= CONFIG_LIMIT {
-        return Err(Error::new("Plugin configuration is too large."));
-    }
-    crate::core::save_json(&directory.join("plugins.json"), &config)
+    crate::core::save_json(&path, &manifest)
 }
 
+/// Delete your plugin's manifest, `<id>.json`, even one Kajo cannot use.
+/// A bundled plugin can only be switched off.
 pub fn remove_plugin(directory: &Path, id: &str) -> Result<()> {
+    if !identifier(id) {
+        return Err(Error::new("No user plugin has that ID."));
+    }
     let _lock = lock_config(directory)?;
-    let mut config = load_config(directory)?;
-    let index = config
-        .plugins
-        .iter()
-        .position(|plugin| plugin.id == id)
-        .ok_or_else(|| Error::new("No user plugin has that ID."))?;
-    config.plugins.remove(index);
-    crate::core::save_json(&directory.join("plugins.json"), &config)
+    match fs::remove_file(folder(directory).join(format!("{id}.json"))) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound && is_bundled(id) => Err(Error::new(
+            format!("{id} comes with Kajo. Switch it off with kajo plugin disable {id}."),
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            Err(Error::new("No user plugin has that ID."))
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn lock_config(directory: &Path) -> Result<File> {
@@ -405,21 +716,10 @@ fn lock_config(directory: &Path) -> Result<File> {
 
 impl Manifest {
     fn validate_registration(&self) -> Result<()> {
-        if BUNDLED.contains(&self.id.as_str())
-            || self.id == "builtin"
-            || self.id.starts_with("builtin.")
-        {
-            return Err(Error::new("That plugin ID is reserved by Kajo."));
-        }
+        refuse_reserved(&self.id)?;
         if !identifier(&self.id) {
             return Err(Error::new(
                 "Use a plugin ID of 1–80 lowercase ASCII letters, digits, dots or hyphens.",
-            ));
-        }
-        // kajo plugin run takes a word ending in .json for a manifest file.
-        if self.id.ends_with(".json") {
-            return Err(Error::new(
-                "A plugin ID cannot end in .json: kajo plugin run reads that as a manifest file.",
             ));
         }
         if !label(&self.label) {
@@ -427,16 +727,26 @@ impl Manifest {
                 "Use a nonempty plugin name of up to 160 bytes without control characters.",
             ));
         }
-        if !self.executable.is_absolute() {
-            return Err(Error::new("Use an absolute path to the plugin executable."));
-        }
         self.validate()?;
-        if !fs::metadata(&self.executable)
-            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
-        {
-            return Err(Error::new("Choose an installed executable file."));
+        if find_program(&self.executable, kajo_home().as_deref()).is_none() {
+            return Err(Error::new(format!(
+                "Kajo could not find the program {}. Install it, or name it by its absolute path.",
+                self.executable.display()
+            )));
         }
         Ok(())
+    }
+
+    /// A short stamp of this manifest as Kajo offers it. A desktop that runs
+    /// a command by plugin ID passes it back, so a plugin that changed in
+    /// the meantime is not run under the old registration.
+    pub fn revision(&self) -> String {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut hasher = DefaultHasher::new();
+        serde_json::to_string(self)
+            .unwrap_or_default()
+            .hash(&mut hasher);
+        format!("{:016x}", hasher.finish())
     }
 
     pub fn registration_summary(&self) -> String {
@@ -499,19 +809,27 @@ impl Manifest {
         if !label(&self.label) {
             return Some(format!("label {LABEL_RULE}"));
         }
-        if !self.executable.is_absolute() {
-            return Some("executable must be an absolute path".into());
+        if !program_name(&self.executable) {
+            return Some(
+                "executable must be an absolute path, or a program name without a slash".into(),
+            );
         }
-        if self.arguments.len() > ARGUMENT_LIMIT {
-            return Some(format!("at most {ARGUMENT_LIMIT} arguments"));
+        if let Some(problem) = arguments_problem("arguments", &self.arguments) {
+            return Some(problem);
+        }
+        if let Some(problem) = requires_problem("requires", &self.requires) {
+            return Some(problem);
+        }
+        if self.environment.len() > ENVIRONMENT_LIMIT {
+            return Some(format!("at most {ENVIRONMENT_LIMIT} environment names"));
         }
         if let Some(index) = self
-            .arguments
+            .environment
             .iter()
-            .position(|arg| arg.len() > ARGUMENT_BYTES || arg.contains('\0'))
+            .position(|name| !environment_name(name))
         {
             return Some(format!(
-                "arguments[{index}] must be at most {ARGUMENT_BYTES} bytes without NUL"
+                "environment[{index}] must be a variable name of letters, digits and _, not starting with KAJO_"
             ));
         }
         if self.commands.is_empty() || self.commands.len() > COMMAND_LIMIT {
@@ -537,6 +855,31 @@ impl Manifest {
                     "commands[{index}].id repeats an earlier command ID"
                 ));
             }
+            let at = format!("commands[{index}]");
+            if let Some(problem) = arguments_problem(&format!("{at}.arguments"), &command.arguments)
+            {
+                return Some(problem);
+            }
+            if self.arguments.len() + command.arguments.len() > ARGUMENT_LIMIT {
+                return Some(format!(
+                    "{at} runs with more than {ARGUMENT_LIMIT} arguments"
+                ));
+            }
+            if let Some(problem) = requires_problem(&format!("{at}.requires"), &command.requires) {
+                return Some(problem);
+            }
+            if command.pinned && command.hidden {
+                return Some(format!("{at} cannot be both pinned and hidden"));
+            }
+        }
+        if self
+            .commands
+            .iter()
+            .filter(|command| command.pinned)
+            .count()
+            > 1
+        {
+            return Some("at most one command may be pinned".into());
         }
         None
     }
@@ -550,6 +893,7 @@ impl Manifest {
         ticket: &str,
     ) -> Result<View> {
         let current = load_current()?
+            .plugins
             .into_iter()
             .find(|manifest| manifest.id == self.id)
             .ok_or_else(|| {
@@ -589,11 +933,32 @@ impl Manifest {
             let path = worktree.ok_or_else(|| Error::new("Choose a local Git worktree first."))?;
             Some(resolve_worktree(Path::new(path))?)
         };
+        let home = kajo_home();
+        let program = find_program(&self.executable, home.as_deref()).ok_or_else(|| {
+            Error::new(format!(
+                "{} is not installed: Kajo could not find {}.",
+                self.label,
+                self.executable.display()
+            ))
+        })?;
+        let mut tools = BTreeMap::new();
+        for tool in self.requires.iter().chain(&spec.requires) {
+            let path = find_program(Path::new(tool), home.as_deref())
+                .and_then(|path| path.to_str().map(str::to_string))
+                .ok_or_else(|| {
+                    Error::new(format!(
+                        "{} needs {tool}, which Kajo could not find.",
+                        spec.label
+                    ))
+                })?;
+            tools.insert(tool.clone(), path);
+        }
         let packet = Invocation {
             version: VERSION,
             command: operation.into(),
             worktree,
             input,
+            tools,
         };
         let mut bytes = match self.output {
             OutputFormat::Json => serde_json::to_vec(&packet)?,
@@ -609,12 +974,13 @@ impl Manifest {
         if bytes.len() > INPUT_LIMIT {
             return Err(Error::new("Plugin input is too large."));
         }
-        let mut command = Command::new(&self.executable);
-        command.args(&self.arguments);
+        let mut command = Command::new(&program);
+        command.args(&self.arguments).args(&spec.arguments);
         command
             .env_clear()
             .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin");
-        for key in ["HOME", "LANG", "LC_ALL", "TMPDIR"] {
+        let names = ["HOME", "LANG", "LC_ALL", "TMPDIR"].into_iter();
+        for key in names.chain(self.environment.iter().map(String::as_str)) {
             if let Some(value) = std::env::var_os(key) {
                 command.env(key, value);
             }
@@ -632,7 +998,9 @@ impl Manifest {
         if output.truncated {
             return Err(Error::new("Plugin reply exceeded the limit."));
         }
-        if !output.status.success() {
+        // Exit 4 from a text plugin: a result, but only part of one.
+        let partial = matches!(self.output, OutputFormat::Text) && output.status.code() == Some(4);
+        if !output.status.success() && !partial {
             return Err(Error::new(format!(
                 "{} exited with {}: {}",
                 self.label,
@@ -643,10 +1011,15 @@ impl Manifest {
         if matches!(self.output, OutputFormat::Text) {
             let text = String::from_utf8(output.stdout)
                 .map_err(|_| Error::new("Plugin output is not UTF-8 text."))?;
+            let said = String::from_utf8_lossy(&output.stderr);
             let view = View {
                 title: spec.label.clone(),
                 text,
-                rows: vec![],
+                partial: partial.then(|| match said.trim() {
+                    "" => format!("{} gave a partial result (exit 4).", self.label),
+                    said => format!("{} (exit 4)", clip(said, PARTIAL_BYTES - 9)),
+                }),
+                ..View::default()
             };
             self.validate_view(&view)?;
             return Ok(view);
@@ -682,6 +1055,13 @@ impl Manifest {
     fn view_problem(&self, view: &View) -> Option<String> {
         if !label(&view.title) {
             return Some(format!("title {LABEL_RULE}"));
+        }
+        if let Some(partial) = &view.partial {
+            if partial.trim().is_empty() || partial.len() > PARTIAL_BYTES {
+                return Some(format!(
+                    "partial must be 1–{PARTIAL_BYTES} bytes, not blank"
+                ));
+            }
         }
         if view.rows.len() > ROW_LIMIT {
             return Some(format!("{} rows; at most {ROW_LIMIT}", view.rows.len()));
@@ -754,6 +1134,61 @@ fn label(value: &str) -> bool {
     !value.trim().is_empty() && value.len() <= TITLE_BYTES && !value.chars().any(char::is_control)
 }
 
+/// A program or tool named without a path: letters, digits, `.`, `_`, `+`
+/// and `-`, not starting with a dot.
+fn tool_name(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= ID_BYTES
+        && !value.starts_with('.')
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b))
+}
+
+fn program_name(path: &Path) -> bool {
+    path.is_absolute() || path.to_str().is_some_and(tool_name)
+}
+
+fn environment_name(value: &str) -> bool {
+    let mut bytes = value.bytes();
+    value.len() <= ID_BYTES
+        && !value.starts_with("KAJO_")
+        && bytes
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn arguments_problem(at: &str, arguments: &[String]) -> Option<String> {
+    if arguments.len() > ARGUMENT_LIMIT {
+        return Some(format!("at most {ARGUMENT_LIMIT} {at}"));
+    }
+    arguments
+        .iter()
+        .position(|arg| arg.len() > ARGUMENT_BYTES || arg.contains('\0'))
+        .map(|index| format!("{at}[{index}] must be at most {ARGUMENT_BYTES} bytes without NUL"))
+}
+
+fn requires_problem(at: &str, tools: &[String]) -> Option<String> {
+    if tools.len() > REQUIRE_LIMIT {
+        return Some(format!("{at} names at most {REQUIRE_LIMIT} tools"));
+    }
+    tools.iter().position(|tool| !tool_name(tool)).map(|index| {
+        format!(
+            "{at}[{index}] must be a program name: letters, digits, ., _, + and -, without a slash"
+        )
+    })
+}
+
+/// At most `bytes` of `text`, whole characters.
+fn clip(text: &str, bytes: usize) -> String {
+    let mut end = text.len().min(bytes);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_string()
+}
+
 type RunningMap = Mutex<BTreeMap<String, Arc<AtomicBool>>>;
 fn running() -> &'static RunningMap {
     static REGISTRY: OnceLock<RunningMap> = OnceLock::new();
@@ -796,9 +1231,34 @@ pub fn cancel(ticket: &str) {
     }
 }
 
-pub fn load_current() -> Result<Vec<Manifest>> {
+pub fn load_current() -> Result<Loaded> {
     let dir = crate::Locations::resolve()?.data;
-    manifests(&dir, &fs::canonicalize(std::env::current_exe()?)?)
+    load(&dir, &fs::canonicalize(std::env::current_exe()?)?)
+}
+
+/// Run a command of the plugin with this ID, if Kajo still offers it at
+/// `revision`: how a desktop that keeps only the ID and stamp runs it.
+#[allow(clippy::too_many_arguments)]
+pub fn invoke_current(
+    id: &str,
+    revision: &str,
+    operation: &str,
+    worktree: Option<&str>,
+    input: Value,
+    confirmed: bool,
+    ticket: &str,
+) -> Result<View> {
+    let current = load_current()?
+        .plugins
+        .into_iter()
+        .find(|manifest| manifest.id == id)
+        .ok_or_else(|| Error::new("Plugin is no longer registered. Reopen Plugins to refresh."))?;
+    if current.revision() != revision {
+        return Err(Error::new(
+            "Plugin registration changed. Reopen Plugins before running it.",
+        ));
+    }
+    current.invoke(operation, worktree, input, confirmed, ticket)
 }
 
 pub type Bindings = BTreeMap<String, String>;

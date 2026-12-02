@@ -31,7 +31,7 @@ private struct CoreCall: Encodable {
     var ticket: String? = nil
     var bindings: [String: String]? = nil
     var previous_bindings: [String: String]? = nil
-    var manifest: PluginManifest? = nil
+    var revision: String? = nil
     var arguments: [String]? = nil
     var plugin_context: PluginCommand.Context? = nil
     var context_action: ContextAction? = nil
@@ -76,14 +76,22 @@ enum PluginValue: Codable {
     }
 }
 
+/// A plugin as the core offers it. The desktop shows it and runs its
+/// commands by `id` and `revision`; the core holds the rest of the manifest.
 struct PluginManifest: Codable {
-    let version: UInt32
     let id: String
     let label: String
     let executable: String
-    let arguments: [String]?
-    let output: String?
     let commands: [PluginCommand]
+    /// The core's stamp of this registration; a changed plugin is not run.
+    let revision: String
+    let bundled: Bool
+}
+
+struct PluginList: Decodable {
+    let plugins: [PluginManifest]
+    /// Manifests in the plugins folder the core could not read.
+    let problems: [String]
 }
 
 struct PluginCommand: Codable {
@@ -107,6 +115,9 @@ struct PluginCommand: Codable {
     let confirm: Bool
     /// Seconds before Kajo stops the command; the core applies 8 when absent.
     let timeout_seconds: UInt64?
+    let pinned: Bool?
+    /// A button in the title bar too.
+    var isPinned: Bool { pinned ?? false }
 }
 
 struct PluginReply: Decodable {
@@ -125,22 +136,29 @@ struct PluginReply: Decodable {
     let title: String
     let text: String
     let rows: [Row]
+    /// Why the view may be incomplete, shown above it.
+    let partial: String?
+    /// The text is a one-line summary above rows of one or two lines.
+    let compact: Bool?
 }
 
 struct PluginImport: Decodable {
-    let manifest: PluginManifest
+    struct Named: Decodable { let label: String }
+    let manifest: Named
     let summary: String
+    /// The stamp of the manifest reviewed, so a changed file is not registered.
+    let revision: String
 }
 
 enum Plugins {
-    static func load() throws -> [PluginManifest] { try call(CoreCall(operation: "plugins")) }
+    static func load() throws -> PluginList { try call(CoreCall(operation: "plugins")) }
     static func bindings() throws -> [String: String] { try call(CoreCall(operation: "load_bindings")) }
     static func save(_ bindings: [String: String], replacing previous: [String: String]? = nil) throws {
         let _: Bool = try call(CoreCall(operation: "save_bindings", bindings: bindings, previous_bindings: previous))
     }
-    static func run(_ manifest: PluginManifest, _ command: String, path: String?, input: PluginValue, confirmed: Bool, ticket: String) throws -> PluginReply {
-        try call(CoreCall(operation: "plugin_invoke", path: path, command: command,
-                          input: input, confirmed: confirmed, ticket: ticket, manifest: manifest))
+    static func run(_ plugin: PluginManifest, _ command: String, path: String?, input: PluginValue, confirmed: Bool, ticket: String) throws -> PluginReply {
+        try call(CoreCall(operation: "plugin_invoke", path: path, provider: plugin.id, command: command,
+                          input: input, confirmed: confirmed, ticket: ticket, revision: plugin.revision))
     }
     static func cancel(_ ticket: String) {
         let _: Bool? = try? call(CoreCall(operation: "plugin_cancel", ticket: ticket))
@@ -148,8 +166,8 @@ enum Plugins {
     static func preview(_ path: String) throws -> PluginImport {
         try call(CoreCall(operation: "plugin_preview", path: path))
     }
-    static func register(_ manifest: PluginManifest) throws {
-        let _: Bool = try call(CoreCall(operation: "plugin_register", manifest: manifest))
+    static func register(path: String, revision: String) throws {
+        let _: Bool = try call(CoreCall(operation: "plugin_register", path: path, revision: revision))
     }
     static func add(id: String, name: String, executable: String, arguments: [String],
                     context: PluginCommand.Context, confirm: Bool) throws {

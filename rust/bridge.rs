@@ -283,7 +283,8 @@ pub(crate) enum Call {
         path: String,
     },
     PluginRegister {
-        manifest: crate::plugin::Manifest,
+        path: String,
+        revision: String,
     },
     PluginAdd {
         provider: String,
@@ -297,7 +298,8 @@ pub(crate) enum Call {
         provider: String,
     },
     PluginInvoke {
-        manifest: crate::plugin::Manifest,
+        provider: String,
+        revision: String,
         command: String,
         path: Option<String>,
         input: Option<Value>,
@@ -413,7 +415,7 @@ pub(crate) enum CommandsCall {
     /// Resolve a loaded snapshot for native controls without touching disk.
     Resolve {
         available: Vec<String>,
-        manifests: Vec<crate::plugin::Manifest>,
+        manifests: Vec<OfferedPlugin>,
         bindings: crate::plugin::Bindings,
     },
     /// Rank native palette rows, including temporary choices.
@@ -432,8 +434,42 @@ pub(crate) enum CommandsCall {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct CommandInputs {
-    manifests: Vec<crate::plugin::Manifest>,
+    manifests: Vec<OfferedPlugin>,
     bindings: crate::plugin::Bindings,
+}
+
+/// A plugin as the desktop holds it from `plugins`: enough to list its
+/// commands. The core keeps the rest of the manifest.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OfferedPlugin {
+    id: String,
+    label: String,
+    executable: String,
+    commands: Vec<crate::plugin::PluginCommand>,
+    revision: String,
+    bundled: bool,
+}
+
+fn registry_manifests(plugins: Vec<OfferedPlugin>) -> Vec<crate::plugin::Manifest> {
+    plugins
+        .into_iter()
+        .map(|plugin| {
+            // Only the ID, name and commands list a plugin's palette rows.
+            let _ = (plugin.revision, plugin.bundled);
+            crate::plugin::Manifest {
+                version: crate::plugin::VERSION,
+                id: plugin.id,
+                label: plugin.label,
+                executable: plugin.executable.into(),
+                arguments: Vec::new(),
+                output: crate::plugin::OutputFormat::Json,
+                requires: Vec::new(),
+                environment: Vec::new(),
+                commands: plugin.commands,
+            }
+        })
+        .collect()
 }
 
 fn chord_key(chord: &commands::Chord, platform: Platform) -> Value {
@@ -462,6 +498,7 @@ fn consult(call: CommandsCall) -> Result<Value> {
             bindings,
         } => {
             let ids = available.iter().map(String::as_str).collect::<Vec<_>>();
+            let manifests = registry_manifests(manifests);
             let registry = Registry::new(platform, &ids, &manifests, bindings);
             let entries = registry.entries(false);
             let keys = entries
@@ -489,7 +526,8 @@ fn consult(call: CommandsCall) -> Result<Value> {
             loaded,
         } => {
             let ids = available.iter().map(String::as_str).collect::<Vec<_>>();
-            let registry = Registry::new(platform, &ids, &loaded.manifests, loaded.bindings);
+            let manifests = registry_manifests(loaded.manifests);
+            let registry = Registry::new(platform, &ids, &manifests, loaded.bindings);
             json!(registry.assign(&id, &choice)?)
         }
     })
@@ -745,12 +783,38 @@ pub(crate) fn dispatch(call: Call) -> Result<Value> {
             &crate::Locations::resolve()?.data,
             &live,
         ))?,
-        Call::Plugins {} => serde_json::to_value(crate::plugin::load_current()?)?,
+        Call::Plugins {} => {
+            // The desktop keeps each plugin's revision and runs its commands
+            // by ID and revision, so it need not mirror the manifest format.
+            let loaded = crate::plugin::load_current()?;
+            let plugins: Vec<Value> = loaded
+                .plugins
+                .iter()
+                .map(|manifest| -> Result<Value> {
+                    let mut value = serde_json::to_value(manifest)?;
+                    value["revision"] = json!(manifest.revision());
+                    value["bundled"] = json!(crate::plugin::is_bundled(&manifest.id));
+                    Ok(value)
+                })
+                .collect::<Result<_>>()?;
+            json!({ "plugins": plugins, "problems": loaded.problems })
+        }
         Call::PluginPreview { path } => {
             let manifest = crate::plugin::read_manifest(Path::new(&path))?;
-            json!({ "summary": manifest.registration_summary(), "manifest": manifest })
+            json!({
+                "summary": manifest.registration_summary(),
+                "manifest": manifest,
+                "revision": manifest.revision(),
+            })
         }
-        Call::PluginRegister { manifest } => {
+        Call::PluginRegister { path, revision } => {
+            // Register the manifest the person reviewed, not a newer file.
+            let manifest = crate::plugin::read_manifest(Path::new(&path))?;
+            if manifest.revision() != revision {
+                return Err(Error::new(
+                    "The manifest changed after you reviewed it. Import it again.",
+                ));
+            }
             crate::plugin::register(&crate::Locations::resolve()?.data, manifest)?;
             json!(true)
         }
@@ -783,13 +847,16 @@ pub(crate) fn dispatch(call: Call) -> Result<Value> {
             json!(true)
         }
         Call::PluginInvoke {
-            manifest,
+            provider,
+            revision,
             command,
             path,
             input,
             confirmed,
             ticket,
-        } => serde_json::to_value(manifest.invoke_registered(
+        } => serde_json::to_value(crate::plugin::invoke_current(
+            &provider,
+            &revision,
             &command,
             path.as_deref(),
             input.unwrap_or(Value::Null),

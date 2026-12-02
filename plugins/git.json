@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "id": "kajo.git",
+  "label": "Git",
+  "executable": "kajo-git",
+  "commands": [
+    {"id": "review", "label": "Git: Review Worktree", "context": "worktree"},
+    {"id": "history", "label": "Git Graph", "context": "worktree", "pinned": true},
+    {"id": "inspect-selection", "label": "Git: Inspect Selected Commit", "context": "worktree_selection"},
+    {"id": "diff", "label": "Review Diff", "context": "worktree", "hidden": true},
+    {"id": "commit", "label": "Inspect Commit", "context": "worktree", "hidden": true},
+    {"id": "stage", "label": "Stage File", "context": "worktree", "hidden": true, "confirm": true},
+    {"id": "unstage", "label": "Unstage File", "context": "worktree", "hidden": true, "confirm": true},
+    {"id": "preview", "label": "Preview File", "context": "worktree", "hidden": true}
+  ]
+}

@@ -15,8 +15,8 @@ pub(crate) const PREVIEW_LIMIT: usize = 128 * 1024;
 /// Lines of Toimija's stderr shown beside its session report.
 const STDERR_LINES: usize = 20;
 
-/// A tool whose text report the Workflow plugin shows. Both tools exit 4
-/// when they could see only part of what they report.
+/// A tool whose text report the Workflow plugin shows, with its exit code:
+/// both tools exit 4 when they could see only part of what they report.
 #[derive(Clone, Copy)]
 pub enum ToolView {
     Ohjaa,
@@ -33,7 +33,7 @@ impl ToolView {
 
     /// Run the tool in `directory`, in the caller's process group: the
     /// Workflow plugin's, which Kajo stops as one at its deadline.
-    pub fn read(&self, executable: &Path, directory: &Path) -> Result<ViewData> {
+    pub fn read(&self, executable: &Path, directory: &Path) -> Result<(ViewData, Option<i32>)> {
         let (name, args) = self.command();
         if !executable.is_absolute()
             || executable.file_name().and_then(|name| name.to_str()) != Some(name)
@@ -59,11 +59,7 @@ impl ToolView {
             Watch::Caller,
         )?;
         let code = exit_label(output.code);
-        let heading = if output.code == Some(4) {
-            "Partial coverage (exit 4)".into()
-        } else {
-            format!("Exit: {code}")
-        };
+        let heading = format!("Exit: {code}");
         let scope = if matches!(self, Self::Vessa) {
             "Local recorded usage, grouped by UTC day".into()
         } else {
@@ -94,11 +90,12 @@ impl ToolView {
                 PREVIEW_LIMIT / 1024
             )),
         }
-        Ok(ViewData {
+        let view = ViewData {
             title: format!("{name} {}", args.join(" ")),
             text,
             tree: None,
-        })
+        };
+        Ok((view, output.code))
     }
 }
 

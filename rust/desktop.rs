@@ -135,6 +135,8 @@ mod tests {
                 executable: "/bin/cat".into(),
                 arguments: vec![],
                 output: OutputFormat::Json,
+                requires: vec![],
+                environment: vec![],
                 commands: vec![PluginCommand {
                     id: "show".into(),
                     label: "Show Review".into(),
@@ -142,6 +144,9 @@ mod tests {
                     hidden: false,
                     confirm: false,
                     timeout_seconds: None,
+                    arguments: vec![],
+                    requires: vec![],
+                    pinned: false,
                 }],
             };
             let available = ["builtin.new-shell", "builtin.next-tab"];

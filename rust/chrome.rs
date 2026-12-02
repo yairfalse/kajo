@@ -74,6 +74,7 @@ notebook.kajo-tabs > header button {{
 notebook.kajo-tabs > header button:hover {{ background: {rule}; color: {text}; }}
 notebook.kajo-tabs > stack {{ background: {ground}; }}
 .kajo-attention {{ background: {attention}; min-width: 6px; min-height: 6px; }}
+.kajo-partial {{ color: {attention}; }}
 .kajo-pane-focus {{ background: {focus}; min-height: 2px; }}
 .kajo-window paned > separator {{ background: {rule}; background-image: none; }}
 

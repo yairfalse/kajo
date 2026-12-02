@@ -78,8 +78,10 @@ struct Chrome {
     deck: Deck,
     find_bar: Rc<FindBar>,
     pane_bar: Rc<dyn Fn()>,
-    /// Commands, Plugins and Git Graph.
-    controls: [gtk::Button; 3],
+    /// Commands and Plugins.
+    controls: [gtk::Button; 2],
+    /// The buttons of pinned plugin commands.
+    pinned: gtk::Box,
     return_button: gtk::Button,
     palette: Rc<palette::Palette>,
 }
@@ -178,8 +180,9 @@ fn chrome(
         "Return",
         "What changed in this workspace since you last looked",
     );
-    let graph = action("Git Graph", "Loading plugins…");
-    graph.set_sensitive(false);
+    // Pinned plugin commands, filled when plugins load.
+    let pinned = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    header.pack_start(&pinned);
     let commands_button = gtk::Button::new();
     let commands = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     commands.append(&gtk::Label::new(Some("Commands")));
@@ -219,7 +222,8 @@ fn chrome(
         deck,
         find_bar,
         pane_bar,
-        controls: [commands_button, plugins, graph],
+        controls: [commands_button, plugins],
+        pinned,
         return_button,
         palette,
     }
@@ -285,12 +289,17 @@ pub(crate) fn open(app: &gtk::Application, server: Server, path: PathBuf, data: 
     let host = PluginHost {
         bench: bench.clone(),
         plugins: Instrument::new(&chrome.controls[1]),
-        graph: Instrument::new(&chrome.controls[2]),
         palette: chrome.palette.clone(),
-        history: Rc::default(),
+        pinned: Rc::default(),
         hints,
     };
-    wire_plugins(&window, &chrome.controls, &host, bench.commands());
+    wire_plugins(
+        &window,
+        &chrome.controls,
+        &chrome.pinned,
+        &host,
+        bench.commands(),
+    );
     window.connect_close_request({
         let deck = bench.deck.clone();
         let confirm = Rc::new(Cell::new(None));
@@ -1161,7 +1170,6 @@ fn command_table() -> Vec<(&'static str, Run)> {
 #[cfg(test)]
 mod tests {
     use super::command_table;
-    use crate::actions::GIT_GRAPH;
     use crate::workspace_navigation::Navigator;
     use kajo::commands::BUILTINS;
     use std::collections::BTreeSet;
@@ -1172,7 +1180,6 @@ mod tests {
             .iter()
             .map(|(id, _)| *id)
             .chain(Navigator::COMMANDS)
-            .chain(GIT_GRAPH)
             .collect();
         let unique: BTreeSet<&str> = ids.iter().copied().collect();
         assert_eq!(

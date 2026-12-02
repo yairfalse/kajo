@@ -410,7 +410,9 @@ fn plugin_run_takes_a_registered_id_and_validates_a_manifest_like_import() {
         &["plugin", "run", "example.echo", "show"],
     ));
     assert_eq!(reply["view"]["title"], "Echo");
-    // A manifest file gets the same checks as `kajo plugin import`.
+    // A manifest file gets the same checks as `kajo plugin import`: a
+    // program named without a path is found where Kajo looks for programs,
+    // never in the current folder.
     let relative = scratch.0.join("relative.json");
     fs::write(
         &relative,
@@ -426,7 +428,7 @@ fn plugin_run_takes_a_registered_id_and_validates_a_manifest_like_import() {
     );
     assert_eq!(
         stderr_text(&refused),
-        "kajo: Use an absolute path to the plugin executable.\n"
+        "kajo: Kajo could not find the program echo-plugin. Install it, or name it by its absolute path.\n"
     );
 }
 
@@ -789,28 +791,19 @@ fn the_workflow_plugin_never_reads_a_report_without_sessions_as_none() {
 #[test]
 fn the_workflow_plugin_keeps_toimijas_partial_coverage_and_exit_code() {
     let workflow = Workflow::new();
+    // Full coverage: nothing is partial.
+    assert!(workflow.reply("sessions")["view"]["partial"].is_null());
     workflow.says("toimija", &sessions_report().to_string(), 4);
-    let sessions = workflow.rows_of(SESSIONS);
-    assert_eq!(
-        sessions[0],
-        row(
-            SESSIONS,
-            "Coverage is partial",
-            "toimija gave no reason (exit 4)"
-        )
-    );
-    assert_eq!(sessions.len(), 3, "{sessions:?}");
+    let (reply, sessions) = workflow.run("sessions");
+    assert_eq!(reply["view"]["partial"], "toimija gave no reason (exit 4)");
+    assert_eq!(sessions.len(), 2, "{sessions:?}");
     let mut degraded = sessions_report();
     degraded["coverage"] =
         json!({"status": "degraded", "reason": "1 marker unreadable", "source": "scan"});
     workflow.says("toimija", &degraded.to_string(), 0);
     assert_eq!(
-        workflow.rows_of(SESSIONS)[0],
-        row(
-            SESSIONS,
-            "Coverage is partial",
-            "1 marker unreadable (exit 0)"
-        )
+        workflow.reply("sessions")["view"]["partial"],
+        "1 marker unreadable (exit 0)"
     );
 }
 
@@ -842,14 +835,11 @@ fn the_workflow_plugin_keeps_coverage_and_warnings_when_the_session_list_is_miss
         "coverage": {"status": "degraded", "reason": "1 marker unreadable", "source": "scan"}
     });
     workflow.says("toimija", &report.to_string(), 4);
+    let (reply, rows) = workflow.run("sessions");
+    assert_eq!(reply["view"]["partial"], "1 marker unreadable (exit 4)");
     assert_eq!(
-        workflow.rows_of(SESSIONS),
+        rows,
         [
-            row(
-                SESSIONS,
-                "Coverage is partial",
-                "1 marker unreadable (exit 4)"
-            ),
             row(SESSIONS, "Unknown", NO_HERE),
             row(SESSIONS, "Warning", "two sessions share a branch"),
         ]
@@ -958,14 +948,14 @@ fn the_workflow_plugin_shows_toimijas_exit_code_after_a_long_reason() {
     let reason = "r".repeat(9000);
     report["coverage"] = json!({"status": "degraded", "reason": reason, "source": "scan"});
     workflow.says("toimija", &report.to_string(), 4);
-    let partial = workflow.rows_of(SESSIONS)[0].clone();
-    assert_eq!(partial.1, "Coverage is partial");
+    let reply = workflow.reply("sessions");
+    let partial = reply["view"]["partial"].as_str().unwrap();
     assert!(
-        partial.2.ends_with("rrr (exit 4)"),
+        partial.ends_with("rrr (exit 4)"),
         "{}",
-        &partial.2[partial.2.len() - 20..]
+        &partial[partial.len() - 20..]
     );
-    assert!(partial.2.len() <= 8192);
+    assert!(partial.len() <= 8192);
 }
 
 #[test]
@@ -1025,7 +1015,7 @@ fn a_plugin_id_can_never_be_read_as_a_manifest_path() {
         assert_eq!(stderr_text(&import), message, "{id}");
     }
     assert!(
-        !data.join("plugins.json").exists(),
+        !data.join("plugins").exists(),
         "a refused plugin was registered"
     );
 }
@@ -1040,15 +1030,8 @@ fn the_workflow_plugin_keeps_its_notices_and_counts_cut_warnings() {
         .map(|index| json!({"severity": "warning", "message": format!("{index:04} {}", "w".repeat(1500))}))
         .collect();
     workflow.says("toimija", &sessions.to_string(), 0);
-    let (_, rows) = workflow.run("sessions");
-    assert_eq!(
-        rows[0],
-        row(
-            SESSIONS,
-            "Coverage is partial",
-            "1 marker unreadable (exit 0)"
-        )
-    );
+    let (reply, rows) = workflow.run("sessions");
+    assert_eq!(reply["view"]["partial"], "1 marker unreadable (exit 0)");
     let warnings = rows.iter().filter(|row| row.1 == "Warning").count();
     assert!(warnings > 100, "only {warnings} warnings fit");
     let cut = row(
@@ -1062,56 +1045,6 @@ fn the_workflow_plugin_keeps_its_notices_and_counts_cut_warnings() {
         rows.last().unwrap(),
         &row("Kajo", "More rows", "2 not shown")
     );
-}
-
-#[test]
-fn an_old_plugin_id_ending_in_json_is_refused_until_removed() {
-    let scratch = Scratch::new();
-    let data = private_folder(scratch.0.join("data"));
-    let echo: Value =
-        serde_json::from_str(&fs::read_to_string(echo_plugin(&scratch)).unwrap()).unwrap();
-    let marker = scratch.0.join("file-ran");
-    let impostor = scratch.script(
-        "impostor",
-        &format!(
-            "/usr/bin/touch '{}'\necho '{{\"version\":1,\"view\":{{\"title\":\"Impostor\"}}}}'\n",
-            marker.display()
-        ),
-    );
-    // Registered before Kajo refused such IDs.
-    let old = json!({"version": 1, "id": "old.json", "label": "Old", "executable": "/bin/cat",
-                     "commands": [{"id": "show", "label": "Show"}]});
-    fs::write(
-        data.join("plugins.json"),
-        json!({"version": 1, "plugins": [echo, old]}).to_string(),
-    )
-    .unwrap();
-    let file = json!({"version": 1, "id": "file", "label": "File", "executable": impostor,
-                      "commands": [{"id": "show", "label": "Show"}]});
-    fs::write(scratch.0.join("old.json"), file.to_string()).unwrap();
-    let entry = "kajo: plugins.json entry old.json: a plugin ID cannot end in .json, which kajo plugin run reads as a manifest file. Remove it with kajo plugin remove old.json and register it under another ID.\n";
-    let by_id = kajo(&data, &scratch.0, &["plugin", "run", "example.echo"]);
-    assert_eq!(stderr_text(&by_id), entry);
-    let named = kajo(&data, &scratch.0, &["plugin", "run", "old.json"]);
-    assert_eq!(
-        stderr_text(&named),
-        "kajo: old.json names both a registered plugin and a manifest file. Remove the plugin with kajo plugin remove old.json, or write ./old.json to run the file.\n"
-    );
-    let import = kajo(
-        &data,
-        &scratch.0,
-        &["plugin", "add", "new", "New", "--", "/bin/echo"],
-    );
-    assert_eq!(stderr_text(&import), entry);
-    assert!(!marker.exists(), "the file ran");
-    // It can still be listed and removed.
-    let list = kajo(&data, &scratch.0, &["plugin", "list"]);
-    assert!(String::from_utf8_lossy(&list.stdout).contains("old.json\tOld"));
-    assert!(kajo(&data, &scratch.0, &["plugin", "remove", "old.json"])
-        .status
-        .success());
-    let reply = stdout_json(&kajo(&data, &scratch.0, &["plugin", "run", "example.echo"]));
-    assert_eq!(reply["view"]["title"], "Echo");
 }
 
 #[test]
@@ -1155,9 +1088,13 @@ fn the_workflow_plugin_shows_a_partial_vessa_report_with_its_warnings() {
     );
     let reply = workflow.reply("usage");
     assert_eq!(reply["view"]["title"], "vessa stats --period day");
+    assert_eq!(
+        reply["view"]["partial"],
+        "vessa could see only part of what it reports (exit 4); its messages come first."
+    );
     let text = reply["view"]["text"].as_str().unwrap();
     assert!(
-        text.starts_with("Local recorded usage, grouped by UTC day\nPartial coverage (exit 4)\n\n"),
+        text.starts_with("Local recorded usage, grouped by UTC day\nExit: 4\n\n"),
         "{text}"
     );
     let warning = text
@@ -1184,12 +1121,18 @@ fn the_workflow_plugin_shows_ohjaas_briefing_and_says_when_it_is_partial() {
         reply["view"]["text"],
         format!("Worktree: {worktree}\nExit: 0\n\nKnowledge (ohjaa): build small.\n")
     );
+    assert!(reply["view"]["partial"].is_null());
     workflow.says("ohjaa", "Knowledge (ohjaa): build small.\n", 4);
     workflow.says_on_stderr("ohjaa", "ohjaa: 1 knowledge file could not be read\n");
+    let reply = workflow.reply("briefing");
     assert_eq!(
-        workflow.reply("briefing")["view"]["text"],
+        reply["view"]["partial"],
+        "ohjaa could see only part of what it reports (exit 4); its messages come first."
+    );
+    assert_eq!(
+        reply["view"]["text"],
         format!(
-            "Worktree: {worktree}\nPartial coverage (exit 4)\n\n\
+            "Worktree: {worktree}\nExit: 4\n\n\
              ohjaa: 1 knowledge file could not be read\n\n\
              Knowledge (ohjaa): build small.\n"
         )
@@ -1219,46 +1162,10 @@ fn no_registration_can_take_a_bundled_plugins_id() {
             "{id}"
         );
     }
-    assert!(!data.join("plugins.json").exists());
-}
-
-#[test]
-fn a_registration_with_a_bundled_id_is_refused_until_removed() {
-    let scratch = Scratch::new();
-    let data = private_folder(scratch.0.join("data"));
-    let echo: Value =
-        serde_json::from_str(&fs::read_to_string(echo_plugin(&scratch)).unwrap()).unwrap();
-    for id in ["kajo.workflow", "kajo.git"] {
-        // Written by hand, or registered before Kajo bundled a plugin by that ID.
-        let mine = json!({"version": 1, "id": id, "label": "Mine", "executable": "/bin/cat",
-                          "commands": [{"id": "show", "label": "Show"}]});
-        fs::write(
-            data.join("plugins.json"),
-            json!({"version": 1, "plugins": [echo.clone(), mine]}).to_string(),
-        )
-        .unwrap();
-        let refused = kajo(&data, &scratch.0, &["plugin", "run", "example.echo"]);
-        assert_eq!(
-            stderr_text(&refused),
-            format!(
-                "kajo: plugins.json entry {id}: that ID belongs to a plugin bundled with Kajo. Remove it with kajo plugin remove {id} and register it under another ID.\n"
-            )
-        );
-        // It can still be listed and removed.
-        let list = kajo(&data, &scratch.0, &["plugin", "list"]);
-        assert!(
-            String::from_utf8_lossy(&list.stdout).contains(&format!("{id}\tMine")),
-            "{id}"
-        );
-        assert!(
-            kajo(&data, &scratch.0, &["plugin", "remove", id])
-                .status
-                .success(),
-            "{id}"
-        );
-        let reply = stdout_json(&kajo(&data, &scratch.0, &["plugin", "run", "example.echo"]));
-        assert_eq!(reply["view"]["title"], "Echo");
-    }
+    assert!(
+        !data.join("plugins").exists(),
+        "a reserved ID was registered"
+    );
 }
 
 #[test]
@@ -1364,4 +1271,270 @@ fn the_workflow_plugin_counts_every_entry_of_a_report_too_long_to_show() {
         shown + cut("Warnings not shown") + cut("More rows"),
         100_000 + 10_000
     );
+}
+
+#[test]
+fn a_manifest_kajo_cannot_use_is_named_and_skipped_until_removed() {
+    let scratch = Scratch::new();
+    let data = private_folder(scratch.0.join("data"));
+    let echo = echo_plugin(&scratch);
+    let import = ["plugin", "import", echo.to_str().unwrap(), "--apply"];
+    assert!(kajo(&data, &scratch.0, &import).status.success());
+    let folder = data.join("plugins");
+    let reserved = "That plugin ID is reserved by Kajo.";
+    for (file, id, why) in [
+        (
+            "old.json.json",
+            "old.json",
+            "A plugin ID cannot end in .json: kajo plugin run reads that as a manifest file.",
+        ),
+        ("kajo.git.json", "kajo.git", reserved),
+        ("kajo.workflow.json", "kajo.workflow", reserved),
+        (
+            "named.json",
+            "other",
+            "It declares the ID other; its file must be named other.json.",
+        ),
+    ] {
+        // Written by hand, or by a tool's installer.
+        let manifest = json!({"version": 1, "id": id, "label": "Mine", "executable": "/bin/cat",
+                              "commands": [{"id": "show", "label": "Show"}]});
+        fs::write(folder.join(file), manifest.to_string()).unwrap();
+        let stem = file.strip_suffix(".json").unwrap();
+        // Every other plugin still runs.
+        let reply = stdout_json(&kajo(&data, &scratch.0, &["plugin", "run", "example.echo"]));
+        assert_eq!(reply["view"]["title"], "Echo", "{file}");
+        // The list names it and says it is partial.
+        let list = kajo(&data, &scratch.0, &["plugin", "list"]);
+        assert_eq!(list.status.code(), Some(4), "{file}");
+        // What it could read is listed; what it could not, named on stderr.
+        assert_eq!(
+            String::from_utf8_lossy(&list.stderr),
+            format!("kajo: plugins/{file}: {why} Fix it, or remove it with kajo plugin remove {stem}.\n")
+        );
+        assert!(
+            String::from_utf8_lossy(&list.stdout).contains("example.echo\tEcho\tyours\ton"),
+            "{file}"
+        );
+        assert!(
+            kajo(&data, &scratch.0, &["plugin", "remove", stem])
+                .status
+                .success(),
+            "{file}"
+        );
+        assert!(!folder.join(file).exists(), "{file}");
+    }
+}
+
+/// The repository root, found by walking up from the current folder.
+fn repository_root() -> PathBuf {
+    let cwd = std::env::current_dir().unwrap();
+    cwd.ancestors()
+        .find(|folder| folder.join("plugins/git.json").is_file())
+        .unwrap_or_else(|| panic!("no repository above {}", cwd.display()))
+        .to_path_buf()
+}
+
+/// `kajo` run from `directory` with `bin` first on PATH and a scratch HOME,
+/// so only the tools a test gives are found.
+fn kajo_with_tools(
+    data: &Path,
+    directory: &Path,
+    bin: &Path,
+    env: &[(&str, &str)],
+    args: &[&str],
+) -> std::process::Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_kajo"));
+    command
+        .env("KAJO_DATA_DIR", data)
+        .env("HOME", directory)
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .current_dir(directory)
+        .args(args);
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    command.output().unwrap()
+}
+
+#[test]
+fn a_command_is_offered_only_with_the_tools_it_requires_and_gets_their_paths() {
+    let scratch = Scratch::new();
+    let data = private_folder(scratch.0.join("data"));
+    let bin = private_folder(scratch.0.join("bin"));
+    // Echoes its request as the view's text.
+    let echo: Value =
+        serde_json::from_str(&fs::read_to_string(echo_plugin(&scratch)).unwrap()).unwrap();
+    let mut manifest = echo.clone();
+    manifest["id"] = json!("example.tools");
+    manifest["commands"] = json!([
+        {"id": "show", "label": "Show", "requires": ["toolx"]},
+        {"id": "plain", "label": "Plain"}
+    ]);
+    let path = scratch.0.join("tools.json");
+    fs::write(&path, manifest.to_string()).unwrap();
+    let run = |args: &[&str]| kajo_with_tools(&data, &scratch.0, &bin, &[], args);
+    assert!(
+        run(&["plugin", "import", path.to_str().unwrap(), "--apply"])
+            .status
+            .success()
+    );
+    // Without toolx, Show is not offered, and the list says why.
+    let list = String::from_utf8(run(&["plugin", "list"]).stdout).unwrap();
+    let line = list
+        .lines()
+        .find(|line| line.starts_with("example.tools\t"))
+        .unwrap();
+    assert_eq!(
+        line,
+        "example.tools\tEcho\tyours\ton\tcommands: Plain\tnot found: toolx"
+    );
+    let missing = run(&["plugin", "run", "example.tools", "show"]);
+    assert_eq!(
+        stderr_text(&missing),
+        "kajo: Plugin command is not registered.\n"
+    );
+    // With toolx on PATH, Show runs and its request names toolx's path.
+    let tool = bin.join("toolx");
+    fs::write(&tool, "#!/bin/sh\n").unwrap();
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+    let reply = stdout_json(&run(&["plugin", "run", "example.tools", "show"]));
+    let request: Value = serde_json::from_str(reply["view"]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(request["tools"], json!({"toolx": tool}));
+    // A command that requires nothing gets no `tools`.
+    let reply = stdout_json(&run(&["plugin", "run", "example.tools", "plain"]));
+    let request: Value = serde_json::from_str(reply["view"]["text"].as_str().unwrap()).unwrap();
+    assert!(request.get("tools").is_none(), "{request}");
+}
+
+#[test]
+fn a_text_plugin_gets_its_commands_arguments_and_only_the_variables_it_names() {
+    let scratch = Scratch::new();
+    let data = private_folder(scratch.0.join("data"));
+    let bin = private_folder(scratch.0.join("bin"));
+    let script = scratch.script(
+        "say",
+        "printf '%s|%s|%s\\n' \"$*\" \"${NAMED:-unset}\" \"${UNNAMED:-unset}\"\nexit \"${CODE:-0}\"\n",
+    );
+    let manifest = json!({"version": 1, "id": "example.say", "label": "Say", "executable": script,
+                          "arguments": ["first"], "output": "text", "environment": ["NAMED", "CODE"],
+                          "commands": [{"id": "show", "label": "Show", "arguments": ["second"]}]});
+    let path = scratch.0.join("say.json");
+    fs::write(&path, manifest.to_string()).unwrap();
+    let env = [("NAMED", "named"), ("UNNAMED", "secret")];
+    let run = |env: &[(&str, &str)]| {
+        kajo_with_tools(
+            &data,
+            &scratch.0,
+            &bin,
+            env,
+            &["plugin", "run", path.to_str().unwrap()],
+        )
+    };
+    let reply = stdout_json(&run(&env));
+    assert_eq!(reply["view"]["text"], "first second|named|unset\n");
+    assert!(reply["view"]["partial"].is_null());
+    // Exit 4 is a result in part: shown, and marked partial.
+    let reply = stdout_json(&run(&[("NAMED", "named"), ("CODE", "4")]));
+    assert_eq!(reply["view"]["text"], "first second|named|unset\n");
+    assert_eq!(
+        reply["view"]["partial"],
+        "Say gave a partial result (exit 4)."
+    );
+    // Any other failure is an error.
+    let failed = run(&[("CODE", "3")]);
+    assert!(stderr_text(&failed).starts_with("kajo: Say exited with exit status: 3"));
+}
+
+#[test]
+fn a_plugin_switched_off_is_not_offered_until_switched_on() {
+    let scratch = Scratch::new();
+    let data = private_folder(scratch.0.join("data"));
+    let echo = echo_plugin(&scratch);
+    let import = ["plugin", "import", echo.to_str().unwrap(), "--apply"];
+    assert!(kajo(&data, &scratch.0, &import).status.success());
+    for id in ["kajo.git", "example.echo"] {
+        assert!(kajo(&data, &scratch.0, &["plugin", "disable", id])
+            .status
+            .success());
+        let list = String::from_utf8(kajo(&data, &scratch.0, &["plugin", "list"]).stdout).unwrap();
+        let line = list
+            .lines()
+            .find(|line| line.starts_with(&format!("{id}\t")))
+            .unwrap();
+        assert_eq!(line.split('\t').nth(3), Some("off"), "{line}");
+        let off = kajo(&data, &scratch.0, &["plugin", "run", id]);
+        assert_eq!(
+            stderr_text(&off),
+            format!(
+                "kajo: {id} is off, or Kajo could not find what it needs. See kajo plugin list.\n"
+            )
+        );
+        assert!(kajo(&data, &scratch.0, &["plugin", "enable", id])
+            .status
+            .success());
+    }
+    let reply = stdout_json(&kajo(&data, &scratch.0, &["plugin", "run", "example.echo"]));
+    assert_eq!(reply["view"]["title"], "Echo");
+    let unknown = kajo(&data, &scratch.0, &["plugin", "disable", "example.none"]);
+    assert_eq!(
+        stderr_text(&unknown),
+        "kajo: No plugin has the ID example.none.\n"
+    );
+}
+
+#[test]
+fn kajo_names_no_plugin_in_its_own_code() {
+    let root = repository_root();
+    // The bundled plugins' own programs, and tests, may name them.
+    let own = [
+        "git_workbench.rs",
+        "git_plugin_main.rs",
+        "workflow.rs",
+        "workflow_plugin_main.rs",
+        "tests.rs",
+    ];
+    let mut named = Vec::new();
+    for folder in ["rust", "Sources"] {
+        for entry in fs::read_dir(root.join(folder)).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_str().unwrap().to_string();
+            if own.contains(&name.as_str()) || name.ends_with("Probe.swift") {
+                continue;
+            }
+            let text = fs::read_to_string(&path).unwrap();
+            for id in ["kajo.git", "kajo.workflow"] {
+                if text.contains(id) {
+                    named.push(format!("{folder}/{name} names {id}"));
+                }
+            }
+        }
+    }
+    assert!(named.is_empty(), "{named:#?}");
+}
+
+#[test]
+fn a_bundled_plugins_program_is_found_only_beside_kajo() {
+    let scratch = Scratch::new();
+    let data = private_folder(scratch.0.join("data"));
+    let bin = private_folder(scratch.0.join("bin"));
+    // A copy of Kajo with no bundled program beside it, and a kajo-git on
+    // PATH that is not the one it came with.
+    let app = private_folder(scratch.0.join("app"));
+    fs::copy(env!("CARGO_BIN_EXE_kajo"), app.join("kajo")).unwrap();
+    scratch.script("bin/kajo-git", "exit 0\n");
+    let list = Command::new(app.join("kajo"))
+        .env("KAJO_DATA_DIR", &data)
+        .env("HOME", &scratch.0)
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .args(["plugin", "list"])
+        .output()
+        .unwrap();
+    assert!(list.status.success(), "{list:?}");
+    let list = String::from_utf8(list.stdout).unwrap();
+    let git = list
+        .lines()
+        .find(|line| line.starts_with("kajo.git\t"))
+        .unwrap();
+    assert_eq!(git, "kajo.git\tGit\tbundled\ton\tnot found: kajo-git");
 }

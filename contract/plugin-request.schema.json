@@ -20,6 +20,11 @@
     },
     "input": {
       "description": "null from the palette; the selected text, a string, for a selection command; a row action's `input` when the operator chose that action."
+    },
+    "tools": {
+      "description": "Each tool the command requires (the manifest's `requires` and the command's), by absolute path. Absent when it requires none.",
+      "type": "object",
+      "additionalProperties": {"type": "string", "pattern": "^/"}
     }
   }
 }

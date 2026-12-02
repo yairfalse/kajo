@@ -229,6 +229,8 @@ fn main() {
         executable: executable.clone(),
         arguments: vec![],
         output: plugin::OutputFormat::Json,
+        requires: vec![],
+        environment: vec![],
         commands: ["show", "slow"]
             .into_iter()
             .map(|id| PluginCommand {
@@ -238,15 +240,22 @@ fn main() {
                 hidden: false,
                 confirm: false,
                 timeout_seconds: None,
+                arguments: vec![],
+                requires: vec![],
+                pinned: false,
             })
             .collect(),
     };
+    fs::create_dir(repo.0.join("plugins")).unwrap();
     fs::write(
-        repo.0.join("plugins.json"),
-        serde_json::to_vec(&json!({"version":1,"plugins":[manifest]})).unwrap(),
+        repo.0.join("plugins/test.independent.json"),
+        serde_json::to_vec(&manifest).unwrap(),
     )
     .unwrap();
-    let providers = plugin::manifests(&repo.0, &repo.0.join("missing")).unwrap();
+    // No bundled program sits beside this "Kajo": only the registration loads.
+    let providers = plugin::load(&repo.0, &repo.0.join("missing"))
+        .unwrap()
+        .plugins;
     assert_eq!(
         providers[0]
             .invoke("show", Some("/irrelevant"), Value::Null, false, "show-test")
@@ -329,6 +338,7 @@ fn cli_registers_ordinary_commands_without_a_json_adapter() {
             .output()
             .unwrap()
     };
+    // Your plugins as `kajo plugin list` shows them: ID and name.
     let list = || {
         let result = cli(&["plugin", "list"]);
         assert!(
@@ -336,10 +346,15 @@ fn cli_registers_ordinary_commands_without_a_json_adapter() {
             "{}",
             String::from_utf8_lossy(&result.stderr)
         );
-        String::from_utf8(result.stdout).unwrap()
+        String::from_utf8(result.stdout)
+            .unwrap()
+            .lines()
+            .filter(|line| line.split('\t').nth(2) == Some("yours"))
+            .map(|line| line.split('\t').take(2).collect::<Vec<_>>().join("\t") + "\n")
+            .collect::<String>()
     };
-    let config = directory.join("plugins.json");
-    assert_eq!(list(), "No user plugins registered.\n");
+    let config = directory.join("plugins");
+    assert_eq!(list(), "");
     assert!(!config.exists(), "listing should not write configuration");
 
     let add = [
@@ -361,7 +376,9 @@ fn cli_registers_ordinary_commands_without_a_json_adapter() {
         !cli(&add).status.success(),
         "Registration silently overwrote a provider"
     );
-    let providers = kajo::plugin::manifests(&directory, &repo.0.join("no-bundle")).unwrap();
+    let providers = kajo::plugin::load(&directory, &repo.0.join("no-bundle"))
+        .unwrap()
+        .plugins;
     let input = "literal $HOME and spaces\n";
     let view = providers[0]
         .invoke("run", None, json!(input), false, "text-provider-cli")
@@ -379,13 +396,23 @@ fn cli_registers_ordinary_commands_without_a_json_adapter() {
         "--short",
     ]);
     assert!(added.status.success());
-    let before_list = fs::read(&config).unwrap();
+    let files = || {
+        let mut names: Vec<_> = fs::read_dir(&config)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        names
+    };
+    let before_list = files();
     assert_eq!(
         list(),
         "example.selection\tSelected text\nexample.status\tShort Git status\n"
     );
-    assert_eq!(fs::read(&config).unwrap(), before_list);
-    let providers = kajo::plugin::manifests(&directory, &repo.0.join("no-bundle")).unwrap();
+    assert_eq!(files(), before_list, "listing changed the plugins folder");
+    let providers = kajo::plugin::load(&directory, &repo.0.join("no-bundle"))
+        .unwrap()
+        .plugins;
     let status = providers[1]
         .invoke(
             "run",
@@ -400,7 +427,9 @@ fn cli_registers_ordinary_commands_without_a_json_adapter() {
         .status
         .success());
     assert_eq!(list(), "example.status\tShort Git status\n");
-    let remaining = kajo::plugin::manifests(&directory, &repo.0.join("no-bundle")).unwrap();
+    let remaining = kajo::plugin::load(&directory, &repo.0.join("no-bundle"))
+        .unwrap()
+        .plugins;
     assert_eq!(
         remaining
             .iter()
@@ -408,10 +437,20 @@ fn cli_registers_ordinary_commands_without_a_json_adapter() {
             .collect::<Vec<_>>(),
         ["example.status"]
     );
-    fs::write(&config, "{").unwrap();
+    // A broken manifest is named and skipped: the list is partial, exit 4.
+    fs::write(config.join("example.status.json"), "{").unwrap();
     let invalid = cli(&["plugin", "list"]);
-    assert!(!invalid.status.success());
-    assert!(invalid.stdout.is_empty());
+    assert_eq!(invalid.status.code(), Some(4), "{invalid:?}");
+    let said = String::from_utf8_lossy(&invalid.stderr);
+    assert!(
+        said.starts_with("kajo: plugins/example.status.json: "),
+        "{said}"
+    );
+    assert!(
+        said.contains("remove it with kajo plugin remove example.status"),
+        "{said}"
+    );
+    assert!(!String::from_utf8_lossy(&invalid.stdout).contains("example.status"));
 }
 
 #[test]
@@ -441,7 +480,7 @@ fn manifest_import_previews_without_running_or_overwriting() {
     assert!(preview.status.success(), "{preview:?}");
     let summary = String::from_utf8(preview.stdout).unwrap();
     assert!(summary.contains("Show preview") && summary.contains("Terminal selection"));
-    let config = data.join("plugins.json");
+    let config = data.join("plugins/example.preview.json");
     assert!(!config.exists() && !marker.exists());
     assert!(import(true).status.success());
     let original = fs::read(&config).unwrap();

@@ -11,8 +11,8 @@ use std::{cell::RefCell, collections::BTreeSet, rc::Rc};
 
 use crate::{
     hints::KeyHints,
-    plugin_host::{choose_repository, open_plugin, open_plugin_at, PluginHost},
-    ui::safe,
+    plugin_host::{open_plugin, Pinned, PluginHost},
+    ui::{safe, Instrument},
 };
 
 pub(crate) fn command_registry(
@@ -28,49 +28,14 @@ pub(crate) fn command_registry(
     Registry::new(Platform::Linux, &ids, manifests, bindings)
 }
 
-/// The registry IDs of the Git Graph commands `wire_plugins` adds.
-pub(crate) const GIT_GRAPH: [&str; 2] = [
-    "builtin.git-graph",
-    "builtin.git-graph-for-another-repository",
-];
-
 pub(crate) fn wire_plugins(
     window: &gtk::ApplicationWindow,
-    controls: &[gtk::Button; 3],
+    controls: &[gtk::Button; 2],
+    pinned_bar: &gtk::Box,
     host: &PluginHost,
-    mut builtins: Vec<palette::Entry>,
+    builtins: Vec<palette::Entry>,
 ) {
     let (deck, status, palette) = (host.deck(), host.status(), &host.palette);
-    builtins.push(palette::Entry::command(GIT_GRAPH[0], {
-        let graph = controls[2].downgrade();
-        move || {
-            if let Some(graph) = graph.upgrade() {
-                graph.emit_clicked();
-            }
-        }
-    }));
-    builtins.push(palette::Entry::command(GIT_GRAPH[1], {
-        let host = host.clone();
-        move || {
-            let Some(window) = host.window() else {
-                return;
-            };
-            let Some((provider, command)) = host.history.borrow().clone() else {
-                host.status()
-                    .set_text("Git Graph requires the bundled Git plugin.");
-                return;
-            };
-            let opener = host.clone();
-            choose_repository(
-                &host.palette,
-                window.upcast_ref(),
-                &host,
-                Rc::new(move |root| {
-                    open_plugin_at(&opener, provider.clone(), command.clone(), Some(root))
-                }),
-            );
-        }
-    }));
     let Some(app) = window.application() else {
         return;
     };
@@ -91,7 +56,7 @@ pub(crate) fn wire_plugins(
         &host.hints,
     );
     let refresh = {
-        let (plugins_button, graph_button) = (controls[1].clone(), controls[2].clone());
+        let (plugins_button, pinned_bar) = (controls[1].clone(), pinned_bar.clone());
         let (app, window, status, host) = (
             app.downgrade(),
             window.downgrade(),
@@ -102,7 +67,7 @@ pub(crate) fn wire_plugins(
         move |after: Box<dyn FnOnce()>| {
             let (app, window, status, host) =
                 (app.clone(), window.clone(), status.clone(), host.clone());
-            let (plugins_button, graph_button) = (plugins_button.clone(), graph_button.clone());
+            let (plugins_button, pinned_bar) = (plugins_button.clone(), pinned_bar.clone());
             let (entries, registry, installed) =
                 (entries.clone(), registry.clone(), installed.clone());
             glib::spawn_future_local(async move {
@@ -125,19 +90,44 @@ pub(crate) fn wire_plugins(
                     .borrow_mut()
                     .retain(|item| item.id.starts_with("builtin."));
                 plugins_button.set_sensitive(true);
-                graph_button.set_sensitive(false);
-                host.history.replace(None);
+                while let Some(button) = pinned_bar.first_child() {
+                    pinned_bar.remove(&button);
+                }
+                host.pinned.borrow_mut().clear();
                 let manifests = match providers {
-                    Ok(providers) => {
+                    Ok(loaded) => {
+                        // A broken manifest is skipped; say so rather than hide it.
+                        if !loaded.problems.is_empty() {
+                            let problems = loaded.problems.join(" · ");
+                            status.set_text(&format!("Plugins: {}", safe(&problems)));
+                        }
+                        let providers = loaded.plugins;
                         for provider in &providers {
-                            if provider.id == "kajo.git" {
-                                host.history.replace(
-                                    provider
-                                        .commands
-                                        .iter()
-                                        .find(|command| command.id == "history" && !command.hidden)
-                                        .map(|command| (provider.clone(), command.clone())),
-                                );
+                            // The core leaves at most a few commands pinned.
+                            for command in provider
+                                .commands
+                                .iter()
+                                .filter(|command| command.pinned && !command.hidden)
+                            {
+                                let button = gtk::Button::with_label(&command.label);
+                                button.add_css_class("kajo-action");
+                                button.set_focus_on_click(false);
+                                button.set_tooltip_text(Some(&format!(
+                                    "{}: {}",
+                                    provider.label, command.label
+                                )));
+                                pinned_bar.append(&button);
+                                let instrument = Instrument::new(&button);
+                                button.connect_clicked({
+                                    let (provider, command, host) =
+                                        (provider.clone(), command.clone(), host.clone());
+                                    move |_| open_plugin(&host, provider.clone(), command.clone())
+                                });
+                                host.pinned.borrow_mut().push(Pinned {
+                                    provider: provider.clone(),
+                                    command: command.clone(),
+                                    instrument,
+                                });
                             }
                             for command in
                                 provider.commands.iter().filter(|command| !command.hidden)
@@ -165,21 +155,11 @@ pub(crate) fn wire_plugins(
                             }
                         }
                         plugins_button.set_tooltip_text(Some("Browse and run plugin commands"));
-                        graph_button.set_tooltip_text(Some(
-                            "History of the repository this shell is in, or one you work in",
-                        ));
-                        graph_button.set_sensitive(
-                            entries
-                                .borrow()
-                                .iter()
-                                .any(|entry| entry.id == "kajo.git.history"),
-                        );
                         providers
                     }
                     Err(error) => {
                         let message = format!("Plugins: {}", safe(&error.to_string()));
                         plugins_button.set_tooltip_text(Some(&message));
-                        graph_button.set_tooltip_text(Some(&message));
                         status.set_text(&message);
                         Vec::new()
                     }
@@ -389,25 +369,10 @@ pub(crate) fn wire_plugins(
             }));
         }
     });
-    controls[2].connect_clicked({
-        let (entries, status) = (entries.clone(), status.clone());
-        move |_| {
-            let action = entries
-                .borrow()
-                .iter()
-                .find(|entry| entry.id == "kajo.git.history")
-                .map(|entry| entry.action.clone());
-            if let Some(action) = action {
-                action();
-            } else {
-                status.set_text("Git Graph requires the bundled Git plugin.");
-            }
-        }
-    });
 }
 
 /// Give every command the registry lists a window action named by its
-/// ID (`win.builtin.new-shell`, `win.kajo.git.history`) with the keys the
+/// ID (`win.builtin.new-shell`, or `win.<plugin>.<command>`) with the keys the
 /// registry assigns, drop the actions of commands that are gone, and
 /// refresh the key hints. GTK's own accelerators then run every command,
 /// plugin commands included, so there is one path from a key to a command.

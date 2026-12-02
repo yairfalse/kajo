@@ -57,7 +57,7 @@ func mainMenu(delegate: KajoApp) -> NSMenu {
             command("widen-pane"), command("narrow-pane"), command("focus-other-pane"),
         ]),
         submenu("View", [
-            command("return"), command("git-graph"), command("workspaces"),
+            command("return"), command("workspaces"),
             .separator(),
             command("increase-text-size"), command("decrease-text-size"), command("reset-text-size"),
         ]),

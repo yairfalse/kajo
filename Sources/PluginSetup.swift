@@ -30,6 +30,8 @@ private final class PluginSetupDraft: ObservableObject {
     @Published var context = PluginCommand.Context.none
     @Published var confirmation = false
     @Published var preview: PluginImport?
+    /// The manifest file previewed: registering reads it again, by its stamp.
+    @Published var previewPath: String?
     @Published var error: String?
     @Published var busy = false
     @Published var removeTarget: PluginManifest?
@@ -74,6 +76,7 @@ struct PluginSetupView: View {
                 Button(draft.preview == nil ? "Choose Manifest…" : "Choose Another…") {
                     chooseFile(jsonOnly: true) { path in
                         draft.preview = nil
+                        draft.previewPath = path
                         perform({ try Plugins.preview(path) }) { draft.preview = $0 }
                     }
                 }.disabled(draft.busy)
@@ -85,7 +88,7 @@ struct PluginSetupView: View {
                 }
             case .manage:
                 Text("Removing a registration leaves the executable and its saved shortcuts on disk.")
-                let users = model.pluginManifests.filter { !["kajo.git", "kajo.workflow"].contains($0.id) }
+                let users = model.pluginManifests.filter { !$0.bundled }
                 if users.isEmpty {
                     Text("No user plugins registered. Kajo manages its bundled Git and Workflow plugins.")
                         .foregroundStyle(.secondary)
@@ -143,8 +146,10 @@ struct PluginSetupView: View {
                 try Plugins.add(id: id, name: name, executable: executable, arguments: arguments,
                                 context: context, confirm: confirmation)
             }) { didRegister(name) }
-        } else if let preview = draft.preview {
-            perform({ try Plugins.register(preview.manifest) }) { didRegister(preview.manifest.label) }
+        } else if let preview = draft.preview, let path = draft.previewPath {
+            perform({ try Plugins.register(path: path, revision: preview.revision) }) {
+                didRegister(preview.manifest.label)
+            }
         }
     }
 

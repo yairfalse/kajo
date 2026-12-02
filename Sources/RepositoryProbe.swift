@@ -119,9 +119,9 @@ extension KajoApp {
             deck.focus()
             work.terminal.send(txt: "cd .. && clear && git --no-pager log --oneline --graph --decorate --color=always\r")
             try? await Task.sleep(for: .milliseconds(600))
-            model.openGitGraph()
+            model.probeOpenGitGraph()
             try await waitFor("Git Graph beside the shell") {
-                model.gitGraphVisible && model.pluginPages.last?.reply.rows.isEmpty == false
+                model.probeGitGraphVisible && model.pluginPages.last?.reply.rows.isEmpty == false
             }
             await snapshot("hero")
             model.closePlugin()
@@ -132,7 +132,7 @@ extension KajoApp {
         await snapshot("tabs-and-split")
 
         // From a shell outside any repository, Git Graph lists the repositories in use.
-        model.openGitGraph()
+        model.probeOpenGitGraph()
         try await waitFor("the repository chooser") { model.paletteVisible && model.palette.mode == .repositories }
         let titles = model.palette.choices.map(\.title)
         guard titles == ["kajo-demo", "field-notes", "Choose Folder…"] else {
@@ -149,21 +149,21 @@ extension KajoApp {
         model.palette.pending = model.palette.choices[0].action
         model.paletteVisible = false
         try await waitFor("Git Graph for kajo-demo") {
-            model.gitGraphVisible && model.pluginPages.last?.worktree == alpha
+            model.probeGitGraphVisible && model.pluginPages.last?.worktree == alpha
                 && model.pluginPages.last?.reply.rows.isEmpty == false
         }
         print("PASS Kajo.app: Git Graph outside a repository offers live then recent repositories and opens the choice.")
         await snapshot("git-graph")
 
         // Inside Git Graph, switch to another repository without leaving it.
-        model.switchGitGraphRepository()
+        model.switchRepository()
         try await waitFor("the chooser from Git Graph") { model.paletteVisible && model.palette.mode == .repositories }
         guard let second = model.palette.choices.first(where: { $0.title == "field-notes" }) else {
             throw KajoError("The chooser from Git Graph did not list field-notes.")
         }
         model.palette.pending = second.action
         model.paletteVisible = false
-        try await waitFor("Git Graph for field-notes") { model.gitGraphVisible && model.pluginPages.last?.worktree == beta }
+        try await waitFor("Git Graph for field-notes") { model.probeGitGraphVisible && model.pluginPages.last?.worktree == beta }
         model.closePlugin()
         try await waitFor("focus back in the originating shell") {
             !model.pluginVisible && window.firstResponder === deck.active?.terminal && deck.active === origin
@@ -213,9 +213,9 @@ extension KajoApp {
             try await waitFor("focus back after the Paper palette") { window.firstResponder === origin.terminal }
             deck.activate(work)
             deck.focus()
-            model.openGitGraph()
+            model.probeOpenGitGraph()
             try await waitFor("Git Graph on Paper") {
-                model.gitGraphVisible && model.pluginPages.last?.reply.rows.isEmpty == false
+                model.probeGitGraphVisible && model.pluginPages.last?.reply.rows.isEmpty == false
             }
             await snapshot("paper-hero")
             model.closePlugin()

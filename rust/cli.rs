@@ -10,7 +10,7 @@ use std::{
 #[cfg(target_os = "macos")]
 const OPEN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-const USAGE: &str = "Usage: kajo [open]  (open the desktop app)\n       kajo view json < file.json\n       kajo inspect commit HEX [DIRECTORY]\n       kajo inspect path PATH [DIRECTORY]\n       kajo plugin add ID LABEL [--worktree|--selection|--worktree-selection] [--confirm] -- EXECUTABLE [ARG ...]\n       kajo plugin import MANIFEST [--apply]\n       kajo plugin run MANIFEST|ID [COMMAND] [--worktree PATH] [--input JSON] [--confirm]\n       kajo plugin list\n       kajo plugin remove ID\n       kajo preferences export\n       kajo preferences import FILE [--apply]\nRun the Kajo desktop app before publishing. Inspection is local and read-only.";
+const USAGE: &str = "Usage: kajo [open]  (open the desktop app)\n       kajo view json < file.json\n       kajo inspect commit HEX [DIRECTORY]\n       kajo inspect path PATH [DIRECTORY]\n       kajo plugin add ID LABEL [--worktree|--selection|--worktree-selection] [--confirm] -- EXECUTABLE [ARG ...]\n       kajo plugin import MANIFEST [--apply]\n       kajo plugin run MANIFEST|ID [COMMAND] [--worktree PATH] [--input JSON] [--confirm]\n       kajo plugin list\n       kajo plugin remove ID\n       kajo plugin disable|enable ID\n       kajo preferences export\n       kajo preferences import FILE [--apply]\nRun the Kajo desktop app before publishing. Inspection is local and read-only.";
 
 #[cfg(target_os = "macos")]
 fn open_desktop() -> Result<()> {
@@ -193,13 +193,39 @@ fn manage_plugin(action: &str, args: &[String]) -> Result<()> {
             }
         }
         ("list", []) => {
-            let plugins = plugin::registered_plugins(&Locations::resolve()?.data)?;
-            if plugins.is_empty() {
-                println!("No user plugins registered.");
+            let kajo = std::fs::canonicalize(env::current_exe()?)?;
+            let (listings, problems) = plugin::list(&Locations::resolve()?.data, &kajo)?;
+            // ID, name, where it comes from, on or off, then what it offers
+            // and what Kajo could not find.
+            for listing in listings {
+                let mut line = format!(
+                    "{}\t{}\t{}\t{}",
+                    listing.manifest.id,
+                    listing.manifest.label,
+                    if listing.bundled { "bundled" } else { "yours" },
+                    if listing.enabled { "on" } else { "off" },
+                );
+                if !listing.offered.is_empty() {
+                    line.push_str(&format!("\tcommands: {}", listing.offered.join(", ")));
+                }
+                if !listing.missing.is_empty() {
+                    line.push_str(&format!("\tnot found: {}", listing.missing.join(", ")));
+                }
+                println!("{line}");
             }
-            for manifest in plugins {
-                println!("{}\t{}", manifest.id, manifest.label);
+            // Listed in part: say which manifests could not be read, and exit 4.
+            if !problems.is_empty() {
+                for problem in &problems {
+                    eprintln!("kajo: {problem}");
+                }
+                std::process::exit(4);
             }
+        }
+        ("disable" | "enable", [id]) => {
+            let enabled = action == "enable";
+            plugin::set_enabled(&Locations::resolve()?.data, id, enabled)?;
+            let state = if enabled { "on" } else { "off" };
+            println!("{id} is {state}. Open Plugins in Kajo to refresh the list.");
         }
         ("run", [target, rest @ ..]) => run_plugin(target, rest)?,
         ("remove", [id]) => {
@@ -228,10 +254,8 @@ fn manage_plugin(action: &str, args: &[String]) -> Result<()> {
                     _ => return Err(Error::new(USAGE)),
                 }
             }
+            // An absolute path, or a program name Kajo finds as it runs it.
             let program = PathBuf::from(program);
-            if !program.is_absolute() {
-                return Err(Error::new("Use an absolute path to the plugin executable."));
-            }
             plugin::add_text_plugin(
                 &Locations::resolve()?.data,
                 id,
@@ -284,18 +308,6 @@ fn run_plugin(target: &str, args: &[String]) -> Result<()> {
     // A path or a .json name is a manifest file; any other word is a
     // registered ID, never a file in the current folder.
     let manifest = if target.contains('/') || target.ends_with(".json") {
-        // A plugin registered before such IDs were refused may share the name.
-        let data = Locations::data_path()?;
-        if !target.contains('/')
-            && data.exists()
-            && plugin::registered_plugins(&data)?
-                .iter()
-                .any(|plugin| plugin.id == target)
-        {
-            return Err(Error::new(format!(
-                "{target} names both a registered plugin and a manifest file. Remove the plugin with kajo plugin remove {target}, or write ./{target} to run the file."
-            )));
-        }
         plugin::read_manifest(Path::new(target))?
     } else {
         let executable = std::fs::canonicalize(env::current_exe()?)?;
@@ -305,13 +317,31 @@ fn run_plugin(target: &str, args: &[String]) -> Result<()> {
         if data.exists() {
             kajo::check_private_dir(&data)?;
         }
-        plugin::manifests(&data, &executable)?
+        let loaded = plugin::load(&data, &executable)?;
+        // A registration Kajo could not read says why, not that it is absent.
+        let broken = format!("plugins/{target}.json:");
+        if let Some(problem) = loaded
+            .problems
+            .iter()
+            .find(|problem| problem.starts_with(&broken))
+        {
+            return Err(Error::new(problem.clone()));
+        }
+        let known = plugin::is_bundled(target)
+            || (data.exists()
+                && plugin::registered_plugins(&data)?
+                    .iter()
+                    .any(|plugin| plugin.id == target));
+        loaded
+            .plugins
             .into_iter()
             .find(|manifest| manifest.id == target)
             .ok_or_else(|| {
-                Error::new(format!(
-                    "No plugin has the ID {target}. Pass a manifest file or register it first."
-                ))
+                Error::new(if known {
+                    format!("{target} is off, or Kajo could not find what it needs. See kajo plugin list.")
+                } else {
+                    format!("No plugin has the ID {target}. Pass a manifest file or register it first.")
+                })
             })?
     };
     let command = match command {

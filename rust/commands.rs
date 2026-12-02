@@ -325,11 +325,6 @@ builtins! {
         mac: [], linux: [];
     "return", "Return", "See what changed and pick up notes for this workspace",
         mac: [], linux: [];
-    "git-graph", "Git Graph", "History of this shell’s repository, or pick one you work in",
-        mac: [], linux: [];
-    "git-graph-for-another-repository", "Git Graph for Another Repository",
-        "Choose from repositories in your shells, workspaces and Workshop",
-        mac: [], linux: [];
     "workspaces", "Workspaces", "Find a named or recent local workspace",
         mac: [], linux: [];
     "save-workspace", "Save Workspace", "Name this workspace and save its terminal layout",
@@ -811,6 +806,8 @@ mod tests {
             executable: "/bin/cat".into(),
             arguments: vec![],
             output: OutputFormat::Json,
+            requires: vec![],
+            environment: vec![],
             commands: vec![
                 PluginCommand {
                     id: "show".into(),
@@ -819,6 +816,9 @@ mod tests {
                     hidden: false,
                     confirm: true,
                     timeout_seconds: None,
+                    arguments: vec![],
+                    requires: vec![],
+                    pinned: false,
                 },
                 PluginCommand {
                     id: "open".into(),
@@ -827,6 +827,9 @@ mod tests {
                     hidden: true,
                     confirm: false,
                     timeout_seconds: None,
+                    arguments: vec![],
+                    requires: vec![],
+                    pinned: false,
                 },
             ],
         };
@@ -975,8 +978,8 @@ mod tests {
                 .collect()
         };
         assert_eq!(titles("")[0], "New Shell");
-        assert_eq!(titles("git graph")[0], "Git Graph");
-        assert_eq!(titles("git graph")[1], "Git Graph for Another Repository");
+        assert_eq!(titles("open file")[0], "Open File");
+        assert_eq!(titles("open file")[1], "Open File Reference");
         assert_eq!(titles("shell new")[0], "New Shell");
         assert_eq!(titles("toimija"), ["Start Agent", "Agent Sessions"]);
         assert!(titles("ntb").contains(&"Next Tab".to_owned()));

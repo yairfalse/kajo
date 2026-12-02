@@ -752,53 +752,98 @@ fn workbench_tool_preserves_nonzero_exit_and_explicit_worktree() {
         .success());
     let command = fixture.0.join("ohjaa");
     symlink("/usr/bin/false", &command).unwrap();
-    let view = ToolView::Ohjaa.read(&command, &fixture.0).unwrap();
+    let (view, code) = ToolView::Ohjaa.read(&command, &fixture.0).unwrap();
+    assert_eq!(code, Some(1));
     assert_eq!(view.title, "ohjaa brief --knowledge-only");
     assert!(view.text.contains("Exit: 1") && view.text.contains("Worktree: "));
     assert!(ToolView::Vessa.read(&command, &fixture.0).is_err());
 }
 
 #[test]
-fn workflow_offers_only_the_commands_of_the_tools_it_finds() {
-    use crate::workflow::{manifest, Tools};
+fn kajo_shows_at_most_three_pinned_commands_bundled_first() {
+    use crate::plugin::{load, PINNED_LIMIT};
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = Fixture::new();
+    // A Kajo with its Git program beside it.
+    let home = fixture.0.join("kajo");
+    fs::create_dir(&home).unwrap();
+    fs::write(home.join("kajo-git"), "#!/bin/sh\n").unwrap();
+    fs::set_permissions(home.join("kajo-git"), fs::Permissions::from_mode(0o755)).unwrap();
+    let data = fixture.0.join("data");
+    fs::create_dir_all(data.join("plugins")).unwrap();
+    for index in 0..4 {
+        let id = format!("example.pinned{index}");
+        let manifest = serde_json::json!({"version": 1, "id": id, "label": "Pinned",
+            "executable": "/bin/cat", "commands": [{"id": "show", "label": "Show", "pinned": true}]});
+        fs::write(
+            data.join(format!("plugins/{id}.json")),
+            manifest.to_string(),
+        )
+        .unwrap();
+    }
+    let loaded = load(&data, &home.join("kajo")).unwrap();
+    assert!(loaded.problems.is_empty(), "{:?}", loaded.problems);
+    let pinned: Vec<String> = loaded
+        .plugins
+        .iter()
+        .flat_map(|plugin| {
+            plugin
+                .commands
+                .iter()
+                .filter(|command| command.pinned)
+                .map(move |command| format!("{}.{}", plugin.id, command.id))
+        })
+        .collect();
+    assert_eq!(PINNED_LIMIT, 3);
+    assert_eq!(
+        pinned,
+        [
+            "kajo.git.history",
+            "example.pinned0.show",
+            "example.pinned1.show"
+        ]
+    );
+}
+
+#[test]
+fn kajo_finds_a_program_by_name_only_as_an_executable_file_in_an_absolute_folder() {
+    use crate::plugin::find_in;
     use std::{os::unix::fs::PermissionsExt, path::Path};
     let fixture = Fixture::new();
-    let bin = fixture.0.join("bin");
-    fs::create_dir(&bin).unwrap();
-    // sykli can run; vessa is not executable and ohjaa is a folder.
-    for (name, mode) in [("sykli", 0o755), ("vessa", 0o644)] {
-        fs::write(bin.join(name), "#!/bin/sh\n").unwrap();
-        fs::set_permissions(bin.join(name), fs::Permissions::from_mode(mode)).unwrap();
+    let (first, second) = (fixture.0.join("first"), fixture.0.join("second"));
+    for folder in [&first, &second] {
+        fs::create_dir(folder).unwrap();
     }
-    fs::create_dir(bin.join("ohjaa")).unwrap();
-    let tools = Tools::found_in(&[PathBuf::from("relative"), bin.clone()]);
-    let executable = Path::new("/opt/kajo/kajo-workflow");
-    let plugin = manifest(executable, &tools).unwrap();
+    // In the first folder sykli cannot run, and ohjaa is a folder.
+    fs::write(first.join("sykli"), "#!/bin/sh\n").unwrap();
+    fs::set_permissions(first.join("sykli"), fs::Permissions::from_mode(0o644)).unwrap();
+    fs::create_dir(first.join("ohjaa")).unwrap();
+    for name in ["sykli", "ohjaa"] {
+        fs::write(second.join(name), "#!/bin/sh\n").unwrap();
+        fs::set_permissions(second.join(name), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let folders = [PathBuf::from("relative"), first.clone(), second.clone()];
     assert_eq!(
-        (plugin.id.as_str(), plugin.label.as_str()),
-        ("kajo.workflow", "Workflow")
+        find_in(Path::new("sykli"), &folders),
+        Some(second.join("sykli"))
     );
-    assert_eq!(plugin.executable, executable);
-    let commands: Vec<&str> = plugin
-        .commands
-        .iter()
-        .map(|command| command.id.as_str())
-        .collect();
-    assert_eq!(commands, ["proof"]);
-    let sykli = bin.join("sykli").to_str().unwrap().to_string();
-    assert_eq!(plugin.arguments, ["--sykli".to_string(), sykli]);
-    // The plugin reads back what the manifest passes.
-    assert_eq!(Tools::from_arguments(&plugin.arguments).unwrap(), tools);
-    // Without a tool there is nothing to offer.
-    assert!(manifest(executable, &Tools::found_in(&[])).is_none());
-    for arguments in [
-        &["--sykli"][..],
-        &["--sykli", "sykli"],
-        &["--git", "/usr/bin/git"],
-    ] {
-        let arguments: Vec<String> = arguments.iter().map(|text| text.to_string()).collect();
-        assert!(Tools::from_arguments(&arguments).is_err(), "{arguments:?}");
-    }
+    assert_eq!(
+        find_in(Path::new("ohjaa"), &folders),
+        Some(second.join("ohjaa"))
+    );
+    assert_eq!(find_in(Path::new("vessa"), &folders), None);
+    // A name with a slash, or one starting with a dot, is never looked up.
+    assert_eq!(
+        find_in(Path::new("second/sykli"), std::slice::from_ref(&fixture.0)),
+        None
+    );
+    assert_eq!(find_in(Path::new("..sykli"), &folders), None);
+    // An absolute path is used as it is, if it can run.
+    assert_eq!(
+        find_in(&second.join("sykli"), &[]),
+        Some(second.join("sykli"))
+    );
+    assert_eq!(find_in(&first.join("sykli"), &[]), None);
 }
 
 #[test]
@@ -902,7 +947,7 @@ fn vessa_warnings_stay_whole_above_a_cut_history() {
     )
     .unwrap();
     fs::set_permissions(&command, fs::Permissions::from_mode(0o755)).unwrap();
-    let view = ToolView::Vessa.read(&command, &fixture.0).unwrap();
+    let (view, code) = ToolView::Vessa.read(&command, &fixture.0).unwrap();
     let warning = view
         .text
         .find("warning: 3 sessions could not be read")
@@ -914,7 +959,9 @@ fn vessa_warnings_stay_whole_above_a_cut_history() {
     assert!(warning < cut, "the warning is not above the history");
     assert!(view
         .text
-        .starts_with("Local recorded usage, grouped by UTC day\nPartial coverage (exit 4)\n"));
+        .starts_with("Local recorded usage, grouped by UTC day\nExit: 4\n"));
+    // The plugin turns exit 4 into its view's `partial`.
+    assert_eq!(code, Some(4));
     assert!(view
         .text
         .contains(&format!("day 03999 · {}\n", "x".repeat(60))));
@@ -941,7 +988,7 @@ fn a_vessa_line_longer_than_the_limit_keeps_its_end_and_says_it_was_cut() {
         )
         .unwrap();
         fs::set_permissions(&command, fs::Permissions::from_mode(0o755)).unwrap();
-        let view = ToolView::Vessa.read(&command, &fixture.0).unwrap();
+        let (view, _) = ToolView::Vessa.read(&command, &fixture.0).unwrap();
         let notice = "[Earlier output cut: showing the last 128 KiB, from inside its last line]\n…";
         let (_, kept) = view
             .text
@@ -979,7 +1026,7 @@ fn long_vessa_usage_keeps_the_newest_days_and_says_earlier_ones_were_cut() {
     )
     .unwrap();
     fs::set_permissions(&command, fs::Permissions::from_mode(0o755)).unwrap();
-    let view = ToolView::Vessa.read(&command, &fixture.0).unwrap();
+    let (view, _) = ToolView::Vessa.read(&command, &fixture.0).unwrap();
     assert!(view.text.contains("day 03999 ·"), "the newest day was cut");
     assert!(!view.text.contains("day 00000 ·"));
     let notice = "[Earlier output cut: showing the last 128 KiB]";
@@ -1913,7 +1960,9 @@ fn bridge_edits_builtin_bindings_with_a_broken_plugin_file() {
 
     let fixture = Fixture::new();
     let _guard = DataDir::set(&fixture.0);
-    let config = fixture.0.join("plugins.json");
+    // A broken manifest in the plugins folder.
+    fs::create_dir(fixture.0.join("plugins")).unwrap();
+    let config = fixture.0.join("plugins/broken.json");
     fs::write(&config, b"{").unwrap();
     let call = |request: serde_json::Value| respond(request.to_string().as_bytes(), dispatch);
     let bindings = json!({"builtin.find-in-terminal": "primary+shift+j"});
