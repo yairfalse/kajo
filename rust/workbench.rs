@@ -17,7 +17,6 @@ const PREVIEW_LIMIT: usize = 128 * 1024;
 #[serde(rename_all = "lowercase")]
 pub enum ToolView {
     Ohjaa,
-    Toimija,
     Vessa,
     Sykli,
 }
@@ -26,7 +25,6 @@ impl ToolView {
     pub fn command(&self) -> (&'static str, &'static [&'static str]) {
         match self {
             Self::Ohjaa => ("ohjaa", &["brief", "--knowledge-only"]),
-            Self::Toimija => ("toimija", &["sessions"]),
             Self::Vessa => ("vessa", &["stats", "--period", "day"]),
             Self::Sykli => ("sykli", &["status"]),
         }
