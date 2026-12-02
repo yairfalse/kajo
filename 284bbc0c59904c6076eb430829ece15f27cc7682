@@ -1,0 +1,51 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "284bbc0c59904c6076eb430829ece15f27cc7682",
+  "head": "fa1aa5f0d56140208a646481cb275b2059fc2c55",
+  "base": "2ac01705fa8bab940d289bdeafec84f7630ef009",
+  "level": "blocking",
+  "findings": [
+    {
+      "level": "blocking",
+      "text": "rust/cli.rs:323 A malformed user file named `plugins/kajo.git.json` prevents the CLI from running the valid bundled Git plugin even though the loader skips that file and offers Git."
+    },
+    {
+      "level": "blocking",
+      "text": "rust/bridge.rs:813 The import stamp covers the declared program name while the preview shows a resolved path, so registration can succeed after that name starts resolving to a different executable than the operator reviewed."
+    },
+    {
+      "level": "blocking",
+      "text": "rust/plugin.rs:700 Removal deletes the manifest before reading or saving the switch file, so a switch-file error leaves the plugin deleted even though the command reports failure."
+    },
+    {
+      "level": "blocking",
+      "text": "rust/plugin.rs:701 Removing a rejected user manifest with a bundled ID also clears the bundled plugin’s disabled setting, silently turning it back on."
+    },
+    {
+      "level": "blocking",
+      "text": "rust/workflow.rs:407 A valid Sykli report with exit 4 loses its branch rows and report warnings, even though Sykli returned that data with partial coverage."
+    },
+    {
+      "level": "look",
+      "text": "rust/plugin.rs:554 `kajo plugin enable` reports success for an unknown ID because the no-op check runs before the existence check."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [
+    "claude"
+  ],
+  "independent": "yes",
+  "at": 1796243547,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v2",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0,
+  "reviewer_program": {
+    "path": "/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js",
+    "sha256": "0e0c66f50074965a40cbd12f625b0a35963baf41bbd8c201a93e32fddbe2e073",
+    "interpreter": {
+      "path": "/opt/homebrew/Cellar/node/26.13.1/bin/node",
+      "sha256": "a56388d53be92f39c69f60e25f18ef2d6c84b9692c67ac03fe4f9f208c40c208"
+    }
+  }
+}
