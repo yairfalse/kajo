@@ -13,6 +13,7 @@ use std::{env, io::Read, process::Command};
 // Kajo refuses a view of more rows, or a reply of more bytes.
 const ROW_LIMIT: usize = 1000;
 const REPLY_LIMIT: usize = 1024 * 1024;
+const DETAIL_LIMIT: usize = 8192;
 
 fn main() {
     let reply = match run() {
@@ -133,7 +134,10 @@ fn sessions(toimija: &str) -> Part {
         let reason = report["coverage"]["reason"].as_str();
         let reason = reason.unwrap_or("toimija gave no reason");
         let exit = code.map_or("unknown".into(), |code| code.to_string());
-        notice("Coverage is partial", &format!("{reason} (exit {exit})"));
+        // Clip the reason, not the exit code, to fit the detail.
+        let exit = format!(" (exit {exit})");
+        let reason = clip(reason, DETAIL_LIMIT - exit.len());
+        notice("Coverage is partial", &format!("{reason}{exit}"));
     }
     for warning in report["warnings"].as_array().into_iter().flatten() {
         notice("Warning", &text(&warning["message"]));
@@ -239,7 +243,7 @@ fn text(value: &Value) -> String {
 
 /// One row within Kajo's limits: group 160, label 4096, detail 8192 bytes.
 fn row(group: &str, label: &str, detail: &str) -> Value {
-    json!({"group": clip(group, 160), "label": clip(label, 4096), "detail": clip(detail, 8192)})
+    json!({"group": clip(group, 160), "label": clip(label, 4096), "detail": clip(detail, DETAIL_LIMIT)})
 }
 
 fn clip(text: &str, bytes: usize) -> String {

@@ -971,3 +971,20 @@ fn plugin_run_never_reads_a_bare_word_as_a_file_in_the_current_folder() {
     }
     assert!(marker.exists());
 }
+
+#[test]
+fn the_workflow_example_shows_toimijas_exit_code_after_a_long_reason() {
+    let workflow = Workflow::new();
+    let mut report = sessions_report();
+    let reason = "r".repeat(9000);
+    report["coverage"] = json!({"status": "degraded", "reason": reason, "source": "scan"});
+    workflow.says("toimija", &report.to_string(), 4);
+    let partial = workflow.rows_of(SESSIONS)[0].clone();
+    assert_eq!(partial.1, "Coverage is partial");
+    assert!(
+        partial.2.ends_with("rrr (exit 4)"),
+        "{}",
+        &partial.2[partial.2.len() - 20..]
+    );
+    assert!(partial.2.len() <= 8192);
+}
