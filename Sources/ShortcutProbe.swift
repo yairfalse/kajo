@@ -117,8 +117,20 @@ extension KajoApp {
         }
         let tabs = model.terminals.tabs.count
         NSApp.postEvent(try key("j", code: 38, .command), atStart: false)
-        try await waitFor("⌘J to run the plugin command") {
-            model.pluginVisible && model.pluginPages.first?.provider.id == "probe-echo"
+        do {
+            try await waitFor("⌘J to run the plugin command") {
+                model.pluginVisible && model.pluginPages.first?.provider.id == "probe-echo"
+            }
+        } catch {
+            // Say which step stopped: the key monitor's conditions, then the plugin run.
+            throw KajoError("""
+                \(error.localizedDescription) Plugin pane open: \(model.pluginVisible), pages: \
+                \(model.pluginPages.map(\.provider.id)), running: \(model.pluginTicket != nil), \
+                plugin error: \(model.pluginError ?? "none"), status: "\(model.status)", key bound: \
+                \(model.monitoredKeys[pluginKey] ?? "nothing"), palette open: \(model.paletteVisible), \
+                recording a shortcut: \(model.recordingShortcut), sheet: \(window.attachedSheet != nil), \
+                modal: \(NSApp.modalWindow != nil), active: \(NSApp.isActive), key window: \(window.isKeyWindow).
+                """)
         }
         guard model.terminals.tabs.count == tabs else { throw KajoError("⌘J also opened a shell.") }
         model.closePlugin()
