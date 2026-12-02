@@ -1,4 +1,4 @@
-.PHONY: build cli run install package test test-core test-desktop test-terminal typecheck-swift ghostty-probe-typecheck ghostty-probe
+.PHONY: build cli run install package source test test-core test-desktop test-terminal typecheck-swift ghostty-probe-typecheck ghostty-probe
 .DELETE_ON_ERROR:
 
 APP = .build/Kajo.app
@@ -9,6 +9,10 @@ WORKFLOW_PLUGIN = .build/kajo-workflow
 BRANDING = assets/branding
 OS = $(shell uname -s)
 ARCH = $(shell uname -m)
+# The one version, from Cargo.toml; archives and packages are named with it.
+VERSION = $(shell sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+# Distribution builds name their packaged Rust, such as cargo-1.97.
+CARGO ?= cargo
 PREFIX ?= $(HOME)/.local
 CARGO_TARGET_DIR ?= $(abspath .build/cargo)
 export CARGO_TARGET_DIR
@@ -29,7 +33,7 @@ ifeq ($(OS),Linux)
 build: $(CLI) $(GIT_PLUGIN) $(WORKFLOW_PLUGIN) .build/kajo-desktop
 
 .build/kajo-desktop: $(RUST_SOURCES) Makefile
-	cargo build --locked --release --features linux-desktop --bin kajo-desktop
+	$(CARGO) build --locked --release --features linux-desktop --bin kajo-desktop
 	install -m 755 "$(CARGO_TARGET_DIR)/release/kajo-desktop" $@
 
 run: build
@@ -51,16 +55,16 @@ package: build
 		trap 'rm -rf "$$stage"' EXIT; \
 		$(MAKE) install PREFIX="$$stage"; \
 		tar -czf "$$stage/kajo.tar.gz" -C "$$stage" bin share; \
-		mv "$$stage/kajo.tar.gz" ".build/kajo-linux-$(ARCH).tar.gz"
+		mv "$$stage/kajo.tar.gz" ".build/kajo-$(VERSION)-linux-$(ARCH).tar.gz"
 
 test-core test:
-	cargo test --locked --lib --test git_plugin --test contract --test plugin_host
+	$(CARGO) test --locked --lib --test git_plugin --test contract --test plugin_host
 
 test-desktop: build
-	cargo test --locked --release --features linux-desktop --test desktop
+	$(CARGO) test --locked --release --features linux-desktop --test desktop
 
 test-terminal: build
-	cargo test --locked --release --features linux-desktop --bin kajo-desktop --test terminal
+	$(CARGO) test --locked --release --features linux-desktop --bin kajo-desktop --test terminal
 
 GHOSTTY ?= ghostty
 .PHONY: compare-terminal probe-typing
@@ -73,7 +77,7 @@ else
 build: $(APP_EXECUTABLE) $(CLI)
 
 $(RUST_CORE): $(RUST_SOURCES) Makefile
-	cargo build --locked --release --lib
+	$(CARGO) build --locked --release --lib
 
 $(SWIFT_EXECUTABLE): $(MAC_SOURCES) Package.swift Package.resolved include/kajo.h include/module.modulemap $(RUST_CORE) Makefile
 	KAJO_RUST_CORE="$(abspath $(RUST_CORE))" xcrun swift build --scratch-path "$(SWIFT_BUILD)" --disable-automatic-resolution --jobs 4 --configuration release --product kajo-macos
@@ -93,7 +97,7 @@ run: $(APP_EXECUTABLE)
 	open $(APP)
 
 test: .build/kajo-tests typecheck-swift
-	cargo test --locked --lib --test git_plugin --test contract --test plugin_host
+	$(CARGO) test --locked --lib --test git_plugin --test contract --test plugin_host
 	.build/kajo-tests
 
 # Type-check every app source; the harness above compiles only the bridge.
@@ -133,7 +137,7 @@ package: build
 	@set -e; archive=$$(mktemp "$(abspath .build)/package.XXXXXX"); \
 		trap 'rm -f "$$archive"' EXIT; \
 		tar -czf "$$archive" -C .build Kajo.app kajo kajo-git kajo-workflow; \
-		mv "$$archive" ".build/kajo-macos-$(ARCH).tar.gz"
+		mv "$$archive" ".build/kajo-$(VERSION)-macos-$(ARCH).tar.gz"
 
 .build/kajo-tests: $(CORE_SOURCES) Tests/main.swift include/kajo.h include/module.modulemap $(RUST_CORE) $(GIT_PLUGIN) Makefile
 	mkdir -p .build
@@ -142,19 +146,25 @@ endif
 
 cli: $(CLI)
 
+# The committed tree at HEAD with every crate vendored, for builds without a
+# network (Copr, Launchpad): .build/kajo-$(VERSION).tar.gz.
+source:
+	mkdir -p .build
+	packaging/source.sh "$(VERSION)" "$(abspath .build)/kajo-$(VERSION).tar.gz"
+
 $(CLI): $(RUST_SOURCES) Makefile
 	mkdir -p .build
-	cargo build --locked --release --bin kajo
+	$(CARGO) build --locked --release --bin kajo
 	install -m 755 "$(CARGO_TARGET_DIR)/release/kajo" $@
 
 $(GIT_PLUGIN): $(RUST_SOURCES) Makefile
 	mkdir -p .build
-	cargo build --locked --release --bin kajo-git
+	$(CARGO) build --locked --release --bin kajo-git
 	install -m 755 "$(CARGO_TARGET_DIR)/release/kajo-git" $@
 
 $(WORKFLOW_PLUGIN): $(RUST_SOURCES) Makefile
 	mkdir -p .build
-	cargo build --locked --release --bin kajo-workflow
+	$(CARGO) build --locked --release --bin kajo-workflow
 	install -m 755 "$(CARGO_TARGET_DIR)/release/kajo-workflow" $@
 
 ghostty-probe-typecheck:

@@ -522,3 +522,51 @@ fn plugin_schemas_name_the_same_fields_as_the_host() {
         properties(&schema_reply, "/$defs/action")
     );
 }
+
+/// One version, from Cargo.toml: the command line says it, and the macOS
+/// app's Info.plist gives the same.
+#[test]
+fn the_app_and_the_command_line_give_the_same_version() {
+    let version = env!("CARGO_PKG_VERSION");
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_kajo"))
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        format!("kajo {version}\n")
+    );
+    let cwd = std::env::current_dir().unwrap();
+    let plist = cwd
+        .ancestors()
+        .map(|folder| folder.join("Info.plist"))
+        .find(|file| file.is_file())
+        .expect("Info.plist above the current folder");
+    let root = plist.parent().unwrap().to_path_buf();
+    let plist = fs::read_to_string(plist).unwrap();
+    assert!(
+        plist.contains(&format!(
+            "<key>CFBundleShortVersionString</key><string>{version}</string>"
+        )),
+        "Info.plist does not give version {version}"
+    );
+    // The packages name the same version.
+    for (file, line) in [
+        (
+            "packaging/rpm/kajo.spec",
+            format!("Version:        {version}\n"),
+        ),
+        ("packaging/debian/changelog", format!("kajo ({version}-")),
+        (
+            "packaging/homebrew/kajo.rb",
+            format!("  version \"{version}\"\n"),
+        ),
+    ] {
+        let text = fs::read_to_string(root.join(file)).unwrap();
+        assert!(
+            text.contains(&line),
+            "{file} does not give version {version}"
+        );
+    }
+}

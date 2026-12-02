@@ -1,0 +1,24 @@
+#!/usr/bin/make -f
+# Built by Launchpad from the source archive `make source` writes: its
+# vendored crates let Ubuntu's packaged Rust build it without a network.
+export CARGO = cargo-1.97
+export RUSTC = rustc-1.97
+export RUSTDOC = rustdoc-1.97
+export CARGO_HOME = $(CURDIR)/debian/cargo-home
+export CARGO_TARGET_DIR = $(CURDIR)/target
+
+%:
+	dh $@
+
+override_dh_auto_build:
+	$(MAKE) build
+
+override_dh_auto_install:
+	$(MAKE) install PREFIX=$(CURDIR)/debian/kajo/usr
+
+# The tests need a graphical session and a Git checkout; the release is
+# proven before its source archive is made.
+override_dh_auto_test:
+
+override_dh_auto_clean:
+	rm -rf target .build debian/cargo-home

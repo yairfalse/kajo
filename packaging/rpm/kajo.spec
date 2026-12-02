@@ -1,0 +1,49 @@
+# Built by Fedora Copr from the source archive `make source` writes, whose
+# vendored crates let it build without a network.
+%global debug_package %{nil}
+
+Name:           kajo
+Version:        0.1.0
+Release:        1%{?dist}
+Summary:        Terminal workbench: your shell, and native instruments beside it
+# Kajo is MIT; the vendored crates are MIT, Apache-2.0 or both.
+License:        MIT AND (MIT OR Apache-2.0) AND Apache-2.0
+URL:            https://github.com/yairfalse/kajo
+Source0:        %{url}/releases/download/v%{version}/kajo-%{version}.tar.gz
+
+BuildRequires:  cargo >= 1.97
+BuildRequires:  rust >= 1.97
+BuildRequires:  gcc
+BuildRequires:  make
+BuildRequires:  pkgconfig(gtk4)
+BuildRequires:  pkgconfig(vte-2.91-gtk4)
+# The bundled Git plugin runs the system Git.
+Requires:       git-core
+
+%description
+Kajo is a terminal workbench on GTK 4 and VTE: your shell first, with native
+instruments beside it. Plugins add commands to it with one manifest file;
+Git and Workflow come with it.
+
+%prep
+%autosetup -n kajo-%{version}
+
+%build
+make build CARGO_TARGET_DIR=%{_builddir}/kajo-%{version}/target
+
+%install
+make install PREFIX=%{buildroot}%{_prefix} CARGO_TARGET_DIR=%{_builddir}/kajo-%{version}/target
+
+%files
+%license LICENSE
+%{_bindir}/kajo
+%{_bindir}/kajo-desktop
+%{_bindir}/kajo-git
+%{_bindir}/kajo-workflow
+%{_datadir}/applications/app.kajo.instrument.desktop
+%{_datadir}/icons/hicolor/*/apps/app.kajo.instrument.png
+%{_datadir}/doc/kajo/
+
+%changelog
+* Wed Dec 02 2026 Yair Etziony <154441282+yairfalse@users.noreply.github.com> - 0.1.0-1
+- First release.
