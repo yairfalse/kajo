@@ -1,0 +1,43 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "686b91fadc6c61d0dd3971e9417cfe76a67ce12d",
+  "head": "b73a161f66701f57cf441e07a0d65de6e0b3fd59",
+  "base": "0adeb88e7444ca6b7af0aab302fcc04ec00ba184",
+  "level": "blocking",
+  "findings": [
+    {
+      "level": "blocking",
+      "text": "packaging/cask.sh:7 The generator accepts the source tarball and emits its checksum for a cask URL that downloads the macOS binary tarball, causing Homebrew to reject the download."
+    },
+    {
+      "level": "look",
+      "text": "packaging/debian/rules:21 The empty test override skips headless checks that can run from the source archive, including the release-version contract test."
+    },
+    {
+      "level": "look",
+      "text": "Tests/contract.rs:560 The Debian version check searches the entire changelog, so an older matching entry can hide a newer top entry that changes the package version."
+    },
+    {
+      "level": "look",
+      "text": "packaging/source.sh:18 The vendoring step calls `cargo` directly, so `make source CARGO=...` ignores the selected Cargo executable."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [
+    "claude"
+  ],
+  "independent": "yes",
+  "at": 1796251545,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v2",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0,
+  "reviewer_program": {
+    "path": "/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js",
+    "sha256": "0e0c66f50074965a40cbd12f625b0a35963baf41bbd8c201a93e32fddbe2e073",
+    "interpreter": {
+      "path": "/opt/homebrew/Cellar/node/26.13.1/bin/node",
+      "sha256": "a56388d53be92f39c69f60e25f18ef2d6c84b9692c67ac03fe4f9f208c40c208"
+    }
+  }
+}
