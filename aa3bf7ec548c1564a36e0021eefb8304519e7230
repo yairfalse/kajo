@@ -1,0 +1,35 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "aa3bf7ec548c1564a36e0021eefb8304519e7230",
+  "head": "cc14e03854cb24096536ec9e523a432df0966976",
+  "base": "01234a0069f5d9b3229baff873e750810164daa3",
+  "level": "blocking",
+  "findings": [
+    {
+      "level": "blocking",
+      "text": "packaging/homebrew/kajo.rb:24 The printed command leaves both paths unquoted, so a supported `--appdir` containing spaces prevents it from clearing quarantine on Kajo.app. [Homebrew cask options](https://docs.brew.sh/Manpage#global-cask-options)"
+    },
+    {
+      "level": "look",
+      "text": "README.md:93 and docs/install.md:30 The command assumes Kajo.app is in `/Applications`, so users who set Homebrew’s `--appdir` need to substitute their actual installation path. [Homebrew cask options](https://docs.brew.sh/Manpage#global-cask-options)"
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [
+    "claude"
+  ],
+  "independent": "yes",
+  "at": 1796254620,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v2",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0,
+  "reviewer_program": {
+    "path": "/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js",
+    "sha256": "0e0c66f50074965a40cbd12f625b0a35963baf41bbd8c201a93e32fddbe2e073",
+    "interpreter": {
+      "path": "/opt/homebrew/Cellar/node/26.14.0/bin/node",
+      "sha256": "3d20eb74a0cc2d807e8b97a8b214010321592abe0c0f237b900e076fd5eefc2c"
+    }
+  }
+}
