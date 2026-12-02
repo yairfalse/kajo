@@ -503,6 +503,14 @@ fn kajo_keeps_at_most_32_user_plugins() {
     assert_eq!(kajo::plugin::registered_plugins(&data).unwrap().len(), 32);
 }
 
+/// The workflow example, built once for all tests: Cargo re-links an
+/// example's executable on each build, so tests building it side by side
+/// could start it while it is being replaced.
+fn workflow_example() -> &'static Path {
+    static BUILT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    BUILT.get_or_init(|| example("workflow-instrument"))
+}
+
 /// Build an example of this package with Cargo and return its executable.
 fn example(name: &str) -> PathBuf {
     let output = Command::new(env!("CARGO"))
@@ -576,7 +584,7 @@ impl Workflow {
             "examples/workflow-instrument/manifest.json",
         ))
         .unwrap();
-        manifest["executable"] = json!(example("workflow-instrument"));
+        manifest["executable"] = json!(workflow_example());
         assert_eq!(manifest["arguments"][0], "--toimija");
         assert_eq!(manifest["arguments"][2], "--sykli");
         manifest["arguments"][1] = json!(tool("toimija"));
