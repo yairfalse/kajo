@@ -40,7 +40,7 @@ pub(crate) fn wire_plugins(
     host: &PluginHost,
     mut builtins: Vec<palette::Entry>,
 ) {
-    let (deck, status, palette) = (&host.deck, &host.status, &host.palette);
+    let (deck, status, palette) = (host.deck(), host.status(), &host.palette);
     builtins.push(palette::Entry::command(GIT_GRAPH[0], {
         let graph = controls[2].downgrade();
         move || {
@@ -52,11 +52,11 @@ pub(crate) fn wire_plugins(
     builtins.push(palette::Entry::command(GIT_GRAPH[1], {
         let host = host.clone();
         move || {
-            let Some(window) = host.window.upgrade() else {
+            let Some(window) = host.window() else {
                 return;
             };
             let Some((provider, command)) = host.history.borrow().clone() else {
-                host.status
+                host.status()
                     .set_text("Git Graph requires the bundled Git plugin.");
                 return;
             };

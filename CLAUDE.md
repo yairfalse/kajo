@@ -51,10 +51,11 @@ Each `*Probe.swift` file is one `kajo --*-probe` self-test (`Probe.swift`
 lists them); none of them ships behaviour the app itself uses.
 
 On Linux, `desktop.rs` only starts the app. `workshop.rs` opens the window:
-`Workbench` holds the handles every action needs, each action is one of
+`Workshop` holds the handles every action needs, each action is one of
 its methods, and `command_table()` maps every registry ID to one (a test
 keeps it equal to `BUILTINS`). `workshop_panel.rs` is the side panel,
-`events.rs` the publication thread and main-loop events, `actions.rs` the
+`workspace_state.rs` its saved projects and worktrees, `events.rs` the
+publication thread and main-loop events, `actions.rs` the
 keys and palette, `plugin_host.rs` plugin commands and Git Graph,
 `agents.rs` Toimija, `hints.rs` the hint line and `ui.rs` shared helpers.
 

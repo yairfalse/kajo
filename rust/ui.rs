@@ -92,8 +92,8 @@ pub(crate) fn mark_active_pane(surface: &gtk::Overlay, deck: &Deck) -> Rc<dyn Fn
 /// A title bar action that shows the focus bar while its instrument is open.
 #[derive(Clone)]
 pub(crate) struct Instrument {
-    pub(crate) button: glib::WeakRef<gtk::Button>,
-    pub(crate) open: Rc<Cell<u32>>,
+    button: glib::WeakRef<gtk::Button>,
+    open: Rc<Cell<u32>>,
 }
 
 impl Instrument {

@@ -38,6 +38,8 @@ mod workshop;
 mod workshop_panel;
 #[cfg(target_os = "linux")]
 mod workspace_navigation;
+#[cfg(target_os = "linux")]
+mod workspace_state;
 
 #[cfg(target_os = "linux")]
 mod linux {
