@@ -376,6 +376,12 @@ impl Manifest {
                 "Use a plugin ID of 1–80 lowercase ASCII letters, digits, dots or hyphens.",
             ));
         }
+        // kajo plugin run takes a word ending in .json for a manifest file.
+        if self.id.ends_with(".json") {
+            return Err(Error::new(
+                "A plugin ID cannot end in .json: kajo plugin run reads that as a manifest file.",
+            ));
+        }
         if !label(&self.label) {
             return Err(Error::new(
                 "Use a nonempty plugin name of up to 160 bytes without control characters.",

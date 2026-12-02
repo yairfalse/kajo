@@ -8,13 +8,13 @@
   "properties": {
     "version": {"const": 1},
     "id": {
-      "description": "Unique plugin ID. `builtin`, `builtin.*` and `kajo.git` are reserved.",
+      "description": "Unique plugin ID. `builtin`, `builtin.*` and `kajo.git` are reserved, and an ID cannot end in `.json`, which `kajo plugin run` reads as a manifest file.",
       "type": "string",
       "minLength": 1,
       "maxLength": 80,
       "x-kajo-max-bytes": 80,
       "pattern": "^[a-z0-9.-]+$",
-      "not": {"pattern": "^(builtin(\\..*)?|kajo\\.git)$"}
+      "not": {"pattern": "^(builtin(\\..*)?|kajo\\.git|.*\\.json)$"}
     },
     "label": {"$ref": "#/$defs/label"},
     "executable": {

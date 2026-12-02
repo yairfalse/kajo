@@ -1019,3 +1019,44 @@ fn the_workflow_example_counts_its_heading_as_json_when_fitting_rows() {
     // Kajo read the reply, so it was within its 1 MiB limit.
     assert_eq!(rows.last().unwrap()["label"], "More rows");
 }
+
+#[test]
+fn a_plugin_id_can_never_be_read_as_a_manifest_path() {
+    let scratch = Scratch::new();
+    let data = private_folder(scratch.0.join("data"));
+    let refused =
+        "kajo: A plugin ID cannot end in .json: kajo plugin run reads that as a manifest file.\n";
+    let add = kajo(
+        &data,
+        &scratch.0,
+        &[
+            "plugin",
+            "add",
+            "local.json",
+            "Local",
+            "--",
+            "/bin/echo",
+            "hi",
+        ],
+    );
+    assert_eq!(stderr_text(&add), refused);
+    let manifest = scratch.0.join("manifest.json");
+    for (id, message) in [
+        ("example.json", refused),
+        (
+            "example/review",
+            "kajo: Use a plugin ID of 1–80 lowercase ASCII letters, digits, dots or hyphens.\n",
+        ),
+    ] {
+        let value = json!({"version": 1, "id": id, "label": "Example", "executable": "/bin/cat",
+                           "commands": [{"id": "show", "label": "Show"}]});
+        fs::write(&manifest, value.to_string()).unwrap();
+        let path = manifest.to_str().unwrap();
+        let import = kajo(&data, &scratch.0, &["plugin", "import", path, "--apply"]);
+        assert_eq!(stderr_text(&import), message, "{id}");
+    }
+    assert!(
+        !data.join("plugins.json").exists(),
+        "a refused plugin was registered"
+    );
+}

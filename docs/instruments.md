@@ -127,7 +127,7 @@ names the field and the rule, such as
 | Reply on stdout | 1 MiB (1048576 bytes) |
 | Diagnostics on stderr | 8 KiB (8192 bytes) |
 | Manifest file; `plugins.json` as a whole | 64 KiB |
-| Plugin ID | 1–80 bytes of `a-z`, `0-9`, `.` and `-`; `builtin`, `builtin.*` and `kajo.git` are reserved |
+| Plugin ID | 1–80 bytes of `a-z`, `0-9`, `.` and `-`, not ending in `.json`; `builtin`, `builtin.*` and `kajo.git` are reserved |
 | Command ID | 1–80 bytes of `a-z`, `0-9` and `-`, unique in the manifest |
 | Plugin, command and action labels, view title | 1–160 bytes, not blank, no control characters |
 | Arguments | at most 64, each at most 4096 bytes, no NUL |
