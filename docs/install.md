@@ -30,8 +30,10 @@ the first time. Clear the download flag on both:
 xattr -dr com.apple.quarantine /Applications/Kajo.app "$(brew --prefix)/Caskroom/kajo"
 ```
 
-or choose **Open Anyway** in System Settings > Privacy & Security when macOS
-asks. Never choose **Move to Trash**: it deletes the command.
+If you install apps elsewhere with `--appdir`, use that folder instead of
+`/Applications`. Or choose **Open Anyway** in System Settings > Privacy &
+Security when macOS asks. Never choose **Move to Trash**: it deletes the
+command.
 
 **macOS, by hand:** extract the archive, run `xattr -dr
 com.apple.quarantine Kajo.app kajo kajo-git kajo-workflow` where you
