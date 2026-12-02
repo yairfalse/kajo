@@ -10,7 +10,7 @@ cask "kajo" do
   homepage "https://github.com/yairfalse/kajo"
 
   depends_on arch: :arm64
-  depends_on macos: ">= :sonoma"
+  depends_on macos: :sonoma
 
   app "Kajo.app"
   # The command line finds the bundled plugins beside itself.

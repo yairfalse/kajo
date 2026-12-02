@@ -80,7 +80,9 @@ The rest is in the palette, and in [all shortcuts](docs/shortcuts.md).
 On macOS 14 or later with Apple silicon:
 
 ```sh
-brew install --cask yairfalse/kajo/kajo
+brew tap yairfalse/kajo
+brew trust yairfalse/kajo
+brew install --cask kajo
 ```
 
 On Ubuntu 24.04 (arm64), install the `.deb` from the

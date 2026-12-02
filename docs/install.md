@@ -15,11 +15,14 @@ Each release on GitHub has:
 **macOS, with Homebrew:**
 
 ```sh
-brew install --cask yairfalse/kajo/kajo
+brew tap yairfalse/kajo
+brew trust yairfalse/kajo
+brew install --cask kajo
 ```
 
-The cask installs `Kajo.app` and puts `kajo`, `kajo-git` and `kajo-workflow`
-on your `PATH`. Kajo is not notarized yet: the first time macOS blocks it,
+Homebrew loads a cask from a tap outside its own only once you trust the
+tap. The cask installs `Kajo.app` and puts `kajo`, `kajo-git` and
+`kajo-workflow` on your `PATH`. Kajo is not notarized yet: the first time macOS blocks it,
 choose **Open Anyway** in System Settings > Privacy & Security, or run
 `xattr -dr com.apple.quarantine /Applications/Kajo.app`.
 
