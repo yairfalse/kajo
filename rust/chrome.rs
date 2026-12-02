@@ -78,10 +78,8 @@ notebook.kajo-tabs > stack {{ background: {ground}; }}
 .kajo-window paned > separator {{ background: {rule}; background-image: none; }}
 
 .kajo-window .kajo-screen {{ padding: 4px 8px; }}
-.kajo-window .kajo-status {{
-    background: {ground}; color: {detail};
-    border-top: 1px solid {rule}; padding: 4px 12px;
-}}
+.kajo-window .kajo-line {{ background: {ground}; border-top: 1px solid {rule}; }}
+.kajo-window .kajo-status {{ color: {detail}; padding: 4px 12px; }}
 .kajo-window .kajo-instrument {{ background: {raised}; color: {text}; padding: 12px; }}
 .kajo-window .kajo-find {{
     background: {raised}; color: {text};
@@ -110,7 +108,7 @@ notebook.kajo-tabs > stack {{ background: {ground}; }}
 .kajo-palette button {{ background: none; border: none; box-shadow: none; color: {detail}; }}
 .kajo-palette button:hover {{ color: {text}; }}
 
-.kajo-intro {{ background: {ground}; color: {detail}; border-top: 1px solid {rule}; padding: 0 12px; }}
+.kajo-intro {{ color: {detail}; padding: 0 12px; }}
 .kajo-intro .kajo-key {{ font-family: monospace; color: {text}; }}
 .kajo-intro button {{ background: none; border: none; box-shadow: none; color: {text}; min-height: 22px; }}
 

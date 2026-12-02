@@ -1,4 +1,5 @@
-//! The one-line keyboard hints under the shell, with keys from the registry.
+//! The line under the shell: a status message or the one-line keyboard
+//! hints, with keys from the registry.
 
 use gtk::{glib, prelude::*};
 use kajo::commands::{self, Platform, Registry};
@@ -57,16 +58,82 @@ pub(crate) fn palette_label() -> String {
     commands::palette_chord(Platform::Linux).label(Platform::Linux)
 }
 
-/// A line of keyboard hints under the shell. A status message takes its
-/// place while one is shown; "Got it" hides it for good. The keys come
-/// from the registry through `hints`.
-pub(crate) fn intro_line(
+/// The line under the shell: a status message, the keyboard hints, or
+/// nothing. It keeps one height whatever it shows, so a message never
+/// resizes the terminals. A message stays on one line, shortened in the
+/// middle, with the whole text as its tooltip. "Got it" hides the hints
+/// for good. The keys come from the registry through `hints`.
+pub(crate) fn bottom_line(
     data: &Path,
     wanted: bool,
     status: &gtk::Label,
     hints: &KeyHints,
     focus: impl Fn() + 'static,
-) -> gtk::Box {
+) -> gtk::Stack {
+    let (intro, got_it) = intro_line(hints);
+    status.set_xalign(0.0);
+    status.set_wrap(false);
+    status.set_single_line_mode(true);
+    status.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+    status.set_selectable(true);
+    status.set_visible(true);
+    let line = gtk::Stack::new();
+    line.set_hhomogeneous(false);
+    line.set_vhomogeneous(true);
+    line.add_css_class("kajo-line");
+    line.add_named(status, Some("status"));
+    line.add_named(&intro, Some("hints"));
+    line.add_named(
+        &gtk::Box::new(gtk::Orientation::Horizontal, 0),
+        Some("empty"),
+    );
+    let wanted = Rc::new(Cell::new(wanted));
+    let update = {
+        let (line, wanted) = (line.downgrade(), wanted.clone());
+        move |status: &gtk::Label| {
+            let text = status.label();
+            status.set_tooltip_text((!text.is_empty()).then_some(text.as_str()));
+            let page = if !text.is_empty() {
+                "status"
+            } else if wanted.get() {
+                "hints"
+            } else {
+                "empty"
+            };
+            if let Some(line) = line.upgrade() {
+                line.set_visible_child_name(page);
+            }
+        }
+    };
+    update(status);
+    status.connect_label_notify(update.clone());
+    got_it.connect_clicked({
+        let (data, status) = (data.to_owned(), status.downgrade());
+        move |_| {
+            wanted.set(false);
+            let remembered = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(data.join(INTRO_MARKER));
+            if let Some(status) = status.upgrade() {
+                if let Err(error) = remembered {
+                    status.set_text(&safe(&format!(
+                        "The hints are hidden for now; Kajo could not remember that: {error}"
+                    )));
+                }
+                update(&status);
+            }
+            focus();
+        }
+    });
+    line
+}
+
+/// The keyboard hints and their "Got it" button.
+fn intro_line(hints: &KeyHints) -> (gtk::Box, gtk::Button) {
     let line = gtk::Box::new(gtk::Orientation::Horizontal, 14);
     line.add_css_class("kajo-intro");
     line.update_property(&[gtk::accessible::Property::Label("Keyboard hints")]);
@@ -97,38 +164,5 @@ pub(crate) fn intro_line(
         "Hide these hints. The command palette lists everything.",
     ));
     line.append(&got_it);
-    let wanted = Rc::new(Cell::new(wanted));
-    let update = {
-        let (line, wanted) = (line.downgrade(), wanted.clone());
-        move |status: &gtk::Label| {
-            if let Some(line) = line.upgrade() {
-                line.set_visible(wanted.get() && status.label().is_empty());
-            }
-        }
-    };
-    update(status);
-    status.connect_label_notify(update.clone());
-    got_it.connect_clicked({
-        let (data, status) = (data.to_owned(), status.downgrade());
-        move |_| {
-            wanted.set(false);
-            let remembered = std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(data.join(INTRO_MARKER));
-            if let Some(status) = status.upgrade() {
-                if let Err(error) = remembered {
-                    status.set_text(&safe(&format!(
-                        "The hints are hidden for now; Kajo could not remember that: {error}"
-                    )));
-                }
-                update(&status);
-            }
-            focus();
-        }
-    });
-    line
+    (line, got_it)
 }

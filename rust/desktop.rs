@@ -94,7 +94,7 @@ mod linux {
 mod tests {
     use super::{
         actions::apply_registry,
-        hints::{intro_line, intro_wanted, KeyHints, INTRO_MARKER},
+        hints::{bottom_line, intro_wanted, KeyHints, INTRO_MARKER},
         palette::{self, Palette},
         plugin_host::repository_chooser,
     };
@@ -235,7 +235,7 @@ mod tests {
     }
 
     #[test]
-    fn the_keyboard_hint_shows_once_yields_to_status_and_got_it_is_remembered() {
+    fn the_line_under_the_shell_keeps_one_height_shows_the_hint_once_and_yields_to_status() {
         gtk::test_synced(|| {
             let data = std::env::temp_dir().join(format!("kajo-intro-{}", std::process::id()));
             fs::DirBuilder::new().mode(0o700).create(&data).unwrap();
@@ -249,10 +249,17 @@ mod tests {
             let status = gtk::Label::new(None);
             let focused = Rc::new(Cell::new(false));
             let hints = KeyHints::default();
-            let line = intro_line(&data, true, &status, &hints, {
+            let line = bottom_line(&data, true, &status, &hints, {
                 let focused = focused.clone();
                 move || focused.set(true)
             });
+            let window = gtk::Window::new();
+            window.set_child(Some(&line));
+            let intro = line
+                .child_by_name("hints")
+                .and_downcast::<gtk::Box>()
+                .expect("a hints page");
+            let page = |line: &gtk::Stack| line.visible_child_name().map(|name| name.to_string());
             let shown = |line: &gtk::Box| {
                 let mut texts = Vec::new();
                 let mut button = None;
@@ -262,7 +269,7 @@ mod tests {
                         button = Some(found.clone());
                     } else if let Some(label) = widget.downcast_ref::<gtk::Label>() {
                         texts.push(label.text().to_string());
-                    } else if widget.is_visible() {
+                    } else if widget.property::<bool>("visible") {
                         let mut part = widget.first_child();
                         let mut pair = Vec::new();
                         while let Some(label) = part.and_downcast::<gtk::Label>() {
@@ -282,7 +289,7 @@ mod tests {
             ];
             let mut registry = Registry::new(Platform::Linux, &ids, &[], Bindings::new());
             hints.show(&registry);
-            let (texts, button) = shown(&line);
+            let (texts, button) = shown(&intro);
             assert_eq!(
                 texts,
                 "Ctrl+Shift+K commands · Ctrl+Shift+T new tab · Ctrl+Shift+D split · \
@@ -297,19 +304,42 @@ mod tests {
             );
             hints.show(&registry);
             assert_eq!(
-                shown(&line).0,
+                shown(&intro).0,
                 "Ctrl+Shift+K commands · Ctrl+Shift+Y new tab · Ctrl+Shift+D split · \
                  settings in the palette",
                 "hints follow a rebound key and hide a cleared one"
             );
-            assert!(line.is_visible());
+            // Heights at the width the hints need, where a wrapping message would wrap.
+            let width = intro.measure(gtk::Orientation::Horizontal, -1).0;
+            let height = |line: &gtk::Stack| line.measure(gtk::Orientation::Vertical, width).1;
+            assert_eq!(page(&line).as_deref(), Some("hints"));
+            let tall = height(&line);
+            assert!(tall > 0);
             status.set_text("Working…");
-            assert!(!line.is_visible(), "a status message takes the line");
+            assert_eq!(
+                page(&line).as_deref(),
+                Some("status"),
+                "a status message takes the line"
+            );
+            assert_eq!(height(&line), tall, "a message keeps the line's height");
+            let long = "A status message far longer than the line. ".repeat(12);
+            status.set_text(&long);
+            assert_eq!(
+                (height(&line), status.tooltip_text().as_deref()),
+                (tall, Some(long.as_str())),
+                "a long message stays on one line, whole in its tooltip"
+            );
             status.set_text("");
-            assert!(line.is_visible());
+            assert_eq!(page(&line).as_deref(), Some("hints"));
+            assert_eq!(status.tooltip_text(), None);
 
             button.expect("a Got it button").emit_clicked();
-            assert!(!line.is_visible() && focused.get());
+            assert!(page(&line).as_deref() == Some("empty") && focused.get());
+            assert_eq!(
+                height(&line),
+                tall,
+                "the line keeps its height with nothing to show"
+            );
             let marker = fs::metadata(data.join(INTRO_MARKER)).unwrap();
             assert!(
                 marker.is_file() && marker.len() == 0,
@@ -318,7 +348,8 @@ mod tests {
             assert!(!intro_wanted(Some(&data), false), "dismissal persists");
             status.set_text("Later");
             status.set_text("");
-            assert!(!line.is_visible(), "gone for good");
+            assert_eq!(page(&line).as_deref(), Some("empty"), "gone for good");
+            window.destroy();
             fs::remove_dir_all(&data).unwrap();
         });
     }

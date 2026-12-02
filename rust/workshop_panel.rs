@@ -193,13 +193,9 @@ impl Panel {
 
         let back = button("Back to Terminal", &layout);
         let inspector = Inspector::new(&layout);
+        // Shown in the line under the shell, which `hints::bottom_line` sets up.
         let status = gtk::Label::new(None);
-        status.set_xalign(0.0);
-        status.set_wrap(true);
-        status.set_selectable(true);
         status.add_css_class("kajo-status");
-        status.set_visible(false);
-        status.connect_label_notify(|label| label.set_visible(!label.label().is_empty()));
         Self {
             layout,
             project,
