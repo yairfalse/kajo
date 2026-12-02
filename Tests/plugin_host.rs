@@ -152,3 +152,36 @@ fn a_worktree_command_runs_in_its_worktree_with_only_the_documented_environment(
         assert_eq!(seen(&record).directory, "/", "{context}");
     }
 }
+
+#[test]
+fn a_command_can_set_its_own_deadline_and_the_default_stays_eight_seconds() {
+    use std::time::{Duration, Instant};
+    let scratch = Scratch::new();
+    let slow = scratch.script(
+        "slow",
+        "/bin/sleep 5\necho '{\"version\":1,\"view\":{\"title\":\"Late\"}}'\n",
+    );
+    let plugin = manifest(json!({
+        "version": 1, "id": "slow", "label": "Slow", "executable": slow,
+        "commands": [
+            {"id": "quick", "label": "Quick", "timeout_seconds": 1},
+            {"id": "default", "label": "Default"}
+        ]
+    }));
+    assert_eq!(plugin.commands[0].timeout(), Duration::from_secs(1));
+    assert_eq!(plugin.commands[1].timeout(), Duration::from_secs(8));
+    // The import review shows a declared deadline.
+    let summary = plugin.registration_summary();
+    assert!(summary.contains("• Quick: No selected input or worktree · Stops after 1 s\n"));
+    assert!(summary.contains("• Default: No selected input or worktree\n"));
+    let started = Instant::now();
+    let error = plugin
+        .invoke("quick", None, Value::Null, false, "deadline")
+        .unwrap_err();
+    assert_eq!(error.to_string(), "Command timed out.");
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        started.elapsed()
+    );
+}

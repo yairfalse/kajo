@@ -21,6 +21,10 @@ const REPLY_LIMIT: usize = 1024 * 1024;
 const BUNDLED_GIT: &str = "kajo.git";
 const CONFIG_LIMIT: usize = 64 * 1024;
 const PLUGIN_LIMIT: usize = 32;
+/// How long a command may run when its manifest does not say.
+pub const DEFAULT_TIMEOUT_SECONDS: u64 = 8;
+/// The longest deadline a command may declare.
+pub const TIMEOUT_LIMIT_SECONDS: u64 = 60;
 static BINDINGS_WRITE: Mutex<()> = Mutex::new(());
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -34,6 +38,20 @@ pub struct PluginCommand {
     pub hidden: bool,
     #[serde(default)]
     pub confirm: bool,
+    /// Seconds before Kajo stops the command, 1–60; 8 when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_seconds: Option<u64>,
+}
+
+impl PluginCommand {
+    pub fn timeout(&self) -> Duration {
+        Duration::from_secs(self.timeout_seconds.unwrap_or(DEFAULT_TIMEOUT_SECONDS))
+    }
+
+    fn valid_timeout(&self) -> bool {
+        self.timeout_seconds
+            .is_none_or(|seconds| (1..=TIMEOUT_LIMIT_SECONDS).contains(&seconds))
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -239,6 +257,7 @@ pub fn text_manifest(
             context,
             hidden: false,
             confirm,
+            timeout_seconds: None,
         }],
     }
 }
@@ -340,6 +359,9 @@ impl Manifest {
         if !self.executable.is_absolute() {
             return Err(Error::new("Use an absolute path to the plugin executable."));
         }
+        if !self.commands.iter().all(PluginCommand::valid_timeout) {
+            return Err(Error::new("Use a command timeout_seconds of 1–60."));
+        }
         self.validate()?;
         if !fs::metadata(&self.executable)
             .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
@@ -374,6 +396,9 @@ impl Manifest {
                     ""
                 }
             ));
+            if let Some(seconds) = command.timeout_seconds {
+                summary.push_str(&format!(" · Stops after {seconds} s"));
+            }
         }
         summary.push_str("\n\nWhen run, this executable has your user permissions.");
         summary
@@ -403,6 +428,7 @@ impl Manifest {
                 identifier(&cmd.id)
                     && !cmd.id.contains('.')
                     && label(&cmd.label)
+                    && cmd.valid_timeout()
                     && seen.insert(&cmd.id)
             })
         {
@@ -495,7 +521,7 @@ impl Manifest {
             &mut command,
             &bytes,
             REPLY_LIMIT,
-            Duration::from_secs(8),
+            spec.timeout(),
             (!spec.confirm).then_some(guard.flag.as_ref()),
             true,
         )?;

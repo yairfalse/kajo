@@ -141,6 +141,7 @@ mod tests {
                     context: Context::None,
                     hidden: false,
                     confirm: false,
+                    timeout_seconds: None,
                 }],
             };
             let available = ["builtin.new-shell", "builtin.next-tab"];

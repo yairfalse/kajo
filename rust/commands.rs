@@ -824,6 +824,7 @@ mod tests {
                     context: Context::Worktree,
                     hidden: false,
                     confirm: true,
+                    timeout_seconds: None,
                 },
                 PluginCommand {
                     id: "open".into(),
@@ -831,6 +832,7 @@ mod tests {
                     context: Context::None,
                     hidden: true,
                     confirm: false,
+                    timeout_seconds: None,
                 },
             ],
         };

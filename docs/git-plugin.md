@@ -194,7 +194,9 @@ It prints one JSON object and exits, with either a `view` or an `error`:
 Rows can contain `actions` with `command`, `label`, and `input`. The named
 command must appear in that provider's manifest. The host keeps the originating
 checkout rather than trusting a replacement from row data. The request limit
-is 32 KiB, the reply limit is 1 MiB, and the process deadline is eight seconds.
+is 32 KiB, the reply limit is 1 MiB, and the process deadline is eight seconds
+unless the command sets `timeout_seconds` (1–60). Every limit is listed in the
+[instrument reference](instruments.md#limits).
 Closing a view cancels read requests; confirmed writes are not interrupted
 just because their view closes. Command output cannot move terminal focus or
 send keystrokes. Plugin registration and invocation do not change the existing

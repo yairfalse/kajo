@@ -51,6 +51,7 @@ pub(crate) fn manifest(executable: &Path) -> Manifest {
             context,
             hidden,
             confirm,
+            timeout_seconds: None,
         })
         .collect(),
     }

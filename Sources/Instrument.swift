@@ -105,6 +105,8 @@ struct PluginCommand: Codable {
     let context: Context
     let hidden: Bool
     let confirm: Bool
+    /// Seconds before Kajo stops the command; the core applies 8 when absent.
+    let timeout_seconds: UInt64?
 }
 
 struct PluginReply: Decodable {

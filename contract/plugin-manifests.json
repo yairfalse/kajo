@@ -90,6 +90,25 @@
       "manifest": {"version": 1, "id": "example", "label": "Example", "executable": "/bin/cat",
                    "commands": [{"id": "show", "label": "Show", "context": "transcript"}]},
       "expect": {"error": "*"}
+    },
+    {
+      "case": "a command can wait up to 60 seconds",
+      "manifest": {"version": 1, "id": "example", "label": "Example", "executable": "/bin/cat",
+                   "commands": [{"id": "show", "label": "Show", "timeout_seconds": 1},
+                                {"id": "slow", "label": "Slow", "timeout_seconds": 60}]},
+      "expect": "ok"
+    },
+    {
+      "case": "a command's deadline is at least one second",
+      "manifest": {"version": 1, "id": "example", "label": "Example", "executable": "/bin/cat",
+                   "commands": [{"id": "show", "label": "Show", "timeout_seconds": 0}]},
+      "expect": {"error": "Use a command timeout_seconds of 1–60."}
+    },
+    {
+      "case": "a command's deadline is at most 60 seconds",
+      "manifest": {"version": 1, "id": "example", "label": "Example", "executable": "/bin/cat",
+                   "commands": [{"id": "show", "label": "Show", "timeout_seconds": 61}]},
+      "expect": {"error": "Use a command timeout_seconds of 1–60."}
     }
   ]
 }

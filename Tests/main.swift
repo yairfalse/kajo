@@ -127,13 +127,17 @@ func verifyPluginBridge(in dir: URL, commit: String) throws {
     print("PASS Swift bridge: named workspace and split layout, recent ordering, and separate Return history")
 
     let source = dir.appendingPathComponent("provider.json")
-    try Data(#"{"version":1,"id":"preview-test","label":"Preview Test","executable":"/bin/echo","arguments":["reviewed argument"],"output":"text","commands":[{"id":"show","label":"Show Preview"}]}"#.utf8).write(to: source)
+    try Data(#"{"version":1,"id":"preview-test","label":"Preview Test","executable":"/bin/echo","arguments":["reviewed argument"],"output":"text","commands":[{"id":"show","label":"Show Preview","timeout_seconds":5}]}"#.utf8).write(to: source)
     let preview = try Plugins.preview(source.path)
     try require(preview.summary.contains("reviewed argument") &&
                 !FileManager.default.fileExists(atPath: dir.appendingPathComponent("plugins.json").path),
                 "Preview omitted the arguments or saved before confirmation")
     try Data("{".utf8).write(to: source)
     try Plugins.register(preview.manifest)
+    let loaded = try Plugins.load().first { $0.id == "preview-test" }
+    try require(loaded?.commands.first?.timeout_seconds == 5,
+                "A command's timeout_seconds was lost across the bridge")
+    _ = try Plugins.run(loaded!, "show", path: nil, input: .null, confirmed: false, ticket: "mac-loaded")
     let output = try Plugins.run(preview.manifest, "show", path: nil, input: .null,
                                  confirmed: false, ticket: "mac-preview")
     try require(output.text == "reviewed argument\n", "Registration did not use the reviewed manifest")

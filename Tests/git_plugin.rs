@@ -237,6 +237,7 @@ fn main() {
                 context: Context::None,
                 hidden: false,
                 confirm: false,
+                timeout_seconds: None,
             })
             .collect(),
     };
