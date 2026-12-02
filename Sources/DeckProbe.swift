@@ -1,0 +1,208 @@
+import AppKit
+import SwiftTerm
+
+/// `kajo --deck-probe`: what the window does with the core's deck that the
+/// other probes do not cover. Find closes and its match clears when a new
+/// pane, a split or Next Attention moves focus; a pane that sets a title and
+/// exits stays ended; a saved layout leaves ended panes out and keeps a live
+/// split; Return names each pane's place in a split; the workspace picker
+/// lists live workspaces most recent first. Never activates Kajo.
+extension KajoApp {
+    @MainActor
+    func runDeckProbe(_ window: NSWindow) {
+        window.orderFrontRegardless()
+        Task { @MainActor in
+            var result: Int32 = 0
+            let fixture = URL(fileURLWithPath: "/private/tmp", isDirectory: true)
+                .appendingPathComponent("kajo-deck-probe-\(UUID().uuidString)")
+            do {
+                let store = fixture.appendingPathComponent("store")
+                try FileManager.default.createDirectory(at: store, withIntermediateDirectories: true,
+                                                        attributes: [.posixPermissions: 0o700])
+                guard setenv("KAJO_DATA_DIR", store.path, 1) == 0 else {
+                    throw KajoError("Could not isolate the deck probe data directory.")
+                }
+                // Serve the socket in the isolated folder, so `kajo attention` reaches this app.
+                model.start()
+                try await verifyDeck(in: fixture, window: window)
+            } catch {
+                fputs("FAIL Kajo deck probe: \(error.localizedDescription)\n", stderr)
+                result = 1
+            }
+            model.terminals.stopAll()
+            try? FileManager.default.removeItem(at: fixture)
+            exit(result)
+        }
+    }
+
+    @MainActor
+    private func verifyDeck(in fixture: URL, window: NSWindow) async throws {
+        let deck = model.terminals
+        func waitFor(_ description: String, _ condition: () -> Bool) async throws {
+            let deadline = ContinuousClock.now.advanced(by: .seconds(8))
+            while !condition() {
+                guard ContinuousClock.now < deadline else { throw KajoError("Timed out waiting for \(description).") }
+                try await Task.sleep(for: .milliseconds(5))
+            }
+        }
+        func press(_ key: String, code: UInt16, _ modifiers: NSEvent.ModifierFlags = .command) throws {
+            guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers,
+                                               timestamp: ProcessInfo.processInfo.systemUptime,
+                                               windowNumber: window.windowNumber, context: nil,
+                                               characters: key, charactersIgnoringModifiers: key,
+                                               isARepeat: false, keyCode: code),
+                  NSApp.mainMenu?.performKeyEquivalent(with: event) == true else {
+                throw KajoError("The menu did not take the key \(key).")
+            }
+        }
+        func folder(_ name: String) throws -> String {
+            let url = fixture.appendingPathComponent(name, isDirectory: true)
+            try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+            return url.path
+        }
+        func started(_ session: TerminalSession) async throws {
+            try await waitFor("a shell to start") {
+                session.hasOutput && (session.terminal.process?.shellPid ?? 0) > 0
+            }
+        }
+        func output(_ session: TerminalSession) -> String {
+            String(decoding: session.terminal.getBufferAsData(), as: UTF8.self)
+        }
+        /// Open Find in `session` and select a line the shell printed.
+        func selectMatch(in session: TerminalSession) async throws {
+            let marker = "deckprobe\(Int.random(in: 1000...9999))"
+            session.terminal.send(txt: "echo \(marker)\r")
+            try await waitFor("the marker in the scrollback") {
+                output(session).components(separatedBy: marker).count > 2
+            }
+            deck.activate(session)
+            deck.showFind()
+            deck.findQuery = marker
+            deck.find(forward: true)
+            guard deck.findVisible, deck.findStatus == "Match", session.terminal.selectionActive else {
+                throw KajoError("Find did not select the marker (\(deck.findStatus)).")
+            }
+        }
+        func openShell(_ directory: String, workspace: String, split: Bool = false) throws -> TerminalSession {
+            try deck.openShell(directory: directory, probe: true, split: split, workspaceKey: workspace)
+            guard let session = deck.active else { throw KajoError("The new shell did not become active.") }
+            return session
+        }
+        func end(_ session: TerminalSession) async throws {
+            session.terminal.send(txt: "exit\r")
+            try await waitFor("a shell to end") { session.finished }
+        }
+
+        guard let first = deck.active else { throw KajoError("The probe shell did not open.") }
+        try await started(first)
+
+        // A new shell and a split each close Find and clear the old pane's match.
+        for (key, code, what) in [("t", UInt16(17), "a new shell"), ("d", UInt16(2), "a split")] {
+            try await selectMatch(in: first)
+            let before = deck.sessions.count
+            try press(key, code: code)
+            guard deck.sessions.count == before + 1, deck.active !== first else {
+                throw KajoError("\(what) did not open and take focus.")
+            }
+            guard !deck.findVisible, !first.terminal.selectionActive else {
+                throw KajoError("Opening \(what) left Find open or the old match selected.")
+            }
+            if let opened = deck.active { try await started(opened) }
+        }
+        print("PASS Kajo.app: a new shell and a split close Find and clear the old pane's match.")
+
+        // The other pane runs `kajo attention`, which reaches the app through its socket.
+        // The request marks that pane and moves nothing; Next Attention then moves focus,
+        // closes Find and clears the match.
+        guard let asking = deck.active, asking !== first else { throw KajoError("No second pane to ask for attention.") }
+        let cli = Bundle.main.bundleURL.deletingLastPathComponent().appendingPathComponent("kajo").path
+        guard FileManager.default.isExecutableFile(atPath: cli), !cli.contains("'") else {
+            throw KajoError("The kajo command is not beside Kajo.app at \(cli).")
+        }
+        let socket = try LocalTransport.directory().appendingPathComponent("socket").path
+        try await waitFor("the publication socket") { FileManager.default.fileExists(atPath: socket) }
+        try await selectMatch(in: first)
+        let rows = first.terminal.getWindowSize().ws_row
+        asking.terminal.send(txt: "'\(cli)' attention 'Deck probe'\r")
+        try await waitFor("the other pane's kajo attention to mark it") { asking.pending == "Deck probe" }
+        // Lay the window out now, so anything the request adds has already moved the panes.
+        window.contentView?.layoutSubtreeIfNeeded()
+        let rowsAfter = first.terminal.getWindowSize().ws_row
+        guard deck.active === first, deck.findVisible, first.terminal.selectionActive, rowsAfter == rows else {
+            throw KajoError("An attention request disturbed the focused pane before Next Attention (focus kept: \(deck.active === first), Find open: \(deck.findVisible), match selected: \(first.terminal.selectionActive), rows: \(rows) to \(rowsAfter)).")
+        }
+        try press("n", code: 45, [.command, .shift])
+        guard deck.active === asking, asking.pending == nil, !deck.findVisible,
+              !first.terminal.selectionActive else {
+            throw KajoError("Next Attention did not focus the pane, close Find and clear the match.")
+        }
+        print("PASS Kajo.app: Next Attention focuses the pane that asked, closes Find and clears the old match.")
+
+        // A pane that sets a title and exits stays ended, whichever news arrives last.
+        let ending = try openShell(try folder("ending"), workspace: try folder("ending"))
+        try await started(ending)
+        guard let running = deck.view.panes.first(where: { $0.id == ending.paneID }), !running.finished else {
+            throw KajoError("The deck did not report the new pane as running.")
+        }
+        ending.terminal.send(txt: "printf '\\033]0;bye\\007'; exit\r")
+        try await waitFor("the titled shell to end") { ending.finished }
+        // A view sent before the deck heard of the exit still says running.
+        ending.update(from: running)
+        guard ending.finished else { throw KajoError("A view sent before the exit marked the ended pane as running.") }
+        // The title and the exit reach the deck in either order; the pane
+        // must not read as running again while both arrive.
+        let settle = ContinuousClock.now.advanced(by: .milliseconds(800))
+        while ContinuousClock.now < settle {
+            guard ending.finished else { throw KajoError("An ended pane showed as running again.") }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        guard deck.view.panes.first(where: { $0.id == ending.paneID })?.finished == true else {
+            throw KajoError("The deck did not record the ended pane.")
+        }
+        print("PASS Kajo.app: a pane that sets a title and exits stays ended.")
+
+        // A saved layout leaves ended panes out; a tab whose first pane ended keeps its live split.
+        let root = try folder("workspace")
+        let owner = try openShell(try folder("workspace/owner"), workspace: root)
+        try await started(owner)
+        let split = try openShell(try folder("workspace/split"), workspace: root, split: true)
+        try await started(split)
+        let gone = try openShell(try folder("workspace/gone"), workspace: root)
+        try await started(gone)
+        try await end(gone)
+        try await end(owner)
+        let layout = deck.workspaceLayout(root)
+        guard layout.count == 1, layout[0].directory == split.startingDirectory, layout[0].splitDirectory == nil else {
+            throw KajoError("The saved layout kept an ended pane: \(layout.map { ($0.directory, $0.splitDirectory) }).")
+        }
+        let previous = Set(deck.sessions.map(\.paneID))
+        _ = try deck.restoreWorkspace(NavigationEntry(root: root, name: nil, tabs: layout), worktree: nil, probe: true)
+        let restored = deck.sessions.filter { !previous.contains($0.paneID) }
+        guard restored.count == 1, restored[0].startingDirectory == split.startingDirectory, !restored[0].finished,
+              deck.active === restored[0], deck.visiblePanes.count == 1 else {
+            throw KajoError("Restoring brought back \(restored.map(\.startingDirectory)), not the live split alone.")
+        }
+        print("PASS Kajo.app: a saved layout leaves ended panes out and restores a live split as its tab's only pane.")
+
+        // Return names each pane's place in a split; the picker lists live workspaces, most recent first.
+        let left = try openShell(try folder("return/left"), workspace: try folder("return"))
+        try await started(left)
+        let right = try openShell(try folder("return/right"), workspace: left.workspaceKey, split: true)
+        try await started(right)
+        deck.setTabName("Review", for: left)
+        guard deck.returnTitle(for: left) == "Review (first pane)",
+              deck.returnTitle(for: right) == "Review (second pane)" else {
+            throw KajoError("Return named the panes \(deck.returnTitle(for: left)) and \(deck.returnTitle(for: right)).")
+        }
+        deck.activate(restored[0])
+        guard deck.liveWorkspaceRoots.prefix(2) == [root, left.workspaceKey] else {
+            throw KajoError("The picker did not list the last workspace first: \(deck.liveWorkspaceRoots).")
+        }
+        deck.activate(left)
+        guard deck.liveWorkspaceRoots.prefix(2) == [left.workspaceKey, root],
+              !deck.liveWorkspaceRoots.contains(ending.workspaceKey) else {
+            throw KajoError("The picker did not follow focus or listed an ended workspace: \(deck.liveWorkspaceRoots).")
+        }
+        print("PASS Kajo.app: Return names first and second panes, and the picker lists live workspaces by recent use.")
+    }
+}

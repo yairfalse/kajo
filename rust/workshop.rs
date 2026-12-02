@@ -5,7 +5,7 @@
 use crate::actions::wire_plugins;
 use crate::agents::{launch_agent, local_tool, show_sessions};
 use crate::events::{self, Event, EventSender};
-use crate::hints::{intro_line, intro_wanted, palette_label, KeyHints};
+use crate::hints::{bottom_line, intro_wanted, palette_label, KeyHints};
 use crate::palette;
 use crate::plugin_host::PluginHost;
 use crate::return_pane;
@@ -198,7 +198,7 @@ fn chrome(
     header.pack_end(&commands_button);
     window.set_titlebar(Some(&header));
     let isolated = std::env::var_os("KAJO_DATA_DIR").is_some();
-    root.append(&intro_line(
+    root.append(&bottom_line(
         data,
         intro_wanted(Some(data), isolated),
         &panel.status,
@@ -208,7 +208,6 @@ fn chrome(
             move || deck.focus()
         },
     ));
-    root.append(&panel.status);
     let shell = gtk::Overlay::new();
     shell.set_child(Some(&root));
     window.set_child(Some(&shell));
