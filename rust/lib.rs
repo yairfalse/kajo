@@ -13,6 +13,7 @@ pub mod repositories;
 pub mod theme;
 pub mod transport;
 pub mod workbench;
+pub mod workflow;
 
 pub use core::*;
 pub use paths::*;

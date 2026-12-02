@@ -142,8 +142,10 @@ follow-up actions; a row can carry graph lanes drawn from the characters
 `*|/\-_.` and spaces, as `git log --graph` prints them. Try it with
 `kajo plugin run manifest.json`, which runs it as Kajo would and registers
 nothing, then use **Plugins → Import Manifest…** to review and register it.
-[Write an instrument](docs/instruments.md) walks through it, with an example
-that shows Toimija sessions and Sykli proof.
+[Write an instrument](docs/instruments.md) walks through it; the bundled
+Workflow plugin is a complete one. Every plugin, Git and Workflow included,
+follows [one standard](docs/plugins.md): any tool connects with a manifest
+file.
 
 ### See a bundled instrument: Git
 
@@ -171,9 +173,17 @@ says its coverage is partial, so does Kajo. Kajo does not infer agent state
 from terminal output.
 
 A tool in a Kajo shell can call `kajo attention 'Review ready'` without
-stealing focus. **Next Attention** jumps to the tab when you ask. Ohjaa,
-Sykli, and Vessa views are also optional; you can use the shell and its
-instruments without any False Systems integration.
+stealing focus. **Next Attention** jumps to the tab when you ask.
+
+The bundled **Workflow** plugin adds a command for each of these tools it
+finds: **Toimija: Sessions** (who works in this repository), **Sykli: Proof
+Status** (each branch's proof and review), **Ohjaa: Briefing** (accepted
+knowledge) and **Vessa: Token Usage** (recorded usage by UTC day). It looks
+on Kajo’s `PATH`, then in `~/.local/bin`, `~/.cargo/bin`, `/opt/homebrew/bin`
+and `/usr/local/bin`. When a tool says its report is partial, so does the
+view. A tool that is not installed adds no command: you can use the shell
+and its instruments without any False Systems integration; `kajo plugin
+disable kajo.workflow` switches it off.
 
 ## Philosophy
 

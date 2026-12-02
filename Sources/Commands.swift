@@ -29,8 +29,6 @@ extension Workshop {
                 if returnTarget != nil { closeReturn() } else if pluginVisible { closePlugin() } else { hideResult() }
             },
             "builtin.return": toggleReturn,
-            "builtin.git-graph": openGitGraph,
-            "builtin.git-graph-for-another-repository": switchGitGraphRepository,
             "builtin.workspaces": showWorkspaces,
             "builtin.save-workspace": saveCurrentWorkspace,
             "builtin.previous-workspace": previousWorkspace,
@@ -51,9 +49,6 @@ extension Workshop {
             "builtin.inspect-commit": inspectSelection,
             "builtin.workshop": toggleWorkshop,
             "builtin.agent-sessions": openSessions,
-            "builtin.ohjaa-briefing": { [self] in tool("ohjaa") },
-            "builtin.vessa-token-usage": { [self] in tool("vessa") },
-            "builtin.sykli-proof-status": { [self] in tool("sykli") },
         ]
     }
 

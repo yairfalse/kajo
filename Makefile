@@ -5,13 +5,14 @@ APP = .build/Kajo.app
 APP_EXECUTABLE = $(APP)/Contents/MacOS/kajo
 CLI = .build/kajo
 GIT_PLUGIN = .build/kajo-git
+WORKFLOW_PLUGIN = .build/kajo-workflow
 BRANDING = assets/branding
 OS = $(shell uname -s)
 ARCH = $(shell uname -m)
 PREFIX ?= $(HOME)/.local
 CARGO_TARGET_DIR ?= $(abspath .build/cargo)
 export CARGO_TARGET_DIR
-RUST_SOURCES = $(wildcard rust/*.rs) Cargo.toml Cargo.lock
+RUST_SOURCES = $(wildcard rust/*.rs) $(wildcard plugins/*.json) Cargo.toml Cargo.lock
 RUST_CORE = $(CARGO_TARGET_DIR)/release/libkajo.a
 CORE_SOURCES = Sources/Instrument.swift Sources/Transport.swift
 MAC_SOURCES = $(wildcard Sources/*.swift)
@@ -25,7 +26,7 @@ GHOSTTY_RESOURCES ?= $(abspath $(GHOSTTY_SRC)/zig-out/share/ghostty)
 GHOSTTY_PROBE = Experiments/GhosttySurface/main.swift
 
 ifeq ($(OS),Linux)
-build: $(CLI) $(GIT_PLUGIN) .build/kajo-desktop
+build: $(CLI) $(GIT_PLUGIN) $(WORKFLOW_PLUGIN) .build/kajo-desktop
 
 .build/kajo-desktop: $(RUST_SOURCES) Makefile
 	cargo build --locked --release --features linux-desktop --bin kajo-desktop
@@ -36,7 +37,7 @@ run: build
 
 install: build
 	install -d "$(PREFIX)/bin" "$(PREFIX)/share/applications" "$(PREFIX)/share/doc/kajo"
-	install -m 755 $(CLI) $(GIT_PLUGIN) .build/kajo-desktop "$(PREFIX)/bin/"
+	install -m 755 $(CLI) $(GIT_PLUGIN) $(WORKFLOW_PLUGIN) .build/kajo-desktop "$(PREFIX)/bin/"
 	install -m 644 packaging/app.kajo.instrument.desktop "$(PREFIX)/share/applications/"
 	set -e; for size in 16 32 48 64 128 256 512; do \
 		dir="$(PREFIX)/share/icons/hicolor/$${size}x$${size}/apps"; \
@@ -77,7 +78,7 @@ $(RUST_CORE): $(RUST_SOURCES) Makefile
 $(SWIFT_EXECUTABLE): $(MAC_SOURCES) Package.swift Package.resolved include/kajo.h include/module.modulemap $(RUST_CORE) Makefile
 	KAJO_RUST_CORE="$(abspath $(RUST_CORE))" xcrun swift build --scratch-path "$(SWIFT_BUILD)" --disable-automatic-resolution --jobs 4 --configuration release --product kajo-macos
 
-$(APP_EXECUTABLE): $(SWIFT_EXECUTABLE) $(GIT_PLUGIN) Info.plist $(BRANDING)/kajo.icns LICENSE Makefile
+$(APP_EXECUTABLE): $(SWIFT_EXECUTABLE) $(GIT_PLUGIN) $(WORKFLOW_PLUGIN) Info.plist $(BRANDING)/kajo.icns LICENSE Makefile
 	mkdir -p $(APP)/Contents/MacOS $(APP)/Contents/Resources
 	cp Info.plist $(APP)/Contents/Info.plist
 	install -m 644 $(BRANDING)/kajo.icns $(APP)/Contents/Resources/kajo.icns
@@ -85,6 +86,7 @@ $(APP_EXECUTABLE): $(SWIFT_EXECUTABLE) $(GIT_PLUGIN) Info.plist $(BRANDING)/kajo
 	install -m 644 "$(SWIFT_BUILD)/checkouts/SwiftTerm/LICENSE" $(APP)/Contents/Resources/SwiftTerm-LICENSE
 	install -m 755 "$(SWIFT_EXECUTABLE)" $@
 	install -m 755 $(GIT_PLUGIN) $(APP)/Contents/MacOS/kajo-git
+	install -m 755 $(WORKFLOW_PLUGIN) $(APP)/Contents/MacOS/kajo-workflow
 	codesign --force --sign - $(APP)
 
 run: $(APP_EXECUTABLE)
@@ -125,12 +127,12 @@ APPLICATIONS ?= $(HOME)/Applications
 install: build
 	install -d "$(APPLICATIONS)" "$(PREFIX)/bin"
 	ditto $(APP) "$(APPLICATIONS)/Kajo.app"
-	install -m 755 $(CLI) "$(PREFIX)/bin/kajo"
+	install -m 755 $(CLI) $(GIT_PLUGIN) $(WORKFLOW_PLUGIN) "$(PREFIX)/bin/"
 
 package: build
 	@set -e; archive=$$(mktemp "$(abspath .build)/package.XXXXXX"); \
 		trap 'rm -f "$$archive"' EXIT; \
-		tar -czf "$$archive" -C .build Kajo.app kajo; \
+		tar -czf "$$archive" -C .build Kajo.app kajo kajo-git kajo-workflow; \
 		mv "$$archive" ".build/kajo-macos-$(ARCH).tar.gz"
 
 .build/kajo-tests: $(CORE_SOURCES) Tests/main.swift include/kajo.h include/module.modulemap $(RUST_CORE) $(GIT_PLUGIN) Makefile
@@ -149,6 +151,11 @@ $(GIT_PLUGIN): $(RUST_SOURCES) Makefile
 	mkdir -p .build
 	cargo build --locked --release --bin kajo-git
 	install -m 755 "$(CARGO_TARGET_DIR)/release/kajo-git" $@
+
+$(WORKFLOW_PLUGIN): $(RUST_SOURCES) Makefile
+	mkdir -p .build
+	cargo build --locked --release --bin kajo-workflow
+	install -m 755 "$(CARGO_TARGET_DIR)/release/kajo-workflow" $@
 
 ghostty-probe-typecheck:
 	@test "$$(git -C "$(GHOSTTY_SRC)" rev-parse HEAD)" = "$(GHOSTTY_COMMIT)" || { echo 'Expected a Ghostty v1.4.0 checkout; see docs/terminal.md.' >&2; exit 1; }

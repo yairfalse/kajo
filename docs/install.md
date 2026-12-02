@@ -9,18 +9,20 @@ make build
 make package
 ```
 
-On macOS, the archive contains `Kajo.app` and its standalone `kajo` CLI.
-Move the app to `~/Applications` and the CLI to a directory on your `PATH`,
-such as `~/.local/bin`. `make install` uses those locations by default.
+On macOS, the archive contains `Kajo.app` and its standalone `kajo` CLI,
+with the bundled `kajo-git` and `kajo-workflow` beside it so that `kajo
+plugin run` finds them. Move the app to `~/Applications` and the three
+executables to a directory on your `PATH`, such as `~/.local/bin`. `make
+install` uses those locations by default.
 On Linux, extract the archive relative to the prefix (usually `~/.local`),
 or run `make install PREFIX="$HOME/.local"`. The desktop session must have
 that prefix's `bin` directory on `PATH` for the menu entry to appear.
 
 Quit Kajo first. Remove only the installed files if you no longer need them:
 
-- macOS: `~/Applications/Kajo.app` and `~/.local/bin/kajo`. Unpin the icon
-  from the Dock if you pinned it.
-- Linux: `bin/kajo`, `bin/kajo-desktop`, `bin/kajo-git`,
+- macOS: `~/Applications/Kajo.app`, and `~/.local/bin/kajo`, `kajo-git` and
+  `kajo-workflow`. Unpin the icon from the Dock if you pinned it.
+- Linux: `bin/kajo`, `bin/kajo-desktop`, `bin/kajo-git`, `bin/kajo-workflow`,
   `share/applications/app.kajo.instrument.desktop`, `share/doc/kajo/LICENSE`,
   and the `app.kajo.instrument.png` icons in the installed
   `share/icons/hicolor/<size>x<size>/apps/` directories for sizes

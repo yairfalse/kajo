@@ -325,11 +325,6 @@ builtins! {
         mac: [], linux: [];
     "return", "Return", "See what changed and pick up notes for this workspace",
         mac: [], linux: [];
-    "git-graph", "Git Graph", "History of this shell’s repository, or pick one you work in",
-        mac: [], linux: [];
-    "git-graph-for-another-repository", "Git Graph for Another Repository",
-        "Choose from repositories in your shells, workspaces and Workshop",
-        mac: [], linux: [];
     "workspaces", "Workspaces", "Find a named or recent local workspace",
         mac: [], linux: [];
     "save-workspace", "Save Workspace", "Name this workspace and save its terminal layout",
@@ -372,12 +367,6 @@ builtins! {
         mac: ["primary+shift+k"], linux: [];
     "agent-sessions", "Agent Sessions", "Toimija · Who’s working, why, and where",
         mac: ["primary+shift+s"], linux: ["primary+shift+s"];
-    "ohjaa-briefing", "Ohjaa · Briefing", "Accepted knowledge for a worktree",
-        mac: [], linux: [];
-    "vessa-token-usage", "Vessa · Token Usage", "Local recorded usage by UTC day",
-        mac: [], linux: [];
-    "sykli-proof-status", "Sykli · Proof Status", "Read local proof and review status",
-        mac: [], linux: [];
 }
 
 /// Chords the platform keeps for itself. They cannot be given to a command.
@@ -817,6 +806,8 @@ mod tests {
             executable: "/bin/cat".into(),
             arguments: vec![],
             output: OutputFormat::Json,
+            requires: vec![],
+            environment: vec![],
             commands: vec![
                 PluginCommand {
                     id: "show".into(),
@@ -825,6 +816,9 @@ mod tests {
                     hidden: false,
                     confirm: true,
                     timeout_seconds: None,
+                    arguments: vec![],
+                    requires: vec![],
+                    pinned: false,
                 },
                 PluginCommand {
                     id: "open".into(),
@@ -833,6 +827,9 @@ mod tests {
                     hidden: true,
                     confirm: false,
                     timeout_seconds: None,
+                    arguments: vec![],
+                    requires: vec![],
+                    pinned: false,
                 },
             ],
         };
@@ -981,8 +978,8 @@ mod tests {
                 .collect()
         };
         assert_eq!(titles("")[0], "New Shell");
-        assert_eq!(titles("git graph")[0], "Git Graph");
-        assert_eq!(titles("git graph")[1], "Git Graph for Another Repository");
+        assert_eq!(titles("open file")[0], "Open File");
+        assert_eq!(titles("open file")[1], "Open File Reference");
         assert_eq!(titles("shell new")[0], "New Shell");
         assert_eq!(titles("toimija"), ["Start Agent", "Agent Sessions"]);
         assert!(titles("ntb").contains(&"Next Tab".to_owned()));

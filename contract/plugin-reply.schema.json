@@ -32,7 +32,9 @@
       "properties": {
         "title": {"$ref": "#/$defs/label"},
         "text": {"description": "Plain text above the rows.", "type": "string", "default": ""},
-        "rows": {"type": "array", "maxItems": 1000, "items": {"$ref": "#/$defs/row"}, "default": []}
+        "rows": {"type": "array", "maxItems": 1000, "items": {"$ref": "#/$defs/row"}, "default": []},
+        "partial": {"description": "Why the view may be incomplete, such as a tool's own exit 4. Kajo shows it above the view.", "type": ["string", "null"], "minLength": 1, "maxLength": 8192, "x-kajo-max-bytes": 8192},
+        "compact": {"description": "Show `text` as a one-line summary above the rows, each row on one or two lines.", "type": "boolean", "default": false}
       }
     },
     "row": {

@@ -17,7 +17,7 @@ the existing explicitly invoked file preview; don't read its contents just to
 populate the list. Escape returns focus to the originating terminal when it
 still exists.
 
-**Git: History** (also **Git Graph**) uses the focused local shell's current
+**Git Graph**, the Git plugin's pinned History command, uses the focused local shell's current
 worktree and draws the history reachable from that worktree's HEAD. If the
 shell's process directory is unavailable, use its registered worktree; if
 there is no worktree, offer the repositories the operator is working in
@@ -41,7 +41,7 @@ agent has finished.
 | Kajo host | Commands, shortcut conflicts, worktree and selection capture, bounded process execution, native rendering, focus, and opening read-only file references. No Git-specific UI toolkit or terminal access for plugins. |
 | Bundled Git plugin | A Rust executable built and packaged with Kajo. It turns Git data into commands and native view descriptions. It uses the same installation and invocation contract as alternatives. |
 | Git | Authoritative repository, index, worktree, objects and refs. Keep using the system Git executable; do not add another Git implementation. |
-| Toimija and Sykli | Session identity and proof, respectively. Integrate through their own interfaces once the review flow is useful. |
+| Toimija and Sykli | Session identity and proof, respectively. The bundled Workflow plugin reads both through their own JSON reports. |
 
 Today `rust/core.rs` already resolves worktrees, disambiguates commit IDs, and
 wraps read-only Git calls. `worktree_changes` currently assembles status and two
@@ -90,11 +90,11 @@ native hosts.
   plugins use the same flow; shell keys stay with the terminal by default.
   Remember a disabled provider's bindings without silently redirecting them.
 
-On launch Kajo reads `plugins.json` from its data directory, alongside
-`workspace.json`. An absent file enables only bundled Git (if the executable is
-present). Add providers explicitly; to switch off the bundled provider, use
-`"disable_bundled_git": true`. Open **Plugins** to pick up changes while Kajo
-is running. Kajo does not discover plugin registrations in worktrees. The
+How Kajo finds, registers and switches off plugins, bundled ones included,
+is the [plugin standard](plugins.md): the bundled manifests in `plugins/`,
+yours one `<id>.json` each in the `plugins` folder of Kajo's data
+directory, and `kajo plugin disable kajo.git` to switch off bundled Git.
+Open **Plugins** to pick up changes while Kajo is running. Kajo does not discover plugin registrations in worktrees. The
 declared context limits what Kajo sends to an executable, not what it can
 access: plugins run with your user permissions. If a registration is removed or
 changed while a picker or workbench is open, its old actions cannot start a new
@@ -105,7 +105,8 @@ with the same shortcut controls as the command palette. **Add Command…**
 registers an executable with literal arguments. **Import Manifest…** reviews
 the program, arguments and each command’s context before registering the
 manifest. **Manage Plugins…** removes registrations without deleting their
-executables or saved shortcuts. **Git Graph** opens bundled Git history directly.
+executables or saved shortcuts. A pinned command, such as **Git Graph**, also
+has a button in the title bar.
 
 To define a simple plugin, register an ordinary program and argument list:
 
@@ -115,22 +116,23 @@ kajo plugin list
 kajo plugin remove short-status
 ```
 
-This writes the user manifest without running the program. `--worktree` sets
+This writes `short-status.json` into the plugins folder without running the program. `--worktree` sets
 its current directory to the verified checkout, `--selection` sends the selected
 text unchanged on stdin, and `--worktree-selection` does both. With no context
 flag, the command has no selected input or checkout and starts in `/`. Use
 `--confirm` if the command should prompt before running. A simple plugin
-renders stdout as plain UTF-8; a nonzero exit and stderr are shown as an error.
-Pass an absolute executable and separate arguments. No shell expands those
+renders stdout as plain UTF-8; exit 4 shows it marked partial, and any other
+nonzero exit and stderr are shown as an error. Pass the program by absolute
+path or by a name Kajo finds, and separate arguments. No shell expands those
 arguments. Every plugin, simple or JSON, runs with the same small environment:
 see [how Kajo runs an instrument](instruments.md#how-kajo-runs-an-instrument).
 
-`kajo plugin list` reads the user manifest without running any plugin. It
-prints IDs and labels for user registrations, including JSON providers, but
-does not report bundled Git or which configuration the running app has loaded.
+`kajo plugin list` reads the manifests without running any plugin. It prints
+every plugin, bundled and yours, on or off, with the commands it offers and
+anything Kajo could not find. A manifest it cannot read is named on stderr
+and the list exits 4.
 
-Import a single provider manifest from a local file, without opening an editor
-on `plugins.json`:
+Import a single provider manifest from a local file:
 
 ```sh
 kajo plugin import example-review.json
@@ -156,21 +158,8 @@ installed elsewhere:
 }
 ```
 
-The resulting user configuration has this shape:
-
-```json
-{
-  "version": 1,
-  "disable_bundled_git": false,
-  "plugins": [{
-    "version": 1,
-    "id": "example.reviewer",
-    "label": "Example Review",
-    "executable": "/absolute/path/to/reviewer",
-    "commands": [{"id": "show", "label": "Show Review", "context": "worktree"}]
-  }]
-}
-```
+Registering it saves it as `plugins/example.review.json` in Kajo's data
+directory, within the same 64 KiB limit Kajo reads it back with.
 
 Context is `none` (default), `worktree`, `selection`, or `worktree_selection`.
 For a selection command `input` is the selected text. Otherwise the first call
@@ -179,7 +168,8 @@ manifest. `hidden: true` omits a command from the palette without disabling row
 actions. `confirm: true` requires an operator confirmation before invocation.
 Bindings are persisted in `shortcuts.json`, keyed by plugin ID and command ID
 joined with a dot. Command IDs are ASCII lowercase names without dots; provider
-IDs can contain dots. The `builtin` namespace and `kajo.git` are reserved.
+IDs can contain dots. The `builtin` namespace, `kajo.git` and `kajo.workflow`
+are reserved.
 
 The executable reads one request to EOF. A worktree command starts in that
 checkout, and its request names it, for example:

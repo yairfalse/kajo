@@ -328,6 +328,7 @@ fn plugin_schemas_and_the_host_agree_on_every_limit() {
         command: "pick".into(),
         worktree: None,
         input: json!(""),
+        tools: Default::default(),
     })
     .unwrap()
     .len()
@@ -472,9 +473,10 @@ fn plugin_schemas_name_the_same_fields_as_the_host() {
         |schema: &Value, pointer: &str| keys(&schema.pointer(pointer).unwrap()["properties"]);
     let manifest: Manifest = serde_json::from_value(json!({
         "version": 1, "id": "fields", "label": "Fields", "executable": "/bin/cat",
-        "arguments": ["a"], "output": "text",
+        "arguments": ["a"], "output": "text", "requires": ["git"], "environment": ["LANG"],
         "commands": [{"id": "show", "label": "Show", "context": "worktree", "hidden": true,
-                      "confirm": true, "timeout_seconds": 9}]
+                      "confirm": true, "timeout_seconds": 9, "arguments": ["b"],
+                      "requires": ["git"], "pinned": true}]
     }))
     .unwrap();
     let manifest = serde_json::to_value(manifest).unwrap();
@@ -489,6 +491,7 @@ fn plugin_schemas_name_the_same_fields_as_the_host() {
         command: "show".into(),
         worktree: Some("/checkout".into()),
         input: json!(null),
+        tools: [("git".to_string(), "/usr/bin/git".to_string())].into(),
     })
     .unwrap();
     assert_eq!(
@@ -496,7 +499,7 @@ fn plugin_schemas_name_the_same_fields_as_the_host() {
         properties(&schema("plugin-request.schema.json"), "")
     );
     let reply: Reply = serde_json::from_value(json!({"version": 1, "view": {
-        "title": "Fields", "text": "t",
+        "title": "Fields", "text": "t", "partial": "p", "compact": true,
         "rows": [{"group": "g", "label": "l", "detail": "d", "lanes": ["*"],
                   "actions": [{"command": "show", "label": "Go", "input": 1}]}]}}))
     .unwrap();

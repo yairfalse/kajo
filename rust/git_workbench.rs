@@ -1,6 +1,6 @@
 use crate::{
     inspect,
-    plugin::{self, Action, Context, Invocation, Manifest, PluginCommand, Row, View},
+    plugin::{self, Action, Invocation, Row, View},
     process, resolve_worktree, Error, Request, Result, Selection,
 };
 use serde::{Deserialize, Serialize};
@@ -13,49 +13,6 @@ use std::{
 const PATH_LIMIT: usize = 230;
 const HISTORY_LIMIT: usize = 80;
 const PATCH_LIMIT: usize = 384 * 1024;
-
-pub(crate) fn manifest(executable: &Path) -> Manifest {
-    Manifest {
-        version: plugin::VERSION,
-        id: "kajo.git".into(),
-        label: "Git".into(),
-        executable: executable.into(),
-        arguments: vec![],
-        output: plugin::OutputFormat::Json,
-        commands: [
-            (
-                "review",
-                "Git: Review Worktree",
-                Context::Worktree,
-                false,
-                false,
-            ),
-            ("history", "Git: History", Context::Worktree, false, false),
-            (
-                "inspect-selection",
-                "Git: Inspect Selected Commit",
-                Context::WorktreeSelection,
-                false,
-                false,
-            ),
-            ("diff", "Review Diff", Context::Worktree, true, false),
-            ("commit", "Inspect Commit", Context::Worktree, true, false),
-            ("stage", "Stage File", Context::Worktree, true, true),
-            ("unstage", "Unstage File", Context::Worktree, true, true),
-            ("preview", "Preview File", Context::Worktree, true, false),
-        ]
-        .into_iter()
-        .map(|(id, label, context, hidden, confirm)| PluginCommand {
-            id: id.into(),
-            label: label.into(),
-            context,
-            hidden,
-            confirm,
-            timeout_seconds: None,
-        })
-        .collect(),
-    }
-}
 
 pub fn invoke(request: Invocation) -> Result<View> {
     if request.version != plugin::VERSION {
@@ -84,7 +41,7 @@ pub fn invoke(request: Invocation) -> Result<View> {
             Ok(View {
                 title: "File Preview".into(),
                 text: format!("{}\n\n{}", parsed.title, parsed.text),
-                rows: vec![],
+                ..View::default()
             })
         }
         _ => Err(Error::new("Unknown Git command.")),
@@ -387,6 +344,8 @@ fn review(root: &Path) -> Result<View> {
             }
         ),
         rows,
+        compact: true,
+        ..View::default()
     })
 }
 
@@ -470,7 +429,7 @@ fn diff(root: &Path, target: Target) -> Result<View> {
                 ""
             }
         ),
-        rows: vec![],
+        ..View::default()
     })
 }
 
@@ -566,7 +525,7 @@ fn commit(root: &Path, hash: &str) -> Result<View> {
     Ok(View {
         title: view.title,
         text: format!("Merge diffs use the first parent.\n\n{}", view.text),
-        rows: vec![],
+        ..View::default()
     })
 }
 
@@ -722,6 +681,8 @@ fn history(root: &Path) -> Result<View> {
             display_path(&root.to_string_lossy())
         ),
         rows,
+        compact: true,
+        ..View::default()
     })
 }
 

@@ -1,4 +1,4 @@
-//! Running plugin commands, including Git Graph and its repository chooser.
+//! Running plugin commands, and the repository chooser of worktree views.
 
 use crate::palette;
 use crate::plugin_ui;
@@ -27,12 +27,19 @@ pub(crate) struct PluginHost {
     /// come from the Workshop itself, so the two cannot drift apart.
     pub(crate) bench: Workshop,
     pub(crate) plugins: Instrument,
-    pub(crate) graph: Instrument,
     pub(crate) palette: Rc<palette::Palette>,
-    /// The bundled Git plugin's history command, once providers load.
-    pub(crate) history: Rc<RefCell<Option<(Manifest, PluginCommand)>>>,
+    /// The pinned commands and their title-bar buttons, once plugins load.
+    pub(crate) pinned: Rc<RefCell<Vec<Pinned>>>,
     /// Key labels that follow the registry.
     pub(crate) hints: KeyHints,
+}
+
+/// A pinned command and the title-bar button its views light.
+#[derive(Clone)]
+pub(crate) struct Pinned {
+    pub(crate) provider: Manifest,
+    pub(crate) command: PluginCommand,
+    pub(crate) instrument: Instrument,
 }
 
 impl PluginHost {
@@ -61,9 +68,11 @@ pub(crate) fn open_plugin(host: &PluginHost, provider: Manifest, command: Plugin
     open_plugin_at(host, provider, command, None);
 }
 
-/// Run a plugin command. Git Graph uses `explicit` when the person chose
-/// a repository; otherwise it follows the focused shell's live directory
-/// and, outside a checkout, offers the repositories Kajo knows about.
+/// Run a plugin command. A worktree view without a selection uses
+/// `explicit` when the person chose a repository; otherwise it follows the
+/// focused shell's live directory, then its registered worktree or
+/// Workshop's selection, and outside a checkout offers the repositories Kajo
+/// knows about.
 pub(crate) fn open_plugin_at(
     host: &PluginHost,
     provider: Manifest,
@@ -74,12 +83,14 @@ pub(crate) fn open_plugin_at(
         return;
     };
     let (repo, deck, status) = (host.repo(), host.deck().clone(), host.status().clone());
-    let history = provider.id == "kajo.git" && command.id == "history";
-    let instrument = if history {
-        host.graph.clone()
-    } else {
-        host.plugins.clone()
-    };
+    let follows = command.context.needs_worktree() && !command.context.needs_selection();
+    // A pinned command's views light its own title-bar button.
+    let instrument = host
+        .pinned
+        .borrow()
+        .iter()
+        .find(|pinned| pinned.provider.id == provider.id && pinned.command.id == command.id)
+        .map_or_else(|| host.plugins.clone(), |pinned| pinned.instrument.clone());
     let origin = deck.active();
     let input = if command.context.needs_selection() {
         match origin
@@ -97,7 +108,7 @@ pub(crate) fn open_plugin_at(
         serde_json::Value::Null
     };
     // Use the local PTY child's directory (/proc), never an OSC report.
-    let directory = if history && explicit.is_none() {
+    let directory = if follows && explicit.is_none() {
         origin
             .as_ref()
             .and_then(|terminal| deck.child_directory(terminal))
@@ -109,7 +120,7 @@ pub(crate) fn open_plugin_at(
         .ok()
         .map(|(_, worktree)| PathBuf::from(worktree))
         .or_else(|| {
-            if history || command.context.needs_selection() {
+            if command.context.needs_selection() {
                 return None;
             }
             repo.active_id()
@@ -139,7 +150,8 @@ pub(crate) fn open_plugin_at(
                         }
                     }
                 };
-                let switch = history.then(|| repository_switch(&host));
+                // Switching reruns the command; one that asks first is reopened instead.
+                let switch = (follows && !command.confirm).then(|| repository_switch(&host));
                 let view =
                     plugin_ui::open(&window, provider, command, worktree, input, exit, switch);
                 instrument.track(&view);
@@ -167,7 +179,7 @@ pub(crate) fn open_plugin_at(
         };
         let worktree = if live_root.is_some() || !needs_worktree {
             live_root
-        } else if history && (directory.is_some() || path.is_none()) {
+        } else if follows && (directory.is_some() || path.is_none()) {
             // Outside a checkout: offer the repositories Kajo knows about.
             let show = RefCell::new(Some(show));
             choose_repository(
@@ -207,14 +219,14 @@ pub(crate) fn open_plugin_at(
                 }
             }
         };
-        if history && !still_active() {
+        if follows && !still_active() {
             return;
         }
         show(worktree);
     });
 }
 
-/// The Git Graph view's "Repositories" button: choose again, in place.
+/// A worktree view's "Repositories" button: choose again, in place.
 pub(crate) fn repository_switch(host: &PluginHost) -> plugin_ui::Switch {
     let host = host.clone();
     Rc::new(move |window, palette, open| choose_repository(palette, window, &host, open))

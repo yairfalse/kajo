@@ -334,13 +334,16 @@ struct KajoView: View {
                                  help: model.shortcutLabel("builtin.close-pane").map { "Close the active pane (\($0))" }
                                      ?? "Close the active pane") { model.closeTerminal(active) }
                 }
-                ChromeAction(title: "Plugins", active: model.pluginVisible && !model.gitGraphVisible,
+                ChromeAction(title: "Plugins", active: model.pluginVisible && !model.anyPinnedVisible,
                              help: "Browse and run plugin commands") { model.showCommands(pluginsOnly: true) }
                 ChromeAction(title: "Return", active: model.returnTarget != nil,
                              help: "What changed in this workspace since you last looked", action: model.toggleReturn)
-                ChromeAction(title: "Git Graph", active: model.gitGraphVisible,
-                             help: "History of the repository this shell is in, or one you work in",
-                             action: model.openGitGraph)
+                // Two plugins may name a command alike: key each button by its place.
+                ForEach(Array(model.pinnedCommands.enumerated()), id: \.offset) { _, pinned in
+                    let (provider, command) = pinned
+                    ChromeAction(title: command.label, active: model.pinnedVisible(provider, command),
+                                 help: "\(provider.label): \(command.label)") { model.togglePinned(provider, command) }
+                }
                 Button { model.showCommands() } label: {
                     HStack(spacing: 6) {
                         Text("Commands")

@@ -26,7 +26,7 @@ extension KajoApp {
         try model.terminals.openShell(worktree: root, probe: true, split: true)
         guard let origin = model.terminals.active else { throw KajoError("The probe shell did not open.") }
         model.repository = root
-        model.pluginManifests = try Plugins.load()
+        model.pluginManifests = try Plugins.load().plugins
         func waitFor(_ condition: () -> Bool) async throws -> Bool {
             let deadline = ContinuousClock.now.advanced(by: .seconds(4))
             while !condition() && ContinuousClock.now < deadline {
@@ -35,7 +35,7 @@ extension KajoApp {
             return condition()
         }
         func openHistory() async throws {
-            model.openGitGraph()
+            model.probeOpenGitGraph()
             guard try await waitFor({ model.pluginPages.last?.reply.title == "Git: History" || model.pluginError != nil }),
                   model.pluginVisible, model.pluginPages.last?.reply.title == "Git: History" else {
                 throw KajoError("Git History did not open: \(model.pluginError ?? "no plugin result").")

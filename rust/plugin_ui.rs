@@ -38,6 +38,8 @@ struct Pane {
     close: gtk::Button,
     heading: gtk::Label,
     message: gtk::Label,
+    /// A plugin's word that the view may be incomplete.
+    partial: gtk::Label,
     summary: gtk::Label,
     text: gtk::TextView,
     text_scroll: gtk::ScrolledWindow,
@@ -89,7 +91,7 @@ pub fn open(
     }
     bar.append(&back);
     bar.append(&heading);
-    // Git Graph can switch to another repository without leaving the view.
+    // A worktree view can switch to another repository without leaving it.
     let repositories = switch.as_ref().map(|_| {
         let button = gtk::Button::with_mnemonic("_Repositories");
         button.add_css_class("flat");
@@ -110,6 +112,15 @@ pub fn open(
         .sync_create()
         .build();
     root.append(&message);
+    let partial = gtk::Label::builder()
+        .xalign(0.0)
+        .selectable(true)
+        .wrap(true)
+        .wrap_mode(gtk::pango::WrapMode::WordChar)
+        .visible(false)
+        .build();
+    partial.add_css_class("kajo-partial");
+    root.append(&partial);
     let summary = gtk::Label::builder()
         .xalign(0.0)
         .selectable(true)
@@ -158,6 +169,7 @@ pub fn open(
         close,
         heading,
         message,
+        partial,
         summary,
         text,
         text_scroll,
@@ -410,6 +422,7 @@ impl Pane {
         let Some(page) = pages.last() else {
             self.changing_rows.set(false);
             self.list_scroll.set_visible(false);
+            self.partial.set_visible(false);
             self.summary.set_visible(false);
             self.text_scroll.set_visible(false);
             return;
@@ -422,8 +435,11 @@ impl Pane {
             )));
         }
         let has_rows = !page.content.rows.is_empty();
-        let compact = self.provider.id == "kajo.git"
-            && matches!(page.command.id.as_str(), "history" | "review");
+        let compact = page.content.compact;
+        let partial = page.content.partial.as_deref().map(plain);
+        self.partial
+            .set_text(partial.as_deref().unwrap_or_default());
+        self.partial.set_visible(partial.is_some());
         let text = plain(&page.content.text);
         self.summary.set_text(&text);
         self.summary.set_visible(compact && !text.is_empty());
@@ -470,13 +486,12 @@ impl Pane {
                 .width_chars(if graph_columns == 0 { 1 } else { 28 })
                 .build();
             title.set_tooltip_text(Some(&plain(&row.label)));
-            title.add_css_class(
-                if page.command.id == "history" && self.provider.id == "kajo.git" {
-                    "heading"
-                } else {
-                    "monospace"
-                },
-            );
+            // Rows drawn beside graph lanes read as names, not as code.
+            title.add_css_class(if graph_columns > 0 {
+                "heading"
+            } else {
+                "monospace"
+            });
             item.append(&title);
             if !row.detail.is_empty() {
                 let detail = gtk::Label::builder()

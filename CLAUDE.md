@@ -84,12 +84,16 @@ keys and palette, `plugin_host.rs` plugin commands and Git Graph,
   Linux. It reads legacy spellings; when two saved bindings name one chord,
   the first command ID in sorted order gets it. Replacement prompts include
   disabled providers.
-- **`plugin.rs`** — manifests, `plugins.json`, invoking a provider process
+- **`plugin.rs`** — the plugin standard (`docs/plugins.md`): manifests, the
+  bundled ones in `plugins/` and yours in the data folder's `plugins/`,
+  finding programs and tools, invoking a provider process
   (stdin request → stdout reply, limits, cancel tickets), `shortcuts.json`.
 - **`context.rs`** (Return records), **`navigation.rs`** (workspaces),
   **`preferences.rs`**/`theme.rs` (settings and the one palette both
-  desktops render), **`repositories.rs`**, **`workbench.rs`** (Toimija /
-  Ohjaa / Sykli / Vessa views), **`attention.rs`** (tokens and signals).
+  desktops render), **`repositories.rs`**, **`workbench.rs`** (file
+  preview, Toimija sessions, the Ohjaa and Vessa reports),
+  **`workflow.rs`** (the bundled Workflow plugin: Toimija, Sykli, Ohjaa
+  and Vessa), **`attention.rs`** (tokens and signals).
 - **`bridge.rs`** — the C ABI for Swift: `kajo_call(json) -> json`, a tagged
   `Call` enum with `deny_unknown_fields` so a renamed Swift key fails
   loudly. Stateful parts live here as process globals: the deck
@@ -100,7 +104,8 @@ keys and palette, `plugin_host.rs` plugin commands and Git Graph,
   the same Rust socket implementation as Linux and the CLI.
 
 Binaries: `kajo` (CLI, `cli.rs`), `kajo-git` (bundled Git plugin,
-`git_plugin_main.rs`), `kajo-desktop` (Linux, feature `linux-desktop`).
+`git_plugin_main.rs`), `kajo-workflow` (bundled Workflow plugin,
+`workflow_plugin_main.rs`), `kajo-desktop` (Linux, feature `linux-desktop`).
 
 ### Trust boundaries (do not loosen)
 

@@ -5,22 +5,22 @@ use std::{
     fs::{self, OpenOptions},
     io::{self, Read},
     os::fd::AsRawFd,
-    os::unix::fs::OpenOptionsExt,
+    os::unix::{fs::OpenOptionsExt, process::CommandExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
 
-const PREVIEW_LIMIT: usize = 128 * 1024;
+pub(crate) const PREVIEW_LIMIT: usize = 128 * 1024;
 /// Lines of Toimija's stderr shown beside its session report.
 const STDERR_LINES: usize = 20;
 
-#[derive(Clone, Copy, Deserialize)]
-#[serde(rename_all = "lowercase")]
+/// A tool whose text report the Workflow plugin shows, with its exit code:
+/// both tools exit 4 when they could see only part of what they report.
+#[derive(Clone, Copy)]
 pub enum ToolView {
     Ohjaa,
     Vessa,
-    Sykli,
 }
 
 impl ToolView {
@@ -28,11 +28,18 @@ impl ToolView {
         match self {
             Self::Ohjaa => ("ohjaa", &["brief", "--knowledge-only"]),
             Self::Vessa => ("vessa", &["stats", "--period", "day"]),
-            Self::Sykli => ("sykli", &["status"]),
         }
     }
 
-    pub fn read(&self, executable: &Path, directory: &Path) -> Result<ViewData> {
+    /// Run the tool in `directory`, in the caller's process group: the
+    /// Workflow plugin's, which Kajo stops as one at its deadline.
+    /// The report, the tool's exit code, and whether Kajo cut its output or
+    /// its messages.
+    pub fn read(
+        &self,
+        executable: &Path,
+        directory: &Path,
+    ) -> Result<(ViewData, Option<i32>, bool)> {
         let (name, args) = self.command();
         if !executable.is_absolute()
             || executable.file_name().and_then(|name| name.to_str()) != Some(name)
@@ -41,9 +48,8 @@ impl ToolView {
         }
         let directory = match self {
             Self::Vessa => directory.canonicalize()?,
-            _ => PathBuf::from(resolve_worktree(directory)?),
+            Self::Ohjaa => PathBuf::from(resolve_worktree(directory)?),
         };
-        let timeout = if matches!(self, Self::Vessa) { 45 } else { 10 };
         // Vessa prints the oldest day first; keep the newest when it is long.
         let keep = if matches!(self, Self::Vessa) {
             Keep::Last
@@ -54,15 +60,12 @@ impl ToolView {
             executable,
             args,
             &directory,
-            Instant::now() + Duration::from_secs(timeout),
             keep,
+            PREVIEW_LIMIT,
+            Watch::Caller,
         )?;
         let code = exit_label(output.code);
-        let heading = if matches!(self, Self::Vessa) && output.code == Some(4) {
-            "Partial coverage (exit 4)".into()
-        } else {
-            format!("Exit: {code}")
-        };
+        let heading = format!("Exit: {code}");
         let scope = if matches!(self, Self::Vessa) {
             "Local recorded usage, grouped by UTC day".into()
         } else {
@@ -93,11 +96,13 @@ impl ToolView {
                 PREVIEW_LIMIT / 1024
             )),
         }
-        Ok(ViewData {
+        let view = ViewData {
             title: format!("{name} {}", args.join(" ")),
             text,
             tree: None,
-        })
+        };
+        let cut = output.truncated || output.stderr_truncated;
+        Ok((view, output.code, cut))
     }
 }
 
@@ -114,50 +119,52 @@ fn plain_output(bytes: &[u8]) -> String {
 
 /// Which end of a long output to keep.
 #[derive(Clone, Copy)]
-enum Keep {
+pub(crate) enum Keep {
     First,
     /// The last `PREVIEW_LIMIT` bytes, from the first whole line in them.
     Last,
 }
 
-struct ToolOutput {
-    stdout: Vec<u8>,
-    truncated: bool,
+pub(crate) struct ToolOutput {
+    pub(crate) stdout: Vec<u8>,
+    pub(crate) truncated: bool,
     /// The kept stdout starts inside its last line, which alone was too long.
     line_cut: bool,
-    stderr: Vec<u8>,
-    stderr_truncated: bool,
-    code: Option<i32>,
+    pub(crate) stderr: Vec<u8>,
+    pub(crate) stderr_truncated: bool,
+    pub(crate) code: Option<i32>,
 }
 
-/// One output stream, kept within `PREVIEW_LIMIT`.
+/// One output stream, kept within `limit` bytes.
 struct Stream {
     bytes: Vec<u8>,
     truncated: bool,
     keep: Keep,
+    limit: usize,
 }
 
 impl Stream {
-    fn new(keep: Keep) -> Self {
+    fn new(keep: Keep, limit: usize) -> Self {
         Self {
             bytes: Vec::new(),
             truncated: false,
             keep,
+            limit,
         }
     }
 
     fn take(&mut self, chunk: &[u8]) {
         match self.keep {
             Keep::First => {
-                let kept = chunk.len().min(PREVIEW_LIMIT - self.bytes.len());
+                let kept = chunk.len().min(self.limit - self.bytes.len());
                 self.bytes.extend_from_slice(&chunk[..kept]);
                 self.truncated |= kept < chunk.len();
             }
             Keep::Last => {
                 self.bytes.extend_from_slice(chunk);
                 // Drop the oldest bytes in batches, not on every read.
-                if self.bytes.len() > 2 * PREVIEW_LIMIT {
-                    self.bytes.drain(..self.bytes.len() - PREVIEW_LIMIT);
+                if self.bytes.len() > 2 * self.limit {
+                    self.bytes.drain(..self.bytes.len() - self.limit);
                     self.truncated = true;
                 }
             }
@@ -169,8 +176,8 @@ impl Stream {
     fn finish(mut self) -> (Vec<u8>, bool, bool) {
         let mut line_cut = false;
         if matches!(self.keep, Keep::Last) {
-            if self.bytes.len() > PREVIEW_LIMIT {
-                self.bytes.drain(..self.bytes.len() - PREVIEW_LIMIT);
+            if self.bytes.len() > self.limit {
+                self.bytes.drain(..self.bytes.len() - self.limit);
                 self.truncated = true;
             }
             if self.truncated {
@@ -193,13 +200,26 @@ impl Stream {
     }
 }
 
-/// Run a tool, keeping its stdout as `keep` says and the start of its stderr.
-fn capture(
+/// Who stops a tool that runs too long.
+#[derive(Clone, Copy)]
+pub(crate) enum Watch {
+    /// Whoever runs the caller: the tool stays in the caller's process
+    /// group, which Kajo's plugin host, or a terminal, stops as one.
+    Caller,
+    /// This call: the tool leads a process group of its own, stopped whole
+    /// at the deadline with everything the tool started.
+    Until(Instant),
+}
+
+/// Run a tool, keeping at most `limit` bytes of its stdout as `keep` says
+/// and the first `PREVIEW_LIMIT` bytes of its stderr.
+pub(crate) fn capture(
     executable: &Path,
     args: &[&str],
     directory: &Path,
-    deadline: Instant,
     keep: Keep,
+    limit: usize,
+    watch: Watch,
 ) -> Result<ToolOutput> {
     let (out_read, out_write) = io::pipe()?;
     let (err_read, err_write) = io::pipe()?;
@@ -212,31 +232,43 @@ fn capture(
         .stdin(Stdio::null())
         .stdout(out_write)
         .stderr(err_write);
+    let deadline = match watch {
+        Watch::Caller => None,
+        Watch::Until(deadline) => {
+            command.process_group(0);
+            Some(deadline)
+        }
+    };
     let mut child = command.spawn()?;
     // Close this process's write ends so each pipe ends with the tool.
     drop(command);
     let result = (|| {
         let mut readers = [Some(out_read), Some(err_read)];
-        let mut streams = [Stream::new(keep), Stream::new(Keep::First)];
+        let mut streams = [
+            Stream::new(keep, limit),
+            Stream::new(Keep::First, PREVIEW_LIMIT),
+        ];
         let mut chunk = [0; 8192];
         while readers.iter().any(Option::is_some) {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(Error::new("The tool timed out."));
-            }
+            // Milliseconds to wait for output; -1 waits for as long as it takes.
+            let wait = match deadline {
+                None => -1,
+                Some(deadline) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err(Error::new("The tool timed out."));
+                    }
+                    remaining.as_millis().clamp(1, i32::MAX as u128) as i32
+                }
+            };
             let mut descriptors = readers.each_ref().map(|reader| libc::pollfd {
                 fd: reader.as_ref().map_or(-1, |reader| reader.as_raw_fd()),
                 events: libc::POLLIN,
                 revents: 0,
             });
             // Poll only the read ends of the pipes owned by this invocation.
-            let ready = unsafe {
-                libc::poll(
-                    descriptors.as_mut_ptr(),
-                    descriptors.len() as _,
-                    remaining.as_millis().max(1) as i32,
-                )
-            };
+            let ready =
+                unsafe { libc::poll(descriptors.as_mut_ptr(), descriptors.len() as _, wait) };
             if ready == 0 {
                 return Err(Error::new("The tool timed out."));
             }
@@ -261,6 +293,9 @@ fn capture(
             }
         }
         let exit = loop {
+            let Some(deadline) = deadline else {
+                break child.wait()?;
+            };
             if let Some(exit) = child.try_wait()? {
                 break exit;
             }
@@ -282,6 +317,15 @@ fn capture(
         })
     })();
     if result.is_err() {
+        if deadline.is_some() {
+            // The tool leads a process group with its PID; no unrelated
+            // process is targeted. Give Git and the like a moment to remove
+            // lockfiles.
+            let group = -(child.id() as libc::pid_t);
+            unsafe { libc::kill(group, libc::SIGTERM) };
+            std::thread::sleep(Duration::from_millis(50));
+            unsafe { libc::kill(group, libc::SIGKILL) };
+        }
         let _ = child.kill();
         let _ = child.wait();
     }
@@ -383,8 +427,10 @@ pub fn work_sessions(executable: &Path, worktrees: &[String]) -> Result<WorkSess
                 executable,
                 &["sessions", "--json"],
                 Path::new(&directory),
-                deadline,
                 Keep::First,
+                PREVIEW_LIMIT,
+                // In the app, nothing else would stop what toimija starts.
+                Watch::Until(deadline),
             )?;
             if output.truncated {
                 return Err(Error::new(
