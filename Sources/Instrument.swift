@@ -407,13 +407,17 @@ enum DeckModel {
             let pending: Pending?
             /// The pane's own title, without the tab's name.
             let title: String
+            /// What Return calls this pane, naming its place in a split.
+            let return_title: String
             let attention: String?
         }
         let tabs: [Tab]
         let active: UInt64?
         let panes: [Pane]
+        /// Workspaces with a live shell, most recently used first.
+        let live_roots: [String]
 
-        static let empty = View(tabs: [], active: nil, panes: [])
+        static let empty = View(tabs: [], active: nil, panes: [], live_roots: [])
     }
 
     struct Reply<Result: Decodable>: Decodable {
@@ -509,9 +513,6 @@ enum DeckModel {
     static func setTabName(_ pane: UInt64, _ name: String) throws -> View {
         try (send(Call(action: "set_tab_name", pane: pane, name: name)) as Reply<Bool>).view
     }
-    static func returnTitle(_ pane: UInt64) throws -> String? {
-        try (send(Call(action: "return_title", pane: pane)) as Reply<String?>).result
-    }
     static func noteAttention(_ request: Request, receipt: String) throws -> Reply<Attention> {
         try send(Call(action: "note_attention", request: request, receipt: receipt))
     }
@@ -520,9 +521,6 @@ enum DeckModel {
              as Reply<Nothing?>).view
     }
     static func nextAttention() throws -> Reply<Next?> { try send(Call(action: "next_attention")) }
-    static func liveWorkspaceRoots() throws -> [String] {
-        try (send(Call(action: "live_workspace_roots")) as Reply<[String]>).result
-    }
     static func workspacePane(_ root: String) throws -> UInt64? {
         try (send(Call(action: "workspace_pane", root: root)) as Reply<UInt64?>).result
     }

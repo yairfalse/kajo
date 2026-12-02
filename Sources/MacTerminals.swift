@@ -163,7 +163,9 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProc
     /// Take what the deck now says about this pane.
     func update(from pane: DeckModel.View.Pane) {
         if displayTitle != pane.title { displayTitle = pane.title }
-        if finished != pane.finished { finished = pane.finished }
+        // A process that ended stays ended. The deck hears about the exit
+        // asynchronously, so a view sent before that still says running.
+        if pane.finished && !finished { finished = true }
         if self.pending != pane.attention { self.pending = pane.attention }
         attentionReceipt = pane.pending?.receipt
     }
@@ -363,6 +365,8 @@ final class TerminalDeck: ObservableObject {
         let opened = try DeckModel.open(.init(directory: directory, worktree: worktree, workspace: key,
                                               agent: agent, split: split))
         guard let pane = opened.view.panes.first(where: { $0.id == opened.result }) else {
+            // Leave no pane in the deck that has no terminal here.
+            if let closed = deck({ try DeckModel.close(opened.result) }) { show(closed.view) }
             throw KajoError("The deck did not report the new pane.")
         }
         let session = TerminalSession(pane: pane, executable: executable, arguments: arguments,
@@ -390,8 +394,9 @@ final class TerminalDeck: ObservableObject {
             self.activate(session)
         }
         byPane[pane.id] = session
-        show(opened.view)
+        // Clear the find match while `active` is still the pane it is in.
         dismissFind(restoreFocus: false)
+        show(opened.view)
         status = ""
     }
 
@@ -401,7 +406,7 @@ final class TerminalDeck: ObservableObject {
         if let view = deck({ try DeckModel.activate(session.paneID) }) { show(view) }
     }
 
-    var liveWorkspaceRoots: [String] { deck { try DeckModel.liveWorkspaceRoots() } ?? [] }
+    var liveWorkspaceRoots: [String] { view.live_roots }
 
     @discardableResult
     func activateWorkspace(_ root: String) -> Bool {
@@ -464,7 +469,7 @@ final class TerminalDeck: ObservableObject {
     }
 
     func returnTitle(for session: TerminalSession) -> String {
-        (deck { try DeckModel.returnTitle(session.paneID) } ?? nil) ?? session.displayTitle
+        view.panes.first { $0.id == session.paneID }?.return_title ?? session.displayTitle
     }
 
     func setTabName(_ name: String, for session: TerminalSession) {
@@ -616,6 +621,10 @@ final class TerminalDeck: ObservableObject {
 
     func nextAttention() {
         guard let next = deck({ try DeckModel.nextAttention() }) else { return }
+        // The deck has already moved focus to the pane that asked, so
+        // `activate` below returns early: close Find here, while `active`
+        // is still the pane its match is in.
+        if next.result != nil { dismissFind(restoreFocus: false) }
         show(next.view)
         guard let found = next.result, let session = byPane[found.pane] else {
             status = "No terminals have requested attention."
@@ -630,16 +639,22 @@ final class TerminalDeck: ObservableObject {
 
     func close(_ session: TerminalSession) {
         guard byPane[session.paneID] === session else { return }
+        // Ask the deck first: if it refuses, the pane stays open in both.
+        guard let closed = deck({ try DeckModel.close(session.paneID) }) else { return }
         if active === session { dismissFind(restoreFocus: false) }
         session.stop()
         byPane.removeValue(forKey: session.paneID)
-        if let closed = deck({ try DeckModel.close(session.paneID) }) { show(closed.view) }
+        show(closed.view)
     }
 
     func stopAll() {
         dismissFind(restoreFocus: false)
+        // The processes always stop. Only when the deck has closed its panes
+        // do the terminals go too; otherwise both keep them, as ended panes.
+        let closed = deck { try DeckModel.closeAll() }
         byPane.values.forEach { $0.stop() }
+        guard let closed else { return }
         byPane.removeAll()
-        if let view = deck({ try DeckModel.closeAll() }) { show(view) }
+        show(closed)
     }
 }

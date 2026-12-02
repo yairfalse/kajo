@@ -1216,6 +1216,15 @@ fn bridge_drives_the_deck_and_returns_the_tab_strip_with_every_reply() {
     assert_eq!(opened["view"]["tabs"][0]["title"], "bridge-a");
     assert_eq!(opened["view"]["tabs"][0]["split"], second);
     assert_eq!(opened["view"]["tabs"][0]["stacked"], true);
+    // What SwiftUI reads while drawing comes with every view.
+    assert_eq!(
+        opened["view"]["panes"][1]["return_title"],
+        "bridge-b (second pane)"
+    );
+    assert_eq!(
+        opened["view"]["live_roots"],
+        json!(["/tmp/bridge-b", "/tmp/bridge-a"])
+    );
 
     let token = opened["view"]["panes"][1]["attention_token"]
         .as_str()

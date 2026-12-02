@@ -353,9 +353,6 @@ pub(crate) enum DeckCall {
         pane: PaneId,
         name: String,
     },
-    ReturnTitle {
-        pane: PaneId,
-    },
     PaneByToken {
         pane_token: String,
     },
@@ -368,7 +365,6 @@ pub(crate) enum DeckCall {
         context_source: context::Source,
     },
     NextAttention {},
-    LiveWorkspaceRoots {},
     WorkspacePane {
         root: String,
     },
@@ -591,7 +587,6 @@ fn drive(call: DeckCall) -> Result<Value> {
         DeckCall::OtherPane {} => json!(deck.other_pane()),
         DeckCall::SetProgramTitle { pane, title } => json!(deck.set_program_title(pane, &title)),
         DeckCall::SetTabName { pane, name } => json!(deck.set_tab_name(pane, &name)),
-        DeckCall::ReturnTitle { pane } => json!(deck.return_title(pane)),
         DeckCall::PaneByToken { pane_token } => json!(deck.pane_by_token(&pane_token)),
         DeckCall::NoteAttention { request, receipt } => {
             let (workspace, source) =
@@ -608,7 +603,6 @@ fn drive(call: DeckCall) -> Result<Value> {
         DeckCall::NextAttention {} => json!(deck
             .next_attention()
             .map(|(pane, reason)| json!({ "pane": pane, "reason": reason }))),
-        DeckCall::LiveWorkspaceRoots {} => json!(deck.live_workspace_roots()),
         DeckCall::WorkspacePane { root } => json!(deck.workspace_pane(&root)),
         DeckCall::PreviousWorkspacePane {} => json!(deck.previous_workspace_pane()),
         DeckCall::Layout { root, directories } => {

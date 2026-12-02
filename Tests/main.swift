@@ -183,8 +183,9 @@ func verifyDeckModel(in dir: URL) throws {
     try require(view.active == owner && view.tabs[0].preferred == owner, "Focus did not move to the first pane")
     let other = try DeckModel.otherPane()
     try require(other == split, "The other pane of the tab was not the split")
-    let returnTitle = try DeckModel.returnTitle(split)
-    try require(returnTitle == "Release (second pane)", "Return lost the pane's place: \(String(describing: returnTitle))")
+    let returnTitles = view.panes.map(\.return_title)
+    try require(returnTitles == ["Release (first pane)", "Release (second pane)"],
+                "Return lost the panes' places: \(returnTitles)")
 
     let token = view.panes[0].attention_token
     let payload = try JSONSerialization.data(withJSONObject: ["token": token, "reason": "Review"])
@@ -200,7 +201,7 @@ func verifyDeckModel(in dir: URL) throws {
     let third = try DeckModel.open(.init(directory: first.path, workspace: first.path)).result
     let cycled = try DeckModel.cycle(forward: true)
     try require(cycled == owner, "Cycling did not return to the first tab")
-    let roots = try DeckModel.liveWorkspaceRoots()
+    let roots = try DeckModel.view().live_roots
     try require(roots == [first.path, dir.path], "Live workspaces lost their order: \(roots)")
     let workspacePane = try DeckModel.workspacePane(dir.path)
     try require(workspacePane != nil, "The workspace's pane was not found")
