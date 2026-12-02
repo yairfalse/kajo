@@ -47,24 +47,40 @@ fn home() -> Result<PathBuf> {
 }
 
 impl Locations {
-    pub fn resolve() -> Result<Self> {
+    /// Where Kajo keeps its data, without creating or checking anything.
+    pub fn data_path() -> Result<PathBuf> {
         if let Some(path) = env::var_os("KAJO_DATA_DIR") {
             let data = PathBuf::from(path);
             if !data.is_absolute() {
                 return Err(Error::new("KAJO_DATA_DIR must be an absolute path."));
             }
+            return Ok(data);
+        }
+        #[cfg(target_os = "macos")]
+        return Ok(home()?.join("Library/Application Support/Kajo"));
+        #[cfg(target_os = "linux")]
+        return Ok(match absolute_env("XDG_DATA_HOME") {
+            Some(path) => path,
+            None => home()?.join(".local/share"),
+        }
+        .join("kajo"));
+    }
+
+    pub fn resolve() -> Result<Self> {
+        let data = Self::data_path()?;
+        if env::var_os("KAJO_DATA_DIR").is_some() {
             private_dir(&data)?;
             return Ok(Self {
                 runtime: data.clone(),
                 data,
             });
         }
+        if let Some(parent) = data.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        private_dir(&data)?;
         #[cfg(target_os = "macos")]
         {
-            let parent = home()?.join("Library/Application Support");
-            fs::create_dir_all(&parent)?;
-            let data = parent.join("Kajo");
-            private_dir(&data)?;
             Ok(Self {
                 runtime: data.clone(),
                 data,
@@ -72,13 +88,6 @@ impl Locations {
         }
         #[cfg(target_os = "linux")]
         {
-            let parent = match absolute_env("XDG_DATA_HOME") {
-                Some(path) => path,
-                None => home()?.join(".local/share"),
-            };
-            fs::create_dir_all(&parent)?;
-            let data = parent.join("kajo");
-            private_dir(&data)?;
             let runtime = match absolute_env("XDG_RUNTIME_DIR") {
                 Some(path) => {
                     check_private_dir(&path)?;
@@ -114,7 +123,7 @@ fn private_dir(path: &Path) -> Result<()> {
     check_private_dir(path)
 }
 
-pub(crate) fn check_private_dir(path: &Path) -> Result<()> {
+pub fn check_private_dir(path: &Path) -> Result<()> {
     let info = fs::symlink_metadata(path)?;
     if !info.is_dir() || info.uid() != uid() || info.mode() & 0o077 != 0 {
         return Err(Error::new(format!(

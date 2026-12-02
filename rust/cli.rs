@@ -285,7 +285,13 @@ fn run_plugin(target: &str, args: &[String]) -> Result<()> {
         plugin::read_manifest(Path::new(target))?
     } else {
         let bundled = plugin::bundled_next_to(&std::fs::canonicalize(env::current_exe()?)?);
-        plugin::manifests(&Locations::resolve()?.data, &bundled)?
+        // Read the registrations where they are, creating nothing: an absent
+        // data folder holds none.
+        let data = Locations::data_path()?;
+        if data.exists() {
+            kajo::check_private_dir(&data)?;
+        }
+        plugin::manifests(&data, &bundled)?
             .into_iter()
             .find(|manifest| manifest.id == target)
             .ok_or_else(|| {

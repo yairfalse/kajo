@@ -394,6 +394,11 @@ fn plugin_run_takes_a_registered_id_and_validates_a_manifest_like_import() {
         stderr_text(&missing),
         "kajo: No plugin has the ID example.echo. Pass a manifest file or register it first.\n"
     );
+    // Looking up an ID creates no data folder either.
+    let absent = scratch.0.join("no-data-yet");
+    let lookup = kajo(&absent, &scratch.0, &["plugin", "run", "example.echo"]);
+    assert!(stderr_text(&lookup).starts_with("kajo: No plugin has the ID example.echo."));
+    assert!(!absent.exists(), "plugin run created the data folder");
     assert!(
         kajo(&data, &scratch.0, &["plugin", "import", path, "--apply"])
             .status
