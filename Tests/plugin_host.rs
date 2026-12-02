@@ -1320,3 +1320,24 @@ fn a_text_report_of_undecodable_bytes_still_fits_kajos_reply() {
     assert!(text.contains("[Earlier output cut: showing the last 128 KiB"));
     assert!(text.contains('\u{FFFD}'));
 }
+
+#[test]
+fn the_workflow_plugin_says_when_it_cut_what_a_tool_said() {
+    let workflow = Workflow::new();
+    let lines: String = (0..3000)
+        .map(|index| format!("toimija: marker {index:04} {}\n", "m".repeat(60)))
+        .collect();
+    assert!(lines.len() > 128 * 1024);
+    workflow.says_on_stderr("toimija", &lines);
+    let sessions = workflow.rows_of(SESSIONS);
+    let cut = row(
+        SESSIONS,
+        "toimija said",
+        "More on stderr than Kajo keeps (128 KiB); the rest is not shown.",
+    );
+    assert!(
+        sessions.contains(&cut),
+        "{:?}",
+        &sessions[sessions.len() - 3..]
+    );
+}

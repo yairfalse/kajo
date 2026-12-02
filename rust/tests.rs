@@ -802,6 +802,44 @@ fn workflow_offers_only_the_commands_of_the_tools_it_finds() {
 }
 
 #[test]
+fn a_tool_that_times_out_is_stopped_with_the_processes_it_started() {
+    use crate::workbench::{capture, Keep, PREVIEW_LIMIT};
+    use std::{
+        os::unix::fs::PermissionsExt,
+        time::{Duration, Instant},
+    };
+    let fixture = Fixture::new();
+    let pid_file = fixture.0.join("helper.pid");
+    // Like a tool that runs Git and waits for it.
+    let tool = fixture.0.join("toimija");
+    fs::write(
+        &tool,
+        format!(
+            "#!/bin/sh\n/bin/sleep 30 &\necho $! > '{}'\nwait\n",
+            pid_file.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+    let deadline = Instant::now() + Duration::from_millis(500);
+    let result = capture(&tool, &[], &fixture.0, deadline, Keep::First, PREVIEW_LIMIT);
+    assert_eq!(result.err().unwrap().to_string(), "The tool timed out.");
+    let helper: libc::pid_t = fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    // The helper is gone once its parent reaps it.
+    let gone = (0..100).any(|_| {
+        std::thread::sleep(Duration::from_millis(20));
+        // Signal 0 only checks that the process exists.
+        let alive = unsafe { libc::kill(helper, 0) } == 0;
+        !alive
+    });
+    assert!(gone, "the tool's helper {helper} is still running");
+}
+
+#[test]
 fn vessa_warnings_stay_whole_above_a_cut_history() {
     use crate::workbench::ToolView;
     use std::os::unix::fs::PermissionsExt;

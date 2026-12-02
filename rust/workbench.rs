@@ -5,7 +5,7 @@ use std::{
     fs::{self, OpenOptions},
     io::{self, Read},
     os::fd::AsRawFd,
-    os::unix::fs::OpenOptionsExt,
+    os::unix::{fs::OpenOptionsExt, process::CommandExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::{Duration, Instant},
@@ -126,7 +126,7 @@ pub(crate) struct ToolOutput {
     /// The kept stdout starts inside its last line, which alone was too long.
     line_cut: bool,
     pub(crate) stderr: Vec<u8>,
-    stderr_truncated: bool,
+    pub(crate) stderr_truncated: bool,
     pub(crate) code: Option<i32>,
 }
 
@@ -215,7 +215,9 @@ pub(crate) fn capture(
         .env("TERM", "dumb")
         .stdin(Stdio::null())
         .stdout(out_write)
-        .stderr(err_write);
+        .stderr(err_write)
+        // Its own process group, so a timeout stops what it started too.
+        .process_group(0);
     let mut child = command.spawn()?;
     // Close this process's write ends so each pipe ends with the tool.
     drop(command);
@@ -289,6 +291,12 @@ pub(crate) fn capture(
         })
     })();
     if result.is_err() {
+        // The tool leads a process group with its PID; no unrelated process
+        // is targeted. Give Git and the like a moment to remove lockfiles.
+        let group = -(child.id() as libc::pid_t);
+        unsafe { libc::kill(group, libc::SIGTERM) };
+        std::thread::sleep(Duration::from_millis(50));
+        unsafe { libc::kill(group, libc::SIGKILL) };
         let _ = child.kill();
         let _ = child.wait();
     }

@@ -225,16 +225,18 @@ impl Part {
         }
     }
 
-    /// Each line `tool` wrote on stderr beside a report it could give,
-    /// kept and cut with its warnings.
-    fn said(&mut self, group: &str, tool: &str, stderr: &str) {
+    /// Each line `tool` wrote on stderr beside a report it could give, kept
+    /// and cut with its warnings, and a notice if Kajo could not keep them all.
+    fn said(&mut self, group: &str, tool: &str, report: &Report) {
         let label = format!("{tool} said");
-        for line in stderr
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty())
-        {
+        let lines = report.stderr.lines().map(str::trim);
+        for line in lines.filter(|line| !line.is_empty()) {
             self.warnings.push(row(group, &label, line));
+        }
+        // Like partial coverage, kept ahead of every warning.
+        if report.stderr_cut {
+            let detail = "More on stderr than Kajo keeps (128 KiB); the rest is not shown.";
+            self.status.push(row(group, &label, detail));
         }
     }
 }
@@ -288,6 +290,8 @@ struct Report {
     code: Option<i32>,
     json: Value,
     stderr: String,
+    /// The tool wrote more on stderr than `stderr` holds.
+    stderr_cut: bool,
 }
 
 /// Run a tool in `directory` and read its JSON, at most `REPORT_LIMIT` bytes.
@@ -323,7 +327,12 @@ fn tool_json(
             said(&stderr)
         )
     })?;
-    Ok(Report { code, json, stderr })
+    Ok(Report {
+        code,
+        json,
+        stderr,
+        stderr_cut: output.stderr_truncated,
+    })
 }
 
 fn exit(code: Option<i32>) -> String {
@@ -358,7 +367,7 @@ fn sessions(toimija: &Path, worktree: &Path, deadline: Instant) -> Part {
                 code: Some(0 | 4), ..
             },
         ) => {
-            part.said(GROUP, "toimija", &report.stderr);
+            part.said(GROUP, "toimija", &report);
             (report.code, report.json)
         }
         Ok(report) => {
@@ -442,7 +451,7 @@ fn proof(sykli: &Path, worktree: &Path, deadline: Instant) -> Part {
         Ok(report)
             if report.code == Some(0) && report.json["schema"] == "sykli-branch-status.v1" =>
         {
-            part.said(GROUP, "sykli", &report.stderr);
+            part.said(GROUP, "sykli", &report);
             report.json
         }
         Ok(report) => {

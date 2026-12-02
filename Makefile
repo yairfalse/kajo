@@ -127,12 +127,12 @@ APPLICATIONS ?= $(HOME)/Applications
 install: build
 	install -d "$(APPLICATIONS)" "$(PREFIX)/bin"
 	ditto $(APP) "$(APPLICATIONS)/Kajo.app"
-	install -m 755 $(CLI) "$(PREFIX)/bin/kajo"
+	install -m 755 $(CLI) $(GIT_PLUGIN) $(WORKFLOW_PLUGIN) "$(PREFIX)/bin/"
 
 package: build
 	@set -e; archive=$$(mktemp "$(abspath .build)/package.XXXXXX"); \
 		trap 'rm -f "$$archive"' EXIT; \
-		tar -czf "$$archive" -C .build Kajo.app kajo; \
+		tar -czf "$$archive" -C .build Kajo.app kajo kajo-git kajo-workflow; \
 		mv "$$archive" ".build/kajo-macos-$(ARCH).tar.gz"
 
 .build/kajo-tests: $(CORE_SOURCES) Tests/main.swift include/kajo.h include/module.modulemap $(RUST_CORE) $(GIT_PLUGIN) Makefile
