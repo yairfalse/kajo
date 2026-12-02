@@ -51,7 +51,10 @@ fn run() -> Result<Value, String> {
     };
     let parts = [sessions(&tool("--toimija")?), proof(&tool("--sykli")?)];
     let text = format!("Worktree: {worktree}");
-    Ok(json!({"title": "Workflow", "text": text, "rows": fit(parts, text.len())}))
+    // Count the text as Kajo reads it: JSON, where a quote, a backslash or a
+    // control character takes more bytes than in the path itself.
+    let heading = Value::from(text.as_str()).to_string().len();
+    Ok(json!({"title": "Workflow", "text": text, "rows": fit(parts, heading)}))
 }
 
 /// What one tool said: notices (unknowns, partial coverage, warnings) that

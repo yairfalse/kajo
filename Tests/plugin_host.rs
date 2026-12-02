@@ -36,7 +36,7 @@ impl Scratch {
     /// A Git checkout under the scratch folder.
     fn worktree(&self, name: &str) -> PathBuf {
         let path = self.0.join(name);
-        fs::create_dir(&path).unwrap();
+        fs::create_dir_all(&path).unwrap();
         let status = Command::new("/usr/bin/git")
             .arg("-C")
             .arg(&path)
@@ -565,9 +565,14 @@ fn row(group: &str, label: &str, detail: &str) -> Row {
 
 impl Workflow {
     fn new() -> Self {
+        Self::in_checkout("checkout")
+    }
+
+    /// The workflow in a checkout at `name` under the scratch folder.
+    fn in_checkout(name: &str) -> Self {
         let scratch = Scratch::new();
         let data = private_folder(scratch.0.join("data"));
-        let worktree = scratch.worktree("checkout");
+        let worktree = scratch.worktree(name);
         // Each tool notes the folder it ran in, prints its report and exits
         // with its code.
         let tool = |name: &str| {
@@ -844,8 +849,8 @@ fn the_workflow_example_keeps_its_reply_within_kajos_limit() {
     let shown = rows.iter().filter(|row| row["group"] == PROOF).count();
     assert_eq!(last["detail"], format!("{} not shown", 300 - shown));
     assert!(shown > 200, "only {shown} branches fit");
-    // What Kajo read, compact, is within its 1 MiB reply limit.
-    assert!(serde_json::to_vec(&reply).unwrap().len() <= 1024 * 1024);
+    // Kajo read the reply, so it was within its 1 MiB limit; what plugin run
+    // prints has defaults filled in and can be longer.
 }
 
 #[test]
@@ -987,4 +992,30 @@ fn the_workflow_example_shows_toimijas_exit_code_after_a_long_reason() {
         &partial.2[partial.2.len() - 20..]
     );
     assert!(partial.2.len() <= 8192);
+}
+
+#[test]
+fn the_workflow_example_counts_its_heading_as_json_when_fitting_rows() {
+    // Each control character in the checkout's path is six bytes of JSON.
+    let component = "\u{1}".repeat(250);
+    let workflow = Workflow::in_checkout(&format!("{component}/{component}"));
+    let mut sessions = sessions_report();
+    let session = sessions["sessions"][0].clone();
+    sessions["sessions"] = (0..1000)
+        .map(|index| {
+            let mut session = session.clone();
+            session["intent"] = json!(format!("{index:04} {}", "i".repeat(1000)));
+            session
+        })
+        .collect();
+    workflow.says("toimija", &sessions.to_string(), 0);
+    let output = kajo(
+        &workflow.data,
+        &workflow.worktree,
+        &["plugin", "run", workflow.manifest.to_str().unwrap()],
+    );
+    let reply = stdout_json(&output);
+    let rows = reply["view"]["rows"].as_array().unwrap();
+    // Kajo read the reply, so it was within its 1 MiB limit.
+    assert_eq!(rows.last().unwrap()["label"], "More rows");
 }
