@@ -1,0 +1,47 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "576a914a9f60dd6d14c4037ca7d3880de07cddc6",
+  "head": "b053beb78e048514c835ca606e24155d40d41d75",
+  "base": "3b848a60602c1beac2eeec6d61b79a59d41ff03d",
+  "level": "blocking",
+  "findings": [
+    {
+      "level": "blocking",
+      "text": "rust/plugin.rs:203 — A previously valid `.json` plugin ID disables every desktop plugin, including bundled Git, even though only the matching bare CLI argument is ambiguous."
+    },
+    {
+      "level": "blocking",
+      "text": "rust/cli.rs:288 — Explicit manifest paths still require a valid Kajo data directory setting, and bare `.json` files also require a readable, valid registry, so unrelated configuration errors prevent standalone manifest runs."
+    },
+    {
+      "level": "blocking",
+      "text": "examples/workflow-instrument/main.rs:170 — The workflow view discards Toimija’s stderr when it returns a usable report, including on exit 4, so warnings that explain partial coverage can disappear."
+    },
+    {
+      "level": "blocking",
+      "text": "rust/workbench.rs:389 — Adding `elsewhere` can push a previously usable Toimija report over 128 KiB, at which point Agent Sessions loses every session, the warnings, and the source’s exit status."
+    },
+    {
+      "level": "look",
+      "text": "rust/workbench.rs:411 — Agent Sessions drops the stderr truncation flag, so its omitted-line count can understate how many warnings were lost or omit any indication of truncation."
+    },
+    {
+      "level": "look",
+      "text": "docs/instruments.md:40 — The promise that `kajo plugin run` writes nothing is misleading because the executable runs with the operator’s permissions and can write files."
+    },
+    {
+      "level": "look",
+      "text": "sykli.json:2 — The contract declares checks, but the change includes no wiring that makes their results a required gate on the default branch."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [
+    "claude"
+  ],
+  "independent": "yes",
+  "at": 1796213859,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v2",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0
+}
