@@ -1,0 +1,64 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Kajo plugin reply, version 1",
+  "description": "What a JSON plugin prints on stdout: a view or an error. Kajo reads at most 1048576 bytes (x-kajo-max-bytes). Each action must also name a command in the same manifest. maxLength counts characters, Kajo counts UTF-8 bytes (x-kajo-max-bytes): the same for ASCII. See docs/instruments.md.",
+  "x-kajo-max-bytes": 1048576,
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version"],
+  "properties": {
+    "version": {"const": 1},
+    "view": {"$ref": "#/$defs/view"},
+    "error": {"description": "A message Kajo shows in place of the view.", "type": "string"}
+  },
+  "oneOf": [{"required": ["view"]}, {"required": ["error"]}],
+  "$defs": {
+    "label": {
+      "description": "1–160 bytes, not blank, without control characters.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 160,
+      "x-kajo-max-bytes": 160,
+      "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*[^\\s\\u0000-\\u001F\\u007F-\\u009F][^\\u0000-\\u001F\\u007F-\\u009F]*$"
+    },
+    "view": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["title"],
+      "properties": {
+        "title": {"$ref": "#/$defs/label"},
+        "text": {"description": "Plain text above the rows.", "type": "string", "default": ""},
+        "rows": {"type": "array", "maxItems": 1000, "items": {"$ref": "#/$defs/row"}, "default": []}
+      }
+    },
+    "row": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["label"],
+      "properties": {
+        "group": {"description": "Rows with the same group are listed under one heading.", "type": "string", "maxLength": 160, "x-kajo-max-bytes": 160, "default": ""},
+        "label": {"type": "string", "maxLength": 4096, "x-kajo-max-bytes": 4096},
+        "detail": {"type": "string", "maxLength": 8192, "x-kajo-max-bytes": 8192, "default": ""},
+        "lanes": {
+          "description": "Graph lines drawn beside the label, as `git log --graph` prints them.",
+          "type": "array",
+          "maxItems": 128,
+          "items": {"type": "string", "maxLength": 160, "x-kajo-max-bytes": 160, "pattern": "^[ *|/\\\\_.-]*$"},
+          "default": []
+        },
+        "actions": {"type": "array", "maxItems": 6, "items": {"$ref": "#/$defs/action"}, "default": []}
+      }
+    },
+    "action": {
+      "description": "Runs `command` from the same manifest with `input`, in the view's original worktree.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["command", "label"],
+      "properties": {
+        "command": {"type": "string", "pattern": "^[a-z0-9-]{1,80}$"},
+        "label": {"$ref": "#/$defs/label"},
+        "input": {"description": "Any JSON value, at most 16384 bytes as compact JSON.", "x-kajo-max-bytes": 16384, "default": null}
+      }
+    }
+  }
+}

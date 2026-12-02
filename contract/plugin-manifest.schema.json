@@ -1,0 +1,78 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Kajo plugin manifest, version 1",
+  "description": "What `kajo plugin import` and `kajo plugin run` accept. See docs/instruments.md. Kajo also requires the executable to exist with an execute bit, and command IDs to be unique within the manifest; JSON Schema cannot say either. maxLength counts characters, Kajo counts UTF-8 bytes (x-kajo-max-bytes): the same for ASCII.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "id", "label", "executable", "commands"],
+  "properties": {
+    "version": {"const": 1},
+    "id": {
+      "description": "Unique plugin ID. `builtin`, `builtin.*` and `kajo.git` are reserved.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 80,
+      "x-kajo-max-bytes": 80,
+      "pattern": "^[a-z0-9.-]+$",
+      "not": {"pattern": "^(builtin(\\..*)?|kajo\\.git)$"}
+    },
+    "label": {"$ref": "#/$defs/label"},
+    "executable": {
+      "description": "Absolute path to the program. Kajo runs it directly, never through a shell or PATH.",
+      "type": "string",
+      "pattern": "^/"
+    },
+    "arguments": {
+      "description": "Literal arguments, passed as they are.",
+      "type": "array",
+      "maxItems": 64,
+      "items": {"type": "string", "maxLength": 4096, "x-kajo-max-bytes": 4096, "pattern": "^[^\\u0000]*$"},
+      "default": []
+    },
+    "output": {
+      "description": "`json`: the executable speaks the request/reply protocol. `text`: Kajo shows its stdout as plain text.",
+      "enum": ["json", "text"],
+      "default": "json"
+    },
+    "commands": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 64,
+      "items": {"$ref": "#/$defs/command"}
+    }
+  },
+  "$defs": {
+    "label": {
+      "description": "1–160 bytes, not blank, without control characters.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 160,
+      "x-kajo-max-bytes": 160,
+      "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*[^\\s\\u0000-\\u001F\\u007F-\\u009F][^\\u0000-\\u001F\\u007F-\\u009F]*$"
+    },
+    "command": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "label"],
+      "properties": {
+        "id": {
+          "description": "Unique within the manifest. Shortcuts are saved as `<plugin id>.<command id>`.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "x-kajo-max-bytes": 80,
+          "pattern": "^[a-z0-9-]+$"
+        },
+        "label": {"$ref": "#/$defs/label"},
+        "context": {
+          "description": "What Kajo sends: `worktree` the verified checkout, `selection` the selected terminal text, `worktree_selection` both.",
+          "enum": ["none", "worktree", "selection", "worktree_selection"],
+          "default": "none"
+        },
+        "hidden": {"description": "Leave the command out of the palette; row actions can still run it.", "type": "boolean", "default": false},
+        "confirm": {"description": "Ask the operator before each run; the run is not cancelled when its view closes.", "type": "boolean", "default": false},
+        "timeout_seconds": {"description": "Seconds before Kajo stops the command.", "type": "integer", "minimum": 1, "maximum": 60, "default": 8}
+      }
+    }
+  }
+}

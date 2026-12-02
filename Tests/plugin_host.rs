@@ -54,6 +54,13 @@ impl Drop for Scratch {
     }
 }
 
+/// Kajo allows a few plugin runs at once across the process, so the tests
+/// that run plugins in this process take turns.
+fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
+    static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    TURN.lock().unwrap_or_else(|error| error.into_inner())
+}
+
 fn manifest(value: Value) -> Manifest {
     serde_json::from_value(value).unwrap()
 }
@@ -82,6 +89,7 @@ fn seen(path: &Path) -> Seen {
 
 #[test]
 fn a_worktree_command_runs_in_its_worktree_with_only_the_documented_environment() {
+    let _turn = one_at_a_time();
     let scratch = Scratch::new();
     let worktree = scratch.worktree("checkout");
     let record = scratch.0.join("seen");
@@ -155,6 +163,7 @@ fn a_worktree_command_runs_in_its_worktree_with_only_the_documented_environment(
 
 #[test]
 fn a_command_can_set_its_own_deadline_and_the_default_stays_eight_seconds() {
+    let _turn = one_at_a_time();
     use std::time::{Duration, Instant};
     let scratch = Scratch::new();
     let slow = scratch.script(
@@ -406,4 +415,77 @@ fn plugin_run_takes_a_registered_id_and_validates_a_manifest_like_import() {
         stderr_text(&refused),
         "kajo: Use an absolute path to the plugin executable.\n"
     );
+}
+
+#[test]
+fn four_plugin_runs_at_once_and_a_fifth_is_refused() {
+    use std::{
+        thread,
+        time::{Duration, Instant},
+    };
+    let _turn = one_at_a_time();
+    let scratch = Scratch::new();
+    let started = scratch.0.join("started");
+    fs::create_dir(&started).unwrap();
+    let slow = scratch.script(
+        "slow",
+        &format!(
+            "/usr/bin/touch '{}'/$$\n/bin/sleep 5\necho '{{\"version\":1,\"view\":{{\"title\":\"Done\"}}}}'\n",
+            started.display()
+        ),
+    );
+    let plugin = manifest(json!({
+        "version": 1, "id": "slow", "label": "Slow", "executable": slow,
+        "commands": [{"id": "run", "label": "Run"}]
+    }));
+    let runs: Vec<_> = (0..4)
+        .map(|index| {
+            let plugin = plugin.clone();
+            thread::spawn(move || {
+                plugin.invoke("run", None, Value::Null, false, &format!("run-{index}"))
+            })
+        })
+        .collect();
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while fs::read_dir(&started).unwrap().count() < 4 {
+        assert!(Instant::now() < deadline, "four runs did not start");
+        thread::sleep(Duration::from_millis(10));
+    }
+    let fifth = plugin
+        .invoke("run", None, Value::Null, false, "run-4")
+        .unwrap_err();
+    assert_eq!(
+        fifth.to_string(),
+        "Too many plugin requests or invalid invocation ID."
+    );
+    for index in 0..4 {
+        kajo::plugin::cancel(&format!("run-{index}"));
+    }
+    for run in runs {
+        assert_eq!(
+            run.join().unwrap().unwrap_err().to_string(),
+            "Command cancelled."
+        );
+    }
+}
+
+#[test]
+fn kajo_keeps_at_most_32_user_plugins() {
+    let scratch = Scratch::new();
+    let data = private_folder(scratch.0.join("data"));
+    let plugin = |index: usize| {
+        manifest(json!({
+            "version": 1, "id": format!("plugin-{index}"), "label": "Plugin", "executable": "/bin/cat",
+            "commands": [{"id": "run", "label": "Run"}]
+        }))
+    };
+    for index in 0..32 {
+        kajo::plugin::register(&data, plugin(index)).unwrap();
+    }
+    let error = kajo::plugin::register(&data, plugin(32)).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "Kajo supports up to 32 user plugins. Remove one before adding another."
+    );
+    assert_eq!(kajo::plugin::registered_plugins(&data).unwrap().len(), 32);
 }

@@ -170,3 +170,304 @@ fn plugin_replies_become_views_or_errors_as_documented() {
         }
     }
 }
+
+fn schema(name: &str) -> Value {
+    let cwd = std::env::current_dir().unwrap();
+    let path = cwd
+        .ancestors()
+        .map(|path| path.join("contract").join(name))
+        .find(|path| path.is_file())
+        .unwrap_or_else(|| panic!("no contract/{name} above {}", cwd.display()));
+    let schema: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(
+        schema["$schema"],
+        "https://json-schema.org/draft/2020-12/schema"
+    );
+    schema
+}
+
+/// The number at `pointer`. Where the schema also states a byte limit,
+/// the two must be equal: Kajo counts bytes, maxLength counts characters.
+fn limit(schema: &Value, pointer: &str) -> usize {
+    let value = schema
+        .pointer(pointer)
+        .and_then(Value::as_u64)
+        .unwrap_or_else(|| panic!("no number at {pointer}"));
+    if let Some(parent) = pointer.strip_suffix("/maxLength") {
+        let bytes = schema.pointer(&format!("{parent}/x-kajo-max-bytes"));
+        assert_eq!(bytes.and_then(Value::as_u64), Some(value), "{pointer}");
+    }
+    value as usize
+}
+
+/// Kajo accepts `make(at)` and refuses `make(at + 1)` with `refusal`.
+fn holds_at<T: std::fmt::Debug>(
+    name: &str,
+    at: usize,
+    refusal: &str,
+    run: impl Fn(usize) -> Result<T, String>,
+) {
+    if let Err(error) = run(at) {
+        panic!("{name}: Kajo refused {at}, the schema's limit: {error}");
+    }
+    match run(at + 1) {
+        Ok(_) => panic!("{name}: Kajo accepted {}, over the schema's limit", at + 1),
+        Err(error) => assert!(error.starts_with(refusal), "{name}: {error}"),
+    }
+}
+
+#[test]
+fn plugin_schemas_and_the_host_agree_on_every_limit() {
+    let scratch = Scratch::new();
+    let reply = schema("plugin-reply.schema.json");
+    let manifest = schema("plugin-manifest.schema.json");
+    let request = schema("plugin-request.schema.json");
+    let next = AtomicUsize::new(0);
+    // A provider that prints `stdout` whatever it is asked, as in the reply fixtures.
+    let provider = |stdout: Vec<u8>, input: Value| {
+        let index = next.fetch_add(1, Ordering::Relaxed);
+        let path = scratch.0.join(format!("limit-{index}"));
+        fs::write(&path, stdout).unwrap();
+        let manifest: Manifest = serde_json::from_value(json!({
+            "version": 1, "id": "contract.limits", "label": "Limits", "executable": "/bin/cat",
+            "arguments": [path],
+            "commands": [{"id": "show", "label": "Show"}, {"id": "pick", "label": "Pick", "context": "selection"}]
+        }))
+        .unwrap();
+        let command = if input.is_null() { "show" } else { "pick" };
+        manifest
+            .invoke(command, None, input, false, &format!("limit-{index}"))
+            .map_err(|error| error.to_string())
+    };
+    let view = |view: Value| {
+        provider(
+            serde_json::to_vec(&json!({"version": 1, "view": view})).unwrap(),
+            Value::Null,
+        )
+    };
+    let row = |row: Value| view(json!({"title": "Limits", "rows": [row]}));
+    let action = |action: Value| row(json!({"label": "Row", "actions": [action]}));
+    let refused = "Invalid plugin view: ";
+
+    let label = limit(&reply, "/$defs/label/maxLength");
+    holds_at("title", label, refused, |n| {
+        view(json!({"title": "t".repeat(n)}))
+    });
+    holds_at("action label", label, refused, |n| {
+        action(json!({"command": "show", "label": "a".repeat(n)}))
+    });
+    holds_at(
+        "rows",
+        limit(&reply, "/$defs/view/properties/rows/maxItems"),
+        refused,
+        |n| view(json!({"title": "Rows", "rows": vec![json!({"label": "r"}); n]})),
+    );
+    for field in ["label", "group", "detail"] {
+        let at = limit(&reply, &format!("/$defs/row/properties/{field}/maxLength"));
+        holds_at(field, at, refused, |n| {
+            let mut value = json!({"label": "r"});
+            value[field] = json!("x".repeat(n));
+            row(value)
+        });
+    }
+    holds_at(
+        "lanes",
+        limit(&reply, "/$defs/row/properties/lanes/maxItems"),
+        refused,
+        |n| row(json!({"label": "r", "lanes": vec!["*"; n]})),
+    );
+    let lane = limit(&reply, "/$defs/row/properties/lanes/items/maxLength");
+    holds_at("lane", lane, refused, |n| {
+        row(json!({"label": "r", "lanes": ["|".repeat(n)]}))
+    });
+    holds_at(
+        "actions",
+        limit(&reply, "/$defs/row/properties/actions/maxItems"),
+        refused,
+        |n| {
+            row(json!({"label": "r", "actions": vec![json!({"command": "show", "label": "a"}); n]}))
+        },
+    );
+    // A JSON string of n - 2 characters is n bytes of JSON.
+    let input = limit(&reply, "/$defs/action/properties/input/x-kajo-max-bytes");
+    holds_at("action input", input, refused, |n| {
+        action(json!({"command": "show", "label": "a", "input": "x".repeat(n - 2)}))
+    });
+    let bytes = limit(&reply, "/x-kajo-max-bytes");
+    holds_at(
+        "reply bytes",
+        bytes,
+        "Plugin reply exceeded the limit.",
+        |n| {
+            let mut stdout = br#"{"version":1,"view":{"title":"Big"}}"#.to_vec();
+            stdout.resize(n, b' ');
+            provider(stdout, Value::Null)
+        },
+    );
+
+    let request_bytes = limit(&request, "/x-kajo-max-bytes");
+    let empty = serde_json::to_vec(&kajo::plugin::Invocation {
+        version: 1,
+        command: "pick".into(),
+        worktree: None,
+        input: json!(""),
+    })
+    .unwrap()
+    .len()
+        + 1;
+    holds_at(
+        "request bytes",
+        request_bytes,
+        "Plugin input is too large.",
+        |n| {
+            let good = serde_json::to_vec(&json!({"version": 1, "view": {"title": "Ok"}})).unwrap();
+            provider(good, json!("x".repeat(n - empty)))
+        },
+    );
+
+    let refused = "Invalid plugin manifest: ";
+    let read = |value: Value| {
+        let index = next.fetch_add(1, Ordering::Relaxed);
+        let path = scratch.0.join(format!("manifest-limit-{index}.json"));
+        fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        kajo::plugin::read_manifest(&path).map_err(|error| error.to_string())
+    };
+    let base = || {
+        json!({"version": 1, "id": "limits", "label": "Limits", "executable": "/bin/cat",
+               "commands": [{"id": "show", "label": "Show"}]})
+    };
+    let with = |pointer: &str, value: Value| {
+        let mut manifest = base();
+        let (parent, key) = pointer.rsplit_once('/').unwrap();
+        let parent = manifest.pointer_mut(parent).unwrap();
+        parent.as_object_mut().unwrap().insert(key.into(), value);
+        read(manifest)
+    };
+    // Registration states its own messages for the plugin's ID and label.
+    holds_at(
+        "plugin id",
+        limit(&manifest, "/properties/id/maxLength"),
+        "Use a plugin ID of 1–80",
+        |n| with("/id", json!("p".repeat(n))),
+    );
+    let label = limit(&manifest, "/$defs/label/maxLength");
+    holds_at("plugin label", label, "Use a nonempty plugin name", |n| {
+        with("/label", json!("l".repeat(n)))
+    });
+    holds_at("command label", label, refused, |n| {
+        with("/commands/0/label", json!("l".repeat(n)))
+    });
+    holds_at(
+        "command id",
+        limit(&manifest, "/$defs/command/properties/id/maxLength"),
+        refused,
+        |n| with("/commands/0/id", json!("c".repeat(n))),
+    );
+    holds_at(
+        "arguments",
+        limit(&manifest, "/properties/arguments/maxItems"),
+        refused,
+        |n| {
+            let mut manifest = base();
+            manifest["arguments"] = json!(vec!["a"; n]);
+            read(manifest)
+        },
+    );
+    holds_at(
+        "argument",
+        limit(&manifest, "/properties/arguments/items/maxLength"),
+        refused,
+        |n| {
+            let mut manifest = base();
+            manifest["arguments"] = json!(["a".repeat(n)]);
+            read(manifest)
+        },
+    );
+    holds_at(
+        "commands",
+        limit(&manifest, "/properties/commands/maxItems"),
+        refused,
+        |n| {
+            let commands: Vec<Value> = (0..n)
+                .map(|index| json!({"id": format!("c{index}"), "label": "Command"}))
+                .collect();
+            with("/commands", json!(commands))
+        },
+    );
+    let timeout = "/$defs/command/properties/timeout_seconds";
+    let maximum = limit(&manifest, &format!("{timeout}/maximum"));
+    holds_at("timeout_seconds", maximum, refused, |n| {
+        with("/commands/0/timeout_seconds", json!(n))
+    });
+    let minimum = limit(&manifest, &format!("{timeout}/minimum"));
+    assert!(with("/commands/0/timeout_seconds", json!(minimum)).is_ok());
+    assert!(with("/commands/0/timeout_seconds", json!(minimum - 1))
+        .unwrap_err()
+        .starts_with(refused));
+    let default = with("/commands/0/label", json!("Show")).unwrap();
+    assert_eq!(
+        default.commands[0].timeout().as_secs() as usize,
+        limit(&manifest, &format!("{timeout}/default"))
+    );
+}
+
+/// Every field the host reads or writes is in the schema, and no other.
+#[test]
+fn plugin_schemas_name_the_same_fields_as_the_host() {
+    use kajo::plugin::{Invocation, Reply};
+    let keys = |value: &Value| -> Vec<String> {
+        let mut keys: Vec<String> = value.as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        keys
+    };
+    let properties =
+        |schema: &Value, pointer: &str| keys(&schema.pointer(pointer).unwrap()["properties"]);
+    let manifest: Manifest = serde_json::from_value(json!({
+        "version": 1, "id": "fields", "label": "Fields", "executable": "/bin/cat",
+        "arguments": ["a"], "output": "text",
+        "commands": [{"id": "show", "label": "Show", "context": "worktree", "hidden": true,
+                      "confirm": true, "timeout_seconds": 9}]
+    }))
+    .unwrap();
+    let manifest = serde_json::to_value(manifest).unwrap();
+    let schema_manifest = schema("plugin-manifest.schema.json");
+    assert_eq!(keys(&manifest), properties(&schema_manifest, ""));
+    assert_eq!(
+        keys(&manifest["commands"][0]),
+        properties(&schema_manifest, "/$defs/command")
+    );
+    let request = serde_json::to_value(Invocation {
+        version: 1,
+        command: "show".into(),
+        worktree: Some("/checkout".into()),
+        input: json!(null),
+    })
+    .unwrap();
+    assert_eq!(
+        keys(&request),
+        properties(&schema("plugin-request.schema.json"), "")
+    );
+    let reply: Reply = serde_json::from_value(json!({"version": 1, "view": {
+        "title": "Fields", "text": "t",
+        "rows": [{"group": "g", "label": "l", "detail": "d", "lanes": ["*"],
+                  "actions": [{"command": "show", "label": "Go", "input": 1}]}]}}))
+    .unwrap();
+    let reply = serde_json::to_value(reply).unwrap();
+    let schema_reply = schema("plugin-reply.schema.json");
+    let mut reply_keys = keys(&reply);
+    reply_keys.push("error".into());
+    reply_keys.sort();
+    assert_eq!(reply_keys, properties(&schema_reply, ""));
+    assert_eq!(
+        keys(&reply["view"]),
+        properties(&schema_reply, "/$defs/view")
+    );
+    assert_eq!(
+        keys(&reply["view"]["rows"][0]),
+        properties(&schema_reply, "/$defs/row")
+    );
+    assert_eq!(
+        keys(&reply["view"]["rows"][0]["actions"][0]),
+        properties(&schema_reply, "/$defs/action")
+    );
+}

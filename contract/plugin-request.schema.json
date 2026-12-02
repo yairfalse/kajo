@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Kajo plugin request, version 1",
+  "description": "What a JSON plugin reads on stdin: one request, then a newline and end of file. Kajo refuses to send a request of more than 32768 bytes, newline included (x-kajo-max-bytes). See docs/instruments.md.",
+  "x-kajo-max-bytes": 32768,
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "command", "worktree", "input"],
+  "properties": {
+    "version": {"const": 1},
+    "command": {
+      "description": "The ID of the command to run, from the plugin's manifest.",
+      "type": "string",
+      "pattern": "^[a-z0-9-]{1,80}$"
+    },
+    "worktree": {
+      "description": "For a `worktree` or `worktree_selection` command, the verified checkout's root, which is also the working directory. Otherwise null.",
+      "type": ["string", "null"],
+      "pattern": "^/"
+    },
+    "input": {
+      "description": "null from the palette; the selected text, a string, for a selection command; a row action's `input` when the operator chose that action."
+    }
+  }
+}
