@@ -6,8 +6,8 @@ Name:           kajo
 Version:        0.1.0
 Release:        1%{?dist}
 Summary:        Terminal workbench: your shell, and native instruments beside it
-# Kajo is MIT; the vendored crates are MIT, Apache-2.0 or both.
-License:        MIT AND (MIT OR Apache-2.0) AND Apache-2.0
+# Kajo is MIT; the vendored crates add the rest (cargo metadata --all-features).
+License:        MIT AND (MIT OR Apache-2.0) AND (Unlicense OR MIT) AND Apache-2.0 WITH LLVM-exception AND (Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT) AND Unicode-3.0
 URL:            https://github.com/yairfalse/kajo
 Source0:        %{url}/releases/download/v%{version}/kajo-%{version}.tar.gz
 

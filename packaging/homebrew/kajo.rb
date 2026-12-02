@@ -19,8 +19,8 @@ cask "kajo" do
   binary "kajo-workflow"
 
   caveats <<~EOS
-    Kajo is not notarized yet. Open it the first time with Control-click, then
-    Open, or clear the download flag:
+    Kajo is not notarized yet. The first time it is blocked, choose Open Anyway
+    in System Settings > Privacy & Security, or clear the download flag:
       xattr -dr com.apple.quarantine #{appdir}/Kajo.app
   EOS
 end

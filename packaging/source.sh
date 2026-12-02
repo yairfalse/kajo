@@ -6,6 +6,11 @@ set -eu
 version=$1
 output=$2
 case "$output" in /*) ;; *) echo "OUTPUT must be an absolute path" >&2; exit 2 ;; esac
+# The archive is HEAD: refuse a working tree that differs from it, and a
+# version HEAD's Cargo.toml does not give.
+git diff --quiet HEAD -- || { echo "Commit or stash your changes first: the archive is HEAD." >&2; exit 1; }
+committed=$(git show HEAD:Cargo.toml | sed -n 's/^version = "\(.*\)"/\1/p' | head -1)
+[ "$committed" = "$version" ] || { echo "HEAD's Cargo.toml gives $committed, not $version." >&2; exit 1; }
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 tree="$stage/kajo-$version"

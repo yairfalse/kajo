@@ -9,7 +9,7 @@ Each release on GitHub has:
 | `kajo-VERSION-macos-arm64.tar.gz` | macOS 14 or later on Apple silicon: `Kajo.app`, the `kajo` command line and the bundled `kajo-git` and `kajo-workflow` |
 | `kajo_VERSION-1~noble1_arm64.deb` | Ubuntu 24.04 on arm64 |
 | `kajo-VERSION-linux-aarch64.tar.gz` | Other Linux on arm64, with GTK 4 and VTE GTK 4 (0.76 or later) installed |
-| `kajo-VERSION.tar.gz` | The source, with every crate it needs, to build without a network |
+| `kajo-VERSION.tar.gz` | The source, with every crate it needs: Linux builds need no network (macOS still fetches SwiftTerm) |
 | `SHA256SUMS` | The checksum of each |
 
 **macOS, with Homebrew:**
@@ -19,9 +19,9 @@ brew install --cask yairfalse/kajo/kajo
 ```
 
 The cask installs `Kajo.app` and puts `kajo`, `kajo-git` and `kajo-workflow`
-on your `PATH`. Kajo is not notarized yet: open it the first time with
-Control-click, then **Open**, or run `xattr -dr com.apple.quarantine
-/Applications/Kajo.app`.
+on your `PATH`. Kajo is not notarized yet: the first time macOS blocks it,
+choose **Open Anyway** in System Settings > Privacy & Security, or run
+`xattr -dr com.apple.quarantine /Applications/Kajo.app`.
 
 **Ubuntu 24.04:** `sudo apt install ./kajo_VERSION-1~noble1_arm64.deb`.
 
