@@ -1,0 +1,39 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "dddf9fa3d084e7ac5a2e63ddea75418665dcc1aa",
+  "head": "13ca081c5cc3805aab21d2b301d29155d13e3789",
+  "base": "3b848a60602c1beac2eeec6d61b79a59d41ff03d",
+  "level": "blocking",
+  "findings": [
+    {
+      "level": "blocking",
+      "text": "`rust/cli.rs:284` treats a checkout-local file named `kajo.git` or another registered plugin ID as a manifest, so running a trusted plugin by ID can execute a different program selected by the checkout."
+    },
+    {
+      "level": "blocking",
+      "text": "`examples/workflow-instrument/main.rs:144` treats an explicit `\"elsewhere\": null` as an empty list, so an otherwise empty report can display “No sessions” even though that part of the roster is unknown."
+    },
+    {
+      "level": "blocking",
+      "text": "`examples/workflow-instrument/main.rs:136` appends the Toimija exit code before clipping the row detail, so a long coverage reason can erase exit code 4 from the view."
+    },
+    {
+      "level": "look",
+      "text": "`examples/workflow-instrument/main.rs:71` measures the worktree heading before JSON escaping, so a long path containing quotes or backslashes can push a near-limit reply over 1 MiB and cause Kajo to reject the whole view."
+    },
+    {
+      "level": "look",
+      "text": "`contract/README.md:18` promises coverage of every schema limit, but the boundary tests omit minimum lengths and item counts and never validate the fixtures against the schemas themselves."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [
+    "claude"
+  ],
+  "independent": "yes",
+  "at": 1796212141,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v2",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0
+}
