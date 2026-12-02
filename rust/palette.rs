@@ -38,6 +38,19 @@ impl Entry {
         }
     }
 
+    /// A registry command by ID; its title, detail and shortcut come from
+    /// the registry through `describe`.
+    pub fn command(id: &str, action: impl Fn() + 'static) -> Self {
+        Self {
+            title: String::new(),
+            detail: String::new(),
+            id: id.into(),
+            shortcut: None,
+            bindable: true,
+            action: Rc::new(action),
+        }
+    }
+
     pub fn plugin(mut self, provider: &str, command: &str) -> Self {
         self.id = format!("{provider}.{command}");
         self

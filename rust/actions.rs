@@ -28,6 +28,12 @@ pub(crate) fn command_registry(
     Registry::new(Platform::Linux, &ids, manifests, bindings)
 }
 
+/// The registry IDs of the Git Graph commands `wire_plugins` adds.
+pub(crate) const GIT_GRAPH: [&str; 2] = [
+    "builtin.git-graph",
+    "builtin.git-graph-for-another-repository",
+];
+
 pub(crate) fn wire_plugins(
     window: &gtk::ApplicationWindow,
     controls: &[gtk::Button; 3],
@@ -35,44 +41,36 @@ pub(crate) fn wire_plugins(
     mut builtins: Vec<palette::Entry>,
 ) {
     let (deck, status, palette) = (&host.deck, &host.status, &host.palette);
-    builtins.push(palette::Entry::new(
-        "Git Graph",
-        "History of this shell’s repository, or pick one you work in",
-        {
-            let graph = controls[2].downgrade();
-            move || {
-                if let Some(graph) = graph.upgrade() {
-                    graph.emit_clicked();
-                }
+    builtins.push(palette::Entry::command(GIT_GRAPH[0], {
+        let graph = controls[2].downgrade();
+        move || {
+            if let Some(graph) = graph.upgrade() {
+                graph.emit_clicked();
             }
-        },
-    ));
-    builtins.push(palette::Entry::new(
-        "Git Graph for Another Repository",
-        "Choose from repositories in your shells, workspaces and Workshop",
-        {
-            let host = host.clone();
-            move || {
-                let Some(window) = host.window.upgrade() else {
-                    return;
-                };
-                let Some((provider, command)) = host.history.borrow().clone() else {
-                    host.status
-                        .set_text("Git Graph requires the bundled Git plugin.");
-                    return;
-                };
-                let opener = host.clone();
-                choose_repository(
-                    &host.palette,
-                    window.upcast_ref(),
-                    &host,
-                    Rc::new(move |root| {
-                        open_plugin_at(&opener, provider.clone(), command.clone(), Some(root))
-                    }),
-                );
-            }
-        },
-    ));
+        }
+    }));
+    builtins.push(palette::Entry::command(GIT_GRAPH[1], {
+        let host = host.clone();
+        move || {
+            let Some(window) = host.window.upgrade() else {
+                return;
+            };
+            let Some((provider, command)) = host.history.borrow().clone() else {
+                host.status
+                    .set_text("Git Graph requires the bundled Git plugin.");
+                return;
+            };
+            let opener = host.clone();
+            choose_repository(
+                &host.palette,
+                window.upcast_ref(),
+                &host,
+                Rc::new(move |root| {
+                    open_plugin_at(&opener, provider.clone(), command.clone(), Some(root))
+                }),
+            );
+        }
+    }));
     let Some(app) = window.application() else {
         return;
     };

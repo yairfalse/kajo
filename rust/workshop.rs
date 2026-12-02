@@ -1077,199 +1077,167 @@ impl Workbench {
     }
 
     /// The built-in commands this desktop implements, for the palette and
-    /// the registry; plugins join them in `wire_plugins`.
+    /// the registry; plugins and Git Graph join them in `wire_plugins`.
     fn commands(&self) -> Vec<palette::Entry> {
-        let run = |title: &str, detail: &str, action: fn(&Workbench)| {
-            let bench = self.clone();
-            palette::Entry::new(title, detail, move || action(&bench))
-        };
-        let with = |title: &str, detail: &str, action: Rc<dyn Fn(&Workbench)>| {
-            let bench = self.clone();
-            palette::Entry::new(title, detail, move || action(&bench))
-        };
-        let mut entries = vec![run(
-            "New Shell",
-            "Start another shell in the current local directory when available",
-            Workbench::new_shell,
-        )];
+        let mut entries: Vec<palette::Entry> = command_table()
+            .into_iter()
+            .map(|(id, action)| {
+                let bench = self.clone();
+                palette::Entry::command(id, move || action(&bench))
+            })
+            .collect();
         entries.extend(self.navigation.commands());
-        entries.extend([
-            run(
-                "Open Selected Worktree",
-                "Use the registered worktree selected in Workshop",
-                Workbench::open_selected_worktree,
-            ),
-            run(
-                "Start Agent",
-                "Codex or Claude Code via Toimija",
-                Workbench::start_agent,
-            ),
-            run(
-                "Next Attention",
-                "Jump to a marked terminal",
-                Workbench::next_attention,
-            ),
-            run(
-                "Review Changes",
-                "Staged and unstaged Git diff",
-                Workbench::review_changes,
-            ),
-            run(
-                "Open File",
-                "Preview a local UTF-8 file",
-                Workbench::open_file,
-            ),
-            run(
-                "Inspect Commit",
-                "Resolve the selected Git commit",
-                Workbench::inspect_commit,
-            ),
-        ]);
-        entries.extend([
-            run(
-                "Return",
-                "Review attention, changes, tool publications and notes for this workspace",
-                Workbench::open_return,
-            ),
-            run(
-                "Terminal Settings",
-                "Configure the font, theme, scrollback and shell",
-                Workbench::terminal_settings,
-            ),
-            run(
-                "Workshop",
-                "Projects and registered worktrees",
-                Workbench::toggle_workshop,
-            ),
-            run(
-                "Back to Terminal",
-                "Dismiss the inspector",
-                Workbench::dismiss,
-            ),
-            run(
-                "Agent Sessions",
-                "Toimija · Who’s working, why, and where",
-                Workbench::agent_sessions,
-            ),
-        ]);
-        for (title, forward) in [("Next Tab", true), ("Previous Tab", false)] {
-            entries.push(with(
-                title,
-                "Switch live terminal tabs",
-                Rc::new(move |bench| bench.deck.cycle(forward)),
-            ));
-        }
-        entries.push(run(
-            "Rename Tab",
-            "Name the active tab; leave it blank to use the shell title",
-            Workbench::rename_tab,
-        ));
-        for (title, direction) in [
-            ("Find in Terminal", None),
-            ("Next Match", Some(true)),
-            ("Previous Match", Some(false)),
-        ] {
-            entries.push(with(
-                title,
-                "Search the active tab’s scrollback",
-                Rc::new(move |bench| bench.find(direction)),
-            ));
-        }
-        for (title, step) in [
-            ("Increase Text Size", Some(1)),
-            ("Decrease Text Size", Some(-1)),
-            ("Reset Text Size", None),
-        ] {
-            entries.push(with(
-                title,
-                "Change text size in the active terminal",
-                Rc::new(move |bench| bench.deck.zoom(step)),
-            ));
-        }
-        for (title, detail, worktree) in [
-            (
-                "Open Directory Shell",
-                "Choose any local folder as the starting workspace",
-                false,
-            ),
-            ("Open Worktree Shell", "Choose a Git worktree", true),
-        ] {
-            entries.push(with(
-                title,
-                detail,
-                Rc::new(move |bench| bench.open_folder_shell(worktree)),
-            ));
-        }
-        entries.push(run(
-            "Open File Reference",
-            "Resolve selected path:line in this tab",
-            Workbench::open_file_reference,
-        ));
-        for (title, detail, tool) in [
-            (
-                "Ohjaa · Briefing",
-                "Accepted knowledge for a worktree",
-                ToolView::Ohjaa,
-            ),
-            (
-                "Vessa · Token Usage",
-                "Local recorded usage by UTC day",
-                ToolView::Vessa,
-            ),
-            (
-                "Sykli · Proof Status",
-                "Read local proof and review status",
-                ToolView::Sykli,
-            ),
-        ] {
-            entries.push(with(
-                title,
-                detail,
-                Rc::new(move |bench| bench.run_tool(tool)),
-            ));
-        }
-        for (title, detail, stacked) in [
-            (
-                "Split Terminal",
-                "Open a second shell alongside the active pane",
-                false,
-            ),
-            (
-                "Split Terminal Below",
-                "Open a second shell below the active pane",
-                true,
-            ),
-        ] {
-            entries.push(with(
-                title,
-                detail,
-                Rc::new(move |bench| bench.split(stacked)),
-            ));
-        }
-        for (title, offset) in [("Move Tab Left", -1), ("Move Tab Right", 1)] {
-            entries.push(with(
-                title,
-                "Move the active tab without restarting its shells",
-                Rc::new(move |bench| bench.deck.move_tab(offset)),
-            ));
-        }
-        for (title, run) in [
-            ("Focus Other Pane", Deck::focus_other as fn(&Deck)),
-            ("Close Pane", Deck::close_active as fn(&Deck)),
-        ] {
-            entries.push(with(
-                title,
-                "In the active tab",
-                Rc::new(move |bench| run(&bench.deck)),
-            ));
-        }
-        for (title, amount) in [("Widen Pane", 48), ("Narrow Pane", -48)] {
-            entries.push(with(
-                title,
-                "Move the terminal divider",
-                Rc::new(move |bench| bench.deck.resize_pane(amount)),
-            ));
-        }
         entries
+    }
+}
+
+/// What a built-in command does on Linux.
+type Run = Rc<dyn Fn(&Workbench)>;
+
+/// Each built-in command this desktop runs, by registry ID. Titles,
+/// details and keys come from the registry; the Workspaces and Git Graph
+/// commands are added by their own modules.
+fn command_table() -> Vec<(&'static str, Run)> {
+    fn method(action: fn(&Workbench)) -> Run {
+        Rc::new(action)
+    }
+    vec![
+        ("builtin.new-shell", method(Workbench::new_shell)),
+        (
+            "builtin.close-pane",
+            Rc::new(|bench: &Workbench| bench.deck.close_active()),
+        ),
+        ("builtin.rename-tab", method(Workbench::rename_tab)),
+        (
+            "builtin.move-tab-left",
+            Rc::new(|bench: &Workbench| bench.deck.move_tab(-1)),
+        ),
+        (
+            "builtin.move-tab-right",
+            Rc::new(|bench: &Workbench| bench.deck.move_tab(1)),
+        ),
+        (
+            "builtin.next-tab",
+            Rc::new(|bench: &Workbench| bench.deck.cycle(true)),
+        ),
+        (
+            "builtin.previous-tab",
+            Rc::new(|bench: &Workbench| bench.deck.cycle(false)),
+        ),
+        (
+            "builtin.split-terminal",
+            Rc::new(|bench: &Workbench| bench.split(false)),
+        ),
+        (
+            "builtin.split-terminal-below",
+            Rc::new(|bench: &Workbench| bench.split(true)),
+        ),
+        (
+            "builtin.focus-other-pane",
+            Rc::new(|bench: &Workbench| bench.deck.focus_other()),
+        ),
+        (
+            "builtin.widen-pane",
+            Rc::new(|bench: &Workbench| bench.deck.resize_pane(48)),
+        ),
+        (
+            "builtin.narrow-pane",
+            Rc::new(|bench: &Workbench| bench.deck.resize_pane(-48)),
+        ),
+        ("builtin.back-to-terminal", method(Workbench::dismiss)),
+        ("builtin.return", method(Workbench::open_return)),
+        (
+            "builtin.terminal-settings",
+            method(Workbench::terminal_settings),
+        ),
+        (
+            "builtin.find-in-terminal",
+            Rc::new(|bench: &Workbench| bench.find(None)),
+        ),
+        (
+            "builtin.next-match",
+            Rc::new(|bench: &Workbench| bench.find(Some(true))),
+        ),
+        (
+            "builtin.previous-match",
+            Rc::new(|bench: &Workbench| bench.find(Some(false))),
+        ),
+        (
+            "builtin.increase-text-size",
+            Rc::new(|bench: &Workbench| bench.deck.zoom(Some(1))),
+        ),
+        (
+            "builtin.decrease-text-size",
+            Rc::new(|bench: &Workbench| bench.deck.zoom(Some(-1))),
+        ),
+        (
+            "builtin.reset-text-size",
+            Rc::new(|bench: &Workbench| bench.deck.zoom(None)),
+        ),
+        (
+            "builtin.open-worktree-shell",
+            Rc::new(|bench: &Workbench| bench.open_folder_shell(true)),
+        ),
+        (
+            "builtin.open-selected-worktree",
+            method(Workbench::open_selected_worktree),
+        ),
+        (
+            "builtin.open-directory-shell",
+            Rc::new(|bench: &Workbench| bench.open_folder_shell(false)),
+        ),
+        ("builtin.start-agent", method(Workbench::start_agent)),
+        ("builtin.next-attention", method(Workbench::next_attention)),
+        ("builtin.review-changes", method(Workbench::review_changes)),
+        ("builtin.open-file", method(Workbench::open_file)),
+        (
+            "builtin.open-file-reference",
+            method(Workbench::open_file_reference),
+        ),
+        ("builtin.inspect-commit", method(Workbench::inspect_commit)),
+        ("builtin.workshop", method(Workbench::toggle_workshop)),
+        ("builtin.agent-sessions", method(Workbench::agent_sessions)),
+        (
+            "builtin.ohjaa-briefing",
+            Rc::new(|bench: &Workbench| bench.run_tool(ToolView::Ohjaa)),
+        ),
+        (
+            "builtin.vessa-token-usage",
+            Rc::new(|bench: &Workbench| bench.run_tool(ToolView::Vessa)),
+        ),
+        (
+            "builtin.sykli-proof-status",
+            Rc::new(|bench: &Workbench| bench.run_tool(ToolView::Sykli)),
+        ),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::command_table;
+    use crate::actions::GIT_GRAPH;
+    use crate::workspace_navigation::Navigator;
+    use kajo::commands::BUILTINS;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn linux_runs_every_registry_command_once_by_its_id() {
+        let ids: Vec<&str> = command_table()
+            .iter()
+            .map(|(id, _)| *id)
+            .chain(Navigator::COMMANDS)
+            .chain(GIT_GRAPH)
+            .collect();
+        let unique: BTreeSet<&str> = ids.iter().copied().collect();
+        assert_eq!(
+            unique.len(),
+            ids.len(),
+            "a command ID appears twice: {ids:?}"
+        );
+        let registry: BTreeSet<&str> = BUILTINS.iter().map(|builtin| builtin.id).collect();
+        assert_eq!(
+            unique, registry,
+            "Linux and the registry disagree on the commands"
+        );
     }
 }
