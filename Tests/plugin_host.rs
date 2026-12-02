@@ -831,3 +831,25 @@ fn the_workflow_example_keeps_coverage_and_warnings_when_the_session_list_is_mis
         ]
     );
 }
+
+#[test]
+fn the_workflow_example_says_branch_proof_is_unknown_without_a_branch_list() {
+    let workflow = Workflow::new();
+    for branches in [None, Some(json!("main")), Some(json!({}))] {
+        let mut report = branch_report(&["main"]);
+        report["warnings"] = json!(["proof store unreadable"]);
+        match &branches {
+            None => drop(report.as_object_mut().unwrap().remove("branches")),
+            Some(value) => report["branches"] = value.clone(),
+        }
+        workflow.says("sykli", &report.to_string(), 0);
+        assert_eq!(
+            workflow.rows_of(PROOF),
+            [
+                row(PROOF, "Warning", "proof store unreadable"),
+                row(PROOF, "Unknown", "sykli's report has no list of branches"),
+            ],
+            "{branches:?}"
+        );
+    }
+}

@@ -158,7 +158,14 @@ fn proof(sykli: &str, rows: &mut Vec<Value>) {
         }
         Err(why) => return rows.push(row(GROUP, "Unknown", &why)),
     };
-    for branch in report["branches"].as_array().into_iter().flatten() {
+    for warning in report["warnings"].as_array().into_iter().flatten() {
+        rows.push(row(GROUP, "Warning", &text(warning)));
+    }
+    let Some(branches) = report["branches"].as_array() else {
+        let why = "sykli's report has no list of branches";
+        return rows.push(row(GROUP, "Unknown", why));
+    };
+    for branch in branches {
         let current = if branch["current"] == true {
             " (checked out)"
         } else {
@@ -176,9 +183,6 @@ fn proof(sykli: &str, rows: &mut Vec<Value>) {
             &format!("{}{current}", text(&branch["branch"])),
             &detail,
         ));
-    }
-    for warning in report["warnings"].as_array().into_iter().flatten() {
-        rows.push(row(GROUP, "Warning", &text(warning)));
     }
 }
 
