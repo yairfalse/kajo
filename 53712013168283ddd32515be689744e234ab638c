@@ -1,13 +1,17 @@
 {
   "schema": "sykli-review.v1",
   "tree": "53712013168283ddd32515be689744e234ab638c",
-  "head": "74e6f84da2471c4ef3c633236a6ecbfb110b0ca1",
-  "base": "01234a0069f5d9b3229baff873e750810164daa3",
+  "head": "eb394b54dbe47769a1fbec68c9f22c82b298d00d",
+  "base": "f142881a727d3f72c644e578d3e80b1012c6a797",
   "level": "look",
   "findings": [
     {
       "level": "look",
-      "text": "README.md:96 and docs/install.md:33 — Substituting a custom `--appdir` literally into the double-quoted command can expand dollar signs or execute backtick substitutions, so users with those paths should use the shell-escaped command printed by the cask."
+      "text": "README.md:93 — The suggested `--appdir` substitution still lets the shell expand dollar signs and execute backtick commands inside the double-quoted path."
+    },
+    {
+      "level": "look",
+      "text": "docs/install.md:30 — The install guide repeats the substitution with double quotes, so a custom path containing dollar signs or backticks may target the wrong directory or execute a command."
     }
   ],
   "reviewer": "codex",
@@ -15,7 +19,7 @@
     "claude"
   ],
   "independent": "yes",
-  "at": 1796254738,
+  "at": 1796254810,
   "overruled": null,
   "prompt": "sykli-review-prompt.v2",
   "addressed_reviewer": false,
