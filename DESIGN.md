@@ -62,8 +62,12 @@ ANSI colours and secondary labels, and 3:1 for the cursor and focus marks.
 The frame is derived from the terminal colours, so custom colours carry the
 window with them. **Neutral Dark** keeps the same roles without the warmth.
 
-- The terminal dominates. Chrome is one 36 pt bar, a hairline, and a status
-  line only when there is something to say. No pills, cards or gradients.
+- The terminal dominates. Chrome is one 36 pt bar, a hairline, and one
+  line under the terminals that is always there: it shows a status message,
+  the keyboard hints or nothing, and keeps its height, so a message never
+  resizes a terminal (a resize clears its selection and redraws full-screen
+  programs). A message keeps to one line; its whole text is in the tooltip.
+  No pills, cards or gradients.
 - The palette and Workspaces float over the terminal and appear in the next
   frame. There is no slide-in animation, and Esc always returns focus to the
   pane that had it.
