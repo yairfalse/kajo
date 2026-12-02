@@ -1286,3 +1286,37 @@ fn the_workflow_plugin_keeps_what_a_tool_said_beside_a_usable_report() {
         )
     );
 }
+
+#[test]
+fn the_workflow_plugin_reads_at_most_8_mib_of_a_tools_report() {
+    let workflow = Workflow::new();
+    // Valid JSON with a long warning, just over the limit.
+    let long = json!({"sessions": [], "coverage": {"status": "available"},
+                      "warnings": [{"message": "w".repeat(8 * 1024 * 1024)}]});
+    workflow.says("toimija", &long.to_string(), 0);
+    workflow.says_on_stderr("toimija", "toimija: listing every marker\n");
+    assert_eq!(
+        workflow.rows_of(SESSIONS),
+        [row(
+            SESSIONS,
+            "Unknown",
+            "toimija's report is over 8 MiB: toimija: listing every marker"
+        )]
+    );
+}
+
+#[test]
+fn a_text_report_of_undecodable_bytes_still_fits_kajos_reply() {
+    let workflow = Workflow::new();
+    // Each byte that is not UTF-8 becomes U+FFFD, three bytes, in the reply.
+    let bytes = vec![0xFF; 300 * 1024];
+    fs::write(workflow.scratch.0.join("vessa.out"), &bytes).unwrap();
+    fs::write(workflow.scratch.0.join("vessa.err"), &bytes).unwrap();
+    fs::write(workflow.scratch.0.join("vessa.code"), "4").unwrap();
+    let output = workflow.kajo(&["plugin", "run", "kajo.workflow", "usage"]);
+    let reply = stdout_json(&output);
+    let text = reply["view"]["text"].as_str().unwrap();
+    assert!(text.contains("[Messages truncated]"), "{}", &text[..200]);
+    assert!(text.contains("[Earlier output cut: showing the last 128 KiB"));
+    assert!(text.contains('\u{FFFD}'));
+}

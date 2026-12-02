@@ -9,7 +9,7 @@
 
 use crate::{
     plugin::{self, Context, Invocation, Manifest, OutputFormat, PluginCommand, Row, View},
-    workbench::ToolView,
+    workbench::{capture, Keep, ToolView},
     Error, Result,
 };
 use serde_json::Value;
@@ -17,10 +17,13 @@ use std::{
     env, fs,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
-    process::Command,
+    time::{Duration, Instant},
 };
 
 pub const ID: &str = "kajo.workflow";
+/// The most of a tool's JSON report the plugin reads: far more than a view
+/// can show, and a bound on what a noisy tool can make it hold.
+const REPORT_LIMIT: usize = 8 * 1024 * 1024;
 /// The executable, installed beside Kajo's own.
 pub const EXECUTABLE: &str = "kajo-workflow";
 
@@ -177,9 +180,11 @@ pub fn invoke(request: Invocation, tools: &Tools) -> Result<View> {
         .worktree
         .ok_or_else(|| Error::new("Run this from a tab in a Git worktree."))?;
     let worktree = Path::new(&worktree);
+    // Stop the tool in time to say so before Kajo stops the plugin.
+    let deadline = Instant::now() + tool.command().timeout() - Duration::from_secs(2);
     let part = match tool {
-        Tool::Toimija => sessions(executable, worktree),
-        Tool::Sykli => proof(executable, worktree),
+        Tool::Toimija => sessions(executable, worktree, deadline),
+        Tool::Sykli => proof(executable, worktree, deadline),
         _ => return Ok(text_view(ToolView::Ohjaa.read(executable, worktree)?)),
     };
     let text = format!("Worktree: {}", worktree.display());
@@ -285,20 +290,32 @@ struct Report {
     stderr: String,
 }
 
-/// Run a tool in `directory` and read its JSON.
+/// Run a tool in `directory` and read its JSON, at most `REPORT_LIMIT` bytes.
 fn tool_json(
     tool: &str,
     executable: &Path,
     args: &[&str],
     directory: &Path,
+    deadline: Instant,
 ) -> std::result::Result<Report, String> {
-    let output = Command::new(executable)
-        .args(args)
-        .current_dir(directory)
-        .output()
-        .map_err(|error| format!("Could not run {tool}: {error}"))?;
-    let code = output.status.code();
+    let output = capture(
+        executable,
+        args,
+        directory,
+        deadline,
+        Keep::First,
+        REPORT_LIMIT,
+    )
+    .map_err(|error| format!("Could not run {tool}: {error}"))?;
+    let code = output.code;
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    if output.truncated {
+        let limit = REPORT_LIMIT / (1024 * 1024);
+        return Err(format!(
+            "{tool}'s report is over {limit} MiB{}",
+            said(&stderr)
+        ));
+    }
     let json = serde_json::from_slice(&output.stdout).map_err(|_| {
         format!(
             "{tool} printed no JSON (exit {}){}",
@@ -326,10 +343,16 @@ fn said(stderr: &str) -> String {
     format!(": {kept}")
 }
 
-fn sessions(toimija: &Path, worktree: &Path) -> Part {
+fn sessions(toimija: &Path, worktree: &Path, deadline: Instant) -> Part {
     const GROUP: &str = "Sessions · toimija";
     let mut part = Part::default();
-    let (code, report) = match tool_json("toimija", toimija, &["sessions", "--json"], worktree) {
+    let (code, report) = match tool_json(
+        "toimija",
+        toimija,
+        &["sessions", "--json"],
+        worktree,
+        deadline,
+    ) {
         Ok(
             report @ Report {
                 code: Some(0 | 4), ..
@@ -412,10 +435,10 @@ fn sessions(toimija: &Path, worktree: &Path) -> Part {
     part
 }
 
-fn proof(sykli: &Path, worktree: &Path) -> Part {
+fn proof(sykli: &Path, worktree: &Path, deadline: Instant) -> Part {
     const GROUP: &str = "Proof · sykli";
     let mut part = Part::default();
-    let report = match tool_json("sykli", sykli, &["status", "--json"], worktree) {
+    let report = match tool_json("sykli", sykli, &["status", "--json"], worktree, deadline) {
         Ok(report)
             if report.code == Some(0) && report.json["schema"] == "sykli-branch-status.v1" =>
         {

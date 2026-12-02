@@ -11,7 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const PREVIEW_LIMIT: usize = 128 * 1024;
+pub(crate) const PREVIEW_LIMIT: usize = 128 * 1024;
 /// Lines of Toimija's stderr shown beside its session report.
 const STDERR_LINES: usize = 20;
 
@@ -55,6 +55,7 @@ impl ToolView {
             &directory,
             Instant::now() + Duration::from_secs(timeout),
             keep,
+            PREVIEW_LIMIT,
         )?;
         let code = exit_label(output.code);
         let heading = if output.code == Some(4) {
@@ -113,50 +114,52 @@ fn plain_output(bytes: &[u8]) -> String {
 
 /// Which end of a long output to keep.
 #[derive(Clone, Copy)]
-enum Keep {
+pub(crate) enum Keep {
     First,
     /// The last `PREVIEW_LIMIT` bytes, from the first whole line in them.
     Last,
 }
 
-struct ToolOutput {
-    stdout: Vec<u8>,
-    truncated: bool,
+pub(crate) struct ToolOutput {
+    pub(crate) stdout: Vec<u8>,
+    pub(crate) truncated: bool,
     /// The kept stdout starts inside its last line, which alone was too long.
     line_cut: bool,
-    stderr: Vec<u8>,
+    pub(crate) stderr: Vec<u8>,
     stderr_truncated: bool,
-    code: Option<i32>,
+    pub(crate) code: Option<i32>,
 }
 
-/// One output stream, kept within `PREVIEW_LIMIT`.
+/// One output stream, kept within `limit` bytes.
 struct Stream {
     bytes: Vec<u8>,
     truncated: bool,
     keep: Keep,
+    limit: usize,
 }
 
 impl Stream {
-    fn new(keep: Keep) -> Self {
+    fn new(keep: Keep, limit: usize) -> Self {
         Self {
             bytes: Vec::new(),
             truncated: false,
             keep,
+            limit,
         }
     }
 
     fn take(&mut self, chunk: &[u8]) {
         match self.keep {
             Keep::First => {
-                let kept = chunk.len().min(PREVIEW_LIMIT - self.bytes.len());
+                let kept = chunk.len().min(self.limit - self.bytes.len());
                 self.bytes.extend_from_slice(&chunk[..kept]);
                 self.truncated |= kept < chunk.len();
             }
             Keep::Last => {
                 self.bytes.extend_from_slice(chunk);
                 // Drop the oldest bytes in batches, not on every read.
-                if self.bytes.len() > 2 * PREVIEW_LIMIT {
-                    self.bytes.drain(..self.bytes.len() - PREVIEW_LIMIT);
+                if self.bytes.len() > 2 * self.limit {
+                    self.bytes.drain(..self.bytes.len() - self.limit);
                     self.truncated = true;
                 }
             }
@@ -168,8 +171,8 @@ impl Stream {
     fn finish(mut self) -> (Vec<u8>, bool, bool) {
         let mut line_cut = false;
         if matches!(self.keep, Keep::Last) {
-            if self.bytes.len() > PREVIEW_LIMIT {
-                self.bytes.drain(..self.bytes.len() - PREVIEW_LIMIT);
+            if self.bytes.len() > self.limit {
+                self.bytes.drain(..self.bytes.len() - self.limit);
                 self.truncated = true;
             }
             if self.truncated {
@@ -192,13 +195,15 @@ impl Stream {
     }
 }
 
-/// Run a tool, keeping its stdout as `keep` says and the start of its stderr.
-fn capture(
+/// Run a tool, keeping at most `limit` bytes of its stdout as `keep` says
+/// and the first `PREVIEW_LIMIT` bytes of its stderr.
+pub(crate) fn capture(
     executable: &Path,
     args: &[&str],
     directory: &Path,
     deadline: Instant,
     keep: Keep,
+    limit: usize,
 ) -> Result<ToolOutput> {
     let (out_read, out_write) = io::pipe()?;
     let (err_read, err_write) = io::pipe()?;
@@ -216,7 +221,10 @@ fn capture(
     drop(command);
     let result = (|| {
         let mut readers = [Some(out_read), Some(err_read)];
-        let mut streams = [Stream::new(keep), Stream::new(Keep::First)];
+        let mut streams = [
+            Stream::new(keep, limit),
+            Stream::new(Keep::First, PREVIEW_LIMIT),
+        ];
         let mut chunk = [0; 8192];
         while readers.iter().any(Option::is_some) {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -384,6 +392,7 @@ pub fn work_sessions(executable: &Path, worktrees: &[String]) -> Result<WorkSess
                 Path::new(&directory),
                 deadline,
                 Keep::First,
+                PREVIEW_LIMIT,
             )?;
             if output.truncated {
                 return Err(Error::new(
