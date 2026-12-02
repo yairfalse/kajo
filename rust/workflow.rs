@@ -119,12 +119,19 @@ fn text_view(tool: Tool, (view, code): (crate::ViewData, Option<i32>)) -> View {
     View {
         title: view.title,
         text: view.text,
-        partial: (code == Some(4)).then(|| {
-            format!(
+        partial: match code {
+            Some(0) => None,
+            Some(4) => Some(format!(
                 "{} could see only part of what it reports (exit 4); its messages come first.",
                 tool.name()
-            )
-        }),
+            )),
+            // A failure, or a signal: whatever it printed is all there is.
+            code => Some(format!(
+                "{} exited with {}; its messages come first.",
+                tool.name(),
+                exit(code)
+            )),
+        },
         ..View::default()
     }
 }
@@ -466,11 +473,21 @@ fn text(value: &Value) -> String {
 fn row(group: &str, label: &str, detail: &str) -> Row {
     Row {
         group: clip(group, plugin::GROUP_BYTES),
-        label: clip(label, plugin::ROW_LABEL_BYTES),
-        detail: clip(detail, plugin::DETAIL_BYTES),
+        label: marked(label, plugin::ROW_LABEL_BYTES, "[cut at 4 KiB]"),
+        detail: marked(detail, plugin::DETAIL_BYTES, "[cut at 8 KiB]"),
         lanes: Vec::new(),
         actions: Vec::new(),
     }
+}
+
+/// `text` within `bytes`, ending with `" … " + note` when Kajo cut it.
+fn marked(text: &str, bytes: usize, note: &str) -> String {
+    let kept = clip(text, bytes);
+    if kept.len() == text.len() {
+        return kept;
+    }
+    let suffix = format!(" … {note}");
+    format!("{}{suffix}", clip(text, bytes - suffix.len()))
 }
 
 /// At most `bytes` of `text`, whole characters, with control characters as

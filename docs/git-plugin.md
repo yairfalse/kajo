@@ -158,8 +158,8 @@ installed elsewhere:
 }
 ```
 
-Registering it copies it, unchanged, to `plugins/example.review.json` in
-Kajo's data directory.
+Registering it saves it as `plugins/example.review.json` in Kajo's data
+directory, within the same 64 KiB limit Kajo reads it back with.
 
 Context is `none` (default), `worktree`, `selection`, or `worktree_selection`.
 For a selection command `input` is the selected text. Otherwise the first call

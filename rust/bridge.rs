@@ -810,12 +810,8 @@ pub(crate) fn dispatch(call: Call) -> Result<Value> {
         Call::PluginRegister { path, revision } => {
             // Register the manifest the person reviewed, not a newer file.
             let manifest = crate::plugin::read_manifest(Path::new(&path))?;
-            if manifest.review_stamp() != revision {
-                return Err(Error::new(
-                    "The manifest changed after you reviewed it. Import it again.",
-                ));
-            }
-            crate::plugin::register(&crate::Locations::resolve()?.data, manifest)?;
+            let data = crate::Locations::resolve()?.data;
+            crate::plugin::register_reviewed(&data, manifest, &revision)?;
             json!(true)
         }
         Call::PluginAdd {

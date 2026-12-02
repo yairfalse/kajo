@@ -378,7 +378,9 @@ fn offer(
             .iter()
             .filter(|tool| !installed(tool))
             .collect();
-        if absent.is_empty() {
+        // A hidden command is only a row action's target: keep it, so a view
+        // offering it stays valid; running it says which tool is missing.
+        if absent.is_empty() || command.hidden {
             commands.push(command.clone());
         }
         for tool in absent {
@@ -544,11 +546,13 @@ fn load_switches(directory: &Path) -> Result<Switches> {
 
 /// Switch a plugin, bundled or yours, on or off.
 pub fn set_enabled(directory: &Path, id: &str, enabled: bool) -> Result<()> {
+    // Under the lock removal takes, so a plugin cannot go between the check
+    // and the write.
+    let _lock = lock_config(directory)?;
     let known = is_bundled(id)
         || registered_plugins(directory)?
             .iter()
             .any(|plugin| plugin.id == id);
-    let _lock = lock_config(directory)?;
     let mut switches = load_switches(directory)?;
     let off = switches.disabled.iter().any(|disabled| disabled == id);
     // An ID still listed as off can be switched on, even once it is gone.
@@ -689,6 +693,17 @@ pub fn register(directory: &Path, manifest: Manifest) -> Result<()> {
     crate::core::save_json(&path, &manifest)
 }
 
+/// Register `manifest` only if it, and the program Kajo finds for it, are
+/// what the person reviewed under `stamp` (`Manifest::review_stamp`).
+pub fn register_reviewed(directory: &Path, manifest: Manifest, stamp: &str) -> Result<()> {
+    if manifest.review_stamp() != stamp {
+        return Err(Error::new(
+            "The manifest or its program changed after you reviewed it. Import it again.",
+        ));
+    }
+    register(directory, manifest)
+}
+
 /// Delete your plugin's manifest, `<id>.json`, even one Kajo cannot use.
 /// A bundled plugin can only be switched off.
 pub fn remove_plugin(directory: &Path, id: &str) -> Result<()> {
@@ -711,6 +726,14 @@ pub fn remove_plugin(directory: &Path, id: &str) -> Result<()> {
         Err(error) if error.kind() == io::ErrorKind::NotFound && is_bundled(id) => Err(Error::new(
             format!("{id} comes with Kajo. Switch it off with kajo plugin disable {id}."),
         )),
+        // Already deleted, but its switch was not saved: finish the removal.
+        Err(error)
+            if error.kind() == io::ErrorKind::NotFound
+                && switches.disabled.iter().any(|disabled| disabled == id) =>
+        {
+            switches.disabled.retain(|disabled| disabled != id);
+            crate::core::save_json(&directory.join("disabled-plugins.json"), &switches)
+        }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             Err(Error::new("No user plugin has that ID."))
         }

@@ -760,6 +760,31 @@ fn workbench_tool_preserves_nonzero_exit_and_explicit_worktree() {
 }
 
 #[test]
+fn a_reviewed_registration_must_match_its_review() {
+    use crate::plugin::{register_reviewed, text_manifest, Context};
+    let fixture = Fixture::new();
+    let reviewed = text_manifest(
+        "example.echo",
+        "Echo",
+        "/bin/echo".into(),
+        vec!["reviewed".into()],
+        Context::None,
+        false,
+    );
+    let stamp = reviewed.review_stamp();
+    let mut changed = reviewed.clone();
+    changed.arguments = vec!["changed".into()];
+    let refused = register_reviewed(&fixture.0, changed, &stamp).unwrap_err();
+    assert_eq!(
+        refused.to_string(),
+        "The manifest or its program changed after you reviewed it. Import it again."
+    );
+    assert!(!fixture.0.join("plugins").exists());
+    register_reviewed(&fixture.0, reviewed, &stamp).unwrap();
+    assert!(fixture.0.join("plugins/example.echo.json").is_file());
+}
+
+#[test]
 fn kajo_shows_at_most_three_pinned_commands_bundled_first() {
     use crate::plugin::{load, PINNED_LIMIT};
     use std::os::unix::fs::PermissionsExt;

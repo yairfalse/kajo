@@ -219,7 +219,13 @@ async fn import(parent: &gtk::ApplicationWindow) -> Result<Option<String>> {
         return Ok(None);
     };
     let path = path.ok_or_else(|| Error::new("Choose a local JSON manifest."))?;
-    let manifest = background(move || plugin::read_manifest(&path)).await?;
+    // Stamp what is reviewed, so registering refuses a changed program.
+    let (manifest, stamp) = background(move || {
+        let manifest = plugin::read_manifest(&path)?;
+        let stamp = manifest.review_stamp();
+        Ok((manifest, stamp))
+    })
+    .await?;
     let dialog = dialog(parent, "Review Plugin Manifest", "Register Plugin");
     let summary = caption(&manifest.registration_summary());
     summary.set_selectable(true);
@@ -232,7 +238,13 @@ async fn import(parent: &gtk::ApplicationWindow) -> Result<Option<String>> {
     let accepted = dialog.run_future().await == gtk::ResponseType::Accept;
     dialog.close();
     if accepted {
-        register(manifest).await.map(Some)
+        background(move || {
+            let message = format!("Added {}.", manifest.label);
+            plugin::register_reviewed(&Locations::resolve()?.data, manifest, &stamp)?;
+            Ok(message)
+        })
+        .await
+        .map(Some)
     } else {
         Ok(None)
     }

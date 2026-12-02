@@ -549,7 +549,7 @@ impl Workflow {
             scratch.script(
                 &format!("bin/{tool}"),
                 &format!(
-                    "/bin/pwd -P >> '{0}/tool-folders'\nif [ -f '{0}/{tool}.err' ]; then /bin/cat '{0}/{tool}.err' >&2; fi\n/bin/cat '{0}/{tool}.out'\nexit \"$(/bin/cat '{0}/{tool}.code')\"\n",
+                    "/bin/pwd -P >> '{0}/tool-folders'\nprintf '%s|%s|%s\\n' \"${{TOIMIJA_STATE_DIR:-unset}}\" \"${{XDG_DATA_HOME:-unset}}\" \"${{SECRET:-unset}}\" >> '{0}/tool-env'\nif [ -f '{0}/{tool}.err' ]; then /bin/cat '{0}/{tool}.err' >&2; fi\n/bin/cat '{0}/{tool}.out'\nexit \"$(/bin/cat '{0}/{tool}.code')\"\n",
                     scratch.0.display()
                 ),
             );
@@ -585,6 +585,10 @@ impl Workflow {
         Command::new(env!("CARGO_BIN_EXE_kajo"))
             .env("KAJO_DATA_DIR", &self.data)
             .env("HOME", &self.home)
+            // Two settings Workflow's manifest names, and one it does not.
+            .env("TOIMIJA_STATE_DIR", "/state")
+            .env("XDG_DATA_HOME", "/xdg-data")
+            .env("SECRET", "hidden")
             .env(
                 "PATH",
                 format!("{}/bin:/usr/bin:/bin", self.scratch.0.display()),
@@ -1706,4 +1710,153 @@ fn the_workflow_plugin_keeps_a_partial_sykli_report() {
     );
     assert_eq!(rows.len(), 2, "{rows:?}");
     assert_eq!(rows[0].1, "main (checked out)");
+}
+
+#[test]
+fn the_workflow_plugin_passes_only_the_settings_its_manifest_names() {
+    let workflow = Workflow::new();
+    workflow.reply("sessions");
+    let seen = fs::read_to_string(workflow.scratch.0.join("tool-env")).unwrap();
+    assert_eq!(seen, "/state|/xdg-data|unset\n");
+}
+
+#[test]
+fn the_workflow_plugin_says_where_it_cut_a_long_warning() {
+    let workflow = Workflow::new();
+    let mut report = sessions_report();
+    report["warnings"] = json!([{"message": "w".repeat(9000)}]);
+    workflow.says("toimija", &report.to_string(), 0);
+    let warning = workflow
+        .rows_of(SESSIONS)
+        .into_iter()
+        .find(|row| row.1 == "Warning")
+        .unwrap();
+    assert!(
+        warning.2.ends_with("w … [cut at 8 KiB]"),
+        "{}",
+        &warning.2[warning.2.len() - 30..]
+    );
+    assert!(warning.2.len() <= 8192);
+}
+
+#[test]
+fn the_workflow_plugin_marks_a_failed_text_report_partial() {
+    let workflow = Workflow::new();
+    workflow.says("ohjaa", "", 1);
+    workflow.says_on_stderr("ohjaa", "ohjaa: cannot read the knowledge\n");
+    let output = workflow.kajo(&["plugin", "run", "kajo.workflow", "briefing"]);
+    assert_eq!(output.status.code(), Some(4));
+    let reply = stdout_json(&output);
+    assert_eq!(
+        reply["view"]["partial"],
+        "ohjaa exited with 1; its messages come first."
+    );
+    assert!(reply["view"]["text"]
+        .as_str()
+        .unwrap()
+        .contains("cannot read the knowledge"));
+}
+
+#[test]
+fn kajo_stops_a_workflow_tool_and_what_it_started_at_the_deadline() {
+    let scratch = Scratch::new();
+    let data = private_folder(scratch.0.join("data"));
+    let bin = private_folder(scratch.0.join("bin"));
+    let checkout = scratch.worktree("checkout");
+    let pid_file = scratch.0.join("helper.pid");
+    // Like a tool that starts Git and waits for it.
+    scratch.script(
+        "bin/toimija",
+        &format!(
+            "/bin/sleep 30 &\necho $! > '{}'\nwait\n",
+            pid_file.display()
+        ),
+    );
+    // The Workflow program with a short deadline.
+    let manifest = json!({"version": 1, "id": "example.flow", "label": "Flow",
+        "executable": env!("CARGO_BIN_EXE_kajo-workflow"),
+        "commands": [{"id": "sessions", "label": "Sessions", "context": "worktree",
+                      "requires": ["toimija"], "timeout_seconds": 1}]});
+    let path = scratch.0.join("flow.json");
+    fs::write(&path, manifest.to_string()).unwrap();
+    let path = path.to_str().unwrap();
+    let started = std::time::Instant::now();
+    let run = kajo_with_tools(&data, &checkout, &bin, &[], &["plugin", "run", path]);
+    assert!(!run.status.success(), "{run:?}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    let helper: i32 = fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    // Stopped: gone, or a zombie its new parent has yet to reap.
+    let gone = (0..100).any(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let state = Command::new("/bin/ps")
+            .args(["-o", "stat=", "-p", &helper.to_string()])
+            .output()
+            .unwrap();
+        let state = String::from_utf8_lossy(&state.stdout);
+        state.trim().is_empty() || state.trim_start().starts_with('Z')
+    });
+    assert!(gone, "the tool's helper {helper} is still running");
+}
+
+#[test]
+fn an_action_to_a_command_missing_its_tool_fails_alone() {
+    let scratch = Scratch::new();
+    let data = private_folder(scratch.0.join("data"));
+    let bin = private_folder(scratch.0.join("bin"));
+    let plugin = scratch.script(
+        "follow-plugin",
+        r#"/bin/cat > /dev/null
+echo '{"version":1,"view":{"title":"Rows","rows":[{"label":"Row","actions":[{"command":"follow","label":"Follow"}]}]}}'
+"#,
+    );
+    let manifest = json!({"version": 1, "id": "example.follow", "label": "Follow", "executable": plugin,
+        "commands": [{"id": "show", "label": "Show"},
+                     {"id": "follow", "label": "Follow Up", "hidden": true, "requires": ["toolx"]}]});
+    let path = scratch.0.join("follow.json");
+    fs::write(&path, manifest.to_string()).unwrap();
+    let run = |args: &[&str]| kajo_with_tools(&data, &scratch.0, &bin, &[], args);
+    assert!(
+        run(&["plugin", "import", path.to_str().unwrap(), "--apply"])
+            .status
+            .success()
+    );
+    // The view that offers the action still shows.
+    let reply = stdout_json(&run(&["plugin", "run", "example.follow", "show"]));
+    assert_eq!(reply["view"]["rows"][0]["actions"][0]["command"], "follow");
+    // Running the action says what is missing.
+    let follow = run(&["plugin", "run", "example.follow", "follow"]);
+    assert_eq!(
+        stderr_text(&follow),
+        "kajo: Follow Up needs toolx, which Kajo could not find.\n"
+    );
+}
+
+#[test]
+fn removing_a_plugin_again_clears_a_switch_left_behind() {
+    let scratch = Scratch::new();
+    let data = private_folder(scratch.0.join("data"));
+    let echo = echo_plugin(&scratch);
+    let import = ["plugin", "import", echo.to_str().unwrap(), "--apply"];
+    assert!(kajo(&data, &scratch.0, &import).status.success());
+    assert!(
+        kajo(&data, &scratch.0, &["plugin", "disable", "example.echo"])
+            .status
+            .success()
+    );
+    // As if removal deleted the file but could not save the switches.
+    fs::remove_file(data.join("plugins/example.echo.json")).unwrap();
+    assert!(
+        kajo(&data, &scratch.0, &["plugin", "remove", "example.echo"])
+            .status
+            .success()
+    );
+    let switches = fs::read_to_string(data.join("disabled-plugins.json")).unwrap();
+    assert!(!switches.contains("example.echo"), "{switches}");
+    // Nothing left to remove now.
+    let again = kajo(&data, &scratch.0, &["plugin", "remove", "example.echo"]);
+    assert_eq!(stderr_text(&again), "kajo: No user plugin has that ID.\n");
 }
