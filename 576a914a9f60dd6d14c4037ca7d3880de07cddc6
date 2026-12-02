@@ -40,7 +40,10 @@
   ],
   "independent": "yes",
   "at": 1796213859,
-  "overruled": null,
+  "overruled": {
+    "why": "Edge cases only after 6 review rounds; no plugins are registered here (kajo#27)",
+    "at": 1796214491
+  },
   "prompt": "sykli-review-prompt.v2",
   "addressed_reviewer": false,
   "verdict_like_lines": 0
