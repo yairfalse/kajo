@@ -310,6 +310,14 @@ fn plugin_run_prints_the_validated_reply_and_registers_nothing() {
             worktree.to_str().unwrap()
         );
     }
+    let outside = kajo(&data, &scratch.0, &["plugin", "run", path, "tree"]);
+    assert_eq!(
+        stderr_text(&outside),
+        format!(
+            "kajo: {} is not in a Git worktree. Run this from a checkout or pass --worktree PATH.\n",
+            scratch.0.display()
+        )
+    );
 
     // A selection command gets --input as its selected text.
     let reply = stdout_json(&kajo(

@@ -306,8 +306,18 @@ fn run_plugin(target: &str, args: &[String]) -> Result<()> {
             "Confirm this plugin action first. Repeat with --confirm.",
         ));
     }
-    if command.context.needs_worktree() && worktree.is_none() {
-        worktree = Some(env::current_dir()?);
+    if command.context.needs_worktree() {
+        let folder = match worktree {
+            Some(path) => path,
+            None => env::current_dir()?,
+        };
+        if kajo::resolve_worktree(&folder).is_err() {
+            return Err(Error::new(format!(
+                "{} is not in a Git worktree. Run this from a checkout or pass --worktree PATH.",
+                folder.display()
+            )));
+        }
+        worktree = Some(folder);
     }
     let worktree = worktree
         .map(|path| path.into_os_string().into_string())
