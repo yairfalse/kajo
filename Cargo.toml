@@ -58,3 +58,7 @@ vte = { package = "vte4", version = "0.8", optional = true, features = ["v0_76"]
 # executables are still built with the normal optimized release profile.
 [profile.release.build-override]
 debug = 1
+
+[[example]]
+name = "workflow-instrument"
+path = "examples/workflow-instrument/main.rs"
