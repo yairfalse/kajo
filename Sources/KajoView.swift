@@ -127,11 +127,7 @@ struct IntroLine: View {
             Button("Got it", action: dismiss).buttonStyle(.plain)
                 .foregroundStyle(Color(nsColor: InstrumentStyle.paper))
                 .help("Hide these hints. The command palette lists everything.")
-        }.font(.system(size: 11)).foregroundStyle(Color(nsColor: InstrumentStyle.detail))
-            .padding(.horizontal, 12).frame(height: 24)
-            .background(Color(nsColor: InstrumentStyle.field))
-            .overlay(alignment: .top) { Rectangle().fill(Color(nsColor: InstrumentStyle.rule)).frame(height: 1) }
-            .accessibilityElement(children: .contain)
+        }.accessibilityElement(children: .contain)
             .accessibilityLabel("Keyboard hints")
     }
 }
@@ -218,23 +214,25 @@ struct KajoView: View {
                     .background(Color(nsColor: InstrumentStyle.field))
             }
             let message = deck.status.isEmpty ? model.status : deck.status
-            if !message.isEmpty {
-                HStack(spacing: 10) {
-                    Text(message).lineLimit(1).truncationMode(.middle).help(message).textSelection(.enabled)
-                    Spacer()
-                    Button("Dismiss", systemImage: "xmark") {
-                        deck.status = ""
-                        model.status = ""
-                    }.labelStyle(.iconOnly).buttonStyle(.plain)
-                }.font(.system(size: 11)).foregroundStyle(Color(nsColor: InstrumentStyle.detail))
-                    .padding(.horizontal, 12).frame(height: 24)
-                    .background(Color(nsColor: InstrumentStyle.field))
-                    .overlay(alignment: .top) {
-                        Rectangle().fill(Color(nsColor: InstrumentStyle.rule)).frame(height: 1)
+            // One line that is always there, so a message or the hints never resize the terminals.
+            ZStack(alignment: .leading) {
+                if !message.isEmpty {
+                    HStack(spacing: 10) {
+                        Text(message).lineLimit(1).truncationMode(.middle).help(message).textSelection(.enabled)
+                        Spacer()
+                        Button("Dismiss", systemImage: "xmark") {
+                            deck.status = ""
+                            model.status = ""
+                        }.labelStyle(.iconOnly).buttonStyle(.plain)
                     }
-            } else if model.introVisible {
-                IntroLine(hints: introHints, dismiss: model.dismissIntro)
-            }
+                } else if model.introVisible {
+                    IntroLine(hints: introHints, dismiss: model.dismissIntro)
+                }
+            }.font(.system(size: 11)).foregroundStyle(Color(nsColor: InstrumentStyle.detail))
+                .padding(.horizontal, 12).frame(maxWidth: .infinity, maxHeight: 24, alignment: .leading)
+                .frame(height: 24)
+                .background(Color(nsColor: InstrumentStyle.field))
+                .overlay(alignment: .top) { Rectangle().fill(Color(nsColor: InstrumentStyle.rule)).frame(height: 1) }
         }.frame(minWidth: 650, minHeight: 320)
             .background(Color(nsColor: InstrumentStyle.field))
             .ignoresSafeArea(.container, edges: .top)
