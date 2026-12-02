@@ -5,7 +5,7 @@ use gtk::{glib, prelude::*};
 use kajo::{Error, JsonNode, Result, ViewData, Workspace};
 use std::{cell::RefCell, path::PathBuf};
 
-use crate::ui::safe;
+use crate::ui::{button, safe};
 
 #[derive(Default)]
 pub(crate) struct State {
@@ -161,5 +161,109 @@ pub(crate) fn show_workbench(
         }
         Ok(Err(error)) => status.set_text(&safe(&error.to_string())),
         Err(_) => status.set_text("The command could not finish."),
+    }
+}
+
+/// The Workshop side panel's widgets: projects and their registered
+/// worktrees, a manual inspection row, the inspector and the status line
+/// the whole window shares.
+pub(crate) struct Panel {
+    pub(crate) layout: gtk::Box,
+    pub(crate) project: gtk::ComboBoxText,
+    pub(crate) name: gtk::Entry,
+    pub(crate) add: gtk::Button,
+    pub(crate) repo: gtk::ComboBoxText,
+    pub(crate) register: gtk::Button,
+    pub(crate) open_selected: gtk::Button,
+    pub(crate) kind: gtk::ComboBoxText,
+    pub(crate) entry: gtk::Entry,
+    pub(crate) inspect: gtk::Button,
+    pub(crate) paste: gtk::Button,
+    pub(crate) back: gtk::Button,
+    pub(crate) inspector: Inspector,
+    pub(crate) status: gtk::Label,
+}
+
+impl Panel {
+    pub(crate) fn build() -> Self {
+        let layout = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        layout.add_css_class("kajo-instrument");
+
+        let projects = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let project = gtk::ComboBoxText::new();
+        let name = gtk::Entry::builder()
+            .placeholder_text("New project name")
+            .hexpand(true)
+            .build();
+        projects.append(&gtk::Label::new(Some("Project")));
+        projects.append(&project);
+        projects.append(&name);
+        let add = button("Add Project", &projects);
+        layout.append(&projects);
+
+        let worktrees = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let repo = gtk::ComboBoxText::new();
+        repo.set_hexpand(true);
+        worktrees.append(&gtk::Label::new(Some("Worktree")));
+        worktrees.append(&repo);
+        let register = button("Register…", &worktrees);
+        let open_selected = button("Open Selected Worktree", &worktrees);
+        layout.append(&worktrees);
+
+        let inputs = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let kind = gtk::ComboBoxText::new();
+        for label in ["Git commit", "Local path", "JSON"] {
+            kind.append_text(label);
+        }
+        kind.set_active(Some(0));
+        inputs.append(&kind);
+        let entry = gtk::Entry::builder()
+            .placeholder_text("Commit ID, path, or JSON")
+            .hexpand(true)
+            .build();
+        inputs.append(&entry);
+        let inspect = button("Inspect", &inputs);
+        let paste = button("Paste & Inspect", &inputs);
+        layout.append(&inputs);
+
+        let back = button("Back to Terminal", &layout);
+        let inspector = Inspector::new(&layout);
+        let status = gtk::Label::new(None);
+        status.set_xalign(0.0);
+        status.set_wrap(true);
+        status.set_selectable(true);
+        status.add_css_class("kajo-status");
+        status.set_visible(false);
+        status.connect_label_notify(|label| label.set_visible(!label.label().is_empty()));
+        Self {
+            layout,
+            project,
+            name,
+            add,
+            repo,
+            register,
+            open_selected,
+            kind,
+            entry,
+            inspect,
+            paste,
+            back,
+            inspector,
+            status,
+        }
+    }
+
+    /// Hide the panel and give focus back to the pane it was opened from.
+    pub(crate) fn dismiss(&self, deck: &Deck) {
+        self.inspector.dismiss(&self.layout, deck);
+    }
+
+    /// Show a finished workbench view, or say why there is none.
+    pub(crate) fn show(
+        &self,
+        result: std::thread::Result<Result<ViewData>>,
+        origin: Option<&vte::Terminal>,
+    ) {
+        show_workbench(result, &self.layout, &self.inspector, &self.status, origin);
     }
 }
