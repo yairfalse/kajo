@@ -940,6 +940,39 @@ fn agent_sessions_include_toimija_elsewhere_once_each() {
 }
 
 #[test]
+fn agent_sessions_keep_what_parsed_when_toimijas_elsewhere_list_is_broken() {
+    use crate::workbench::work_sessions;
+    let report: serde_json::Value = serde_json::from_str(TOIMIJA_SESSIONS).unwrap();
+    let unreadable =
+        "Toimija gave no readable list of sessions in other worktrees or naming this one in scope";
+    let mut one_bad = report["elsewhere"].clone();
+    one_bad
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({"id": "broken"}));
+    for (elsewhere, ids, reason) in [
+        (serde_json::Value::Null, vec!["1796000001-101"], unreadable.to_string()),
+        (serde_json::json!("many"), vec!["1796000001-101"], unreadable.to_string()),
+        (
+            one_bad,
+            vec!["1796000003-303", "1796000002-202", "1796000001-101"],
+            "1 of Toimija's sessions in other worktrees or naming this one in scope could not be read".into(),
+        ),
+    ] {
+        let mut broken = report.clone();
+        broken["elsewhere"] = elsewhere.clone();
+        let fixture = Fixture::new();
+        let command = fake_toimija(&fixture, &broken.to_string(), 0);
+        let worktrees = git_worktrees(&fixture, &["one"]);
+        let result = work_sessions(&command, &worktrees).unwrap();
+        let listed: Vec<&str> = result.sessions.iter().map(|row| row.id.as_str()).collect();
+        assert_eq!(listed, ids, "{elsewhere}");
+        assert!(result.partial, "{elsewhere}");
+        assert_eq!(result.notices, [format!("{}: {reason}.", worktrees[0])], "{elsewhere}");
+    }
+}
+
+#[test]
 fn agent_sessions_are_partial_when_toimija_says_coverage_is_partial() {
     use crate::workbench::work_sessions;
     let degraded = TOIMIJA_SESSIONS.replace(

@@ -292,11 +292,34 @@ pub struct WorkSessions {
 struct SourceSessions {
     sessions: Vec<WorkSession>,
     /// The clone's other worktrees, and sessions started outside any
-    /// repository whose scope names it. Toimija omits the key when empty.
-    #[serde(default)]
-    elsewhere: Vec<WorkSession>,
+    /// repository whose scope names it. Toimija omits the key when empty;
+    /// read leniently so a broken list loses only itself.
+    #[serde(default = "no_sessions")]
+    elsewhere: serde_json::Value,
     warnings: Vec<SourceWarning>,
     coverage: SourceCoverage,
+}
+
+fn no_sessions() -> serde_json::Value {
+    serde_json::Value::Array(Vec::new())
+}
+
+/// The sessions of an `elsewhere` list that parse, and why any could not.
+fn sessions_elsewhere(list: serde_json::Value) -> (Vec<WorkSession>, Option<String>) {
+    let serde_json::Value::Array(items) = list else {
+        let why = "Toimija gave no readable list of sessions in other worktrees or naming this one in scope";
+        return (Vec::new(), Some(why.into()));
+    };
+    let total = items.len();
+    let rows: Vec<WorkSession> = items
+        .into_iter()
+        .filter_map(|item| serde_json::from_value(item).ok())
+        .collect();
+    let lost = total - rows.len();
+    let why = (lost > 0).then(|| {
+        format!("{lost} of Toimija's sessions in other worktrees or naming this one in scope could not be read")
+    });
+    (rows, why)
 }
 
 #[derive(Deserialize)]
@@ -385,7 +408,12 @@ pub fn work_sessions(executable: &Path, worktrees: &[String]) -> Result<WorkSess
                         .into_iter()
                         .map(|warning| format!("{worktree}: {}", warning.message)),
                 );
-                let rows = report.sessions.into_iter().chain(report.elsewhere);
+                let (elsewhere, unread) = sessions_elsewhere(report.elsewhere);
+                if let Some(why) = unread {
+                    result.partial = true;
+                    result.notices.push(format!("{worktree}: {why}."));
+                }
+                let rows = report.sessions.into_iter().chain(elsewhere);
                 result.sessions.extend(rows.filter_map(|mut row| {
                     // The launcher name is enough; do not forward its arguments.
                     row.agent.truncate(1);
