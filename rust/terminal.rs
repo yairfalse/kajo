@@ -57,8 +57,6 @@ struct Pane {
     child_pid: Rc<Cell<Option<i32>>>,
     /// An agent's process and launch time, for matching Toimija's sessions.
     launcher: Rc<Cell<Option<(i32, u64)>>>,
-    /// The shell never started.
-    failed: Rc<Cell<bool>>,
 }
 
 /// A saved workspace resolved off the GTK thread: the shared layout, and
@@ -142,11 +140,11 @@ impl Deck {
         // Showing a tab focuses the pane last focused in it, once it is drawn.
         deck.widget.connect_switch_page({
             let deck = deck.downgrade();
-            move |notebook, page, _| {
+            move |notebook, page, index| {
                 let Some(deck) = deck.upgrade() else {
                     return;
                 };
-                deck.render();
+                deck.render_at(Some(index));
                 let Some(terminal) = deck.page_pane(page) else {
                     return;
                 };
@@ -235,25 +233,22 @@ impl Deck {
         self.terminal_of(id)?.parent().and_downcast()
     }
 
-    /// What a pane's title shows: the model's title, and whether it ended.
-    fn pane_title(&self, state: &model::Pane, failed: bool) -> String {
-        let title = state.display_title();
-        match (state.finished, failed) {
-            (true, true) => format!("{title} (failed)"),
-            (true, false) => format!("{title} (ended)"),
-            (false, _) => title,
-        }
-    }
-
     /// Draw the model: each pane's title and attention mark, each tab's
     /// custom name, the heading and whether the tab strip shows.
     fn render(&self) {
+        self.render_at(self.widget.current_page());
+    }
+
+    /// `render`, with the heading taken from page `current`. `switch-page`
+    /// runs before the notebook's current page changes, so it names the page
+    /// being switched to.
+    fn render_at(&self, current: Option<u32>) {
         let model = self.model.borrow();
         for pane in self.panes.borrow().iter() {
             let Some(state) = model.pane(pane.id) else {
                 continue;
             };
-            let title = self.pane_title(state, pane.failed.get());
+            let title = state.status_title();
             if let Some(label) = pane.title.upgrade() {
                 if label.text() != title {
                     label.set_text(&title);
@@ -286,22 +281,16 @@ impl Deck {
         self.heading.set_visible(!show);
         let heading = self
             .widget
-            .nth_page(self.widget.current_page())
+            .nth_page(current)
             .and_then(|page| self.page_pane(&page))
             .and_then(|terminal| self.id_of(&terminal))
             .and_then(|id| {
                 let state = model.pane(id)?;
-                let failed = self
-                    .panes
-                    .borrow()
-                    .iter()
-                    .find(|pane| pane.id == id)
-                    .is_some_and(|pane| pane.failed.get());
                 Some(
                     model
                         .tab_of(id)
                         .and_then(|tab| tab.name.clone())
-                        .unwrap_or_else(|| self.pane_title(state, failed)),
+                        .unwrap_or_else(|| state.status_title()),
                 )
             })
             .unwrap_or_default();
@@ -331,6 +320,7 @@ impl Deck {
     /// Focus the most recent live shell of `root`; `worktree` marks it as
     /// working in that checkout.
     pub fn activate_workspace(&self, root: &str, worktree: bool) -> bool {
+        self.sync_focus();
         let Some(id) = self.model.borrow().workspace_pane(root) else {
             return false;
         };
@@ -346,6 +336,7 @@ impl Deck {
     }
 
     pub fn previous_workspace(&self) -> Result<()> {
+        self.sync_focus();
         let previous = self.model.borrow().previous_workspace_pane();
         if previous
             .and_then(|id| self.terminal_of(id))
@@ -593,7 +584,6 @@ impl Deck {
         }
         let child_pid = Rc::new(Cell::new(None));
         let launcher = Rc::new(Cell::new(None));
-        let failed = Rc::new(Cell::new(false));
         self.panes.borrow_mut().push(Pane {
             id,
             terminal: terminal.downgrade(),
@@ -602,7 +592,6 @@ impl Deck {
             close: close.downgrade(),
             child_pid: child_pid.clone(),
             launcher: launcher.clone(),
-            failed: failed.clone(),
         });
         let index = if let Some(index) = self.widget.page_num(&page) {
             if let Some(tabs) = self.widget.tab_label(&page).and_downcast::<gtk::Box>() {
@@ -770,8 +759,7 @@ impl Deck {
                     }
                     Ok(_) => {}
                     Err(error) => {
-                        failed.set(true);
-                        deck.model.borrow_mut().finished(id);
+                        deck.model.borrow_mut().failed(id);
                         if let Some(terminal) = terminal_ref.upgrade() {
                             terminal.set_input_enabled(false);
                         }
@@ -845,6 +833,14 @@ impl Deck {
 
     fn active_id(&self) -> Option<PaneId> {
         self.id_of(&self.active()?)
+    }
+
+    /// Tell the model which pane GTK has focused, before asking it a
+    /// question that depends on focus.
+    fn sync_focus(&self) {
+        if let Some(active) = self.active_id() {
+            self.model.borrow_mut().activate(active);
+        }
     }
 
     pub fn rename_tab(&self, window: &gtk::ApplicationWindow) {
@@ -1460,6 +1456,79 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(5));
             }
             assert!(deck.source_route(&terminal).is_none());
+            window.close();
+        });
+    }
+
+    #[test]
+    fn moved_dragged_and_promoted_tabs_keep_the_model_and_notebook_in_one_order() {
+        gtk::test_synced(|| {
+            let deck = Deck::new(&gtk::Label::new(None), Preferences::default());
+            let window = gtk::ApplicationWindow::builder()
+                .child(&deck.widget)
+                .build();
+            window.present();
+            let status = gtk::Label::new(None);
+            let shell = || vec!["/bin/sh".into(), "-c".into(), "sleep 5".into()];
+            let at_root = || Open {
+                directory: "/".into(),
+                ..Open::default()
+            };
+            for _ in 0..3 {
+                deck.start(&window, at_root(), &status, shell(), None)
+                    .unwrap();
+            }
+            let ids: Vec<PaneId> = deck.panes.borrow().iter().map(|pane| pane.id).collect();
+            let (a, b, c) = (ids[0], ids[1], ids[2]);
+            let model_order = || -> Vec<PaneId> {
+                deck.model
+                    .borrow()
+                    .tabs()
+                    .iter()
+                    .map(|tab| tab.owner)
+                    .collect()
+            };
+            let notebook_order = || -> Vec<PaneId> {
+                (0..deck.widget.n_pages())
+                    .filter_map(|index| deck.widget.nth_page(Some(index)))
+                    .filter_map(|page| deck.page_owner(&page))
+                    .collect()
+            };
+            assert_eq!(model_order(), [a, b, c]);
+            assert_eq!(notebook_order(), model_order());
+
+            // Move Tab Left from the active, last tab.
+            deck.move_tab(-1);
+            assert_eq!(model_order(), [a, c, b]);
+            assert_eq!(notebook_order(), model_order());
+
+            // Drag the first tab to the end, as the tab strip does.
+            let first = deck.page_of(a).unwrap();
+            deck.widget.reorder_child(&first, Some(2));
+            assert_eq!(model_order(), [c, b, a]);
+            assert_eq!(notebook_order(), model_order());
+
+            // Split the middle tab, then close its owner: the split takes
+            // the owner's place in both.
+            let middle = deck.terminal_of(b).unwrap();
+            assert!(deck.activate(&middle));
+            let page = deck.page_of(b).unwrap();
+            let split = Open {
+                split: Some(Split::Beside),
+                ..at_root()
+            };
+            deck.start(&window, split, &status, shell(), Some(page.clone()))
+                .unwrap();
+            let d = deck.panes.borrow().last().unwrap().id;
+            deck.close_pane(b);
+            assert_eq!(model_order(), [c, d, a]);
+            assert_eq!(notebook_order(), model_order());
+            assert_eq!(
+                page.start_child().and_downcast::<vte::Terminal>(),
+                deck.terminal_of(d),
+                "the split moved to the owner's side of the page"
+            );
+            assert!(page.end_child().is_none());
             window.close();
         });
     }

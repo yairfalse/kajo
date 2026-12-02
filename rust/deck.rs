@@ -79,6 +79,8 @@ pub struct Pane {
     /// The tool label of an agent pane, such as "Claude Code".
     pub agent: Option<String>,
     pub finished: bool,
+    /// The pane finished because its program could not start.
+    pub failed: bool,
     program_title: Option<String>,
     pending: Option<Pending>,
 }
@@ -109,6 +111,17 @@ impl Pane {
             (Some(program), Some(_)) => format!("{} — {program}", self.base_title()),
             (Some(program), None) => program.clone(),
             (None, _) => self.base_title(),
+        }
+    }
+
+    /// The pane's own title as its row shows it: "(ended)" or "(failed)"
+    /// once its program is gone.
+    pub fn status_title(&self) -> String {
+        let title = self.display_title();
+        match (self.finished, self.failed) {
+            (true, true) => format!("{title} (failed)"),
+            (true, false) => format!("{title} (ended)"),
+            (false, _) => title,
         }
     }
 
@@ -275,6 +288,8 @@ pub struct PaneView {
     pub pane: Pane,
     /// The pane's own title, without the tab's name.
     pub title: String,
+    /// `title` with "(ended)" or "(failed)" once the program is gone.
+    pub status_title: String,
     /// The reason of the attention request nobody has answered yet.
     pub attention: Option<String>,
 }
@@ -380,6 +395,7 @@ impl Deck {
                 .map(|pane| PaneView {
                     pane: pane.clone(),
                     title: pane.display_title(),
+                    status_title: pane.status_title(),
                     attention: pane.attention().map(str::to_owned),
                 })
                 .collect(),
@@ -424,6 +440,7 @@ impl Deck {
             workspace,
             agent: open.agent,
             finished: false,
+            failed: false,
             program_title: None,
             pending: None,
         });
@@ -506,12 +523,14 @@ impl Deck {
         true
     }
 
-    /// The pane now works in the checkout at `worktree`, as when a workspace
-    /// is opened as a worktree and an existing shell of it is reused.
+    /// The pane works in the checkout at `worktree`, as when a workspace is
+    /// opened as a worktree and an existing shell of it is reused. A pane
+    /// that already has a worktree keeps it: it may be in a nested linked
+    /// worktree of that workspace, and its actions must stay on that one.
     pub fn set_worktree(&mut self, id: PaneId, worktree: &str) -> bool {
         match self.pane_mut(id) {
             Some(pane) => {
-                pane.worktree = Some(worktree.to_owned());
+                pane.worktree.get_or_insert_with(|| worktree.to_owned());
                 true
             }
             None => false,
@@ -558,6 +577,14 @@ impl Deck {
         if let Some(pane) = self.pane_mut(id) {
             pane.finished = true;
             pane.pending = None;
+        }
+    }
+
+    /// The pane's program could not start. It stays visible until closed.
+    pub fn failed(&mut self, id: PaneId) {
+        self.finished(id);
+        if let Some(pane) = self.pane_mut(id) {
+            pane.failed = true;
         }
     }
 
@@ -714,15 +741,18 @@ impl Deck {
             .map(|pane| pane.id)
     }
 
-    /// The tabs of `root` as a saved layout. `directory_of` reads a live
-    /// shell's current directory; the starting directory stands in otherwise.
+    /// The live tabs of `root` as a saved layout. Ended and failed panes are
+    /// left out, so restoring never brings them back as live shells; a tab
+    /// whose owner ended keeps its live split as its one pane.
+    /// `directory_of` reads a live shell's current directory; the starting
+    /// directory stands in when it cannot be read.
     pub fn layout(
         &self,
         root: &str,
         directory_of: impl Fn(&Pane) -> Option<String>,
     ) -> Vec<SavedTab> {
         let directory = |id: PaneId| {
-            let pane = self.pane(id)?;
+            let pane = self.pane(id).filter(|pane| !pane.finished)?;
             Some(directory_of(pane).unwrap_or_else(|| pane.directory.clone()))
         };
         self.tabs
@@ -732,11 +762,17 @@ impl Deck {
                     .is_some_and(|pane| pane.workspace == root)
             })
             .filter_map(|tab| {
+                let (directory, split_directory) =
+                    match (directory(tab.owner), tab.split.and_then(directory)) {
+                        (Some(owner), split) => (owner, split),
+                        (None, Some(split)) => (split, None),
+                        (None, None) => return None,
+                    };
                 Some(SavedTab {
                     title: tab.name.clone(),
-                    directory: directory(tab.owner)?,
-                    split_directory: tab.split.and_then(directory),
-                    stacked: tab.stacked,
+                    stacked: split_directory.is_some() && tab.stacked,
+                    directory,
+                    split_directory,
                 })
             })
             .collect()
@@ -973,6 +1009,42 @@ mod tests {
             "its workspace is unchanged"
         );
         assert!(!deck.set_worktree(99, "/repo"));
+    }
+
+    #[test]
+    fn a_reused_shell_keeps_the_worktree_it_already_has() {
+        let mut deck = Deck::default();
+        let id = deck.open(shell("/repo")).unwrap();
+        assert!(deck.set_worktree(id, "/repo/.worktrees/feat"));
+        assert!(deck.set_worktree(id, "/repo"));
+        assert_eq!(
+            deck.pane(id).unwrap().worktree.as_deref(),
+            Some("/repo/.worktrees/feat"),
+            "opening the workspace as a worktree does not move its checkout"
+        );
+    }
+
+    #[test]
+    fn a_layout_leaves_out_ended_panes_and_keeps_a_live_split() {
+        let mut deck = Deck::default();
+        let in_ws = |directory: &str| Open {
+            workspace: Some("/ws".into()),
+            ..shell(directory)
+        };
+        let ended = deck.open(in_ws("/ws/ended")).unwrap();
+        let owner = deck.open(in_ws("/ws/owner")).unwrap();
+        deck.open(Open {
+            split: Some(Split::Stacked),
+            ..in_ws("/ws/split")
+        })
+        .unwrap();
+        deck.finished(ended);
+        deck.finished(owner);
+        let saved = deck.layout("/ws", |_| None);
+        assert_eq!(saved.len(), 1, "the ended tab is not saved");
+        assert_eq!(saved[0].directory, "/ws/split");
+        assert_eq!(saved[0].split_directory, None);
+        assert!(!saved[0].stacked);
     }
 
     #[test]

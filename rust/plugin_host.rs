@@ -17,23 +17,44 @@ use vte::prelude::*;
 use crate::{
     hints::KeyHints,
     ui::{choose_path, safe, Instrument},
+    workshop::Workshop,
 };
 
 /// What a plugin command needs from the main window.
 #[derive(Clone)]
 pub(crate) struct PluginHost {
-    pub(crate) window: glib::WeakRef<gtk::ApplicationWindow>,
-    pub(crate) repo: gtk::ComboBoxText,
-    pub(crate) deck: Deck,
-    pub(crate) status: gtk::Label,
+    /// The window, deck, repository choice, status line and data directory
+    /// come from the Workshop itself, so the two cannot drift apart.
+    pub(crate) bench: Workshop,
     pub(crate) plugins: Instrument,
     pub(crate) graph: Instrument,
     pub(crate) palette: Rc<palette::Palette>,
-    pub(crate) data: PathBuf,
     /// The bundled Git plugin's history command, once providers load.
     pub(crate) history: Rc<RefCell<Option<(Manifest, PluginCommand)>>>,
     /// Key labels that follow the registry.
     pub(crate) hints: KeyHints,
+}
+
+impl PluginHost {
+    pub(crate) fn window(&self) -> Option<gtk::ApplicationWindow> {
+        self.bench.window()
+    }
+
+    pub(crate) fn deck(&self) -> &Deck {
+        &self.bench.deck
+    }
+
+    pub(crate) fn repo(&self) -> &gtk::ComboBoxText {
+        &self.bench.panel.repo
+    }
+
+    pub(crate) fn status(&self) -> &gtk::Label {
+        &self.bench.panel.status
+    }
+
+    pub(crate) fn data(&self) -> &Path {
+        self.bench.data()
+    }
 }
 
 pub(crate) fn open_plugin(host: &PluginHost, provider: Manifest, command: PluginCommand) {
@@ -49,10 +70,10 @@ pub(crate) fn open_plugin_at(
     command: PluginCommand,
     explicit: Option<String>,
 ) {
-    let Some(window) = host.window.upgrade() else {
+    let Some(window) = host.window() else {
         return;
     };
-    let (repo, deck, status) = (&host.repo, host.deck.clone(), host.status.clone());
+    let (repo, deck, status) = (host.repo(), host.deck().clone(), host.status().clone());
     let history = provider.id == "kajo.git" && command.id == "history";
     let instrument = if history {
         host.graph.clone()
@@ -209,8 +230,8 @@ pub(crate) fn choose_repository(
     host: &PluginHost,
     open: Rc<dyn Fn(String)>,
 ) {
-    let live = host.deck.live_directories();
-    repository_chooser(palette, window, &host.data, live, &host.status, open);
+    let live = host.deck().live_directories();
+    repository_chooser(palette, window, host.data(), live, host.status(), open);
 }
 
 pub(crate) fn repository_chooser(
