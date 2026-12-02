@@ -1,0 +1,47 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "adc081d756d71847cbb77e54ac3bba8320fe1b2d",
+  "head": "8a24eb768e8bdd61da05e94ff9365ef79b5cf3d4",
+  "base": "2ac01705fa8bab940d289bdeafec84f7630ef009",
+  "level": "blocking",
+  "findings": [
+    {
+      "level": "blocking",
+      "text": "rust/plugin.rs:615 — Running the Workflow tools through the plugin environment drops `TOIMIJA_STATE_DIR` and the XDG directory overrides, so the views can read default locations and silently omit configured sessions, knowledge, or usage."
+    },
+    {
+      "level": "blocking",
+      "text": "rust/plugin.rs:208 — An existing `kajo.workflow` registration was valid before this change, but upgrading disables every plugin, including bundled Git, until the user removes that registration."
+    },
+    {
+      "level": "look",
+      "text": "rust/commands.rs:373 — The replacement Workflow commands use new IDs, so shortcuts assigned to the former Ohjaa, Sykli, and Vessa commands stop working after the upgrade."
+    },
+    {
+      "level": "look",
+      "text": "rust/workflow.rs:538 — A single long warning is clipped at the row detail limit without any visible indication that part of its text was dropped."
+    },
+    {
+      "level": "look",
+      "text": "rust/tests.rs:853 — The process-group test checks group membership, leaving untested whether cancelling a Workflow run through the plugin host stops the tool and its helpers."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [
+    "claude"
+  ],
+  "independent": "yes",
+  "at": 1796225268,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v2",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0,
+  "reviewer_program": {
+    "path": "/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js",
+    "sha256": "0e0c66f50074965a40cbd12f625b0a35963baf41bbd8c201a93e32fddbe2e073",
+    "interpreter": {
+      "path": "/opt/homebrew/Cellar/node/26.13.1/bin/node",
+      "sha256": "a56388d53be92f39c69f60e25f18ef2d6c84b9692c67ac03fe4f9f208c40c208"
+    }
+  }
+}
