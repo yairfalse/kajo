@@ -1,0 +1,43 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "56492de670fbcfa32c15c4562d5f425502564371",
+  "head": "60737753a9dbfb1bcd5704fa0c5f2f4a28c593d3",
+  "base": "3b848a60602c1beac2eeec6d61b79a59d41ff03d",
+  "level": "blocking",
+  "findings": [
+    {
+      "level": "blocking",
+      "text": "[rust/cli.rs](/Users/yair/projects/_worktrees/kajo-audit-fixes/rust/cli.rs:288) Running a plugin by ID calls `Locations::resolve()`, which can create Kajo’s data and runtime directories even when the ID is unknown, violating the command’s no-write guarantee."
+    },
+    {
+      "level": "blocking",
+      "text": "[examples/workflow-instrument/main.rs](/Users/yair/projects/_worktrees/kajo-audit-fixes/examples/workflow-instrument/main.rs:114) A Toimija report that claims coverage is available but omits `sessions` or supplies a non-array value can produce a false “No sessions” result."
+    },
+    {
+      "level": "blocking",
+      "text": "[examples/workflow-instrument/main.rs](/Users/yair/projects/_worktrees/kajo-audit-fixes/examples/workflow-instrument/main.rs:85) The instrument reports partial coverage but drops Toimija’s exit code 4, which the repository’s contributor instructions require preserving."
+    },
+    {
+      "level": "blocking",
+      "text": "[examples/workflow-instrument/main.rs](/Users/yair/projects/_worktrees/kajo-audit-fixes/examples/workflow-instrument/main.rs:52) The example caps the row count but leaves the serialized reply unbounded, so a report with fewer than 1,000 long rows can exceed the host’s 1 MiB limit and lose the entire view."
+    },
+    {
+      "level": "look",
+      "text": "[contract/plugin-reply.schema.json](/Users/yair/projects/_worktrees/kajo-audit-fixes/contract/plugin-reply.schema.json:14) The schema rejects a valid view paired with `\"error\": null`, which the host accepts because it deserializes `null` as an absent error."
+    },
+    {
+      "level": "look",
+      "text": "[sykli.json](/Users/yair/projects/_worktrees/kajo-audit-fixes/sykli.json:3) The contract defines local checks, but the change installs no hook or CI workflow to enforce them on the default branch."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [
+    "claude"
+  ],
+  "independent": "yes",
+  "at": 1796211513,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v2",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0
+}
