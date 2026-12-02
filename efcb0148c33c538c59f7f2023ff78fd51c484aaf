@@ -1,0 +1,55 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "efcb0148c33c538c59f7f2023ff78fd51c484aaf",
+  "head": "81a752387ae6a6999cead4e4337771a382aa2025",
+  "base": "2ac01705fa8bab940d289bdeafec84f7630ef009",
+  "level": "blocking",
+  "findings": [
+    {
+      "level": "blocking",
+      "text": "`Makefile:15` — The build targets omit the embedded plugin manifests from their prerequisites, so a manifest-only change can leave `make build` and `make package` shipping stale commands."
+    },
+    {
+      "level": "blocking",
+      "text": "`rust/plugin.rs:462` — Discovery skips dot-prefixed filenames even though registration accepts dot-prefixed plugin IDs, so a successful import can create a plugin that never appears or runs by ID."
+    },
+    {
+      "level": "blocking",
+      "text": "`rust/plugin.rs:683` — Registration can report success for a valid manifest whose pretty-printed copy exceeds 64 KiB, which the loader then rejects."
+    },
+    {
+      "level": "blocking",
+      "text": "`rust/plugin.rs:752` — The import preview omits per-command arguments and requested environment variables, so users can approve a manifest without seeing the arguments it will run or the variables it can receive."
+    },
+    {
+      "level": "blocking",
+      "text": "`rust/workflow.rs:214` — The reply size calculation omits the partial-coverage reason, so a long reason alongside enough rows can make Kajo reject the entire report."
+    },
+    {
+      "level": "blocking",
+      "text": "`rust/cli.rs:389` — `kajo plugin run` exits 0 after printing a partial view, losing the exit code 4 that callers use to detect incomplete coverage."
+    },
+    {
+      "level": "look",
+      "text": "`Sources/PluginPane.swift:279` — The Repositories button is shown based on the visible page, but its handler checks and reruns the root command, so a follow-up page can show a button that switches the wrong command or does nothing."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [
+    "claude"
+  ],
+  "independent": "yes",
+  "at": 1796242767,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v2",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0,
+  "reviewer_program": {
+    "path": "/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js",
+    "sha256": "0e0c66f50074965a40cbd12f625b0a35963baf41bbd8c201a93e32fddbe2e073",
+    "interpreter": {
+      "path": "/opt/homebrew/Cellar/node/26.13.1/bin/node",
+      "sha256": "a56388d53be92f39c69f60e25f18ef2d6c84b9692c67ac03fe4f9f208c40c208"
+    }
+  }
+}
