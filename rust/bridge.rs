@@ -353,9 +353,6 @@ pub(crate) enum DeckCall {
         pane: PaneId,
         name: String,
     },
-    ReturnTitle {
-        pane: PaneId,
-    },
     PaneByToken {
         pane_token: String,
     },
@@ -368,15 +365,14 @@ pub(crate) enum DeckCall {
         context_source: context::Source,
     },
     NextAttention {},
-    LiveWorkspaceRoots {},
     WorkspacePane {
         root: String,
     },
     PreviousWorkspacePane {},
     Layout {
         root: String,
-        /// Each live shell's current directory, by pane.
-        directories: HashMap<PaneId, String>,
+        /// Each live shell's current directory.
+        directories: Vec<PaneDirectory>,
     },
     PrepareLayout {
         entry: navigation::Entry,
@@ -384,6 +380,16 @@ pub(crate) enum DeckCall {
     Inherit {
         child_directory: Option<String>,
     },
+}
+
+/// A live shell's current directory. A list, not a map keyed by pane:
+/// JSON keys are strings, which serde cannot read as numbers inside an
+/// internally tagged enum.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PaneDirectory {
+    pane: PaneId,
+    directory: String,
 }
 
 #[derive(Deserialize)]
@@ -581,7 +587,6 @@ fn drive(call: DeckCall) -> Result<Value> {
         DeckCall::OtherPane {} => json!(deck.other_pane()),
         DeckCall::SetProgramTitle { pane, title } => json!(deck.set_program_title(pane, &title)),
         DeckCall::SetTabName { pane, name } => json!(deck.set_tab_name(pane, &name)),
-        DeckCall::ReturnTitle { pane } => json!(deck.return_title(pane)),
         DeckCall::PaneByToken { pane_token } => json!(deck.pane_by_token(&pane_token)),
         DeckCall::NoteAttention { request, receipt } => {
             let (workspace, source) =
@@ -598,10 +603,13 @@ fn drive(call: DeckCall) -> Result<Value> {
         DeckCall::NextAttention {} => json!(deck
             .next_attention()
             .map(|(pane, reason)| json!({ "pane": pane, "reason": reason }))),
-        DeckCall::LiveWorkspaceRoots {} => json!(deck.live_workspace_roots()),
         DeckCall::WorkspacePane { root } => json!(deck.workspace_pane(&root)),
         DeckCall::PreviousWorkspacePane {} => json!(deck.previous_workspace_pane()),
         DeckCall::Layout { root, directories } => {
+            let directories: HashMap<PaneId, String> = directories
+                .into_iter()
+                .map(|entry| (entry.pane, entry.directory))
+                .collect();
             json!(deck.layout(&root, |pane| directories.get(&pane.id).cloned()))
         }
         DeckCall::PrepareLayout { .. } | DeckCall::Inherit { .. } => unreachable!(),

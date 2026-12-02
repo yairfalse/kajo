@@ -1216,6 +1216,15 @@ fn bridge_drives_the_deck_and_returns_the_tab_strip_with_every_reply() {
     assert_eq!(opened["view"]["tabs"][0]["title"], "bridge-a");
     assert_eq!(opened["view"]["tabs"][0]["split"], second);
     assert_eq!(opened["view"]["tabs"][0]["stacked"], true);
+    // What SwiftUI reads while drawing comes with every view.
+    assert_eq!(
+        opened["view"]["panes"][1]["return_title"],
+        "bridge-b (second pane)"
+    );
+    assert_eq!(
+        opened["view"]["live_roots"],
+        json!(["/tmp/bridge-b", "/tmp/bridge-a"])
+    );
 
     let token = opened["view"]["panes"][1]["attention_token"]
         .as_str()
@@ -1228,6 +1237,12 @@ fn bridge_drives_the_deck_and_returns_the_tab_strip_with_every_reply() {
     assert_eq!(next["result"]["pane"], second);
     assert_eq!(next["result"]["reason"], "Ready");
     assert_eq!(next["view"]["tabs"][0]["attention"], false);
+
+    // A JSON client names each live shell's directory by pane.
+    let layout = deck(json!({"action": "layout", "root": "/tmp/bridge-a",
+        "directories": [{"pane": second, "directory": "/tmp/bridge-moved"}]}));
+    assert_eq!(layout["result"][0]["directory"], "/tmp/bridge-a");
+    assert_eq!(layout["result"][0]["split_directory"], "/tmp/bridge-moved");
 
     let closed = deck(json!({"action": "close", "pane": second}));
     assert_eq!(closed["result"], first);

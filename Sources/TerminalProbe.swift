@@ -315,7 +315,7 @@ extension KajoApp {
             }
             print("PASS Kajo.app: closing the first pane keeps its sibling in the original tab position.")
             surviving.terminal.send(txt: "printf '\\033]2;Shell task running\\007'\r")
-            guard await waitFor({ surviving.programTitle == "Shell task running" }),
+            guard await waitFor({ surviving.displayTitle == "Shell task running" }),
                   deck.customTabName(for: surviving) == "Release notes",
                   await renameThroughSheet(""),
                   deck.customTabName(for: surviving) == nil else {

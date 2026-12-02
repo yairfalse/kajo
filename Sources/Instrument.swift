@@ -12,6 +12,7 @@ private struct CoreCall: Encodable {
     var request: Request? = nil
     var transport: TransportAction? = nil
     var commands: CommandsAction? = nil
+    var deck: DeckModel.Call? = nil
     var path: String? = nil
     var workspace: Workspace? = nil
     var name: String? = nil
@@ -326,7 +327,7 @@ struct NavigationTab: Codable, Sendable {
     }
 }
 
-struct NavigationEntry: Decodable, Sendable, Identifiable {
+struct NavigationEntry: Codable, Sendable, Identifiable {
     let root: String
     let name: String?
     let tabs: [NavigationTab]
@@ -373,6 +374,170 @@ struct AttentionSignal: Decodable {
     static func issue() throws -> String { try call(CoreCall(operation: "attention_token")) }
     static func read(_ request: Request) throws -> Self {
         try call(CoreCall(operation: "attention_signal", request: request))
+    }
+}
+
+/// The tab and pane model in the core, which both desktops draw. Every
+/// reply carries the whole view to draw afterwards.
+enum DeckModel {
+    struct View: Decodable, Equatable {
+        struct Tab: Decodable, Equatable {
+            let owner: UInt64
+            let split: UInt64?
+            let stacked: Bool
+            let title: String
+            let name: String?
+            let preferred: UInt64
+            let attention: Bool
+        }
+        struct Pane: Decodable, Equatable {
+            struct Pending: Decodable, Equatable {
+                let reason: String
+                let receipt: String
+            }
+            let id: UInt64
+            let attention_token: String
+            let pane_token: String
+            let source_id: String
+            let directory: String
+            let worktree: String?
+            let workspace: String
+            let agent: String?
+            let finished: Bool
+            let pending: Pending?
+            /// The pane's own title, without the tab's name.
+            let title: String
+            /// What Return calls this pane, naming its place in a split.
+            let return_title: String
+            let attention: String?
+        }
+        let tabs: [Tab]
+        let active: UInt64?
+        let panes: [Pane]
+        /// Workspaces with a live shell, most recently used first.
+        let live_roots: [String]
+
+        static let empty = View(tabs: [], active: nil, panes: [], live_roots: [])
+    }
+
+    struct Reply<Result: Decodable>: Decodable {
+        let result: Result
+        let view: View
+    }
+
+    /// A `null` result.
+    struct Nothing: Decodable {}
+
+    struct Open: Encodable {
+        enum Side: String, Encodable { case beside, stacked }
+        var directory: String
+        var worktree: String? = nil
+        var workspace: String? = nil
+        var agent: String? = nil
+        var split: Side? = nil
+    }
+
+    struct Inherited: Decodable {
+        let directory: String?
+        let worktree: String?
+        let workspace: String?
+    }
+
+    struct Layout: Decodable {
+        struct Tab: Decodable {
+            let title: String?
+            let directory: String
+            let split: String?
+            let stacked: Bool
+        }
+        let tabs: [Tab]
+        let skipped: Int
+    }
+
+    struct Attention: Decodable {
+        let workspace: String
+        let source: ContextSource
+    }
+
+    struct Next: Decodable {
+        let pane: UInt64
+        let reason: String
+    }
+
+    fileprivate struct PaneDirectory: Encodable {
+        let pane: UInt64
+        let directory: String
+    }
+
+    fileprivate struct Call: Encodable {
+        var action: String
+        var open: Open? = nil
+        var pane: UInt64? = nil
+        var forward: Bool? = nil
+        var offset: Int? = nil
+        var title: String? = nil
+        var name: String? = nil
+        var pane_token: String? = nil
+        var request: Request? = nil
+        var receipt: String? = nil
+        var workspace: String? = nil
+        var context_source: ContextSource? = nil
+        var root: String? = nil
+        var directories: [PaneDirectory]? = nil
+        var entry: NavigationEntry? = nil
+        var child_directory: String? = nil
+    }
+
+    private static func send<Result: Decodable>(_ request: Call) throws -> Reply<Result> {
+        try call(CoreCall(operation: "deck", deck: request))
+    }
+
+    static func view() throws -> View { try (send(Call(action: "view")) as Reply<Nothing?>).view }
+    static func open(_ open: Open) throws -> Reply<UInt64> { try send(Call(action: "open", open: open)) }
+    static func activate(_ pane: UInt64) throws -> View {
+        try (send(Call(action: "activate", pane: pane)) as Reply<Bool>).view
+    }
+    static func close(_ pane: UInt64) throws -> Reply<UInt64?> { try send(Call(action: "close", pane: pane)) }
+    static func closeAll() throws -> View { try (send(Call(action: "close_all")) as Reply<Nothing?>).view }
+    static func finished(_ pane: UInt64) throws -> View {
+        try (send(Call(action: "finished", pane: pane)) as Reply<Nothing?>).view
+    }
+    static func cycle(forward: Bool) throws -> UInt64? {
+        try (send(Call(action: "cycle", forward: forward)) as Reply<UInt64?>).result
+    }
+    static func moveTab(_ offset: Int) throws -> Reply<Bool> { try send(Call(action: "move_tab", offset: offset)) }
+    static func otherPane() throws -> UInt64? { try (send(Call(action: "other_pane")) as Reply<UInt64?>).result }
+    static func setProgramTitle(_ pane: UInt64, _ title: String) throws -> View {
+        try (send(Call(action: "set_program_title", pane: pane, title: title)) as Reply<Bool>).view
+    }
+    static func setTabName(_ pane: UInt64, _ name: String) throws -> View {
+        try (send(Call(action: "set_tab_name", pane: pane, name: name)) as Reply<Bool>).view
+    }
+    static func noteAttention(_ request: Request, receipt: String) throws -> Reply<Attention> {
+        try send(Call(action: "note_attention", request: request, receipt: receipt))
+    }
+    static func dismissAttention(workspace: String, source: ContextSource) throws -> View {
+        try (send(Call(action: "dismiss_attention", workspace: workspace, context_source: source))
+             as Reply<Nothing?>).view
+    }
+    static func nextAttention() throws -> Reply<Next?> { try send(Call(action: "next_attention")) }
+    static func workspacePane(_ root: String) throws -> UInt64? {
+        try (send(Call(action: "workspace_pane", root: root)) as Reply<UInt64?>).result
+    }
+    static func previousWorkspacePane() throws -> UInt64? {
+        try (send(Call(action: "previous_workspace_pane")) as Reply<UInt64?>).result
+    }
+    /// The tabs of `root` as a saved layout; `directories` holds each live shell's current directory.
+    static func layout(_ root: String, directories: [UInt64: String]) throws -> [NavigationTab] {
+        let listed = directories.map { PaneDirectory(pane: $0.key, directory: $0.value) }
+        return try (send(Call(action: "layout", root: root, directories: listed)) as Reply<[NavigationTab]>).result
+    }
+    /// A saved workspace resolved against the file system, refused if it does not fit.
+    static func prepareLayout(_ entry: NavigationEntry) throws -> Layout {
+        try (send(Call(action: "prepare_layout", entry: entry)) as Reply<Layout>).result
+    }
+    static func inherit(childDirectory: String?) throws -> Inherited {
+        try (send(Call(action: "inherit", child_directory: childDirectory)) as Reply<Inherited>).result
     }
 }
 

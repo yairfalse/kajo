@@ -116,7 +116,7 @@ final class Workshop: ObservableObject {
             let signal = try AttentionSignal.read(request)
             let receipt = UUID().uuidString.replacingOccurrences(of: "-", with: "")
             let (workspace, source) = try DispatchQueue.main.sync {
-                try terminals.note(signal, receipt: receipt)
+                try terminals.note(request, signal: signal, receipt: receipt)
             }
             recordContext {
                 try ContextSnapshot.recordAttention(workspace: workspace, reason: signal.reason, source: source)

@@ -265,6 +265,8 @@ pub struct View {
     pub tabs: Vec<TabView>,
     pub active: Option<PaneId>,
     pub panes: Vec<PaneView>,
+    /// `live_workspace_roots`, so a desktop can draw it without asking.
+    pub live_roots: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -290,6 +292,8 @@ pub struct PaneView {
     pub title: String,
     /// `title` with "(ended)" or "(failed)" once the program is gone.
     pub status_title: String,
+    /// What Return calls this pane (`Deck::return_title`).
+    pub return_title: String,
     /// The reason of the attention request nobody has answered yet.
     pub attention: Option<String>,
 }
@@ -396,9 +400,13 @@ impl Deck {
                     pane: pane.clone(),
                     title: pane.display_title(),
                     status_title: pane.status_title(),
+                    return_title: self
+                        .return_title(pane.id)
+                        .unwrap_or_else(|| pane.display_title()),
                     attention: pane.attention().map(str::to_owned),
                 })
                 .collect(),
+            live_roots: self.live_workspace_roots(),
         }
     }
 
@@ -969,6 +977,11 @@ mod tests {
         assert_eq!(titles, ["kajo", "vim notes.md"]);
         assert_eq!(view.panes[0].attention.as_deref(), Some("Review"));
         assert_eq!(view.panes[1].attention, None);
+        assert_eq!(view.panes[0].return_title, "Release (first pane)");
+        assert_eq!(view.panes[1].return_title, "Release (second pane)");
+        assert_eq!(view.live_roots, deck.live_workspace_roots());
+        deck.finished(split);
+        assert_eq!(deck.view().panes[1].status_title, "vim notes.md (ended)");
         let json = serde_json::to_value(&view).unwrap();
         assert_eq!(
             json["panes"][1]["pane_token"],
