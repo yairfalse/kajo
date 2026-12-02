@@ -38,37 +38,37 @@ impl Navigator {
         }
     }
 
+    /// The registry IDs of the commands below.
+    pub const COMMANDS: [&'static str; 3] = [
+        "builtin.workspaces",
+        "builtin.save-workspace",
+        "builtin.previous-workspace",
+    ];
+
     pub fn commands(&self) -> [palette::Entry; 3] {
+        let [workspaces, save, previous] = Self::COMMANDS;
         [
-            palette::Entry::new("Workspaces", "Open a saved or recent workspace", {
+            palette::Entry::command(workspaces, {
                 let navigator = self.clone();
                 move || {
                     let navigator = navigator.clone();
                     glib::spawn_future_local(async move { navigator.browse().await });
                 }
             }),
-            palette::Entry::new(
-                "Save Workspace",
-                "Name this workspace and save its shell layout",
-                {
-                    let navigator = self.clone();
-                    move || {
-                        let navigator = navigator.clone();
-                        glib::spawn_future_local(async move { navigator.save().await });
-                    }
-                },
-            ),
-            palette::Entry::new(
-                "Previous Workspace",
-                "Return to the last other live workspace",
-                {
-                    let navigator = self.clone();
-                    move || match navigator.deck.previous_workspace() {
-                        Ok(()) => navigator.status.set_text(""),
-                        Err(error) => navigator.error(&error),
-                    }
-                },
-            ),
+            palette::Entry::command(save, {
+                let navigator = self.clone();
+                move || {
+                    let navigator = navigator.clone();
+                    glib::spawn_future_local(async move { navigator.save().await });
+                }
+            }),
+            palette::Entry::command(previous, {
+                let navigator = self.clone();
+                move || match navigator.deck.previous_workspace() {
+                    Ok(()) => navigator.status.set_text(""),
+                    Err(error) => navigator.error(&error),
+                }
+            }),
         ]
     }
 

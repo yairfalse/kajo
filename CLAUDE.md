@@ -50,6 +50,15 @@ On macOS, `Workshop.swift` is the app model, `KajoView.swift` the window,
 Each `*Probe.swift` file is one `kajo --*-probe` self-test (`Probe.swift`
 lists them); none of them ships behaviour the app itself uses.
 
+On Linux, `desktop.rs` only starts the app. `workshop.rs` opens the window:
+`Workshop` holds the handles every action needs, each action is one of
+its methods, and `command_table()` maps every registry ID to one (a test
+keeps it equal to `BUILTINS`). `workshop_panel.rs` is the side panel,
+`workspace_state.rs` its saved projects and worktrees, `events.rs` the
+publication thread and main-loop events, `actions.rs` the
+keys and palette, `plugin_host.rs` plugin commands and Git Graph,
+`agents.rs` Toimija, `hints.rs` the hint line and `ui.rs` shared helpers.
+
 ### The core (`rust/`, the `kajo` lib)
 
 - **`core.rs`** — `Request`/`inspect`: the publication kinds (`json`,
@@ -101,7 +110,7 @@ change and needs the prose updated with it.
 Both desktops use `commands.rs` for palette rows, ranking, default
 shortcuts, the palette key (`palette_chord`) and binding assignments.
 On Linux every command is a window action named by its registry ID with
-the registry's keys (`apply_registry` in `desktop.rs`), so GTK's own
+the registry's keys (`apply_registry` in `actions.rs`), so GTK's own
 accelerators run them all. On macOS `Sources/Commands.swift` maps IDs to
 actions and `Sources/MainMenu.swift` only places them in the menu bar. Wiring the desktops into
 `deck.rs` for tab and pane decisions remains open. The plugin pane's

@@ -1,0 +1,169 @@
+//! Events the publication thread and background work send to the GTK main
+//! loop, and the loop that receives them.
+
+use crate::terminal::SourceRoute;
+use gtk::{glib, prelude::*};
+use kajo::attention::{issue_attention_token, AttentionSignal};
+use kajo::{context, inspect, transport::Server, Error, Result, Selection, ViewData, Workspace};
+use std::{
+    cell::Cell,
+    io::{Read, Write},
+    os::{fd::AsRawFd, unix::net::UnixStream},
+    path::PathBuf,
+    sync::{mpsc, Arc},
+    thread,
+    time::Duration,
+};
+
+pub(crate) type PublicationAck = mpsc::Sender<(Option<SourceRoute>, ViewData)>;
+
+pub(crate) enum Event {
+    Ready(PathBuf, Workspace),
+    Attention(AttentionSignal, String, mpsc::Sender<Result<SourceRoute>>),
+    Present(ViewData, Option<String>, Option<PublicationAck>),
+    Worktree(String, Result<String>),
+    Status(String),
+}
+
+#[derive(Clone)]
+pub(crate) struct EventSender {
+    queue: mpsc::SyncSender<Event>,
+    wake: Option<Arc<UnixStream>>,
+}
+
+impl EventSender {
+    pub(crate) fn send(&self, event: Event) -> Result<()> {
+        self.queue
+            .send(event)
+            .map_err(|_| Error::new("Kajo is closing."))?;
+        if let Some(wake) = &self.wake {
+            // One byte per enqueued event; the queue bounds pending writes.
+            (&**wake).write_all(&[1])?;
+        }
+        Ok(())
+    }
+}
+
+/// The receiving end: events, and the socket that wakes the main loop for each.
+pub(crate) struct EventReceiver {
+    events: mpsc::Receiver<Event>,
+    wake: Option<UnixStream>,
+}
+
+/// A bounded event queue whose sender wakes the GTK main loop.
+pub(crate) fn channel() -> (EventSender, EventReceiver) {
+    let (queue, events) = mpsc::sync_channel(8);
+    let (wake_reader, wake_writer) = UnixStream::pair()
+        .and_then(|(reader, writer)| {
+            reader.set_nonblocking(true)?;
+            Ok((Some(reader), Some(Arc::new(writer))))
+        })
+        .unwrap_or((None, None));
+    (
+        EventSender {
+            queue,
+            wake: wake_writer,
+        },
+        EventReceiver {
+            events,
+            wake: wake_reader,
+        },
+    )
+}
+
+/// Load the workspace, then serve publications on `server` until it stops.
+/// Attention requests and inspections go to the main loop, which answers
+/// each before its publisher is acknowledged; Return records them after.
+pub(crate) fn serve_publications(
+    server: Server,
+    path: PathBuf,
+    data: PathBuf,
+    publisher: EventSender,
+) {
+    thread::spawn(move || {
+        let event = match Workspace::load(&path) {
+            Ok(workspace) => Event::Ready(path, workspace),
+            Err(error) => Event::Status(format!("Workshop unavailable: {error}")),
+        };
+        if publisher.send(event).is_err() {
+            return;
+        }
+        if let Err(error) = server.serve(|request| {
+            if matches!(request.kind, Selection::Attention) {
+                let signal = AttentionSignal::read(request)?;
+                let reason = signal.reason.clone();
+                let receipt = issue_attention_token()?;
+                let (ack, applied) = mpsc::channel();
+                publisher
+                    .send(Event::Attention(signal, receipt, ack))
+                    .map_err(|_| Error::new("Kajo is closing."))?;
+                let (workspace, source) = applied
+                    .recv()
+                    .map_err(|_| Error::new("Kajo did not accept the attention request."))??;
+                if let Err(error) =
+                    context::record_attention(&data, &workspace, &reason, Some(source))
+                {
+                    let _ = publisher.send(Event::Status(format!("Return: {error}")));
+                }
+                return Ok(());
+            }
+            let view = inspect(&request)?;
+            let (ack, applied) = mpsc::channel();
+            publisher
+                .send(Event::Present(view, request.pane, Some(ack)))
+                .map_err(|_| Error::new("Kajo is closing."))?;
+            let (route, view) = applied
+                .recv()
+                .map_err(|_| Error::new("Kajo did not install the inspection."))?;
+            if let Some((workspace, source)) = route {
+                if let Err(error) =
+                    context::record_publication(&data, &workspace, &view, Some(source))
+                {
+                    let _ = publisher.send(Event::Status(format!("Return: {error}")));
+                }
+            }
+            Ok(())
+        }) {
+            let _ = publisher.send(Event::Status(error.to_string()));
+        }
+    });
+}
+
+/// Hand each event to `handle` on the main loop while `window` lives.
+pub(crate) fn listen(
+    window: &gtk::ApplicationWindow,
+    receiver: EventReceiver,
+    handle: impl Fn(Event) + 'static,
+) {
+    let EventReceiver { events, wake } = receiver;
+    let weak_window = window.downgrade();
+    let dispatch = move || {
+        if weak_window.upgrade().is_none() {
+            return glib::ControlFlow::Break;
+        }
+        match events.try_recv() {
+            Ok(event) => handle(event),
+            Err(mpsc::TryRecvError::Disconnected) => return glib::ControlFlow::Break,
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+        glib::ControlFlow::Continue
+    };
+    let source = if let Some(mut wake) = wake {
+        glib::source::unix_fd_add_local(wake.as_raw_fd(), glib::IOCondition::IN, move |_, _| {
+            if wake.read_exact(&mut [0]).is_ok() {
+                dispatch()
+            } else {
+                glib::ControlFlow::Continue
+            }
+        })
+    } else {
+        // Still serve the terminal if a wake socket cannot be allocated.
+        glib::timeout_add_local(Duration::from_millis(25), dispatch)
+    };
+    let source = Cell::new(Some(source));
+    window.connect_destroy(move |_| {
+        if let Some(source) = source.take() {
+            source.remove();
+        }
+    });
+}
