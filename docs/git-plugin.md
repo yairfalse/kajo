@@ -29,8 +29,9 @@ in place. Do not use a directory printed by terminal output; the list is
 built only from places Kajo already records, with one bounded
 `git rev-parse` per folder and no scanning or watching. Select a commit or invoke **Git: Inspect Selected Commit** on a hash
 selected in the terminal to open the same commit detail view. Show the full ID and parents;
-label which parent a merge diff is against. A later command can bring verified
-Toimija sessions alongside the worktree or ask Sykli about the **exact** commit.
+label which parent a merge diff is against. The Workflow plugin's
+**Sykli: Proof for Selected Commit** asks Sykli about that **exact** commit; a
+later command can bring verified Toimija sessions alongside the worktree.
 Git does not infer who owns a change, whether a check passed, or whether an
 agent has finished.
 

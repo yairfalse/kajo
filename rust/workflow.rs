@@ -1,6 +1,7 @@
 //! The bundled Workflow plugin, run as `kajo-workflow`: who works in a
 //! repository (`toimija sessions --json`), the proof of each branch (`sykli
-//! status --json`), the accepted knowledge (`ohjaa brief --knowledge-only`)
+//! status --json`) and of the commit selected in the terminal (`sykli status
+//! --commit`), the accepted knowledge (`ohjaa brief --knowledge-only`)
 //! and the recorded token usage (`vessa stats --period day`).
 //!
 //! Its manifest, `plugins/workflow.json`, has Kajo find each tool and offer
@@ -64,14 +65,24 @@ impl Tool {
     }
 }
 
+/// The command that asks Sykli about one commit, as the manifest names it.
+const COMMIT_PROOF: &str = "commit-proof";
+
 pub fn invoke(request: Invocation) -> Result<View> {
     if request.version != plugin::VERSION {
         return Err(Error::new("Unsupported Workflow plugin protocol."));
     }
-    let tool = Tool::ALL
-        .into_iter()
-        .find(|tool| tool.command() == request.command)
-        .ok_or_else(|| Error::new(format!("Unknown command {}.", request.command)))?;
+    // Read the selection before anything runs: it is terminal text.
+    let selected = (request.command == COMMIT_PROOF)
+        .then(|| selected_commit(&request.input))
+        .transpose()?;
+    let tool = match selected {
+        Some(_) => Tool::Sykli,
+        None => Tool::ALL
+            .into_iter()
+            .find(|tool| tool.command() == request.command)
+            .ok_or_else(|| Error::new(format!("Unknown command {}.", request.command)))?,
+    };
     let executable = request
         .tools
         .get(tool.name())
@@ -90,15 +101,21 @@ pub fn invoke(request: Invocation) -> Result<View> {
         .worktree
         .ok_or_else(|| Error::new("Run this from a tab in a Git worktree."))?;
     let worktree = Path::new(&worktree);
-    let part = match tool {
-        Tool::Toimija => sessions(&executable, worktree),
-        Tool::Sykli => proof(&executable, worktree),
+    let mut text = format!("Worktree: {}", worktree.display());
+    let mut title = tool.title();
+    let part = match (tool, &selected) {
+        (Tool::Toimija, _) => sessions(&executable, worktree),
+        (Tool::Sykli, Some(hash)) => {
+            title = "Sykli: Proof for Selected Commit";
+            text.push_str(&format!("\nSelected: {hash}"));
+            commit_proof(&executable, worktree, hash)
+        }
+        (Tool::Sykli, None) => proof(&executable, worktree),
         _ => {
             let report = ToolView::Ohjaa.read(&executable, worktree)?;
             return Ok(text_view(tool, report));
         }
     };
-    let text = format!("Worktree: {}", worktree.display());
     // The tool's own word that it is partial, or else what it could not give.
     let unknown = part.status.kept.iter().find(|row| row.label == "Unknown");
     let partial = part
@@ -117,7 +134,7 @@ pub fn invoke(request: Invocation) -> Result<View> {
             .then(|| format!("Kajo shows the first rows only: {cut} more did not fit in one view."))
     });
     Ok(View {
-        title: tool.title().into(),
+        title: title.into(),
         text,
         rows,
         partial,
@@ -476,6 +493,130 @@ fn proof(sykli: &Path, worktree: &Path) -> Part {
         part.list.push(row(GROUP, &label, &detail));
     }
     part
+}
+
+/// The selected text as a commit hash: 4 to 64 hexadecimal digits, in lower
+/// case. Nothing else reaches Sykli, so a selection is never read as a
+/// branch, another revision or an option.
+fn selected_commit(input: &Value) -> Result<String> {
+    let hash = input.as_str().unwrap_or_default().trim();
+    if !(4..=64).contains(&hash.len()) || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(Error::new(
+            "Select a commit hash in the terminal: 4 to 64 hexadecimal digits.",
+        ));
+    }
+    Ok(hash.to_ascii_lowercase())
+}
+
+/// What Sykli keeps for the commit `hash` names in `worktree`: its verdict,
+/// what that verdict establishes, and each run of the commit's tree.
+fn commit_proof(sykli: &Path, worktree: &Path, hash: &str) -> Part {
+    const GROUP: &str = "Proof · sykli";
+    let mut part = Part::default();
+    let args = ["status", "--commit", hash, "--json"];
+    let report = match tool_json("sykli", sykli, &args, worktree) {
+        Ok(report)
+            if report.code == Some(0) && report.json["schema"] == "sykli-commit-status.v1" =>
+        {
+            part.said(GROUP, "sykli", &report);
+            report.json
+        }
+        // Exit 2 is sykli's word that it cannot say, such as no such commit.
+        Ok(report) => {
+            let (code, said) = (exit(report.code), said(&report.stderr));
+            let schema = &report.json["schema"];
+            let detail = format!("sykli exited with {code}, schema {schema}{said}");
+            part.notice(GROUP, "Unknown", &detail);
+            return part;
+        }
+        Err(why) => {
+            part.notice(GROUP, "Unknown", &why);
+            return part;
+        }
+    };
+    // The answer must be about the selected commit, whatever sykli resolved.
+    let commit = text(&report["commit"]);
+    if !commit.to_ascii_lowercase().starts_with(hash) {
+        let detail = format!("sykli answered about commit {commit}, not {hash}");
+        part.notice(GROUP, "Unknown", &detail);
+        return part;
+    }
+    // A missing verdict or list is unknown, never none.
+    if !report["verdict"].is_string() {
+        part.notice(GROUP, "Unknown", "sykli's report has no verdict");
+    }
+    let runs = report["runs"].as_array();
+    if runs.is_none() {
+        part.notice(GROUP, "Unknown", "sykli's report has no list of runs");
+    }
+    match report["unreadable_runs"].as_array().map(Vec::len) {
+        None => part.notice(
+            GROUP,
+            "Unknown",
+            "sykli's report has no list of runs it could not read",
+        ),
+        Some(0) => {}
+        Some(count) => {
+            let plural = if count == 1 { "" } else { "s" };
+            part.partial = Some(format!(
+                "sykli could not read {count} run{plural} of this commit's tree."
+            ));
+        }
+    }
+    let mut list = |label: &str, detail: &str| part.list.push(row(GROUP, label, detail));
+    list("Commit", &commit);
+    let verdict = format!(
+        "{} · contract {}",
+        text(&report["verdict"]),
+        text(&report["contract"]["path"])
+    );
+    list("Verdict", &verdict);
+    if !report["conflict"].is_null() {
+        list("Conflict", &words(&report["conflict"]));
+    }
+    let count = |key: &str| {
+        let receipts = report[key].as_array();
+        receipts.map_or_else(|| "unknown".into(), |receipts| receipts.len().to_string())
+    };
+    let receipts = format!(
+        "{} current · {} historical",
+        count("current"),
+        count("historical")
+    );
+    list("Receipts", &receipts);
+    // Sykli's own account of what the verdict does and does not establish.
+    list("Sykli establishes", &text(&report["trust"]));
+    for run in runs.into_iter().flatten() {
+        let id = text(&run["run"]);
+        let label = format!(
+            "Run {} · {} · {}",
+            clip(&id, 12),
+            text(&run["state"]),
+            text(&run["outcome"])
+        );
+        let tasks = run["tasks"].as_array().map_or_else(
+            || "tasks unknown".to_string(),
+            |tasks| {
+                let task =
+                    |task: &Value| format!("{} {}", text(&task["name"]), text(&task["state"]));
+                tasks.iter().map(task).collect::<Vec<_>>().join(" · ")
+            },
+        );
+        let dirty = if run["dirty"] == true {
+            "dirty checkout · "
+        } else {
+            ""
+        };
+        list(&label, &format!("{dirty}{tasks}"));
+    }
+    part
+}
+
+/// A value in sykli's words: its text, or its JSON when it is not text.
+fn words(value: &Value) -> String {
+    value
+        .as_str()
+        .map_or_else(|| value.to_string(), str::to_string)
 }
 
 /// A field as text. Anything missing or null is "unknown".

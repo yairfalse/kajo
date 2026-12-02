@@ -7,6 +7,7 @@
   "commands": [
     {"id": "sessions", "label": "Toimija: Sessions", "context": "worktree", "requires": ["toimija"], "timeout_seconds": 20},
     {"id": "proof", "label": "Sykli: Proof Status", "context": "worktree", "requires": ["sykli"], "timeout_seconds": 20},
+    {"id": "commit-proof", "label": "Sykli: Proof for Selected Commit", "context": "worktree_selection", "requires": ["sykli"], "timeout_seconds": 20},
     {"id": "briefing", "label": "Ohjaa: Briefing", "context": "worktree", "requires": ["ohjaa"], "timeout_seconds": 10},
     {"id": "usage", "label": "Vessa: Token Usage", "requires": ["vessa"], "timeout_seconds": 45}
   ]

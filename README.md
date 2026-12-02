@@ -202,7 +202,9 @@ stealing focus. **Next Attention** jumps to the tab when you ask.
 
 The bundled **Workflow** plugin adds a command for each of these tools it
 finds: **Toimija: Sessions** (who works in this repository), **Sykli: Proof
-Status** (each branch's proof and review), **Ohjaa: Briefing** (accepted
+Status** (each branch's proof and review), **Sykli: Proof for Selected
+Commit** (what Sykli keeps for the hash selected in the terminal),
+**Ohjaa: Briefing** (accepted
 knowledge) and **Vessa: Token Usage** (recorded usage by UTC day). It looks
 on Kajo’s `PATH`, then in `~/.local/bin`, `~/.cargo/bin`, `/opt/homebrew/bin`
 and `/usr/local/bin`. When a tool says its report is partial, so does the

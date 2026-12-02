@@ -549,7 +549,7 @@ impl Workflow {
             scratch.script(
                 &format!("bin/{tool}"),
                 &format!(
-                    "/bin/pwd -P >> '{0}/tool-folders'\nprintf '%s|%s|%s\\n' \"${{TOIMIJA_STATE_DIR:-unset}}\" \"${{XDG_DATA_HOME:-unset}}\" \"${{SECRET:-unset}}\" >> '{0}/tool-env'\nif [ -f '{0}/{tool}.err' ]; then /bin/cat '{0}/{tool}.err' >&2; fi\n/bin/cat '{0}/{tool}.out'\nexit \"$(/bin/cat '{0}/{tool}.code')\"\n",
+                    "/bin/pwd -P >> '{0}/tool-folders'\nprintf '%s\\n' \"{tool} $*\" >> '{0}/tool-args'\nprintf '%s|%s|%s\\n' \"${{TOIMIJA_STATE_DIR:-unset}}\" \"${{XDG_DATA_HOME:-unset}}\" \"${{SECRET:-unset}}\" >> '{0}/tool-env'\nif [ -f '{0}/{tool}.err' ]; then /bin/cat '{0}/{tool}.err' >&2; fi\n/bin/cat '{0}/{tool}.out'\nexit \"$(/bin/cat '{0}/{tool}.code')\"\n",
                     scratch.0.display()
                 ),
             );
@@ -606,15 +606,7 @@ impl Workflow {
 
     fn run(&self, command: &str) -> (Value, Vec<Row>) {
         let reply = self.reply(command);
-        let rows = reply["view"]["rows"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|row| {
-                let field = |key: &str| row[key].as_str().unwrap().to_string();
-                (field("group"), field("label"), field("detail"))
-            })
-            .collect();
+        let rows = rows(&reply);
         (reply, rows)
     }
 
@@ -628,10 +620,63 @@ impl Workflow {
         self.run(command).1
     }
 
+    /// The rows of **Sykli: Proof for Selected Commit** for `selection`.
+    fn commit_proof(&self, selection: &str) -> (Value, Vec<Row>) {
+        let input = Value::from(selection).to_string();
+        let args = [
+            "plugin",
+            "run",
+            "kajo.workflow",
+            "commit-proof",
+            "--input",
+            &input,
+        ];
+        let reply = stdout_json(&self.kajo(&args));
+        let rows = rows(&reply);
+        (reply, rows)
+    }
+
+    /// Each tool run so far, as `tool arguments`, in order.
+    fn tool_runs(&self) -> String {
+        fs::read_to_string(self.scratch.0.join("tool-args")).unwrap_or_default()
+    }
+
     /// The folders the tools ran in, in order.
     fn tool_folders(&self) -> String {
         fs::read_to_string(self.scratch.0.join("tool-folders")).unwrap_or_default()
     }
+}
+
+/// A view's rows as group, label and detail; none when the reply is an error.
+fn rows(reply: &Value) -> Vec<Row> {
+    let rows = reply["view"]["rows"].as_array();
+    rows.into_iter()
+        .flatten()
+        .map(|row| {
+            let field = |key: &str| row[key].as_str().unwrap().to_string();
+            (field("group"), field("label"), field("detail"))
+        })
+        .collect()
+}
+
+const COMMIT: &str = "eb394b54dbe47769a1fbec68c9f22c82b298d00d";
+
+/// `sykli status --commit --json` for `COMMIT`: one run that passed.
+fn commit_report() -> Value {
+    json!({
+        "schema": "sykli-commit-status.v1", "commit": COMMIT,
+        "tree": "53712013168283ddd32515be689744e234ab638c",
+        "contract": {"hash": "6dbc", "path": "sykli.json"},
+        "verdict": "passed", "conflict": null,
+        "trust": "established: a valid receipt; not established: that the tasks ran",
+        "current": [{"digest": "37c0", "judgement": "verified", "outcome": "passed"}],
+        "historical": [],
+        "runs": [{"run": "8b31b111d2ddd7d46f759aa7d3125409", "state": "completed", "outcome": "passed",
+                  "dirty": false,
+                  "tasks": [{"name": "fmt", "state": "cached", "attempts": []},
+                            {"name": "test", "state": "passed", "attempts": ["passed"]}]}],
+        "unreadable_runs": []
+    })
 }
 
 fn sessions_report() -> Value {
@@ -728,6 +773,154 @@ fn the_workflow_plugin_shows_sessions_and_proof_for_the_worktree() {
     assert_eq!(proof[0].1, "Unknown");
     assert!(
         proof[0].2.ends_with("sykli printed no JSON (exit 1)"),
+        "{proof:?}"
+    );
+}
+
+#[test]
+fn the_workflow_plugin_asks_sykli_about_the_exact_selected_commit() {
+    let workflow = Workflow::new();
+    workflow.says("sykli", &commit_report().to_string(), 0);
+    // The selection as the terminal gives it: an abbreviation, with spaces.
+    let (reply, proof) = workflow.commit_proof(" eb394b5\n");
+    assert_eq!(reply["view"]["title"], "Sykli: Proof for Selected Commit");
+    assert_eq!(
+        reply["view"]["text"],
+        format!(
+            "Worktree: {}\nSelected: eb394b5",
+            workflow.worktree.display()
+        )
+    );
+    assert!(reply["view"]["partial"].is_null(), "{reply}");
+    assert_eq!(
+        proof,
+        [
+            row(PROOF, "Commit", COMMIT),
+            row(PROOF, "Verdict", "passed · contract sykli.json"),
+            row(PROOF, "Receipts", "1 current · 0 historical"),
+            row(
+                PROOF,
+                "Sykli establishes",
+                "established: a valid receipt; not established: that the tasks ran"
+            ),
+            row(
+                PROOF,
+                "Run 8b31b111d2dd · completed · passed",
+                "fmt cached · test passed"
+            ),
+        ]
+    );
+    // Sykli was asked once, about that hash, in the worktree.
+    assert_eq!(
+        workflow.tool_runs(),
+        "sykli status --commit eb394b5 --json\n"
+    );
+    assert_eq!(
+        workflow.tool_folders(),
+        format!("{}\n", workflow.worktree.display())
+    );
+}
+
+#[test]
+fn the_workflow_plugin_never_passes_a_selection_that_is_not_a_hash_to_sykli() {
+    let workflow = Workflow::new();
+    workflow.says("sykli", &commit_report().to_string(), 0);
+    // A name Git would resolve, an option, a command, too short, too long.
+    let long = "a".repeat(65);
+    // (Kajo itself refuses an empty selection before any plugin runs.)
+    for selection in ["HEAD", "--help", "abc; rm -rf /", "abc", &long] {
+        let input = Value::from(selection).to_string();
+        let output = workflow.kajo(&[
+            "plugin",
+            "run",
+            "kajo.workflow",
+            "commit-proof",
+            "--input",
+            &input,
+        ]);
+        assert!(!output.status.success(), "{selection:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr),
+            "kajo: Select a commit hash in the terminal: 4 to 64 hexadecimal digits.\n",
+            "{selection:?}"
+        );
+    }
+    assert_eq!(workflow.tool_runs(), "", "sykli must not run");
+}
+
+#[test]
+fn the_workflow_plugin_keeps_a_commit_sykli_cannot_judge_unknown() {
+    let workflow = Workflow::new();
+    let unknown = |why: &str| {
+        let (reply, proof) = workflow.commit_proof("eb394b5");
+        assert_eq!(proof.len(), 1, "{proof:?}");
+        assert_eq!(proof[0].1, "Unknown", "{proof:?}");
+        assert!(proof[0].2.contains(why), "{proof:?}");
+        // Unknown is never a complete-looking view.
+        assert!(!reply["view"]["partial"].is_null(), "{reply}");
+    };
+    // No such commit: sykli's own words.
+    workflow.says("sykli", "", 2);
+    workflow.says_on_stderr("sykli", "error: \"eb394b5\" does not name a commit\n");
+    unknown("sykli printed no JSON (exit 2): error: \"eb394b5\" does not name a commit");
+    workflow.says_on_stderr("sykli", "");
+    // Another report than the one asked for.
+    workflow.says("sykli", &branch_report(&["main"]).to_string(), 0);
+    unknown("schema \"sykli-branch-status.v1\"");
+    // An answer about another commit than the selected one.
+    let mut report = commit_report();
+    report["commit"] = json!("0123456789abcdef0123456789abcdef01234567");
+    workflow.says("sykli", &report.to_string(), 0);
+    unknown("sykli answered about commit 0123456789abcdef0123456789abcdef01234567, not eb394b5");
+    report["commit"] = Value::Null;
+    workflow.says("sykli", &report.to_string(), 0);
+    unknown("sykli answered about commit unknown, not eb394b5");
+}
+
+#[test]
+fn the_workflow_plugin_never_shows_a_missing_verdict_or_unread_runs_as_complete() {
+    let workflow = Workflow::new();
+    let mut report = commit_report();
+    report["unreadable_runs"] = json!(["9f00", "9f01"]);
+    report["conflict"] = json!("a recorded failure is newer than the pass");
+    workflow.says("sykli", &report.to_string(), 0);
+    let (reply, proof) = workflow.commit_proof("EB394B5");
+    assert_eq!(
+        reply["view"]["partial"],
+        "sykli could not read 2 runs of this commit's tree."
+    );
+    assert!(
+        proof.contains(&row(
+            PROOF,
+            "Conflict",
+            "a recorded failure is newer than the pass"
+        )),
+        "{proof:?}"
+    );
+    // Missing fields are unknown, never none or zero.
+    for key in ["verdict", "runs", "current", "unreadable_runs", "contract"] {
+        report.as_object_mut().unwrap().remove(key);
+    }
+    workflow.says("sykli", &report.to_string(), 0);
+    let (reply, proof) = workflow.commit_proof("eb394b5");
+    assert_eq!(reply["view"]["partial"], "sykli's report has no verdict");
+    assert_eq!(
+        proof[..5],
+        [
+            row(PROOF, "Unknown", "sykli's report has no verdict"),
+            row(PROOF, "Unknown", "sykli's report has no list of runs"),
+            row(
+                PROOF,
+                "Unknown",
+                "sykli's report has no list of runs it could not read"
+            ),
+            row(PROOF, "Commit", COMMIT),
+            row(PROOF, "Verdict", "unknown · contract unknown"),
+        ],
+        "{proof:?}"
+    );
+    assert!(
+        proof.contains(&row(PROOF, "Receipts", "unknown current · 0 historical")),
         "{proof:?}"
     );
 }
