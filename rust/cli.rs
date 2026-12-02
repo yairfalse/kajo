@@ -10,7 +10,7 @@ use std::{
 #[cfg(target_os = "macos")]
 const OPEN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-const USAGE: &str = "Usage: kajo [open]  (open the desktop app)\n       kajo view json < file.json\n       kajo inspect commit HEX [DIRECTORY]\n       kajo inspect path PATH [DIRECTORY]\n       kajo plugin add ID LABEL [--worktree|--selection|--worktree-selection] [--confirm] -- EXECUTABLE [ARG ...]\n       kajo plugin import MANIFEST [--apply]\n       kajo plugin run MANIFEST|ID [COMMAND] [--worktree PATH] [--input JSON] [--confirm]\n       kajo plugin list\n       kajo plugin remove ID\n       kajo plugin disable|enable ID\n       kajo preferences export\n       kajo preferences import FILE [--apply]\nRun the Kajo desktop app before publishing. Inspection is local and read-only.";
+const USAGE: &str = "Usage: kajo [open]  (open the desktop app)\n       kajo --version\n       kajo view json < file.json\n       kajo inspect commit HEX [DIRECTORY]\n       kajo inspect path PATH [DIRECTORY]\n       kajo plugin add ID LABEL [--worktree|--selection|--worktree-selection] [--confirm] -- EXECUTABLE [ARG ...]\n       kajo plugin import MANIFEST [--apply]\n       kajo plugin run MANIFEST|ID [COMMAND] [--worktree PATH] [--input JSON] [--confirm]\n       kajo plugin list\n       kajo plugin remove ID\n       kajo plugin disable|enable ID\n       kajo preferences export\n       kajo preferences import FILE [--apply]\nRun the Kajo desktop app before publishing. Inspection is local and read-only.";
 
 #[cfg(target_os = "macos")]
 fn open_desktop() -> Result<()> {
@@ -100,6 +100,10 @@ fn publish(args: &[String]) -> Result<()> {
         [plugin, action, rest @ ..] if plugin == "plugin" => return manage_plugin(action, rest),
         [preferences, action, rest @ ..] if preferences == "preferences" => {
             return manage_preferences(action, rest)
+        }
+        [version] if version == "--version" || version == "version" => {
+            println!("kajo {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
         }
         [help] if help == "help" || help == "--help" => {
             println!("{USAGE}");

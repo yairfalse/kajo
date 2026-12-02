@@ -1,0 +1,159 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: kajo
+Source: https://github.com/yairfalse/kajo
+Comment: The vendored crates' stanzas are generated from `cargo metadata
+ --all-features`; each crate's own license files are under vendor/.
+
+Files: *
+Copyright: 2026 Kajo contributors
+License: MIT
+
+Files: vendor/autocfg-*
+       vendor/bitflags-*
+       vendor/cfg-expr-*
+       vendor/equivalent-*
+       vendor/field-offset-*
+       vendor/futures-channel-*
+       vendor/futures-core-*
+       vendor/futures-executor-*
+       vendor/futures-io-*
+       vendor/futures-macro-*
+       vendor/futures-task-*
+       vendor/futures-util-*
+       vendor/hashbrown-*
+       vendor/heck-*
+       vendor/indexmap-*
+       vendor/itoa-*
+       vendor/libc-*
+       vendor/pin-project-lite-*
+       vendor/pkg-config-*
+       vendor/proc-macro-crate-*
+       vendor/proc-macro2-*
+       vendor/quote-*
+       vendor/rustc_version-*
+       vendor/semver-*
+       vendor/serde-*
+       vendor/serde_core-*
+       vendor/serde_derive-*
+       vendor/serde_json-*
+       vendor/serde_spanned-*
+       vendor/smallvec-*
+       vendor/syn-*
+       vendor/system-deps-*
+       vendor/toml-*
+       vendor/toml_datetime-*
+       vendor/toml_edit-*
+       vendor/toml_parser-*
+       vendor/toml_writer-*
+       vendor/windows-sys-*
+       vendor/windows-targets-*
+       vendor/windows_aarch64_gnullvm-*
+       vendor/windows_aarch64_msvc-*
+       vendor/windows_i686_gnu-*
+       vendor/windows_i686_gnullvm-*
+       vendor/windows_i686_msvc-*
+       vendor/windows_x86_64_gnu-*
+       vendor/windows_x86_64_gnullvm-*
+       vendor/windows_x86_64_msvc-*
+Copyright: The authors of each crate, as its own files say
+License: MIT or Apache-2.0
+
+Files: vendor/cairo-rs-*
+       vendor/cairo-sys-rs-*
+       vendor/gdk-pixbuf-*
+       vendor/gdk-pixbuf-sys-*
+       vendor/gdk4-*
+       vendor/gdk4-sys-*
+       vendor/gio-*
+       vendor/gio-sys-*
+       vendor/glib-*
+       vendor/glib-macros-*
+       vendor/glib-sys-*
+       vendor/gobject-sys-*
+       vendor/graphene-rs-*
+       vendor/graphene-sys-*
+       vendor/gsk4-*
+       vendor/gsk4-sys-*
+       vendor/gtk4-*
+       vendor/gtk4-macros-*
+       vendor/gtk4-sys-*
+       vendor/memoffset-*
+       vendor/pango-*
+       vendor/pango-sys-*
+       vendor/slab-*
+       vendor/version-compare-*
+       vendor/vte4-*
+       vendor/vte4-sys-*
+       vendor/winnow-*
+       vendor/zmij-*
+Copyright: The authors of each crate, as its own files say
+License: MIT
+
+Files: vendor/unicode-ident-*
+Copyright: The authors of each crate, as its own files say
+License: (MIT or Apache-2.0) and Unicode-3.0
+
+Files: vendor/target-lexicon-*
+Copyright: The authors of each crate, as its own files say
+License: Apache-2.0 with LLVM exception
+
+Files: vendor/io-lifetimes-*
+Copyright: The authors of each crate, as its own files say
+License: Apache-2.0 with LLVM exception or Apache-2.0 or MIT
+
+Files: vendor/memchr-*
+Copyright: The authors of each crate, as its own files say
+License: Unlicense or MIT
+
+License: MIT
+ Permission is hereby granted, free of charge, to any person obtaining a copy
+ of this software and associated documentation files (the "Software"), to deal
+ in the Software without restriction, including without limitation the rights
+ to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ copies of the Software, and to permit persons to whom the Software is
+ furnished to do so, subject to the following conditions:
+ .
+ The above copyright notice and this permission notice shall be included in all
+ copies or substantial portions of the Software.
+ .
+ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ SOFTWARE.
+
+License: Apache-2.0
+ On Debian systems, the full text is in /usr/share/common-licenses/Apache-2.0.
+
+License: Apache-2.0 with LLVM exception
+ The Apache License 2.0, whose full text is in
+ /usr/share/common-licenses/Apache-2.0, with the LLVM exception as the
+ crates' own LICENSE files state it.
+
+License: Unlicense
+ This is free and unencumbered software released into the public domain.
+ .
+ Anyone is free to copy, modify, publish, use, compile, sell, or distribute
+ this software, either in source code form or as a compiled binary, for any
+ purpose, commercial or non-commercial, and by any means.
+ .
+ In jurisdictions that recognize copyright laws, the author or authors of this
+ software dedicate any and all copyright interest in the software to the public
+ domain. We make this dedication for the benefit of the public at large and to
+ the detriment of our heirs and successors. We intend this dedication to be an
+ overt act of relinquishment in perpetuity of all present and future rights to
+ this software under copyright law.
+ .
+ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ AUTHORS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN
+ ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
+ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+ .
+ For more information, please refer to <https://unlicense.org>
+
+License: Unicode-3.0
+ The text is in vendor/unicode-ident-*/LICENSE-UNICODE.

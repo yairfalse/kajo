@@ -77,7 +77,18 @@ The rest is in the palette, and in [all shortcuts](docs/shortcuts.md).
 
 ## Install
 
-Today, [build from source](#contributing). From the checkout, `make run`
+On macOS 14 or later with Apple silicon:
+
+```sh
+brew install --cask yairfalse/kajo/kajo
+```
+
+On Ubuntu 24.04 (arm64), install the `.deb` from the
+[latest release](https://github.com/yairfalse/kajo/releases/latest); other
+Linux systems can use its archive. [Install and remove Kajo](docs/install.md)
+lists every download.
+
+Or [build from source](#contributing). From the checkout, `make run`
 builds and launches Kajo. To install a local copy, use `make install` or
 create an archive for your OS and CPU with `make package`. Both include
 the standalone `kajo` CLI. You do not need Ghostty installed.
@@ -98,9 +109,8 @@ its absolute path from another directory.
 Git is required for worktree registration and commit inspection. Path metadata
 and JSON inspection do not require it.
 
-**Planned distribution:** prebuilt downloads on GitHub Releases, Homebrew
-installation on macOS, and DEB and RPM packages on Linux. These options are
-not available yet.
+Fedora and Ubuntu package repositories, and packages for x86_64, come
+later.
 
 ## Instruments & plugins
 

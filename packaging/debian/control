@@ -1,0 +1,22 @@
+Source: kajo
+Section: utils
+Priority: optional
+Maintainer: Yair Etziony <154441282+yairfalse@users.noreply.github.com>
+Build-Depends: debhelper-compat (= 13),
+               cargo-1.97,
+               rustc-1.97,
+               pkgconf,
+               libgtk-4-dev,
+               libvte-2.91-gtk4-dev,
+               make
+Standards-Version: 4.6.2
+Homepage: https://github.com/yairfalse/kajo
+Rules-Requires-Root: no
+
+Package: kajo
+Architecture: any
+Depends: ${shlibs:Depends}, ${misc:Depends}, git
+Description: terminal workbench: your shell, and native instruments beside it
+ Kajo is a terminal workbench on GTK 4 and VTE: your shell first, with native
+ instruments beside it. Plugins add commands to it with one manifest file;
+ Git and Workflow come with it.
