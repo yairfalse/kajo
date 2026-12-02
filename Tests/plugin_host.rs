@@ -1288,11 +1288,11 @@ fn the_workflow_plugin_keeps_what_a_tool_said_beside_a_usable_report() {
 }
 
 #[test]
-fn the_workflow_plugin_reads_at_most_8_mib_of_a_tools_report() {
+fn the_workflow_plugin_reads_at_most_2_mib_of_a_tools_report() {
     let workflow = Workflow::new();
     // Valid JSON with a long warning, just over the limit.
     let long = json!({"sessions": [], "coverage": {"status": "available"},
-                      "warnings": [{"message": "w".repeat(8 * 1024 * 1024)}]});
+                      "warnings": [{"message": "w".repeat(2 * 1024 * 1024)}]});
     workflow.says("toimija", &long.to_string(), 0);
     workflow.says_on_stderr("toimija", "toimija: listing every marker\n");
     assert_eq!(
@@ -1300,7 +1300,7 @@ fn the_workflow_plugin_reads_at_most_8_mib_of_a_tools_report() {
         [row(
             SESSIONS,
             "Unknown",
-            "toimija's report is over 8 MiB: toimija: listing every marker"
+            "toimija's report is over 2 MiB: toimija: listing every marker"
         )]
     );
 }
@@ -1339,5 +1339,28 @@ fn the_workflow_plugin_says_when_it_cut_what_a_tool_said() {
         sessions.contains(&cut),
         "{:?}",
         &sessions[sessions.len() - 3..]
+    );
+}
+
+#[test]
+fn the_workflow_plugin_counts_every_entry_of_a_report_too_long_to_show() {
+    let workflow = Workflow::new();
+    // Many entries small enough to fit within the report limit.
+    let warnings: Vec<Value> = (0..100_000).map(|_| json!({"message": "w"})).collect();
+    let session = json!({"agent": ["a"], "intent": "i"});
+    let report = json!({"sessions": vec![session; 10_000], "warnings": warnings,
+                        "coverage": {"status": "available"}});
+    assert!(report.to_string().len() < 2 * 1024 * 1024);
+    workflow.says("toimija", &report.to_string(), 0);
+    let (_, rows) = workflow.run("sessions");
+    let shown = rows.iter().filter(|row| row.0 == SESSIONS).count();
+    let cut = |label: &str| {
+        let row = rows.iter().find(|row| row.1 == label).unwrap();
+        row.2.split(' ').next().unwrap().parse::<usize>().unwrap()
+    };
+    // Every warning and session is either shown or counted.
+    assert_eq!(
+        shown + cut("Warnings not shown") + cut("More rows"),
+        100_000 + 10_000
     );
 }

@@ -9,7 +9,7 @@
 
 use crate::{
     plugin::{self, Context, Invocation, Manifest, OutputFormat, PluginCommand, Row, View},
-    workbench::{capture, Keep, ToolView},
+    workbench::{capture, Keep, ToolView, Watch},
     Error, Result,
 };
 use serde_json::Value;
@@ -17,13 +17,12 @@ use std::{
     env, fs,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
-    time::{Duration, Instant},
 };
 
 pub const ID: &str = "kajo.workflow";
-/// The most of a tool's JSON report the plugin reads: far more than a view
-/// can show, and a bound on what a noisy tool can make it hold.
-const REPORT_LIMIT: usize = 8 * 1024 * 1024;
+/// The most of a tool's JSON report the plugin reads: twice what a view can
+/// show, and a bound on what a noisy tool can make it hold.
+const REPORT_LIMIT: usize = 2 * plugin::REPLY_LIMIT;
 /// The executable, installed beside Kajo's own.
 pub const EXECUTABLE: &str = "kajo-workflow";
 
@@ -170,30 +169,22 @@ pub fn invoke(request: Invocation, tools: &Tools) -> Result<View> {
     let executable = tools
         .path(tool)
         .ok_or_else(|| Error::new(format!("{} is not installed.", tool.name())))?;
-    // Kajo stops the plugin's process group, and with it the tool and what
-    // the tool started, at the command's deadline or when its view closes.
-    // The tools stay in that group; this deadline only backs Kajo's up when
-    // the plugin runs on its own.
-    let deadline = Instant::now() + tool.command().timeout() + Duration::from_secs(5);
+    // Each tool runs in the plugin's process group, which Kajo stops as one
+    // at the command's deadline or when its view closes, and a terminal on
+    // Ctrl-C: the tool and whatever it started go with the plugin.
     if tool == Tool::Vessa {
         // Usage is recorded per user, not per checkout.
         let home = env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from);
-        return Ok(text_view(
-            ToolView::Vessa.read(executable, &home, deadline)?,
-        ));
+        return Ok(text_view(ToolView::Vessa.read(executable, &home)?));
     }
     let worktree = request
         .worktree
         .ok_or_else(|| Error::new("Run this from a tab in a Git worktree."))?;
     let worktree = Path::new(&worktree);
     let part = match tool {
-        Tool::Toimija => sessions(executable, worktree, deadline),
-        Tool::Sykli => proof(executable, worktree, deadline),
-        _ => {
-            return Ok(text_view(
-                ToolView::Ohjaa.read(executable, worktree, deadline)?,
-            ))
-        }
+        Tool::Toimija => sessions(executable, worktree),
+        Tool::Sykli => proof(executable, worktree),
+        _ => return Ok(text_view(ToolView::Ohjaa.read(executable, worktree)?)),
     };
     let text = format!("Worktree: {}", worktree.display());
     // Count the text as Kajo reads it: JSON, where a quote, a backslash or a
@@ -218,9 +209,40 @@ fn text_view(view: crate::ViewData) -> View {
 /// its warnings, and its list.
 #[derive(Default)]
 struct Part {
-    status: Vec<Row>,
-    warnings: Vec<Row>,
-    list: Vec<Row>,
+    status: Rows,
+    warnings: Rows,
+    list: Rows,
+}
+
+/// Rows in order, the first of them only: as many as one reply could show.
+/// The rest are counted, never held, so a report of many small entries
+/// cannot fill memory.
+#[derive(Default)]
+struct Rows {
+    kept: Vec<Row>,
+    bytes: usize,
+    /// Rows after the kept ones.
+    dropped: usize,
+}
+
+impl Rows {
+    fn push(&mut self, row: Row) {
+        let size = size(&row);
+        if self.dropped == 0
+            && self.kept.len() < plugin::ROW_LIMIT
+            && self.bytes + size <= plugin::REPLY_LIMIT
+        {
+            self.bytes += size;
+            self.kept.push(row);
+        } else {
+            self.dropped += 1;
+        }
+    }
+}
+
+/// A row's bytes in a reply: its JSON and a separator.
+fn size(row: &Row) -> usize {
+    serde_json::to_string(row).map_or(plugin::REPLY_LIMIT, |json| json.len()) + 1
 }
 
 impl Part {
@@ -257,19 +279,22 @@ fn fit(part: Part, heading: usize) -> Vec<Row> {
         warnings,
         list,
     } = part;
+    // Rows a part did not hold could never be shown: count them as cut.
+    let mut warnings_cut = warnings.dropped;
+    let mut rows_cut = status.dropped + list.dropped;
     let ordered = status
+        .kept
         .into_iter()
         .map(|row| (false, row))
-        .chain(warnings.into_iter().map(|row| (true, row)))
-        .chain(list.into_iter().map(|row| (false, row)));
+        .chain(warnings.kept.into_iter().map(|row| (true, row)))
+        .chain(list.kept.into_iter().map(|row| (false, row)));
     // Leave room for the title, the text and the two rows that count cuts.
     let mut used = heading + 1024;
     let mut full = false;
-    let (mut warnings_cut, mut rows_cut) = (0, 0);
     let mut rows = Vec::new();
     for (warning, row) in ordered {
         if !full {
-            used += serde_json::to_string(&row).map_or(usize::MAX / 2, |json| json.len()) + 1;
+            used += size(&row);
             full = rows.len() == plugin::ROW_LIMIT - 2 || used > plugin::REPLY_LIMIT;
             if !full {
                 rows.push(row);
@@ -308,16 +333,14 @@ fn tool_json(
     executable: &Path,
     args: &[&str],
     directory: &Path,
-    deadline: Instant,
 ) -> std::result::Result<Report, String> {
     let output = capture(
         executable,
         args,
         directory,
-        deadline,
         Keep::First,
         REPORT_LIMIT,
-        false,
+        Watch::Caller,
     )
     .map_err(|error| format!("Could not run {tool}: {error}"))?;
     let code = output.code;
@@ -361,16 +384,10 @@ fn said(stderr: &str) -> String {
     format!(": {kept}")
 }
 
-fn sessions(toimija: &Path, worktree: &Path, deadline: Instant) -> Part {
+fn sessions(toimija: &Path, worktree: &Path) -> Part {
     const GROUP: &str = "Sessions · toimija";
     let mut part = Part::default();
-    let (code, report) = match tool_json(
-        "toimija",
-        toimija,
-        &["sessions", "--json"],
-        worktree,
-        deadline,
-    ) {
+    let (code, report) = match tool_json("toimija", toimija, &["sessions", "--json"], worktree) {
         Ok(
             report @ Report {
                 code: Some(0 | 4), ..
@@ -453,10 +470,10 @@ fn sessions(toimija: &Path, worktree: &Path, deadline: Instant) -> Part {
     part
 }
 
-fn proof(sykli: &Path, worktree: &Path, deadline: Instant) -> Part {
+fn proof(sykli: &Path, worktree: &Path) -> Part {
     const GROUP: &str = "Proof · sykli";
     let mut part = Part::default();
-    let report = match tool_json("sykli", sykli, &["status", "--json"], worktree, deadline) {
+    let report = match tool_json("sykli", sykli, &["status", "--json"], worktree) {
         Ok(report)
             if report.code == Some(0) && report.json["schema"] == "sykli-branch-status.v1" =>
         {

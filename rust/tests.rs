@@ -752,10 +752,10 @@ fn workbench_tool_preserves_nonzero_exit_and_explicit_worktree() {
         .success());
     let command = fixture.0.join("ohjaa");
     symlink("/usr/bin/false", &command).unwrap();
-    let view = ToolView::Ohjaa.read(&command, &fixture.0, soon()).unwrap();
+    let view = ToolView::Ohjaa.read(&command, &fixture.0).unwrap();
     assert_eq!(view.title, "ohjaa brief --knowledge-only");
     assert!(view.text.contains("Exit: 1") && view.text.contains("Worktree: "));
-    assert!(ToolView::Vessa.read(&command, &fixture.0, soon()).is_err());
+    assert!(ToolView::Vessa.read(&command, &fixture.0).is_err());
 }
 
 #[test]
@@ -801,14 +801,9 @@ fn workflow_offers_only_the_commands_of_the_tools_it_finds() {
     }
 }
 
-/// A deadline far enough off for any fixture tool.
-fn soon() -> std::time::Instant {
-    std::time::Instant::now() + std::time::Duration::from_secs(30)
-}
-
 #[test]
 fn a_tool_that_times_out_is_stopped_with_the_processes_it_started() {
-    use crate::workbench::{capture, Keep, PREVIEW_LIMIT};
+    use crate::workbench::{capture, Keep, Watch, PREVIEW_LIMIT};
     use std::{
         os::unix::fs::PermissionsExt,
         time::{Duration, Instant},
@@ -831,10 +826,9 @@ fn a_tool_that_times_out_is_stopped_with_the_processes_it_started() {
         &tool,
         &[],
         &fixture.0,
-        deadline,
         Keep::First,
         PREVIEW_LIMIT,
-        true,
+        Watch::Until(deadline),
     );
     assert_eq!(result.err().unwrap().to_string(), "The tool timed out.");
     let helper: libc::pid_t = fs::read_to_string(&pid_file)
@@ -857,7 +851,7 @@ fn a_tool_that_times_out_is_stopped_with_the_processes_it_started() {
 
 #[test]
 fn a_tool_runs_in_the_callers_process_group_unless_given_its_own() {
-    use crate::workbench::{capture, Keep, PREVIEW_LIMIT};
+    use crate::workbench::{capture, Keep, Watch, PREVIEW_LIMIT};
     use std::{
         os::unix::fs::PermissionsExt,
         time::{Duration, Instant},
@@ -868,17 +862,12 @@ fn a_tool_runs_in_the_callers_process_group_unless_given_its_own() {
     fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
     let ours = unsafe { libc::getpgrp() };
     for own in [false, true] {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let output = capture(
-            &tool,
-            &[],
-            &fixture.0,
-            deadline,
-            Keep::First,
-            PREVIEW_LIMIT,
-            own,
-        )
-        .unwrap();
+        let watch = if own {
+            Watch::Until(Instant::now() + Duration::from_secs(10))
+        } else {
+            Watch::Caller
+        };
+        let output = capture(&tool, &[], &fixture.0, Keep::First, PREVIEW_LIMIT, watch).unwrap();
         let text = String::from_utf8(output.stdout).unwrap();
         let [pid, group]: [libc::pid_t; 2] = text
             .split_whitespace()
@@ -913,7 +902,7 @@ fn vessa_warnings_stay_whole_above_a_cut_history() {
     )
     .unwrap();
     fs::set_permissions(&command, fs::Permissions::from_mode(0o755)).unwrap();
-    let view = ToolView::Vessa.read(&command, &fixture.0, soon()).unwrap();
+    let view = ToolView::Vessa.read(&command, &fixture.0).unwrap();
     let warning = view
         .text
         .find("warning: 3 sessions could not be read")
@@ -952,7 +941,7 @@ fn a_vessa_line_longer_than_the_limit_keeps_its_end_and_says_it_was_cut() {
         )
         .unwrap();
         fs::set_permissions(&command, fs::Permissions::from_mode(0o755)).unwrap();
-        let view = ToolView::Vessa.read(&command, &fixture.0, soon()).unwrap();
+        let view = ToolView::Vessa.read(&command, &fixture.0).unwrap();
         let notice = "[Earlier output cut: showing the last 128 KiB, from inside its last line]\n…";
         let (_, kept) = view
             .text
@@ -990,7 +979,7 @@ fn long_vessa_usage_keeps_the_newest_days_and_says_earlier_ones_were_cut() {
     )
     .unwrap();
     fs::set_permissions(&command, fs::Permissions::from_mode(0o755)).unwrap();
-    let view = ToolView::Vessa.read(&command, &fixture.0, soon()).unwrap();
+    let view = ToolView::Vessa.read(&command, &fixture.0).unwrap();
     assert!(view.text.contains("day 03999 ·"), "the newest day was cut");
     assert!(!view.text.contains("day 00000 ·"));
     let notice = "[Earlier output cut: showing the last 128 KiB]";
