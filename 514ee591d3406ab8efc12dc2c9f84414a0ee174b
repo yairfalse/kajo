@@ -1,0 +1,39 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "514ee591d3406ab8efc12dc2c9f84414a0ee174b",
+  "head": "ba6c4d934ed27e5ffabf350a72d4f4083db968d3",
+  "base": "3b848a60602c1beac2eeec6d61b79a59d41ff03d",
+  "level": "blocking",
+  "findings": [
+    {
+      "level": "blocking",
+      "text": "rust/cli.rs:286 — Existing registrations can still have IDs ending in `.json`, so running one by ID reads a manifest from the current directory and can execute a different program."
+    },
+    {
+      "level": "blocking",
+      "text": "rust/workbench.rs:390 — Agent Sessions discards stderr on exits 0 and 4, so a valid report can hide Toimija’s warnings from the roster."
+    },
+    {
+      "level": "blocking",
+      "text": "examples/workflow-instrument/main.rs:144 — The workflow instrument discards stderr from both tools, including warnings that accompany valid JSON and diagnostics that explain failures."
+    },
+    {
+      "level": "blocking",
+      "text": "rust/workbench.rs:167 — When Vessa’s newest line alone exceeds 128 KiB and ends with a newline, the truncation code discards the entire retained tail and shows no history."
+    },
+    {
+      "level": "look",
+      "text": "sykli.json:3 — The contract declares checks but does not enforce them on the default branch by itself, despite the commit’s claim that it gates that branch."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [
+    "claude"
+  ],
+  "independent": "yes",
+  "at": 1796213126,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v2",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0
+}
