@@ -1,0 +1,43 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "e57aa506de1aefcd1b9dd1bceb6bb8b909111723",
+  "head": "a4f0d43ff668f64dcf7551cbabada141cfba4118",
+  "base": "2ac01705fa8bab940d289bdeafec84f7630ef009",
+  "level": "blocking",
+  "findings": [
+    {
+      "level": "blocking",
+      "text": "rust/workflow.rs:451 A JSON report under 8 MiB can expand into hundreds of megabytes because Workflow builds every display row before enforcing the reply limit, so a noisy tool can still exhaust memory."
+    },
+    {
+      "level": "blocking",
+      "text": "rust/workbench.rs:310 When Workflow runs directly, its fallback timeout kills only the tool process and leaves any helpers it started running."
+    },
+    {
+      "level": "look",
+      "text": "rust/workflow.rs:313 The desktop tools now inherit the plugin host’s restricted environment, so helpers outside the system PATH and settings supplied through environment variables can stop working even when Kajo finds the tool itself."
+    },
+    {
+      "level": "look",
+      "text": "Tests/plugin_host.rs:1330 The tests verify process group membership and Agent Sessions timeout cleanup, but never cancel a running Workflow command through the plugin host and check that its helper stops."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [
+    "claude"
+  ],
+  "independent": "yes",
+  "at": 1796224827,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v2",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0,
+  "reviewer_program": {
+    "path": "/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js",
+    "sha256": "0e0c66f50074965a40cbd12f625b0a35963baf41bbd8c201a93e32fddbe2e073",
+    "interpreter": {
+      "path": "/opt/homebrew/Cellar/node/26.13.1/bin/node",
+      "sha256": "a56388d53be92f39c69f60e25f18ef2d6c84b9692c67ac03fe4f9f208c40c208"
+    }
+  }
+}
