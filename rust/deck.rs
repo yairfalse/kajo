@@ -79,6 +79,8 @@ pub struct Pane {
     /// The tool label of an agent pane, such as "Claude Code".
     pub agent: Option<String>,
     pub finished: bool,
+    /// The pane finished because its program could not start.
+    pub failed: bool,
     program_title: Option<String>,
     pending: Option<Pending>,
 }
@@ -109,6 +111,17 @@ impl Pane {
             (Some(program), Some(_)) => format!("{} — {program}", self.base_title()),
             (Some(program), None) => program.clone(),
             (None, _) => self.base_title(),
+        }
+    }
+
+    /// The pane's own title as its row shows it: "(ended)" or "(failed)"
+    /// once its program is gone.
+    pub fn status_title(&self) -> String {
+        let title = self.display_title();
+        match (self.finished, self.failed) {
+            (true, true) => format!("{title} (failed)"),
+            (true, false) => format!("{title} (ended)"),
+            (false, _) => title,
         }
     }
 
@@ -251,7 +264,7 @@ impl Layout {
 pub struct View {
     pub tabs: Vec<TabView>,
     pub active: Option<PaneId>,
-    pub panes: Vec<Pane>,
+    pub panes: Vec<PaneView>,
 }
 
 #[derive(Debug, Serialize)]
@@ -260,8 +273,25 @@ pub struct TabView {
     pub split: Option<PaneId>,
     pub stacked: bool,
     pub title: String,
+    /// The name the user gave the tab, if any.
+    pub name: Option<String>,
+    /// The pane that takes focus when the tab is shown.
+    pub preferred: PaneId,
     /// A pane in this tab asked for attention.
     pub attention: bool,
+}
+
+/// A pane as a desktop draws it.
+#[derive(Debug, Serialize)]
+pub struct PaneView {
+    #[serde(flatten)]
+    pub pane: Pane,
+    /// The pane's own title, without the tab's name.
+    pub title: String,
+    /// `title` with "(ended)" or "(failed)" once the program is gone.
+    pub status_title: String,
+    /// The reason of the attention request nobody has answered yet.
+    pub attention: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -349,6 +379,8 @@ impl Deck {
                     split: tab.split,
                     stacked: tab.stacked,
                     title: self.tab_title(tab),
+                    name: tab.name.clone(),
+                    preferred: self.preferred_pane(tab),
                     attention: [Some(tab.owner), tab.split]
                         .into_iter()
                         .flatten()
@@ -357,7 +389,16 @@ impl Deck {
                 })
                 .collect(),
             active: self.active,
-            panes: self.panes.clone(),
+            panes: self
+                .panes
+                .iter()
+                .map(|pane| PaneView {
+                    pane: pane.clone(),
+                    title: pane.display_title(),
+                    status_title: pane.status_title(),
+                    attention: pane.attention().map(str::to_owned),
+                })
+                .collect(),
         }
     }
 
@@ -399,6 +440,7 @@ impl Deck {
             workspace,
             agent: open.agent,
             finished: false,
+            failed: false,
             program_title: None,
             pending: None,
         });
@@ -468,6 +510,33 @@ impl Deck {
         Some(self.preferred_pane(&self.tabs[next]))
     }
 
+    /// Put the tab that shows `id` at `index`, as when a tab is dragged.
+    pub fn place_tab(&mut self, id: PaneId, index: usize) -> bool {
+        let Some(from) = self.tab_index(id) else {
+            return false;
+        };
+        if index >= self.tabs.len() {
+            return false;
+        }
+        let tab = self.tabs.remove(from);
+        self.tabs.insert(index, tab);
+        true
+    }
+
+    /// The pane works in the checkout at `worktree`, as when a workspace is
+    /// opened as a worktree and an existing shell of it is reused. A pane
+    /// that already has a worktree keeps it: it may be in a nested linked
+    /// worktree of that workspace, and its actions must stay on that one.
+    pub fn set_worktree(&mut self, id: PaneId, worktree: &str) -> bool {
+        match self.pane_mut(id) {
+            Some(pane) => {
+                pane.worktree.get_or_insert_with(|| worktree.to_owned());
+                true
+            }
+            None => false,
+        }
+    }
+
     pub fn move_tab(&mut self, offset: isize) -> bool {
         let Some(from) = self.active.and_then(|id| self.tab_index(id)) else {
             return false;
@@ -508,6 +577,14 @@ impl Deck {
         if let Some(pane) = self.pane_mut(id) {
             pane.finished = true;
             pane.pending = None;
+        }
+    }
+
+    /// The pane's program could not start. It stays visible until closed.
+    pub fn failed(&mut self, id: PaneId) {
+        self.finished(id);
+        if let Some(pane) = self.pane_mut(id) {
+            pane.failed = true;
         }
     }
 
@@ -630,7 +707,8 @@ impl Deck {
         Some((pane, reason))
     }
 
-    fn live_in_focus_order(&self) -> impl Iterator<Item = &Pane> {
+    /// Live panes, most recently focused first.
+    pub fn live_panes(&self) -> impl Iterator<Item = &Pane> {
         self.focus_order
             .iter()
             .filter_map(|id| self.pane(*id))
@@ -640,7 +718,7 @@ impl Deck {
     /// Workspaces with a live shell, most recently used first.
     pub fn live_workspace_roots(&self) -> Vec<String> {
         let mut roots: Vec<String> = Vec::new();
-        for pane in self.live_in_focus_order() {
+        for pane in self.live_panes() {
             if !roots.contains(&pane.workspace) {
                 roots.push(pane.workspace.clone());
             }
@@ -650,7 +728,7 @@ impl Deck {
 
     /// The most recently used live pane of `root`.
     pub fn workspace_pane(&self, root: &str) -> Option<PaneId> {
-        self.live_in_focus_order()
+        self.live_panes()
             .find(|pane| pane.workspace == root)
             .map(|pane| pane.id)
     }
@@ -658,20 +736,23 @@ impl Deck {
     /// The most recently used live pane outside the active workspace.
     pub fn previous_workspace_pane(&self) -> Option<PaneId> {
         let current = self.active().map(|pane| pane.workspace.as_str());
-        self.live_in_focus_order()
+        self.live_panes()
             .find(|pane| Some(pane.workspace.as_str()) != current)
             .map(|pane| pane.id)
     }
 
-    /// The tabs of `root` as a saved layout. `directory_of` reads a live
-    /// shell's current directory; the starting directory stands in otherwise.
+    /// The live tabs of `root` as a saved layout. Ended and failed panes are
+    /// left out, so restoring never brings them back as live shells; a tab
+    /// whose owner ended keeps its live split as its one pane.
+    /// `directory_of` reads a live shell's current directory; the starting
+    /// directory stands in when it cannot be read.
     pub fn layout(
         &self,
         root: &str,
         directory_of: impl Fn(&Pane) -> Option<String>,
     ) -> Vec<SavedTab> {
         let directory = |id: PaneId| {
-            let pane = self.pane(id)?;
+            let pane = self.pane(id).filter(|pane| !pane.finished)?;
             Some(directory_of(pane).unwrap_or_else(|| pane.directory.clone()))
         };
         self.tabs
@@ -681,11 +762,17 @@ impl Deck {
                     .is_some_and(|pane| pane.workspace == root)
             })
             .filter_map(|tab| {
+                let (directory, split_directory) =
+                    match (directory(tab.owner), tab.split.and_then(directory)) {
+                        (Some(owner), split) => (owner, split),
+                        (None, Some(split)) => (split, None),
+                        (None, None) => return None,
+                    };
                 Some(SavedTab {
                     title: tab.name.clone(),
-                    directory: directory(tab.owner)?,
-                    split_directory: tab.split.and_then(directory),
-                    stacked: tab.stacked,
+                    stacked: split_directory.is_some() && tab.stacked,
+                    directory,
+                    split_directory,
                 })
             })
             .collect()
@@ -861,6 +948,115 @@ mod tests {
         assert_eq!(deck.tabs()[0].owner, b);
         assert_eq!(deck.tabs()[1].owner, a);
         assert!(!deck.move_tab(-1));
+    }
+
+    #[test]
+    fn the_view_names_each_tab_its_preferred_pane_and_each_pane_its_title() {
+        let mut deck = Deck::default();
+        let owner = deck.open(shell("/work/kajo")).unwrap();
+        let split = deck.open(split("/work/notes")).unwrap();
+        deck.set_tab_name(owner, "Release");
+        deck.set_program_title(split, "vim notes.md");
+        deck.activate(owner);
+        deck.activate(split);
+        let request = signal(&deck, owner, "Review");
+        deck.note_attention(request, "receipt".into()).unwrap();
+        let view = deck.view();
+        assert_eq!(view.tabs[0].name.as_deref(), Some("Release"));
+        assert_eq!(view.tabs[0].title, "Release");
+        assert_eq!(view.tabs[0].preferred, split);
+        let titles: Vec<_> = view.panes.iter().map(|pane| pane.title.as_str()).collect();
+        assert_eq!(titles, ["kajo", "vim notes.md"]);
+        assert_eq!(view.panes[0].attention.as_deref(), Some("Review"));
+        assert_eq!(view.panes[1].attention, None);
+        let json = serde_json::to_value(&view).unwrap();
+        assert_eq!(
+            json["panes"][1]["pane_token"],
+            deck.pane(split).unwrap().pane_token
+        );
+        assert_eq!(json["panes"][1]["title"], "vim notes.md");
+    }
+
+    #[test]
+    fn a_dragged_tab_takes_its_new_place_and_stays_whole() {
+        let mut deck = Deck::default();
+        let a = deck.open(shell("/a")).unwrap();
+        let b = deck.open(shell("/b")).unwrap();
+        let split = deck.open(split("/b2")).unwrap();
+        let c = deck.open(shell("/c")).unwrap();
+        assert!(deck.place_tab(split, 0), "a pane moves its whole tab");
+        let owners: Vec<_> = deck.tabs().iter().map(|tab| tab.owner).collect();
+        assert_eq!(owners, [b, a, c]);
+        assert_eq!(deck.tabs()[0].split, Some(split));
+        assert!(deck.place_tab(a, 2));
+        let owners: Vec<_> = deck.tabs().iter().map(|tab| tab.owner).collect();
+        assert_eq!(owners, [b, c, a]);
+        assert!(!deck.place_tab(a, 3), "there is no fourth place");
+        assert!(!deck.place_tab(99, 0), "an unknown pane moves nothing");
+        assert_eq!(deck.active_id(), Some(c), "dragging does not move focus");
+    }
+
+    #[test]
+    fn a_reused_shell_takes_the_worktree_it_is_opened_as() {
+        let mut deck = Deck::default();
+        let id = deck.open(shell("/repo")).unwrap();
+        assert_eq!(deck.pane(id).unwrap().worktree, None);
+        assert!(deck.set_worktree(id, "/repo"));
+        assert_eq!(deck.pane(id).unwrap().worktree.as_deref(), Some("/repo"));
+        assert_eq!(
+            deck.pane(id).unwrap().workspace,
+            "/repo",
+            "its workspace is unchanged"
+        );
+        assert!(!deck.set_worktree(99, "/repo"));
+    }
+
+    #[test]
+    fn a_reused_shell_keeps_the_worktree_it_already_has() {
+        let mut deck = Deck::default();
+        let id = deck.open(shell("/repo")).unwrap();
+        assert!(deck.set_worktree(id, "/repo/.worktrees/feat"));
+        assert!(deck.set_worktree(id, "/repo"));
+        assert_eq!(
+            deck.pane(id).unwrap().worktree.as_deref(),
+            Some("/repo/.worktrees/feat"),
+            "opening the workspace as a worktree does not move its checkout"
+        );
+    }
+
+    #[test]
+    fn a_layout_leaves_out_ended_panes_and_keeps_a_live_split() {
+        let mut deck = Deck::default();
+        let in_ws = |directory: &str| Open {
+            workspace: Some("/ws".into()),
+            ..shell(directory)
+        };
+        let ended = deck.open(in_ws("/ws/ended")).unwrap();
+        let owner = deck.open(in_ws("/ws/owner")).unwrap();
+        deck.open(Open {
+            split: Some(Split::Stacked),
+            ..in_ws("/ws/split")
+        })
+        .unwrap();
+        deck.finished(ended);
+        deck.finished(owner);
+        let saved = deck.layout("/ws", |_| None);
+        assert_eq!(saved.len(), 1, "the ended tab is not saved");
+        assert_eq!(saved[0].directory, "/ws/split");
+        assert_eq!(saved[0].split_directory, None);
+        assert!(!saved[0].stacked);
+    }
+
+    #[test]
+    fn live_panes_follow_focus_and_skip_finished_ones() {
+        let mut deck = Deck::default();
+        let a = deck.open(shell("/a")).unwrap();
+        let b = deck.open(shell("/b")).unwrap();
+        let c = deck.open(shell("/c")).unwrap();
+        deck.activate(a);
+        deck.finished(b);
+        let live: Vec<_> = deck.live_panes().map(|pane| pane.id).collect();
+        assert_eq!(live, [a, c]);
     }
 
     #[test]
