@@ -1,0 +1,35 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "56d0854537fb09fb2223343f251d24d5c4f9fb9e",
+  "head": "ef6ea6e628610c8818b577d02f07cc5f8b8c2620",
+  "base": "20cb17dca9bdd0dd3d1a6bcade1a3ff46407f013",
+  "level": "look",
+  "findings": [
+    {
+      "level": "look",
+      "text": "README.md:84 and docs/install.md:19 — `brew trust yairfalse/kajo` authorizes every current and future formula, cask, and external command in the tap, while the previous fully qualified install grants trust only to Kajo. [Homebrew Tap Trust](https://docs.brew.sh/Tap-Trust)"
+    },
+    {
+      "level": "look",
+      "text": "docs/install.md:23 — The guide presents whole-tap trust as mandatory, but Homebrew 6 automatically trusts the individual cask when installing by its fully qualified name, and pre-6 versions lack the documented `brew trust` command. [Homebrew Tap Trust](https://docs.brew.sh/Tap-Trust), [Homebrew 6.0 release notes](https://brew.sh/2026/06/11/homebrew-6.0.0/)"
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [
+    "claude"
+  ],
+  "independent": "yes",
+  "at": 1796252919,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v2",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0,
+  "reviewer_program": {
+    "path": "/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js",
+    "sha256": "0e0c66f50074965a40cbd12f625b0a35963baf41bbd8c201a93e32fddbe2e073",
+    "interpreter": {
+      "path": "/opt/homebrew/Cellar/node/26.13.1/bin/node",
+      "sha256": "a56388d53be92f39c69f60e25f18ef2d6c84b9692c67ac03fe4f9f208c40c208"
+    }
+  }
+}
