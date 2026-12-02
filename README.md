@@ -80,10 +80,11 @@ The rest is in the palette, and in [all shortcuts](docs/shortcuts.md).
 On macOS 14 or later with Apple silicon:
 
 ```sh
-brew tap yairfalse/kajo
-brew trust yairfalse/kajo
-brew install --cask kajo
+brew install --cask yairfalse/kajo/kajo
 ```
+
+If Homebrew refuses the untrusted tap, `brew trust --cask yairfalse/kajo/kajo`
+trusts Kajo's cask alone; then install again.
 
 On Ubuntu 24.04 (arm64), install the `.deb` from the
 [latest release](https://github.com/yairfalse/kajo/releases/latest); other
