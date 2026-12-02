@@ -87,18 +87,12 @@ fn read_frame<T: DeserializeOwned>(
     let mut frame = Vec::new();
     let mut input = BufReader::new(stream);
     loop {
-        stream.set_read_timeout(Some(remaining(deadline, late)?))?;
+        if input.buffer().is_empty() {
+            wait_readable(stream, deadline, late)?;
+        }
         let data = match input.fill_buf() {
             Ok(data) => data,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                ) =>
-            {
-                return Err(Error::new(late))
-            }
             Err(error) => return Err(error.into()),
         };
         if data.is_empty() {
@@ -117,6 +111,45 @@ fn read_frame<T: DeserializeOwned>(
     }
 }
 
+/// Wait until `stream` has something to read: data, the end of the stream or
+/// an error, which the read then reports. Unlike a socket read timeout, a
+/// poll also works once the other side has closed: macOS refuses socket
+/// options then, although a reply may still be waiting to be read.
+fn wait_readable(stream: &UnixStream, deadline: Instant, late: &str) -> Result<()> {
+    loop {
+        let wait = remaining(deadline, late)?;
+        let mut pending = libc::pollfd {
+            fd: stream.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // Round a sub-millisecond remainder up, so the last wait does not spin.
+        let millis = wait.as_millis().clamp(1, libc::c_int::MAX as u128) as libc::c_int;
+        // `pending` names one descriptor that stays open for the call.
+        match unsafe { libc::poll(&mut pending, 1, millis) } {
+            0 => continue,
+            -1 => {
+                let error = io::Error::last_os_error();
+                if error.kind() != io::ErrorKind::Interrupted {
+                    return Err(error.into());
+                }
+            }
+            _ => return Ok(()),
+        }
+    }
+}
+
+const CLOSED: &str = "The other side closed the connection.";
+
+/// Once the other side has closed, macOS refuses socket options and writes
+/// fail; say that instead of passing on the raw error.
+fn closed_or(error: io::Error) -> Error {
+    match error.raw_os_error() {
+        Some(libc::EINVAL | libc::EPIPE | libc::ECONNRESET | libc::ENOTCONN) => Error::new(CLOSED),
+        _ => error.into(),
+    }
+}
+
 fn write_frame<T: Serialize>(mut stream: &UnixStream, value: &T) -> Result<()> {
     let mut data = serde_json::to_vec(value)?;
     if data.len() > FRAME_LIMIT {
@@ -126,12 +159,14 @@ fn write_frame<T: Serialize>(mut stream: &UnixStream, value: &T) -> Result<()> {
     let deadline = Instant::now() + FRAME_TIMEOUT;
     let mut data = data.as_slice();
     while !data.is_empty() {
-        stream.set_write_timeout(Some(remaining(deadline, FRAME_LATE)?))?;
+        stream
+            .set_write_timeout(Some(remaining(deadline, FRAME_LATE)?))
+            .map_err(closed_or)?;
         match stream.write(data) {
             Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero).into()),
             Ok(size) => data = &data[size..],
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error.into()),
+            Err(error) => return Err(closed_or(error)),
         }
     }
     Ok(())
@@ -396,4 +431,63 @@ fn handle(stream: UnixStream, perform: impl FnOnce(Request) -> Result<()>) -> Re
             error,
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_reply_is_read_after_the_other_side_has_already_closed() {
+        // A fast server can answer and close before the publisher starts to
+        // read. macOS refuses socket options on such a socket, although the
+        // reply is waiting in it, so reading must not depend on one.
+        let (reader, writer) = UnixStream::pair().unwrap();
+        write_frame(
+            &writer,
+            &Reply {
+                version: VERSION,
+                error: Some("handled".into()),
+            },
+        )
+        .unwrap();
+        drop(writer);
+        let reply: Reply = read_frame(&reader, REPLY_TIMEOUT, "late").unwrap();
+        assert_eq!(reply.version, VERSION);
+        assert_eq!(reply.error.as_deref(), Some("handled"));
+    }
+
+    #[test]
+    fn reading_gives_up_at_its_deadline_and_reports_an_early_close() {
+        let (reader, writer) = UnixStream::pair().unwrap();
+        let started = Instant::now();
+        let Err(error) = read_frame::<Reply>(&reader, Duration::from_millis(80), "late") else {
+            panic!("a read with nothing to read returned a reply");
+        };
+        assert_eq!(error.to_string(), "late");
+        assert!(started.elapsed() >= Duration::from_millis(80));
+        assert!(started.elapsed() < Duration::from_secs(2));
+
+        (&writer).write_all(b"{\"version\":").unwrap();
+        drop(writer);
+        let Err(error) = read_frame::<Reply>(&reader, REPLY_TIMEOUT, "late") else {
+            panic!("half a frame was read as a reply");
+        };
+        assert_eq!(error.to_string(), "Incomplete protocol frame.");
+    }
+
+    #[test]
+    fn writing_to_a_closed_connection_says_so() {
+        let (writer, reader) = UnixStream::pair().unwrap();
+        drop(reader);
+        let error = write_frame(
+            &writer,
+            &Reply {
+                version: VERSION,
+                error: None,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "The other side closed the connection.");
+    }
 }
