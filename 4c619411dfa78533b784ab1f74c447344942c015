@@ -1,0 +1,51 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "4c619411dfa78533b784ab1f74c447344942c015",
+  "head": "6e27064cc1c245f07a47a742c7ebc4247f15ab75",
+  "base": "0adeb88e7444ca6b7af0aab302fcc04ec00ba184",
+  "level": "blocking",
+  "findings": [
+    {
+      "level": "blocking",
+      "text": "`packaging/cask.sh:6` A missing or unreadable archive still produces a cask with an empty checksum and exits successfully because `cut` masks the failure from `shasum`."
+    },
+    {
+      "level": "blocking",
+      "text": "`Makefile:153` `make source` takes the version from the working tree but archives `HEAD`, so an uncommitted version bump can produce a release archive whose name disagrees with the source and package metadata inside it."
+    },
+    {
+      "level": "blocking",
+      "text": "`packaging/debian/copyright:11` The blanket MIT-or-Apache declaration misstates the vendored licenses, including the mandatory Unicode-3.0 terms for `unicode-ident` and the LLVM exception for `target-lexicon`."
+    },
+    {
+      "level": "look",
+      "text": "`packaging/rpm/kajo.spec:10` The license comment misdescribes the source RPM’s vendored crates, which include `unicode-ident` under additional Unicode-3.0 terms and `target-lexicon` under Apache-2.0 with the LLVM exception."
+    },
+    {
+      "level": "look",
+      "text": "`docs/install.md:12` The offline build claim needs to be scoped to Linux because a clean macOS build still needs to fetch SwiftTerm."
+    },
+    {
+      "level": "look",
+      "text": "`docs/install.md:22` The Control-click instruction, also printed by the cask at `packaging/homebrew/kajo.rb:22`, fails on macOS 15 and later because Apple moved the Gatekeeper override to Privacy & Security. [Apple Developer](https://developer.apple.com/news/?id=saqachfa)"
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [
+    "claude"
+  ],
+  "independent": "yes",
+  "at": 1796251396,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v2",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0,
+  "reviewer_program": {
+    "path": "/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js",
+    "sha256": "0e0c66f50074965a40cbd12f625b0a35963baf41bbd8c201a93e32fddbe2e073",
+    "interpreter": {
+      "path": "/opt/homebrew/Cellar/node/26.13.1/bin/node",
+      "sha256": "a56388d53be92f39c69f60e25f18ef2d6c84b9692c67ac03fe4f9f208c40c208"
+    }
+  }
+}
