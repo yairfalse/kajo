@@ -1293,14 +1293,15 @@ fn the_workflow_plugin_reads_at_most_2_mib_of_a_tools_report() {
     // Valid JSON with a long warning, just over the limit.
     let long = json!({"sessions": [], "coverage": {"status": "available"},
                       "warnings": [{"message": "w".repeat(2 * 1024 * 1024)}]});
-    workflow.says("toimija", &long.to_string(), 0);
+    // Exit 4: the tool itself said its report is partial.
+    workflow.says("toimija", &long.to_string(), 4);
     workflow.says_on_stderr("toimija", "toimija: listing every marker\n");
     assert_eq!(
         workflow.rows_of(SESSIONS),
         [row(
             SESSIONS,
             "Unknown",
-            "toimija's report is over 2 MiB: toimija: listing every marker"
+            "toimija's report is over 2 MiB (exit 4): toimija: listing every marker"
         )]
     );
 }

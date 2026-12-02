@@ -346,9 +346,11 @@ fn tool_json(
     let code = output.code;
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     if output.truncated {
+        // Keep the exit code: 4 is the tool's own word that it is partial.
         let limit = REPORT_LIMIT / (1024 * 1024);
         return Err(format!(
-            "{tool}'s report is over {limit} MiB{}",
+            "{tool}'s report is over {limit} MiB (exit {}){}",
+            exit(code),
             said(&stderr)
         ));
     }

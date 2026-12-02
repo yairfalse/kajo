@@ -27,6 +27,12 @@
       "expect": {"error": "That plugin ID is reserved by Kajo."}
     },
     {
+      "case": "the bundled Workflow ID is reserved",
+      "manifest": {"version": 1, "id": "kajo.workflow", "label": "Workflow", "executable": "/bin/cat",
+                   "commands": [{"id": "show", "label": "Show"}]},
+      "expect": {"error": "That plugin ID is reserved by Kajo."}
+    },
+    {
       "case": "the builtin namespace is reserved",
       "manifest": {"version": 1, "id": "builtin.palette", "label": "Palette", "executable": "/bin/cat",
                    "commands": [{"id": "show", "label": "Show"}]},

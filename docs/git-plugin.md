@@ -181,7 +181,8 @@ manifest. `hidden: true` omits a command from the palette without disabling row
 actions. `confirm: true` requires an operator confirmation before invocation.
 Bindings are persisted in `shortcuts.json`, keyed by plugin ID and command ID
 joined with a dot. Command IDs are ASCII lowercase names without dots; provider
-IDs can contain dots. The `builtin` namespace and `kajo.git` are reserved.
+IDs can contain dots. The `builtin` namespace, `kajo.git` and `kajo.workflow`
+are reserved.
 
 The executable reads one request to EOF. A worktree command starts in that
 checkout, and its request names it, for example:
