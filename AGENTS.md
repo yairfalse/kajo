@@ -5,13 +5,16 @@
 Kajo is an open, pluggable terminal designed for agentic workflows. Start with
 `README.md` and read [`DESIGN.md`](DESIGN.md) before changing the interface,
 editorial assets, or documentation. Consult `docs/protocol.md`,
-`docs/terminal.md`, and `docs/git-plugin.md` before changing those contracts.
+`docs/terminal.md`, `docs/git-plugin.md` and `docs/instruments.md` before
+changing those contracts.
 
 - `rust/` contains the shared core, CLI, Git plugin, and GTK 4/VTE desktop.
 - `Sources/` contains the macOS app and SwiftTerm integration. `include/`
   declares the C bridge to Rust; update both sides when changing it.
 - `Tests/` holds Rust integration tests and the macOS Swift harness.
   `packaging/` holds the Linux desktop entry; `Experiments/` is not shipped.
+- `examples/` holds example instruments, built as Cargo examples and run by
+  the plugin host tests. `contract/` holds the fixtures and JSON Schemas.
 
 ## Build and Run
 

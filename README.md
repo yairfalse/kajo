@@ -137,9 +137,11 @@ For a structured instrument, write an independent executable that speaks the
 [JSON plugin protocol](docs/git-plugin.md#public-plugin-contract) used by
 bundled Git. It returns text and a native list of rows with explicit
 follow-up actions; a row can carry graph lanes drawn from the characters
-`*|/\-_.` and spaces, as `git log --graph` prints them. Use **Plugins → Import Manifest…** to review and register it. The
-next milestone is making it possible for someone new to Kajo to build an
-instrument in an afternoon.
+`*|/\-_.` and spaces, as `git log --graph` prints them. Try it with
+`kajo plugin run manifest.json`, which runs it as Kajo would and registers
+nothing, then use **Plugins → Import Manifest…** to review and register it.
+[Write an instrument](docs/instruments.md) walks through it, with an example
+that shows Toimija sessions and Sykli proof.
 
 ### See a bundled instrument: Git
 

@@ -1,10 +1,89 @@
-# Instruments: Kajo's plugin reference
+# Instruments: write a Kajo plugin
 
 An instrument is an ordinary executable that Kajo runs from the palette. It
 reads one JSON request on standard input and prints one JSON reply, a native
 view or an error, on standard output. The design and the trust rules are in
 the [public plugin contract](git-plugin.md#public-plugin-contract); this page
-is the reference for writing one.
+shows how to write one and is the reference for doing it.
+
+## Write an instrument
+
+**1. Write the program.** Any language works. This one ignores its request
+and answers with a one-row view:
+
+```sh
+cat > hello.sh <<'EOF'
+#!/bin/sh
+cat > /dev/null
+printf '%s\n' '{"version":1,"view":{"title":"Hello","rows":[{"label":"It works","detail":"from hello.sh"}]}}'
+EOF
+chmod +x hello.sh
+```
+
+**2. Describe it in a manifest.** Paths are absolute: Kajo runs the program
+directly with a minimal `PATH`, so name any tool it calls in `arguments`
+too. Add `"context": "worktree"` to a command to receive the tab's checkout,
+which is then also its working directory. Give a slower command
+`timeout_seconds`, up to 60.
+
+```sh
+cat > hello.json <<EOF
+{"version": 1, "id": "example.hello", "label": "Hello",
+ "executable": "$PWD/hello.sh",
+ "commands": [{"id": "show", "label": "Say Hello"}]}
+EOF
+```
+
+**3. Try it without registering it.** `kajo plugin run` runs one command the
+way the app does, with the same checks, environment, limits and deadline. It
+prints the reply Kajo would draw, with defaults filled in, or the error Kajo
+would show, and exits 1 on failure. It writes nothing.
+
+```sh
+kajo plugin run hello.json         # runs the manifest's first command
+kajo plugin run hello.json show    # or the one you name
+```
+
+A worktree command uses the checkout containing `--worktree PATH`, or the
+current folder. `--input JSON` sends what a selection or a row action would:
+a JSON string for selected text, any JSON for an action. `--confirm` stands
+in for the confirmation a `confirm` command asks for. Instead of a manifest
+file you can name a registered plugin ID, such as `kajo.git` when `kajo-git`
+is installed beside `kajo`.
+
+**4. Check the shapes as you go.** Point your editor or tests at the
+[schemas](#schemas). An invalid reply fails with the field and the rule,
+for example `Invalid plugin view: rows[0].detail is 9000 bytes; at most 8192.`
+
+**5. Register it.** `kajo plugin import hello.json` shows what would be
+registered; `--apply` registers it. Then open **Plugins** in Kajo and choose
+**Say Hello**, or give it a shortcut from the palette.
+
+### A complete example
+
+[`examples/workflow-instrument`](../examples/workflow-instrument) shows who
+works in the repository (`toimija sessions --json`) and the proof of each
+branch (`sykli status --json`). It is a small Rust program built from this
+repository; its manifest passes both tools by absolute path and sets
+`timeout_seconds`. From the Kajo checkout:
+
+```sh
+cargo build --release --example workflow-instrument
+cp examples/workflow-instrument/manifest.json ~/workflow.json
+# Edit the three /ABSOLUTE/PATH/TO/ paths: the built example (by default
+# target/release/examples/workflow-instrument), `command -v toimija` and
+# `command -v sykli`.
+kajo plugin run ~/workflow.json --worktree .
+```
+
+The plugin host tests run it this way, with fake `toimija` and `sykli`.
+
+### Not yet
+
+Replies are text and rows of a list; row actions run commands of the same
+plugin. Kajo does not yet offer app actions to plugins (open a file, open a
+shell at a path, request attention, copy to the clipboard), nor table or
+tree views. These are the next steps for instruments.
 
 ## How Kajo runs an instrument
 

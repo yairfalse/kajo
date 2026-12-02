@@ -138,7 +138,10 @@ kajo plugin import example-review.json --apply
 ```
 
 The first command only previews the manifest. The second validates and registers
-it without executing it or replacing an existing ID. Here is a runnable manifest
+it without executing it or replacing an existing ID. To run a manifest's
+command before registering it, use `kajo plugin run`; [Write an
+instrument](instruments.md) covers it, the environment, every limit and the
+JSON Schemas. Here is a runnable manifest
 for a static JSON view. Replace `/usr/bin/printf` with its absolute path if it is
 installed elsewhere:
 
