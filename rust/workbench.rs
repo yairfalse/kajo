@@ -42,11 +42,18 @@ impl ToolView {
             _ => PathBuf::from(resolve_worktree(directory)?),
         };
         let timeout = if matches!(self, Self::Vessa) { 45 } else { 10 };
+        // Vessa prints the oldest day first; keep the newest when it is long.
+        let keep = if matches!(self, Self::Vessa) {
+            Keep::Last
+        } else {
+            Keep::First
+        };
         let output = capture(
             executable,
             args,
             &directory,
             Instant::now() + Duration::from_secs(timeout),
+            keep,
         )?;
         let code = exit_label(output.code);
         let heading = if matches!(self, Self::Vessa) && output.code == Some(4) {
@@ -59,17 +66,18 @@ impl ToolView {
         } else {
             format!("Worktree: {}", directory.display())
         };
+        let body = plain_output(&output.bytes);
+        let text = match (output.truncated, keep) {
+            (false, _) => format!("{scope}\n{heading}\n\n{body}"),
+            (true, Keep::First) => format!("{scope}\n{heading}\n\n{body}\n[Output truncated]"),
+            (true, Keep::Last) => format!(
+                "{scope}\n{heading}\n\n[Earlier output cut: showing the last {} KiB]\n{body}",
+                PREVIEW_LIMIT / 1024
+            ),
+        };
         Ok(ViewData {
             title: format!("{name} {}", args.join(" ")),
-            text: format!(
-                "{scope}\n{heading}\n\n{}{}",
-                plain_output(&output.bytes),
-                if output.truncated {
-                    "\n[Output truncated]"
-                } else {
-                    ""
-                }
-            ),
+            text,
             tree: None,
         })
     }
@@ -86,6 +94,14 @@ fn plain_output(bytes: &[u8]) -> String {
         .collect()
 }
 
+/// Which end of a long output to keep.
+#[derive(Clone, Copy)]
+enum Keep {
+    First,
+    /// The last `PREVIEW_LIMIT` bytes, from the first whole line in them.
+    Last,
+}
+
 struct ToolOutput {
     bytes: Vec<u8>,
     truncated: bool,
@@ -97,6 +113,7 @@ fn capture(
     args: &[&str],
     directory: &Path,
     deadline: Instant,
+    keep: Keep,
 ) -> Result<ToolOutput> {
     let (mut input, output) = io::pipe()?;
     let mut command = Command::new(executable);
@@ -141,10 +158,30 @@ fn capture(
             if count == 0 {
                 break;
             }
-            let keep = count.min(PREVIEW_LIMIT - bytes.len());
-            bytes.extend_from_slice(&chunk[..keep]);
-            if keep < count {
-                truncated = true;
+            match keep {
+                Keep::First => {
+                    let kept = count.min(PREVIEW_LIMIT - bytes.len());
+                    bytes.extend_from_slice(&chunk[..kept]);
+                    truncated |= kept < count;
+                }
+                Keep::Last => {
+                    bytes.extend_from_slice(&chunk[..count]);
+                    // Drop the oldest bytes in batches, not on every read.
+                    if bytes.len() > 2 * PREVIEW_LIMIT {
+                        bytes.drain(..bytes.len() - PREVIEW_LIMIT);
+                        truncated = true;
+                    }
+                }
+            }
+        }
+        if matches!(keep, Keep::Last) && bytes.len() > PREVIEW_LIMIT {
+            bytes.drain(..bytes.len() - PREVIEW_LIMIT);
+            truncated = true;
+        }
+        if truncated && matches!(keep, Keep::Last) {
+            // Start on a whole line rather than in the middle of one.
+            if let Some(newline) = bytes.iter().position(|&byte| byte == b'\n') {
+                bytes.drain(..=newline);
             }
         }
         let exit = loop {
@@ -242,6 +279,7 @@ pub fn work_sessions(executable: &Path, worktrees: &[String]) -> Result<WorkSess
                 &["sessions", "--json"],
                 Path::new(&directory),
                 deadline,
+                Keep::First,
             )?;
             if output.truncated {
                 return Err(Error::new(

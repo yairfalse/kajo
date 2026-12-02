@@ -759,6 +759,38 @@ fn workbench_tool_preserves_nonzero_exit_and_explicit_worktree() {
 }
 
 #[test]
+fn long_vessa_usage_keeps_the_newest_days_and_says_earlier_ones_were_cut() {
+    use crate::workbench::ToolView;
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = Fixture::new();
+    // Like `vessa stats --period day`: oldest day first, well over 128 KiB.
+    let report = fixture.0.join("usage.txt");
+    let lines: String = (0..4000)
+        .map(|day| format!("day {day:05} · {}\n", "x".repeat(60)))
+        .collect();
+    assert!(lines.len() > 2 * 128 * 1024);
+    fs::write(&report, &lines).unwrap();
+    let command = fixture.0.join("vessa");
+    fs::write(
+        &command,
+        format!("#!/bin/sh\n/bin/cat '{}'\n", report.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&command, fs::Permissions::from_mode(0o755)).unwrap();
+    let view = ToolView::Vessa.read(&command, &fixture.0).unwrap();
+    assert!(view.text.contains("day 03999 ·"), "the newest day was cut");
+    assert!(!view.text.contains("day 00000 ·"));
+    let notice = "[Earlier output cut: showing the last 128 KiB]";
+    let (before, kept) = view.text.split_once(notice).expect("the cut is stated");
+    assert!(before.contains("Exit: 0"));
+    // The kept part starts on a whole line and ends with the report's last line.
+    let kept = kept.trim_start_matches('\n');
+    assert!(kept.starts_with("day "), "{}", &kept[..40]);
+    assert!(kept.ends_with(&format!("day 03999 · {}\n", "x".repeat(60))));
+    assert!(kept.len() <= 128 * 1024);
+}
+
+#[test]
 fn failed_toimija_lookup_does_not_report_an_empty_complete_roster() {
     use crate::workbench::work_sessions;
     use std::os::unix::fs::symlink;
