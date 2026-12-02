@@ -96,12 +96,13 @@ fn sessions(toimija: &str, rows: &mut Vec<Value>) {
     // Exit 4 or a coverage other than "available": some sessions may be missing.
     let partial = code == Some(4) || report["coverage"]["status"] != "available";
     if partial {
+        // Keep toimija's own reason and exit code; the instrument itself must
+        // exit 0 for Kajo to show its view.
         let reason = report["coverage"]["reason"].as_str();
-        rows.push(row(
-            GROUP,
-            "Coverage is partial",
-            reason.unwrap_or("toimija gave no reason"),
-        ));
+        let reason = reason.unwrap_or("toimija gave no reason");
+        let exit = code.map_or("unknown".into(), |code| code.to_string());
+        let detail = format!("{reason} (exit {exit})");
+        rows.push(row(GROUP, "Coverage is partial", &detail));
     }
     // This worktree's sessions, then those in the clone's other worktrees or
     // started outside any repository with this one in scope.

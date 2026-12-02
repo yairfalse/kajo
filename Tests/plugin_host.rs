@@ -752,3 +752,31 @@ fn the_workflow_example_never_reads_a_report_without_sessions_as_none() {
         )]
     );
 }
+
+#[test]
+fn the_workflow_example_keeps_toimijas_partial_coverage_and_exit_code() {
+    let workflow = Workflow::new();
+    workflow.says("toimija", &sessions_report().to_string(), 4);
+    let sessions = workflow.rows_of(SESSIONS);
+    assert_eq!(
+        sessions[0],
+        row(
+            SESSIONS,
+            "Coverage is partial",
+            "toimija gave no reason (exit 4)"
+        )
+    );
+    assert_eq!(sessions.len(), 3, "{sessions:?}");
+    let mut degraded = sessions_report();
+    degraded["coverage"] =
+        json!({"status": "degraded", "reason": "1 marker unreadable", "source": "scan"});
+    workflow.says("toimija", &degraded.to_string(), 0);
+    assert_eq!(
+        workflow.rows_of(SESSIONS)[0],
+        row(
+            SESSIONS,
+            "Coverage is partial",
+            "1 marker unreadable (exit 0)"
+        )
+    );
+}
