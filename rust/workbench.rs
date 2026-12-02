@@ -12,6 +12,8 @@ use std::{
 };
 
 const PREVIEW_LIMIT: usize = 128 * 1024;
+/// Lines of Toimija's stderr shown beside its session report.
+const STDERR_LINES: usize = 20;
 
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -387,10 +389,10 @@ pub fn work_sessions(executable: &Path, worktrees: &[String]) -> Result<WorkSess
                         exit_label(output.code)
                     ))
                 })?;
-            Ok(Some((report, output.code)))
+            Ok(Some((report, output.code, plain_output(&output.stderr))))
         })();
         match report {
-            Ok(Some((report, code))) => {
+            Ok(Some((report, code, said))) => {
                 if report.coverage.status != "available" || code == Some(4) {
                     result.partial = true;
                     let reason = report
@@ -408,6 +410,24 @@ pub fn work_sessions(executable: &Path, worktrees: &[String]) -> Result<WorkSess
                         .into_iter()
                         .map(|warning| format!("{worktree}: {}", warning.message)),
                 );
+                // What toimija wrote on stderr beside a usable report.
+                let lines: Vec<&str> = said
+                    .lines()
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty())
+                    .collect();
+                result.notices.extend(
+                    lines
+                        .iter()
+                        .take(STDERR_LINES)
+                        .map(|line| format!("{worktree}: {line}")),
+                );
+                if lines.len() > STDERR_LINES {
+                    result.notices.push(format!(
+                        "{worktree}: {} more lines from Toimija's stderr not shown",
+                        lines.len() - STDERR_LINES
+                    ));
+                }
                 let (elsewhere, unread) = sessions_elsewhere(report.elsewhere);
                 if let Some(why) = unread {
                     result.partial = true;

@@ -973,6 +973,51 @@ fn agent_sessions_keep_what_parsed_when_toimijas_elsewhere_list_is_broken() {
 }
 
 #[test]
+fn agent_sessions_show_what_toimija_writes_on_stderr() {
+    use crate::workbench::work_sessions;
+    use std::os::unix::fs::PermissionsExt;
+    for (code, lines) in [(0, 2), (4, 25)] {
+        let fixture = Fixture::new();
+        let report = fixture.0.join("report.json");
+        fs::write(&report, TOIMIJA_SESSIONS).unwrap();
+        let said: String = (1..=lines)
+            .map(|line| format!("warning {line}: marker unreadable\n"))
+            .collect();
+        fs::write(fixture.0.join("said.txt"), &said).unwrap();
+        let command = fixture.0.join("bin").join("toimija");
+        fs::create_dir_all(command.parent().unwrap()).unwrap();
+        fs::write(
+            &command,
+            format!(
+                "#!/bin/sh\n/bin/cat '{}' >&2\n/bin/cat '{}'\nexit {code}\n",
+                fixture.0.join("said.txt").display(),
+                report.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&command, fs::Permissions::from_mode(0o755)).unwrap();
+        let worktrees = git_worktrees(&fixture, &["one"]);
+        let result = work_sessions(&command, &worktrees).unwrap();
+        assert_eq!(result.sessions.len(), 3, "exit {code}");
+        let at = &worktrees[0];
+        let shown: Vec<String> = (1..=lines.min(20))
+            .map(|line| format!("{at}: warning {line}: marker unreadable"))
+            .collect();
+        let stderr: Vec<&String> = result
+            .notices
+            .iter()
+            .filter(|notice| notice.contains("warning "))
+            .collect();
+        assert_eq!(stderr, shown.iter().collect::<Vec<_>>(), "exit {code}");
+        if lines > 20 {
+            let more = format!("{at}: 5 more lines from Toimija's stderr not shown");
+            assert!(result.notices.contains(&more), "{:?}", result.notices);
+        }
+        assert_eq!(result.partial, code == 4, "exit {code}");
+    }
+}
+
+#[test]
 fn agent_sessions_are_partial_when_toimija_says_coverage_is_partial() {
     use crate::workbench::work_sessions;
     let degraded = TOIMIJA_SESSIONS.replace(
