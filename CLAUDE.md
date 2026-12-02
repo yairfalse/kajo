@@ -84,7 +84,9 @@ keys and palette, `plugin_host.rs` plugin commands and Git Graph,
   Linux. It reads legacy spellings; when two saved bindings name one chord,
   the first command ID in sorted order gets it. Replacement prompts include
   disabled providers.
-- **`plugin.rs`** — manifests, `plugins.json`, invoking a provider process
+- **`plugin.rs`** — the plugin standard (`docs/plugins.md`): manifests, the
+  bundled ones in `plugins/` and yours in the data folder's `plugins/`,
+  finding programs and tools, invoking a provider process
   (stdin request → stdout reply, limits, cancel tickets), `shortcuts.json`.
 - **`context.rs`** (Return records), **`navigation.rs`** (workspaces),
   **`preferences.rs`**/`theme.rs` (settings and the one palette both

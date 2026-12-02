@@ -143,7 +143,9 @@ follow-up actions; a row can carry graph lanes drawn from the characters
 `kajo plugin run manifest.json`, which runs it as Kajo would and registers
 nothing, then use **Plugins → Import Manifest…** to review and register it.
 [Write an instrument](docs/instruments.md) walks through it; the bundled
-Workflow plugin is a complete one.
+Workflow plugin is a complete one. Every plugin, Git and Workflow included,
+follows [one standard](docs/plugins.md): any tool connects with a manifest
+file.
 
 ### See a bundled instrument: Git
 
@@ -180,7 +182,8 @@ knowledge) and **Vessa: Token Usage** (recorded usage by UTC day). It looks
 on Kajo’s `PATH`, then in `~/.local/bin`, `~/.cargo/bin`, `/opt/homebrew/bin`
 and `/usr/local/bin`. When a tool says its report is partial, so does the
 view. A tool that is not installed adds no command: you can use the shell
-and its instruments without any False Systems integration.
+and its instruments without any False Systems integration; `kajo plugin
+disable kajo.workflow` switches it off.
 
 ## Philosophy
 
