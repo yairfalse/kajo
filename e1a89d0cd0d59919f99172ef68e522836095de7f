@@ -1,0 +1,43 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "e1a89d0cd0d59919f99172ef68e522836095de7f",
+  "head": "de2a3cc5d73f3e1a34b61b9ad9ebbe3c4949a478",
+  "base": "2ac01705fa8bab940d289bdeafec84f7630ef009",
+  "level": "blocking",
+  "findings": [
+    {
+      "level": "blocking",
+      "text": "rust/plugin_ui.rs:404 — On Linux, switching repositories reruns a worktree command with `confirm: true` against the new checkout without asking for confirmation again."
+    },
+    {
+      "level": "blocking",
+      "text": "rust/plugin.rs:383 — Filtering out a visible command whose tool is missing causes Kajo to reject an otherwise valid view if a row action targets that command."
+    },
+    {
+      "level": "blocking",
+      "text": "rust/plugin.rs:704 — Import saves the unresolved program name after checking the reviewed path, so a later lookup can select a different executable without another review."
+    },
+    {
+      "level": "blocking",
+      "text": "rust/workflow.rs:111 — Workflow can omit rows or warnings from a successful report while leaving `partial` unset, so `kajo plugin run` exits 0 for an incomplete result."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [
+    "claude"
+  ],
+  "independent": "yes",
+  "at": 1796248381,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v2",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0,
+  "reviewer_program": {
+    "path": "/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js",
+    "sha256": "0e0c66f50074965a40cbd12f625b0a35963baf41bbd8c201a93e32fddbe2e073",
+    "interpreter": {
+      "path": "/opt/homebrew/Cellar/node/26.13.1/bin/node",
+      "sha256": "a56388d53be92f39c69f60e25f18ef2d6c84b9692c67ac03fe4f9f208c40c208"
+    }
+  }
+}
