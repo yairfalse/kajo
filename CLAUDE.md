@@ -111,8 +111,11 @@ shortcuts, the palette key (`palette_chord`) and binding assignments.
 On Linux every command is a window action named by its registry ID with
 the registry's keys (`apply_registry` in `actions.rs`), so GTK's own
 accelerators run them all. On macOS `Sources/Commands.swift` maps IDs to
-actions and `Sources/MainMenu.swift` only places them in the menu bar. Wiring the desktops into
-`deck.rs` for tab and pane decisions remains open. The plugin pane's
+actions and `Sources/MainMenu.swift` only places them in the menu bar.
+The Linux desktop takes its tab and pane decisions from `deck.rs`:
+`rust/terminal.rs` owns the widgets and PTYs, tells the model what
+happened and draws its view. The macOS app still keeps its own tab and
+pane logic. The plugin pane's
 page stack and lane geometry, the Return
 view model, workspace restore and picker filtering, and the repository
 chooser and agent-session rows also have desktop-specific logic.
