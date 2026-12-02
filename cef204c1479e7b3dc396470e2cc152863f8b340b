@@ -1,0 +1,55 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "cef204c1479e7b3dc396470e2cc152863f8b340b",
+  "head": "2e9e70378de3c2fde9bd21e2011fb00f46a72407",
+  "base": "2ac01705fa8bab940d289bdeafec84f7630ef009",
+  "level": "blocking",
+  "findings": [
+    {
+      "level": "blocking",
+      "text": "`rust/cli.rs:311` — Running a manifest file without a command selects its first nonhidden command even when that command’s required tool is missing and a later command is runnable."
+    },
+    {
+      "level": "blocking",
+      "text": "`rust/plugin.rs:391` — Dropping a plugin when all its commands are hidden prevents an explicitly named command from reporting which tool it needs when the last available command loses its tool."
+    },
+    {
+      "level": "blocking",
+      "text": "`rust/plugin.rs:696` — Import saves a bare executable name, so a later lookup can select and run a different program from the one the operator reviewed."
+    },
+    {
+      "level": "blocking",
+      "text": "`rust/plugin_setup.rs:230` — The import preview resolves the executable separately from the review stamp, so it can display one path while the stamp authorizes another, and the macOS bridge has the same gap."
+    },
+    {
+      "level": "look",
+      "text": "`Sources/PluginSetup.swift:91` — Manage Plugins uses only the offered plugins, so on macOS a disabled registration or one whose executable disappeared can only be removed through the CLI."
+    },
+    {
+      "level": "look",
+      "text": "`Tests/plugin_host.rs:1910` — The default-command test assumes Toimija is absent, but Kajo still searches `/opt/homebrew/bin` and `/usr/local/bin`, so an installed Toimija can change the result."
+    },
+    {
+      "level": "look",
+      "text": "`README.md:91` — The macOS archive instructions tell readers to install only the CLI, which leaves it unable to find the bundled Git and Workflow executables."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [
+    "claude"
+  ],
+  "independent": "yes",
+  "at": 1796248741,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v2",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0,
+  "reviewer_program": {
+    "path": "/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js",
+    "sha256": "0e0c66f50074965a40cbd12f625b0a35963baf41bbd8c201a93e32fddbe2e073",
+    "interpreter": {
+      "path": "/opt/homebrew/Cellar/node/26.13.1/bin/node",
+      "sha256": "a56388d53be92f39c69f60e25f18ef2d6c84b9692c67ac03fe4f9f208c40c208"
+    }
+  }
+}
