@@ -799,6 +799,45 @@ fn vessa_warnings_stay_whole_above_a_cut_history() {
 }
 
 #[test]
+fn a_vessa_line_longer_than_the_limit_keeps_its_end_and_says_it_was_cut() {
+    use crate::workbench::ToolView;
+    use std::os::unix::fs::PermissionsExt;
+    for ending in ["\n", ""] {
+        let fixture = Fixture::new();
+        let history = fixture.0.join("usage.txt");
+        let long = "y".repeat(200 * 1024);
+        fs::write(
+            &history,
+            format!("day 00001 short\nday 00002 {long}z{ending}"),
+        )
+        .unwrap();
+        let command = fixture.0.join("vessa");
+        fs::write(
+            &command,
+            format!("#!/bin/sh\n/bin/cat '{}'\n", history.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&command, fs::Permissions::from_mode(0o755)).unwrap();
+        let view = ToolView::Vessa.read(&command, &fixture.0).unwrap();
+        let notice = "[Earlier output cut: showing the last 128 KiB, from inside its last line]\n…";
+        let (_, kept) = view
+            .text
+            .split_once(notice)
+            .expect("the cut inside the line is stated");
+        assert!(
+            kept.starts_with("yyyy") && kept.trim_end().ends_with("yz"),
+            "{ending:?}"
+        );
+        assert!(
+            kept.len() > 100 * 1024 && kept.len() <= 128 * 1024,
+            "{}",
+            kept.len()
+        );
+        assert!(!view.text.contains("day 00001"));
+    }
+}
+
+#[test]
 fn long_vessa_usage_keeps_the_newest_days_and_says_earlier_ones_were_cut() {
     use crate::workbench::ToolView;
     use std::os::unix::fs::PermissionsExt;

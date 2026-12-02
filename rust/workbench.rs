@@ -84,6 +84,10 @@ impl ToolView {
         match (output.truncated, keep) {
             (false, _) => text.push_str(&body),
             (true, Keep::First) => text.push_str(&format!("{body}\n[Output truncated]")),
+            (true, Keep::Last) if output.line_cut => text.push_str(&format!(
+                "[Earlier output cut: showing the last {} KiB, from inside its last line]\n…{body}",
+                PREVIEW_LIMIT / 1024
+            )),
             (true, Keep::Last) => text.push_str(&format!(
                 "[Earlier output cut: showing the last {} KiB]\n{body}",
                 PREVIEW_LIMIT / 1024
@@ -119,6 +123,8 @@ enum Keep {
 struct ToolOutput {
     stdout: Vec<u8>,
     truncated: bool,
+    /// The kept stdout starts inside its last line, which alone was too long.
+    line_cut: bool,
     stderr: Vec<u8>,
     stderr_truncated: bool,
     code: Option<i32>,
@@ -158,20 +164,32 @@ impl Stream {
         }
     }
 
-    fn finish(mut self) -> (Vec<u8>, bool) {
+    /// The kept bytes, whether any were cut, and whether they start inside
+    /// a line.
+    fn finish(mut self) -> (Vec<u8>, bool, bool) {
+        let mut line_cut = false;
         if matches!(self.keep, Keep::Last) {
             if self.bytes.len() > PREVIEW_LIMIT {
                 self.bytes.drain(..self.bytes.len() - PREVIEW_LIMIT);
                 self.truncated = true;
             }
-            // Start on a whole line rather than in the middle of one.
             if self.truncated {
-                if let Some(newline) = self.bytes.iter().position(|&byte| byte == b'\n') {
-                    self.bytes.drain(..=newline);
+                match self.bytes.iter().position(|&byte| byte == b'\n') {
+                    // Start on a whole line rather than in the middle of one.
+                    Some(newline) if newline + 1 < self.bytes.len() => {
+                        self.bytes.drain(..=newline);
+                    }
+                    // The newest line alone fills the limit: keep its end,
+                    // from a whole character.
+                    _ => {
+                        let start = self.bytes.iter().position(|&byte| byte & 0xC0 != 0x80);
+                        self.bytes.drain(..start.unwrap_or(0));
+                        line_cut = true;
+                    }
                 }
             }
         }
-        (self.bytes, self.truncated)
+        (self.bytes, self.truncated, line_cut)
     }
 }
 
@@ -252,11 +270,12 @@ fn capture(
             std::thread::sleep(Duration::from_millis(10));
         };
         let [stdout, stderr] = streams;
-        let (stdout, truncated) = stdout.finish();
-        let (stderr, stderr_truncated) = stderr.finish();
+        let (stdout, truncated, line_cut) = stdout.finish();
+        let (stderr, stderr_truncated, _) = stderr.finish();
         Ok(ToolOutput {
             stdout,
             truncated,
+            line_cut,
             stderr,
             stderr_truncated,
             code: exit.code(),
