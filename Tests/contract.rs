@@ -216,6 +216,23 @@ fn holds_at<T: std::fmt::Debug>(
     }
 }
 
+/// Kajo accepts `make(at)` and refuses `make(at - 1)` with `refusal`.
+fn holds_from<T: std::fmt::Debug>(
+    name: &str,
+    at: usize,
+    refusal: &str,
+    run: impl Fn(usize) -> Result<T, String>,
+) {
+    assert!(at > 0, "{name}: no lower limit to cross");
+    if let Err(error) = run(at) {
+        panic!("{name}: Kajo refused {at}, the schema's lower limit: {error}");
+    }
+    match run(at - 1) {
+        Ok(_) => panic!("{name}: Kajo accepted {}, under the schema's limit", at - 1),
+        Err(error) => assert!(error.starts_with(refusal), "{name}: {error}"),
+    }
+}
+
 #[test]
 fn plugin_schemas_and_the_host_agree_on_every_limit() {
     let scratch = Scratch::new();
@@ -400,15 +417,46 @@ fn plugin_schemas_and_the_host_agree_on_every_limit() {
         with("/commands/0/timeout_seconds", json!(n))
     });
     let minimum = limit(&manifest, &format!("{timeout}/minimum"));
-    assert!(with("/commands/0/timeout_seconds", json!(minimum)).is_ok());
-    assert!(with("/commands/0/timeout_seconds", json!(minimum - 1))
-        .unwrap_err()
-        .starts_with(refused));
+    holds_from("timeout_seconds", minimum, refused, |n| {
+        with("/commands/0/timeout_seconds", json!(n))
+    });
     let default = with("/commands/0/label", json!("Show")).unwrap();
     assert_eq!(
         default.commands[0].timeout().as_secs() as usize,
         limit(&manifest, &format!("{timeout}/default"))
     );
+
+    // The lower ends: lengths and counts a schema requires at least.
+    let view_refused = "Invalid plugin view: ";
+    let label = limit(&reply, "/$defs/label/minLength");
+    holds_from("title", label, view_refused, |n| {
+        view(json!({"title": "t".repeat(n)}))
+    });
+    holds_from("action label", label, view_refused, |n| {
+        action(json!({"command": "show", "label": "a".repeat(n)}))
+    });
+    let id = limit(&manifest, "/properties/id/minLength");
+    holds_from("plugin id", id, "Use a plugin ID of 1–80", |n| {
+        with("/id", json!("p".repeat(n)))
+    });
+    let label = limit(&manifest, "/$defs/label/minLength");
+    holds_from("plugin label", label, "Use a nonempty plugin name", |n| {
+        with("/label", json!("l".repeat(n)))
+    });
+    holds_from("command label", label, refused, |n| {
+        with("/commands/0/label", json!("l".repeat(n)))
+    });
+    let id = limit(&manifest, "/$defs/command/properties/id/minLength");
+    holds_from("command id", id, refused, |n| {
+        with("/commands/0/id", json!("c".repeat(n)))
+    });
+    let commands = limit(&manifest, "/properties/commands/minItems");
+    holds_from("commands", commands, refused, |n| {
+        let commands: Vec<Value> = (0..n)
+            .map(|index| json!({"id": format!("c{index}"), "label": "Command"}))
+            .collect();
+        with("/commands", json!(commands))
+    });
 }
 
 /// Every field the host reads or writes is in the schema, and no other.

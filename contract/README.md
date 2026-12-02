@@ -15,9 +15,12 @@ passing fixture holds on macOS and Linux alike.
 | `plugin-reply.schema.json` | JSON Schema of the reply a plugin prints | [instrument reference](../docs/instruments.md#schemas) |
 
 Run them with `cargo test --test contract` (also part of `make test`). The
-same test reads every limit from the schemas and checks that Kajo accepts a
-value at the limit and refuses one over it, and that the schemas name exactly
-the fields Kajo reads and writes.
+same test reads the schemas' numeric limits (the most and the fewest
+characters, items and seconds) and checks that Kajo accepts a value at each
+limit and refuses one beyond it, and that the schemas name exactly the
+fields Kajo reads and writes. It does not check the schemas' patterns or
+their view-or-error rule, and it does not validate the fixtures against the
+schemas.
 
 An expected error of `"*"` accepts any message, for errors that come from a
 parser rather than from Kajo. Other errors are user-facing text and must
