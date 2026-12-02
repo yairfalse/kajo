@@ -4,8 +4,10 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 Read `AGENTS.md` (contributor rules), `DESIGN.md` (visual and writing rules) and
 `FOUNDING.md` (the design directive) before changing the interface or the
-protocols. `docs/protocol.md`, `docs/git-plugin.md` and `docs/terminal.md`
-are the contracts; `contract/*.json` is their executable form.
+protocols. `docs/protocol.md`, `docs/git-plugin.md` and `docs/instruments.md`
+are the contracts; `contract/*.json` (fixtures and JSON Schemas) is their
+executable form. `docs/terminal.md` records why SwiftTerm and VTE are the
+terminal engines.
 
 ## Commands
 
@@ -14,7 +16,7 @@ Linux needs `gtk4-devel` and `vte291-gtk4-devel` (Fedora) or `libgtk-4-dev`
 and `libvte-2.91-gtk4-dev` (Ubuntu); macOS needs Swift 6.2+.
 
 ```sh
-make cli            # CLI + Git plugin only; needs neither GTK nor Swift
+make cli            # the standalone kajo CLI only; needs neither GTK nor Swift
 make build          # app + CLI under .build/ (GTK app on Linux, Kajo.app on macOS)
 make run
 make test           # core lib, Git plugin, plugin host and contract tests; macOS also runs the Swift
@@ -48,13 +50,16 @@ shared decisions in the core.
 
 On macOS, `Workshop.swift` is the app model, `KajoView.swift` the window,
 `KajoApp.swift` the delegate and launch, and `main.swift` only starts it.
-Each `*Probe.swift` file is one `kajo --*-probe` self-test (`Probe.swift`
-lists them); none of them ships behaviour the app itself uses.
+`Probe.swift` lists the `kajo --*-probe` self-tests and the other
+`*Probe.swift` files implement them (`TerminalProbe.swift` has both
+`--terminal-probe` and `--typing-probe`); none of them ships behaviour the
+app itself uses.
 
 On Linux, `desktop.rs` only starts the app. `workshop.rs` opens the window:
 `Workshop` holds the handles every action needs, each action is one of
-its methods, and `command_table()` maps every registry ID to one (a test
-keeps it equal to `BUILTINS`). `workshop_panel.rs` is the side panel,
+its methods. `command_table()`, `Navigator::COMMANDS` and `GIT_GRAPH`
+together map every registry ID to one; a test keeps their union equal to
+`BUILTINS`. `workshop_panel.rs` is the side panel,
 `workspace_state.rs` its saved projects and worktrees, `events.rs` the
 publication thread and main-loop events, `actions.rs` the
 keys and palette, `plugin_host.rs` plugin commands and Git Graph,
@@ -76,8 +81,9 @@ keys and palette, `plugin_host.rs` plugin commands and Git Graph,
   plugin rows from manifests, palette ranking, and binding resolution
   (`Registry`). The registry writes chords in a canonical form such as
   `primary+shift+n`, where primary is Command on macOS and Control on
-  Linux. It reads legacy spellings, keeps the local owner when two legacy
-  bindings collide, and includes disabled providers in replacement prompts.
+  Linux. It reads legacy spellings; when two saved bindings name one chord,
+  the first command ID in sorted order gets it. Replacement prompts include
+  disabled providers.
 - **`plugin.rs`** — manifests, `plugins.json`, invoking a provider process
   (stdin request → stdout reply, limits, cancel tickets), `shortcuts.json`.
 - **`context.rs`** (Return records), **`navigation.rs`** (workspaces),

@@ -48,6 +48,9 @@ room for longer labels.
 The palette is defined once, in `rust/theme.rs`, and both desktops render
 from it. Tests there hold every preset to 7:1 for terminal text, 4.5:1 for
 ANSI colours and secondary labels, and 3:1 for the cursor and focus marks.
+Bright black, which carries dim text such as shell suggestions, needs 3:1,
+and the black or white that is invisible on its ground by convention (ANSI 0
+on dark presets, ANSI 15 on light ones) is exempt.
 
 | Role | Kajo Ink (default) | Kajo Paper | Meaning |
 | --- | --- | --- | --- |
@@ -70,9 +73,10 @@ window with them. **Neutral Dark** keeps the same roles without the warmth.
   No pills, cards or gradients.
 - The palette and Workspaces float over the terminal and appear in the next
   frame. There is no slide-in animation, and Esc always returns focus to the
-  pane that had it.
-- Native type for interface text (11–13 pt), monospace for paths, revisions
-  and key caps. One cursor block (Sun) marks where typing goes in a search field.
+  pane that had it. (On Linux, Workspaces is still a modal dialog that opens
+  after its list loads.)
+- Native type for interface text (11–13 pt; the palette and Workspaces
+  search fields are 15 pt), monospace for paths, revisions and key caps. One cursor block (Sun) marks where typing goes in a search field.
 - Keyboard first, discoverable second: the title bar shows **Commands ⌘K**,
   and a one-line hint lists the first shortcuts until dismissed.
 - When an instrument needs a target, offer what Kajo already knows (open

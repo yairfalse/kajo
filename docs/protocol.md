@@ -25,7 +25,11 @@ hint carries no permission and is not the agent attention token.
 {"version":1,"kind":"json","value":"{\"runs\":[1,2]}"}
 ```
 
-A successful reply follows installation of the native inspector model:
+A successful reply follows installation of the native inspector model. On
+macOS, while a plugin view such as Git, Workshop or Return is open in the
+sidebar, the view is
+queued instead and the reply still succeeds; it appears when that view
+closes:
 
 ```json
 {"version":1}

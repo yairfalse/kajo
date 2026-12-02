@@ -27,8 +27,8 @@ with its branch and source, and **Choose Folder…** last. Never pick one
 silently. The graph's **Repositories** button opens the same list to switch
 in place. Do not use a directory printed by terminal output; the list is
 built only from places Kajo already records, with one bounded
-`git rev-parse` per folder and no scanning or watching. Select a commit or invoke **Git: Inspect Commit** on a hash selected
-in the terminal to open the same commit detail view. Show the full ID and parents;
+`git rev-parse` per folder and no scanning or watching. Select a commit or invoke **Git: Inspect Selected Commit** on a hash
+selected in the terminal to open the same commit detail view. Show the full ID and parents;
 label which parent a merge diff is against. A later command can bring verified
 Toimija sessions alongside the worktree or ask Sykli about the **exact** commit.
 Git does not infer who owns a change, whether a check passed, or whether an

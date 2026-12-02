@@ -1,8 +1,9 @@
 # Workspaces
 
 **Workspaces** in the command palette is a searchable list of saved, recent,
-and currently open workspaces. It opens over the terminal without an
-animation; type to filter, **Enter** opens, **Esc** returns to the shell. A workspace identifies a
+and currently open workspaces. On macOS it opens over the terminal without
+an animation; on Linux it opens as a dialog once the list has loaded. Either
+way, type to filter, **Enter** opens, **Esc** returns to the shell. A workspace identifies a
 starting directory. It does not need Git. If you have not opened a folder
 yet, choose **Open Directory Shell** in the palette.
 

@@ -29,7 +29,8 @@ Return shows the same sections, in the same order, on macOS and Linux:
 this workspace, **New Tool Publications** and **Observed Terminal Exits**
 since your last checkpoint, your **Notes**, then **Earlier Tool
 Publications** and **Earlier Activity** (dismissed requests and older
-exits). Empty sections are left out. Each entry says who supplied it: a
+exits). Empty record sections are left out; the live terminals section is
+always shown and says when there are none. Each entry says who supplied it: a
 tool publication, an attention request, your note, or an exit observed
 by Kajo.
 

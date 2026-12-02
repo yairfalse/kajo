@@ -21,6 +21,7 @@ platform.
 | Reset text size | **⌘0** | **Ctrl+0** |
 | Copy / paste in the terminal | **⌘C** / **⌘V** | **Ctrl+Shift+C** / **Ctrl+Shift+V** |
 | Open a file preview | **⌘P** | **Ctrl+Shift+P** |
+| Open Terminal Settings | **⌘,** | — |
 | Inspect the selected commit | **⌘⇧I** | **Ctrl+Shift+I** |
 | Review working changes | **⌘⇧R** | **Ctrl+Shift+R** |
 | Start an agent | **⌘⇧A** | **Ctrl+Shift+A** |
@@ -57,9 +58,10 @@ To change a binding, highlight a command in the palette and use **Set
 Shortcut**. Use **Clear Shortcut** to remove a binding or **Use Default**
 to restore the built-in key. On macOS, record **⌘** with a letter or
 digit, optionally with **⇧**, **⌥** or **⌃**. On Linux, record
-**Ctrl+Shift** with a letter, optionally with **Alt**: Shift turns a digit
-into a symbol, which GTK would never match. The palette's own key and the
-copy, paste and tab keys are refused.
+**Ctrl+Shift** with a letter, optionally with **Alt**, **Super**, **Hyper**
+or **Meta**: Shift turns a digit into a symbol, which GTK would never match.
+The palette's own key and the copy and paste keys are refused, and on macOS
+also **⌘Q**, **⌘A** and the tab keys **⌘1–9**.
 
 New bindings use the same stored form on both desktops. For example,
 `primary+shift+n` means **⌘⇧N** on macOS and **Ctrl+Shift+N** on Linux.

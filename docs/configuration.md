@@ -63,8 +63,8 @@ and use **Reload** in Terminal Settings:
 ```
 
 Omitted colors come from the chosen preset. Optionally add `ansi` as an
-array of exactly 16 `"#RRGGBB"` strings, in normal then bright ANSI order;
-an entry that is not a colour keeps the preset's. The window frame follows
+array of exactly 16 `"#RRGGBB"` strings, in normal then bright ANSI order.
+Any other value makes the whole file invalid, so the defaults apply. The window frame follows
 custom colours too: its ground is your background, and secondary labels are
 mixed from your background and foreground until they are legible. If your
 background would hide the red cursor block, the cursor uses your foreground.

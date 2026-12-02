@@ -59,7 +59,8 @@ The rest is in the palette, and in [all shortcuts](docs/shortcuts.md).
 - **Return.** What tools published while you were away, your notes, requests
   that need you, and Git changes since your last checkpoint. Nothing is
   guessed from terminal output. [More](docs/return.md)
-- **Instant.** The palette and Workspaces float over the terminal. ⌘K reaches
+- **Instant.** The palette floats over the terminal, and so does Workspaces
+  on macOS; on Linux, Workspaces opens as a dialog. ⌘K reaches
   a focused search field in about 30 ms, down from about 330 ms with the
   old sheet (M4 Pro, [measurements](docs/engineering-round.md#measurements)).
 - **Yours.** **Kajo Ink**, **Kajo Paper**, **Neutral Dark**, or your own
@@ -114,8 +115,9 @@ kajo inspect commit "$(git rev-parse --short HEAD)" "$PWD"
 kajo inspect path README.md "$PWD"
 ```
 
-A valid result updates the inspector without moving keyboard focus. If Git
-or Workshop is using the macOS sidebar, the result waits. Invalid requests
+A valid result updates the inspector without moving keyboard focus. If a plugin
+view such as Git, Workshop or Return is open in the macOS sidebar, the result
+waits. Invalid requests
 leave the current view alone. To preview a file at a compiler location, select
 a reference such as `src/lib.rs:42:7` in a worktree pane and choose **Open
 File Reference**.
