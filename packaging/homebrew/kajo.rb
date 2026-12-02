@@ -21,7 +21,7 @@ cask "kajo" do
   caveats <<~EOS
     Kajo is not notarized yet, so macOS blocks the app and its kajo commands
     the first time. Clear the download flag on both:
-      xattr -dr com.apple.quarantine "#{appdir}/Kajo.app" "#{staged_path}"
+      xattr -dr com.apple.quarantine #{"#{appdir}/Kajo.app".shellescape} #{staged_path.to_s.shellescape}
     or choose Open Anyway in System Settings > Privacy & Security when macOS
     asks. Never choose Move to Trash: it deletes the command.
   EOS

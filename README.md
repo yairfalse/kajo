@@ -90,7 +90,7 @@ Kajo is not notarized yet, so macOS blocks the app and its `kajo` commands
 the first time. Clear the download flag on both:
 
 ```sh
-xattr -dr com.apple.quarantine /Applications/Kajo.app "$(brew --prefix)/Caskroom/kajo"
+xattr -dr com.apple.quarantine "/Applications/Kajo.app" "$(brew --prefix)/Caskroom/kajo"
 ```
 
 If you install apps elsewhere with `--appdir`, use that folder instead of
