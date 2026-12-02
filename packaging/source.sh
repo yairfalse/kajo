@@ -22,5 +22,6 @@ directory = "vendor"
 [net]
 offline = true
 CONFIG
-tar -czf "$output" -C "$stage" "kajo-$version"
+# No macOS extended attributes: Linux tar warns on each one.
+COPYFILE_DISABLE=1 tar --no-xattrs -czf "$output" -C "$stage" "kajo-$version"
 echo "$output"

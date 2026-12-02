@@ -1,12 +1,46 @@
 # Install and remove Kajo
 
+## From a release
+
+Each release on GitHub has:
+
+| File | For |
+| --- | --- |
+| `kajo-VERSION-macos-arm64.tar.gz` | macOS 14 or later on Apple silicon: `Kajo.app`, the `kajo` command line and the bundled `kajo-git` and `kajo-workflow` |
+| `kajo_VERSION-1~noble1_arm64.deb` | Ubuntu 24.04 on arm64 |
+| `kajo-VERSION-linux-aarch64.tar.gz` | Other Linux on arm64, with GTK 4 and VTE GTK 4 (0.76 or later) installed |
+| `kajo-VERSION.tar.gz` | The source, with every crate it needs, to build without a network |
+| `SHA256SUMS` | The checksum of each |
+
+**macOS, with Homebrew:**
+
+```sh
+brew install --cask yairfalse/kajo/kajo
+```
+
+The cask installs `Kajo.app` and puts `kajo`, `kajo-git` and `kajo-workflow`
+on your `PATH`. Kajo is not notarized yet: open it the first time with
+Control-click, then **Open**, or run `xattr -dr com.apple.quarantine
+/Applications/Kajo.app`.
+
+**Ubuntu 24.04:** `sudo apt install ./kajo_VERSION-1~noble1_arm64.deb`.
+
+**Other Linux:** extract the Linux archive under `~/.local` and keep
+`~/.local/bin` on the desktop session's `PATH` for the menu entry.
+
+Fedora and Ubuntu package repositories (`dnf copr enable`, a PPA) and
+packages for x86_64 come later; `packaging/` holds what they build from.
+
+## From source
+
 Build and package on the target OS and architecture. See the [README](../README.md#install)
 for minimum versions, Linux runtime dependencies, and source build prerequisites.
 The archives are local build outputs; the macOS app is ad hoc signed, not notarized.
 
 ```sh
 make build
-make package
+make package    # .build/kajo-VERSION-<os>-<arch>.tar.gz
+make source     # .build/kajo-VERSION.tar.gz, crates vendored
 ```
 
 On macOS, the archive contains `Kajo.app` and its standalone `kajo` CLI,
@@ -18,9 +52,18 @@ On Linux, extract the archive relative to the prefix (usually `~/.local`),
 or run `make install PREFIX="$HOME/.local"`. The desktop session must have
 that prefix's `bin` directory on `PATH` for the menu entry to appear.
 
+`packaging/` builds the distribution packages from the source archive:
+`rpm/kajo.spec` for Fedora, `debian/` for Ubuntu (with `rustc-1.97` and
+`cargo-1.97` from noble-updates), and `homebrew/kajo.rb` for the tap, whose
+checksum `packaging/cask.sh` fills in.
+
+## Remove Kajo
+
 Quit Kajo first. Remove only the installed files if you no longer need them:
 
-- macOS: `~/Applications/Kajo.app`, and `~/.local/bin/kajo`, `kajo-git` and
+- macOS with Homebrew: `brew uninstall --cask kajo`.
+- Ubuntu package: `sudo apt remove kajo`.
+- macOS by hand: `~/Applications/Kajo.app`, and `~/.local/bin/kajo`, `kajo-git` and
   `kajo-workflow`. Unpin the icon from the Dock if you pinned it.
 - Linux: `bin/kajo`, `bin/kajo-desktop`, `bin/kajo-git`, `bin/kajo-workflow`,
   `share/applications/app.kajo.instrument.desktop`, `share/doc/kajo/LICENSE`,

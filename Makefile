@@ -136,7 +136,7 @@ install: build
 package: build
 	@set -e; archive=$$(mktemp "$(abspath .build)/package.XXXXXX"); \
 		trap 'rm -f "$$archive"' EXIT; \
-		tar -czf "$$archive" -C .build Kajo.app kajo kajo-git kajo-workflow; \
+		COPYFILE_DISABLE=1 tar --no-xattrs -czf "$$archive" -C .build Kajo.app kajo kajo-git kajo-workflow; \
 		mv "$$archive" ".build/kajo-$(VERSION)-macos-$(ARCH).tar.gz"
 
 .build/kajo-tests: $(CORE_SOURCES) Tests/main.swift include/kajo.h include/module.modulemap $(RUST_CORE) $(GIT_PLUGIN) Makefile

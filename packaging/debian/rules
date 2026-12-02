@@ -22,3 +22,8 @@ override_dh_auto_test:
 
 override_dh_auto_clean:
 	rm -rf target .build debian/cargo-home
+
+# dh_clean deletes every *.orig; each vendored crate's Cargo.toml.orig is
+# one of the files its checksums cover.
+override_dh_clean:
+	dh_clean -XCargo.toml.orig
