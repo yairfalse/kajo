@@ -1,0 +1,39 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "49eb58f118a3f12b123f7aa50ab15b7309c43c11",
+  "head": "75bec9b0ba616e4fe1d2baafecf913051d000529",
+  "base": "3b848a60602c1beac2eeec6d61b79a59d41ff03d",
+  "level": "blocking",
+  "findings": [
+    {
+      "level": "blocking",
+      "text": "rust/cli.rs:286 — Kajo accepts plugin IDs ending in `.json`, but `plugin run` interprets those IDs as manifest paths, so a same-named file in the checkout can run a different executable from the registered plugin."
+    },
+    {
+      "level": "blocking",
+      "text": "rust/workbench.rs:168 — Vessa prints source warnings to stderr before its daily history, so keeping only the tail of the combined stream discards those warnings when the history exceeds 128 KiB."
+    },
+    {
+      "level": "blocking",
+      "text": "rust/workbench.rs:236 — A null or malformed `elsewhere` field rejects the entire Toimija report, discarding valid local sessions, coverage details, and source warnings."
+    },
+    {
+      "level": "blocking",
+      "text": "examples/workflow-instrument/main.rs:78 — If Toimija warnings fill the reply budget, the truncation loop can drop every Sykli warning and its unknown-proof notice, leaving only a generic omitted-row count."
+    },
+    {
+      "level": "look",
+      "text": "sykli.json:2 — The contract declares checks, but the change adds no hook or CI integration to enforce them on the default branch."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [
+    "claude"
+  ],
+  "independent": "yes",
+  "at": 1796212692,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v2",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0
+}
