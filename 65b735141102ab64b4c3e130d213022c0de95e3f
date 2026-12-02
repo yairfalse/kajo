@@ -1,0 +1,47 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "65b735141102ab64b4c3e130d213022c0de95e3f",
+  "head": "cfe7563753c31de2d5674a861578437364ffc1ea",
+  "base": "2ac01705fa8bab940d289bdeafec84f7630ef009",
+  "level": "blocking",
+  "findings": [
+    {
+      "level": "blocking",
+      "text": "`rust/workflow.rs:332` — When Toimija exits 4 with malformed or oversized JSON, Workflow puts the exit code in an Unknown row but leaves `partial` unset, so `kajo plugin run` exits 0."
+    },
+    {
+      "level": "blocking",
+      "text": "`rust/plugin.rs:564` — Disabled IDs survive plugin removal and can accumulate until Kajo writes a `disabled-plugins.json` larger than 64 KiB, at which point plugin loading and the commands that change the list all fail."
+    },
+    {
+      "level": "look",
+      "text": "`rust/plugin.rs:758` — The import preview shows only the declared program name, so the operator cannot see which executable Kajo resolved before approving the registration."
+    },
+    {
+      "level": "look",
+      "text": "`rust/plugin.rs:1004` — A manifest that names `PATH` inherits Kajo’s full search path, overriding the fixed path documented for plugin processes."
+    },
+    {
+      "level": "look",
+      "text": "`contract/plugin-manifest.schema.json:16` — The schema accepts plugin IDs beginning with a hyphen, while the host requires the first character to be a letter or digit."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [
+    "claude"
+  ],
+  "independent": "yes",
+  "at": 1796243383,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v2",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0,
+  "reviewer_program": {
+    "path": "/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js",
+    "sha256": "0e0c66f50074965a40cbd12f625b0a35963baf41bbd8c201a93e32fddbe2e073",
+    "interpreter": {
+      "path": "/opt/homebrew/Cellar/node/26.13.1/bin/node",
+      "sha256": "a56388d53be92f39c69f60e25f18ef2d6c84b9692c67ac03fe4f9f208c40c208"
+    }
+  }
+}
