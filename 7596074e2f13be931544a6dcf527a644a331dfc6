@@ -1,0 +1,29 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "7596074e2f13be931544a6dcf527a644a331dfc6",
+  "head": "b582f9fb37c15706e745379f9641822e133353ad",
+  "base": "b053beb78e048514c835ca606e24155d40d41d75",
+  "level": "look",
+  "findings": [
+    {
+      "level": "look",
+      "text": "`Sources/TerminalProbe.swift:264` The probe invokes Close Pane through ⌘W, leaving the new title-bar button’s visibility and pane targeting unverified."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [],
+  "independent": "unknown",
+  "at": 1796218651,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v2",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0,
+  "reviewer_program": {
+    "path": "/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js",
+    "sha256": "0e0c66f50074965a40cbd12f625b0a35963baf41bbd8c201a93e32fddbe2e073",
+    "interpreter": {
+      "path": "/opt/homebrew/Cellar/node/26.13.1/bin/node",
+      "sha256": "a56388d53be92f39c69f60e25f18ef2d6c84b9692c67ac03fe4f9f208c40c208"
+    }
+  }
+}
