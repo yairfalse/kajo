@@ -1,0 +1,47 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "b5cff5011c3ecbd25a56ec3b312dbe991ea4a352",
+  "head": "989d02713f696109f2e8d9317f0a535024bad869",
+  "base": "2ac01705fa8bab940d289bdeafec84f7630ef009",
+  "level": "blocking",
+  "findings": [
+    {
+      "level": "blocking",
+      "text": "Makefile:130 The macOS installer and archive place `kajo-workflow` inside the app bundle, so the standalone CLI cannot find it beside itself when users run `kajo plugin run kajo.workflow`."
+    },
+    {
+      "level": "blocking",
+      "text": "rust/workbench.rs:291 The Workflow timeout kills only the direct tool process, so subprocesses such as Git can keep running after Kajo reports the timeout and releases the plugin slot."
+    },
+    {
+      "level": "blocking",
+      "text": "rust/workflow.rs:311 The JSON report path discards the stderr truncation flag, so Toimija and Sykli can silently omit warnings from an otherwise usable report."
+    },
+    {
+      "level": "look",
+      "text": "rust/workflow.rs:433 The 8 MiB input cap still allows millions of small entries to be expanded into rows in memory before the reply limit is applied."
+    },
+    {
+      "level": "look",
+      "text": "rust/commands.rs:375 Removing the three built-in command IDs leaves existing custom shortcuts for Ohjaa, Sykli and Vessa disconnected from their replacement commands."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [
+    "claude"
+  ],
+  "independent": "yes",
+  "at": 1796224183,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v2",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0,
+  "reviewer_program": {
+    "path": "/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js",
+    "sha256": "0e0c66f50074965a40cbd12f625b0a35963baf41bbd8c201a93e32fddbe2e073",
+    "interpreter": {
+      "path": "/opt/homebrew/Cellar/node/26.13.1/bin/node",
+      "sha256": "a56388d53be92f39c69f60e25f18ef2d6c84b9692c67ac03fe4f9f208c40c208"
+    }
+  }
+}
