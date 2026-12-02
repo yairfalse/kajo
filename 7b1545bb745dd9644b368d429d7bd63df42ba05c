@@ -1,0 +1,39 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "7b1545bb745dd9644b368d429d7bd63df42ba05c",
+  "head": "a9387dfacd7b542f73d21b1cd31fbb32e575a442",
+  "base": "01234a0069f5d9b3229baff873e750810164daa3",
+  "level": "blocking",
+  "findings": [
+    {
+      "level": "blocking",
+      "text": "packaging/homebrew/kajo.rb:24 — The caveat interpolates paths directly into double quotes, so a valid `--appdir` containing `$` or backticks can trigger shell expansion or command execution when the printed command is pasted."
+    },
+    {
+      "level": "blocking",
+      "text": "README.md:93 — The example leaves the app path unquoted, so substituting a custom `--appdir` containing spaces as instructed breaks the command."
+    },
+    {
+      "level": "blocking",
+      "text": "docs/install.md:30 — The install guide repeats the unquoted app path, so its example also breaks when the custom `--appdir` contains spaces."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [
+    "claude"
+  ],
+  "independent": "yes",
+  "at": 1796254676,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v2",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0,
+  "reviewer_program": {
+    "path": "/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js",
+    "sha256": "0e0c66f50074965a40cbd12f625b0a35963baf41bbd8c201a93e32fddbe2e073",
+    "interpreter": {
+      "path": "/opt/homebrew/Cellar/node/26.14.0/bin/node",
+      "sha256": "3d20eb74a0cc2d807e8b97a8b214010321592abe0c0f237b900e076fd5eefc2c"
+    }
+  }
+}
