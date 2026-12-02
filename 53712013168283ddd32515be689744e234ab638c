@@ -1,0 +1,31 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "53712013168283ddd32515be689744e234ab638c",
+  "head": "74e6f84da2471c4ef3c633236a6ecbfb110b0ca1",
+  "base": "01234a0069f5d9b3229baff873e750810164daa3",
+  "level": "look",
+  "findings": [
+    {
+      "level": "look",
+      "text": "README.md:96 and docs/install.md:33 — Substituting a custom `--appdir` literally into the double-quoted command can expand dollar signs or execute backtick substitutions, so users with those paths should use the shell-escaped command printed by the cask."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [
+    "claude"
+  ],
+  "independent": "yes",
+  "at": 1796254738,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v2",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0,
+  "reviewer_program": {
+    "path": "/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js",
+    "sha256": "0e0c66f50074965a40cbd12f625b0a35963baf41bbd8c201a93e32fddbe2e073",
+    "interpreter": {
+      "path": "/opt/homebrew/Cellar/node/26.14.0/bin/node",
+      "sha256": "3d20eb74a0cc2d807e8b97a8b214010321592abe0c0f237b900e076fd5eefc2c"
+    }
+  }
+}
