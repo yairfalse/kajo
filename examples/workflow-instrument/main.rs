@@ -10,7 +10,9 @@
 use serde_json::{json, Value};
 use std::{env, io::Read, process::Command};
 
+// Kajo refuses a view of more rows, or a reply of more bytes.
 const ROW_LIMIT: usize = 1000;
+const REPLY_LIMIT: usize = 1024 * 1024;
 
 fn main() {
     let reply = match run() {
@@ -49,12 +51,25 @@ fn run() -> Result<Value, String> {
     let mut rows = Vec::new();
     sessions(&tool("--toimija")?, &mut rows);
     proof(&tool("--sykli")?, &mut rows);
-    if rows.len() > ROW_LIMIT {
-        let hidden = rows.len() - (ROW_LIMIT - 1);
-        rows.truncate(ROW_LIMIT - 1);
+    let text = format!("Worktree: {worktree}");
+    // Keep the rows that fit both limits, with room for the title, the text
+    // and a last row that says how many were left out.
+    let mut used = text.len() + 1024;
+    let mut kept = 0;
+    for row in &rows {
+        used += row.to_string().len() + 1;
+        if kept == ROW_LIMIT || used > REPLY_LIMIT {
+            break;
+        }
+        kept += 1;
+    }
+    if kept < rows.len() {
+        kept = kept.min(ROW_LIMIT - 1);
+        let hidden = rows.len() - kept;
+        rows.truncate(kept);
         rows.push(row("Kajo", "More rows", &format!("{hidden} not shown")));
     }
-    Ok(json!({"title": "Workflow", "text": format!("Worktree: {worktree}"), "rows": rows}))
+    Ok(json!({"title": "Workflow", "text": text, "rows": rows}))
 }
 
 /// Run a tool in the current directory, which is the worktree, and read its JSON.

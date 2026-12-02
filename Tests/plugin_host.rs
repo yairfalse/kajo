@@ -780,3 +780,28 @@ fn the_workflow_example_keeps_toimijas_partial_coverage_and_exit_code() {
         )
     );
 }
+
+#[test]
+fn the_workflow_example_keeps_its_reply_within_kajos_limit() {
+    let workflow = Workflow::new();
+    // 300 rows of about 4 KiB each would be about 1.2 MiB of reply.
+    let names: Vec<String> = (0..300)
+        .map(|index| format!("b{index:03}-{}", "x".repeat(4000)))
+        .collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    workflow.says("sykli", &branch_report(&names).to_string(), 0);
+    let output = kajo(
+        &workflow.data,
+        &workflow.worktree,
+        &["plugin", "run", workflow.manifest.to_str().unwrap()],
+    );
+    let reply = stdout_json(&output);
+    let rows = reply["view"]["rows"].as_array().unwrap();
+    let last = rows.last().unwrap();
+    assert_eq!(last["label"], "More rows");
+    let shown = rows.iter().filter(|row| row["group"] == PROOF).count();
+    assert_eq!(last["detail"], format!("{} not shown", 300 - shown));
+    assert!(shown > 200, "only {shown} branches fit");
+    // What Kajo read, compact, is within its 1 MiB reply limit.
+    assert!(serde_json::to_vec(&reply).unwrap().len() <= 1024 * 1024);
+}
