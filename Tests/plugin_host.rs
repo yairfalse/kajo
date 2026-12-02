@@ -1334,6 +1334,17 @@ fn a_manifest_kajo_cannot_use_is_named_and_skipped_until_removed() {
             String::from_utf8_lossy(&list.stdout).contains("example.echo\tEcho\tyours\ton"),
             "{file}"
         );
+        if id == "kajo.git" {
+            // The bundled Git it collides with still runs, and keeps its switch.
+            let checkout = scratch.worktree("checkout");
+            let path = checkout.to_str().unwrap();
+            let review = ["plugin", "run", "kajo.git", "review", "--worktree", path];
+            let reply = stdout_json(&kajo(&data, &scratch.0, &review));
+            assert_eq!(reply["view"]["title"], "Git: Review Worktree");
+            assert!(kajo(&data, &scratch.0, &["plugin", "disable", "kajo.git"])
+                .status
+                .success());
+        }
         assert!(
             kajo(&data, &scratch.0, &["plugin", "remove", stem])
                 .status
@@ -1341,6 +1352,16 @@ fn a_manifest_kajo_cannot_use_is_named_and_skipped_until_removed() {
             "{file}"
         );
         assert!(!folder.join(file).exists(), "{file}");
+        if id == "kajo.git" {
+            let switches = fs::read_to_string(data.join("disabled-plugins.json")).unwrap();
+            assert!(
+                switches.contains("kajo.git"),
+                "removing the file switched Git on"
+            );
+            assert!(kajo(&data, &scratch.0, &["plugin", "enable", "kajo.git"])
+                .status
+                .success());
+        }
     }
 }
 
@@ -1513,11 +1534,14 @@ fn a_plugin_switched_off_is_not_offered_until_switched_on() {
     assert!(kajo(&data, &scratch.0, &import).status.success());
     let reply = stdout_json(&kajo(&data, &scratch.0, &["plugin", "run", "example.echo"]));
     assert_eq!(reply["view"]["title"], "Echo");
-    let unknown = kajo(&data, &scratch.0, &["plugin", "disable", "example.none"]);
-    assert_eq!(
-        stderr_text(&unknown),
-        "kajo: No plugin has the ID example.none.\n"
-    );
+    for action in ["disable", "enable"] {
+        let unknown = kajo(&data, &scratch.0, &["plugin", action, "example.none"]);
+        assert_eq!(
+            stderr_text(&unknown),
+            "kajo: No plugin has the ID example.none.\n",
+            "{action}"
+        );
+    }
 }
 
 #[test]
@@ -1669,4 +1693,17 @@ fn the_workflow_plugin_counts_its_partial_reason_when_fitting_rows() {
         .ends_with("(exit 4)"));
     let rows = reply["view"]["rows"].as_array().unwrap();
     assert_eq!(rows.last().unwrap()["label"], "More rows");
+}
+
+#[test]
+fn the_workflow_plugin_keeps_a_partial_sykli_report() {
+    let workflow = Workflow::new();
+    workflow.says("sykli", &branch_report(&["main", "feature"]).to_string(), 4);
+    let (reply, rows) = workflow.run("proof");
+    assert_eq!(
+        reply["view"]["partial"],
+        "sykli could see only part of the proof (exit 4)."
+    );
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows[0].1, "main (checked out)");
 }

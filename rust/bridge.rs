@@ -804,13 +804,13 @@ pub(crate) fn dispatch(call: Call) -> Result<Value> {
             json!({
                 "summary": manifest.registration_summary(),
                 "manifest": manifest,
-                "revision": manifest.revision(),
+                "revision": manifest.review_stamp(),
             })
         }
         Call::PluginRegister { path, revision } => {
             // Register the manifest the person reviewed, not a newer file.
             let manifest = crate::plugin::read_manifest(Path::new(&path))?;
-            if manifest.revision() != revision {
+            if manifest.review_stamp() != revision {
                 return Err(Error::new(
                     "The manifest changed after you reviewed it. Import it again.",
                 ));

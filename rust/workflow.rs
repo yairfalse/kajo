@@ -404,9 +404,13 @@ fn proof(sykli: &Path, worktree: &Path) -> Part {
     let mut part = Part::default();
     let report = match tool_json("sykli", sykli, &["status", "--json"], worktree) {
         Ok(report)
-            if report.code == Some(0) && report.json["schema"] == "sykli-branch-status.v1" =>
+            if matches!(report.code, Some(0 | 4))
+                && report.json["schema"] == "sykli-branch-status.v1" =>
         {
             part.said(GROUP, "sykli", &report);
+            if report.code == Some(4) {
+                part.partial = Some("sykli could see only part of the proof (exit 4).".into());
+            }
             report.json
         }
         Ok(report) => {

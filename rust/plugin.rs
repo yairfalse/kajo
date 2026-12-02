@@ -551,15 +551,17 @@ pub fn set_enabled(directory: &Path, id: &str, enabled: bool) -> Result<()> {
     let _lock = lock_config(directory)?;
     let mut switches = load_switches(directory)?;
     let off = switches.disabled.iter().any(|disabled| disabled == id);
+    // An ID still listed as off can be switched on, even once it is gone.
+    if !known && !off {
+        return Err(Error::new(format!("No plugin has the ID {id}.")));
+    }
     if enabled == !off {
         return Ok(());
     }
     if enabled {
         switches.disabled.retain(|disabled| disabled != id);
-    } else if known {
-        switches.disabled.push(id.to_string());
     } else {
-        return Err(Error::new(format!("No plugin has the ID {id}.")));
+        switches.disabled.push(id.to_string());
     }
     crate::core::save_json(&directory.join("disabled-plugins.json"), &switches)
 }
@@ -694,11 +696,13 @@ pub fn remove_plugin(directory: &Path, id: &str) -> Result<()> {
         return Err(Error::new("No user plugin has that ID."));
     }
     let _lock = lock_config(directory)?;
+    // Read before deleting, so a switch file Kajo cannot read changes nothing.
+    let mut switches = load_switches(directory)?;
     match fs::remove_file(folder(directory).join(format!("{id}.json"))) {
         Ok(()) => {
-            // Registered again later, it starts on.
-            let mut switches = load_switches(directory)?;
-            if switches.disabled.iter().any(|disabled| disabled == id) {
+            // Registered again later, it starts on. A broken file that took a
+            // bundled plugin's ID leaves that plugin's switch alone.
+            if !is_bundled(id) && switches.disabled.iter().any(|disabled| disabled == id) {
                 switches.disabled.retain(|disabled| disabled != id);
                 crate::core::save_json(&directory.join("disabled-plugins.json"), &switches)?;
             }
@@ -747,6 +751,17 @@ impl Manifest {
             )));
         }
         Ok(())
+    }
+
+    /// A stamp of this manifest and of the program Kajo finds for it, as an
+    /// import preview shows them: registering checks the operator approved
+    /// the same.
+    pub fn review_stamp(&self) -> String {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut hasher = DefaultHasher::new();
+        self.revision().hash(&mut hasher);
+        find_program(&self.executable, kajo_home().as_deref()).hash(&mut hasher);
+        format!("{:016x}", hasher.finish())
     }
 
     /// A short stamp of this manifest as Kajo offers it. A desktop that runs

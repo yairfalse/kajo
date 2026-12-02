@@ -319,19 +319,22 @@ fn run_plugin(target: &str, args: &[String]) -> Result<()> {
         }
         let loaded = plugin::load(&data, &executable)?;
         // A registration Kajo could not read says why, not that it is absent.
-        let broken = format!("plugins/{target}.json:");
-        if let Some(problem) = loaded
-            .problems
-            .iter()
-            .find(|problem| problem.starts_with(&broken))
-        {
-            return Err(Error::new(problem.clone()));
-        }
         let known = plugin::is_bundled(target)
             || (data.exists()
                 && plugin::registered_plugins(&data)?
                     .iter()
                     .any(|plugin| plugin.id == target));
+        // A registration Kajo could not read says why, unless a plugin it
+        // does offer has that ID.
+        let offered = loaded.plugins.iter().any(|manifest| manifest.id == target);
+        let broken = format!("plugins/{target}.json:");
+        if let Some(problem) = loaded
+            .problems
+            .iter()
+            .find(|problem| !offered && problem.starts_with(&broken))
+        {
+            return Err(Error::new(problem.clone()));
+        }
         loaded
             .plugins
             .into_iter()
