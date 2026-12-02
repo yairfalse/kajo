@@ -15,7 +15,7 @@ stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 tree="$stage/kajo-$version"
 git archive --format=tar --prefix="kajo-$version/" HEAD | tar -x -C "$stage"
-(cd "$tree" && cargo vendor --locked --versioned-dirs vendor > /dev/null)
+(cd "$tree" && "${CARGO:-cargo}" vendor --locked --versioned-dirs vendor > /dev/null)
 mkdir -p "$tree/.cargo"
 cat > "$tree/.cargo/config.toml" <<'CONFIG'
 [source.crates-io]

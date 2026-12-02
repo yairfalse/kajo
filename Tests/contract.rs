@@ -557,7 +557,6 @@ fn the_app_and_the_command_line_give_the_same_version() {
             "packaging/rpm/kajo.spec",
             format!("Version:        {version}\n"),
         ),
-        ("packaging/debian/changelog", format!("kajo ({version}-")),
         (
             "packaging/homebrew/kajo.rb",
             format!("  version \"{version}\"\n"),
@@ -569,4 +568,14 @@ fn the_app_and_the_command_line_give_the_same_version() {
             "{file} does not give version {version}"
         );
     }
+    // The newest Debian changelog entry, the first line, is the package's.
+    let changelog = fs::read_to_string(root.join("packaging/debian/changelog")).unwrap();
+    assert!(
+        changelog
+            .lines()
+            .next()
+            .unwrap()
+            .starts_with(&format!("kajo ({version}-")),
+        "packaging/debian/changelog's newest entry is not version {version}"
+    );
 }

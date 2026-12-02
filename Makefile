@@ -150,7 +150,7 @@ cli: $(CLI)
 # network (Copr, Launchpad): .build/kajo-$(VERSION).tar.gz.
 source:
 	mkdir -p .build
-	packaging/source.sh "$(VERSION)" "$(abspath .build)/kajo-$(VERSION).tar.gz"
+	CARGO="$(CARGO)" packaging/source.sh "$(VERSION)" "$(abspath .build)/kajo-$(VERSION).tar.gz"
 
 $(CLI): $(RUST_SOURCES) Makefile
 	mkdir -p .build

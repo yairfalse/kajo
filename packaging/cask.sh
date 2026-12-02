@@ -4,6 +4,10 @@
 set -eu
 archive=$1
 [ -f "$archive" ] || { echo "No archive at $archive" >&2; exit 1; }
+# Only the archive the cask downloads: kajo-VERSION-macos-arm64.tar.gz.
+version=$(sed -n 's/^  version "\(.*\)"/\1/p' "$(dirname "$0")/homebrew/kajo.rb")
+expected="kajo-$version-macos-arm64.tar.gz"
+[ "$(basename "$archive")" = "$expected" ] || { echo "The cask downloads $expected, not $(basename "$archive")." >&2; exit 1; }
 line=$(shasum -a 256 "$archive")
 sum=${line%% *}
 case "$sum" in
