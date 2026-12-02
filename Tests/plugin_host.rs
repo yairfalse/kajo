@@ -726,29 +726,63 @@ fn the_workflow_example_shows_sessions_and_proof_through_plugin_run() {
     );
 }
 
+const NO_HERE: &str = "toimija's report has no list of this worktree's sessions";
+const NO_ELSEWHERE: &str =
+    "toimija's report has no list of sessions in other worktrees or naming this one in scope";
+
 #[test]
 fn the_workflow_example_never_reads_a_report_without_sessions_as_none() {
     let workflow = Workflow::new();
-    for report in [
-        json!({"warnings": [], "coverage": {"status": "available", "source": "scan"}}),
-        json!({"sessions": {}, "warnings": [], "coverage": {"status": "available", "source": "scan"}}),
-        json!({"sessions": [], "elsewhere": "many", "warnings": [], "coverage": {"status": "available", "source": "scan"}}),
+    let session = sessions_report()["sessions"][0].clone();
+    let available = json!({"status": "available", "source": "scan"});
+    for (sessions, elsewhere, expected) in [
+        // This worktree's list missing or not a list.
+        (None, None, vec![row(SESSIONS, "Unknown", NO_HERE)]),
+        (
+            Some(json!({})),
+            None,
+            vec![row(SESSIONS, "Unknown", NO_HERE)],
+        ),
+        // The other list given as null or not a list: that part is unknown,
+        // and what is known is still shown.
+        (
+            Some(json!([])),
+            Some(json!(null)),
+            vec![row(SESSIONS, "Unknown", NO_ELSEWHERE)],
+        ),
+        (
+            Some(json!([])),
+            Some(json!("many")),
+            vec![row(SESSIONS, "Unknown", NO_ELSEWHERE)],
+        ),
+        (
+            Some(json!([session])),
+            Some(json!(null)),
+            vec![
+                row(SESSIONS, "Unknown", NO_ELSEWHERE),
+                row(
+                    SESSIONS,
+                    "codex · Fix the parser",
+                    "active · branch main · /work/kajo",
+                ),
+            ],
+        ),
     ] {
+        let mut report = json!({"warnings": [], "coverage": available});
+        if let Some(sessions) = sessions {
+            report["sessions"] = sessions;
+        }
+        if let Some(elsewhere) = elsewhere {
+            report["elsewhere"] = elsewhere;
+        }
         workflow.says("toimija", &report.to_string(), 0);
-        assert_eq!(
-            workflow.rows_of(SESSIONS),
-            [row(
-                SESSIONS,
-                "Unknown",
-                "toimija's report has no list of sessions"
-            )],
-            "{report}"
-        );
+        assert_eq!(workflow.rows_of(SESSIONS), expected, "{report}");
     }
-    // An empty list with full coverage is a real "none".
+    // toimija leaves `elsewhere` out when it is empty: an empty list here,
+    // full coverage and no `elsewhere` key is a real "none".
     workflow.says(
         "toimija",
-        &json!({"sessions": [], "warnings": [], "coverage": {"status": "available", "source": "scan"}}).to_string(),
+        &json!({"sessions": [], "warnings": [], "coverage": available}).to_string(),
         0,
     );
     assert_eq!(
@@ -831,11 +865,7 @@ fn the_workflow_example_keeps_coverage_and_warnings_when_the_session_list_is_mis
                 "1 marker unreadable (exit 4)"
             ),
             row(SESSIONS, "Warning", "two sessions share a branch"),
-            row(
-                SESSIONS,
-                "Unknown",
-                "toimija's report has no list of sessions"
-            ),
+            row(SESSIONS, "Unknown", NO_HERE),
         ]
     );
 }

@@ -138,23 +138,34 @@ fn sessions(toimija: &str) -> Part {
     for warning in report["warnings"].as_array().into_iter().flatten() {
         notice("Warning", &text(&warning["message"]));
     }
-    // Without its lists the report says nothing about who is working.
-    // `elsewhere` is left out when empty.
-    let listed = report["sessions"].as_array();
-    let elsewhere = match &report["elsewhere"] {
-        Value::Null => Some(&[][..]),
-        value => value.as_array().map(Vec::as_slice),
+    // A list that is missing or not a list is unknown, never none. toimija
+    // leaves `elsewhere` out when it is empty, so only an absent key means
+    // none there; null or any other value is unknown.
+    let here = report["sessions"].as_array().map(Vec::as_slice);
+    let elsewhere = match report.get("elsewhere") {
+        None => Some(&[][..]),
+        Some(value) => value.as_array().map(Vec::as_slice),
     };
-    let (Some(listed), Some(elsewhere)) = (listed, elsewhere) else {
-        notice("Unknown", "toimija's report has no list of sessions");
-        return part;
-    };
-    if listed.is_empty() && elsewhere.is_empty() && !partial {
+    if here.is_none() {
+        notice(
+            "Unknown",
+            "toimija's report has no list of this worktree's sessions",
+        );
+    }
+    if elsewhere.is_none() {
+        notice(
+            "Unknown",
+            "toimija's report has no list of sessions in other worktrees or naming this one in scope",
+        );
+    }
+    let complete = here.is_some() && elsewhere.is_some();
+    let (here, elsewhere) = (here.unwrap_or_default(), elsewhere.unwrap_or_default());
+    if complete && !partial && here.is_empty() && elsewhere.is_empty() {
         notice("No sessions", "toimija lists none for this repository");
     }
     // This worktree's sessions, then those in the clone's other worktrees or
     // started outside any repository with this one in scope.
-    for session in listed.iter().chain(elsewhere) {
+    for session in here.iter().chain(elsewhere) {
         let label = format!(
             "{} · {}",
             text(&session["agent"][0]),
