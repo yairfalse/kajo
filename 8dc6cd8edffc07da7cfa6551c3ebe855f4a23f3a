@@ -1,0 +1,51 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "8dc6cd8edffc07da7cfa6551c3ebe855f4a23f3a",
+  "head": "aaa5fc1105d2672d0d7fb7a904c59929e30d3b6b",
+  "base": "2ac01705fa8bab940d289bdeafec84f7630ef009",
+  "level": "blocking",
+  "findings": [
+    {
+      "level": "blocking",
+      "text": "`rust/plugin.rs:1153` A missing tool for a follow-up command can make Kajo reject the entire reply from an available command because reply validation checks action targets against the filtered command list."
+    },
+    {
+      "level": "blocking",
+      "text": "`rust/plugin_setup.rs:235` Linux can register a named executable after it resolves to a different path than the one the operator saw in the import preview."
+    },
+    {
+      "level": "blocking",
+      "text": "`rust/plugin.rs:546` Checking whether a plugin exists before acquiring the configuration lock lets a concurrent removal leave a stale disabled entry that switches off a later registration under the same ID."
+    },
+    {
+      "level": "blocking",
+      "text": "`rust/plugin.rs:707` If saving the disabled list fails after the manifest is deleted, removal reports failure even though the registration is gone, and retrying removal cannot clear the stale switch."
+    },
+    {
+      "level": "blocking",
+      "text": "`rust/workflow.rs:122` Ohjaa and Vessa failures such as exit 1 or termination by signal produce a view without a partial marker, so `kajo plugin run` exits 0 even when the tool produced no report."
+    },
+    {
+      "level": "look",
+      "text": "`docs/git-plugin.md:161` The guide says import copies the manifest unchanged, but registration parses and reserializes it and can reject a valid input file if the formatted copy exceeds 64 KiB."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [
+    "claude"
+  ],
+  "independent": "yes",
+  "at": 1796243726,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v2",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0,
+  "reviewer_program": {
+    "path": "/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js",
+    "sha256": "0e0c66f50074965a40cbd12f625b0a35963baf41bbd8c201a93e32fddbe2e073",
+    "interpreter": {
+      "path": "/opt/homebrew/Cellar/node/26.13.1/bin/node",
+      "sha256": "a56388d53be92f39c69f60e25f18ef2d6c84b9692c67ac03fe4f9f208c40c208"
+    }
+  }
+}
