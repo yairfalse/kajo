@@ -115,10 +115,12 @@ kajo plugin remove short-status
 This writes the user manifest without running the program. `--worktree` sets
 its current directory to the verified checkout, `--selection` sends the selected
 text unchanged on stdin, and `--worktree-selection` does both. With no context
-flag, the command has no selected input or checkout. Use `--confirm` if the
-command should prompt before running. A simple plugin renders stdout as plain
-UTF-8; a nonzero exit and stderr are shown as an error. Pass an absolute
-executable and separate arguments. No shell expands those arguments.
+flag, the command has no selected input or checkout and starts in `/`. Use
+`--confirm` if the command should prompt before running. A simple plugin
+renders stdout as plain UTF-8; a nonzero exit and stderr are shown as an error.
+Pass an absolute executable and separate arguments. No shell expands those
+arguments. Every plugin, simple or JSON, runs with the same small environment:
+see [how Kajo runs an instrument](instruments.md#how-kajo-runs-an-instrument).
 
 `kajo plugin list` reads the user manifest without running any plugin. It
 prints IDs and labels for user registrations, including JSON providers, but
@@ -173,7 +175,8 @@ Bindings are persisted in `shortcuts.json`, keyed by plugin ID and command ID
 joined with a dot. Command IDs are ASCII lowercase names without dots; provider
 IDs can contain dots. The `builtin` namespace and `kajo.git` are reserved.
 
-The executable reads one request to EOF, for example:
+The executable reads one request to EOF. A worktree command starts in that
+checkout, and its request names it, for example:
 
 ```json
 {"version":1,"command":"show","worktree":"/local/checkout","input":null}

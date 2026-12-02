@@ -29,6 +29,10 @@ name = "contract"
 path = "Tests/contract.rs"
 
 [[test]]
+name = "plugin_host"
+path = "Tests/plugin_host.rs"
+
+[[test]]
 name = "desktop"
 path = "Tests/desktop.rs"
 required-features = ["linux-desktop"]

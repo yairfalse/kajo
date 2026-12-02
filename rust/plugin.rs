@@ -489,10 +489,8 @@ impl Manifest {
                 command.env(key, value);
             }
         }
-        command.current_dir(match self.output {
-            OutputFormat::Text => packet.worktree.as_deref().unwrap_or("/"),
-            OutputFormat::Json => "/",
-        });
+        // A worktree command starts in its verified checkout; others in `/`.
+        command.current_dir(packet.worktree.as_deref().unwrap_or("/"));
         let output = process::run(
             &mut command,
             &bytes,
