@@ -1257,12 +1257,43 @@ fn slow_publication_does_not_hold_up_others_and_workers_stay_bounded() {
     }
 }
 
+/// A socket file with no listener behind it, as an exited app leaves one.
+/// It is bound but never listens: a listener bound and dropped here could
+/// still accept while a process forked by another test holds a copy.
+fn stale_socket(path: &std::path::Path) {
+    use std::os::unix::ffi::OsStrExt;
+    let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+    assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+    // The descriptor is this function's own until it is closed below.
+    unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+    let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    address.sun_family = libc::AF_UNIX as _;
+    let bytes = path.as_os_str().as_bytes();
+    assert!(bytes.len() < address.sun_path.len());
+    for (slot, byte) in address.sun_path.iter_mut().zip(bytes) {
+        *slot = *byte as libc::c_char;
+    }
+    let length = std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t;
+    #[cfg(target_os = "macos")]
+    {
+        address.sun_len = length as u8;
+    }
+    // bind reads a sockaddr_un of `length` bytes that lives on this stack.
+    let bound = unsafe {
+        libc::bind(
+            fd,
+            &address as *const libc::sockaddr_un as *const libc::sockaddr,
+            length,
+        )
+    };
+    let error = std::io::Error::last_os_error();
+    unsafe { libc::close(fd) };
+    assert_eq!(bound, 0, "{error}");
+}
+
 #[test]
 fn opening_kajo_waits_until_its_socket_accepts_and_fails_if_it_never_does() {
-    use std::{
-        os::unix::net::UnixListener,
-        time::{Duration, Instant},
-    };
+    use std::time::{Duration, Instant};
     let fixture = Fixture::new();
     let error = transport::wait_until_listening(&fixture.0, Duration::from_millis(200))
         .unwrap_err()
@@ -1272,7 +1303,7 @@ fn opening_kajo_waits_until_its_socket_accepts_and_fails_if_it_never_does() {
         "{error}"
     );
     // A socket left behind by an exited app is not a listener.
-    drop(UnixListener::bind(fixture.0.join("socket")).unwrap());
+    stale_socket(&fixture.0.join("socket"));
     assert!(transport::wait_until_listening(&fixture.0, Duration::from_millis(200)).is_err());
 
     let directory = fixture.0.clone();
