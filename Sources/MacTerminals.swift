@@ -80,11 +80,15 @@ final class MountedTerminal: LocalProcessTerminalView {
     }
 }
 
+/// One pane: its terminal view and process. What it is called, where it
+/// works and whether it asked for attention come from the core's deck.
 final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProcessTerminalViewDelegate {
     static let fontLimits: ClosedRange<CGFloat> = 8...48
     let id = UUID()
-    let sourceID = UUID().uuidString.replacingOccurrences(of: "-", with: "")
-    var paneToken: String { id.uuidString.replacingOccurrences(of: "-", with: "").lowercased() }
+    /// The pane in the core's deck.
+    let paneID: UInt64
+    let sourceID: String
+    let paneToken: String
     let terminal = MountedTerminal(frame: NSRect(x: 0, y: 0, width: 560, height: 350))
     let title: String
     let startingDirectory: String
@@ -96,22 +100,30 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProc
     @Published var pending: String?
     var attentionReceipt: String?
     var onNaturalExit: ((String, UInt8?) -> Void)?
+    /// The program set a title; the deck cleans and stores it.
+    var onTitle: ((String) -> Void)?
+    /// The process ended or never started.
+    var onFinished: (() -> Void)?
     @Published var failure: String?
     @Published private(set) var hasOutput = false
-    @Published private(set) var programTitle: String?
+    @Published private(set) var displayTitle: String
     private lazy var boundary = TerminalBoundary(terminal)
     private var started = false
     private var explicitlyStopped = false
     private(set) var launchedAt: UInt64?
 
-    init(title: String, directory: String, worktree: String?, workspaceKey: String, executable: String,
-         arguments: [String], isAgent: Bool, token: String, preferences: TerminalPreferences, palette: CorePalette) {
-        self.title = title
-        self.startingDirectory = directory
-        self.worktree = worktree
-        self.workspaceKey = workspaceKey
-        self.isAgent = isAgent
-        self.token = token
+    init(pane: DeckModel.View.Pane, executable: String, arguments: [String],
+         preferences: TerminalPreferences, palette: CorePalette) {
+        paneID = pane.id
+        sourceID = pane.source_id
+        paneToken = pane.pane_token
+        token = pane.attention_token
+        title = pane.title
+        displayTitle = pane.title
+        startingDirectory = pane.directory
+        worktree = pane.worktree
+        workspaceKey = pane.workspace
+        isAgent = pane.agent != nil
         super.init()
         terminal.font = InstrumentStyle.defaultFont()
         apply(preferences, palette: palette)
@@ -131,6 +143,7 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProc
                 self.terminal.setProcessOutputHandler(nil)
             }
         }
+        let (token, paneToken, directory) = (token, paneToken, startingDirectory)
         terminal.onMount = { [weak self] in
             guard let self, !self.started else { return }
             self.started = true
@@ -140,11 +153,19 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProc
             environment["TERM"] = "xterm-256color"
             environment["COLORTERM"] = "truecolor"
             environment["KAJO_ATTENTION_TOKEN"] = token
-            environment["KAJO_PANE_TOKEN"] = self.paneToken
+            environment["KAJO_PANE_TOKEN"] = paneToken
             self.terminal.startProcess(executable: executable, args: arguments,
                                        environment: environment.map { "\($0.key)=\($0.value)" },
                                        currentDirectory: directory)
         }
+    }
+
+    /// Take what the deck now says about this pane.
+    func update(from pane: DeckModel.View.Pane) {
+        if displayTitle != pane.title { displayTitle = pane.title }
+        if finished != pane.finished { finished = pane.finished }
+        if self.pending != pane.attention { self.pending = pane.attention }
+        attentionReceipt = pane.pending?.receipt
     }
 
     func stop() {
@@ -191,17 +212,8 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProc
 
     func sizeChanged(source: LocalProcessTerminalView, newCols: Int, newRows: Int) {}
     func setTerminalTitle(source: LocalProcessTerminalView, title: String) {
-        let raw = String.UnicodeScalarView(title.unicodeScalars.prefix(256).filter {
-            !CharacterSet.controlCharacters.contains($0) && !CharacterSet.newlines.contains($0)
-        })
-        let cleaned = String(String(raw).trimmingCharacters(in: .whitespaces).prefix(80))
-        let next = cleaned.isEmpty ? nil : cleaned
-        if programTitle != next { programTitle = next }
-    }
-
-    var displayTitle: String {
-        guard let programTitle else { return worktree == nil ? "Shell" : title }
-        return isAgent ? "\(title) — \(programTitle)" : programTitle
+        guard !finished else { return }
+        onTitle?(title)
     }
     func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) {}
     func processTerminated(source: TerminalView, exitCode: Int32?) {
@@ -209,6 +221,7 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProc
         finished = true
         pending = nil
         attentionReceipt = nil
+        onFinished?()
         if !explicitlyStopped {
             onNaturalExit?(workspaceKey, exitCode.flatMap { UInt8(exactly: $0) })
         }
@@ -216,6 +229,7 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProc
     func processFailedToStart(source: TerminalView, error: LocalProcessError) {
         failure = "Could not start terminal process: \(error)"
         finished = true
+        onFinished?()
     }
 }
 
@@ -225,18 +239,18 @@ struct TerminalSurface: NSViewRepresentable {
     func updateNSView(_ view: MountedTerminal, context: Context) {}
 }
 
+/// The terminals of the window, drawn from the core's deck: it decides
+/// what is open, which pane has focus, what each tab is called and who
+/// asked for attention. This class owns the terminal views and processes,
+/// tells the deck what happened and publishes the view it returns.
 @MainActor
 final class TerminalDeck: ObservableObject {
     @Published private(set) var preferences = TerminalPreferences.defaults
     /// Resolved once per settings change and shared by every pane and the window chrome.
     @Published private(set) var palette = CorePalette.resolve(.defaults)
-    @Published private(set) var sessions: [TerminalSession] = []
-    @Published private(set) var active: TerminalSession?
-    @Published private var tabNames: [UUID: String] = [:]
-    @Published private var splits: [UUID: UUID] = [:]
-    @Published private var stackedTabs: Set<UUID> = []
-    private var lastFocused: [UUID: UUID] = [:]
-    private var workspaceFocus: [TerminalSession.ID] = []
+    /// What the deck said last.
+    @Published private(set) var view = DeckModel.View.empty
+    private var byPane: [UInt64: TerminalSession] = [:]
     @Published var status = ""
     @Published private(set) var findVisible = false
     @Published private(set) var findFocus = 0
@@ -250,33 +264,53 @@ final class TerminalDeck: ObservableObject {
         }
     }
     private var selectedFindMatch = false
-    private var pending: [UUID] = []
     var onNaturalExit: ((String, UInt8?) -> Void)?
-    private static let paneLimit = 12
+
+    /// Every pane, tab by tab: each tab's first pane, then its split.
+    var sessions: [TerminalSession] {
+        view.tabs.flatMap { [$0.owner, $0.split].compactMap { $0.flatMap { byPane[$0] } } }
+    }
+
+    var active: TerminalSession? { view.active.flatMap { byPane[$0] } }
+
+    /// Draw what the deck now says.
+    private func show(_ next: DeckModel.View) {
+        for pane in next.panes { byPane[pane.id]?.update(from: pane) }
+        if view != next { view = next }
+    }
+
+    /// Run a deck operation; a refusal becomes the status line.
+    private func deck<Result>(_ operation: () throws -> Result) -> Result? {
+        do { return try operation() }
+        catch {
+            status = error.localizedDescription
+            return nil
+        }
+    }
+
+    private func tab(of session: TerminalSession) -> DeckModel.View.Tab? {
+        view.tabs.first { $0.owner == session.paneID || $0.split == session.paneID }
+    }
 
     func openShell(worktree: String? = nil, directory explicitDirectory: String? = nil,
                    probe: Bool = false, split: Bool = false,
                    inheritDirectory: Bool = false, workspaceKey: String? = nil,
                    stacked: Bool = false) throws {
-        let splitOwner: UUID?
-        if split {
-            guard let active else { throw KajoError("Open a shell before splitting.") }
-            let owner = tabID(for: active)
-            guard splits[owner] == nil else { throw KajoError("This tab already has two panes.") }
-            splitOwner = owner
-        } else {
-            splitOwner = nil
+        var directory = explicitDirectory ?? worktree
+        var root = worktree
+        var key = workspaceKey
+        if inheritDirectory && explicitDirectory == nil && worktree == nil, let source = active {
+            let inherited = try DeckModel.inherit(childDirectory: source.childDirectory)
+            directory = inherited.directory
+            root = inherited.worktree
+            key = key ?? inherited.workspace
         }
-        let source = inheritDirectory && explicitDirectory == nil && worktree == nil ? active : nil
-        let directory = explicitDirectory ?? worktree ?? [source?.childDirectory, source?.startingDirectory].compactMap { $0 }
-            .first(where: Self.isDirectory) ?? (probe ? "/private/tmp" : NSHomeDirectory())
-        let root = source == nil ? worktree : source?.worktree.flatMap { Self.belongs(directory, to: $0) ? $0 : nil }
-        let inherited = ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh"
-        let shell = probe ? "/bin/zsh" : [preferences.shell, inherited].compactMap { $0 }
+        let inheritedShell = ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh"
+        let shell = probe ? "/bin/zsh" : [preferences.shell, inheritedShell].compactMap { $0 }
             .first(where: Self.canLaunch) ?? "/bin/zsh"
-        try open(directory: directory, worktree: root, workspaceKey: workspaceKey ?? source?.workspaceKey, titlePrefix: nil,
-                 executable: shell, arguments: probe ? ["-dfi"] : ["-il"],
-                 splitOwner: splitOwner, stacked: stacked)
+        try open(directory: directory ?? (probe ? "/private/tmp" : NSHomeDirectory()), worktree: root,
+                 workspaceKey: key, agent: nil, executable: shell, arguments: probe ? ["-dfi"] : ["-il"],
+                 split: split ? (stacked ? .stacked : .beside) : nil)
     }
 
     func applyPreferences(_ settings: TerminalPreferences) {
@@ -317,29 +351,35 @@ final class TerminalDeck: ObservableObject {
     func openAgent(context: AgentContext, tool: String, command: [String]) throws {
         guard let program = command.first, let path = TerminalEnvironment.executable(program)
         else { throw KajoError("Toimija is not on Kajo’s PATH. Launch Kajo from an environment that includes it.") }
-        try open(directory: context.worktree, worktree: context.worktree,
-                 titlePrefix: tool == "claude" ? "Claude Code" : "Codex",
+        try open(directory: context.worktree, worktree: context.worktree, workspaceKey: nil,
+                 agent: tool == "claude" ? "Claude Code" : "Codex",
                  executable: path, arguments: Array(command.dropFirst()))
     }
 
-    private func open(directory: String, worktree: String?, workspaceKey: String? = nil, titlePrefix: String?,
-                      executable: String, arguments: [String], splitOwner: UUID? = nil,
-                      stacked: Bool = false) throws {
-        guard sessions.count < Self.paneLimit else { throw KajoError("Close a terminal before opening another.") }
+    private func open(directory: String, worktree: String?, workspaceKey: String?, agent: String?,
+                      executable: String, arguments: [String], split: DeckModel.Open.Side? = nil) throws {
         guard Self.isDirectory(directory) else { throw KajoError("The terminal starting directory is unavailable.") }
-        let name = URL(fileURLWithPath: directory).lastPathComponent
-        let title = titlePrefix.map { "\($0) · \(name)" } ?? name
         let key = workspaceKey ?? Self.workspaceKey(for: worktree ?? directory)
-        let session = TerminalSession(title: title, directory: directory, worktree: worktree,
-                                      workspaceKey: key,
-                                      executable: executable, arguments: arguments, isAgent: titlePrefix != nil,
-                                      token: try AttentionSignal.issue(), preferences: preferences,
-                                      palette: palette)
-        session.onNaturalExit = { [weak self, weak session] workspace, code in
+        let opened = try DeckModel.open(.init(directory: directory, worktree: worktree, workspace: key,
+                                              agent: agent, split: split))
+        guard let pane = opened.view.panes.first(where: { $0.id == opened.result }) else {
+            throw KajoError("The deck did not report the new pane.")
+        }
+        let session = TerminalSession(pane: pane, executable: executable, arguments: arguments,
+                                      preferences: preferences, palette: palette)
+        session.onNaturalExit = { [weak self] workspace, code in
+            DispatchQueue.main.async { self?.onNaturalExit?(workspace, code) }
+        }
+        session.onTitle = { [weak self, weak session] title in
             DispatchQueue.main.async {
-                guard let self else { return }
-                if let session { self.pending.removeAll { $0 == session.id } }
-                self.onNaturalExit?(workspace, code)
+                guard let self, let session, self.byPane[session.paneID] === session else { return }
+                if let view = self.deck({ try DeckModel.setProgramTitle(session.paneID, title) }) { self.show(view) }
+            }
+        }
+        session.onFinished = { [weak self, weak session] in
+            DispatchQueue.main.async {
+                guard let self, let session, self.byPane[session.paneID] === session else { return }
+                if let view = self.deck({ try DeckModel.finished(session.paneID) }) { self.show(view) }
             }
         }
         session.terminal.shouldFocusOnMount = { [weak self, weak session] in
@@ -349,86 +389,48 @@ final class TerminalDeck: ObservableObject {
             guard let self, let session else { return }
             self.activate(session)
         }
-        sessions.append(session)
-        if let splitOwner {
-            if stacked { stackedTabs.insert(splitOwner) }
-            splits[splitOwner] = session.id
-        }
-        activate(session)
+        byPane[pane.id] = session
+        show(opened.view)
+        dismissFind(restoreFocus: false)
         status = ""
     }
 
     func activate(_ session: TerminalSession) {
-        guard active !== session, sessions.contains(where: { $0 === session }) else { return }
+        guard active !== session, byPane[session.paneID] === session else { return }
         dismissFind(restoreFocus: false)
-        lastFocused[tabID(for: session)] = session.id
-        workspaceFocus.removeAll { $0 == session.id }
-        workspaceFocus.insert(session.id, at: 0)
-        active = session
+        if let view = deck({ try DeckModel.activate(session.paneID) }) { show(view) }
     }
 
-    private var liveWorkspacePanes: [TerminalSession] {
-        workspaceFocus.compactMap { id in sessions.first { $0.id == id && !$0.finished } }
-    }
-
-    var liveWorkspaceRoots: [String] {
-        var visited = Set<String>()
-        return liveWorkspacePanes.map(\.workspaceKey).filter { visited.insert($0).inserted }
-    }
+    var liveWorkspaceRoots: [String] { deck { try DeckModel.liveWorkspaceRoots() } ?? [] }
 
     @discardableResult
     func activateWorkspace(_ root: String) -> Bool {
-        guard let pane = liveWorkspacePanes.first(where: { $0.workspaceKey == root }) else { return false }
+        guard let id = deck({ try DeckModel.workspacePane(root) }) ?? nil, let pane = byPane[id] else { return false }
         activate(pane)
         focus()
         return true
     }
 
     func activatePreviousWorkspace() -> Bool {
-        guard let pane = liveWorkspacePanes.first(where: { $0.workspaceKey != active?.workspaceKey }) else { return false }
+        guard let id = deck({ try DeckModel.previousWorkspacePane() }) ?? nil, let pane = byPane[id] else { return false }
         activate(pane)
         focus()
         return true
     }
 
     func workspaceLayout(_ root: String) -> [NavigationTab] {
-        tabs.filter { $0.workspaceKey == root }.map { tab in
-            let peer = splits[tab.id].flatMap { id in sessions.first { $0.id == id } }
-            return NavigationTab(title: customTabName(for: tab),
-                                 directory: tab.childDirectory ?? tab.startingDirectory,
-                                 splitDirectory: peer.map { $0.childDirectory ?? $0.startingDirectory },
-                                 stacked: stackedTabs.contains(tab.id))
+        var directories: [UInt64: String] = [:]
+        for session in sessions {
+            if let directory = session.childDirectory { directories[session.paneID] = directory }
         }
+        return deck { try DeckModel.layout(root, directories: directories) } ?? []
     }
 
     // Returns the number of unavailable pane directories skipped during restore.
     func restoreWorkspace(_ entry: NavigationEntry, worktree: String?, probe: Bool = false) throws -> Int {
-        var skipped = 0
-        var layout: [NavigationTab] = []
-        for tab in entry.tabs {
-            let directories = [tab.directory, tab.splitDirectory].compactMap { $0 }.filter {
-                if Self.isDirectory($0) { return true }
-                skipped += 1
-                return false
-            }
-            if let first = directories.first {
-                layout.append(NavigationTab(title: tab.title, directory: first,
-                                            splitDirectory: directories.dropFirst().first,
-                                            stacked: directories.count == 2 && tab.stacked == true))
-            }
-        }
-        if layout.isEmpty {
-            guard Self.isDirectory(entry.root) else {
-                throw KajoError("The workspace and its saved terminal directories are unavailable.")
-            }
-            layout = [NavigationTab(title: nil, directory: entry.root, splitDirectory: nil)]
-        }
-        let count = layout.reduce(0) { $0 + ($1.splitDirectory == nil ? 1 : 2) }
-        guard sessions.count + count <= Self.paneLimit else {
-            throw KajoError("Close some terminals before restoring this workspace (\(count) panes).")
-        }
+        let layout = try DeckModel.prepareLayout(entry)
         let original = active
-        let previous = Set(sessions.map(\.id))
+        let previous = Set(sessions.map(\.paneID))
         func openPane(_ directory: String, split: Bool, stacked: Bool = false) throws {
             let checkout = worktree.flatMap { Self.belongs(directory, to: $0) ? $0 : nil }
             try openShell(worktree: checkout, directory: directory, probe: probe,
@@ -436,83 +438,68 @@ final class TerminalDeck: ObservableObject {
         }
         do {
             var first: TerminalSession?
-            for tab in layout {
+            for tab in layout.tabs {
                 try openPane(tab.directory, split: false)
                 guard let owner = active else { continue }
                 if first == nil { first = owner }
                 if let title = tab.title { setTabName(title, for: owner) }
-                if let peer = tab.splitDirectory { try openPane(peer, split: true, stacked: tab.stacked == true) }
+                if let peer = tab.split { try openPane(peer, split: true, stacked: tab.stacked) }
             }
             if let first { activate(first) }
         } catch {
-            for session in sessions.reversed() where !previous.contains(session.id) { close(session) }
+            for session in sessions.reversed() where !previous.contains(session.paneID) { close(session) }
             if let original { activate(original) }
             throw error
         }
-        return skipped
+        return layout.skipped
     }
 
+    /// The tab's first pane, by its view ID.
     func tabID(for session: TerminalSession) -> UUID {
-        splits.first { $0.value == session.id }?.key ?? session.id
+        tab(of: session).flatMap { byPane[$0.owner]?.id } ?? session.id
     }
 
     func customTabName(for session: TerminalSession) -> String? {
-        tabNames[tabID(for: session)]
+        tab(of: session)?.name
     }
 
     func returnTitle(for session: TerminalSession) -> String {
-        let title = customTabName(for: session) ?? session.displayTitle
-        let owner = tabID(for: session)
-        guard splits[owner] != nil else { return title }
-        return title + (owner == session.id ? " (first pane)" : " (second pane)")
+        (deck { try DeckModel.returnTitle(session.paneID) } ?? nil) ?? session.displayTitle
     }
 
     func setTabName(_ name: String, for session: TerminalSession) {
-        guard sessions.contains(where: { $0 === session }) else { return }
-        let plain = name.unicodeScalars.filter {
-            !CharacterSet.controlCharacters.contains($0) && !CharacterSet.newlines.contains($0)
-        }
-        let trimmed = String(String.UnicodeScalarView(plain)).trimmingCharacters(in: .whitespacesAndNewlines)
-        tabNames[tabID(for: session)] = trimmed.isEmpty ? nil : String(trimmed.prefix(80))
+        guard byPane[session.paneID] === session else { return }
+        if let view = deck({ try DeckModel.setTabName(session.paneID, name) }) { show(view) }
     }
 
     func pane(_ token: String) -> TerminalSession? {
-        sessions.first { $0.paneToken == token }
+        view.panes.first { $0.pane_token == token }.flatMap { byPane[$0.id] }
     }
 
-    var tabs: [TerminalSession] {
-        sessions.filter { tabID(for: $0) == $0.id }
-    }
+    var tabs: [TerminalSession] { view.tabs.compactMap { byPane[$0.owner] } }
 
-    var activeSplitIsStacked: Bool { active.map { stackedTabs.contains(tabID(for: $0)) } ?? false }
+    var activeSplitIsStacked: Bool { active.flatMap { tab(of: $0)?.stacked } ?? false }
 
     func moveTab(_ offset: Int) {
         guard let active else { return }
-        var ordered = tabs
-        guard let from = ordered.firstIndex(where: { $0.id == tabID(for: active) }),
-              ordered.indices.contains(from + offset) else { return }
-        ordered.swapAt(from, from + offset)
-        let byID = Dictionary(uniqueKeysWithValues: sessions.map { ($0.id, $0) })
-        sessions = ordered.flatMap { tab in
-            if let peer = splits[tab.id].flatMap({ byID[$0] }) { return [tab, peer] }
-            return [tab]
-        }
+        _ = deck { try DeckModel.activate(active.paneID) }
+        if let moved = deck({ try DeckModel.moveTab(offset) }) { show(moved.view) }
         focus()
     }
 
     var visiblePanes: [TerminalSession] {
-        guard let active else { return [] }
-        let owner = tabID(for: active)
-        let ids = [owner, splits[owner]].compactMap { $0 }
-        return ids.compactMap { id in sessions.first { $0.id == id } }
+        guard let active, let tab = tab(of: active) else { return [] }
+        return [tab.owner, tab.split].compactMap { $0.flatMap { byPane[$0] } }
     }
 
     func preferredPane(in tab: TerminalSession) -> TerminalSession {
-        sessions.first { $0.id == lastFocused[tab.id] } ?? tab
+        view.tabs.first { $0.owner == tab.paneID }.flatMap { byPane[$0.preferred] } ?? tab
     }
 
     func focusOtherPane() {
-        guard let peer = visiblePanes.first(where: { $0 !== active }) else { return }
+        guard let active else { return }
+        _ = deck { try DeckModel.activate(active.paneID) }
+        guard let id = deck({ try DeckModel.otherPane() }) ?? nil, let peer = byPane[id] else { return }
         activate(peer)
         focus()
     }
@@ -590,9 +577,10 @@ final class TerminalDeck: ObservableObject {
     }
 
     func cycle(_ direction: Int) {
-        let tabs = self.tabs
-        guard let active, let index = tabs.firstIndex(where: { $0.id == tabID(for: active) }), tabs.count > 1 else { return }
-        activate(preferredPane(in: tabs[(index + direction + tabs.count) % tabs.count]))
+        guard let active else { return }
+        _ = deck { try DeckModel.activate(active.paneID) }
+        guard let id = deck({ try DeckModel.cycle(forward: direction > 0) }) ?? nil, let next = byPane[id] else { return }
+        activate(next)
         focus()
     }
 
@@ -608,82 +596,50 @@ final class TerminalDeck: ObservableObject {
         terminal.font = resized
     }
 
-    func note(_ signal: AttentionSignal, receipt: String) throws -> (String, ContextSource) {
-        guard let session = sessions.first(where: {
+    /// Mark the pane a `kajo attention` request names. Its shell must have
+    /// started, so a request cannot reach a pane that never ran.
+    func note(_ request: Request, signal: AttentionSignal, receipt: String) throws -> (String, ContextSource) {
+        guard sessions.contains(where: {
             $0.token == signal.token && !$0.finished && ($0.terminal.process?.shellPid ?? 0) > 0
         }) else {
             throw KajoError("No open Kajo terminal matches this attention token.")
         }
-        if session.pending == nil { pending.append(session.id) }
-        session.pending = signal.reason
-        session.attentionReceipt = receipt
+        let noted = try DeckModel.noteAttention(request, receipt: receipt)
+        show(noted.view)
         status = "A terminal requested attention. Press ⌘⇧N to go there."
-        return (session.workspaceKey, ContextSource(terminal: session.sourceID, receipt: receipt))
+        return (noted.result.workspace, noted.result.source)
     }
 
     func dismissAttention(_ source: ContextSource, workspace: String) {
-        guard let receipt = source.receipt,
-              let session = sessions.first(where: {
-                  $0.sourceID == source.terminal && $0.workspaceKey == workspace && $0.attentionReceipt == receipt
-              }) else { return }
-        pending.removeAll { $0 == session.id }
-        session.pending = nil
-        session.attentionReceipt = nil
+        if let view = deck({ try DeckModel.dismissAttention(workspace: workspace, source: source) }) { show(view) }
     }
 
     func nextAttention() {
-        while !pending.isEmpty {
-            let id = pending.removeFirst()
-            guard let session = sessions.first(where: { $0.id == id && !$0.finished }), let reason = session.pending else { continue }
-            session.pending = nil
-            session.attentionReceipt = nil
-            activate(session)
-            focus()
-            status = "Attention: \(reason)"
+        guard let next = deck({ try DeckModel.nextAttention() }) else { return }
+        show(next.view)
+        guard let found = next.result, let session = byPane[found.pane] else {
+            status = "No terminals have requested attention."
             return
         }
-        status = "No terminals have requested attention."
+        activate(session)
+        focus()
+        status = "Attention: \(found.reason)"
     }
 
-    var hasLiveSessions: Bool { sessions.contains { !$0.finished } }
+    var hasLiveSessions: Bool { view.panes.contains { !$0.finished } }
 
     func close(_ session: TerminalSession) {
-        guard let index = sessions.firstIndex(where: { $0 === session }) else { return }
-        let owner = tabID(for: session)
-        let sibling = splits[owner].flatMap { peer in sessions.first { $0.id == (owner == session.id ? peer : owner) } }
-        let fallback = tabs.firstIndex { $0.id == owner } ?? 0
+        guard byPane[session.paneID] === session else { return }
         if active === session { dismissFind(restoreFocus: false) }
         session.stop()
-        workspaceFocus.removeAll { $0 == session.id }
-        pending.removeAll { $0 == session.id }
-        splits.removeValue(forKey: owner)
-        stackedTabs.remove(owner)
-        lastFocused.removeValue(forKey: owner)
-        if owner == session.id, let name = tabNames.removeValue(forKey: owner), let sibling {
-            tabNames[sibling.id] = name
-        }
-        sessions.remove(at: index)
-        if owner == session.id, let sibling, let peerIndex = sessions.firstIndex(where: { $0 === sibling }) {
-            // Closing the left pane promotes its sibling without moving the tab.
-            sessions.remove(at: peerIndex)
-            sessions.insert(sibling, at: min(index, sessions.count))
-        }
-        if active === session {
-            let tabs = self.tabs
-            active = sibling ?? (tabs.isEmpty ? nil : preferredPane(in: tabs[min(fallback, tabs.count - 1)]))
-        }
+        byPane.removeValue(forKey: session.paneID)
+        if let closed = deck({ try DeckModel.close(session.paneID) }) { show(closed.view) }
     }
 
     func stopAll() {
         dismissFind(restoreFocus: false)
-        sessions.forEach { $0.stop() }
-        sessions.removeAll()
-        pending.removeAll()
-        splits.removeAll()
-        stackedTabs.removeAll()
-        lastFocused.removeAll()
-        workspaceFocus.removeAll()
-        tabNames.removeAll()
-        active = nil
+        byPane.values.forEach { $0.stop() }
+        byPane.removeAll()
+        if let view = deck({ try DeckModel.closeAll() }) { show(view) }
     }
 }
