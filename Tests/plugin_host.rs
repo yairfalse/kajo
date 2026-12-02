@@ -833,6 +833,15 @@ fn the_workflow_plugin_keeps_its_reply_within_kajos_limit() {
     let rows = reply["view"]["rows"].as_array().unwrap();
     let last = rows.last().unwrap();
     assert_eq!(last["label"], "More rows");
+    // Cut to fit: the view is partial, and plugin run exits 4.
+    assert!(
+        reply["view"]["partial"]
+            .as_str()
+            .unwrap()
+            .starts_with("Kajo shows the first rows only"),
+        "{}",
+        reply["view"]["partial"]
+    );
     let shown = rows.iter().filter(|row| row["group"] == PROOF).count();
     assert_eq!(last["detail"], format!("{} not shown", 300 - shown));
     assert!(shown > 200, "only {shown} branches fit");
@@ -1435,7 +1444,7 @@ fn a_command_is_offered_only_with_the_tools_it_requires_and_gets_their_paths() {
     let missing = run(&["plugin", "run", "example.tools", "show"]);
     assert_eq!(
         stderr_text(&missing),
-        "kajo: Plugin command is not registered.\n"
+        "kajo: Show needs toolx, which Kajo could not find.\n"
     );
     // With toolx on PATH, Show runs and its request names toolx's path.
     let tool = bin.join("toolx");
@@ -1815,7 +1824,7 @@ echo '{"version":1,"view":{"title":"Rows","rows":[{"label":"Row","actions":[{"co
     );
     let manifest = json!({"version": 1, "id": "example.follow", "label": "Follow", "executable": plugin,
         "commands": [{"id": "show", "label": "Show"},
-                     {"id": "follow", "label": "Follow Up", "hidden": true, "requires": ["toolx"]}]});
+                     {"id": "follow", "label": "Follow Up", "requires": ["toolx"]}]});
     let path = scratch.0.join("follow.json");
     fs::write(&path, manifest.to_string()).unwrap();
     let run = |args: &[&str]| kajo_with_tools(&data, &scratch.0, &bin, &[], args);
@@ -1823,6 +1832,12 @@ echo '{"version":1,"view":{"title":"Rows","rows":[{"label":"Row","actions":[{"co
         run(&["plugin", "import", path.to_str().unwrap(), "--apply"])
             .status
             .success()
+    );
+    // Follow Up is not offered without its tool.
+    let list = String::from_utf8(run(&["plugin", "list"]).stdout).unwrap();
+    assert!(
+        list.contains("example.follow\tFollow\tyours\ton\tcommands: Show\tnot found: toolx"),
+        "{list}"
     );
     // The view that offers the action still shows.
     let reply = stdout_json(&run(&["plugin", "run", "example.follow", "show"]));

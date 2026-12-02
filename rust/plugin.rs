@@ -378,11 +378,14 @@ fn offer(
             .iter()
             .filter(|tool| !installed(tool))
             .collect();
-        // A hidden command is only a row action's target: keep it, so a view
-        // offering it stays valid; running it says which tool is missing.
-        if absent.is_empty() || command.hidden {
-            commands.push(command.clone());
+        // A command missing a tool is kept as a hidden row-action target, so
+        // a view offering it stays valid; it is not offered, pinned or run.
+        let mut kept = command.clone();
+        if !absent.is_empty() {
+            kept.hidden = true;
+            kept.pinned = false;
         }
+        commands.push(kept);
         for tool in absent {
             note(&mut missing, tool);
         }

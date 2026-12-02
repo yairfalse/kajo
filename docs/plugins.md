@@ -68,7 +68,7 @@ part.
 | --- | --- |
 | `executable` | An absolute path, or a program name that Kajo finds beside `kajo`, then on `PATH`, then in `~/.local/bin`, `~/.cargo/bin`, `/opt/homebrew/bin` and `/usr/local/bin`. A plugin whose program is not found is listed as missing and not offered. |
 | `arguments`, `commands[].arguments` | Literal arguments: the manifest's, then the command's, so one manifest covers a tool's several commands. |
-| `requires` (manifest or command) | Other tools the plugin reads, found the same way. A command is offered only when Kajo finds them all; a JSON plugin receives their paths in the request's `tools`. |
+| `requires` (manifest or command) | Other tools the plugin reads, found the same way. A command is offered only when Kajo finds them all; one that is missing a tool stays a valid row-action target and says which tool is missing when run. A JSON plugin receives the paths in the request's `tools`. |
 | `environment` | Variables Kajo passes when they are set, besides `HOME`, `LANG`, `LC_ALL` and `TMPDIR`. `PATH` stays Kajo's fixed one, and a `KAJO_` name is refused. |
 | `commands[].context` | `none`, `worktree`, `selection` or `worktree_selection`: what Kajo sends. |
 | `commands[].pinned` | The command also gets a button in the title bar, like **Git Graph**. One per plugin; Kajo shows at most three, bundled first, and the rest stay in the palette. |
@@ -106,8 +106,10 @@ its process is in, as the operating system reports it (never from terminal
 output). If that folder is outside a checkout, Kajo offers the repositories
 you are working in, with **Choose Folder…** last. With no shell to follow,
 it uses the registered worktree or Workshop's selection, then the same
-choice. Each such view has a **Repositories** button to switch in place. A
-`worktree_selection` command uses the selection's own terminal.
+choice. Each such view has a **Repositories** button to switch in place; a
+command that asks before each run asks again on macOS and is not switched
+in place on Linux. A `worktree_selection` command uses the selection's own
+terminal.
 
 ## Running a plugin
 

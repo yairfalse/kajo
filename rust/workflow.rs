@@ -105,10 +105,18 @@ pub fn invoke(request: Invocation) -> Result<View> {
     // Count the text and the partial reason as Kajo reads them: JSON, where a
     // quote, a backslash or a control character takes more bytes.
     let heading = serde_json::to_string(&text)?.len() + serde_json::to_string(&partial)?.len();
+    // Reserve room for a reason Kajo may add itself.
+    let reason = "Kajo shows the first rows only: 1000000 more did not fit in one view.";
+    let (rows, cut) = fit(part, heading + reason.len());
+    // Cut to fit is incomplete too: never a complete-looking view.
+    let partial = partial.or_else(|| {
+        (cut > 0)
+            .then(|| format!("Kajo shows the first rows only: {cut} more did not fit in one view."))
+    });
     Ok(View {
         title: tool.title().into(),
         text,
-        rows: fit(part, heading),
+        rows,
         partial,
         compact: false,
     })
@@ -206,7 +214,8 @@ impl Part {
 
 /// The rows that fit Kajo's limits: status notices first, then warnings,
 /// then the list; the last rows count the warnings and other rows left out.
-fn fit(part: Part, heading: usize) -> Vec<Row> {
+/// Also says how many were left out.
+fn fit(part: Part, heading: usize) -> (Vec<Row>, usize) {
     let Part {
         status,
         warnings,
@@ -249,7 +258,7 @@ fn fit(part: Part, heading: usize) -> Vec<Row> {
         let detail = format!("{rows_cut} not shown");
         rows.push(self::row("Kajo", "More rows", &detail));
     }
-    rows
+    (rows, warnings_cut + rows_cut)
 }
 
 /// What a tool gave: its exit code, its JSON and what it wrote on stderr.

@@ -150,7 +150,8 @@ pub(crate) fn open_plugin_at(
                         }
                     }
                 };
-                let switch = follows.then(|| repository_switch(&host));
+                // Switching reruns the command; one that asks first is reopened instead.
+                let switch = (follows && !command.confirm).then(|| repository_switch(&host));
                 let view =
                     plugin_ui::open(&window, provider, command, worktree, input, exit, switch);
                 instrument.track(&view);
