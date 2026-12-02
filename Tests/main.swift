@@ -329,7 +329,7 @@ func verify(in dir: URL, coreOnly: Bool) throws {
     try rejects("Two servers acquired the same socket") { _ = try PublicationListener() }
     print("PASS real Swift-to-Rust socket publication, framing, rejection, and instance exclusion")
 
-    try verifyListenerSurvivesDescriptorExhaustion(in: dir, request: request)
+    try runInOwnProcess("--descriptor-exhaustion")
     let acknowledged = DispatchSemaphore(value: 0)
     DispatchQueue.global().async {
         do {
@@ -371,7 +371,31 @@ private func connectToListener(at directory: URL) throws -> Int32 {
     return fd
 }
 
-func verifyListenerSurvivesDescriptorExhaustion(in dir: URL, request: Request) throws {
+/// Run one check in a fresh copy of this program and pass on what it prints.
+func runInOwnProcess(_ mode: String) throws {
+    let check = Process()
+    let output = Pipe()
+    check.executableURL = URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL
+    check.arguments = [mode]
+    check.standardOutput = output
+    check.standardError = output
+    try check.run()
+    let text = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+    check.waitUntilExit()
+    print(text, terminator: "")
+    try require(check.terminationStatus == 0, "\(mode) failed in its own process")
+}
+
+/// `kajo-tests --descriptor-exhaustion`: a real listener survives running out of
+/// descriptors. It runs alone in its own process because every descriptor the
+/// process holds is part of the check: a thread left by another check that
+/// opens or closes one during the window lets Kajo's accept succeed, or takes
+/// the descriptor meant for the test's own connection.
+func verifyListenerSurvivesDescriptorExhaustion(in dir: URL) throws {
+    setenv("KAJO_DATA_DIR", dir.path, 1)
+    let listener = try PublicationListener()
+    listener.serve(report: { message in fputs("\(message)\n", stderr) }) { _ = try Inspector.inspect($0) }
+    let request = Request(kind: .json, value: #"{"tests":"passed"}"#)
     var original = rlimit()
     try require(getrlimit(RLIMIT_NOFILE, &original) == 0, "Could not read the open-file limit")
     var lowered = original
@@ -402,15 +426,20 @@ func verifyListenerSurvivesDescriptorExhaustion(in dir: URL, request: Request) t
     }
     try require(errno == EMFILE && !spare.isEmpty, "Could not exhaust descriptors for the listener test")
     close(spare.removeLast())
-    // The client takes the last descriptor, so Kajo's accept fails with EMFILE.
+    // The client takes the last descriptor, so Kajo's accept fails with EMFILE,
+    // and XNU closes a connection whose accept fails. Keep every descriptor
+    // taken until that is seen, rather than guessing how long accept takes.
     let starved = try connectToListener(at: dir)
     defer { close(starved) }
-    Thread.sleep(forTimeInterval: 0.2)
-    restore()
-    // XNU closes a connection whose accept fails with EMFILE.
     var byte: UInt8 = 0
-    try require(recv(starved, &byte, 1, MSG_DONTWAIT) == 0,
-                "The connection that arrived without a free descriptor stayed open; EMFILE was not exercised")
+    var closed = false
+    let deadline = Date().addingTimeInterval(5)
+    while !closed && Date() < deadline {
+        closed = recv(starved, &byte, 1, MSG_DONTWAIT) == 0
+        if !closed { Thread.sleep(forTimeInterval: 0.005) }
+    }
+    restore()
+    try require(closed, "The connection that arrived without a free descriptor stayed open; EMFILE was not exercised")
     try LocalTransport.publish(request, directory: dir)
     print("PASS the listener paused through descriptor exhaustion and kept serving")
 }
@@ -702,6 +731,8 @@ do {
     switch args.first {
     case nil: try withTestDirectory { try verify(in: $0, coreOnly: false) }
     case "--core-only" where args.count == 1: try withTestDirectory { try verify(in: $0, coreOnly: true) }
+    case "--descriptor-exhaustion" where args.count == 1:
+        try withTestDirectory { try verifyListenerSurvivesDescriptorExhaustion(in: $0) }
     case "--desktop" where args.count == 3:
         try withTestDirectory { try verifyDesktop(appExecutable: URL(fileURLWithPath: args[1]),
                                                   cliExecutable: URL(fileURLWithPath: args[2]), in: $0) }
@@ -709,7 +740,7 @@ do {
         try withTestDirectory { try compareTerminals(kajo: URL(fileURLWithPath: args[1]),
                                                      other: URL(fileURLWithPath: args[2]),
                                                      otherIsKajo: args[0] == "--compare-kajo", fixture: $0) }
-    default: throw KajoError("Usage: kajo-tests [--core-only | --desktop APP CLI | --compare-terminal KAJO GHOSTTY | --compare-kajo BASELINE CANDIDATE]")
+    default: throw KajoError("Usage: kajo-tests [--core-only | --descriptor-exhaustion | --desktop APP CLI | --compare-terminal KAJO GHOSTTY | --compare-kajo BASELINE CANDIDATE]")
     }
 }
 catch {
