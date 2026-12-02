@@ -86,6 +86,16 @@ brew install --cask yairfalse/kajo/kajo
 If Homebrew refuses the untrusted tap, `brew trust --cask yairfalse/kajo/kajo`
 trusts Kajo's cask alone; then install again.
 
+Kajo is not notarized yet, so macOS blocks the app and its `kajo` commands
+the first time. Clear the download flag on both:
+
+```sh
+xattr -dr com.apple.quarantine /Applications/Kajo.app "$(brew --prefix)/Caskroom/kajo"
+```
+
+or choose **Open Anyway** in System Settings > Privacy & Security when macOS
+asks. Never choose **Move to Trash**: it deletes the command.
+
 On Ubuntu 24.04 (arm64), install the `.deb` from the
 [latest release](https://github.com/yairfalse/kajo/releases/latest); other
 Linux systems can use its archive. [Install and remove Kajo](docs/install.md)

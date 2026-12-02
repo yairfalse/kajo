@@ -21,9 +21,22 @@ brew install --cask yairfalse/kajo/kajo
 If Homebrew refuses the untrusted tap, `brew trust --cask
 yairfalse/kajo/kajo` trusts Kajo's cask alone, not the whole tap; then
 install again. The cask installs `Kajo.app` and puts `kajo`, `kajo-git` and
-`kajo-workflow` on your `PATH`. Kajo is not notarized yet: the first time macOS blocks it,
-choose **Open Anyway** in System Settings > Privacy & Security, or run
-`xattr -dr com.apple.quarantine /Applications/Kajo.app`.
+`kajo-workflow` on your `PATH`.
+
+Kajo is not notarized yet, so macOS blocks the app and its `kajo` commands
+the first time. Clear the download flag on both:
+
+```sh
+xattr -dr com.apple.quarantine /Applications/Kajo.app "$(brew --prefix)/Caskroom/kajo"
+```
+
+or choose **Open Anyway** in System Settings > Privacy & Security when macOS
+asks. Never choose **Move to Trash**: it deletes the command.
+
+**macOS, by hand:** extract the archive, run `xattr -dr
+com.apple.quarantine Kajo.app kajo kajo-git kajo-workflow` where you
+extracted it, then move `Kajo.app` to `~/Applications` and the three
+commands together to a directory on your `PATH`.
 
 **Ubuntu 24.04:** `sudo apt install ./kajo_VERSION_ubuntu-24.04_arm64.deb`.
 
