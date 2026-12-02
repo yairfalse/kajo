@@ -97,17 +97,6 @@ fn sessions(toimija: &str, rows: &mut Vec<Value>) {
         }
         Err(why) => return rows.push(row(GROUP, "Unknown", &why)),
     };
-    // Without its lists the report says nothing about who is working.
-    // `elsewhere` is left out when empty.
-    let listed = report["sessions"].as_array();
-    let elsewhere = match &report["elsewhere"] {
-        Value::Null => Some(&[][..]),
-        value => value.as_array().map(Vec::as_slice),
-    };
-    let (Some(listed), Some(elsewhere)) = (listed, elsewhere) else {
-        let why = "toimija's report has no list of sessions";
-        return rows.push(row(GROUP, "Unknown", why));
-    };
     // Exit 4 or a coverage other than "available": some sessions may be missing.
     let partial = code == Some(4) || report["coverage"]["status"] != "available";
     if partial {
@@ -119,6 +108,20 @@ fn sessions(toimija: &str, rows: &mut Vec<Value>) {
         let detail = format!("{reason} (exit {exit})");
         rows.push(row(GROUP, "Coverage is partial", &detail));
     }
+    for warning in report["warnings"].as_array().into_iter().flatten() {
+        rows.push(row(GROUP, "Warning", &text(&warning["message"])));
+    }
+    // Without its lists the report says nothing about who is working.
+    // `elsewhere` is left out when empty.
+    let listed = report["sessions"].as_array();
+    let elsewhere = match &report["elsewhere"] {
+        Value::Null => Some(&[][..]),
+        value => value.as_array().map(Vec::as_slice),
+    };
+    let (Some(listed), Some(elsewhere)) = (listed, elsewhere) else {
+        let why = "toimija's report has no list of sessions";
+        return rows.push(row(GROUP, "Unknown", why));
+    };
     // This worktree's sessions, then those in the clone's other worktrees or
     // started outside any repository with this one in scope.
     let before = rows.len();
@@ -142,9 +145,6 @@ fn sessions(toimija: &str, rows: &mut Vec<Value>) {
             "No sessions",
             "toimija lists none for this repository",
         ));
-    }
-    for warning in report["warnings"].as_array().into_iter().flatten() {
-        rows.push(row(GROUP, "Warning", &text(&warning["message"])));
     }
 }
 

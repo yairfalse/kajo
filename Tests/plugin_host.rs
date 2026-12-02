@@ -805,3 +805,29 @@ fn the_workflow_example_keeps_its_reply_within_kajos_limit() {
     // What Kajo read, compact, is within its 1 MiB reply limit.
     assert!(serde_json::to_vec(&reply).unwrap().len() <= 1024 * 1024);
 }
+
+#[test]
+fn the_workflow_example_keeps_coverage_and_warnings_when_the_session_list_is_missing() {
+    let workflow = Workflow::new();
+    let report = json!({
+        "warnings": [{"severity": "warning", "message": "two sessions share a branch"}],
+        "coverage": {"status": "degraded", "reason": "1 marker unreadable", "source": "scan"}
+    });
+    workflow.says("toimija", &report.to_string(), 4);
+    assert_eq!(
+        workflow.rows_of(SESSIONS),
+        [
+            row(
+                SESSIONS,
+                "Coverage is partial",
+                "1 marker unreadable (exit 4)"
+            ),
+            row(SESSIONS, "Warning", "two sessions share a branch"),
+            row(
+                SESSIONS,
+                "Unknown",
+                "toimija's report has no list of sessions"
+            ),
+        ]
+    );
+}
