@@ -1,4 +1,4 @@
-.PHONY: build cli run install package test test-core test-desktop test-terminal ghostty-probe-typecheck ghostty-probe
+.PHONY: build cli run install package test test-core test-desktop test-terminal typecheck-swift ghostty-probe-typecheck ghostty-probe
 .DELETE_ON_ERROR:
 
 APP = .build/Kajo.app
@@ -53,7 +53,7 @@ package: build
 		mv "$$stage/kajo.tar.gz" ".build/kajo-linux-$(ARCH).tar.gz"
 
 test-core test:
-	cargo test --locked --lib --test git_plugin --test contract
+	cargo test --locked --lib --test git_plugin --test contract --test plugin_host
 
 test-desktop: build
 	cargo test --locked --release --features linux-desktop --test desktop
@@ -90,9 +90,18 @@ $(APP_EXECUTABLE): $(SWIFT_EXECUTABLE) $(GIT_PLUGIN) Info.plist $(BRANDING)/kajo
 run: $(APP_EXECUTABLE)
 	open $(APP)
 
-test: .build/kajo-tests
-	cargo test --locked --lib --test git_plugin --test contract
+test: .build/kajo-tests typecheck-swift
+	cargo test --locked --lib --test git_plugin --test contract --test plugin_host
 	.build/kajo-tests
+
+# Type-check every app source; the harness above compiles only the bridge.
+# The first run fetches and builds SwiftTerm (about a minute); later runs
+# take seconds.
+typecheck-swift:
+	xcrun swift build --scratch-path "$(SWIFT_BUILD)" --disable-automatic-resolution --jobs 4 --target SwiftTerm
+	xcrun swiftc -target $(TARGET) -swift-version 5 -warnings-as-errors -typecheck -I include \
+		-I "$$(xcrun swift build --scratch-path "$(SWIFT_BUILD)" --disable-automatic-resolution --show-bin-path)" \
+		$(MAC_SOURCES)
 
 test-core: .build/kajo-tests
 	.build/kajo-tests --core-only

@@ -69,7 +69,10 @@ native hosts.
   inspection and attention publications, not command execution requests.
 - **Replies:** Native list and text views have explicit row actions.
   A row action invokes a registered command with typed row data. The Git
-  provider uses Kajo's shared worktree-contained file preview. Replies cannot
+  provider's **Preview File** is its own hidden `preview` command: the
+  bundled `kajo-git` links Kajo's worktree-contained preview code
+  (`kajo::workbench::preview_path`) and returns the file as text. The host
+  offers no file preview to other plugins. Replies cannot
   embed shell, HTML, or arbitrary app
   code. Keep the originating checkout in host-owned view context; neither tab
   switching nor row data can retarget it. For a history view the host can draw

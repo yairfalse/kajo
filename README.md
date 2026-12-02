@@ -135,8 +135,9 @@ arguments. Registering a command does not run it.
 
 For a structured instrument, write an independent executable that speaks the
 [JSON plugin protocol](docs/git-plugin.md#public-plugin-contract) used by
-bundled Git. It can return native lists or graphs with explicit follow-up
-actions. Use **Plugins → Import Manifest…** to review and register it. The
+bundled Git. It returns text and a native list of rows with explicit
+follow-up actions; a row can carry graph lanes drawn from the characters
+`*|/\-_.` and spaces, as `git log --graph` prints them. Use **Plugins → Import Manifest…** to review and register it. The
 next milestone is making it possible for someone new to Kajo to build an
 instrument in an afternoon.
 
@@ -209,7 +210,8 @@ make build        # Native app and CLI under .build/
 make run          # Launch Kajo
 make cli          # Standalone CLI without Swift or GTK
 make package      # Archive the current target OS and architecture
-make test         # Rust core and Git plugin; Swift harness on macOS
+make test         # Rust core, plugin and contract tests; on macOS also
+                  # the Swift bridge harness and a type-check of every Swift file
 make test-desktop # Run in a graphical session
 ```
 

@@ -17,7 +17,8 @@ and `libvte-2.91-gtk4-dev` (Ubuntu); macOS needs Swift 6.2+.
 make cli            # CLI + Git plugin only; needs neither GTK nor Swift
 make build          # app + CLI under .build/ (GTK app on Linux, Kajo.app on macOS)
 make run
-make test           # core lib tests, Git plugin tests, contract fixtures (+ Swift harness on macOS)
+make test           # core lib, Git plugin, plugin host and contract tests; macOS also runs the Swift
+                    # bridge harness (2 app files) and type-checks every file in Sources/
 make test-desktop   # GTK/AppKit integration tests; needs a graphical session
 make test-terminal  # PTY probes; Linux: xvfb-run -a make test-terminal (X11 only, not Wayland)
 cargo fmt --check && cargo clippy --workspace --all-targets -- -D warnings   # required clean

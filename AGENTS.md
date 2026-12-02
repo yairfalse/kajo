@@ -30,8 +30,10 @@ use UpperCamelCase for types and lowerCamelCase for Swift functions. Check Rust
 with `cargo fmt --check` and
 `cargo clippy --workspace --all-targets -- -D warnings`.
 
-Run `make test` for Rust core and Git-plugin checks plus the Swift harness on
-macOS. Use descriptive Rust test names that state the behavior being checked;
+Run `make test` for the Rust core, Git plugin, plugin host and contract tests.
+On macOS it also runs the Swift bridge harness, which compiles
+`Sources/Instrument.swift` and `Sources/Transport.swift`, and type-checks every
+file in `Sources/`. Use descriptive Rust test names that state the behavior being checked;
 add regressions beside related cases in `rust/tests.rs` or `Tests/`. For UI or
 terminal changes, run `make test-desktop` in a graphical session and
 `make test-terminal` on macOS, or `xvfb-run -a make test-terminal` on Linux.
