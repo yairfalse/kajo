@@ -1,3 +1,69 @@
+# macOS verification of the shared deck (PRs #21–#24)
+
+The Swift changes in #21 and #24 were finished on Linux and had never
+been compiled or run on a Mac. This round built `8088942` (the merge of
+#24) on macOS 27.2.1, Apple M4 Pro, 24 GiB, arm64, Swift 6.4.2.
+
+## Results
+
+| Target | Result |
+| --- | --- |
+| `make build` | Built, with no compiler errors or warnings |
+| `make test` | 84 lib, 3 contract and 9 git_plugin tests; Swift harness 15 of 15 |
+| `make test-desktop` | 15 of 15 |
+| `make test-terminal` | 15 of 15 at `8088942`. With the new deck probe: 20 of 20 in two runs, and one run that stopped at the shortcut probe (below) |
+
+| Interaction | Measured |
+| --- | ---: |
+| ⌘K to palette search field focused | 19.6–23.6 ms |
+| Workspaces to search field focused | 15.7–18.0 ms |
+
+These come from the repository probe, which polls every 5 ms, across
+three runs.
+
+## The manual checks, as a probe
+
+The checks listed for doing by hand now run as `kajo --deck-probe`, in
+the real app, in an isolated data folder and without taking the
+keyboard. It types into the shells and presses menu shortcuts.
+
+| Check | Result |
+| --- | --- |
+| Find, then ⌘T or ⌘D: the find bar closes and the old pane's match clears | Pass |
+| Find, then an attention request from another pane and ⌘⇧N: focus moves there, the bar closes, the match clears | Pass |
+| A pane runs `printf '\e]0;bye\a'; exit`: it stays ended, including when a view sent before the exit arrives afterwards | Pass |
+| Save a workspace with one ended tab and a tab whose first pane ended: only the live split is saved, and restoring brings it back as its tab's only pane | Pass |
+| Return names a split's panes "… (first pane)" and "… (second pane)"; the workspace picker lists live workspaces most recent first and leaves ended ones out | Pass |
+
+The attention request goes through `TerminalDeck.note`, the entry the
+socket handler uses, not through the `kajo attention` command.
+
+Each check was broken once, to make sure it can fail:
+
+| What was put back | Check that failed |
+| --- | --- |
+| The old Find order in `open()` | Find, then open |
+| The old `nextAttention()` | Find, then ⌘⇧N |
+| The old `update(from:)` | Ended pane |
+| Saving ended panes | Saved layout |
+| A different second-pane title | Return |
+| Reversing the picker's order | Workspace picker |
+
+The first version of the ended-pane check passed three times with the
+old `update(from:)` back. It waited for the real title and exit, whose
+order rarely produces the stale view, so it could not fail. It now also
+hands the pane a view taken before the exit, which is the case the fix
+handles.
+
+## Limits
+
+- The shortcut probe timed out once at "⌘J to run the plugin command" in
+  three full `make test-terminal` runs on this branch. On its own it
+  passed 10 of 10 at `8088942` and at this branch. It is an existing
+  timing flake, not caused by the deck.
+- Find highlights are checked through SwiftTerm's selection state, not
+  by looking at the screen.
+
 # Look, speed and repositories (PR #13)
 
 Baseline: `149521f`. Everyday terminal work, Return, workspaces and live

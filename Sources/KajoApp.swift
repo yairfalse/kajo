@@ -45,7 +45,7 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         window.center()
         window.makeKeyAndOrderFront(nil)
         self.window = window
-        model.probeShells = probe || gitReviewProbe
+        model.probeShells = probe || gitReviewProbe || probeMode == .deck
         model.reloadCommands()
         // Keys bound to commands without a menu item, such as plugin commands.
         shortcutMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
@@ -59,6 +59,7 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         switch probeMode {
         case .repository: runRepositoryProbe(window)
         case .shortcut: runShortcutProbe(window)
+        case .deck: runDeckProbe(window)
         case .workspace: runWorkspaceProbe(window)
         case .gitReview:
             model.start()
