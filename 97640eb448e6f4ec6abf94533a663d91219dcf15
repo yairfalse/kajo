@@ -1,0 +1,43 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "97640eb448e6f4ec6abf94533a663d91219dcf15",
+  "head": "fa6d87801a8f79cd71c7609c98142d0aaede74f8",
+  "base": "2ac01705fa8bab940d289bdeafec84f7630ef009",
+  "level": "blocking",
+  "findings": [
+    {
+      "level": "blocking",
+      "text": "`rust/workflow.rs:348` Discarding an oversized Toimija report also discards exit 4, so the view loses the tool’s partial-coverage status."
+    },
+    {
+      "level": "blocking",
+      "text": "`rust/plugin.rs:208` A previously valid user registration named `kajo.workflow` now prevents Kajo from loading every plugin, including unrelated registrations and bundled Git."
+    },
+    {
+      "level": "look",
+      "text": "`rust/plugin.rs:615` Moving the built-in tools behind the plugin host strips environment variables they previously inherited, so custom data locations and helpers outside the minimal `PATH` may stop working."
+    },
+    {
+      "level": "look",
+      "text": "`docs/instruments.md:131` The plugin ID rules omit the newly reserved `kajo.workflow` ID, as do the Git plugin guide and manifest schema."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [
+    "claude"
+  ],
+  "independent": "yes",
+  "at": 1796225138,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v2",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0,
+  "reviewer_program": {
+    "path": "/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js",
+    "sha256": "0e0c66f50074965a40cbd12f625b0a35963baf41bbd8c201a93e32fddbe2e073",
+    "interpreter": {
+      "path": "/opt/homebrew/Cellar/node/26.13.1/bin/node",
+      "sha256": "a56388d53be92f39c69f60e25f18ef2d6c84b9692c67ac03fe4f9f208c40c208"
+    }
+  }
+}
