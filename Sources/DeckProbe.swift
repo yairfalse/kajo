@@ -22,6 +22,8 @@ extension KajoApp {
                 guard setenv("KAJO_DATA_DIR", store.path, 1) == 0 else {
                     throw KajoError("Could not isolate the deck probe data directory.")
                 }
+                // Serve the socket in the isolated folder, so `kajo attention` reaches this app.
+                model.start()
                 try await verifyDeck(in: fixture, window: window)
             } catch {
                 fputs("FAIL Kajo deck probe: \(error.localizedDescription)\n", stderr)
@@ -109,13 +111,26 @@ extension KajoApp {
         }
         print("PASS Kajo.app: a new shell and a split close Find and clear the old pane's match.")
 
-        // Next Attention moves focus, closes Find and clears the match.
+        // The other pane runs `kajo attention`, which reaches the app through its socket.
+        // The request marks that pane and moves nothing; Next Attention then moves focus,
+        // closes Find and clears the match.
         guard let asking = deck.active, asking !== first else { throw KajoError("No second pane to ask for attention.") }
+        let cli = Bundle.main.bundleURL.deletingLastPathComponent().appendingPathComponent("kajo").path
+        guard FileManager.default.isExecutableFile(atPath: cli), !cli.contains("'") else {
+            throw KajoError("The kajo command is not beside Kajo.app at \(cli).")
+        }
+        let socket = try LocalTransport.directory().appendingPathComponent("socket").path
+        try await waitFor("the publication socket") { FileManager.default.fileExists(atPath: socket) }
         try await selectMatch(in: first)
-        let payload = try JSONSerialization.data(withJSONObject: ["token": asking.token, "reason": "Deck probe"])
-        let request = Request(kind: .attention, value: String(decoding: payload, as: UTF8.self), directory: nil)
-        _ = try deck.note(request, signal: try AttentionSignal.read(request), receipt: "deck-probe")
-        guard asking.pending == "Deck probe" else { throw KajoError("The attention request did not mark its pane.") }
+        let rows = first.terminal.getWindowSize().ws_row
+        asking.terminal.send(txt: "'\(cli)' attention 'Deck probe'\r")
+        try await waitFor("the other pane's kajo attention to mark it") { asking.pending == "Deck probe" }
+        // Lay the window out now, so anything the request adds has already moved the panes.
+        window.contentView?.layoutSubtreeIfNeeded()
+        let rowsAfter = first.terminal.getWindowSize().ws_row
+        guard deck.active === first, deck.findVisible, first.terminal.selectionActive, rowsAfter == rows else {
+            throw KajoError("An attention request disturbed the focused pane before Next Attention (focus kept: \(deck.active === first), Find open: \(deck.findVisible), match selected: \(first.terminal.selectionActive), rows: \(rows) to \(rowsAfter)).")
+        }
         try press("n", code: 45, [.command, .shift])
         guard deck.active === asking, asking.pending == nil, !deck.findVisible,
               !first.terminal.selectionActive else {
