@@ -1,0 +1,1722 @@
+{
+  "schema": "sykli-receipt.v1",
+  "contract_hash": "6dbc522209ea89ed1465a1d03e83ecd0cd811fd2f689ee99a813de0c81f004c6",
+  "lock_digest": "84511f8cfb0220ba77a17bfe6c5aaee3c68c147b9dc413efee78a1b8dd558b59",
+  "started_at_ms": 1796252032206,
+  "subject": {
+    "repository": "/Users/yair/projects/_worktrees/kajo-deb-name",
+    "tree_oid": "be43168865f0c8d920412f718f26f33ef3ee9203",
+    "inputs_digest": "dcc3ca96df73b761ad398b4baddd08686379a32a222f98968aacb05dfd04c422",
+    "head_tree_oid": "be43168865f0c8d920412f718f26f33ef3ee9203",
+    "dirty": false
+  },
+  "tasks": [
+    {
+      "name": "fmt",
+      "command": "cargo fmt --check",
+      "runtime_fingerprint": "shell:/bin/sh:sha256:f338dc2ba97328cb8aa29c57a348abf3267de71ef42ee1adf293b179542f2962:env:sha256:871febeb0e7355a9613ec1a6ecc10b54a68ec1776772b3d410da6c2c4c0bfeb7:rust:sha256:58aa8638ed38a55591b25e4925a8784914e8a0070f69ec1b555a02ddbfaad19e",
+      "exit_code": 0,
+      "started_at_ms": 1796252032422,
+      "duration_ms": 229,
+      "stdout": "",
+      "stdout_truncated": false,
+      "stdout_bytes_dropped": 0,
+      "stderr": "",
+      "stderr_truncated": false,
+      "stderr_bytes_dropped": 0,
+      "stdout_digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderr_digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "output_digests": {},
+      "outcome": "passed",
+      "importable": true,
+      "class": null,
+      "retryable": false,
+      "source": "task",
+      "error": null,
+      "provenance": null,
+      "inputs": {
+        "Cargo.lock": {
+          "sha256": "900b41e5c4988954396a475deb274ff8d2a4ad6d8f4d6fe1c9bcccc7cce8e881",
+          "mode": 0,
+          "object": "100644 755d3d17c6ecfdbcd012ff827c16ee286f1ad9db"
+        },
+        "Cargo.toml": {
+          "sha256": "78ea284918819d488bd7d9f5858e27a7aedf44c527a0e2dcffcfc0778b94b018",
+          "mode": 0,
+          "object": "100644 598d67dfb211f5f8cfe60acec090e17e04d0c20e"
+        },
+        "Tests/contract.rs": {
+          "sha256": "90c2355f142633d18f364ece1b877afb88c94f7d58f4f7aa51fe97b63351d9f0",
+          "mode": 0,
+          "object": "100644 f99f3dd9fffed9ef029651b5002bd58a6708d881"
+        },
+        "Tests/desktop.rs": {
+          "sha256": "126b4bc6f4df41a0fc86b22c41536d80100f5f6f53f358670ece644b43d71bba",
+          "mode": 0,
+          "object": "100644 110e04d7226ac032242217d2fef6192492de5052"
+        },
+        "Tests/git_plugin.rs": {
+          "sha256": "51500faea6bd1e7114229da75f71731aad547ebbc8c20716d5b55d51da1de1c6",
+          "mode": 0,
+          "object": "100644 0d497272d981a2bc55730a61751db975fe85b6bf"
+        },
+        "Tests/main.swift": {
+          "sha256": "007d0d66427454f3d26436b456a4e8d97d0901a004ab4ea78f8361c045ffc6af",
+          "mode": 0,
+          "object": "100644 7d9fe1228f1ecd196ffd7bb00fae83efe8664a4f"
+        },
+        "Tests/plugin_host.rs": {
+          "sha256": "507b9f7f0f7a465347e3bd859314321a510261eb6e13db546a75fa563169db16",
+          "mode": 0,
+          "object": "100644 1803a44908271fbd359b1fdd2e5dc5d508f44e1c"
+        },
+        "Tests/terminal.rs": {
+          "sha256": "a70e9506e4a205857f8b746119384f27c065fb1fd39a87207e383e927caa31ca",
+          "mode": 0,
+          "object": "100644 109f340e075a779837d42d0cf4980c6728d531b9"
+        },
+        "Tests/wayland-output.py": {
+          "sha256": "004df007ee3942121db590cba9584470c60414eaea958acd599eead58dfab71a",
+          "mode": 73,
+          "object": "100755 b58f1f9cb6345efec9d38db879001cc107a62c43"
+        },
+        "rust-toolchain.toml": {
+          "sha256": "3003a09987459e5921dcddde94f8ea929b2d5e66efbbc30160e9d78de7ff010a",
+          "mode": 0,
+          "object": "100644 725551148a2f17f16fd661a8b57e437e036442a5"
+        },
+        "rust/actions.rs": {
+          "sha256": "739fb8d878d0f52a1323bcdf198b8c7d7c735f37a0b1015abc26352ec17265e7",
+          "mode": 0,
+          "object": "100644 aace19fa9a606b7fbf28135d362c549cf63e690e"
+        },
+        "rust/agents.rs": {
+          "sha256": "2b89df95493ae75c1a0a5efcdd3ab74f79303ec1f9f1939c7f272b50a0b7d4b9",
+          "mode": 0,
+          "object": "100644 e86f8c6576a26a0ce040194d8c9b9c8e0575e7d2"
+        },
+        "rust/attention.rs": {
+          "sha256": "e61fc15c590bb10be297a1a99ef0c5e963675ff8b3b0f3322268dceaa4c97e30",
+          "mode": 0,
+          "object": "100644 3d0c228ef334b2b958d298c5be38ab3dff5751c9"
+        },
+        "rust/bridge.rs": {
+          "sha256": "7a1f3b445a431f7e6e9f210f61cd8ad883c4298b70a2f3d28ed05b7136b2ca27",
+          "mode": 0,
+          "object": "100644 5b5fb946bcde62d7a53f1d4246b692e5cfed1b8e"
+        },
+        "rust/chrome.rs": {
+          "sha256": "3b8cf38a7bc9fe6e0e7fe31622420a0890a494889c81320e9102a3cd94ee6745",
+          "mode": 0,
+          "object": "100644 ad6a73fc1f2b32385d79c5c24a3e1edf9b1471c8"
+        },
+        "rust/cli.rs": {
+          "sha256": "32ce8ea0b7344ceb6eb2d12b571a68a76ba67aec9594d08511cd479863fd502e",
+          "mode": 0,
+          "object": "100644 c502126c33d47501f4dc5be242793f9946d910b5"
+        },
+        "rust/commands.rs": {
+          "sha256": "edf4767b93f8416bc26a72777539249f5d377aabf8adf21acebdb6bd63434cef",
+          "mode": 0,
+          "object": "100644 fec6d8112b2a422f5c4370b9c81340b11121a336"
+        },
+        "rust/context.rs": {
+          "sha256": "7e881b0c0a7bcda1ef8f6ea7b86ec3f31624717c7aa0db3cd25fdc6c46fccef0",
+          "mode": 0,
+          "object": "100644 3445a526431d7568ae3598a80b6c5327eee23d69"
+        },
+        "rust/core.rs": {
+          "sha256": "b72dfe6744a1942363e603f9d78db850470da49fea265feb9488d8427bd90980",
+          "mode": 0,
+          "object": "100644 dbcd1387e3d59db616dcb4909ecc6e34f6d1cf58"
+        },
+        "rust/deck.rs": {
+          "sha256": "b135b02a8218402b81a5109e8497d82402c7d2cb47326704205d609a94e7a43f",
+          "mode": 0,
+          "object": "100644 1770187d68af23a25d179a64b55a7334e86479a3"
+        },
+        "rust/desktop.rs": {
+          "sha256": "a7f815f5f5711d3b5707911a35c7d8aa373413b7bb19b5e3f3f7838db4f00e42",
+          "mode": 0,
+          "object": "100644 8b186cce9e511dedb4cdce74e6ea309b19ec2465"
+        },
+        "rust/events.rs": {
+          "sha256": "a14808910fc159423d5995dc5228b2ee465b454cb78d9082eb983282aa056b27",
+          "mode": 0,
+          "object": "100644 2be3c430ca6cf40aff74bb3fa0ade8047e13cecb"
+        },
+        "rust/git_plugin_main.rs": {
+          "sha256": "ae0baaf9960e4291da4e60465110b2e24ecdc8118f5bcfab065336fe4b6b030a",
+          "mode": 0,
+          "object": "100644 e6d3acbe208d2b966875d38390dca45e23e12b6a"
+        },
+        "rust/git_workbench.rs": {
+          "sha256": "da36b6d1d12ec9cd1cceceeb23e2f16f0e27bc00949cb2bba7d30004d25a6d2a",
+          "mode": 0,
+          "object": "100644 234cda48e5f8211d778191248c4e0f7c24d35682"
+        },
+        "rust/hints.rs": {
+          "sha256": "8413f12357783848014ff0bbadd3a0050489ede3f20efe8b0dbc8d072360ff13",
+          "mode": 0,
+          "object": "100644 13c94981cad57d93dcf64f4939fc70d05ba4a047"
+        },
+        "rust/lib.rs": {
+          "sha256": "5844d7c823994d3aea6a4d598778826f99f9ff00bf3bc21041066b94c91d68d1",
+          "mode": 0,
+          "object": "100644 15fc71f1256305be2bc8cba8b0e08387caeb92e2"
+        },
+        "rust/navigation.rs": {
+          "sha256": "7b491f5e5acbb4083930f79fa88c846f5e982428619a1b70c77779f70bfe15e1",
+          "mode": 0,
+          "object": "100644 40d77741bff924f6033ad86bb312f77eee2b1e61"
+        },
+        "rust/palette.rs": {
+          "sha256": "20f6f45c83b0b15d80b375a0ae2b6eec614b7bd1cc7cc4795ce03a60383d6454",
+          "mode": 0,
+          "object": "100644 7761a3d11f2f3e55d387d401b866579b08f2458b"
+        },
+        "rust/paths.rs": {
+          "sha256": "0da50417be6f462d1e91f7f95c10f2389d2bda647537739d6816bec4457b0e4f",
+          "mode": 0,
+          "object": "100644 9e52cf504bb1da8f613a0953671bbbcb85973ed0"
+        },
+        "rust/plugin.rs": {
+          "sha256": "6406126c11f51d89172f4acc8eef0aa418b4978b44da840ec2ce1b8f24afbd2b",
+          "mode": 0,
+          "object": "100644 69ef67b24ab72693958bfd66cb48cd908f006984"
+        },
+        "rust/plugin_host.rs": {
+          "sha256": "afbe3d3f0d7250d945185e9a382210af429988d88e2c6f3c4f485e4135b98486",
+          "mode": 0,
+          "object": "100644 51211ccf89308ecdd192846f737c656e5a5571d9"
+        },
+        "rust/plugin_setup.rs": {
+          "sha256": "c2fb56531a305cc61ebe621c3ce3075d740d0820be0c69f69fc1db8a421b9f42",
+          "mode": 0,
+          "object": "100644 a392d8604c4e8fda48404a1b7678e9eafdb3573f"
+        },
+        "rust/plugin_ui.rs": {
+          "sha256": "e45d09c272ec455ebb2516c23c57a84ace27f0865b94998c1ea1ee6c4f96d250",
+          "mode": 0,
+          "object": "100644 aae69ef01f82fb4db7c5e11bcca27975f3cfa611"
+        },
+        "rust/preferences.rs": {
+          "sha256": "cf59ef1a4c5c297bf6145c5ec47abd65642774b46f6dfd96d783db3c239b8e2a",
+          "mode": 0,
+          "object": "100644 ff6a81866d6c28dd8569fae48b1db2c4cb35f1df"
+        },
+        "rust/process.rs": {
+          "sha256": "60a3d0bfa502a422d50b3e886195dcda7c81f82d5884fb8458b7c210b6fabb1b",
+          "mode": 0,
+          "object": "100644 56b144d09eb8012dbb5def1f64c230e15a4e1ed8"
+        },
+        "rust/repositories.rs": {
+          "sha256": "3e14236c33b53fc2cc9a30071e6d7530c737db2dd784a1938f7e8d8a653621a3",
+          "mode": 0,
+          "object": "100644 a9b4ddba16d8a4220eed2d9cae2bf50eaad62ae9"
+        },
+        "rust/return_pane.rs": {
+          "sha256": "5d768fd42d31a907416d36ddf536732e576dc718728842c8d0354f410c04ab8a",
+          "mode": 0,
+          "object": "100644 87c3342b2faec20cc79c9bdeae0fe428252496e2"
+        },
+        "rust/terminal.rs": {
+          "sha256": "b68168da268c386c518aa9ff6ad1ccfb8aff8ed54ed440751c907ef4da7458ee",
+          "mode": 0,
+          "object": "100644 d462a33e2e69cd98f1657215ca7ff884374d33db"
+        },
+        "rust/terminal_find.rs": {
+          "sha256": "613597f681667cab9d390469bce338026ef67bfa24b581510e6fe27256e9cdb5",
+          "mode": 0,
+          "object": "100644 733aa487f3031a565a636a872eb050ea71ce2bce"
+        },
+        "rust/terminal_settings.rs": {
+          "sha256": "c32acae48d2bfdb470c8663902b3dc6ec93690c05686a453f1c9e244dbea0141",
+          "mode": 0,
+          "object": "100644 5b23022e7904232364a0246c5a21a037a91c51d1"
+        },
+        "rust/tests.rs": {
+          "sha256": "b3708623beb442dec401e8042fd5ee9f84b5fb7001ea412673cda9d402d9d5b1",
+          "mode": 0,
+          "object": "100644 ef4362c1dcfffad07e40bf6089250992f73aeb43"
+        },
+        "rust/theme.rs": {
+          "sha256": "2b9c05b1acfdd6ce964d9402739e298aaac7de0cf333a5cb122cda6e32b0178a",
+          "mode": 0,
+          "object": "100644 a005c2a6dfe85c43089e2ae856e9704ea4d120a1"
+        },
+        "rust/transport.rs": {
+          "sha256": "fd5c237ae1e7561235bafd7b45e2539a309e78a2a6e30561cfe67f88d0af196a",
+          "mode": 0,
+          "object": "100644 07c60e9b11cecbe0f009ec42fbc615995c1ac4bf"
+        },
+        "rust/ui.rs": {
+          "sha256": "845e876431414a8c56516c5509b52e67974e9a9b1ad7a365cc09d684fb1c2a60",
+          "mode": 0,
+          "object": "100644 fa3c6bc8ff172be415c119fb99893ec11863168b"
+        },
+        "rust/workbench.rs": {
+          "sha256": "f636f0a37bee6d534355d31216329bc36d87626d06cb5a4eba99e31d333a1f6d",
+          "mode": 0,
+          "object": "100644 81483addcaf30c8df439bcace00b72cda28d3150"
+        },
+        "rust/workflow.rs": {
+          "sha256": "87139f74a4d27ea4f740f03290170c60d448f7179f3d9b9f6b1ac009d6aeefe6",
+          "mode": 0,
+          "object": "100644 916a3b3c8d508dff84c7b39b8620bc68746f739c"
+        },
+        "rust/workflow_plugin_main.rs": {
+          "sha256": "7ff9ad06a2f2455e5b873eea95b2f7e0dcde747b1e379265f388f45b4d8df0c8",
+          "mode": 0,
+          "object": "100644 e890e7122e842307cdd62da1700f3df7353931d6"
+        },
+        "rust/workshop.rs": {
+          "sha256": "4ef9b0961b44f496739398b2b1a8658d755c3b137693caaaeda1e05263450891",
+          "mode": 0,
+          "object": "100644 44948b2938897abba7156ede2099db0119196b44"
+        },
+        "rust/workshop_panel.rs": {
+          "sha256": "faa1405d75c7e8156ab7be6dcb9b6992b458b9baa81ef343c3cac4458d4e3e3f",
+          "mode": 0,
+          "object": "100644 2434d99d8dee66e9f96d47664da70fc080e905e0"
+        },
+        "rust/workspace_navigation.rs": {
+          "sha256": "20fd7cee9af562af4d6007c2ee41aa980d9ad51770dac004cdf72c6d655c0c6b",
+          "mode": 0,
+          "object": "100644 532037e1d23bd847b843c8edc97c0f8418cedd08"
+        },
+        "rust/workspace_state.rs": {
+          "sha256": "b84724df9ce145c56bc461c74613ad62bae41ac2a202a6ea86c9b6f9c3a036fd",
+          "mode": 0,
+          "object": "100644 911b917a1902fbb3c5ec6789bb2bb25e1201ee66"
+        }
+      }
+    },
+    {
+      "name": "clippy",
+      "command": "cargo clippy --locked --workspace --all-targets -- -D warnings",
+      "runtime_fingerprint": "shell:/bin/sh:sha256:f338dc2ba97328cb8aa29c57a348abf3267de71ef42ee1adf293b179542f2962:env:sha256:871febeb0e7355a9613ec1a6ecc10b54a68ec1776772b3d410da6c2c4c0bfeb7:rust:sha256:58aa8638ed38a55591b25e4925a8784914e8a0070f69ec1b555a02ddbfaad19e",
+      "exit_code": 0,
+      "started_at_ms": 1796252071068,
+      "duration_ms": 4375,
+      "stdout": "",
+      "stdout_truncated": false,
+      "stdout_bytes_dropped": 0,
+      "stderr": "    Blocking waiting for file lock on package cache\n    Blocking waiting for file lock on package cache\n   Compiling proc-macro2 v1.0.107\n   Compiling unicode-ident v1.0.27\n   Compiling quote v1.0.47\n   Compiling serde_core v1.0.229\n   Compiling zmij v1.0.23\n   Compiling serde_json v1.0.154\n   Compiling serde v1.0.229\n   Compiling libc v0.2.191\n    Checking itoa v1.0.19\n    Checking memchr v2.8.3\n   Compiling syn v3.0.10\n   Compiling serde_derive v1.0.229\n    Checking kajo v0.1.0 (/Users/yair/projects/_worktrees/kajo-deb-name)\n    Finished `dev` profile [unoptimized + debuginfo] target(s) in 4.29s\n",
+      "stderr_truncated": false,
+      "stderr_bytes_dropped": 0,
+      "stdout_digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderr_digest": "f33fe9ec8c11e5e7eaf911523b7edd22b715117e001181f99469b89938a347d6",
+      "output_digests": {},
+      "outcome": "passed",
+      "importable": true,
+      "class": null,
+      "retryable": false,
+      "source": "task",
+      "error": null,
+      "provenance": null,
+      "inputs": {
+        "Cargo.lock": {
+          "sha256": "900b41e5c4988954396a475deb274ff8d2a4ad6d8f4d6fe1c9bcccc7cce8e881",
+          "mode": 0,
+          "object": "100644 755d3d17c6ecfdbcd012ff827c16ee286f1ad9db"
+        },
+        "Cargo.toml": {
+          "sha256": "78ea284918819d488bd7d9f5858e27a7aedf44c527a0e2dcffcfc0778b94b018",
+          "mode": 0,
+          "object": "100644 598d67dfb211f5f8cfe60acec090e17e04d0c20e"
+        },
+        "Tests/contract.rs": {
+          "sha256": "90c2355f142633d18f364ece1b877afb88c94f7d58f4f7aa51fe97b63351d9f0",
+          "mode": 0,
+          "object": "100644 f99f3dd9fffed9ef029651b5002bd58a6708d881"
+        },
+        "Tests/desktop.rs": {
+          "sha256": "126b4bc6f4df41a0fc86b22c41536d80100f5f6f53f358670ece644b43d71bba",
+          "mode": 0,
+          "object": "100644 110e04d7226ac032242217d2fef6192492de5052"
+        },
+        "Tests/git_plugin.rs": {
+          "sha256": "51500faea6bd1e7114229da75f71731aad547ebbc8c20716d5b55d51da1de1c6",
+          "mode": 0,
+          "object": "100644 0d497272d981a2bc55730a61751db975fe85b6bf"
+        },
+        "Tests/main.swift": {
+          "sha256": "007d0d66427454f3d26436b456a4e8d97d0901a004ab4ea78f8361c045ffc6af",
+          "mode": 0,
+          "object": "100644 7d9fe1228f1ecd196ffd7bb00fae83efe8664a4f"
+        },
+        "Tests/plugin_host.rs": {
+          "sha256": "507b9f7f0f7a465347e3bd859314321a510261eb6e13db546a75fa563169db16",
+          "mode": 0,
+          "object": "100644 1803a44908271fbd359b1fdd2e5dc5d508f44e1c"
+        },
+        "Tests/terminal.rs": {
+          "sha256": "a70e9506e4a205857f8b746119384f27c065fb1fd39a87207e383e927caa31ca",
+          "mode": 0,
+          "object": "100644 109f340e075a779837d42d0cf4980c6728d531b9"
+        },
+        "Tests/wayland-output.py": {
+          "sha256": "004df007ee3942121db590cba9584470c60414eaea958acd599eead58dfab71a",
+          "mode": 73,
+          "object": "100755 b58f1f9cb6345efec9d38db879001cc107a62c43"
+        },
+        "plugins/git.json": {
+          "sha256": "0f34a76bb9feb07eab83126ae7b094d76e6b7a7d6e589b5d9b02b2556fb7cdab",
+          "mode": 0,
+          "object": "100644 de8561018f3423c93307bf79ec6605b7b49e426d"
+        },
+        "plugins/workflow.json": {
+          "sha256": "61e07285890d3b51594b30a94f16646131ba7430c54f666428fe737f13fb8b4b",
+          "mode": 0,
+          "object": "100644 d152ca6dd4a17bad2c61afa6fcf203beadc86fa7"
+        },
+        "rust-toolchain.toml": {
+          "sha256": "3003a09987459e5921dcddde94f8ea929b2d5e66efbbc30160e9d78de7ff010a",
+          "mode": 0,
+          "object": "100644 725551148a2f17f16fd661a8b57e437e036442a5"
+        },
+        "rust/actions.rs": {
+          "sha256": "739fb8d878d0f52a1323bcdf198b8c7d7c735f37a0b1015abc26352ec17265e7",
+          "mode": 0,
+          "object": "100644 aace19fa9a606b7fbf28135d362c549cf63e690e"
+        },
+        "rust/agents.rs": {
+          "sha256": "2b89df95493ae75c1a0a5efcdd3ab74f79303ec1f9f1939c7f272b50a0b7d4b9",
+          "mode": 0,
+          "object": "100644 e86f8c6576a26a0ce040194d8c9b9c8e0575e7d2"
+        },
+        "rust/attention.rs": {
+          "sha256": "e61fc15c590bb10be297a1a99ef0c5e963675ff8b3b0f3322268dceaa4c97e30",
+          "mode": 0,
+          "object": "100644 3d0c228ef334b2b958d298c5be38ab3dff5751c9"
+        },
+        "rust/bridge.rs": {
+          "sha256": "7a1f3b445a431f7e6e9f210f61cd8ad883c4298b70a2f3d28ed05b7136b2ca27",
+          "mode": 0,
+          "object": "100644 5b5fb946bcde62d7a53f1d4246b692e5cfed1b8e"
+        },
+        "rust/chrome.rs": {
+          "sha256": "3b8cf38a7bc9fe6e0e7fe31622420a0890a494889c81320e9102a3cd94ee6745",
+          "mode": 0,
+          "object": "100644 ad6a73fc1f2b32385d79c5c24a3e1edf9b1471c8"
+        },
+        "rust/cli.rs": {
+          "sha256": "32ce8ea0b7344ceb6eb2d12b571a68a76ba67aec9594d08511cd479863fd502e",
+          "mode": 0,
+          "object": "100644 c502126c33d47501f4dc5be242793f9946d910b5"
+        },
+        "rust/commands.rs": {
+          "sha256": "edf4767b93f8416bc26a72777539249f5d377aabf8adf21acebdb6bd63434cef",
+          "mode": 0,
+          "object": "100644 fec6d8112b2a422f5c4370b9c81340b11121a336"
+        },
+        "rust/context.rs": {
+          "sha256": "7e881b0c0a7bcda1ef8f6ea7b86ec3f31624717c7aa0db3cd25fdc6c46fccef0",
+          "mode": 0,
+          "object": "100644 3445a526431d7568ae3598a80b6c5327eee23d69"
+        },
+        "rust/core.rs": {
+          "sha256": "b72dfe6744a1942363e603f9d78db850470da49fea265feb9488d8427bd90980",
+          "mode": 0,
+          "object": "100644 dbcd1387e3d59db616dcb4909ecc6e34f6d1cf58"
+        },
+        "rust/deck.rs": {
+          "sha256": "b135b02a8218402b81a5109e8497d82402c7d2cb47326704205d609a94e7a43f",
+          "mode": 0,
+          "object": "100644 1770187d68af23a25d179a64b55a7334e86479a3"
+        },
+        "rust/desktop.rs": {
+          "sha256": "a7f815f5f5711d3b5707911a35c7d8aa373413b7bb19b5e3f3f7838db4f00e42",
+          "mode": 0,
+          "object": "100644 8b186cce9e511dedb4cdce74e6ea309b19ec2465"
+        },
+        "rust/events.rs": {
+          "sha256": "a14808910fc159423d5995dc5228b2ee465b454cb78d9082eb983282aa056b27",
+          "mode": 0,
+          "object": "100644 2be3c430ca6cf40aff74bb3fa0ade8047e13cecb"
+        },
+        "rust/git_plugin_main.rs": {
+          "sha256": "ae0baaf9960e4291da4e60465110b2e24ecdc8118f5bcfab065336fe4b6b030a",
+          "mode": 0,
+          "object": "100644 e6d3acbe208d2b966875d38390dca45e23e12b6a"
+        },
+        "rust/git_workbench.rs": {
+          "sha256": "da36b6d1d12ec9cd1cceceeb23e2f16f0e27bc00949cb2bba7d30004d25a6d2a",
+          "mode": 0,
+          "object": "100644 234cda48e5f8211d778191248c4e0f7c24d35682"
+        },
+        "rust/hints.rs": {
+          "sha256": "8413f12357783848014ff0bbadd3a0050489ede3f20efe8b0dbc8d072360ff13",
+          "mode": 0,
+          "object": "100644 13c94981cad57d93dcf64f4939fc70d05ba4a047"
+        },
+        "rust/lib.rs": {
+          "sha256": "5844d7c823994d3aea6a4d598778826f99f9ff00bf3bc21041066b94c91d68d1",
+          "mode": 0,
+          "object": "100644 15fc71f1256305be2bc8cba8b0e08387caeb92e2"
+        },
+        "rust/navigation.rs": {
+          "sha256": "7b491f5e5acbb4083930f79fa88c846f5e982428619a1b70c77779f70bfe15e1",
+          "mode": 0,
+          "object": "100644 40d77741bff924f6033ad86bb312f77eee2b1e61"
+        },
+        "rust/palette.rs": {
+          "sha256": "20f6f45c83b0b15d80b375a0ae2b6eec614b7bd1cc7cc4795ce03a60383d6454",
+          "mode": 0,
+          "object": "100644 7761a3d11f2f3e55d387d401b866579b08f2458b"
+        },
+        "rust/paths.rs": {
+          "sha256": "0da50417be6f462d1e91f7f95c10f2389d2bda647537739d6816bec4457b0e4f",
+          "mode": 0,
+          "object": "100644 9e52cf504bb1da8f613a0953671bbbcb85973ed0"
+        },
+        "rust/plugin.rs": {
+          "sha256": "6406126c11f51d89172f4acc8eef0aa418b4978b44da840ec2ce1b8f24afbd2b",
+          "mode": 0,
+          "object": "100644 69ef67b24ab72693958bfd66cb48cd908f006984"
+        },
+        "rust/plugin_host.rs": {
+          "sha256": "afbe3d3f0d7250d945185e9a382210af429988d88e2c6f3c4f485e4135b98486",
+          "mode": 0,
+          "object": "100644 51211ccf89308ecdd192846f737c656e5a5571d9"
+        },
+        "rust/plugin_setup.rs": {
+          "sha256": "c2fb56531a305cc61ebe621c3ce3075d740d0820be0c69f69fc1db8a421b9f42",
+          "mode": 0,
+          "object": "100644 a392d8604c4e8fda48404a1b7678e9eafdb3573f"
+        },
+        "rust/plugin_ui.rs": {
+          "sha256": "e45d09c272ec455ebb2516c23c57a84ace27f0865b94998c1ea1ee6c4f96d250",
+          "mode": 0,
+          "object": "100644 aae69ef01f82fb4db7c5e11bcca27975f3cfa611"
+        },
+        "rust/preferences.rs": {
+          "sha256": "cf59ef1a4c5c297bf6145c5ec47abd65642774b46f6dfd96d783db3c239b8e2a",
+          "mode": 0,
+          "object": "100644 ff6a81866d6c28dd8569fae48b1db2c4cb35f1df"
+        },
+        "rust/process.rs": {
+          "sha256": "60a3d0bfa502a422d50b3e886195dcda7c81f82d5884fb8458b7c210b6fabb1b",
+          "mode": 0,
+          "object": "100644 56b144d09eb8012dbb5def1f64c230e15a4e1ed8"
+        },
+        "rust/repositories.rs": {
+          "sha256": "3e14236c33b53fc2cc9a30071e6d7530c737db2dd784a1938f7e8d8a653621a3",
+          "mode": 0,
+          "object": "100644 a9b4ddba16d8a4220eed2d9cae2bf50eaad62ae9"
+        },
+        "rust/return_pane.rs": {
+          "sha256": "5d768fd42d31a907416d36ddf536732e576dc718728842c8d0354f410c04ab8a",
+          "mode": 0,
+          "object": "100644 87c3342b2faec20cc79c9bdeae0fe428252496e2"
+        },
+        "rust/terminal.rs": {
+          "sha256": "b68168da268c386c518aa9ff6ad1ccfb8aff8ed54ed440751c907ef4da7458ee",
+          "mode": 0,
+          "object": "100644 d462a33e2e69cd98f1657215ca7ff884374d33db"
+        },
+        "rust/terminal_find.rs": {
+          "sha256": "613597f681667cab9d390469bce338026ef67bfa24b581510e6fe27256e9cdb5",
+          "mode": 0,
+          "object": "100644 733aa487f3031a565a636a872eb050ea71ce2bce"
+        },
+        "rust/terminal_settings.rs": {
+          "sha256": "c32acae48d2bfdb470c8663902b3dc6ec93690c05686a453f1c9e244dbea0141",
+          "mode": 0,
+          "object": "100644 5b23022e7904232364a0246c5a21a037a91c51d1"
+        },
+        "rust/tests.rs": {
+          "sha256": "b3708623beb442dec401e8042fd5ee9f84b5fb7001ea412673cda9d402d9d5b1",
+          "mode": 0,
+          "object": "100644 ef4362c1dcfffad07e40bf6089250992f73aeb43"
+        },
+        "rust/theme.rs": {
+          "sha256": "2b9c05b1acfdd6ce964d9402739e298aaac7de0cf333a5cb122cda6e32b0178a",
+          "mode": 0,
+          "object": "100644 a005c2a6dfe85c43089e2ae856e9704ea4d120a1"
+        },
+        "rust/transport.rs": {
+          "sha256": "fd5c237ae1e7561235bafd7b45e2539a309e78a2a6e30561cfe67f88d0af196a",
+          "mode": 0,
+          "object": "100644 07c60e9b11cecbe0f009ec42fbc615995c1ac4bf"
+        },
+        "rust/ui.rs": {
+          "sha256": "845e876431414a8c56516c5509b52e67974e9a9b1ad7a365cc09d684fb1c2a60",
+          "mode": 0,
+          "object": "100644 fa3c6bc8ff172be415c119fb99893ec11863168b"
+        },
+        "rust/workbench.rs": {
+          "sha256": "f636f0a37bee6d534355d31216329bc36d87626d06cb5a4eba99e31d333a1f6d",
+          "mode": 0,
+          "object": "100644 81483addcaf30c8df439bcace00b72cda28d3150"
+        },
+        "rust/workflow.rs": {
+          "sha256": "87139f74a4d27ea4f740f03290170c60d448f7179f3d9b9f6b1ac009d6aeefe6",
+          "mode": 0,
+          "object": "100644 916a3b3c8d508dff84c7b39b8620bc68746f739c"
+        },
+        "rust/workflow_plugin_main.rs": {
+          "sha256": "7ff9ad06a2f2455e5b873eea95b2f7e0dcde747b1e379265f388f45b4d8df0c8",
+          "mode": 0,
+          "object": "100644 e890e7122e842307cdd62da1700f3df7353931d6"
+        },
+        "rust/workshop.rs": {
+          "sha256": "4ef9b0961b44f496739398b2b1a8658d755c3b137693caaaeda1e05263450891",
+          "mode": 0,
+          "object": "100644 44948b2938897abba7156ede2099db0119196b44"
+        },
+        "rust/workshop_panel.rs": {
+          "sha256": "faa1405d75c7e8156ab7be6dcb9b6992b458b9baa81ef343c3cac4458d4e3e3f",
+          "mode": 0,
+          "object": "100644 2434d99d8dee66e9f96d47664da70fc080e905e0"
+        },
+        "rust/workspace_navigation.rs": {
+          "sha256": "20fd7cee9af562af4d6007c2ee41aa980d9ad51770dac004cdf72c6d655c0c6b",
+          "mode": 0,
+          "object": "100644 532037e1d23bd847b843c8edc97c0f8418cedd08"
+        },
+        "rust/workspace_state.rs": {
+          "sha256": "b84724df9ce145c56bc461c74613ad62bae41ac2a202a6ea86c9b6f9c3a036fd",
+          "mode": 0,
+          "object": "100644 911b917a1902fbb3c5ec6789bb2bb25e1201ee66"
+        }
+      }
+    },
+    {
+      "name": "test",
+      "command": "cargo test --locked --lib --test git_plugin --test contract --test plugin_host",
+      "runtime_fingerprint": "shell:/bin/sh:sha256:f338dc2ba97328cb8aa29c57a348abf3267de71ef42ee1adf293b179542f2962:env:sha256:871febeb0e7355a9613ec1a6ecc10b54a68ec1776772b3d410da6c2c4c0bfeb7:rust:sha256:58aa8638ed38a55591b25e4925a8784914e8a0070f69ec1b555a02ddbfaad19e",
+      "exit_code": 0,
+      "started_at_ms": 1796252071069,
+      "duration_ms": 20664,
+      "stdout": "\nrunning 96 tests\ntest commands::tests::recordable_chords_follow_each_platforms_shell_conventions ... ok\ntest commands::tests::a_binding_for_a_plugin_this_desktop_no_longer_has_does_not_claim_a_default ... ok\ntest bridge::publications_that_expire_in_the_queue_are_never_handed_to_the_desktop ... ok\ntest commands::tests::a_desktop_without_a_command_neither_lists_it_nor_lets_its_chord_fire ... ok\ntest commands::tests::tab_bindings_drive_their_actions_and_unknown_ids_or_reserved_keys_bind_nothing ... ok\ntest commands::tests::reassigning_reports_all_saved_owners_before_displacing_disabled_plugins ... ok\ntest commands::tests::a_replacement_names_known_commands_and_counts_the_rest ... ok\ntest commands::tests::chords_round_trip_through_the_stored_form_and_both_legacy_forms ... ok\ntest commands::tests::a_legacy_super_binding_runs_on_linux_and_mac_keeps_its_default ... ok\ntest commands::tests::plugin_commands_join_the_palette_with_their_provider_and_context ... ok\ntest commands::tests::two_saved_bindings_for_one_chord_give_it_to_the_first_command ... ok\ntest commands::tests::assigning_refuses_reserved_chords_reports_replacements_and_saves_the_rest ... ok\ntest deck::tests::a_relative_directory_is_refused ... ok\ntest commands::tests::shortcuts_show_defaults_until_the_user_overrides_clears_or_claims_them ... ok\ntest commands::tests::every_builtin_has_a_title_derived_id_and_unique_defaults_per_platform ... ok\ntest commands::tests::the_palette_ranks_exact_then_prefix_then_title_words_then_detail_then_abbreviations ... ok\ntest deck::tests::a_publication_finds_its_pane_by_pane_token ... ok\ntest deck::tests::a_reused_shell_keeps_the_worktree_it_already_has ... ok\ntest deck::tests::an_agent_pane_keeps_its_tool_in_the_title ... ok\ntest deck::tests::a_new_shell_becomes_the_active_pane_of_a_new_tab_named_after_its_directory ... ok\ntest deck::tests::a_reused_shell_takes_the_worktree_it_is_opened_as ... ok\ntest deck::tests::a_tab_splits_once_and_the_split_shares_the_tab ... ok\ntest deck::tests::a_layout_leaves_out_ended_panes_and_keeps_a_live_split ... ok\ntest deck::tests::a_dragged_tab_takes_its_new_place_and_stays_whole ... ok\ntest deck::tests::a_layout_records_the_workspace_tabs_with_live_directories ... ok\ntest deck::tests::close_all_forgets_every_pane_but_never_reuses_an_id ... ok\ntest deck::tests::attention_routes_by_token_queues_in_order_and_dismisses_only_the_matching_receipt ... ok\ntest deck::tests::closing_the_owner_promotes_the_split_and_keeps_the_tab_name_and_position ... ok\ntest deck::tests::moving_a_tab_swaps_neighbours_and_stops_at_the_edges ... ok\ntest deck::tests::closing_the_last_tab_moves_focus_to_the_neighbour_and_then_to_nothing ... ok\ntest deck::tests::live_panes_follow_focus_and_skip_finished_ones ... ok\ntest deck::tests::titles_are_cleaned_and_the_custom_name_wins ... ok\ntest deck::tests::a_shell_inherits_the_checkout_only_while_inside_the_same_checkout ... ok\ntest deck::tests::cycling_returns_to_the_pane_last_focused_in_each_tab ... ok\ntest deck::tests::the_view_names_each_tab_its_preferred_pane_and_each_pane_its_title ... ok\ntest deck::tests::workspaces_follow_focus_order_and_skip_finished_panes ... ok\ntest deck::tests::the_deck_holds_twelve_panes ... ok\ntest deck::tests::preparing_a_layout_skips_missing_directories_and_promotes_a_surviving_split ... ok\ntest preferences::tests::portable_transfer_refuses_to_replace_or_export_invalid_local_preferences ... ok\ntest preferences::tests::portable_import_rejects_invalid_or_unsafe_input ... ok\ntest tests::a_reviewed_registration_must_match_its_review ... ok\ntest preferences::tests::portable_transfer_omits_source_shell_and_preserves_destination_shell ... ok\ntest tests::app_raises_its_open_file_limit_toward_the_hard_limit_without_lowering_it ... ok\ntest tests::bridge_drives_the_deck_and_returns_the_tab_strip_with_every_reply ... ok\ntest tests::bridge_edits_builtin_bindings_with_a_broken_plugin_file ... ok\ntest tests::bridge_refuses_unknown_keys_and_reports_a_panic_as_an_error ... ok\ntest tests::bridge_resolves_ranks_and_assigns_from_what_the_desktop_loaded ... ok\ntest tests::bridge_serves_the_publication_socket_and_lets_the_desktop_answer_each_request ... ok\ntest repositories::tests::unreadable_stores_and_relative_paths_leave_live_shells_available ... ok\ntest repositories::tests::live_shells_come_first_and_resolve_to_their_repository_root ... ok\ntest tests::a_tool_runs_in_the_callers_process_group_unless_given_its_own ... ok\ntest repositories::tests::workspaces_and_registrations_follow_live_shells_by_recency ... ok\ntest tests::agent_launch_and_review_use_the_verified_worktree ... ok\ntest tests::file_reference_reads_only_bounded_text_inside_its_worktree ... ok\ntest tests::failed_toimija_lookup_does_not_report_an_empty_complete_roster ... ok\ntest tests::agent_sessions_include_toimija_elsewhere_once_each ... ok\ntest tests::context_keeps_individual_request_sources_and_does_not_treat_observed_exits_as_notes ... ok\ntest tests::kajo_finds_a_program_by_name_only_as_an_executable_file_in_an_absolute_folder ... ok\ntest tests::a_vessa_line_longer_than_the_limit_keeps_its_end_and_says_it_was_cut ... ok\ntest tests::listener_backs_off_and_keeps_serving_after_transient_accept_failures ... ok\ntest tests::kajo_shows_at_most_three_pinned_commands_bundled_first ... ok\ntest tests::context_compares_git_commits_without_claiming_continuous_observation ... ok\ntest tests::json_inspector_keeps_member_order_and_shows_every_duplicate_key ... ok\ntest tests::persists_project_identity_and_rejects_corruption ... ok\ntest tests::preferences_round_trip_and_preserve_invalid_files ... ok\ntest tests::real_socket_authenticates_applies_and_rejects_bad_publications ... ok\ntest tests::context_checkpoint_does_not_review_later_publications_or_dismiss_attention ... ok\ntest tests::return_groups_put_attention_first_and_separate_new_publications_from_earlier_ones ... ok\ntest tests::context_edits_notes_without_rewriting_tool_records_or_corrupt_storage ... ok\ntest tests::agent_sessions_show_what_toimija_writes_on_stderr ... ok\ntest tests::agent_sessions_are_partial_when_toimija_says_coverage_is_partial ... ok\ntest tests::unavailable_paths_and_invalid_json_fail_without_default_data ... ok\ntest tests::long_vessa_usage_keeps_the_newest_days_and_says_earlier_ones_were_cut ... ok\ntest tests::workspace_attention_survives_navigation_changes_and_excludes_dismissed_requests ... ok\ntest tests::workbench_tool_preserves_nonzero_exit_and_explicit_worktree ... ok\ntest tests::workspace_directory_keeps_named_layout_when_recency_changes ... ok\ntest theme::tests::an_invisible_preset_cursor_falls_back_to_the_text_colour ... ok\ntest theme::tests::chrome_follows_the_terminal_ground_and_keeps_its_labels_readable ... ok\ntest theme::tests::custom_colours_override_the_preset_and_carry_the_chrome_with_them ... ok\ntest theme::tests::every_preset_keeps_text_and_ansi_colours_legible_on_its_ground ... ok\ntest theme::tests::mixing_is_linear_in_srgb_and_clamped ... ok\ntest transport::tests::a_close_before_any_reply_says_the_other_side_closed ... ok\ntest transport::tests::a_reply_is_read_after_the_other_side_has_already_closed ... ok\ntest tests::workspace_recents_are_bounded_and_do_not_repair_corrupt_storage ... ok\ntest transport::tests::writing_to_a_closed_connection_says_so ... ok\ntest transport::tests::reading_gives_up_at_its_deadline_and_reports_an_early_close ... ok\ntest tests::vessa_warnings_stay_whole_above_a_cut_history ... ok\ntest tests::a_tool_that_times_out_is_stopped_with_the_processes_it_started ... ok\ntest tests::return_compares_the_reviewed_worktree_counts_and_never_assumes_clean ... ok\ntest tests::agent_sessions_keep_what_parsed_when_toimijas_elsewhere_list_is_broken ... ok\ntest tests::slow_publication_does_not_hold_up_others_and_workers_stay_bounded ... ok\ntest tests::opening_kajo_waits_until_its_socket_accepts_and_fails_if_it_never_does ... ok\ntest tests::full_return_store_evicts_the_oldest_tool_publications_across_workspaces ... ok\ntest tests::full_return_store_refuses_only_when_notes_and_outstanding_attention_fill_it ... ok\ntest tests::review_changes_refuses_external_git_filters_before_running_git_status ... ok\ntest tests::publisher_waits_past_one_frame_deadline_for_a_slow_inspection ... ok\n\ntest result: ok. 96 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.31s\n\n\nrunning 6 tests\ntest plugin_schemas_name_the_same_fields_as_the_host ... ok\ntest socket_requests_get_the_documented_replies_and_views ... ok\ntest plugin_manifests_register_or_fail_as_documented ... ok\ntest the_app_and_the_command_line_give_the_same_version ... ok\ntest plugin_replies_become_views_or_errors_as_documented ... ok\ntest plugin_schemas_and_the_host_agree_on_every_limit ... ok\n\ntest result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.02s\n\n\nrunning 9 tests\ntest cli_open_refuses_a_running_isolated_workshop ... ok\ntest manifest_import_previews_without_running_or_overwriting ... ok\ntest cli_registers_ordinary_commands_without_a_json_adapter ... ok\ntest history_uses_real_merge_connectors_and_detached_commit_ids ... ok\ntest history_starts_at_the_linked_worktrees_own_head ... ok\ntest independent_manifest_runs_without_git_context_and_can_be_cancelled ... ok\ntest unborn_worktree_stages_one_nested_file_and_rejects_filters ... ok\ntest history_keeps_commit_actions_when_git_lanes_exceed_the_wire_limit ... ok\ntest public_plugin_keeps_index_worktree_and_commit_views_distinct ... ok\n\ntest result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.94s\n\n\nrunning 46 tests\ntest a_plugin_id_can_never_be_read_as_a_manifest_path ... ok\ntest a_bundled_plugins_program_is_found_only_beside_kajo ... ok\ntest every_registration_shows_what_it_runs_and_can_be_found_again ... ok\ntest kajo_names_no_plugin_in_its_own_code ... ok\ntest an_action_to_a_command_missing_its_tool_fails_alone ... ok\ntest no_registration_can_take_a_bundled_plugins_id ... ok\ntest a_text_plugin_gets_its_commands_arguments_and_only_the_variables_it_names ... ok\ntest kajo_keeps_at_most_32_user_plugins ... ok\ntest a_command_is_offered_only_with_the_tools_it_requires_and_gets_their_paths ... ok\ntest a_plugin_switched_off_is_not_offered_until_switched_on ... ok\ntest a_text_report_cut_to_fit_is_partial ... ok\ntest a_text_report_of_undecodable_bytes_still_fits_kajos_reply ... ok\ntest plugin_run_shows_the_error_the_app_would_for_an_invalid_view ... ok\ntest removing_a_plugin_again_clears_a_switch_left_behind ... ok\ntest a_manifest_kajo_cannot_use_is_named_and_skipped_until_removed ... ok\ntest plugin_run_takes_a_registered_id_and_validates_a_manifest_like_import ... ok\ntest plugin_run_without_a_command_runs_the_first_one_kajo_offers ... ok\ntest plugin_run_never_reads_a_bare_word_as_a_file_in_the_current_folder ... ok\ntest the_workflow_plugin_keeps_a_partial_sykli_report ... ok\ntest the_workflow_plugin_cuts_list_rows_before_any_warning ... ok\ntest plugin_run_prints_the_validated_reply_and_registers_nothing ... ok\ntest the_workflow_plugin_counts_its_partial_reason_when_fitting_rows ... ok\ntest the_workflow_plugin_keeps_coverage_and_warnings_when_the_session_list_is_missing ... ok\ntest the_workflow_plugin_counts_its_heading_as_json_when_fitting_rows ... ok\ntest the_workflow_plugin_marks_a_failed_text_report_partial ... ok\ntest the_workflow_plugin_keeps_its_notices_and_counts_cut_warnings ... ok\ntest the_workflow_plugin_keeps_its_reply_within_kajos_limit ... ok\ntest a_command_can_set_its_own_deadline_and_the_default_stays_eight_seconds ... ok\ntest the_workflow_plugin_passes_only_the_settings_its_manifest_names ... ok\ntest the_workflow_plugin_keeps_toimijas_partial_coverage_and_exit_code ... ok\ntest kajo_stops_a_workflow_tool_and_what_it_started_at_the_deadline ... ok\ntest the_workflow_plugin_keeps_what_a_tool_said_beside_a_usable_report ... ok\ntest the_workflow_plugin_reads_at_most_2_mib_of_a_tools_report ... ok\ntest the_workflow_plugin_says_where_it_cut_a_long_warning ... ok\ntest the_workflow_program_refuses_a_request_version_it_does_not_know ... ok\ntest the_workflow_plugin_counts_every_entry_of_a_report_too_long_to_show ... ok\ntest the_workflow_plugin_never_reads_a_report_without_sessions_as_none ... ok\ntest the_workflow_plugin_says_when_it_cut_what_a_tool_said ... ok\ntest the_workflow_plugin_shows_a_partial_vessa_report_with_its_warnings ... ok\ntest a_worktree_command_runs_in_its_worktree_with_only_the_documented_environment ... ok\ntest the_workflow_plugin_says_branch_proof_is_unknown_without_a_branch_list ... ok\ntest the_workflow_plugin_shows_toimijas_exit_code_after_a_long_reason ... ok\ntest the_workflow_plugin_shows_ohjaas_briefing_and_says_when_it_is_partial ... ok\ntest the_workflow_plugin_says_why_a_tool_failed ... ok\ntest four_plugin_runs_at_once_and_a_fifth_is_refused ... ok\ntest the_workflow_plugin_shows_sessions_and_proof_for_the_worktree ... ok\n\ntest result: ok. 46 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.86s\n\n",
+      "stdout_truncated": false,
+      "stdout_bytes_dropped": 0,
+      "stderr": "    Blocking waiting for file lock on package cache\n    Blocking waiting for file lock on package cache\n    Blocking waiting for file lock on package cache\n    Blocking waiting for file lock on build directory\n   Compiling memchr v2.8.3\n   Compiling itoa v1.0.19\n   Compiling serde_core v1.0.229\n   Compiling zmij v1.0.23\n   Compiling libc v0.2.191\n   Compiling serde v1.0.229\n   Compiling serde_json v1.0.154\n   Compiling kajo v0.1.0 (/Users/yair/projects/_worktrees/kajo-deb-name)\n    Finished `test` profile [unoptimized + debuginfo] target(s) in 9.66s\n     Running unittests rust/lib.rs (/Users/yair/projects/kajo/.git/sykli/worktrees/d8fc42a8d3071f39/cache/cargo-build/debug/deps/kajo-aad99752cc96c76a)\n     Running Tests/contract.rs (/Users/yair/projects/kajo/.git/sykli/worktrees/d8fc42a8d3071f39/cache/cargo-build/debug/deps/contract-97f9c729d73f2fd7)\n     Running Tests/git_plugin.rs (/Users/yair/projects/kajo/.git/sykli/worktrees/d8fc42a8d3071f39/cache/cargo-build/debug/deps/git_plugin-1214d4aa1fe0180d)\n     Running Tests/plugin_host.rs (/Users/yair/projects/kajo/.git/sykli/worktrees/d8fc42a8d3071f39/cache/cargo-build/debug/deps/plugin_host-4535031cb84544ec)\n",
+      "stderr_truncated": false,
+      "stderr_bytes_dropped": 0,
+      "stdout_digest": "f5bb211213437ec6462ec363917fd84ada60a7dbb783887d30ab3df1e354dd1e",
+      "stderr_digest": "69f92ce754f24b8ca065c58e685bb51f516499baa886de785ed63bc27168204a",
+      "output_digests": {},
+      "outcome": "passed",
+      "importable": true,
+      "class": null,
+      "retryable": false,
+      "source": "task",
+      "error": null,
+      "provenance": null,
+      "inputs": {
+        "Cargo.lock": {
+          "sha256": "900b41e5c4988954396a475deb274ff8d2a4ad6d8f4d6fe1c9bcccc7cce8e881",
+          "mode": 0,
+          "object": "100644 755d3d17c6ecfdbcd012ff827c16ee286f1ad9db"
+        },
+        "Cargo.toml": {
+          "sha256": "78ea284918819d488bd7d9f5858e27a7aedf44c527a0e2dcffcfc0778b94b018",
+          "mode": 0,
+          "object": "100644 598d67dfb211f5f8cfe60acec090e17e04d0c20e"
+        },
+        "Info.plist": {
+          "sha256": "4db934bdcc9af1947647ec04031e60af56ffffa0fe19630a0cc37fecd0de4564",
+          "mode": 0,
+          "object": "100644 36bf081e1ba5d865d3a572402b439065e9389863"
+        },
+        "Sources/Chrome.swift": {
+          "sha256": "9a8360bf1d28802030e048c8ee2ee622b592a9d10f66bd93fa6e9b10aa0d891d",
+          "mode": 0,
+          "object": "100644 6b4f4adf8917a40a85c753b704ab853da2831b91"
+        },
+        "Sources/CommandPalette.swift": {
+          "sha256": "97a2e9965caf29438f8028ff47f560f0a0947dd2b795af672e4dd26ee4ee3157",
+          "mode": 0,
+          "object": "100644 edcf42e4ffeb13b8bf066c15fa53fc3ec4d8fede"
+        },
+        "Sources/Commands.swift": {
+          "sha256": "0b52b854464cf5563c441c2ec777151ee51e8cfd5e2c40d00ab8925daa72bf3b",
+          "mode": 0,
+          "object": "100644 f8d44c75385e16c7d6e170ab37148e7a0f329315"
+        },
+        "Sources/DeckProbe.swift": {
+          "sha256": "e8525dc9271c1ff939a33a97809b655b1752470ce7f140ffccd5938965fa23d6",
+          "mode": 0,
+          "object": "100644 ccce0bf67e62c20f9f9a7680a49c35d917b922eb"
+        },
+        "Sources/GitReviewProbe.swift": {
+          "sha256": "cbb220c6ef30478d32213b2f4796db9d46f3707c43669c3f66569cb2eade5960",
+          "mode": 0,
+          "object": "100644 c42fb655740fb5efd5a0acdda33f3609ea63a669"
+        },
+        "Sources/Instrument.swift": {
+          "sha256": "24ce5d7f9c2e7b2611424d2200a604920df317d8a1977bc2d7f1ae475225a771",
+          "mode": 0,
+          "object": "100644 c4fa6e62f3fdf963ec2e12842f7378248ef2aa7b"
+        },
+        "Sources/InstrumentStyle.swift": {
+          "sha256": "40ea2ca07c0f02a744bb108ab2d923099986fe618484daf9117019a519e2f555",
+          "mode": 0,
+          "object": "100644 51b66478cbc5ac005eea55d933935099d6e31e62"
+        },
+        "Sources/KajoApp.swift": {
+          "sha256": "d32e995b27325a6f07f08be4dcf59a2cadccddc2d2ad25c9242dc556a9f7a009",
+          "mode": 0,
+          "object": "100644 e5bbd2f11fae58af18e26125d6812e4a0404b8f3"
+        },
+        "Sources/KajoView.swift": {
+          "sha256": "931b7a0e15037ae766aec991e5dfcb118b35ca0a964037c32f9b08e40e93eb72",
+          "mode": 0,
+          "object": "100644 1c87bcb3c459e99e30931b6e150b376757fd9b5c"
+        },
+        "Sources/MacTerminals.swift": {
+          "sha256": "767c8d4c83f95fd8c0ac95ca8694804b00a9355ef248157a8e275ff2607445a2",
+          "mode": 0,
+          "object": "100644 de2a0af75cbbd7464ad0c33cf3894f618d300715"
+        },
+        "Sources/MainMenu.swift": {
+          "sha256": "6c1e20eed64090bf2f166dee3b593c4f8a29740382afefed862193c9537444e9",
+          "mode": 0,
+          "object": "100644 9bb97a80a14ce7871600044eaa751bc71bdf1692"
+        },
+        "Sources/PluginPane.swift": {
+          "sha256": "b0be62501839b51b304feb6f18b95c16568ccc41dc869f0aa68dfb9c742d2c7d",
+          "mode": 0,
+          "object": "100644 c22557709dd0b166149746a38abf43acea5c4b05"
+        },
+        "Sources/PluginSetup.swift": {
+          "sha256": "4e987ba6f1b5044b5b4b0366050c78169ee6de1828ea9eb20080280928d2231a",
+          "mode": 0,
+          "object": "100644 5f5b1ba3ed34e655e4d7f9ec717ae2e76862fd19"
+        },
+        "Sources/Probe.swift": {
+          "sha256": "184fe405eb78cf327395aa1e6f26fb8e97b80d7f4e3e1e8af8e74a52a9165ce2",
+          "mode": 0,
+          "object": "100644 77c4c06a082b9402fdfed2f4f284781ca65c92bb"
+        },
+        "Sources/RepositoryProbe.swift": {
+          "sha256": "c41556cba817b1f523fca0373ceb422984c703b180484589b19259c3df5d6a06",
+          "mode": 0,
+          "object": "100644 860a047a04f6a57fe23ac053f09ceafee145ba88"
+        },
+        "Sources/ReturnPane.swift": {
+          "sha256": "b4c9d57b04bbe6aab7e1c03e445457a8ecc51aa1ba944dfa69d08bd216e65aea",
+          "mode": 0,
+          "object": "100644 988a8544b2f2d770dc53ffe67f4a397d7172c7b2"
+        },
+        "Sources/ShortcutProbe.swift": {
+          "sha256": "cf586bdf81e38fefc01ac224d1853a00d53d3e39b0d749e2a6c37029d8aa48b6",
+          "mode": 0,
+          "object": "100644 1a070a84918cc414f512f3d4d9f5f571d96f67e8"
+        },
+        "Sources/TerminalBoundary.swift": {
+          "sha256": "dcd8bab2cda6591e3b3be7dd55dde87160a25bbb756be783c1788cf09e5bf049",
+          "mode": 0,
+          "object": "100644 9910bdb5c10cddb062a77934c051f4a646f55f3b"
+        },
+        "Sources/TerminalFind.swift": {
+          "sha256": "4a09766d1b594d0bd6d90aa7c94dd6d93026fbd3d006e036e55940083ed147d8",
+          "mode": 0,
+          "object": "100644 414ad743daea2cd6ef15d485e44b82fcd70c033a"
+        },
+        "Sources/TerminalProbe.swift": {
+          "sha256": "39840b7478c30850186e6e5327c07741107aad5133d8a1b35b52292fbd340b4c",
+          "mode": 0,
+          "object": "100644 ab953453bb22922b78ebbffa56432afc2423b8bb"
+        },
+        "Sources/TerminalSettings.swift": {
+          "sha256": "ae06d264f9a078d1b07fd5fb94b452096680672f733545bb7794e6f31511da90",
+          "mode": 0,
+          "object": "100644 b36c776da7bc313e241f923027275425d6dd08e9"
+        },
+        "Sources/Transport.swift": {
+          "sha256": "6098411f2ed9b85b95987f229085e47929121de6780d8224f456eacf468fd398",
+          "mode": 0,
+          "object": "100644 f9173b28648b2fab91b519da92fd88e420a71eed"
+        },
+        "Sources/WorkSessions.swift": {
+          "sha256": "5374022b457f1c5dda12aaef6e558fc6feff8ed2b0888e065ae5b683984fa625",
+          "mode": 0,
+          "object": "100644 c29c29aea27b8de076b86dbb88698eb4a3675ad1"
+        },
+        "Sources/Workshop.swift": {
+          "sha256": "3ec9666608597876c52389910c954bde76ff1492b992ada9fa534e82764407df",
+          "mode": 0,
+          "object": "100644 48726b7e44331ee388f94206dfb334ee45c9e540"
+        },
+        "Sources/WorkshopView.swift": {
+          "sha256": "4698fbd775605149b12b1936c3faff40bc67c00d423d57350fcfdadd2cc1a490",
+          "mode": 0,
+          "object": "100644 994e5bc9f2df4b984461c0714ec35431558f0633"
+        },
+        "Sources/WorkspaceNavigation.swift": {
+          "sha256": "7e8bf772d9a9ca2a99714091b8ff9edf4711e2c82b520de80b6cc2e502b446ef",
+          "mode": 0,
+          "object": "100644 fb6693f3e5e457fc15e0d671220837415d49aeef"
+        },
+        "Sources/WorkspaceProbe.swift": {
+          "sha256": "8ef6e4ecd504b44e88aa58a5ea6745e1191349bab5e6531520744dd7b08fd728",
+          "mode": 0,
+          "object": "100644 ed90cfc9a69b9bd58189a048ecc23ef7233a7938"
+        },
+        "Sources/main.swift": {
+          "sha256": "4ab5bc318d1bd5cb33cce3d8ea9484d322e6e4417b5ba0f9e0595d7d065a5a15",
+          "mode": 0,
+          "object": "100644 757252994435153cb8736c4d9c20d43e0b618e11"
+        },
+        "Tests/contract.rs": {
+          "sha256": "90c2355f142633d18f364ece1b877afb88c94f7d58f4f7aa51fe97b63351d9f0",
+          "mode": 0,
+          "object": "100644 f99f3dd9fffed9ef029651b5002bd58a6708d881"
+        },
+        "Tests/desktop.rs": {
+          "sha256": "126b4bc6f4df41a0fc86b22c41536d80100f5f6f53f358670ece644b43d71bba",
+          "mode": 0,
+          "object": "100644 110e04d7226ac032242217d2fef6192492de5052"
+        },
+        "Tests/git_plugin.rs": {
+          "sha256": "51500faea6bd1e7114229da75f71731aad547ebbc8c20716d5b55d51da1de1c6",
+          "mode": 0,
+          "object": "100644 0d497272d981a2bc55730a61751db975fe85b6bf"
+        },
+        "Tests/main.swift": {
+          "sha256": "007d0d66427454f3d26436b456a4e8d97d0901a004ab4ea78f8361c045ffc6af",
+          "mode": 0,
+          "object": "100644 7d9fe1228f1ecd196ffd7bb00fae83efe8664a4f"
+        },
+        "Tests/plugin_host.rs": {
+          "sha256": "507b9f7f0f7a465347e3bd859314321a510261eb6e13db546a75fa563169db16",
+          "mode": 0,
+          "object": "100644 1803a44908271fbd359b1fdd2e5dc5d508f44e1c"
+        },
+        "Tests/terminal.rs": {
+          "sha256": "a70e9506e4a205857f8b746119384f27c065fb1fd39a87207e383e927caa31ca",
+          "mode": 0,
+          "object": "100644 109f340e075a779837d42d0cf4980c6728d531b9"
+        },
+        "Tests/wayland-output.py": {
+          "sha256": "004df007ee3942121db590cba9584470c60414eaea958acd599eead58dfab71a",
+          "mode": 73,
+          "object": "100755 b58f1f9cb6345efec9d38db879001cc107a62c43"
+        },
+        "contract/plugin-manifest.schema.json": {
+          "sha256": "2ca089b628efa82674dcdbff6e152f350e2f3a9dd764238b4d1276d4b653d4b1",
+          "mode": 0,
+          "object": "100644 31afa625fa30d8258017b34ab93004a90d5236ad"
+        },
+        "contract/plugin-manifests.json": {
+          "sha256": "150bdf7ca141e7516b7dd9bcf8d2371678bee843964e22eaacc88458c5dbce3c",
+          "mode": 0,
+          "object": "100644 a7ec763f1b7cdbc70f9dc2773a62a8b0a5acceb6"
+        },
+        "contract/plugin-replies.json": {
+          "sha256": "89aa007963c5752d5a3a90a9692ce95eb7f72bd851fb382a9ff7f06694b36e30",
+          "mode": 0,
+          "object": "100644 e6a9d80493360b1349ef5cf8768fb46f0be40ccc"
+        },
+        "contract/plugin-reply.schema.json": {
+          "sha256": "fdd991f1129c0465197287cf6100709adfab0b417aba9d3c5708edabc340fdf3",
+          "mode": 0,
+          "object": "100644 3109b0d43dd72e0d8edb7e8194095f191b20d196"
+        },
+        "contract/plugin-request.schema.json": {
+          "sha256": "dfac294c1237d7aec43bed864552b5f978d72e6ded2ec9ecf97287d925f88352",
+          "mode": 0,
+          "object": "100644 8621acfb1cb4bed1b4533b1f5e12e563ab90e6c5"
+        },
+        "contract/socket.json": {
+          "sha256": "9d8f2289048decca6ec4cc2cd26aae506b5afa7f9c4a80ce7fd189b10b4fc955",
+          "mode": 0,
+          "object": "100644 e526c16472a0fa8b58e1a4ea160ebc6dafcc297e"
+        },
+        "packaging/debian/changelog": {
+          "sha256": "ff4451f3d3b2bb42a061cab11fb82ec7cdc57c37b6fbf758c6cacfb2af2541ec",
+          "mode": 0,
+          "object": "100644 37483353c62c4509ccb1d7bd490c156702b2dc1e"
+        },
+        "packaging/debian/control": {
+          "sha256": "1a318696603730780cacf00b383c5fb5429e9a642daab81dd1772f8a4b00a86e",
+          "mode": 0,
+          "object": "100644 e852cc04a78abe8c6a9cbc75d72f988a8b45f569"
+        },
+        "packaging/debian/copyright": {
+          "sha256": "f435bec1c09cadeca26867ea2ac17701130035d58ed08dd640d00b8dec5b5ca7",
+          "mode": 0,
+          "object": "100644 e150076357f128c9272459730991d3f2c8fc7c0b"
+        },
+        "packaging/debian/rules": {
+          "sha256": "c492f0db8bc352ff57b0b59406fd789da92f2a6ac5e4d0ec2dfdc277fbafaad1",
+          "mode": 73,
+          "object": "100755 1117817c2001dafe7df14a4b6d030ad5eb3640d0"
+        },
+        "packaging/homebrew/kajo.rb": {
+          "sha256": "f1a0fd14bacf309dd58dbe0421c12e385a99f36530230701fa35f5a0d85fb3af",
+          "mode": 0,
+          "object": "100644 f3553fa53167d1124b3dcced9e4c2d1019d76d9b"
+        },
+        "packaging/rpm/kajo.spec": {
+          "sha256": "b6b928512dffb806a7e7ac0c81449e82ae087d33c88b68d275d6e69da0f1a9c6",
+          "mode": 0,
+          "object": "100644 005c9a1a94a3bb20e9e122efb63e076809b08c08"
+        },
+        "plugins/git.json": {
+          "sha256": "0f34a76bb9feb07eab83126ae7b094d76e6b7a7d6e589b5d9b02b2556fb7cdab",
+          "mode": 0,
+          "object": "100644 de8561018f3423c93307bf79ec6605b7b49e426d"
+        },
+        "plugins/workflow.json": {
+          "sha256": "61e07285890d3b51594b30a94f16646131ba7430c54f666428fe737f13fb8b4b",
+          "mode": 0,
+          "object": "100644 d152ca6dd4a17bad2c61afa6fcf203beadc86fa7"
+        },
+        "rust-toolchain.toml": {
+          "sha256": "3003a09987459e5921dcddde94f8ea929b2d5e66efbbc30160e9d78de7ff010a",
+          "mode": 0,
+          "object": "100644 725551148a2f17f16fd661a8b57e437e036442a5"
+        },
+        "rust/actions.rs": {
+          "sha256": "739fb8d878d0f52a1323bcdf198b8c7d7c735f37a0b1015abc26352ec17265e7",
+          "mode": 0,
+          "object": "100644 aace19fa9a606b7fbf28135d362c549cf63e690e"
+        },
+        "rust/agents.rs": {
+          "sha256": "2b89df95493ae75c1a0a5efcdd3ab74f79303ec1f9f1939c7f272b50a0b7d4b9",
+          "mode": 0,
+          "object": "100644 e86f8c6576a26a0ce040194d8c9b9c8e0575e7d2"
+        },
+        "rust/attention.rs": {
+          "sha256": "e61fc15c590bb10be297a1a99ef0c5e963675ff8b3b0f3322268dceaa4c97e30",
+          "mode": 0,
+          "object": "100644 3d0c228ef334b2b958d298c5be38ab3dff5751c9"
+        },
+        "rust/bridge.rs": {
+          "sha256": "7a1f3b445a431f7e6e9f210f61cd8ad883c4298b70a2f3d28ed05b7136b2ca27",
+          "mode": 0,
+          "object": "100644 5b5fb946bcde62d7a53f1d4246b692e5cfed1b8e"
+        },
+        "rust/chrome.rs": {
+          "sha256": "3b8cf38a7bc9fe6e0e7fe31622420a0890a494889c81320e9102a3cd94ee6745",
+          "mode": 0,
+          "object": "100644 ad6a73fc1f2b32385d79c5c24a3e1edf9b1471c8"
+        },
+        "rust/cli.rs": {
+          "sha256": "32ce8ea0b7344ceb6eb2d12b571a68a76ba67aec9594d08511cd479863fd502e",
+          "mode": 0,
+          "object": "100644 c502126c33d47501f4dc5be242793f9946d910b5"
+        },
+        "rust/commands.rs": {
+          "sha256": "edf4767b93f8416bc26a72777539249f5d377aabf8adf21acebdb6bd63434cef",
+          "mode": 0,
+          "object": "100644 fec6d8112b2a422f5c4370b9c81340b11121a336"
+        },
+        "rust/context.rs": {
+          "sha256": "7e881b0c0a7bcda1ef8f6ea7b86ec3f31624717c7aa0db3cd25fdc6c46fccef0",
+          "mode": 0,
+          "object": "100644 3445a526431d7568ae3598a80b6c5327eee23d69"
+        },
+        "rust/core.rs": {
+          "sha256": "b72dfe6744a1942363e603f9d78db850470da49fea265feb9488d8427bd90980",
+          "mode": 0,
+          "object": "100644 dbcd1387e3d59db616dcb4909ecc6e34f6d1cf58"
+        },
+        "rust/deck.rs": {
+          "sha256": "b135b02a8218402b81a5109e8497d82402c7d2cb47326704205d609a94e7a43f",
+          "mode": 0,
+          "object": "100644 1770187d68af23a25d179a64b55a7334e86479a3"
+        },
+        "rust/desktop.rs": {
+          "sha256": "a7f815f5f5711d3b5707911a35c7d8aa373413b7bb19b5e3f3f7838db4f00e42",
+          "mode": 0,
+          "object": "100644 8b186cce9e511dedb4cdce74e6ea309b19ec2465"
+        },
+        "rust/events.rs": {
+          "sha256": "a14808910fc159423d5995dc5228b2ee465b454cb78d9082eb983282aa056b27",
+          "mode": 0,
+          "object": "100644 2be3c430ca6cf40aff74bb3fa0ade8047e13cecb"
+        },
+        "rust/git_plugin_main.rs": {
+          "sha256": "ae0baaf9960e4291da4e60465110b2e24ecdc8118f5bcfab065336fe4b6b030a",
+          "mode": 0,
+          "object": "100644 e6d3acbe208d2b966875d38390dca45e23e12b6a"
+        },
+        "rust/git_workbench.rs": {
+          "sha256": "da36b6d1d12ec9cd1cceceeb23e2f16f0e27bc00949cb2bba7d30004d25a6d2a",
+          "mode": 0,
+          "object": "100644 234cda48e5f8211d778191248c4e0f7c24d35682"
+        },
+        "rust/hints.rs": {
+          "sha256": "8413f12357783848014ff0bbadd3a0050489ede3f20efe8b0dbc8d072360ff13",
+          "mode": 0,
+          "object": "100644 13c94981cad57d93dcf64f4939fc70d05ba4a047"
+        },
+        "rust/lib.rs": {
+          "sha256": "5844d7c823994d3aea6a4d598778826f99f9ff00bf3bc21041066b94c91d68d1",
+          "mode": 0,
+          "object": "100644 15fc71f1256305be2bc8cba8b0e08387caeb92e2"
+        },
+        "rust/navigation.rs": {
+          "sha256": "7b491f5e5acbb4083930f79fa88c846f5e982428619a1b70c77779f70bfe15e1",
+          "mode": 0,
+          "object": "100644 40d77741bff924f6033ad86bb312f77eee2b1e61"
+        },
+        "rust/palette.rs": {
+          "sha256": "20f6f45c83b0b15d80b375a0ae2b6eec614b7bd1cc7cc4795ce03a60383d6454",
+          "mode": 0,
+          "object": "100644 7761a3d11f2f3e55d387d401b866579b08f2458b"
+        },
+        "rust/paths.rs": {
+          "sha256": "0da50417be6f462d1e91f7f95c10f2389d2bda647537739d6816bec4457b0e4f",
+          "mode": 0,
+          "object": "100644 9e52cf504bb1da8f613a0953671bbbcb85973ed0"
+        },
+        "rust/plugin.rs": {
+          "sha256": "6406126c11f51d89172f4acc8eef0aa418b4978b44da840ec2ce1b8f24afbd2b",
+          "mode": 0,
+          "object": "100644 69ef67b24ab72693958bfd66cb48cd908f006984"
+        },
+        "rust/plugin_host.rs": {
+          "sha256": "afbe3d3f0d7250d945185e9a382210af429988d88e2c6f3c4f485e4135b98486",
+          "mode": 0,
+          "object": "100644 51211ccf89308ecdd192846f737c656e5a5571d9"
+        },
+        "rust/plugin_setup.rs": {
+          "sha256": "c2fb56531a305cc61ebe621c3ce3075d740d0820be0c69f69fc1db8a421b9f42",
+          "mode": 0,
+          "object": "100644 a392d8604c4e8fda48404a1b7678e9eafdb3573f"
+        },
+        "rust/plugin_ui.rs": {
+          "sha256": "e45d09c272ec455ebb2516c23c57a84ace27f0865b94998c1ea1ee6c4f96d250",
+          "mode": 0,
+          "object": "100644 aae69ef01f82fb4db7c5e11bcca27975f3cfa611"
+        },
+        "rust/preferences.rs": {
+          "sha256": "cf59ef1a4c5c297bf6145c5ec47abd65642774b46f6dfd96d783db3c239b8e2a",
+          "mode": 0,
+          "object": "100644 ff6a81866d6c28dd8569fae48b1db2c4cb35f1df"
+        },
+        "rust/process.rs": {
+          "sha256": "60a3d0bfa502a422d50b3e886195dcda7c81f82d5884fb8458b7c210b6fabb1b",
+          "mode": 0,
+          "object": "100644 56b144d09eb8012dbb5def1f64c230e15a4e1ed8"
+        },
+        "rust/repositories.rs": {
+          "sha256": "3e14236c33b53fc2cc9a30071e6d7530c737db2dd784a1938f7e8d8a653621a3",
+          "mode": 0,
+          "object": "100644 a9b4ddba16d8a4220eed2d9cae2bf50eaad62ae9"
+        },
+        "rust/return_pane.rs": {
+          "sha256": "5d768fd42d31a907416d36ddf536732e576dc718728842c8d0354f410c04ab8a",
+          "mode": 0,
+          "object": "100644 87c3342b2faec20cc79c9bdeae0fe428252496e2"
+        },
+        "rust/terminal.rs": {
+          "sha256": "b68168da268c386c518aa9ff6ad1ccfb8aff8ed54ed440751c907ef4da7458ee",
+          "mode": 0,
+          "object": "100644 d462a33e2e69cd98f1657215ca7ff884374d33db"
+        },
+        "rust/terminal_find.rs": {
+          "sha256": "613597f681667cab9d390469bce338026ef67bfa24b581510e6fe27256e9cdb5",
+          "mode": 0,
+          "object": "100644 733aa487f3031a565a636a872eb050ea71ce2bce"
+        },
+        "rust/terminal_settings.rs": {
+          "sha256": "c32acae48d2bfdb470c8663902b3dc6ec93690c05686a453f1c9e244dbea0141",
+          "mode": 0,
+          "object": "100644 5b23022e7904232364a0246c5a21a037a91c51d1"
+        },
+        "rust/tests.rs": {
+          "sha256": "b3708623beb442dec401e8042fd5ee9f84b5fb7001ea412673cda9d402d9d5b1",
+          "mode": 0,
+          "object": "100644 ef4362c1dcfffad07e40bf6089250992f73aeb43"
+        },
+        "rust/theme.rs": {
+          "sha256": "2b9c05b1acfdd6ce964d9402739e298aaac7de0cf333a5cb122cda6e32b0178a",
+          "mode": 0,
+          "object": "100644 a005c2a6dfe85c43089e2ae856e9704ea4d120a1"
+        },
+        "rust/transport.rs": {
+          "sha256": "fd5c237ae1e7561235bafd7b45e2539a309e78a2a6e30561cfe67f88d0af196a",
+          "mode": 0,
+          "object": "100644 07c60e9b11cecbe0f009ec42fbc615995c1ac4bf"
+        },
+        "rust/ui.rs": {
+          "sha256": "845e876431414a8c56516c5509b52e67974e9a9b1ad7a365cc09d684fb1c2a60",
+          "mode": 0,
+          "object": "100644 fa3c6bc8ff172be415c119fb99893ec11863168b"
+        },
+        "rust/workbench.rs": {
+          "sha256": "f636f0a37bee6d534355d31216329bc36d87626d06cb5a4eba99e31d333a1f6d",
+          "mode": 0,
+          "object": "100644 81483addcaf30c8df439bcace00b72cda28d3150"
+        },
+        "rust/workflow.rs": {
+          "sha256": "87139f74a4d27ea4f740f03290170c60d448f7179f3d9b9f6b1ac009d6aeefe6",
+          "mode": 0,
+          "object": "100644 916a3b3c8d508dff84c7b39b8620bc68746f739c"
+        },
+        "rust/workflow_plugin_main.rs": {
+          "sha256": "7ff9ad06a2f2455e5b873eea95b2f7e0dcde747b1e379265f388f45b4d8df0c8",
+          "mode": 0,
+          "object": "100644 e890e7122e842307cdd62da1700f3df7353931d6"
+        },
+        "rust/workshop.rs": {
+          "sha256": "4ef9b0961b44f496739398b2b1a8658d755c3b137693caaaeda1e05263450891",
+          "mode": 0,
+          "object": "100644 44948b2938897abba7156ede2099db0119196b44"
+        },
+        "rust/workshop_panel.rs": {
+          "sha256": "faa1405d75c7e8156ab7be6dcb9b6992b458b9baa81ef343c3cac4458d4e3e3f",
+          "mode": 0,
+          "object": "100644 2434d99d8dee66e9f96d47664da70fc080e905e0"
+        },
+        "rust/workspace_navigation.rs": {
+          "sha256": "20fd7cee9af562af4d6007c2ee41aa980d9ad51770dac004cdf72c6d655c0c6b",
+          "mode": 0,
+          "object": "100644 532037e1d23bd847b843c8edc97c0f8418cedd08"
+        },
+        "rust/workspace_state.rs": {
+          "sha256": "b84724df9ce145c56bc461c74613ad62bae41ac2a202a6ea86c9b6f9c3a036fd",
+          "mode": 0,
+          "object": "100644 911b917a1902fbb3c5ec6789bb2bb25e1201ee66"
+        }
+      }
+    },
+    {
+      "name": "swift-typecheck",
+      "command": "make typecheck-swift",
+      "runtime_fingerprint": "shell:/bin/sh:sha256:f338dc2ba97328cb8aa29c57a348abf3267de71ef42ee1adf293b179542f2962:env:sha256:871febeb0e7355a9613ec1a6ecc10b54a68ec1776772b3d410da6c2c4c0bfeb7:rust:sha256:58aa8638ed38a55591b25e4925a8784914e8a0070f69ec1b555a02ddbfaad19e",
+      "exit_code": 0,
+      "started_at_ms": 1796252032423,
+      "duration_ms": 38612,
+      "stdout": "xcrun swift build --scratch-path \"/Users/yair/projects/_worktrees/kajo-deb-name/.build/swiftpm\" --disable-automatic-resolution --jobs 4 --target SwiftTerm\nBuilding for debugging...\n[Planning deferred tasks]\n[25 / 39]\n[26 / 40] SwiftTermBuildInfoGenerator-product\n[37 / 96]\n[42 / 96]\n[46 / 96]\n[51 / 96]\n[55 / 96]\n[58 / 96]\n[60 / 96]\n[61 / 96]\n[68 / 96]\n[69 / 96]\n[73 / 96]\n[74 / 96]\n[76 / 96]\n[78 / 96]\n[83 / 96] SwiftTermBuildInfoGenerator-product\n[85 / 96] SwiftTermBuildInfoGenerator-product\n[88 / 96] SwiftTerm\n[89 / 97] SwiftTerm\n[96 / 174]\n[104 / 174]\n[111 / 174]\n[117 / 174]\n[122 / 174]\n[125 / 174]\n[129 / 174]\n[133 / 174]\n[134 / 174]\n[136 / 174]\n[139 / 174]\n[144 / 174]\n[145 / 174]\n[149 / 174]\n[150 / 174]\n[151 / 174]\n[153 / 174]\n[158 / 174] SwiftTerm\n[160 / 174] SwiftTerm\n[162 / 174] SwiftTerm\n[168 / 174] SwiftTerm\n[170 / 174] SwiftTerm\n[171 / 174] SwiftTerm\n[172 / 174] SwiftTerm\n[172 / 174]\n[172 / 174] SwiftTerm\n[174 / 174] SwiftTerm\nBuild complete! (30.17 sec)\nxcrun swiftc -target arm64-apple-macosx14.0 -swift-version 5 -warnings-as-errors -typecheck -I include \\\n\t\t-I \"$(xcrun swift build --scratch-path \"/Users/yair/projects/_worktrees/kajo-deb-name/.build/swiftpm\" --disable-automatic-resolution --show-bin-path)\" \\\n\t\tSources/Chrome.swift Sources/CommandPalette.swift Sources/Commands.swift Sources/DeckProbe.swift Sources/GitReviewProbe.swift Sources/Instrument.swift Sources/InstrumentStyle.swift Sources/KajoApp.swift Sources/KajoView.swift Sources/MacTerminals.swift Sources/MainMenu.swift Sources/PluginPane.swift Sources/PluginSetup.swift Sources/Probe.swift Sources/RepositoryProbe.swift Sources/ReturnPane.swift Sources/ShortcutProbe.swift Sources/TerminalBoundary.swift Sources/TerminalFind.swift Sources/TerminalProbe.swift Sources/TerminalSettings.swift Sources/Transport.swift Sources/WorkSessions.swift Sources/Workshop.swift Sources/WorkshopView.swift Sources/WorkspaceNavigation.swift Sources/WorkspaceProbe.swift Sources/main.swift\n",
+      "stdout_truncated": false,
+      "stdout_bytes_dropped": 0,
+      "stderr": "Fetching https://github.com/migueldeicaza/SwiftTerm.git from cache\nFetching https://github.com/apple/swift-argument-parser from cache\nFetched https://github.com/migueldeicaza/SwiftTerm.git from cache (0.02s)\nFetched https://github.com/apple/swift-argument-parser from cache (0.02s)\nCreating working copy for https://github.com/migueldeicaza/SwiftTerm.git\nCreating working copy for https://github.com/apple/swift-argument-parser\nWorking copy of https://github.com/apple/swift-argument-parser resolved at 1.8.2\nWorking copy of https://github.com/migueldeicaza/SwiftTerm.git resolved at b30669619244453a66b14a6b10ec859e3016d6fd\n/Users/yair/projects/_worktrees/kajo-deb-name/.build/swiftpm/checkouts/SwiftTerm/Package.swift: SwiftTermBuildInfoGenerator-product: ld: warning: search path '/Library/Developer/CommandLineTools/Developer/usr/lib' not found\n/Users/yair/projects/_worktrees/kajo-deb-name/.build/swiftpm/checkouts/SwiftTerm/Package.swift: SwiftTermBuildInfoGenerator-product: ld: warning: search path '/Library/Developer/CommandLineTools/Developer/Library/Frameworks' not found\n",
+      "stderr_truncated": false,
+      "stderr_bytes_dropped": 0,
+      "stdout_digest": "d38529f4f29dc2c177bcfeef19f20d92e717ae5746e5d538c11e571e6a503d88",
+      "stderr_digest": "b7014b0e00853f49b7841eff3ee0988adc93287ce28975379e8c437c96349844",
+      "output_digests": {},
+      "outcome": "passed",
+      "importable": true,
+      "class": null,
+      "retryable": false,
+      "source": "task",
+      "error": null,
+      "provenance": null,
+      "inputs": {
+        "Makefile": {
+          "sha256": "dc99fab68516a3dc00c1970f43c3eff79e9a44ed69b5e4f0c26972402afb930f",
+          "mode": 0,
+          "object": "100644 9a25c2d1758b25d537b89a05a804b55539508f48"
+        },
+        "Package.resolved": {
+          "sha256": "330afba0f66b4ce0f49351df812cbb23274b82f86f5700c8d01904eed7d68a15",
+          "mode": 0,
+          "object": "100644 7235ec1ed54c3125018b0f2db165b848d9924c9f"
+        },
+        "Package.swift": {
+          "sha256": "c12f1bc310cb470b284f3b782ace61571a2a9197f4cccd167c0e37b2200af72e",
+          "mode": 0,
+          "object": "100644 9785b0c8f59d693828202204d0870f961d359e0f"
+        },
+        "Sources/Chrome.swift": {
+          "sha256": "9a8360bf1d28802030e048c8ee2ee622b592a9d10f66bd93fa6e9b10aa0d891d",
+          "mode": 0,
+          "object": "100644 6b4f4adf8917a40a85c753b704ab853da2831b91"
+        },
+        "Sources/CommandPalette.swift": {
+          "sha256": "97a2e9965caf29438f8028ff47f560f0a0947dd2b795af672e4dd26ee4ee3157",
+          "mode": 0,
+          "object": "100644 edcf42e4ffeb13b8bf066c15fa53fc3ec4d8fede"
+        },
+        "Sources/Commands.swift": {
+          "sha256": "0b52b854464cf5563c441c2ec777151ee51e8cfd5e2c40d00ab8925daa72bf3b",
+          "mode": 0,
+          "object": "100644 f8d44c75385e16c7d6e170ab37148e7a0f329315"
+        },
+        "Sources/DeckProbe.swift": {
+          "sha256": "e8525dc9271c1ff939a33a97809b655b1752470ce7f140ffccd5938965fa23d6",
+          "mode": 0,
+          "object": "100644 ccce0bf67e62c20f9f9a7680a49c35d917b922eb"
+        },
+        "Sources/GitReviewProbe.swift": {
+          "sha256": "cbb220c6ef30478d32213b2f4796db9d46f3707c43669c3f66569cb2eade5960",
+          "mode": 0,
+          "object": "100644 c42fb655740fb5efd5a0acdda33f3609ea63a669"
+        },
+        "Sources/Instrument.swift": {
+          "sha256": "24ce5d7f9c2e7b2611424d2200a604920df317d8a1977bc2d7f1ae475225a771",
+          "mode": 0,
+          "object": "100644 c4fa6e62f3fdf963ec2e12842f7378248ef2aa7b"
+        },
+        "Sources/InstrumentStyle.swift": {
+          "sha256": "40ea2ca07c0f02a744bb108ab2d923099986fe618484daf9117019a519e2f555",
+          "mode": 0,
+          "object": "100644 51b66478cbc5ac005eea55d933935099d6e31e62"
+        },
+        "Sources/KajoApp.swift": {
+          "sha256": "d32e995b27325a6f07f08be4dcf59a2cadccddc2d2ad25c9242dc556a9f7a009",
+          "mode": 0,
+          "object": "100644 e5bbd2f11fae58af18e26125d6812e4a0404b8f3"
+        },
+        "Sources/KajoView.swift": {
+          "sha256": "931b7a0e15037ae766aec991e5dfcb118b35ca0a964037c32f9b08e40e93eb72",
+          "mode": 0,
+          "object": "100644 1c87bcb3c459e99e30931b6e150b376757fd9b5c"
+        },
+        "Sources/MacTerminals.swift": {
+          "sha256": "767c8d4c83f95fd8c0ac95ca8694804b00a9355ef248157a8e275ff2607445a2",
+          "mode": 0,
+          "object": "100644 de2a0af75cbbd7464ad0c33cf3894f618d300715"
+        },
+        "Sources/MainMenu.swift": {
+          "sha256": "6c1e20eed64090bf2f166dee3b593c4f8a29740382afefed862193c9537444e9",
+          "mode": 0,
+          "object": "100644 9bb97a80a14ce7871600044eaa751bc71bdf1692"
+        },
+        "Sources/PluginPane.swift": {
+          "sha256": "b0be62501839b51b304feb6f18b95c16568ccc41dc869f0aa68dfb9c742d2c7d",
+          "mode": 0,
+          "object": "100644 c22557709dd0b166149746a38abf43acea5c4b05"
+        },
+        "Sources/PluginSetup.swift": {
+          "sha256": "4e987ba6f1b5044b5b4b0366050c78169ee6de1828ea9eb20080280928d2231a",
+          "mode": 0,
+          "object": "100644 5f5b1ba3ed34e655e4d7f9ec717ae2e76862fd19"
+        },
+        "Sources/Probe.swift": {
+          "sha256": "184fe405eb78cf327395aa1e6f26fb8e97b80d7f4e3e1e8af8e74a52a9165ce2",
+          "mode": 0,
+          "object": "100644 77c4c06a082b9402fdfed2f4f284781ca65c92bb"
+        },
+        "Sources/RepositoryProbe.swift": {
+          "sha256": "c41556cba817b1f523fca0373ceb422984c703b180484589b19259c3df5d6a06",
+          "mode": 0,
+          "object": "100644 860a047a04f6a57fe23ac053f09ceafee145ba88"
+        },
+        "Sources/ReturnPane.swift": {
+          "sha256": "b4c9d57b04bbe6aab7e1c03e445457a8ecc51aa1ba944dfa69d08bd216e65aea",
+          "mode": 0,
+          "object": "100644 988a8544b2f2d770dc53ffe67f4a397d7172c7b2"
+        },
+        "Sources/ShortcutProbe.swift": {
+          "sha256": "cf586bdf81e38fefc01ac224d1853a00d53d3e39b0d749e2a6c37029d8aa48b6",
+          "mode": 0,
+          "object": "100644 1a070a84918cc414f512f3d4d9f5f571d96f67e8"
+        },
+        "Sources/TerminalBoundary.swift": {
+          "sha256": "dcd8bab2cda6591e3b3be7dd55dde87160a25bbb756be783c1788cf09e5bf049",
+          "mode": 0,
+          "object": "100644 9910bdb5c10cddb062a77934c051f4a646f55f3b"
+        },
+        "Sources/TerminalFind.swift": {
+          "sha256": "4a09766d1b594d0bd6d90aa7c94dd6d93026fbd3d006e036e55940083ed147d8",
+          "mode": 0,
+          "object": "100644 414ad743daea2cd6ef15d485e44b82fcd70c033a"
+        },
+        "Sources/TerminalProbe.swift": {
+          "sha256": "39840b7478c30850186e6e5327c07741107aad5133d8a1b35b52292fbd340b4c",
+          "mode": 0,
+          "object": "100644 ab953453bb22922b78ebbffa56432afc2423b8bb"
+        },
+        "Sources/TerminalSettings.swift": {
+          "sha256": "ae06d264f9a078d1b07fd5fb94b452096680672f733545bb7794e6f31511da90",
+          "mode": 0,
+          "object": "100644 b36c776da7bc313e241f923027275425d6dd08e9"
+        },
+        "Sources/Transport.swift": {
+          "sha256": "6098411f2ed9b85b95987f229085e47929121de6780d8224f456eacf468fd398",
+          "mode": 0,
+          "object": "100644 f9173b28648b2fab91b519da92fd88e420a71eed"
+        },
+        "Sources/WorkSessions.swift": {
+          "sha256": "5374022b457f1c5dda12aaef6e558fc6feff8ed2b0888e065ae5b683984fa625",
+          "mode": 0,
+          "object": "100644 c29c29aea27b8de076b86dbb88698eb4a3675ad1"
+        },
+        "Sources/Workshop.swift": {
+          "sha256": "3ec9666608597876c52389910c954bde76ff1492b992ada9fa534e82764407df",
+          "mode": 0,
+          "object": "100644 48726b7e44331ee388f94206dfb334ee45c9e540"
+        },
+        "Sources/WorkshopView.swift": {
+          "sha256": "4698fbd775605149b12b1936c3faff40bc67c00d423d57350fcfdadd2cc1a490",
+          "mode": 0,
+          "object": "100644 994e5bc9f2df4b984461c0714ec35431558f0633"
+        },
+        "Sources/WorkspaceNavigation.swift": {
+          "sha256": "7e8bf772d9a9ca2a99714091b8ff9edf4711e2c82b520de80b6cc2e502b446ef",
+          "mode": 0,
+          "object": "100644 fb6693f3e5e457fc15e0d671220837415d49aeef"
+        },
+        "Sources/WorkspaceProbe.swift": {
+          "sha256": "8ef6e4ecd504b44e88aa58a5ea6745e1191349bab5e6531520744dd7b08fd728",
+          "mode": 0,
+          "object": "100644 ed90cfc9a69b9bd58189a048ecc23ef7233a7938"
+        },
+        "Sources/main.swift": {
+          "sha256": "4ab5bc318d1bd5cb33cce3d8ea9484d322e6e4417b5ba0f9e0595d7d065a5a15",
+          "mode": 0,
+          "object": "100644 757252994435153cb8736c4d9c20d43e0b618e11"
+        },
+        "include/kajo.h": {
+          "sha256": "e13f36377665363742666ee103542597b0503e0f4d613d543652d4190e28c29c",
+          "mode": 0,
+          "object": "100644 782182b24f69c1e4f7ab47cf85d40a5422d5c18a"
+        },
+        "include/module.modulemap": {
+          "sha256": "13977d0e127ea1b575ae792880f17e093728ecfaf541eb854c2ca858840f444b",
+          "mode": 0,
+          "object": "100644 61e409a4b9033880d09780c5043cee7a483fae86"
+        }
+      }
+    },
+    {
+      "name": "swift-harness",
+      "command": "make .build/kajo-tests && .build/kajo-tests",
+      "runtime_fingerprint": "shell:/bin/sh:sha256:f338dc2ba97328cb8aa29c57a348abf3267de71ef42ee1adf293b179542f2962:env:sha256:871febeb0e7355a9613ec1a6ecc10b54a68ec1776772b3d410da6c2c4c0bfeb7:rust:sha256:58aa8638ed38a55591b25e4925a8784914e8a0070f69ec1b555a02ddbfaad19e",
+      "exit_code": 0,
+      "started_at_ms": 1796252071069,
+      "duration_ms": 14722,
+      "stdout": "cargo build --locked --release --lib\nmkdir -p .build\ncargo build --locked --release --bin kajo-git\ninstall -m 755 \"/Users/yair/projects/kajo/.git/sykli/worktrees/d8fc42a8d3071f39/cache/cargo-target/release/kajo-git\" .build/kajo-git\nmkdir -p .build\nxcrun swiftc -target arm64-apple-macosx14.0 -warnings-as-errors -I include Sources/Instrument.swift Sources/Transport.swift Tests/main.swift \"/Users/yair/projects/kajo/.git/sykli/worktrees/d8fc42a8d3071f39/cache/cargo-target/release/libkajo.a\" -o .build/kajo-tests\nPASS explicit, owner-only data directory\nPASS workspace round-trip and corruption\nPASS real Git commit, context, and file inspection\nPASS Swift-to-Rust plugin bridge, real Git history and diff, and shortcut persistence\nPASS Swift bridge: explicit checkpoint, retained JSON evidence, notes, and terminal preferences\nPASS Swift bridge: named workspace and split layout, recent ordering, and separate Return history\nPASS Swift import registers only the manifest reviewed; an edited file is refused\nPASS Removed or replaced plugin registrations cannot run from a stale action\nPASS every remaining Swift bridge call decodes under the core's strict request keys\nPASS deck model: opening, splitting, naming, attention, focus, layouts and closing come from the core\nPASS JSON tree and validation\nPASS display paths shorten only the home folder\nPASS real Swift-to-Rust socket publication, framing, rejection, and instance exclusion\nPASS the listener paused through descriptor exhaustion and kept serving\nPASS a slow publication does not hold up the Swift publication handler\n",
+      "stdout_truncated": false,
+      "stdout_bytes_dropped": 0,
+      "stderr": "    Blocking waiting for file lock on package cache\n    Blocking waiting for file lock on package cache\n    Blocking waiting for file lock on package cache\n    Blocking waiting for file lock on package cache\n   Compiling proc-macro2 v1.0.107\n   Compiling unicode-ident v1.0.27\n   Compiling quote v1.0.47\n   Compiling serde_core v1.0.229\n   Compiling zmij v1.0.23\n   Compiling serde v1.0.229\n   Compiling serde_json v1.0.154\n   Compiling libc v0.2.191\n   Compiling memchr v2.8.3\n   Compiling itoa v1.0.19\n   Compiling syn v3.0.10\n   Compiling serde_derive v1.0.229\n   Compiling kajo v0.1.0 (/Users/yair/projects/_worktrees/kajo-deb-name)\n    Finished `release` profile [optimized] target(s) in 10.26s\n   Compiling kajo v0.1.0 (/Users/yair/projects/_worktrees/kajo-deb-name)\n    Finished `release` profile [optimized] target(s) in 0.40s\n",
+      "stderr_truncated": false,
+      "stderr_bytes_dropped": 0,
+      "stdout_digest": "f96e14aba79190d5c1d45195a38c88996830aa7f60e0abeb2e354e16005a013a",
+      "stderr_digest": "9ba1405853d367ebee53b01fe0e97122ddaeb752279fe614d4afd81ec15136c8",
+      "output_digests": {},
+      "outcome": "passed",
+      "importable": true,
+      "class": null,
+      "retryable": false,
+      "source": "task",
+      "error": null,
+      "provenance": null,
+      "inputs": {
+        "Cargo.lock": {
+          "sha256": "900b41e5c4988954396a475deb274ff8d2a4ad6d8f4d6fe1c9bcccc7cce8e881",
+          "mode": 0,
+          "object": "100644 755d3d17c6ecfdbcd012ff827c16ee286f1ad9db"
+        },
+        "Cargo.toml": {
+          "sha256": "78ea284918819d488bd7d9f5858e27a7aedf44c527a0e2dcffcfc0778b94b018",
+          "mode": 0,
+          "object": "100644 598d67dfb211f5f8cfe60acec090e17e04d0c20e"
+        },
+        "Makefile": {
+          "sha256": "dc99fab68516a3dc00c1970f43c3eff79e9a44ed69b5e4f0c26972402afb930f",
+          "mode": 0,
+          "object": "100644 9a25c2d1758b25d537b89a05a804b55539508f48"
+        },
+        "Sources/Chrome.swift": {
+          "sha256": "9a8360bf1d28802030e048c8ee2ee622b592a9d10f66bd93fa6e9b10aa0d891d",
+          "mode": 0,
+          "object": "100644 6b4f4adf8917a40a85c753b704ab853da2831b91"
+        },
+        "Sources/CommandPalette.swift": {
+          "sha256": "97a2e9965caf29438f8028ff47f560f0a0947dd2b795af672e4dd26ee4ee3157",
+          "mode": 0,
+          "object": "100644 edcf42e4ffeb13b8bf066c15fa53fc3ec4d8fede"
+        },
+        "Sources/Commands.swift": {
+          "sha256": "0b52b854464cf5563c441c2ec777151ee51e8cfd5e2c40d00ab8925daa72bf3b",
+          "mode": 0,
+          "object": "100644 f8d44c75385e16c7d6e170ab37148e7a0f329315"
+        },
+        "Sources/DeckProbe.swift": {
+          "sha256": "e8525dc9271c1ff939a33a97809b655b1752470ce7f140ffccd5938965fa23d6",
+          "mode": 0,
+          "object": "100644 ccce0bf67e62c20f9f9a7680a49c35d917b922eb"
+        },
+        "Sources/GitReviewProbe.swift": {
+          "sha256": "cbb220c6ef30478d32213b2f4796db9d46f3707c43669c3f66569cb2eade5960",
+          "mode": 0,
+          "object": "100644 c42fb655740fb5efd5a0acdda33f3609ea63a669"
+        },
+        "Sources/Instrument.swift": {
+          "sha256": "24ce5d7f9c2e7b2611424d2200a604920df317d8a1977bc2d7f1ae475225a771",
+          "mode": 0,
+          "object": "100644 c4fa6e62f3fdf963ec2e12842f7378248ef2aa7b"
+        },
+        "Sources/InstrumentStyle.swift": {
+          "sha256": "40ea2ca07c0f02a744bb108ab2d923099986fe618484daf9117019a519e2f555",
+          "mode": 0,
+          "object": "100644 51b66478cbc5ac005eea55d933935099d6e31e62"
+        },
+        "Sources/KajoApp.swift": {
+          "sha256": "d32e995b27325a6f07f08be4dcf59a2cadccddc2d2ad25c9242dc556a9f7a009",
+          "mode": 0,
+          "object": "100644 e5bbd2f11fae58af18e26125d6812e4a0404b8f3"
+        },
+        "Sources/KajoView.swift": {
+          "sha256": "931b7a0e15037ae766aec991e5dfcb118b35ca0a964037c32f9b08e40e93eb72",
+          "mode": 0,
+          "object": "100644 1c87bcb3c459e99e30931b6e150b376757fd9b5c"
+        },
+        "Sources/MacTerminals.swift": {
+          "sha256": "767c8d4c83f95fd8c0ac95ca8694804b00a9355ef248157a8e275ff2607445a2",
+          "mode": 0,
+          "object": "100644 de2a0af75cbbd7464ad0c33cf3894f618d300715"
+        },
+        "Sources/MainMenu.swift": {
+          "sha256": "6c1e20eed64090bf2f166dee3b593c4f8a29740382afefed862193c9537444e9",
+          "mode": 0,
+          "object": "100644 9bb97a80a14ce7871600044eaa751bc71bdf1692"
+        },
+        "Sources/PluginPane.swift": {
+          "sha256": "b0be62501839b51b304feb6f18b95c16568ccc41dc869f0aa68dfb9c742d2c7d",
+          "mode": 0,
+          "object": "100644 c22557709dd0b166149746a38abf43acea5c4b05"
+        },
+        "Sources/PluginSetup.swift": {
+          "sha256": "4e987ba6f1b5044b5b4b0366050c78169ee6de1828ea9eb20080280928d2231a",
+          "mode": 0,
+          "object": "100644 5f5b1ba3ed34e655e4d7f9ec717ae2e76862fd19"
+        },
+        "Sources/Probe.swift": {
+          "sha256": "184fe405eb78cf327395aa1e6f26fb8e97b80d7f4e3e1e8af8e74a52a9165ce2",
+          "mode": 0,
+          "object": "100644 77c4c06a082b9402fdfed2f4f284781ca65c92bb"
+        },
+        "Sources/RepositoryProbe.swift": {
+          "sha256": "c41556cba817b1f523fca0373ceb422984c703b180484589b19259c3df5d6a06",
+          "mode": 0,
+          "object": "100644 860a047a04f6a57fe23ac053f09ceafee145ba88"
+        },
+        "Sources/ReturnPane.swift": {
+          "sha256": "b4c9d57b04bbe6aab7e1c03e445457a8ecc51aa1ba944dfa69d08bd216e65aea",
+          "mode": 0,
+          "object": "100644 988a8544b2f2d770dc53ffe67f4a397d7172c7b2"
+        },
+        "Sources/ShortcutProbe.swift": {
+          "sha256": "cf586bdf81e38fefc01ac224d1853a00d53d3e39b0d749e2a6c37029d8aa48b6",
+          "mode": 0,
+          "object": "100644 1a070a84918cc414f512f3d4d9f5f571d96f67e8"
+        },
+        "Sources/TerminalBoundary.swift": {
+          "sha256": "dcd8bab2cda6591e3b3be7dd55dde87160a25bbb756be783c1788cf09e5bf049",
+          "mode": 0,
+          "object": "100644 9910bdb5c10cddb062a77934c051f4a646f55f3b"
+        },
+        "Sources/TerminalFind.swift": {
+          "sha256": "4a09766d1b594d0bd6d90aa7c94dd6d93026fbd3d006e036e55940083ed147d8",
+          "mode": 0,
+          "object": "100644 414ad743daea2cd6ef15d485e44b82fcd70c033a"
+        },
+        "Sources/TerminalProbe.swift": {
+          "sha256": "39840b7478c30850186e6e5327c07741107aad5133d8a1b35b52292fbd340b4c",
+          "mode": 0,
+          "object": "100644 ab953453bb22922b78ebbffa56432afc2423b8bb"
+        },
+        "Sources/TerminalSettings.swift": {
+          "sha256": "ae06d264f9a078d1b07fd5fb94b452096680672f733545bb7794e6f31511da90",
+          "mode": 0,
+          "object": "100644 b36c776da7bc313e241f923027275425d6dd08e9"
+        },
+        "Sources/Transport.swift": {
+          "sha256": "6098411f2ed9b85b95987f229085e47929121de6780d8224f456eacf468fd398",
+          "mode": 0,
+          "object": "100644 f9173b28648b2fab91b519da92fd88e420a71eed"
+        },
+        "Sources/WorkSessions.swift": {
+          "sha256": "5374022b457f1c5dda12aaef6e558fc6feff8ed2b0888e065ae5b683984fa625",
+          "mode": 0,
+          "object": "100644 c29c29aea27b8de076b86dbb88698eb4a3675ad1"
+        },
+        "Sources/Workshop.swift": {
+          "sha256": "3ec9666608597876c52389910c954bde76ff1492b992ada9fa534e82764407df",
+          "mode": 0,
+          "object": "100644 48726b7e44331ee388f94206dfb334ee45c9e540"
+        },
+        "Sources/WorkshopView.swift": {
+          "sha256": "4698fbd775605149b12b1936c3faff40bc67c00d423d57350fcfdadd2cc1a490",
+          "mode": 0,
+          "object": "100644 994e5bc9f2df4b984461c0714ec35431558f0633"
+        },
+        "Sources/WorkspaceNavigation.swift": {
+          "sha256": "7e8bf772d9a9ca2a99714091b8ff9edf4711e2c82b520de80b6cc2e502b446ef",
+          "mode": 0,
+          "object": "100644 fb6693f3e5e457fc15e0d671220837415d49aeef"
+        },
+        "Sources/WorkspaceProbe.swift": {
+          "sha256": "8ef6e4ecd504b44e88aa58a5ea6745e1191349bab5e6531520744dd7b08fd728",
+          "mode": 0,
+          "object": "100644 ed90cfc9a69b9bd58189a048ecc23ef7233a7938"
+        },
+        "Sources/main.swift": {
+          "sha256": "4ab5bc318d1bd5cb33cce3d8ea9484d322e6e4417b5ba0f9e0595d7d065a5a15",
+          "mode": 0,
+          "object": "100644 757252994435153cb8736c4d9c20d43e0b618e11"
+        },
+        "Tests/contract.rs": {
+          "sha256": "90c2355f142633d18f364ece1b877afb88c94f7d58f4f7aa51fe97b63351d9f0",
+          "mode": 0,
+          "object": "100644 f99f3dd9fffed9ef029651b5002bd58a6708d881"
+        },
+        "Tests/desktop.rs": {
+          "sha256": "126b4bc6f4df41a0fc86b22c41536d80100f5f6f53f358670ece644b43d71bba",
+          "mode": 0,
+          "object": "100644 110e04d7226ac032242217d2fef6192492de5052"
+        },
+        "Tests/git_plugin.rs": {
+          "sha256": "51500faea6bd1e7114229da75f71731aad547ebbc8c20716d5b55d51da1de1c6",
+          "mode": 0,
+          "object": "100644 0d497272d981a2bc55730a61751db975fe85b6bf"
+        },
+        "Tests/main.swift": {
+          "sha256": "007d0d66427454f3d26436b456a4e8d97d0901a004ab4ea78f8361c045ffc6af",
+          "mode": 0,
+          "object": "100644 7d9fe1228f1ecd196ffd7bb00fae83efe8664a4f"
+        },
+        "Tests/plugin_host.rs": {
+          "sha256": "507b9f7f0f7a465347e3bd859314321a510261eb6e13db546a75fa563169db16",
+          "mode": 0,
+          "object": "100644 1803a44908271fbd359b1fdd2e5dc5d508f44e1c"
+        },
+        "Tests/terminal.rs": {
+          "sha256": "a70e9506e4a205857f8b746119384f27c065fb1fd39a87207e383e927caa31ca",
+          "mode": 0,
+          "object": "100644 109f340e075a779837d42d0cf4980c6728d531b9"
+        },
+        "Tests/wayland-output.py": {
+          "sha256": "004df007ee3942121db590cba9584470c60414eaea958acd599eead58dfab71a",
+          "mode": 73,
+          "object": "100755 b58f1f9cb6345efec9d38db879001cc107a62c43"
+        },
+        "include/kajo.h": {
+          "sha256": "e13f36377665363742666ee103542597b0503e0f4d613d543652d4190e28c29c",
+          "mode": 0,
+          "object": "100644 782182b24f69c1e4f7ab47cf85d40a5422d5c18a"
+        },
+        "include/module.modulemap": {
+          "sha256": "13977d0e127ea1b575ae792880f17e093728ecfaf541eb854c2ca858840f444b",
+          "mode": 0,
+          "object": "100644 61e409a4b9033880d09780c5043cee7a483fae86"
+        },
+        "plugins/git.json": {
+          "sha256": "0f34a76bb9feb07eab83126ae7b094d76e6b7a7d6e589b5d9b02b2556fb7cdab",
+          "mode": 0,
+          "object": "100644 de8561018f3423c93307bf79ec6605b7b49e426d"
+        },
+        "plugins/workflow.json": {
+          "sha256": "61e07285890d3b51594b30a94f16646131ba7430c54f666428fe737f13fb8b4b",
+          "mode": 0,
+          "object": "100644 d152ca6dd4a17bad2c61afa6fcf203beadc86fa7"
+        },
+        "rust-toolchain.toml": {
+          "sha256": "3003a09987459e5921dcddde94f8ea929b2d5e66efbbc30160e9d78de7ff010a",
+          "mode": 0,
+          "object": "100644 725551148a2f17f16fd661a8b57e437e036442a5"
+        },
+        "rust/actions.rs": {
+          "sha256": "739fb8d878d0f52a1323bcdf198b8c7d7c735f37a0b1015abc26352ec17265e7",
+          "mode": 0,
+          "object": "100644 aace19fa9a606b7fbf28135d362c549cf63e690e"
+        },
+        "rust/agents.rs": {
+          "sha256": "2b89df95493ae75c1a0a5efcdd3ab74f79303ec1f9f1939c7f272b50a0b7d4b9",
+          "mode": 0,
+          "object": "100644 e86f8c6576a26a0ce040194d8c9b9c8e0575e7d2"
+        },
+        "rust/attention.rs": {
+          "sha256": "e61fc15c590bb10be297a1a99ef0c5e963675ff8b3b0f3322268dceaa4c97e30",
+          "mode": 0,
+          "object": "100644 3d0c228ef334b2b958d298c5be38ab3dff5751c9"
+        },
+        "rust/bridge.rs": {
+          "sha256": "7a1f3b445a431f7e6e9f210f61cd8ad883c4298b70a2f3d28ed05b7136b2ca27",
+          "mode": 0,
+          "object": "100644 5b5fb946bcde62d7a53f1d4246b692e5cfed1b8e"
+        },
+        "rust/chrome.rs": {
+          "sha256": "3b8cf38a7bc9fe6e0e7fe31622420a0890a494889c81320e9102a3cd94ee6745",
+          "mode": 0,
+          "object": "100644 ad6a73fc1f2b32385d79c5c24a3e1edf9b1471c8"
+        },
+        "rust/cli.rs": {
+          "sha256": "32ce8ea0b7344ceb6eb2d12b571a68a76ba67aec9594d08511cd479863fd502e",
+          "mode": 0,
+          "object": "100644 c502126c33d47501f4dc5be242793f9946d910b5"
+        },
+        "rust/commands.rs": {
+          "sha256": "edf4767b93f8416bc26a72777539249f5d377aabf8adf21acebdb6bd63434cef",
+          "mode": 0,
+          "object": "100644 fec6d8112b2a422f5c4370b9c81340b11121a336"
+        },
+        "rust/context.rs": {
+          "sha256": "7e881b0c0a7bcda1ef8f6ea7b86ec3f31624717c7aa0db3cd25fdc6c46fccef0",
+          "mode": 0,
+          "object": "100644 3445a526431d7568ae3598a80b6c5327eee23d69"
+        },
+        "rust/core.rs": {
+          "sha256": "b72dfe6744a1942363e603f9d78db850470da49fea265feb9488d8427bd90980",
+          "mode": 0,
+          "object": "100644 dbcd1387e3d59db616dcb4909ecc6e34f6d1cf58"
+        },
+        "rust/deck.rs": {
+          "sha256": "b135b02a8218402b81a5109e8497d82402c7d2cb47326704205d609a94e7a43f",
+          "mode": 0,
+          "object": "100644 1770187d68af23a25d179a64b55a7334e86479a3"
+        },
+        "rust/desktop.rs": {
+          "sha256": "a7f815f5f5711d3b5707911a35c7d8aa373413b7bb19b5e3f3f7838db4f00e42",
+          "mode": 0,
+          "object": "100644 8b186cce9e511dedb4cdce74e6ea309b19ec2465"
+        },
+        "rust/events.rs": {
+          "sha256": "a14808910fc159423d5995dc5228b2ee465b454cb78d9082eb983282aa056b27",
+          "mode": 0,
+          "object": "100644 2be3c430ca6cf40aff74bb3fa0ade8047e13cecb"
+        },
+        "rust/git_plugin_main.rs": {
+          "sha256": "ae0baaf9960e4291da4e60465110b2e24ecdc8118f5bcfab065336fe4b6b030a",
+          "mode": 0,
+          "object": "100644 e6d3acbe208d2b966875d38390dca45e23e12b6a"
+        },
+        "rust/git_workbench.rs": {
+          "sha256": "da36b6d1d12ec9cd1cceceeb23e2f16f0e27bc00949cb2bba7d30004d25a6d2a",
+          "mode": 0,
+          "object": "100644 234cda48e5f8211d778191248c4e0f7c24d35682"
+        },
+        "rust/hints.rs": {
+          "sha256": "8413f12357783848014ff0bbadd3a0050489ede3f20efe8b0dbc8d072360ff13",
+          "mode": 0,
+          "object": "100644 13c94981cad57d93dcf64f4939fc70d05ba4a047"
+        },
+        "rust/lib.rs": {
+          "sha256": "5844d7c823994d3aea6a4d598778826f99f9ff00bf3bc21041066b94c91d68d1",
+          "mode": 0,
+          "object": "100644 15fc71f1256305be2bc8cba8b0e08387caeb92e2"
+        },
+        "rust/navigation.rs": {
+          "sha256": "7b491f5e5acbb4083930f79fa88c846f5e982428619a1b70c77779f70bfe15e1",
+          "mode": 0,
+          "object": "100644 40d77741bff924f6033ad86bb312f77eee2b1e61"
+        },
+        "rust/palette.rs": {
+          "sha256": "20f6f45c83b0b15d80b375a0ae2b6eec614b7bd1cc7cc4795ce03a60383d6454",
+          "mode": 0,
+          "object": "100644 7761a3d11f2f3e55d387d401b866579b08f2458b"
+        },
+        "rust/paths.rs": {
+          "sha256": "0da50417be6f462d1e91f7f95c10f2389d2bda647537739d6816bec4457b0e4f",
+          "mode": 0,
+          "object": "100644 9e52cf504bb1da8f613a0953671bbbcb85973ed0"
+        },
+        "rust/plugin.rs": {
+          "sha256": "6406126c11f51d89172f4acc8eef0aa418b4978b44da840ec2ce1b8f24afbd2b",
+          "mode": 0,
+          "object": "100644 69ef67b24ab72693958bfd66cb48cd908f006984"
+        },
+        "rust/plugin_host.rs": {
+          "sha256": "afbe3d3f0d7250d945185e9a382210af429988d88e2c6f3c4f485e4135b98486",
+          "mode": 0,
+          "object": "100644 51211ccf89308ecdd192846f737c656e5a5571d9"
+        },
+        "rust/plugin_setup.rs": {
+          "sha256": "c2fb56531a305cc61ebe621c3ce3075d740d0820be0c69f69fc1db8a421b9f42",
+          "mode": 0,
+          "object": "100644 a392d8604c4e8fda48404a1b7678e9eafdb3573f"
+        },
+        "rust/plugin_ui.rs": {
+          "sha256": "e45d09c272ec455ebb2516c23c57a84ace27f0865b94998c1ea1ee6c4f96d250",
+          "mode": 0,
+          "object": "100644 aae69ef01f82fb4db7c5e11bcca27975f3cfa611"
+        },
+        "rust/preferences.rs": {
+          "sha256": "cf59ef1a4c5c297bf6145c5ec47abd65642774b46f6dfd96d783db3c239b8e2a",
+          "mode": 0,
+          "object": "100644 ff6a81866d6c28dd8569fae48b1db2c4cb35f1df"
+        },
+        "rust/process.rs": {
+          "sha256": "60a3d0bfa502a422d50b3e886195dcda7c81f82d5884fb8458b7c210b6fabb1b",
+          "mode": 0,
+          "object": "100644 56b144d09eb8012dbb5def1f64c230e15a4e1ed8"
+        },
+        "rust/repositories.rs": {
+          "sha256": "3e14236c33b53fc2cc9a30071e6d7530c737db2dd784a1938f7e8d8a653621a3",
+          "mode": 0,
+          "object": "100644 a9b4ddba16d8a4220eed2d9cae2bf50eaad62ae9"
+        },
+        "rust/return_pane.rs": {
+          "sha256": "5d768fd42d31a907416d36ddf536732e576dc718728842c8d0354f410c04ab8a",
+          "mode": 0,
+          "object": "100644 87c3342b2faec20cc79c9bdeae0fe428252496e2"
+        },
+        "rust/terminal.rs": {
+          "sha256": "b68168da268c386c518aa9ff6ad1ccfb8aff8ed54ed440751c907ef4da7458ee",
+          "mode": 0,
+          "object": "100644 d462a33e2e69cd98f1657215ca7ff884374d33db"
+        },
+        "rust/terminal_find.rs": {
+          "sha256": "613597f681667cab9d390469bce338026ef67bfa24b581510e6fe27256e9cdb5",
+          "mode": 0,
+          "object": "100644 733aa487f3031a565a636a872eb050ea71ce2bce"
+        },
+        "rust/terminal_settings.rs": {
+          "sha256": "c32acae48d2bfdb470c8663902b3dc6ec93690c05686a453f1c9e244dbea0141",
+          "mode": 0,
+          "object": "100644 5b23022e7904232364a0246c5a21a037a91c51d1"
+        },
+        "rust/tests.rs": {
+          "sha256": "b3708623beb442dec401e8042fd5ee9f84b5fb7001ea412673cda9d402d9d5b1",
+          "mode": 0,
+          "object": "100644 ef4362c1dcfffad07e40bf6089250992f73aeb43"
+        },
+        "rust/theme.rs": {
+          "sha256": "2b9c05b1acfdd6ce964d9402739e298aaac7de0cf333a5cb122cda6e32b0178a",
+          "mode": 0,
+          "object": "100644 a005c2a6dfe85c43089e2ae856e9704ea4d120a1"
+        },
+        "rust/transport.rs": {
+          "sha256": "fd5c237ae1e7561235bafd7b45e2539a309e78a2a6e30561cfe67f88d0af196a",
+          "mode": 0,
+          "object": "100644 07c60e9b11cecbe0f009ec42fbc615995c1ac4bf"
+        },
+        "rust/ui.rs": {
+          "sha256": "845e876431414a8c56516c5509b52e67974e9a9b1ad7a365cc09d684fb1c2a60",
+          "mode": 0,
+          "object": "100644 fa3c6bc8ff172be415c119fb99893ec11863168b"
+        },
+        "rust/workbench.rs": {
+          "sha256": "f636f0a37bee6d534355d31216329bc36d87626d06cb5a4eba99e31d333a1f6d",
+          "mode": 0,
+          "object": "100644 81483addcaf30c8df439bcace00b72cda28d3150"
+        },
+        "rust/workflow.rs": {
+          "sha256": "87139f74a4d27ea4f740f03290170c60d448f7179f3d9b9f6b1ac009d6aeefe6",
+          "mode": 0,
+          "object": "100644 916a3b3c8d508dff84c7b39b8620bc68746f739c"
+        },
+        "rust/workflow_plugin_main.rs": {
+          "sha256": "7ff9ad06a2f2455e5b873eea95b2f7e0dcde747b1e379265f388f45b4d8df0c8",
+          "mode": 0,
+          "object": "100644 e890e7122e842307cdd62da1700f3df7353931d6"
+        },
+        "rust/workshop.rs": {
+          "sha256": "4ef9b0961b44f496739398b2b1a8658d755c3b137693caaaeda1e05263450891",
+          "mode": 0,
+          "object": "100644 44948b2938897abba7156ede2099db0119196b44"
+        },
+        "rust/workshop_panel.rs": {
+          "sha256": "faa1405d75c7e8156ab7be6dcb9b6992b458b9baa81ef343c3cac4458d4e3e3f",
+          "mode": 0,
+          "object": "100644 2434d99d8dee66e9f96d47664da70fc080e905e0"
+        },
+        "rust/workspace_navigation.rs": {
+          "sha256": "20fd7cee9af562af4d6007c2ee41aa980d9ad51770dac004cdf72c6d655c0c6b",
+          "mode": 0,
+          "object": "100644 532037e1d23bd847b843c8edc97c0f8418cedd08"
+        },
+        "rust/workspace_state.rs": {
+          "sha256": "b84724df9ce145c56bc461c74613ad62bae41ac2a202a6ea86c9b6f9c3a036fd",
+          "mode": 0,
+          "object": "100644 911b917a1902fbb3c5ec6789bb2bb25e1201ee66"
+        }
+      }
+    }
+  ],
+  "outcome": "passed",
+  "run": "1dfde8d20b2bafe1005f411b8b36bc932841a1cceac348c2549d3b2d52208bb9"
+}
