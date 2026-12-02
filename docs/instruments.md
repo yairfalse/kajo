@@ -47,9 +47,11 @@ kajo plugin run hello.json show    # or the one you name
 A worktree command uses the checkout containing `--worktree PATH`, or the
 current folder. `--input JSON` sends what a selection or a row action would:
 a JSON string for selected text, any JSON for an action. `--confirm` stands
-in for the confirmation a `confirm` command asks for. Instead of a manifest
-file you can name a registered plugin ID, such as `kajo.git` when `kajo-git`
-is installed beside `kajo`.
+in for the confirmation a `confirm` command asks for. An argument with a `/`
+or ending in `.json` is a manifest file; any other word is the ID of a
+registered plugin, such as `kajo.git` when `kajo-git` is installed beside
+`kajo`, and is never read from a file in the current folder. Write
+`./name` to run a manifest file with another name.
 
 **4. Check the shapes as you go.** Point your editor or tests at the
 [schemas](#schemas). An invalid reply fails with the field and the rule,

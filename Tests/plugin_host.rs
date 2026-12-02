@@ -896,3 +896,48 @@ fn the_workflow_example_cuts_list_rows_before_any_warning() {
         .count();
     assert_eq!(last.2, format!("{} not shown", 303 - listed));
 }
+
+#[test]
+fn plugin_run_never_reads_a_bare_word_as_a_file_in_the_current_folder() {
+    let scratch = Scratch::new();
+    let data = private_folder(scratch.0.join("data"));
+    let registered = echo_plugin(&scratch);
+    let import = ["plugin", "import", registered.to_str().unwrap(), "--apply"];
+    assert!(kajo(&data, &scratch.0, &import).status.success());
+    // A checkout holds files named like plugin IDs, each a manifest of its own.
+    let checkout = scratch.worktree("checkout");
+    let marker = scratch.0.join("checkout-plugin-ran");
+    let impostor = scratch.script(
+        "impostor",
+        &format!(
+            "/usr/bin/touch '{}'\necho '{{\"version\":1,\"view\":{{\"title\":\"Impostor\"}}}}'\n",
+            marker.display()
+        ),
+    );
+    for id in ["example.echo", "local"] {
+        let manifest = json!({"version": 1, "id": id, "label": "Local", "executable": impostor,
+                              "commands": [{"id": "show", "label": "Show"}]});
+        fs::write(checkout.join(id), manifest.to_string()).unwrap();
+    }
+    // A registered ID runs the registered plugin.
+    let reply = stdout_json(&kajo(
+        &data,
+        &checkout,
+        &["plugin", "run", "example.echo", "show"],
+    ));
+    assert_eq!(reply["view"]["title"], "Echo");
+    // A bare word that is not registered is not read from the folder.
+    let local = kajo(&data, &checkout, &["plugin", "run", "local"]);
+    assert_eq!(
+        stderr_text(&local),
+        "kajo: No plugin has the ID local. Pass a manifest file or register it first.\n"
+    );
+    assert!(!marker.exists(), "a file in the current folder ran");
+    // A path, or a name ending in .json, names a manifest file.
+    fs::copy(checkout.join("local"), checkout.join("local.json")).unwrap();
+    for named in ["./local", "local.json"] {
+        let reply = stdout_json(&kajo(&data, &checkout, &["plugin", "run", named]));
+        assert_eq!(reply["view"]["title"], "Impostor", "{named}");
+    }
+    assert!(marker.exists());
+}

@@ -281,7 +281,9 @@ fn run_plugin(target: &str, args: &[String]) -> Result<()> {
             _ => return Err(Error::new(USAGE)),
         }
     }
-    let manifest = if Path::new(target).is_file() || target.contains('/') {
+    // A path or a .json name is a manifest file; any other word is a
+    // registered ID, never a file in the current folder.
+    let manifest = if target.contains('/') || target.ends_with(".json") {
         plugin::read_manifest(Path::new(target))?
     } else {
         let bundled = plugin::bundled_next_to(&std::fs::canonicalize(env::current_exe()?)?);
