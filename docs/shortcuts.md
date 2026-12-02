@@ -36,6 +36,8 @@ focus to the shell.
 working directory when it is available. Each pane
 has its own process and scrollback. Drag the divider or use the pane
 shortcuts to resize; closing one pane leaves its sibling running.
+On macOS, click the pane you want to close, then click **Close Pane** in the
+title bar. On Linux, click the close button beside that pane’s title.
 Choose **Split Terminal Below** in the palette for stacked panes.
 
 The palette also opens a shell in a folder of your choice, switches to

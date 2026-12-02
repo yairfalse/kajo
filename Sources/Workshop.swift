@@ -239,15 +239,21 @@ final class Workshop: ObservableObject {
     }
 
     func closeTerminal(_ session: TerminalSession) {
-        if !session.finished {
-            let alert = NSAlert()
-            alert.messageText = "Close this terminal and its local session?"
-            alert.addButton(withTitle: "Cancel")
-            alert.addButton(withTitle: "Close Terminal")
-            guard alert.runModal() == .alertSecondButtonReturn else { terminals.focus(); return }
+        guard !session.finished else {
+            terminals.close(session)
+            terminals.focus()
+            return
         }
-        terminals.close(session)
-        terminals.focus()
+        guard let window = session.terminal.window ?? NSApp.keyWindow, window.attachedSheet == nil else { return }
+        let alert = NSAlert()
+        alert.messageText = "Close this terminal and its local session?"
+        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: "Close Terminal")
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard let self else { return }
+            if response == .alertSecondButtonReturn { self.terminals.close(session) }
+            self.terminals.focus()
+        }
     }
 
     func toggleWorkshop() {

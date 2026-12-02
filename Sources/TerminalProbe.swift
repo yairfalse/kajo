@@ -253,24 +253,41 @@ extension KajoApp {
                 deck.stopAll()
                 exit(1)
             }
+            @MainActor func control<T: NSView>(in view: NSView, matching: (T) -> Bool) -> T? {
+                if let match = view as? T, matching(match) { return match }
+                for child in view.subviews {
+                    if let match = control(in: child, matching: matching) { return match }
+                }
+                return nil
+            }
+            @MainActor func closeThroughSheet(_ buttonTitle: String) async -> Bool {
+                guard pressCommand("w", code: 13), await waitFor({ window.attachedSheet != nil }),
+                      let content = window.attachedSheet?.contentView,
+                      let button = control(in: content, matching: { (button: NSButton) in button.title == buttonTitle }) else {
+                    fputs("FAIL: Close Pane did not show a confirmation with \(buttonTitle).\n", stderr)
+                    return false
+                }
+                button.performClick(nil)
+                return await waitFor({ window.attachedSheet == nil && window.firstResponder === deck.active?.terminal })
+            }
             deck.focusOtherPane()
-            peer.terminal.send(txt: "exit\r")
-            guard await waitFor({ peer.finished }), pressCommand("w", code: 13),
-                  await waitFor({ deck.visiblePanes.count == 1 && window.firstResponder === view }),
+            guard deck.active === peer, !peer.finished, await closeThroughSheet("Cancel"),
+                  deck.active === peer, deck.visiblePanes.count == 2, !peer.finished,
+                  await closeThroughSheet("Close Terminal"),
+                  deck.tabs.count == 1, deck.active === session, deck.visiblePanes.count == 1,
                   view.process.shellPid == originalPID else {
                 fputs("FAIL: Closing the split did not preserve and refocus the original PTY.\n", stderr)
                 deck.stopAll()
                 exit(1)
             }
-            print("PASS Kajo.app: keyboard split, resize, switch and close preserve separate PTYs and the original shell.")
+            view.send(txt: "printf 'KAJO_%s\\n' SURVIVING_PANE_OK\r")
+            guard await waitFor({ buffer().contains("KAJO_SURVIVING_PANE_OK") }) else {
+                fputs("FAIL: The original shell no longer responds after closing its split.\n", stderr)
+                deck.stopAll()
+                exit(1)
+            }
+            print("PASS Kajo.app: cancelling Close Pane keeps both panes; confirming preserves the original PTY.")
             @MainActor func renameThroughSheet(_ name: String) async -> Bool {
-                func control<T: NSView>(in view: NSView, matching: (T) -> Bool) -> T? {
-                    if let match = view as? T, matching(match) { return match }
-                    for child in view.subviews {
-                        if let match = control(in: child, matching: matching) { return match }
-                    }
-                    return nil
-                }
                 model.run("builtin.rename-tab")
                 guard await waitFor({ window.attachedSheet != nil }),
                       let content = window.attachedSheet?.contentView,

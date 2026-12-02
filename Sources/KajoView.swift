@@ -329,6 +329,11 @@ struct KajoView: View {
                 }
             }
             HStack(spacing: 16) {
+                if deck.visiblePanes.count > 1, let active = deck.active {
+                    ChromeAction(title: "Close Pane",
+                                 help: model.shortcutLabel("builtin.close-pane").map { "Close the active pane (\($0))" }
+                                     ?? "Close the active pane") { model.closeTerminal(active) }
+                }
                 ChromeAction(title: "Plugins", active: model.pluginVisible && !model.gitGraphVisible,
                              help: "Browse and run plugin commands") { model.showCommands(pluginsOnly: true) }
                 ChromeAction(title: "Return", active: model.returnTarget != nil,
