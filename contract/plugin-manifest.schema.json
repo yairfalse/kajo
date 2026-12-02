@@ -71,7 +71,7 @@
         },
         "hidden": {"description": "Leave the command out of the palette; row actions can still run it.", "type": "boolean", "default": false},
         "confirm": {"description": "Ask the operator before each run; the run is not cancelled when its view closes.", "type": "boolean", "default": false},
-        "timeout_seconds": {"description": "Seconds before Kajo stops the command.", "type": "integer", "minimum": 1, "maximum": 60, "default": 8}
+        "timeout_seconds": {"description": "Seconds before Kajo stops the command; null or absent means 8.", "type": ["integer", "null"], "minimum": 1, "maximum": 60, "default": 8}
       }
     }
   }

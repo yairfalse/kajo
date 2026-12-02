@@ -99,6 +99,12 @@
       "expect": "ok"
     },
     {
+      "case": "a null timeout_seconds is the default",
+      "manifest": {"version": 1, "id": "example", "label": "Example", "executable": "/bin/cat",
+                   "commands": [{"id": "show", "label": "Show", "timeout_seconds": null}]},
+      "expect": "ok"
+    },
+    {
       "case": "a command's deadline is at least one second",
       "manifest": {"version": 1, "id": "example", "label": "Example", "executable": "/bin/cat",
                    "commands": [{"id": "show", "label": "Show", "timeout_seconds": 0}]},
