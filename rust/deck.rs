@@ -251,7 +251,7 @@ impl Layout {
 pub struct View {
     pub tabs: Vec<TabView>,
     pub active: Option<PaneId>,
-    pub panes: Vec<Pane>,
+    pub panes: Vec<PaneView>,
 }
 
 #[derive(Debug, Serialize)]
@@ -260,8 +260,23 @@ pub struct TabView {
     pub split: Option<PaneId>,
     pub stacked: bool,
     pub title: String,
+    /// The name the user gave the tab, if any.
+    pub name: Option<String>,
+    /// The pane that takes focus when the tab is shown.
+    pub preferred: PaneId,
     /// A pane in this tab asked for attention.
     pub attention: bool,
+}
+
+/// A pane as a desktop draws it.
+#[derive(Debug, Serialize)]
+pub struct PaneView {
+    #[serde(flatten)]
+    pub pane: Pane,
+    /// The pane's own title, without the tab's name.
+    pub title: String,
+    /// The reason of the attention request nobody has answered yet.
+    pub attention: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -349,6 +364,8 @@ impl Deck {
                     split: tab.split,
                     stacked: tab.stacked,
                     title: self.tab_title(tab),
+                    name: tab.name.clone(),
+                    preferred: self.preferred_pane(tab),
                     attention: [Some(tab.owner), tab.split]
                         .into_iter()
                         .flatten()
@@ -357,7 +374,15 @@ impl Deck {
                 })
                 .collect(),
             active: self.active,
-            panes: self.panes.clone(),
+            panes: self
+                .panes
+                .iter()
+                .map(|pane| PaneView {
+                    pane: pane.clone(),
+                    title: pane.display_title(),
+                    attention: pane.attention().map(str::to_owned),
+                })
+                .collect(),
         }
     }
 
@@ -887,6 +912,33 @@ mod tests {
         assert_eq!(deck.tabs()[0].owner, b);
         assert_eq!(deck.tabs()[1].owner, a);
         assert!(!deck.move_tab(-1));
+    }
+
+    #[test]
+    fn the_view_names_each_tab_its_preferred_pane_and_each_pane_its_title() {
+        let mut deck = Deck::default();
+        let owner = deck.open(shell("/work/kajo")).unwrap();
+        let split = deck.open(split("/work/notes")).unwrap();
+        deck.set_tab_name(owner, "Release");
+        deck.set_program_title(split, "vim notes.md");
+        deck.activate(owner);
+        deck.activate(split);
+        let request = signal(&deck, owner, "Review");
+        deck.note_attention(request, "receipt".into()).unwrap();
+        let view = deck.view();
+        assert_eq!(view.tabs[0].name.as_deref(), Some("Release"));
+        assert_eq!(view.tabs[0].title, "Release");
+        assert_eq!(view.tabs[0].preferred, split);
+        let titles: Vec<_> = view.panes.iter().map(|pane| pane.title.as_str()).collect();
+        assert_eq!(titles, ["kajo", "vim notes.md"]);
+        assert_eq!(view.panes[0].attention.as_deref(), Some("Review"));
+        assert_eq!(view.panes[1].attention, None);
+        let json = serde_json::to_value(&view).unwrap();
+        assert_eq!(
+            json["panes"][1]["pane_token"],
+            deck.pane(split).unwrap().pane_token
+        );
+        assert_eq!(json["panes"][1]["title"], "vim notes.md");
     }
 
     #[test]
