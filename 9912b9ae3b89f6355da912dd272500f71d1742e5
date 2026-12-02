@@ -16,7 +16,10 @@
   ],
   "independent": "yes",
   "at": 1796252980,
-  "overruled": null,
+  "overruled": {
+    "why": "depends_on macos: :sonoma is a minimum in current Homebrew",
+    "at": 1796253267
+  },
   "prompt": "sykli-review-prompt.v2",
   "addressed_reviewer": false,
   "verdict_like_lines": 0,
