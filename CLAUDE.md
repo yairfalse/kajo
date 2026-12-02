@@ -129,5 +129,5 @@ verification measurements in `docs/engineering-round.md`.
 
 - Test names state the behaviour: `closing_the_owner_promotes_the_split_and_keeps_the_tab_name_and_position`.
 - Commit subjects are imperative with a scope when platform-specific: `fix(mac): …`, `feat(linux): …`.
-- Branches under review are updated by merging `origin/main`; never rebase or force-push.
+- The default branch is `feature/kajo-linux-macos`; there is no `main`. Pull requests target it, and branches under review are updated by merging `origin/feature/kajo-linux-macos`; never rebase or force-push.
 - `Experiments/` (the Ghostty embedding probe) is not shipped; see `docs/terminal.md` for why SwiftTerm and VTE are the engines today and what would reopen that decision.

@@ -44,5 +44,7 @@ Use focused commits with imperative subjects, e.g.,
 `perf(mac): prefer the Metal terminal renderer`. When a remote is configured,
 open a draft PR from your branch and push after each commit. Describe the
 behavior change, link related issues, and list the checks and platforms verified.
-Include screenshots for visible changes when useful. Update a branch under
-review by merging `origin/main`; do not rebase or force-push.
+Include screenshots for visible changes when useful. The default branch is
+`feature/kajo-linux-macos` (there is no `main`): open pull requests against it,
+and update a branch under review by merging `origin/feature/kajo-linux-macos`;
+do not rebase or force-push.
