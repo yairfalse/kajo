@@ -375,8 +375,8 @@ pub(crate) enum DeckCall {
     PreviousWorkspacePane {},
     Layout {
         root: String,
-        /// Each live shell's current directory, by pane.
-        directories: HashMap<PaneId, String>,
+        /// Each live shell's current directory.
+        directories: Vec<PaneDirectory>,
     },
     PrepareLayout {
         entry: navigation::Entry,
@@ -384,6 +384,16 @@ pub(crate) enum DeckCall {
     Inherit {
         child_directory: Option<String>,
     },
+}
+
+/// A live shell's current directory. A list, not a map keyed by pane:
+/// JSON keys are strings, which serde cannot read as numbers inside an
+/// internally tagged enum.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PaneDirectory {
+    pane: PaneId,
+    directory: String,
 }
 
 #[derive(Deserialize)]
@@ -602,6 +612,10 @@ fn drive(call: DeckCall) -> Result<Value> {
         DeckCall::WorkspacePane { root } => json!(deck.workspace_pane(&root)),
         DeckCall::PreviousWorkspacePane {} => json!(deck.previous_workspace_pane()),
         DeckCall::Layout { root, directories } => {
+            let directories: HashMap<PaneId, String> = directories
+                .into_iter()
+                .map(|entry| (entry.pane, entry.directory))
+                .collect();
             json!(deck.layout(&root, |pane| directories.get(&pane.id).cloned()))
         }
         DeckCall::PrepareLayout { .. } | DeckCall::Inherit { .. } => unreachable!(),

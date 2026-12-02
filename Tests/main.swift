@@ -157,6 +157,72 @@ func verifyPluginBridge(in dir: URL, commit: String) throws {
     print("PASS Swift import registered the reviewed snapshot, not the edited file")
     print("PASS Removed or replaced plugin registrations cannot run from a stale action")
     try verifyRemainingBridgeCalls(in: dir)
+    try verifyDeckModel(in: dir)
+}
+
+/// The macOS app draws the core's tab and pane model; every call it makes
+/// must decode under the core's strict keys and return the view to draw.
+func verifyDeckModel(in dir: URL) throws {
+    _ = try DeckModel.closeAll()
+    defer { _ = try? DeckModel.closeAll() }
+    let first = dir.appendingPathComponent("first", isDirectory: true)
+    let second = dir.appendingPathComponent("second", isDirectory: true)
+    for folder in [first, second] {
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    }
+    let owner = try DeckModel.open(.init(directory: first.path, workspace: dir.path)).result
+    let opened = try DeckModel.open(.init(directory: second.path, workspace: dir.path, split: .stacked))
+    let split = opened.result
+    try require(opened.view.tabs.count == 1 && opened.view.tabs[0].split == split && opened.view.tabs[0].stacked
+                && opened.view.active == split, "A split did not join the active tab")
+    var view = try DeckModel.setTabName(owner, "Release")
+    view = try DeckModel.setProgramTitle(split, "vim notes.md")
+    try require(view.tabs[0].name == "Release" && view.tabs[0].title == "Release"
+                && view.panes.map(\.title) == ["first", "vim notes.md"], "Names or titles were lost: \(view.tabs)")
+    view = try DeckModel.activate(owner)
+    try require(view.active == owner && view.tabs[0].preferred == owner, "Focus did not move to the first pane")
+    let other = try DeckModel.otherPane()
+    try require(other == split, "The other pane of the tab was not the split")
+    let returnTitle = try DeckModel.returnTitle(split)
+    try require(returnTitle == "Release (second pane)", "Return lost the pane's place: \(String(describing: returnTitle))")
+
+    let token = view.panes[0].attention_token
+    let payload = try JSONSerialization.data(withJSONObject: ["token": token, "reason": "Review"])
+    let noted = try DeckModel.noteAttention(Request(kind: .attention, value: String(decoding: payload, as: UTF8.self),
+                                                    directory: nil), receipt: "receipt-1")
+    try require(noted.result.workspace == dir.path && noted.result.source.receipt == "receipt-1"
+                && noted.view.panes[0].attention == "Review" && noted.view.tabs[0].attention,
+                "An attention request was not routed to its pane")
+    let next = try DeckModel.nextAttention()
+    try require(next.result?.pane == owner && next.result?.reason == "Review" && next.view.panes[0].attention == nil,
+                "Next Attention did not take the request")
+
+    let third = try DeckModel.open(.init(directory: first.path, workspace: first.path)).result
+    let cycled = try DeckModel.cycle(forward: true)
+    try require(cycled == owner, "Cycling did not return to the first tab")
+    let roots = try DeckModel.liveWorkspaceRoots()
+    try require(roots == [first.path, dir.path], "Live workspaces lost their order: \(roots)")
+    let workspacePane = try DeckModel.workspacePane(dir.path)
+    try require(workspacePane != nil, "The workspace's pane was not found")
+    let layout = try DeckModel.layout(dir.path, directories: [split: first.path])
+    try require(layout.count == 1 && layout[0].title == "Release" && layout[0].directory == first.path
+                && layout[0].splitDirectory == first.path && layout[0].stacked == true, "The saved layout was wrong: \(layout)")
+    let prepared = try DeckModel.prepareLayout(NavigationEntry(root: dir.path, name: nil, tabs: [
+        NavigationTab(title: "Gone", directory: dir.appendingPathComponent("missing").path, splitDirectory: second.path),
+    ]))
+    try require(prepared.skipped == 1 && prepared.tabs.map(\.directory) == [second.path] && prepared.tabs[0].split == nil,
+                "Preparing a layout did not promote the surviving split")
+    _ = try DeckModel.activate(split)
+    let inherited = try DeckModel.inherit(childDirectory: second.path)
+    try require(inherited.directory == second.path && inherited.workspace == dir.path,
+                "A new shell did not inherit the active pane's directory and workspace")
+
+    let closed = try DeckModel.close(owner)
+    try require(closed.view.tabs.first?.owner == split && closed.view.tabs.first?.name == "Release",
+                "Closing the first pane did not promote the split in place")
+    view = try DeckModel.finished(third)
+    try require(view.panes.first { $0.id == third }?.finished == true, "A finished pane was not marked")
+    print("PASS deck model: opening, splitting, naming, attention, focus, layouts and closing come from the core")
 }
 
 /// The core refuses unknown request keys, so every operation the app sends
