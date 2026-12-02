@@ -195,6 +195,10 @@ pub struct WorkSessions {
 #[derive(Deserialize)]
 struct SourceSessions {
     sessions: Vec<WorkSession>,
+    /// The clone's other worktrees, and sessions started outside any
+    /// repository whose scope names it. Toimija omits the key when empty.
+    #[serde(default)]
+    elsewhere: Vec<WorkSession>,
     warnings: Vec<SourceWarning>,
     coverage: SourceCoverage,
 }
@@ -281,13 +285,12 @@ pub fn work_sessions(executable: &Path, worktrees: &[String]) -> Result<WorkSess
                         .into_iter()
                         .map(|warning| format!("{worktree}: {}", warning.message)),
                 );
-                result
-                    .sessions
-                    .extend(report.sessions.into_iter().filter_map(|mut row| {
-                        // The launcher name is enough; do not forward its arguments.
-                        row.agent.truncate(1);
-                        seen.insert(row.id.clone()).then_some(row)
-                    }));
+                let rows = report.sessions.into_iter().chain(report.elsewhere);
+                result.sessions.extend(rows.filter_map(|mut row| {
+                    // The launcher name is enough; do not forward its arguments.
+                    row.agent.truncate(1);
+                    seen.insert(row.id.clone()).then_some(row)
+                }));
             }
             Ok(None) => {}
             Err(error) => {

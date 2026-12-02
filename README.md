@@ -159,8 +159,11 @@ commit, or push from the workbench.
 Run an agent in a regular shell, or choose **Start Agent** from a worktree
 tab to review the checkout and launch Codex or Claude Code through Toimija.
 Launching this way requires Toimija and the selected agent on Kajo’s `PATH`.
-**Agent Sessions** shows the state Toimija reports; Kajo does not infer
-agent state from terminal output.
+**Agent Sessions** shows the sessions Toimija reports for your open and
+registered worktrees, including those in the clone's other worktrees and
+those started outside any repository whose scope names it. When Toimija
+says its coverage is partial, so does Kajo. Kajo does not infer agent state
+from terminal output.
 
 A tool in a Kajo shell can call `kajo attention 'Review ready'` without
 stealing focus. **Next Attention** jumps to the tab when you ask. Ohjaa,

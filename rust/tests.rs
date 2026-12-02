@@ -786,6 +786,113 @@ fn failed_toimija_lookup_does_not_report_an_empty_complete_roster() {
     assert!(report.notices[1].contains("/missing:"));
 }
 
+/// `toimija sessions --json` as toimija 0.9 prints it (captured 2026-12-02,
+/// with ids, paths and intents replaced): one session in this worktree, one
+/// in another worktree of the clone, and one started outside any repository
+/// whose scope names it.
+const TOIMIJA_SESSIONS: &str = r#"{
+  "sessions": [
+    {"id": "1796000001-101", "pid": 101, "pid_start": 1796000001, "agent": ["codex", "--model", "x"],
+     "worktree": "/work/kajo", "branch": "main", "head": "0123456789abcdef0123456789abcdef01234567",
+     "intent": "Fix the parser", "scope": ["."], "started_at": 1796000001, "last_seen_at": 1796000100,
+     "liveness": "active", "pid_check": "alive", "work": "main"}
+  ],
+  "warnings": [],
+  "coverage": {"status": "available", "source": "session marker scan (.toimija/sessions/*/session.json)"},
+  "elsewhere": [
+    {"id": "1796000002-202", "pid": 202, "pid_start": 1796000002, "agent": ["claude"],
+     "worktree": "/work/kajo-feature", "branch": "feature", "head": null,
+     "intent": "Write the docs", "scope": ["."], "started_at": 1796000002, "last_seen_at": 1796000200,
+     "liveness": "active", "pid_check": "alive", "work": "feature", "found": "worktree"},
+    {"id": "1796000003-303", "pid": 303, "pid_start": 1796000003, "agent": ["claude"],
+     "worktree": "/work", "branch": null, "head": null,
+     "intent": "Review every repository", "scope": ["kajo", "/work/other"],
+     "started_at": 1796000003, "last_seen_at": 1796000300,
+     "liveness": "active", "pid_check": "alive", "found": "scope"}
+  ]
+}"#;
+
+/// A fake `toimija` that prints `report` and exits with `code` in any directory.
+fn fake_toimija(fixture: &Fixture, report: &str, code: i32) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let report_path = fixture.0.join("toimija-report.json");
+    fs::write(&report_path, report).unwrap();
+    let command = fixture.0.join("bin").join("toimija");
+    fs::create_dir_all(command.parent().unwrap()).unwrap();
+    fs::write(
+        &command,
+        format!(
+            "#!/bin/sh\n/bin/cat '{}'\nexit {code}\n",
+            report_path.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&command, fs::Permissions::from_mode(0o755)).unwrap();
+    command
+}
+
+fn git_worktrees(fixture: &Fixture, names: &[&str]) -> Vec<String> {
+    names
+        .iter()
+        .map(|name| {
+            let path = fixture.0.join(name);
+            fs::create_dir(&path).unwrap();
+            assert!(Command::new("/usr/bin/git")
+                .arg("-C")
+                .arg(&path)
+                .args(["init", "-q"])
+                .status()
+                .unwrap()
+                .success());
+            path.to_string_lossy().into_owned()
+        })
+        .collect()
+}
+
+#[test]
+fn agent_sessions_include_toimija_elsewhere_once_each() {
+    use crate::workbench::work_sessions;
+    let fixture = Fixture::new();
+    let command = fake_toimija(&fixture, TOIMIJA_SESSIONS, 0);
+    // Each worktree's report lists the same three sessions: the roster has each once.
+    let report = work_sessions(&command, &git_worktrees(&fixture, &["one", "two"])).unwrap();
+    let ids: Vec<&str> = report.sessions.iter().map(|row| row.id.as_str()).collect();
+    assert_eq!(ids, ["1796000003-303", "1796000002-202", "1796000001-101"]);
+    assert!(!report.partial, "{:?}", report.notices);
+    assert!(report.notices.is_empty(), "{:?}", report.notices);
+    let scoped = &report.sessions[0];
+    assert_eq!(scoped.worktree, "/work");
+    assert_eq!(scoped.scope, ["kajo", "/work/other"]);
+    // The launcher name is enough; its arguments are not forwarded.
+    assert_eq!(report.sessions[2].agent, ["codex"]);
+}
+
+#[test]
+fn agent_sessions_are_partial_when_toimija_says_coverage_is_partial() {
+    use crate::workbench::work_sessions;
+    let degraded = TOIMIJA_SESSIONS.replace(
+        r#""status": "available", "source""#,
+        r#""status": "degraded", "reason": "1 session marker could not be read", "source""#,
+    );
+    assert_ne!(degraded, TOIMIJA_SESSIONS);
+    for (report, code, reason) in [
+        (
+            degraded.as_str(),
+            0,
+            "1 session marker could not be read (exit 0)",
+        ),
+        (TOIMIJA_SESSIONS, 4, "Coverage may be incomplete. (exit 4)"),
+    ] {
+        let fixture = Fixture::new();
+        let command = fake_toimija(&fixture, report, code);
+        let worktrees = git_worktrees(&fixture, &["one"]);
+        let result = work_sessions(&command, &worktrees).unwrap();
+        assert!(result.partial, "exit {code}");
+        assert_eq!(result.sessions.len(), 3, "exit {code}");
+        assert_eq!(result.notices, [format!("{}: {reason}", worktrees[0])]);
+    }
+}
+
 #[test]
 fn agent_launch_and_review_use_the_verified_worktree() {
     let fixture = Fixture::new();
