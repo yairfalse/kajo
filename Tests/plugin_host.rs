@@ -869,8 +869,8 @@ fn the_workflow_example_keeps_coverage_and_warnings_when_the_session_list_is_mis
                 "Coverage is partial",
                 "1 marker unreadable (exit 4)"
             ),
-            row(SESSIONS, "Warning", "two sessions share a branch"),
             row(SESSIONS, "Unknown", NO_HERE),
+            row(SESSIONS, "Warning", "two sessions share a branch"),
         ]
     );
 }
@@ -889,8 +889,8 @@ fn the_workflow_example_says_branch_proof_is_unknown_without_a_branch_list() {
         assert_eq!(
             workflow.rows_of(PROOF),
             [
-                row(PROOF, "Warning", "proof store unreadable"),
                 row(PROOF, "Unknown", "sykli's report has no list of branches"),
+                row(PROOF, "Warning", "proof store unreadable"),
             ],
             "{branches:?}"
         );
@@ -1058,5 +1058,39 @@ fn a_plugin_id_can_never_be_read_as_a_manifest_path() {
     assert!(
         !data.join("plugins.json").exists(),
         "a refused plugin was registered"
+    );
+}
+
+#[test]
+fn the_workflow_example_keeps_both_tools_notices_and_counts_cut_warnings() {
+    let workflow = Workflow::new();
+    let mut sessions = sessions_report();
+    sessions["warnings"] = (0..1000)
+        .map(|index| json!({"severity": "warning", "message": format!("{index:04} {}", "w".repeat(1500))}))
+        .collect();
+    workflow.says("toimija", &sessions.to_string(), 0);
+    let mut branches = branch_report(&["main"]);
+    branches["warnings"] = json!(["proof store unreadable"]);
+    branches.as_object_mut().unwrap().remove("branches");
+    workflow.says("sykli", &branches.to_string(), 0);
+    let (_, rows) = workflow.run();
+    for notice in [
+        row(PROOF, "Warning", "proof store unreadable"),
+        row(PROOF, "Unknown", "sykli's report has no list of branches"),
+    ] {
+        assert!(rows.contains(&notice), "{notice:?} was cut");
+    }
+    let warnings = rows.iter().filter(|row| row.1 == "Warning").count();
+    assert!(warnings > 100, "only {warnings} warnings fit");
+    let cut = row(
+        "Kajo",
+        "Warnings not shown",
+        &format!("{} warnings not shown", 1001 - warnings),
+    );
+    assert!(rows.contains(&cut), "{:?}", &rows[rows.len() - 2..]);
+    // Both sessions gave way to the warnings.
+    assert_eq!(
+        rows.last().unwrap(),
+        &row("Kajo", "More rows", "2 not shown")
     );
 }

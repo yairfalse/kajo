@@ -57,47 +57,79 @@ fn run() -> Result<Value, String> {
     Ok(json!({"title": "Workflow", "text": text, "rows": fit(parts, heading)}))
 }
 
-/// What one tool said: notices (unknowns, partial coverage, warnings) that
-/// must be seen, and its list, which is cut first when the view is too big.
+/// What one tool said: status notices (unknown, partial coverage, none),
+/// its warnings, and its list.
 #[derive(Default)]
 struct Part {
-    notices: Vec<Value>,
+    status: Vec<Value>,
+    warnings: Vec<Value>,
     list: Vec<Value>,
 }
 
-/// The rows that fit Kajo's limits, each part's notices before its list.
-/// Notices are kept first, then list rows in order; a last row says how many
-/// were left out.
-fn fit<const N: usize>(parts: [Part; N], text: usize) -> Vec<Value> {
-    let notices = parts.iter().flat_map(|part| &part.notices);
-    let lists = parts.iter().flat_map(|part| &part.list);
-    let total = notices.clone().count() + lists.clone().count();
-    let mut used = text + 1024;
-    let mut fits = 0;
-    for row in notices.clone().chain(lists) {
-        used += row.to_string().len() + 1;
-        if fits == ROW_LIMIT || used > REPLY_LIMIT {
+impl Part {
+    /// A notice in `group`; warnings are kept apart from status notices.
+    fn notice(&mut self, group: &str, label: &str, detail: &str) {
+        let notice = row(group, label, detail);
+        match label {
+            "Warning" => self.warnings.push(notice),
+            _ => self.status.push(notice),
+        }
+    }
+}
+
+/// The rows that fit Kajo's limits. Every tool's status notices are kept
+/// first, then warnings taken from each tool in turn, then list rows in
+/// order; the last rows count the warnings and the other rows left out.
+fn fit<const N: usize>(parts: [Part; N], heading: usize) -> Vec<Value> {
+    const STATUS: usize = 0;
+    const WARNING: usize = 1;
+    const LIST: usize = 2;
+    let mut order = Vec::new();
+    for (index, part) in parts.iter().enumerate() {
+        order.extend(part.status.iter().map(|_| (index, STATUS)));
+    }
+    let most = parts
+        .iter()
+        .map(|part| part.warnings.len())
+        .max()
+        .unwrap_or(0);
+    for turn in 0..most {
+        for (index, part) in parts.iter().enumerate() {
+            if turn < part.warnings.len() {
+                order.push((index, WARNING));
+            }
+        }
+    }
+    for (index, part) in parts.iter().enumerate() {
+        order.extend(part.list.iter().map(|_| (index, LIST)));
+    }
+    // Leave room for the title, the text and the two rows that count cuts.
+    let mut used = heading + 1024;
+    let mut kept = [[0usize; 3]; N];
+    for (taken, &(index, kind)) in order.iter().enumerate() {
+        let part = &parts[index];
+        let rows = [&part.status, &part.warnings, &part.list][kind];
+        used += rows[kept[index][kind]].to_string().len() + 1;
+        if taken == ROW_LIMIT - 2 || used > REPLY_LIMIT {
             break;
         }
-        fits += 1;
+        kept[index][kind] += 1;
     }
-    if fits < total {
-        fits = fits.min(ROW_LIMIT - 1);
-    }
-    let mut notices_left = fits.min(notices.count());
-    let mut list_left = fits - notices_left;
+    let (mut warnings_cut, mut rows_cut) = (0, 0);
     let mut rows = Vec::new();
-    for part in parts {
-        let notices = part.notices.len().min(notices_left);
-        let list = part.list.len().min(list_left);
-        notices_left -= notices;
-        list_left -= list;
-        rows.extend(part.notices.into_iter().take(notices));
-        rows.extend(part.list.into_iter().take(list));
+    for (part, kept) in parts.into_iter().zip(kept) {
+        warnings_cut += part.warnings.len() - kept[WARNING];
+        rows_cut += part.status.len() - kept[STATUS] + part.list.len() - kept[LIST];
+        rows.extend(part.status.into_iter().take(kept[STATUS]));
+        rows.extend(part.warnings.into_iter().take(kept[WARNING]));
+        rows.extend(part.list.into_iter().take(kept[LIST]));
     }
-    if fits < total {
-        let hidden = format!("{} not shown", total - fits);
-        rows.push(row("Kajo", "More rows", &hidden));
+    if warnings_cut > 0 {
+        let detail = format!("{warnings_cut} warnings not shown");
+        rows.push(row("Kajo", "Warnings not shown", &detail));
+    }
+    if rows_cut > 0 {
+        rows.push(row("Kajo", "More rows", &format!("{rows_cut} not shown")));
     }
     rows
 }
@@ -117,7 +149,7 @@ fn tool_json(program: &str, args: &[&str]) -> Result<(Option<i32>, Value), Strin
 fn sessions(toimija: &str) -> Part {
     const GROUP: &str = "Sessions · toimija";
     let mut part = Part::default();
-    let mut notice = |label: &str, detail: &str| part.notices.push(row(GROUP, label, detail));
+    let mut notice = |label: &str, detail: &str| part.notice(GROUP, label, detail);
     let (code, report) = match tool_json(toimija, &["sessions", "--json"]) {
         Ok((code @ Some(0 | 4), report)) => (code, report),
         Ok((code, _)) => {
@@ -192,7 +224,7 @@ fn sessions(toimija: &str) -> Part {
 fn proof(sykli: &str) -> Part {
     const GROUP: &str = "Proof · sykli";
     let mut part = Part::default();
-    let mut notice = |label: &str, detail: &str| part.notices.push(row(GROUP, label, detail));
+    let mut notice = |label: &str, detail: &str| part.notice(GROUP, label, detail);
     let report = match tool_json(sykli, &["status", "--json"]) {
         Ok((Some(0), report)) if report["schema"] == "sykli-branch-status.v1" => report,
         Ok((code, report)) => {
