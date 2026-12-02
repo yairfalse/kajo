@@ -135,15 +135,31 @@ fn fit<const N: usize>(parts: [Part; N], heading: usize) -> Vec<Value> {
 }
 
 /// Run a tool in the current directory, which is the worktree, and read its JSON.
-fn tool_json(program: &str, args: &[&str]) -> Result<(Option<i32>, Value), String> {
+/// Also gives what the tool said on stderr, to explain a failure.
+fn tool_json(program: &str, args: &[&str]) -> Result<(Option<i32>, Value, String), String> {
     let output = Command::new(program)
         .args(args)
         .output()
         .map_err(|error| format!("Could not run {program}: {error}"))?;
     let code = output.status.code();
+    let said = said(&output.stderr);
     let value = serde_json::from_slice(&output.stdout)
-        .map_err(|_| format!("{program} printed no JSON (exit {code:?})"))?;
-    Ok((code, value))
+        .map_err(|_| format!("{program} printed no JSON (exit {code:?}){said}"))?;
+    Ok((code, value, said))
+}
+
+/// Stderr as ": <text>", trimmed and at most 1 KiB, or nothing when empty.
+fn said(stderr: &[u8]) -> String {
+    let text = String::from_utf8_lossy(stderr);
+    let text = text.trim();
+    if text.is_empty() {
+        return String::new();
+    }
+    let mut kept = clip(text, 1024);
+    if kept.len() < text.len() {
+        kept.push('…');
+    }
+    format!(": {kept}")
 }
 
 fn sessions(toimija: &str) -> Part {
@@ -151,9 +167,9 @@ fn sessions(toimija: &str) -> Part {
     let mut part = Part::default();
     let mut notice = |label: &str, detail: &str| part.notice(GROUP, label, detail);
     let (code, report) = match tool_json(toimija, &["sessions", "--json"]) {
-        Ok((code @ Some(0 | 4), report)) => (code, report),
-        Ok((code, _)) => {
-            notice("Unknown", &format!("toimija exited with {code:?}"));
+        Ok((code @ Some(0 | 4), report, _)) => (code, report),
+        Ok((code, _, said)) => {
+            notice("Unknown", &format!("toimija exited with {code:?}{said}"));
             return part;
         }
         Err(why) => {
@@ -226,12 +242,12 @@ fn proof(sykli: &str) -> Part {
     let mut part = Part::default();
     let mut notice = |label: &str, detail: &str| part.notice(GROUP, label, detail);
     let report = match tool_json(sykli, &["status", "--json"]) {
-        Ok((Some(0), report)) if report["schema"] == "sykli-branch-status.v1" => report,
-        Ok((code, report)) => {
+        Ok((Some(0), report, _)) if report["schema"] == "sykli-branch-status.v1" => report,
+        Ok((code, report, said)) => {
             let schema = &report["schema"];
             notice(
                 "Unknown",
-                &format!("sykli exited with {code:?}, schema {schema}"),
+                &format!("sykli exited with {code:?}, schema {schema}{said}"),
             );
             return part;
         }

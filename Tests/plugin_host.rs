@@ -579,7 +579,7 @@ impl Workflow {
             scratch.script(
                 name,
                 &format!(
-                    "/bin/pwd -P >> '{0}/tool-folders'\n/bin/cat '{0}/{name}.json'\nexit \"$(/bin/cat '{0}/{name}.code')\"\n",
+                    "/bin/pwd -P >> '{0}/tool-folders'\nif [ -f '{0}/{name}.err' ]; then /bin/cat '{0}/{name}.err' >&2; fi\n/bin/cat '{0}/{name}.json'\nexit \"$(/bin/cat '{0}/{name}.code')\"\n",
                     scratch.0.display()
                 ),
             )
@@ -605,6 +605,10 @@ impl Workflow {
         workflow.says("toimija", &sessions_report().to_string(), 0);
         workflow.says("sykli", &branch_report(&["main", "feature"]).to_string(), 0);
         workflow
+    }
+
+    fn says_on_stderr(&self, tool: &str, stderr: &str) {
+        fs::write(self.scratch.0.join(format!("{tool}.err")), stderr).unwrap();
     }
 
     fn says(&self, tool: &str, stdout: &str, code: i32) {
@@ -1143,4 +1147,31 @@ fn an_old_plugin_id_ending_in_json_is_refused_until_removed() {
         .success());
     let reply = stdout_json(&kajo(&data, &scratch.0, &["plugin", "run", "example.echo"]));
     assert_eq!(reply["view"]["title"], "Echo");
+}
+
+#[test]
+fn the_workflow_example_says_why_a_tool_failed() {
+    let workflow = Workflow::new();
+    workflow.says("sykli", "", 2);
+    workflow.says_on_stderr("sykli", "\nerror: not inside a git repository\n\n");
+    let proof = workflow.rows_of(PROOF);
+    assert_eq!(proof.len(), 1, "{proof:?}");
+    assert!(
+        proof[0]
+            .2
+            .ends_with("sykli printed no JSON (exit Some(2)): error: not inside a git repository"),
+        "{proof:?}"
+    );
+    // A report with an exit code that is not a result keeps stderr too, at most 1 KiB.
+    workflow.says("toimija", &sessions_report().to_string(), 1);
+    workflow.says_on_stderr("toimija", &format!("fatal: {}\n", "x".repeat(5000)));
+    let sessions = workflow.rows_of(SESSIONS);
+    assert_eq!(sessions.len(), 1, "{sessions:?}");
+    let detail = &sessions[0].2;
+    assert!(
+        detail.starts_with("toimija exited with Some(1): fatal: xxx"),
+        "{detail}"
+    );
+    assert!(detail.ends_with("x…"), "{detail}");
+    assert!(detail.len() <= 1100, "{} bytes", detail.len());
 }
