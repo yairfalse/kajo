@@ -2,28 +2,11 @@
 
 use crate::terminal::Deck;
 use gtk::{glib, prelude::*};
-use kajo::{Error, JsonNode, Result, ViewData, Workspace};
-use std::{cell::RefCell, path::PathBuf};
+use kajo::{JsonNode, Result, ViewData};
+use std::cell::RefCell;
 
 use crate::ui::{button, safe};
-
-#[derive(Default)]
-pub(crate) struct State {
-    pub(crate) workspace: Workspace,
-    pub(crate) path: Option<PathBuf>,
-}
-
-impl State {
-    pub(crate) fn save(&mut self, next: Workspace) -> Result<()> {
-        let path = self
-            .path
-            .as_ref()
-            .ok_or_else(|| Error::new("Workspace is not available."))?;
-        next.save(path)?;
-        self.workspace = next;
-        Ok(())
-    }
-}
+use crate::workspace_state::State;
 
 pub(crate) fn refresh_projects(project: &gtk::ComboBoxText, state: &State, id: Option<&str>) {
     project.remove_all();
@@ -60,12 +43,12 @@ pub(crate) fn refresh_worktrees(
 }
 
 pub(crate) struct Inspector {
-    pub(crate) title: gtk::Label,
-    pub(crate) stack: gtk::Stack,
-    pub(crate) text: gtk::TextView,
-    pub(crate) tree: gtk::TreeStore,
-    pub(crate) tree_view: gtk::TreeView,
-    pub(crate) origin: RefCell<Option<glib::WeakRef<vte::Terminal>>>,
+    title: gtk::Label,
+    stack: gtk::Stack,
+    text: gtk::TextView,
+    tree: gtk::TreeStore,
+    tree_view: gtk::TreeView,
+    origin: RefCell<Option<glib::WeakRef<vte::Terminal>>>,
 }
 
 impl Inspector {
@@ -143,24 +126,6 @@ impl Inspector {
         for child in &node.children {
             self.fill(Some(&iter), child);
         }
-    }
-}
-
-pub(crate) fn show_workbench(
-    result: std::thread::Result<Result<ViewData>>,
-    panel: &gtk::Box,
-    inspector: &Inspector,
-    status: &gtk::Label,
-    origin: Option<&vte::Terminal>,
-) {
-    match result {
-        Ok(Ok(view)) => {
-            status.set_text(&safe(&view.title));
-            inspector.present(&view, origin);
-            panel.set_visible(true);
-        }
-        Ok(Err(error)) => status.set_text(&safe(&error.to_string())),
-        Err(_) => status.set_text("The command could not finish."),
     }
 }
 
@@ -264,6 +229,14 @@ impl Panel {
         result: std::thread::Result<Result<ViewData>>,
         origin: Option<&vte::Terminal>,
     ) {
-        show_workbench(result, &self.layout, &self.inspector, &self.status, origin);
+        match result {
+            Ok(Ok(view)) => {
+                self.status.set_text(&safe(&view.title));
+                self.inspector.present(&view, origin);
+                self.layout.set_visible(true);
+            }
+            Ok(Err(error)) => self.status.set_text(&safe(&error.to_string())),
+            Err(_) => self.status.set_text("The command could not finish."),
+        }
     }
 }

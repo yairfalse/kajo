@@ -27,8 +27,8 @@ pub(crate) enum Event {
 
 #[derive(Clone)]
 pub(crate) struct EventSender {
-    pub(crate) queue: mpsc::SyncSender<Event>,
-    pub(crate) wake: Option<Arc<UnixStream>>,
+    queue: mpsc::SyncSender<Event>,
+    wake: Option<Arc<UnixStream>>,
 }
 
 impl EventSender {

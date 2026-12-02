@@ -1,5 +1,5 @@
 //! The Workshop window: a terminal deck with a title bar, the Workshop side
-//! panel and the command palette. `Workbench` holds the handles every action
+//! panel and the command palette. `Workshop` holds the handles every action
 //! needs, and each action is one of its methods.
 
 use crate::actions::wire_plugins;
@@ -13,8 +13,9 @@ use crate::terminal::Deck;
 use crate::terminal_find::FindBar;
 use crate::terminal_settings;
 use crate::ui::{choose_path, mark_active_pane, safe, style_window, Instrument};
-use crate::workshop_panel::{refresh_projects, refresh_worktrees, Panel, State};
+use crate::workshop_panel::{refresh_projects, refresh_worktrees, Panel};
 use crate::workspace_navigation::Navigator;
+use crate::workspace_state::State;
 use gtk::{gio, glib, prelude::*};
 use kajo::preferences::Preferences;
 use kajo::workbench::{preview_file, work_sessions, ToolView};
@@ -63,9 +64,9 @@ pub(crate) struct Inner {
 
 /// The handles every Workshop action needs. Cloning is cheap.
 #[derive(Clone)]
-pub(crate) struct Workbench(Rc<Inner>);
+pub(crate) struct Workshop(Rc<Inner>);
 
-impl Deref for Workbench {
+impl Deref for Workshop {
     type Target = Inner;
     fn deref(&self) -> &Inner {
         &self.0
@@ -241,7 +242,7 @@ pub(crate) fn open(app: &gtk::Application, server: Server, path: PathBuf, data: 
     let chrome = chrome(&window, &panel, preferences, &data, &hints);
     let (sender, receiver) = events::channel();
     let navigation = Navigator::new(&window, &chrome.deck, &panel.status, &data);
-    let bench = Workbench(Rc::new(Inner {
+    let bench = Workshop(Rc::new(Inner {
         window: window.downgrade(),
         deck: chrome.deck.clone(),
         panel,
@@ -283,14 +284,10 @@ pub(crate) fn open(app: &gtk::Application, server: Server, path: PathBuf, data: 
         &[&kajo::commands::palette_chord(kajo::commands::Platform::Linux).gtk_accelerator()],
     );
     let host = PluginHost {
-        window: window.downgrade(),
-        repo: bench.panel.repo.clone(),
-        deck: bench.deck.clone(),
-        status: bench.panel.status.clone(),
+        bench: bench.clone(),
         plugins: Instrument::new(&chrome.controls[1]),
         graph: Instrument::new(&chrome.controls[2]),
         palette: chrome.palette.clone(),
-        data,
         history: Rc::default(),
         hints,
     };
@@ -334,9 +331,13 @@ pub(crate) fn open(app: &gtk::Application, server: Server, path: PathBuf, data: 
     }
 }
 
-impl Workbench {
-    fn window(&self) -> Option<gtk::ApplicationWindow> {
+impl Workshop {
+    pub(crate) fn window(&self) -> Option<gtk::ApplicationWindow> {
         self.window.upgrade()
+    }
+
+    pub(crate) fn data(&self) -> &Path {
+        &self.data
     }
 
     fn status(&self, text: &str) {
@@ -404,16 +405,16 @@ impl Workbench {
             }
         });
         panel.layout.add_controller(escape);
-        let wire = |button: &gtk::Button, run: fn(&Workbench)| {
+        let wire = |button: &gtk::Button, run: fn(&Workshop)| {
             let bench = self.clone();
             button.connect_clicked(move |_| run(&bench));
         };
-        wire(&panel.back, Workbench::dismiss);
-        wire(&panel.add, Workbench::add_project);
-        wire(&panel.register, Workbench::register_worktree);
-        wire(&panel.open_selected, Workbench::open_selected_worktree);
-        wire(&panel.inspect, Workbench::inspect_input);
-        wire(&panel.paste, Workbench::paste_and_inspect);
+        wire(&panel.back, Workshop::dismiss);
+        wire(&panel.add, Workshop::add_project);
+        wire(&panel.register, Workshop::register_worktree);
+        wire(&panel.open_selected, Workshop::open_selected_worktree);
+        wire(&panel.inspect, Workshop::inspect_input);
+        wire(&panel.paste, Workshop::paste_and_inspect);
         panel.name.connect_activate({
             let add = panel.add.clone();
             move |_| add.emit_clicked()
@@ -1092,122 +1093,122 @@ impl Workbench {
 }
 
 /// What a built-in command does on Linux.
-type Run = Rc<dyn Fn(&Workbench)>;
+type Run = Rc<dyn Fn(&Workshop)>;
 
 /// Each built-in command this desktop runs, by registry ID. Titles,
 /// details and keys come from the registry; the Workspaces and Git Graph
 /// commands are added by their own modules.
 fn command_table() -> Vec<(&'static str, Run)> {
-    fn method(action: fn(&Workbench)) -> Run {
+    fn method(action: fn(&Workshop)) -> Run {
         Rc::new(action)
     }
     vec![
-        ("builtin.new-shell", method(Workbench::new_shell)),
+        ("builtin.new-shell", method(Workshop::new_shell)),
         (
             "builtin.close-pane",
-            Rc::new(|bench: &Workbench| bench.deck.close_active()),
+            Rc::new(|bench: &Workshop| bench.deck.close_active()),
         ),
-        ("builtin.rename-tab", method(Workbench::rename_tab)),
+        ("builtin.rename-tab", method(Workshop::rename_tab)),
         (
             "builtin.move-tab-left",
-            Rc::new(|bench: &Workbench| bench.deck.move_tab(-1)),
+            Rc::new(|bench: &Workshop| bench.deck.move_tab(-1)),
         ),
         (
             "builtin.move-tab-right",
-            Rc::new(|bench: &Workbench| bench.deck.move_tab(1)),
+            Rc::new(|bench: &Workshop| bench.deck.move_tab(1)),
         ),
         (
             "builtin.next-tab",
-            Rc::new(|bench: &Workbench| bench.deck.cycle(true)),
+            Rc::new(|bench: &Workshop| bench.deck.cycle(true)),
         ),
         (
             "builtin.previous-tab",
-            Rc::new(|bench: &Workbench| bench.deck.cycle(false)),
+            Rc::new(|bench: &Workshop| bench.deck.cycle(false)),
         ),
         (
             "builtin.split-terminal",
-            Rc::new(|bench: &Workbench| bench.split(false)),
+            Rc::new(|bench: &Workshop| bench.split(false)),
         ),
         (
             "builtin.split-terminal-below",
-            Rc::new(|bench: &Workbench| bench.split(true)),
+            Rc::new(|bench: &Workshop| bench.split(true)),
         ),
         (
             "builtin.focus-other-pane",
-            Rc::new(|bench: &Workbench| bench.deck.focus_other()),
+            Rc::new(|bench: &Workshop| bench.deck.focus_other()),
         ),
         (
             "builtin.widen-pane",
-            Rc::new(|bench: &Workbench| bench.deck.resize_pane(48)),
+            Rc::new(|bench: &Workshop| bench.deck.resize_pane(48)),
         ),
         (
             "builtin.narrow-pane",
-            Rc::new(|bench: &Workbench| bench.deck.resize_pane(-48)),
+            Rc::new(|bench: &Workshop| bench.deck.resize_pane(-48)),
         ),
-        ("builtin.back-to-terminal", method(Workbench::dismiss)),
-        ("builtin.return", method(Workbench::open_return)),
+        ("builtin.back-to-terminal", method(Workshop::dismiss)),
+        ("builtin.return", method(Workshop::open_return)),
         (
             "builtin.terminal-settings",
-            method(Workbench::terminal_settings),
+            method(Workshop::terminal_settings),
         ),
         (
             "builtin.find-in-terminal",
-            Rc::new(|bench: &Workbench| bench.find(None)),
+            Rc::new(|bench: &Workshop| bench.find(None)),
         ),
         (
             "builtin.next-match",
-            Rc::new(|bench: &Workbench| bench.find(Some(true))),
+            Rc::new(|bench: &Workshop| bench.find(Some(true))),
         ),
         (
             "builtin.previous-match",
-            Rc::new(|bench: &Workbench| bench.find(Some(false))),
+            Rc::new(|bench: &Workshop| bench.find(Some(false))),
         ),
         (
             "builtin.increase-text-size",
-            Rc::new(|bench: &Workbench| bench.deck.zoom(Some(1))),
+            Rc::new(|bench: &Workshop| bench.deck.zoom(Some(1))),
         ),
         (
             "builtin.decrease-text-size",
-            Rc::new(|bench: &Workbench| bench.deck.zoom(Some(-1))),
+            Rc::new(|bench: &Workshop| bench.deck.zoom(Some(-1))),
         ),
         (
             "builtin.reset-text-size",
-            Rc::new(|bench: &Workbench| bench.deck.zoom(None)),
+            Rc::new(|bench: &Workshop| bench.deck.zoom(None)),
         ),
         (
             "builtin.open-worktree-shell",
-            Rc::new(|bench: &Workbench| bench.open_folder_shell(true)),
+            Rc::new(|bench: &Workshop| bench.open_folder_shell(true)),
         ),
         (
             "builtin.open-selected-worktree",
-            method(Workbench::open_selected_worktree),
+            method(Workshop::open_selected_worktree),
         ),
         (
             "builtin.open-directory-shell",
-            Rc::new(|bench: &Workbench| bench.open_folder_shell(false)),
+            Rc::new(|bench: &Workshop| bench.open_folder_shell(false)),
         ),
-        ("builtin.start-agent", method(Workbench::start_agent)),
-        ("builtin.next-attention", method(Workbench::next_attention)),
-        ("builtin.review-changes", method(Workbench::review_changes)),
-        ("builtin.open-file", method(Workbench::open_file)),
+        ("builtin.start-agent", method(Workshop::start_agent)),
+        ("builtin.next-attention", method(Workshop::next_attention)),
+        ("builtin.review-changes", method(Workshop::review_changes)),
+        ("builtin.open-file", method(Workshop::open_file)),
         (
             "builtin.open-file-reference",
-            method(Workbench::open_file_reference),
+            method(Workshop::open_file_reference),
         ),
-        ("builtin.inspect-commit", method(Workbench::inspect_commit)),
-        ("builtin.workshop", method(Workbench::toggle_workshop)),
-        ("builtin.agent-sessions", method(Workbench::agent_sessions)),
+        ("builtin.inspect-commit", method(Workshop::inspect_commit)),
+        ("builtin.workshop", method(Workshop::toggle_workshop)),
+        ("builtin.agent-sessions", method(Workshop::agent_sessions)),
         (
             "builtin.ohjaa-briefing",
-            Rc::new(|bench: &Workbench| bench.run_tool(ToolView::Ohjaa)),
+            Rc::new(|bench: &Workshop| bench.run_tool(ToolView::Ohjaa)),
         ),
         (
             "builtin.vessa-token-usage",
-            Rc::new(|bench: &Workbench| bench.run_tool(ToolView::Vessa)),
+            Rc::new(|bench: &Workshop| bench.run_tool(ToolView::Vessa)),
         ),
         (
             "builtin.sykli-proof-status",
-            Rc::new(|bench: &Workbench| bench.run_tool(ToolView::Sykli)),
+            Rc::new(|bench: &Workshop| bench.run_tool(ToolView::Sykli)),
         ),
     ]
 }
