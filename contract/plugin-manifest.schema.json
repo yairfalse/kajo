@@ -13,7 +13,7 @@
       "minLength": 1,
       "maxLength": 80,
       "x-kajo-max-bytes": 80,
-      "pattern": "^[a-z0-9-][a-z0-9.-]*$",
+      "pattern": "^[a-z0-9][a-z0-9.-]*$",
       "not": {"pattern": "^(builtin(\\..*)?|kajo\\.(git|workflow)|.*\\.json)$"}
     },
     "label": {"$ref": "#/$defs/label"},
@@ -37,10 +37,10 @@
       "default": []
     },
     "environment": {
-      "description": "Environment variables Kajo passes when they are set, besides HOME, LANG, LC_ALL and TMPDIR. Kajo's own KAJO_ variables are never passed.",
+      "description": "Environment variables Kajo passes when they are set, besides HOME, LANG, LC_ALL and TMPDIR. PATH stays Kajo's fixed one, and Kajo's own KAJO_ variables are never passed.",
       "type": "array",
       "maxItems": 32,
-      "items": {"type": "string", "maxLength": 80, "pattern": "^(?!KAJO_)[A-Za-z_][A-Za-z0-9_]*$"},
+      "items": {"type": "string", "maxLength": 80, "pattern": "^(?!KAJO_|PATH$)[A-Za-z_][A-Za-z0-9_]*$"},
       "default": []
     },
     "output": {

@@ -695,7 +695,15 @@ pub fn remove_plugin(directory: &Path, id: &str) -> Result<()> {
     }
     let _lock = lock_config(directory)?;
     match fs::remove_file(folder(directory).join(format!("{id}.json"))) {
-        Ok(()) => Ok(()),
+        Ok(()) => {
+            // Registered again later, it starts on.
+            let mut switches = load_switches(directory)?;
+            if switches.disabled.iter().any(|disabled| disabled == id) {
+                switches.disabled.retain(|disabled| disabled != id);
+                crate::core::save_json(&directory.join("disabled-plugins.json"), &switches)?;
+            }
+            Ok(())
+        }
         Err(error) if error.kind() == io::ErrorKind::NotFound && is_bundled(id) => Err(Error::new(
             format!("{id} comes with Kajo. Switch it off with kajo plugin disable {id}."),
         )),
@@ -758,6 +766,10 @@ impl Manifest {
             "{} ({})\nExecutable: {:?}",
             self.label, self.id, self.executable
         );
+        match find_program(&self.executable, kajo_home().as_deref()) {
+            Some(found) => summary.push_str(&format!("\nProgram found: {}", found.display())),
+            None => summary.push_str("\nProgram not found"),
+        }
         if !self.arguments.is_empty() {
             summary.push_str(&format!("\nArguments: {:?}", self.arguments));
         }
@@ -848,7 +860,7 @@ impl Manifest {
             .position(|name| !environment_name(name))
         {
             return Some(format!(
-                "environment[{index}] must be a variable name of letters, digits and _, not starting with KAJO_"
+                "environment[{index}] must be a variable name of letters, digits and _, not PATH and not starting with KAJO_"
             ));
         }
         if self.commands.is_empty() || self.commands.len() > COMMAND_LIMIT {
@@ -1180,6 +1192,7 @@ fn program_name(path: &Path) -> bool {
 fn environment_name(value: &str) -> bool {
     let mut bytes = value.bytes();
     value.len() <= ID_BYTES
+        && value != "PATH"
         && !value.starts_with("KAJO_")
         && bytes
             .next()

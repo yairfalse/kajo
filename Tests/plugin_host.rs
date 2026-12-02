@@ -1061,6 +1061,15 @@ fn the_workflow_plugin_says_why_a_tool_failed() {
     let workflow = Workflow::new();
     workflow.says("sykli", "", 2);
     workflow.says_on_stderr("sykli", "\nerror: not inside a git repository\n\n");
+    // What a tool could not give leaves the view partial.
+    let reply = workflow.reply("proof");
+    assert!(
+        reply["view"]["partial"]
+            .as_str()
+            .unwrap()
+            .starts_with("sykli printed no JSON (exit 2)"),
+        "{reply}"
+    );
     let proof = workflow.rows_of(PROOF);
     assert_eq!(proof.len(), 1, "{proof:?}");
     assert!(
@@ -1488,6 +1497,22 @@ fn a_plugin_switched_off_is_not_offered_until_switched_on() {
     }
     let reply = stdout_json(&kajo(&data, &scratch.0, &["plugin", "run", "example.echo"]));
     assert_eq!(reply["view"]["title"], "Echo");
+    // Removing a plugin forgets it was off: registered again, it is on.
+    assert!(
+        kajo(&data, &scratch.0, &["plugin", "disable", "example.echo"])
+            .status
+            .success()
+    );
+    assert!(
+        kajo(&data, &scratch.0, &["plugin", "remove", "example.echo"])
+            .status
+            .success()
+    );
+    let switches = fs::read_to_string(data.join("disabled-plugins.json")).unwrap();
+    assert!(!switches.contains("example.echo"), "{switches}");
+    assert!(kajo(&data, &scratch.0, &import).status.success());
+    let reply = stdout_json(&kajo(&data, &scratch.0, &["plugin", "run", "example.echo"]));
+    assert_eq!(reply["view"]["title"], "Echo");
     let unknown = kajo(&data, &scratch.0, &["plugin", "disable", "example.none"]);
     assert_eq!(
         stderr_text(&unknown),
@@ -1577,6 +1602,7 @@ fn every_registration_shows_what_it_runs_and_can_be_found_again() {
     let (preview, applied) = import(&manifest);
     let summary = String::from_utf8(preview.stdout).unwrap();
     for shown in [
+        "Program found: /bin/cat",
         "[\"first\"]",
         "Requires: git",
         "Environment: NAMED",

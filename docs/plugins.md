@@ -69,7 +69,7 @@ part.
 | `executable` | An absolute path, or a program name that Kajo finds beside `kajo`, then on `PATH`, then in `~/.local/bin`, `~/.cargo/bin`, `/opt/homebrew/bin` and `/usr/local/bin`. A plugin whose program is not found is listed as missing and not offered. |
 | `arguments`, `commands[].arguments` | Literal arguments: the manifest's, then the command's, so one manifest covers a tool's several commands. |
 | `requires` (manifest or command) | Other tools the plugin reads, found the same way. A command is offered only when Kajo finds them all; a JSON plugin receives their paths in the request's `tools`. |
-| `environment` | Variables Kajo passes when they are set, besides `HOME`, `LANG`, `LC_ALL` and `TMPDIR`. A `KAJO_` name is refused. |
+| `environment` | Variables Kajo passes when they are set, besides `HOME`, `LANG`, `LC_ALL` and `TMPDIR`. `PATH` stays Kajo's fixed one, and a `KAJO_` name is refused. |
 | `commands[].context` | `none`, `worktree`, `selection` or `worktree_selection`: what Kajo sends. |
 | `commands[].pinned` | The command also gets a button in the title bar, like **Git Graph**. One per plugin; Kajo shows at most three, bundled first, and the rest stay in the palette. |
 | `commands[].hidden`, `confirm`, `timeout_seconds` | Leave it out of the palette for row actions; ask before each run; stop it after 1–60 seconds (8 by default). |

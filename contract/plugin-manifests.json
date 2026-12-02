@@ -104,7 +104,13 @@
       "case": "Kajo's own variables are never passed to a plugin",
       "manifest": {"version": 1, "id": "example", "label": "Example", "executable": "/bin/cat",
                    "environment": ["KAJO_PANE_TOKEN"], "commands": [{"id": "show", "label": "Show"}]},
-      "expect": {"error": "Invalid plugin manifest: environment[0] must be a variable name of letters, digits and _, not starting with KAJO_."}
+      "expect": {"error": "Invalid plugin manifest: environment[0] must be a variable name of letters, digits and _, not PATH and not starting with KAJO_."}
+    },
+    {
+      "case": "PATH stays Kajo's fixed one",
+      "manifest": {"version": 1, "id": "example", "label": "Example", "executable": "/bin/cat",
+                   "environment": ["PATH"], "commands": [{"id": "show", "label": "Show"}]},
+      "expect": {"error": "Invalid plugin manifest: environment[0] must be a variable name of letters, digits and _, not PATH and not starting with KAJO_."}
     },
     {
       "case": "at most one command is pinned",

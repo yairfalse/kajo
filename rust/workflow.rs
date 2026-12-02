@@ -96,7 +96,12 @@ pub fn invoke(request: Invocation) -> Result<View> {
         }
     };
     let text = format!("Worktree: {}", worktree.display());
-    let partial = part.partial.clone();
+    // The tool's own word that it is partial, or else what it could not give.
+    let unknown = part.status.kept.iter().find(|row| row.label == "Unknown");
+    let partial = part
+        .partial
+        .clone()
+        .or_else(|| unknown.map(|row| row.detail.clone()));
     // Count the text and the partial reason as Kajo reads them: JSON, where a
     // quote, a backslash or a control character takes more bytes.
     let heading = serde_json::to_string(&text)?.len() + serde_json::to_string(&partial)?.len();

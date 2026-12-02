@@ -150,7 +150,7 @@ names the field and the rule, such as
 | Your plugins in the plugins folder | 32, plus bundled Git and Workflow |
 | Pinned commands | 1 per manifest; Kajo shows 3, bundled first |
 | `requires` | at most 16 tools per manifest and per command |
-| `environment` | at most 32 names, none starting with `KAJO_` |
+| `environment` | at most 32 names, not `PATH` and none starting with `KAJO_` |
 | View `partial` | 1–8192 bytes, not blank |
 | Plugin runs at once, all plugins together | 4; a fifth is refused, not queued |
 | Deadline per run | 8 s, or the command's `timeout_seconds`, 1–60 |
