@@ -1,0 +1,43 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "de344d0cd089805d988e29253d01b1e597ffacdc",
+  "head": "c95c94a28dd0baaac69ceb692c4aad63aea8aef5",
+  "base": "2ac01705fa8bab940d289bdeafec84f7630ef009",
+  "level": "blocking",
+  "findings": [
+    {
+      "level": "blocking",
+      "text": "rust/plugin.rs:208 — A previously valid user registration named `kajo.workflow` now disables every plugin, even when Workflow is unavailable, and macOS Manage Plugins cannot remove the conflicting entry because it uses the failed load result."
+    },
+    {
+      "level": "blocking",
+      "text": "rust/workflow.rs:295 — Toimija and Sykli output is buffered without a byte limit before row fitting, so a noisy tool can exhaust memory within the plugin deadline."
+    },
+    {
+      "level": "blocking",
+      "text": "rust/workflow.rs:199 — Ohjaa and Vessa reports are forwarded without accounting for their serialized size, so two full 128 KiB streams containing malformed UTF-8 can expand past the 1 MiB reply limit and cause Kajo to discard the entire report."
+    },
+    {
+      "level": "look",
+      "text": "Makefile:130 — The macOS installer puts Workflow inside the app bundle, so the installed `kajo` CLI cannot find `kajo.workflow` beside itself when run by ID."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [
+    "claude"
+  ],
+  "independent": "yes",
+  "at": 1796223962,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v2",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0,
+  "reviewer_program": {
+    "path": "/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js",
+    "sha256": "0e0c66f50074965a40cbd12f625b0a35963baf41bbd8c201a93e32fddbe2e073",
+    "interpreter": {
+      "path": "/opt/homebrew/Cellar/node/26.13.1/bin/node",
+      "sha256": "a56388d53be92f39c69f60e25f18ef2d6c84b9692c67ac03fe4f9f208c40c208"
+    }
+  }
+}
