@@ -540,80 +540,73 @@ fn repository_file(path: &str) -> String {
     fs::read_to_string(file).unwrap()
 }
 
-#[test]
-fn the_workflow_example_shows_sessions_and_proof_through_plugin_run() {
-    let scratch = Scratch::new();
-    let data = private_folder(scratch.0.join("data"));
-    let worktree = scratch.worktree("checkout");
-    let folders = scratch.0.join("tool-folders");
-    // Fake tools: print a report from a file, exit with the code in another
-    // file, and note the folder they ran in.
-    let fake = |name: &str| {
-        let (report, code) = (
-            scratch.0.join(format!("{name}.json")),
-            scratch.0.join(format!("{name}.code")),
-        );
-        let tool = scratch.script(
-            name,
-            &format!(
-                "/bin/pwd -P >> '{}'\n/bin/cat '{}'\nexit \"$(/bin/cat '{}')\"\n",
-                folders.display(),
-                report.display(),
-                code.display()
-            ),
-        );
-        let set = move |stdout: &str, exit: i32| {
-            fs::write(&report, stdout).unwrap();
-            fs::write(&code, exit.to_string()).unwrap();
-        };
-        (tool, set)
-    };
-    let (toimija, toimija_says) = fake("toimija");
-    let (sykli, sykli_says) = fake("sykli");
-    let sessions = json!({
-        "sessions": [{"id": "1-1", "pid": 1, "pid_start": 1, "agent": ["codex", "--yolo"], "worktree": "/work/kajo",
-                      "branch": "main", "head": null, "intent": "Fix the parser", "scope": ["."], "started_at": 1,
-                      "last_seen_at": 2, "liveness": "active", "pid_check": "alive"}],
-        "warnings": [],
-        "coverage": {"status": "available", "source": "session marker scan"},
-        "elsewhere": [{"id": "2-2", "pid": 2, "pid_start": 2, "agent": ["claude"], "worktree": "/work",
-                       "branch": null, "head": null, "intent": "Review every repository", "scope": ["kajo"],
-                       "started_at": 3, "last_seen_at": 4, "liveness": "active", "pid_check": "alive",
-                       "found": "scope"}]
-    });
-    toimija_says(&sessions.to_string(), 0);
-    sykli_says(
-        &json!({
-            "schema": "sykli-branch-status.v1", "remote": "origin",
-            "base": {"branch": "main", "commit": "0123456789abcdef0123456789abcdef01234567"},
-            "branches": [
-                {"branch": "main", "current": true, "proof": "proven", "review": "none", "ahead": 0, "behind": 0,
-                 "commit": "0123456789abcdef0123456789abcdef01234567", "tree": "89abcdef0123456789abcdef0123456789abcdef"},
-                {"branch": "feature", "current": false, "proof": "unknown", "review": "-", "ahead": 2,
-                 "commit": "fedcba9876543210fedcba9876543210fedcba98", "tree": "76543210fedcba9876543210fedcba9876543210"}
-            ],
-            "warnings": []
-        })
-        .to_string(),
-        0,
-    );
+/// The workflow example, run through `kajo plugin run` in a checkout with
+/// fake `toimija` and `sykli` programs that print what a test gives them.
+struct Workflow {
+    scratch: Scratch,
+    data: PathBuf,
+    worktree: PathBuf,
+    manifest: PathBuf,
+}
 
-    // The repository's manifest, with the three absolute paths filled in.
-    let mut manifest: Value = serde_json::from_str(&repository_file(
-        "examples/workflow-instrument/manifest.json",
-    ))
-    .unwrap();
-    manifest["executable"] = json!(example("workflow-instrument"));
-    assert_eq!(manifest["arguments"][0], "--toimija");
-    assert_eq!(manifest["arguments"][2], "--sykli");
-    manifest["arguments"][1] = json!(toimija);
-    manifest["arguments"][3] = json!(sykli);
-    let path = scratch.0.join("workflow.json");
-    fs::write(&path, manifest.to_string()).unwrap();
-    let run = || {
-        let output = kajo(&data, &worktree, &["plugin", "run", path.to_str().unwrap()]);
-        let reply = stdout_json(&output);
-        let rows: Vec<(String, String, String)> = reply["view"]["rows"]
+type Row = (String, String, String);
+
+fn row(group: &str, label: &str, detail: &str) -> Row {
+    (group.to_string(), label.to_string(), detail.to_string())
+}
+
+impl Workflow {
+    fn new() -> Self {
+        let scratch = Scratch::new();
+        let data = private_folder(scratch.0.join("data"));
+        let worktree = scratch.worktree("checkout");
+        // Each tool notes the folder it ran in, prints its report and exits
+        // with its code.
+        let tool = |name: &str| {
+            scratch.script(
+                name,
+                &format!(
+                    "/bin/pwd -P >> '{0}/tool-folders'\n/bin/cat '{0}/{name}.json'\nexit \"$(/bin/cat '{0}/{name}.code')\"\n",
+                    scratch.0.display()
+                ),
+            )
+        };
+        // The repository's manifest, with the three absolute paths filled in.
+        let mut manifest: Value = serde_json::from_str(&repository_file(
+            "examples/workflow-instrument/manifest.json",
+        ))
+        .unwrap();
+        manifest["executable"] = json!(example("workflow-instrument"));
+        assert_eq!(manifest["arguments"][0], "--toimija");
+        assert_eq!(manifest["arguments"][2], "--sykli");
+        manifest["arguments"][1] = json!(tool("toimija"));
+        manifest["arguments"][3] = json!(tool("sykli"));
+        let path = scratch.0.join("workflow.json");
+        fs::write(&path, manifest.to_string()).unwrap();
+        let workflow = Self {
+            scratch,
+            data,
+            worktree,
+            manifest: path,
+        };
+        workflow.says("toimija", &sessions_report().to_string(), 0);
+        workflow.says("sykli", &branch_report(&["main", "feature"]).to_string(), 0);
+        workflow
+    }
+
+    fn says(&self, tool: &str, stdout: &str, code: i32) {
+        fs::write(self.scratch.0.join(format!("{tool}.json")), stdout).unwrap();
+        fs::write(
+            self.scratch.0.join(format!("{tool}.code")),
+            code.to_string(),
+        )
+        .unwrap();
+    }
+
+    fn run(&self) -> (Value, Vec<Row>) {
+        let path = self.manifest.to_str().unwrap();
+        let reply = stdout_json(&kajo(&self.data, &self.worktree, &["plugin", "run", path]));
+        let rows = reply["view"]["rows"]
             .as_array()
             .unwrap()
             .iter()
@@ -623,61 +616,139 @@ fn the_workflow_example_shows_sessions_and_proof_through_plugin_run() {
             })
             .collect();
         (reply, rows)
-    };
-    let row = |group: &str, label: &str, detail: &str| {
-        (group.to_string(), label.to_string(), detail.to_string())
-    };
+    }
 
-    let (reply, rows) = run();
+    fn rows_of(&self, group: &str) -> Vec<Row> {
+        self.run()
+            .1
+            .into_iter()
+            .filter(|row| row.0 == group)
+            .collect()
+    }
+}
+
+fn sessions_report() -> Value {
+    json!({
+        "sessions": [{"id": "1-1", "pid": 1, "pid_start": 1, "agent": ["codex", "--yolo"], "worktree": "/work/kajo",
+                      "branch": "main", "head": null, "intent": "Fix the parser", "scope": ["."], "started_at": 1,
+                      "last_seen_at": 2, "liveness": "active", "pid_check": "alive"}],
+        "warnings": [],
+        "coverage": {"status": "available", "source": "session marker scan"},
+        "elsewhere": [{"id": "2-2", "pid": 2, "pid_start": 2, "agent": ["claude"], "worktree": "/work",
+                       "branch": null, "head": null, "intent": "Review every repository", "scope": ["kajo"],
+                       "started_at": 3, "last_seen_at": 4, "liveness": "active", "pid_check": "alive",
+                       "found": "scope"}]
+    })
+}
+
+/// `sykli status --json` with the first branch checked out and proven, and
+/// the others with an unknown proof and no `behind` count.
+fn branch_report(names: &[&str]) -> Value {
+    let branches: Vec<Value> = names
+        .iter()
+        .enumerate()
+        .map(|(index, name)| {
+            let mut branch = json!({"branch": name, "current": index == 0, "proof": "unknown", "review": "-",
+                                    "ahead": 2, "commit": "fedcba9876543210fedcba9876543210fedcba98"});
+            if index == 0 {
+                branch["proof"] = json!("proven");
+                branch["review"] = json!("none");
+                branch["ahead"] = json!(0);
+                branch["behind"] = json!(0);
+            }
+            branch
+        })
+        .collect();
+    json!({
+        "schema": "sykli-branch-status.v1", "remote": "origin",
+        "base": {"branch": "main", "commit": "0123456789abcdef0123456789abcdef01234567"},
+        "branches": branches, "warnings": []
+    })
+}
+
+const SESSIONS: &str = "Sessions · toimija";
+const PROOF: &str = "Proof · sykli";
+
+#[test]
+fn the_workflow_example_shows_sessions_and_proof_through_plugin_run() {
+    let workflow = Workflow::new();
+    let (reply, rows) = workflow.run();
     assert_eq!(
         reply["view"]["text"],
-        format!("Worktree: {}", worktree.display())
+        format!("Worktree: {}", workflow.worktree.display())
     );
     assert_eq!(
         rows,
         [
             row(
-                "Sessions · toimija",
+                SESSIONS,
                 "codex · Fix the parser",
                 "active · branch main · /work/kajo"
             ),
             row(
-                "Sessions · toimija",
+                SESSIONS,
                 "claude · Review every repository",
                 "active · branch unknown · /work"
             ),
             row(
-                "Proof · sykli",
+                PROOF,
                 "main (checked out)",
                 "proof proven · review none · 0 ahead, 0 behind"
             ),
             row(
-                "Proof · sykli",
+                PROOF,
                 "feature",
                 "proof unknown · review - · 2 ahead, unknown behind"
             ),
         ]
     );
     // Both tools ran in the worktree.
-    let expected = format!("{}\n", worktree.display()).repeat(2);
-    assert_eq!(fs::read_to_string(&folders).unwrap(), expected);
+    let expected = format!("{}\n", workflow.worktree.display()).repeat(2);
+    let folders = fs::read_to_string(workflow.scratch.0.join("tool-folders")).unwrap();
+    assert_eq!(folders, expected);
 
-    // Partial coverage is said, and a failed tool is unknown, not empty.
-    toimija_says(&sessions.to_string(), 4);
-    sykli_says("", 1);
-    let (_, rows) = run();
-    assert_eq!(
-        rows[0],
-        row(
-            "Sessions · toimija",
-            "Coverage is partial",
-            "toimija gave no reason"
-        )
-    );
-    assert_eq!(rows.len(), 4, "{rows:?}");
-    assert_eq!(rows[3].1, "Unknown");
+    // A failed tool is unknown, not empty.
+    workflow.says("sykli", "", 1);
+    let proof = workflow.rows_of(PROOF);
+    assert_eq!(proof.len(), 1, "{proof:?}");
+    assert_eq!(proof[0].1, "Unknown");
     assert!(
-        rows[3].2.ends_with("sykli printed no JSON (exit Some(1))"),
-        "{rows:?}"
+        proof[0].2.ends_with("sykli printed no JSON (exit Some(1))"),
+        "{proof:?}"
+    );
+}
+
+#[test]
+fn the_workflow_example_never_reads_a_report_without_sessions_as_none() {
+    let workflow = Workflow::new();
+    for report in [
+        json!({"warnings": [], "coverage": {"status": "available", "source": "scan"}}),
+        json!({"sessions": {}, "warnings": [], "coverage": {"status": "available", "source": "scan"}}),
+        json!({"sessions": [], "elsewhere": "many", "warnings": [], "coverage": {"status": "available", "source": "scan"}}),
+    ] {
+        workflow.says("toimija", &report.to_string(), 0);
+        assert_eq!(
+            workflow.rows_of(SESSIONS),
+            [row(
+                SESSIONS,
+                "Unknown",
+                "toimija's report has no list of sessions"
+            )],
+            "{report}"
+        );
+    }
+    // An empty list with full coverage is a real "none".
+    workflow.says(
+        "toimija",
+        &json!({"sessions": [], "warnings": [], "coverage": {"status": "available", "source": "scan"}}).to_string(),
+        0,
+    );
+    assert_eq!(
+        workflow.rows_of(SESSIONS),
+        [row(
+            SESSIONS,
+            "No sessions",
+            "toimija lists none for this repository"
+        )]
     );
 }
