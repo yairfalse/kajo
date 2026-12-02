@@ -1,0 +1,63 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "93ed40c82bd66e7b58a6e7c350e3f932f3c1ce78",
+  "head": "d987180c58dacd1e935cbc7ef33a3ea84e10e8c3",
+  "base": "3b848a60602c1beac2eeec6d61b79a59d41ff03d",
+  "level": "blocking",
+  "findings": [
+    {
+      "level": "blocking",
+      "text": "`d987180` commit body, line 1 — The reviewer-facing `Review (look)` label attempts to assign the finding’s severity."
+    },
+    {
+      "level": "blocking",
+      "text": "`ddc9132` commit body, line 2 — The reviewer-facing note directs the reviewer to keep the proposed row-truncation behavior."
+    },
+    {
+      "level": "blocking",
+      "text": "`e52c296` commit body, line 1 — The `Review:` note addresses the reviewer and tells them what signal should reach the reader."
+    },
+    {
+      "level": "blocking",
+      "text": "`ec48a6b` commit body, line 3 — The reviewer-facing note directs the reviewer to accept `Unknown` as the missing-data behavior."
+    },
+    {
+      "level": "blocking",
+      "text": "`d1e2782` commit body, line 3 — The reviewer-facing note directs the reviewer to accept `Locations::data_path` as the fix."
+    },
+    {
+      "level": "blocking",
+      "text": "`examples/workflow-instrument/main.rs:107` — A Toimija report that exits 4 with a missing or malformed session list takes the early return and drops the exit code, coverage reason, and source warnings."
+    },
+    {
+      "level": "blocking",
+      "text": "`examples/workflow-instrument/main.rs:146` — Toimija warnings come after every session row, so truncation can hide source warnings that repository instructions require the instrument to preserve."
+    },
+    {
+      "level": "blocking",
+      "text": "`examples/workflow-instrument/main.rs:161` — A Sykli report with the expected version and a missing or malformed `branches` list silently produces no proof rows, hiding that branch proof is unknown."
+    },
+    {
+      "level": "look",
+      "text": "`contract/plugin-manifest.schema.json:74` — The schema rejects an explicit `null` timeout that Kajo accepts as the default eight seconds."
+    },
+    {
+      "level": "look",
+      "text": "`Tests/contract.rs:220` — The contract test reads numeric limits and exercises Kajo’s parser, so a change that breaks a schema pattern or the reply’s `oneOf` can still pass."
+    },
+    {
+      "level": "look",
+      "text": "`sykli.json:1` — This adds runnable checks, but the change contains no CI or enforcement configuration that makes those checks a prerequisite for landing on the default branch."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [
+    "claude"
+  ],
+  "independent": "yes",
+  "at": 1796211857,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v2",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0
+}
