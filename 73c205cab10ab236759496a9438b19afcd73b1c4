@@ -1,0 +1,47 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "73c205cab10ab236759496a9438b19afcd73b1c4",
+  "head": "6bdec7f3c7a254ba7cd471c8b6c2e005241d485b",
+  "base": "2ac01705fa8bab940d289bdeafec84f7630ef009",
+  "level": "blocking",
+  "findings": [
+    {
+      "level": "blocking",
+      "text": "rust/plugin.rs:696 — Registration saves the bare executable name after showing a resolved path for approval, so importing from the CLI and opening the desktop with a different PATH can run a different executable without another review."
+    },
+    {
+      "level": "blocking",
+      "text": "rust/cli.rs:353 — Running `kajo plugin run kajo.workflow` without a command picks Sessions even when Toimija is missing and another Workflow command is available."
+    },
+    {
+      "level": "blocking",
+      "text": "rust/workflow.rs:131 — Successful Ohjaa and Vessa runs still return exit 0 when their output or warnings were cut, so scripts see an incomplete report as complete."
+    },
+    {
+      "level": "blocking",
+      "text": "rust/workflow.rs:208 — When Toimija or Sykli exits 0 and its stderr is truncated, the view shows a warning but can still return exit 0 because the omitted stderr never sets `partial`."
+    },
+    {
+      "level": "look",
+      "text": "rust/workflow_plugin_main.rs:16 — The Workflow executable accepts unsupported request versions and launches the requested tool, while the Git executable rejects unsupported versions."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [
+    "claude"
+  ],
+  "independent": "yes",
+  "at": 1796248574,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v2",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0,
+  "reviewer_program": {
+    "path": "/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js",
+    "sha256": "0e0c66f50074965a40cbd12f625b0a35963baf41bbd8c201a93e32fddbe2e073",
+    "interpreter": {
+      "path": "/opt/homebrew/Cellar/node/26.13.1/bin/node",
+      "sha256": "a56388d53be92f39c69f60e25f18ef2d6c84b9692c67ac03fe4f9f208c40c208"
+    }
+  }
+}
