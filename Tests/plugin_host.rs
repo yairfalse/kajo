@@ -185,3 +185,225 @@ fn a_command_can_set_its_own_deadline_and_the_default_stays_eight_seconds() {
         started.elapsed()
     );
 }
+
+/// `kajo` with its data directory in `data`, run from `directory`.
+fn kajo(data: &Path, directory: &Path, args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_kajo"))
+        .env("KAJO_DATA_DIR", data)
+        .current_dir(directory)
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn private_folder(path: PathBuf) -> PathBuf {
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+    path
+}
+
+/// A plugin that echoes its request back as the view text, and fails on
+/// `bad` with a view that breaks the action limit.
+fn echo_plugin(scratch: &Scratch) -> PathBuf {
+    let reply = scratch.0.join("bad-reply.json");
+    let actions: Vec<Value> = (0..7)
+        .map(|n| json!({"command": "show", "label": format!("Action {n}")}))
+        .collect();
+    fs::write(
+        &reply,
+        json!({"version": 1, "view": {"title": "Bad", "rows": [{"label": "Row", "actions": actions}]}})
+            .to_string(),
+    )
+    .unwrap();
+    let plugin = scratch.script(
+        "echo-plugin",
+        &format!(
+            "request=$(/bin/cat)\n\
+             case \"$request\" in *'\"command\":\"bad\"'*) /bin/cat '{}'; exit 0;; esac\n\
+             case \"$request\" in *'\"command\":\"fail\"'*) echo '{{\"version\":1,\"error\":\"Nothing to show here.\"}}'; exit 0;; esac\n\
+             escaped=$(printf '%s' \"$request\" | /usr/bin/sed 's/\\\\/\\\\\\\\/g; s/\"/\\\\\"/g')\n\
+             printf '{{\"version\":1,\"view\":{{\"title\":\"Echo\",\"text\":\"%s\",\"rows\":[{{\"label\":\"%s\"}}]}}}}' \"$escaped\" \"$(/bin/pwd -P)\"\n",
+            reply.display()
+        ),
+    );
+    let manifest = scratch.0.join("echo.json");
+    fs::write(
+        &manifest,
+        json!({
+            "version": 1, "id": "example.echo", "label": "Echo", "executable": plugin,
+            "commands": [
+                {"id": "show", "label": "Show"},
+                {"id": "tree", "label": "Tree", "context": "worktree"},
+                {"id": "pick", "label": "Pick", "context": "selection"},
+                {"id": "write", "label": "Write", "confirm": true},
+                {"id": "bad", "label": "Bad"},
+                {"id": "fail", "label": "Fail"}
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    manifest
+}
+
+fn stdout_json(output: &std::process::Output) -> Value {
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+fn stderr_text(output: &std::process::Output) -> String {
+    assert!(!output.status.success(), "expected a failure");
+    assert!(output.stdout.is_empty());
+    String::from_utf8(output.stderr.clone()).unwrap()
+}
+
+#[test]
+fn plugin_run_prints_the_validated_reply_and_registers_nothing() {
+    let scratch = Scratch::new();
+    let data = private_folder(scratch.0.join("data"));
+    let manifest = echo_plugin(&scratch);
+    let path = manifest.to_str().unwrap();
+    let worktree = scratch.worktree("checkout");
+    let nested = worktree.join("src");
+    fs::create_dir(&nested).unwrap();
+
+    // The first command by default, with null input and no worktree.
+    let reply = stdout_json(&kajo(&data, &scratch.0, &["plugin", "run", path]));
+    assert_eq!(reply["version"], 1);
+    assert_eq!(reply["view"]["title"], "Echo");
+    let request: Value = serde_json::from_str(reply["view"]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        request,
+        json!({"version": 1, "command": "show", "worktree": null, "input": null})
+    );
+    // Defaults are filled in, as the app sees them.
+    assert_eq!(
+        reply["view"]["rows"][0],
+        json!({"group": "", "label": "/", "detail": "", "actions": []})
+    );
+
+    // A worktree command takes the checkout that contains --worktree or the current folder.
+    for (args, from) in [
+        (vec!["--worktree", "checkout/src"], scratch.0.as_path()),
+        (vec![], nested.as_path()),
+    ] {
+        let mut all = vec!["plugin", "run", path, "tree"];
+        all.extend(args);
+        let reply = stdout_json(&kajo(&data, from, &all));
+        let request: Value = serde_json::from_str(reply["view"]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(request["worktree"], worktree.to_str().unwrap());
+        assert_eq!(
+            reply["view"]["rows"][0]["label"],
+            worktree.to_str().unwrap()
+        );
+    }
+
+    // A selection command gets --input as its selected text.
+    let reply = stdout_json(&kajo(
+        &data,
+        &scratch.0,
+        &["plugin", "run", path, "pick", "--input", "\"abc123\""],
+    ));
+    let request: Value = serde_json::from_str(reply["view"]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(request["input"], "abc123");
+    let missing = kajo(&data, &scratch.0, &["plugin", "run", path, "pick"]);
+    assert_eq!(
+        stderr_text(&missing),
+        "kajo: Select text in the active terminal first.\n"
+    );
+
+    // A confirmed command needs --confirm, as the app asks first.
+    let unconfirmed = kajo(&data, &scratch.0, &["plugin", "run", path, "write"]);
+    assert_eq!(
+        stderr_text(&unconfirmed),
+        "kajo: Confirm this plugin action first. Repeat with --confirm.\n"
+    );
+    stdout_json(&kajo(
+        &data,
+        &scratch.0,
+        &["plugin", "run", path, "write", "--confirm"],
+    ));
+
+    let unknown = kajo(&data, &scratch.0, &["plugin", "run", path, "nope"]);
+    assert_eq!(
+        stderr_text(&unknown),
+        "kajo: Plugin command is not registered.\n"
+    );
+    let error = kajo(&data, &scratch.0, &["plugin", "run", path, "fail"]);
+    assert_eq!(stderr_text(&error), "kajo: Nothing to show here.\n");
+    let input = kajo(
+        &data,
+        &scratch.0,
+        &["plugin", "run", path, "show", "--input", "{"],
+    );
+    assert!(stderr_text(&input).starts_with("kajo: --input must be one JSON value"));
+
+    assert_eq!(
+        fs::read_dir(&data).unwrap().count(),
+        0,
+        "plugin run wrote to the data directory"
+    );
+}
+
+#[test]
+fn plugin_run_shows_the_error_the_app_would_for_an_invalid_view() {
+    let scratch = Scratch::new();
+    let data = private_folder(scratch.0.join("data"));
+    let manifest = echo_plugin(&scratch);
+    let output = kajo(
+        &data,
+        &scratch.0,
+        &["plugin", "run", manifest.to_str().unwrap(), "bad"],
+    );
+    let message = stderr_text(&output);
+    assert!(
+        message.starts_with("kajo: Invalid plugin view"),
+        "{message}"
+    );
+}
+
+#[test]
+fn plugin_run_takes_a_registered_id_and_validates_a_manifest_like_import() {
+    let scratch = Scratch::new();
+    let data = private_folder(scratch.0.join("data"));
+    let manifest = echo_plugin(&scratch);
+    let path = manifest.to_str().unwrap();
+    let missing = kajo(&data, &scratch.0, &["plugin", "run", "example.echo"]);
+    assert_eq!(
+        stderr_text(&missing),
+        "kajo: No plugin has the ID example.echo. Pass a manifest file or register it first.\n"
+    );
+    assert!(
+        kajo(&data, &scratch.0, &["plugin", "import", path, "--apply"])
+            .status
+            .success()
+    );
+    let reply = stdout_json(&kajo(
+        &data,
+        &scratch.0,
+        &["plugin", "run", "example.echo", "show"],
+    ));
+    assert_eq!(reply["view"]["title"], "Echo");
+    // A manifest file gets the same checks as `kajo plugin import`.
+    let relative = scratch.0.join("relative.json");
+    fs::write(
+        &relative,
+        json!({"version": 1, "id": "example.relative", "label": "Relative", "executable": "echo-plugin",
+               "commands": [{"id": "show", "label": "Show"}]})
+        .to_string(),
+    )
+    .unwrap();
+    let refused = kajo(
+        &data,
+        &scratch.0,
+        &["plugin", "run", relative.to_str().unwrap()],
+    );
+    assert_eq!(
+        stderr_text(&refused),
+        "kajo: Use an absolute path to the plugin executable.\n"
+    );
+}

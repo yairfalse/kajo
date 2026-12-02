@@ -10,7 +10,7 @@ use std::{
 #[cfg(target_os = "macos")]
 const OPEN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-const USAGE: &str = "Usage: kajo [open]  (open the desktop app)\n       kajo view json < file.json\n       kajo inspect commit HEX [DIRECTORY]\n       kajo inspect path PATH [DIRECTORY]\n       kajo plugin add ID LABEL [--worktree|--selection|--worktree-selection] [--confirm] -- EXECUTABLE [ARG ...]\n       kajo plugin import MANIFEST [--apply]\n       kajo plugin list\n       kajo plugin remove ID\n       kajo preferences export\n       kajo preferences import FILE [--apply]\nRun the Kajo desktop app before publishing. Inspection is local and read-only.";
+const USAGE: &str = "Usage: kajo [open]  (open the desktop app)\n       kajo view json < file.json\n       kajo inspect commit HEX [DIRECTORY]\n       kajo inspect path PATH [DIRECTORY]\n       kajo plugin add ID LABEL [--worktree|--selection|--worktree-selection] [--confirm] -- EXECUTABLE [ARG ...]\n       kajo plugin import MANIFEST [--apply]\n       kajo plugin run MANIFEST|ID [COMMAND] [--worktree PATH] [--input JSON] [--confirm]\n       kajo plugin list\n       kajo plugin remove ID\n       kajo preferences export\n       kajo preferences import FILE [--apply]\nRun the Kajo desktop app before publishing. Inspection is local and read-only.";
 
 #[cfg(target_os = "macos")]
 fn open_desktop() -> Result<()> {
@@ -201,6 +201,7 @@ fn manage_plugin(action: &str, args: &[String]) -> Result<()> {
                 println!("{}\t{}", manifest.id, manifest.label);
             }
         }
+        ("run", [target, rest @ ..]) => run_plugin(target, rest)?,
         ("remove", [id]) => {
             plugin::remove_plugin(&Locations::resolve()?.data, id)?;
             println!("Removed {id}. Open Plugins in Kajo to refresh the list.");
@@ -244,6 +245,87 @@ fn manage_plugin(action: &str, args: &[String]) -> Result<()> {
         }
         _ => return Err(Error::new(USAGE)),
     }
+    Ok(())
+}
+
+/// Run one plugin command as the app would and print the validated reply.
+/// Nothing is registered or written.
+fn run_plugin(target: &str, args: &[String]) -> Result<()> {
+    use kajo::plugin::{self, Reply};
+    use serde_json::Value;
+    use std::path::Path;
+
+    let (command, mut flags) = match args {
+        [first, rest @ ..] if !first.starts_with("--") => (Some(first.as_str()), rest),
+        _ => (None, args),
+    };
+    let (mut worktree, mut input, mut confirm) = (None, None, false);
+    while let Some(flag) = flags.first() {
+        match (flag.as_str(), flags.get(1)) {
+            ("--worktree", Some(path)) if worktree.is_none() => {
+                worktree = Some(env::current_dir()?.join(path));
+                flags = &flags[2..];
+            }
+            ("--input", Some(json)) if input.is_none() => {
+                input = Some(serde_json::from_str(json).map_err(|error| {
+                    Error::new(format!(
+                        "--input must be one JSON value, such as '\"text\"' or '{{\"id\":7}}': {error}"
+                    ))
+                })?);
+                flags = &flags[2..];
+            }
+            ("--confirm", _) if !confirm => {
+                confirm = true;
+                flags = &flags[1..];
+            }
+            _ => return Err(Error::new(USAGE)),
+        }
+    }
+    let manifest = if Path::new(target).is_file() || target.contains('/') {
+        plugin::read_manifest(Path::new(target))?
+    } else {
+        let bundled = plugin::bundled_next_to(&std::fs::canonicalize(env::current_exe()?)?);
+        plugin::manifests(&Locations::resolve()?.data, &bundled)?
+            .into_iter()
+            .find(|manifest| manifest.id == target)
+            .ok_or_else(|| {
+                Error::new(format!(
+                    "No plugin has the ID {target}. Pass a manifest file or register it first."
+                ))
+            })?
+    };
+    let command = match command {
+        Some(id) => manifest.command(id)?,
+        None => manifest
+            .commands
+            .first()
+            .ok_or_else(|| Error::new("Invalid plugin manifest."))?,
+    };
+    if command.confirm && !confirm {
+        return Err(Error::new(
+            "Confirm this plugin action first. Repeat with --confirm.",
+        ));
+    }
+    if command.context.needs_worktree() && worktree.is_none() {
+        worktree = Some(env::current_dir()?);
+    }
+    let worktree = worktree
+        .map(|path| path.into_os_string().into_string())
+        .transpose()
+        .map_err(|_| Error::new("The worktree path is not valid UTF-8."))?;
+    let view = manifest.invoke(
+        &command.id,
+        worktree.as_deref(),
+        input.unwrap_or(Value::Null),
+        confirm,
+        &format!("cli-{}", std::process::id()),
+    )?;
+    let reply = Reply {
+        version: plugin::VERSION,
+        view: Some(view),
+        error: None,
+    };
+    println!("{}", serde_json::to_string_pretty(&reply)?);
     Ok(())
 }
 
