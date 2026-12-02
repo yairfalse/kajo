@@ -65,6 +65,9 @@ impl Tool {
 }
 
 pub fn invoke(request: Invocation) -> Result<View> {
+    if request.version != plugin::VERSION {
+        return Err(Error::new("Unsupported Workflow plugin protocol."));
+    }
     let tool = Tool::ALL
         .into_iter()
         .find(|tool| tool.command() == request.command)
@@ -123,12 +126,18 @@ pub fn invoke(request: Invocation) -> Result<View> {
 }
 
 /// A text report; exit 4 is the tool's word that it could see only part.
-fn text_view(tool: Tool, (view, code): (crate::ViewData, Option<i32>)) -> View {
+fn text_view(tool: Tool, (view, code, cut): (crate::ViewData, Option<i32>, bool)) -> View {
     View {
         title: view.title,
         text: view.text,
         partial: match code {
-            Some(0) => None,
+            // Complete as the tool gave it, unless Kajo had to cut it.
+            Some(0) => cut.then(|| {
+                format!(
+                    "Kajo shows only part of {}'s output: more than 128 KiB.",
+                    tool.name()
+                )
+            }),
             Some(4) => Some(format!(
                 "{} could see only part of what it reports (exit 4); its messages come first.",
                 tool.name()
@@ -208,6 +217,7 @@ impl Part {
         if report.stderr_cut {
             let detail = "More on stderr than Kajo keeps (128 KiB); the rest is not shown.";
             self.status.push(row(group, &label, detail));
+            self.partial.get_or_insert_with(|| detail.to_string());
         }
     }
 }

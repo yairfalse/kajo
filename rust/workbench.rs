@@ -33,7 +33,13 @@ impl ToolView {
 
     /// Run the tool in `directory`, in the caller's process group: the
     /// Workflow plugin's, which Kajo stops as one at its deadline.
-    pub fn read(&self, executable: &Path, directory: &Path) -> Result<(ViewData, Option<i32>)> {
+    /// The report, the tool's exit code, and whether Kajo cut its output or
+    /// its messages.
+    pub fn read(
+        &self,
+        executable: &Path,
+        directory: &Path,
+    ) -> Result<(ViewData, Option<i32>, bool)> {
         let (name, args) = self.command();
         if !executable.is_absolute()
             || executable.file_name().and_then(|name| name.to_str()) != Some(name)
@@ -95,7 +101,8 @@ impl ToolView {
             text,
             tree: None,
         };
-        Ok((view, output.code))
+        let cut = output.truncated || output.stderr_truncated;
+        Ok((view, output.code, cut))
     }
 }
 

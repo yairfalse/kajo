@@ -351,8 +351,9 @@ fn run_plugin(target: &str, args: &[String]) -> Result<()> {
         Some(id) => manifest.command(id)?,
         None => manifest
             .commands
-            .first()
-            .ok_or_else(|| Error::new("Invalid plugin manifest."))?,
+            .iter()
+            .find(|command| !command.hidden)
+            .ok_or_else(|| Error::new("This plugin offers no command to run."))?,
     };
     if command.confirm && !confirm {
         return Err(Error::new(

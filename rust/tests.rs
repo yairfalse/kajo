@@ -752,7 +752,8 @@ fn workbench_tool_preserves_nonzero_exit_and_explicit_worktree() {
         .success());
     let command = fixture.0.join("ohjaa");
     symlink("/usr/bin/false", &command).unwrap();
-    let (view, code) = ToolView::Ohjaa.read(&command, &fixture.0).unwrap();
+    let (view, code, cut) = ToolView::Ohjaa.read(&command, &fixture.0).unwrap();
+    assert!(!cut);
     assert_eq!(code, Some(1));
     assert_eq!(view.title, "ohjaa brief --knowledge-only");
     assert!(view.text.contains("Exit: 1") && view.text.contains("Worktree: "));
@@ -972,7 +973,8 @@ fn vessa_warnings_stay_whole_above_a_cut_history() {
     )
     .unwrap();
     fs::set_permissions(&command, fs::Permissions::from_mode(0o755)).unwrap();
-    let (view, code) = ToolView::Vessa.read(&command, &fixture.0).unwrap();
+    let (view, code, cut) = ToolView::Vessa.read(&command, &fixture.0).unwrap();
+    assert!(cut, "a history over 128 KiB was cut");
     let warning = view
         .text
         .find("warning: 3 sessions could not be read")
@@ -1013,7 +1015,7 @@ fn a_vessa_line_longer_than_the_limit_keeps_its_end_and_says_it_was_cut() {
         )
         .unwrap();
         fs::set_permissions(&command, fs::Permissions::from_mode(0o755)).unwrap();
-        let (view, _) = ToolView::Vessa.read(&command, &fixture.0).unwrap();
+        let (view, _, _) = ToolView::Vessa.read(&command, &fixture.0).unwrap();
         let notice = "[Earlier output cut: showing the last 128 KiB, from inside its last line]\n…";
         let (_, kept) = view
             .text
@@ -1051,7 +1053,8 @@ fn long_vessa_usage_keeps_the_newest_days_and_says_earlier_ones_were_cut() {
     )
     .unwrap();
     fs::set_permissions(&command, fs::Permissions::from_mode(0o755)).unwrap();
-    let (view, _) = ToolView::Vessa.read(&command, &fixture.0).unwrap();
+    let (view, _, cut) = ToolView::Vessa.read(&command, &fixture.0).unwrap();
+    assert!(cut);
     assert!(view.text.contains("day 03999 ·"), "the newest day was cut");
     assert!(!view.text.contains("day 00000 ·"));
     let notice = "[Earlier output cut: showing the last 128 KiB]";

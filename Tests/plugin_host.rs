@@ -1268,6 +1268,15 @@ fn the_workflow_plugin_says_when_it_cut_what_a_tool_said() {
         .collect();
     assert!(lines.len() > 128 * 1024);
     workflow.says_on_stderr("toimija", &lines);
+    let reply = workflow.reply("sessions");
+    assert!(
+        reply["view"]["partial"]
+            .as_str()
+            .unwrap()
+            .starts_with("More on stderr than Kajo keeps"),
+        "{}",
+        reply["view"]["partial"]
+    );
     let sessions = workflow.rows_of(SESSIONS);
     let cut = row(
         SESSIONS,
@@ -1874,4 +1883,60 @@ fn removing_a_plugin_again_clears_a_switch_left_behind() {
     // Nothing left to remove now.
     let again = kajo(&data, &scratch.0, &["plugin", "remove", "example.echo"]);
     assert_eq!(stderr_text(&again), "kajo: No user plugin has that ID.\n");
+}
+
+#[test]
+fn a_text_report_cut_to_fit_is_partial() {
+    let workflow = Workflow::new();
+    let lines: String = (0..4000)
+        .map(|day| format!("day {day:05} · {}\n", "x".repeat(60)))
+        .collect();
+    workflow.says("vessa", &lines, 0);
+    let output = workflow.kajo(&["plugin", "run", "kajo.workflow", "usage"]);
+    assert_eq!(output.status.code(), Some(4));
+    let reply = stdout_json(&output);
+    assert_eq!(
+        reply["view"]["partial"],
+        "Kajo shows only part of vessa's output: more than 128 KiB."
+    );
+}
+
+#[test]
+fn plugin_run_without_a_command_runs_the_first_one_kajo_offers() {
+    let scratch = Scratch::new();
+    let data = private_folder(scratch.0.join("data"));
+    let bin = private_folder(scratch.0.join("bin"));
+    let checkout = scratch.worktree("checkout");
+    // Only sykli: Toimija: Sessions, Workflow's first command, is not offered.
+    let report = scratch.0.join("branches.json");
+    fs::write(&report, branch_report(&["main"]).to_string()).unwrap();
+    scratch.script("bin/sykli", &format!("/bin/cat '{}'\n", report.display()));
+    let run = kajo_with_tools(
+        &data,
+        &checkout,
+        &bin,
+        &[],
+        &["plugin", "run", "kajo.workflow"],
+    );
+    assert_eq!(stdout_json(&run)["view"]["title"], "Sykli: Proof Status");
+}
+
+#[test]
+fn the_workflow_program_refuses_a_request_version_it_does_not_know() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_kajo-workflow"))
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let request = json!({"version": 2, "command": "usage", "worktree": null, "input": null,
+                         "tools": {"vessa": "/usr/bin/false"}});
+    std::io::Write::write_all(
+        child.stdin.as_mut().unwrap(),
+        request.to_string().as_bytes(),
+    )
+    .unwrap();
+    drop(child.stdin.take());
+    let output = child.wait_with_output().unwrap();
+    let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(reply["error"], "Unsupported Workflow plugin protocol.");
 }

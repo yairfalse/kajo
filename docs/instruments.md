@@ -45,7 +45,7 @@ would show. It exits 1 on failure and 4 when the view says it is partial,
 and writes nothing.
 
 ```sh
-kajo plugin run hello.json         # runs the manifest's first command
+kajo plugin run hello.json         # runs the first command it offers
 kajo plugin run hello.json show    # or the one you name
 ```
 
