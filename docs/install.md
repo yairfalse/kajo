@@ -20,7 +20,7 @@ Quit Kajo first. Remove only the installed files if you no longer need them:
 
 - macOS: `~/Applications/Kajo.app` and `~/.local/bin/kajo`. Unpin the icon
   from the Dock if you pinned it.
-- Linux: `bin/kajo`, `bin/kajo-desktop`, `bin/kajo-git`,
+- Linux: `bin/kajo`, `bin/kajo-desktop`, `bin/kajo-git`, `bin/kajo-workflow`,
   `share/applications/app.kajo.instrument.desktop`, `share/doc/kajo/LICENSE`,
   and the `app.kajo.instrument.png` icons in the installed
   `share/icons/hicolor/<size>x<size>/apps/` directories for sizes

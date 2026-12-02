@@ -63,22 +63,23 @@ registered; `--apply` registers it. Then open **Plugins** in Kajo and choose
 
 ### A complete example
 
-[`examples/workflow-instrument`](../examples/workflow-instrument) shows who
-works in the repository (`toimija sessions --json`) and the proof of each
-branch (`sykli status --json`). It is a small Rust program built from this
-repository; its manifest passes both tools by absolute path and sets
-`timeout_seconds`. From the Kajo checkout:
+The bundled Workflow plugin, [`rust/workflow.rs`](../rust/workflow.rs) run
+as `kajo-workflow`, shows rows for who works in the repository (`toimija
+sessions --json`) and the proof of each branch (`sykli status --json`), and
+text for the accepted knowledge (`ohjaa brief --knowledge-only`) and the
+recorded token usage (`vessa stats --period day`). Kajo registers it with
+each installed tool's absolute path as an argument, so it needs no `PATH`
+of its own, and with only the commands those tools can answer. Each command
+sets `timeout_seconds`. What a tool could not give is shown as unknown,
+never as none. From the Kajo checkout:
 
 ```sh
-cargo build --release --example workflow-instrument
-cp examples/workflow-instrument/manifest.json ~/workflow.json
-# Edit the three /ABSOLUTE/PATH/TO/ paths: the built example (by default
-# target/release/examples/workflow-instrument), `command -v toimija` and
-# `command -v sykli`.
-kajo plugin run ~/workflow.json --worktree .
+make cli .build/kajo-workflow
+.build/kajo plugin run kajo.workflow sessions --worktree .
+.build/kajo plugin run kajo.workflow proof --worktree .
 ```
 
-The plugin host tests run it this way, with fake `toimija` and `sykli`.
+The plugin host tests run it this way, with fake tools.
 
 ### Not yet
 
@@ -120,7 +121,7 @@ names the field and the rule, such as
 
 | What | Limit |
 | --- | --- |
-| User plugins in `plugins.json` | 32, plus bundled Git |
+| User plugins in `plugins.json` | 32, plus bundled Git and Workflow |
 | Plugin runs at once, all plugins together | 4; a fifth is refused, not queued |
 | Deadline per run | 8 s, or the command's `timeout_seconds`, 1–60 |
 | Request on stdin, newline included | 32 KiB (32768 bytes) |

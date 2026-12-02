@@ -41,7 +41,7 @@ agent has finished.
 | Kajo host | Commands, shortcut conflicts, worktree and selection capture, bounded process execution, native rendering, focus, and opening read-only file references. No Git-specific UI toolkit or terminal access for plugins. |
 | Bundled Git plugin | A Rust executable built and packaged with Kajo. It turns Git data into commands and native view descriptions. It uses the same installation and invocation contract as alternatives. |
 | Git | Authoritative repository, index, worktree, objects and refs. Keep using the system Git executable; do not add another Git implementation. |
-| Toimija and Sykli | Session identity and proof, respectively. Integrate through their own interfaces once the review flow is useful. |
+| Toimija and Sykli | Session identity and proof, respectively. The bundled Workflow plugin reads both through their own JSON reports. |
 
 Today `rust/core.rs` already resolves worktrees, disambiguates commit IDs, and
 wraps read-only Git calls. `worktree_changes` currently assembles status and two
@@ -91,8 +91,9 @@ native hosts.
   Remember a disabled provider's bindings without silently redirecting them.
 
 On launch Kajo reads `plugins.json` from its data directory, alongside
-`workspace.json`. An absent file enables only bundled Git (if the executable is
-present). Add providers explicitly; to switch off the bundled provider, use
+`workspace.json`. An absent file enables only the bundled plugins, each when
+its executable is present: Git, and Workflow when a tool it reads is
+installed. Add providers explicitly; to switch off bundled Git, use
 `"disable_bundled_git": true`. Open **Plugins** to pick up changes while Kajo
 is running. Kajo does not discover plugin registrations in worktrees. The
 declared context limits what Kajo sends to an executable, not what it can
@@ -127,7 +128,8 @@ see [how Kajo runs an instrument](instruments.md#how-kajo-runs-an-instrument).
 
 `kajo plugin list` reads the user manifest without running any plugin. It
 prints IDs and labels for user registrations, including JSON providers, but
-does not report bundled Git or which configuration the running app has loaded.
+does not report the bundled plugins or which configuration the running app
+has loaded.
 
 Import a single provider manifest from a local file, without opening an editor
 on `plugins.json`:
