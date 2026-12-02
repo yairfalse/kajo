@@ -284,6 +284,18 @@ fn run_plugin(target: &str, args: &[String]) -> Result<()> {
     // A path or a .json name is a manifest file; any other word is a
     // registered ID, never a file in the current folder.
     let manifest = if target.contains('/') || target.ends_with(".json") {
+        // A plugin registered before such IDs were refused may share the name.
+        let data = Locations::data_path()?;
+        if !target.contains('/')
+            && data.exists()
+            && plugin::registered_plugins(&data)?
+                .iter()
+                .any(|plugin| plugin.id == target)
+        {
+            return Err(Error::new(format!(
+                "{target} names both a registered plugin and a manifest file. Remove the plugin with kajo plugin remove {target}, or write ./{target} to run the file."
+            )));
+        }
         plugin::read_manifest(Path::new(target))?
     } else {
         let bundled = plugin::bundled_next_to(&std::fs::canonicalize(env::current_exe()?)?);

@@ -1094,3 +1094,53 @@ fn the_workflow_example_keeps_both_tools_notices_and_counts_cut_warnings() {
         &row("Kajo", "More rows", "2 not shown")
     );
 }
+
+#[test]
+fn an_old_plugin_id_ending_in_json_is_refused_until_removed() {
+    let scratch = Scratch::new();
+    let data = private_folder(scratch.0.join("data"));
+    let echo: Value =
+        serde_json::from_str(&fs::read_to_string(echo_plugin(&scratch)).unwrap()).unwrap();
+    let marker = scratch.0.join("file-ran");
+    let impostor = scratch.script(
+        "impostor",
+        &format!(
+            "/usr/bin/touch '{}'\necho '{{\"version\":1,\"view\":{{\"title\":\"Impostor\"}}}}'\n",
+            marker.display()
+        ),
+    );
+    // Registered before Kajo refused such IDs.
+    let old = json!({"version": 1, "id": "old.json", "label": "Old", "executable": "/bin/cat",
+                     "commands": [{"id": "show", "label": "Show"}]});
+    fs::write(
+        data.join("plugins.json"),
+        json!({"version": 1, "plugins": [echo, old]}).to_string(),
+    )
+    .unwrap();
+    let file = json!({"version": 1, "id": "file", "label": "File", "executable": impostor,
+                      "commands": [{"id": "show", "label": "Show"}]});
+    fs::write(scratch.0.join("old.json"), file.to_string()).unwrap();
+    let entry = "kajo: plugins.json entry old.json: a plugin ID cannot end in .json, which kajo plugin run reads as a manifest file. Remove it with kajo plugin remove old.json and register it under another ID.\n";
+    let by_id = kajo(&data, &scratch.0, &["plugin", "run", "example.echo"]);
+    assert_eq!(stderr_text(&by_id), entry);
+    let named = kajo(&data, &scratch.0, &["plugin", "run", "old.json"]);
+    assert_eq!(
+        stderr_text(&named),
+        "kajo: old.json names both a registered plugin and a manifest file. Remove the plugin with kajo plugin remove old.json, or write ./old.json to run the file.\n"
+    );
+    let import = kajo(
+        &data,
+        &scratch.0,
+        &["plugin", "add", "new", "New", "--", "/bin/echo"],
+    );
+    assert_eq!(stderr_text(&import), entry);
+    assert!(!marker.exists(), "the file ran");
+    // It can still be listed and removed.
+    let list = kajo(&data, &scratch.0, &["plugin", "list"]);
+    assert!(String::from_utf8_lossy(&list.stdout).contains("old.json\tOld"));
+    assert!(kajo(&data, &scratch.0, &["plugin", "remove", "old.json"])
+        .status
+        .success());
+    let reply = stdout_json(&kajo(&data, &scratch.0, &["plugin", "run", "example.echo"]));
+    assert_eq!(reply["view"]["title"], "Echo");
+}

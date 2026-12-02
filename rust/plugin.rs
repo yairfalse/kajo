@@ -200,6 +200,7 @@ struct Config {
 
 pub fn manifests(directory: &Path, bundled: &Path) -> Result<Vec<Manifest>> {
     let mut config = load_config(directory)?;
+    refuse_manifest_names(&config)?;
     if !config.disable_bundled_git && bundled.is_file() {
         config
             .plugins
@@ -208,8 +209,22 @@ pub fn manifests(directory: &Path, bundled: &Path) -> Result<Vec<Manifest>> {
     Ok(config.plugins)
 }
 
+/// The user registrations as saved, to list or remove them, including any
+/// that `manifests` refuses to use.
 pub fn registered_plugins(directory: &Path) -> Result<Vec<Manifest>> {
     Ok(load_config(directory)?.plugins)
+}
+
+/// Registrations made before Kajo refused IDs ending in .json: kajo plugin
+/// run reads such a name as a manifest file, so none is used until removed.
+fn refuse_manifest_names(config: &Config) -> Result<()> {
+    match config.plugins.iter().find(|plugin| plugin.id.ends_with(".json")) {
+        Some(plugin) => Err(Error::new(format!(
+            "plugins.json entry {0}: a plugin ID cannot end in .json, which kajo plugin run reads as a manifest file. Remove it with kajo plugin remove {0} and register it under another ID.",
+            plugin.id
+        ))),
+        None => Ok(()),
+    }
 }
 
 fn load_config(directory: &Path) -> Result<Config> {
@@ -325,6 +340,7 @@ pub fn register(directory: &Path, manifest: Manifest) -> Result<()> {
     manifest.validate_registration()?;
     let _lock = lock_config(directory)?;
     let mut config = load_config(directory)?;
+    refuse_manifest_names(&config)?;
     if config.plugins.iter().any(|plugin| plugin.id == manifest.id) {
         return Err(Error::new(
             "That plugin ID is already registered. Remove it before replacing it.",
