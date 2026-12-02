@@ -468,6 +468,31 @@ impl Deck {
         Some(self.preferred_pane(&self.tabs[next]))
     }
 
+    /// Put the tab that shows `id` at `index`, as when a tab is dragged.
+    pub fn place_tab(&mut self, id: PaneId, index: usize) -> bool {
+        let Some(from) = self.tab_index(id) else {
+            return false;
+        };
+        if index >= self.tabs.len() {
+            return false;
+        }
+        let tab = self.tabs.remove(from);
+        self.tabs.insert(index, tab);
+        true
+    }
+
+    /// The pane now works in the checkout at `worktree`, as when a workspace
+    /// is opened as a worktree and an existing shell of it is reused.
+    pub fn set_worktree(&mut self, id: PaneId, worktree: &str) -> bool {
+        match self.pane_mut(id) {
+            Some(pane) => {
+                pane.worktree = Some(worktree.to_owned());
+                true
+            }
+            None => false,
+        }
+    }
+
     pub fn move_tab(&mut self, offset: isize) -> bool {
         let Some(from) = self.active.and_then(|id| self.tab_index(id)) else {
             return false;
@@ -630,7 +655,8 @@ impl Deck {
         Some((pane, reason))
     }
 
-    fn live_in_focus_order(&self) -> impl Iterator<Item = &Pane> {
+    /// Live panes, most recently focused first.
+    pub fn live_panes(&self) -> impl Iterator<Item = &Pane> {
         self.focus_order
             .iter()
             .filter_map(|id| self.pane(*id))
@@ -640,7 +666,7 @@ impl Deck {
     /// Workspaces with a live shell, most recently used first.
     pub fn live_workspace_roots(&self) -> Vec<String> {
         let mut roots: Vec<String> = Vec::new();
-        for pane in self.live_in_focus_order() {
+        for pane in self.live_panes() {
             if !roots.contains(&pane.workspace) {
                 roots.push(pane.workspace.clone());
             }
@@ -650,7 +676,7 @@ impl Deck {
 
     /// The most recently used live pane of `root`.
     pub fn workspace_pane(&self, root: &str) -> Option<PaneId> {
-        self.live_in_focus_order()
+        self.live_panes()
             .find(|pane| pane.workspace == root)
             .map(|pane| pane.id)
     }
@@ -658,7 +684,7 @@ impl Deck {
     /// The most recently used live pane outside the active workspace.
     pub fn previous_workspace_pane(&self) -> Option<PaneId> {
         let current = self.active().map(|pane| pane.workspace.as_str());
-        self.live_in_focus_order()
+        self.live_panes()
             .find(|pane| Some(pane.workspace.as_str()) != current)
             .map(|pane| pane.id)
     }
@@ -861,6 +887,52 @@ mod tests {
         assert_eq!(deck.tabs()[0].owner, b);
         assert_eq!(deck.tabs()[1].owner, a);
         assert!(!deck.move_tab(-1));
+    }
+
+    #[test]
+    fn a_dragged_tab_takes_its_new_place_and_stays_whole() {
+        let mut deck = Deck::default();
+        let a = deck.open(shell("/a")).unwrap();
+        let b = deck.open(shell("/b")).unwrap();
+        let split = deck.open(split("/b2")).unwrap();
+        let c = deck.open(shell("/c")).unwrap();
+        assert!(deck.place_tab(split, 0), "a pane moves its whole tab");
+        let owners: Vec<_> = deck.tabs().iter().map(|tab| tab.owner).collect();
+        assert_eq!(owners, [b, a, c]);
+        assert_eq!(deck.tabs()[0].split, Some(split));
+        assert!(deck.place_tab(a, 2));
+        let owners: Vec<_> = deck.tabs().iter().map(|tab| tab.owner).collect();
+        assert_eq!(owners, [b, c, a]);
+        assert!(!deck.place_tab(a, 3), "there is no fourth place");
+        assert!(!deck.place_tab(99, 0), "an unknown pane moves nothing");
+        assert_eq!(deck.active_id(), Some(c), "dragging does not move focus");
+    }
+
+    #[test]
+    fn a_reused_shell_takes_the_worktree_it_is_opened_as() {
+        let mut deck = Deck::default();
+        let id = deck.open(shell("/repo")).unwrap();
+        assert_eq!(deck.pane(id).unwrap().worktree, None);
+        assert!(deck.set_worktree(id, "/repo"));
+        assert_eq!(deck.pane(id).unwrap().worktree.as_deref(), Some("/repo"));
+        assert_eq!(
+            deck.pane(id).unwrap().workspace,
+            "/repo",
+            "its workspace is unchanged"
+        );
+        assert!(!deck.set_worktree(99, "/repo"));
+    }
+
+    #[test]
+    fn live_panes_follow_focus_and_skip_finished_ones() {
+        let mut deck = Deck::default();
+        let a = deck.open(shell("/a")).unwrap();
+        let b = deck.open(shell("/b")).unwrap();
+        let c = deck.open(shell("/c")).unwrap();
+        deck.activate(a);
+        deck.finished(b);
+        let live: Vec<_> = deck.live_panes().map(|pane| pane.id).collect();
+        assert_eq!(live, [a, c]);
     }
 
     #[test]
