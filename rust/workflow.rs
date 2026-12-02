@@ -96,10 +96,10 @@ pub fn invoke(request: Invocation) -> Result<View> {
         }
     };
     let text = format!("Worktree: {}", worktree.display());
-    // Count the text as Kajo reads it: JSON, where a quote, a backslash or a
-    // control character takes more bytes than in the path itself.
-    let heading = serde_json::to_string(&text)?.len();
     let partial = part.partial.clone();
+    // Count the text and the partial reason as Kajo reads them: JSON, where a
+    // quote, a backslash or a control character takes more bytes.
+    let heading = serde_json::to_string(&text)?.len() + serde_json::to_string(&partial)?.len();
     Ok(View {
         title: tool.title().into(),
         text,

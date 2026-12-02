@@ -380,12 +380,17 @@ fn run_plugin(target: &str, args: &[String]) -> Result<()> {
         confirm,
         &format!("cli-{}", std::process::id()),
     )?;
+    // A result in part is printed, and exits 4 like the tools it reads.
+    let partial = view.partial.is_some();
     let reply = Reply {
         version: plugin::VERSION,
         view: Some(view),
         error: None,
     };
     println!("{}", serde_json::to_string_pretty(&reply)?);
+    if partial {
+        std::process::exit(4);
+    }
     Ok(())
 }
 

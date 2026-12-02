@@ -255,13 +255,22 @@ fn echo_plugin(scratch: &Scratch) -> PathBuf {
     manifest
 }
 
+/// A reply `kajo plugin run` printed: exit 0, or 4 exactly when the view
+/// says it is partial.
 fn stdout_json(output: &std::process::Output) -> Value {
     assert!(
-        output.status.success(),
+        matches!(output.status.code(), Some(0 | 4)),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    serde_json::from_slice(&output.stdout).unwrap()
+    let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let partial = !reply["view"]["partial"].is_null();
+    assert_eq!(
+        output.status.code(),
+        Some(if partial { 4 } else { 0 }),
+        "{reply}"
+    );
+    reply
 }
 
 fn stderr_text(output: &std::process::Output) -> String {
@@ -1004,7 +1013,7 @@ fn a_plugin_id_can_never_be_read_as_a_manifest_path() {
         ("example.json", refused),
         (
             "example/review",
-            "kajo: Use a plugin ID of 1–80 lowercase ASCII letters, digits, dots or hyphens.\n",
+            "kajo: Use a plugin ID of 1–80 lowercase ASCII letters, digits, dots or hyphens, starting with a letter or digit.\n",
         ),
     ] {
         let value = json!({"version": 1, "id": id, "label": "Example", "executable": "/bin/cat",
@@ -1434,8 +1443,11 @@ fn a_text_plugin_gets_its_commands_arguments_and_only_the_variables_it_names() {
     let reply = stdout_json(&run(&env));
     assert_eq!(reply["view"]["text"], "first second|named|unset\n");
     assert!(reply["view"]["partial"].is_null());
-    // Exit 4 is a result in part: shown, and marked partial.
-    let reply = stdout_json(&run(&[("NAMED", "named"), ("CODE", "4")]));
+    // Exit 4 is a result in part: shown, marked partial, and plugin run
+    // exits 4 too.
+    let partial = run(&[("NAMED", "named"), ("CODE", "4")]);
+    assert_eq!(partial.status.code(), Some(4));
+    let reply = stdout_json(&partial);
     assert_eq!(reply["view"]["text"], "first second|named|unset\n");
     assert_eq!(
         reply["view"]["partial"],
@@ -1537,4 +1549,98 @@ fn a_bundled_plugins_program_is_found_only_beside_kajo() {
         .find(|line| line.starts_with("kajo.git\t"))
         .unwrap();
     assert_eq!(git, "kajo.git\tGit\tbundled\ton\tnot found: kajo-git");
+}
+
+#[test]
+fn every_registration_shows_what_it_runs_and_can_be_found_again() {
+    let scratch = Scratch::new();
+    let data = private_folder(scratch.0.join("data"));
+    let import = |manifest: &Value| {
+        let path = scratch.0.join("import.json");
+        fs::write(&path, manifest.to_string()).unwrap();
+        let preview = kajo(
+            &data,
+            &scratch.0,
+            &["plugin", "import", path.to_str().unwrap()],
+        );
+        let applied = kajo(
+            &data,
+            &scratch.0,
+            &["plugin", "import", path.to_str().unwrap(), "--apply"],
+        );
+        (preview, applied)
+    };
+    // The preview names every argument, tool and variable it would get.
+    let manifest = json!({"version": 1, "id": "example.full", "label": "Full", "executable": "/bin/cat",
+        "arguments": ["first"], "requires": ["git"], "environment": ["NAMED"],
+        "commands": [{"id": "show", "label": "Show", "arguments": ["second"], "requires": ["sykli"], "pinned": true}]});
+    let (preview, applied) = import(&manifest);
+    let summary = String::from_utf8(preview.stdout).unwrap();
+    for shown in [
+        "[\"first\"]",
+        "Requires: git",
+        "Environment: NAMED",
+        "[\"second\"]",
+        "requires sykli",
+        "Pinned",
+    ] {
+        assert!(summary.contains(shown), "{shown} missing from:\n{summary}");
+    }
+    assert!(applied.status.success());
+    // An ID starting with a dot would be a hidden file Kajo never reads.
+    let mut hidden = manifest.clone();
+    hidden["id"] = json!(".hidden");
+    let (preview, _) = import(&hidden);
+    assert_eq!(
+        stderr_text(&preview),
+        "kajo: Use a plugin ID of 1–80 lowercase ASCII letters, digits, dots or hyphens, starting with a letter or digit.\n"
+    );
+    // A manifest Kajo could read is saved so it can read it again.
+    let mut long = manifest.clone();
+    long["id"] = json!("example.long");
+    long["commands"] = (0..64)
+        .map(|index| json!({"id": format!("c{index}"), "label": "L".repeat(150), "arguments": ["a".repeat(700)]}))
+        .collect();
+    let compact = long.to_string().len();
+    assert!(compact < 64 * 1024, "{compact}");
+    let (_, applied) = import(&long);
+    if applied.status.success() {
+        let list = kajo(&data, &scratch.0, &["plugin", "list"]);
+        assert_eq!(
+            list.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&list.stderr)
+        );
+    } else {
+        assert_eq!(
+            stderr_text(&applied),
+            "kajo: Plugin manifest exceeds 64 KiB.\n"
+        );
+    }
+}
+
+#[test]
+fn the_workflow_plugin_counts_its_partial_reason_when_fitting_rows() {
+    let workflow = Workflow::new();
+    let mut sessions = sessions_report();
+    sessions["coverage"] =
+        json!({"status": "degraded", "reason": "r".repeat(9000), "source": "scan"});
+    let session = sessions["sessions"][0].clone();
+    sessions["sessions"] = (0..1000)
+        .map(|index| {
+            let mut session = session.clone();
+            session["intent"] = json!(format!("{index:04} {}", "i".repeat(1100)));
+            session
+        })
+        .collect();
+    workflow.says("toimija", &sessions.to_string(), 4);
+    // Kajo read the reply, so the rows left room for the reason.
+    let reply = workflow.reply("sessions");
+    assert!(reply["view"]["partial"]
+        .as_str()
+        .unwrap()
+        .ends_with("(exit 4)"));
+    let rows = reply["view"]["rows"].as_array().unwrap();
+    assert_eq!(rows.last().unwrap()["label"], "More rows");
 }

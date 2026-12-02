@@ -42,7 +42,13 @@
       "case": "plugin IDs are lowercase ASCII",
       "manifest": {"version": 1, "id": "Example", "label": "Example", "executable": "/bin/cat",
                    "commands": [{"id": "show", "label": "Show"}]},
-      "expect": {"error": "Use a plugin ID of 1–80 lowercase ASCII letters, digits, dots or hyphens."}
+      "expect": {"error": "Use a plugin ID of 1–80 lowercase ASCII letters, digits, dots or hyphens, starting with a letter or digit."}
+    },
+    {
+      "case": "a plugin ID does not start with a dot, which would hide its file",
+      "manifest": {"version": 1, "id": ".hidden", "label": "Hidden", "executable": "/bin/cat",
+                   "commands": [{"id": "show", "label": "Show"}]},
+      "expect": {"error": "Use a plugin ID of 1–80 lowercase ASCII letters, digits, dots or hyphens, starting with a letter or digit."}
     },
     {
       "case": "a plugin ID does not end in .json, which names a manifest file",
@@ -54,7 +60,7 @@
       "case": "a plugin ID has no slash, which names a path",
       "manifest": {"version": 1, "id": "example/review", "label": "Example", "executable": "/bin/cat",
                    "commands": [{"id": "show", "label": "Show"}]},
-      "expect": {"error": "Use a plugin ID of 1–80 lowercase ASCII letters, digits, dots or hyphens."}
+      "expect": {"error": "Use a plugin ID of 1–80 lowercase ASCII letters, digits, dots or hyphens, starting with a letter or digit."}
     },
     {
       "case": "labels have no control characters",

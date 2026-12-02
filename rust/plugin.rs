@@ -680,6 +680,10 @@ pub fn register(directory: &Path, manifest: Manifest) -> Result<()> {
             "Kajo supports up to 32 user plugins. Remove one before adding another.",
         ));
     }
+    // Saved as Kajo reads it back, within the same limit.
+    if serde_json::to_vec_pretty(&manifest)?.len() + 1 > CONFIG_LIMIT {
+        return Err(Error::new("Plugin manifest exceeds 64 KiB."));
+    }
     crate::core::save_json(&path, &manifest)
 }
 
@@ -717,9 +721,9 @@ fn lock_config(directory: &Path) -> Result<File> {
 impl Manifest {
     fn validate_registration(&self) -> Result<()> {
         refuse_reserved(&self.id)?;
-        if !identifier(&self.id) {
+        if !plugin_id(&self.id) {
             return Err(Error::new(
-                "Use a plugin ID of 1–80 lowercase ASCII letters, digits, dots or hyphens.",
+                "Use a plugin ID of 1–80 lowercase ASCII letters, digits, dots or hyphens, starting with a letter or digit.",
             ));
         }
         if !label(&self.label) {
@@ -757,6 +761,12 @@ impl Manifest {
         if !self.arguments.is_empty() {
             summary.push_str(&format!("\nArguments: {:?}", self.arguments));
         }
+        if !self.requires.is_empty() {
+            summary.push_str(&format!("\nRequires: {}", self.requires.join(", ")));
+        }
+        if !self.environment.is_empty() {
+            summary.push_str(&format!("\nEnvironment: {}", self.environment.join(", ")));
+        }
         for command in &self.commands {
             let context = command.context.description();
             summary.push_str(&format!(
@@ -776,6 +786,15 @@ impl Manifest {
             ));
             if let Some(seconds) = command.timeout_seconds {
                 summary.push_str(&format!(" · Stops after {seconds} s"));
+            }
+            if command.pinned {
+                summary.push_str(" · Pinned to the title bar");
+            }
+            if !command.arguments.is_empty() {
+                summary.push_str(&format!(" · Arguments: {:?}", command.arguments));
+            }
+            if !command.requires.is_empty() {
+                summary.push_str(&format!(" · requires {}", command.requires.join(", ")));
             }
         }
         summary.push_str("\n\nWhen run, this executable has your user permissions.");
@@ -801,9 +820,9 @@ impl Manifest {
         if self.version != VERSION {
             return Some(format!("version must be {VERSION}"));
         }
-        if !identifier(&self.id) {
+        if !plugin_id(&self.id) {
             return Some(format!(
-                "id must be 1–{ID_BYTES} lowercase ASCII letters, digits, dots or hyphens"
+                "id must be 1–{ID_BYTES} lowercase ASCII letters, digits, dots or hyphens, starting with a letter or digit"
             ));
         }
         if !label(&self.label) {
@@ -1128,6 +1147,15 @@ fn identifier(value: &str) -> bool {
         && value
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b".-".contains(&b))
+}
+
+/// A plugin ID, which names its file `<id>.json`: never a hidden one.
+fn plugin_id(value: &str) -> bool {
+    identifier(value)
+        && value
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphanumeric())
 }
 
 fn label(value: &str) -> bool {

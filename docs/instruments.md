@@ -41,7 +41,8 @@ EOF
 **3. Try it without registering it.** `kajo plugin run` runs one command the
 way the app does, with the same checks, environment, limits and deadline. It
 prints the reply Kajo would draw, with defaults filled in, or the error Kajo
-would show, and exits 1 on failure. It writes nothing.
+would show. It exits 1 on failure and 4 when the view says it is partial,
+and writes nothing.
 
 ```sh
 kajo plugin run hello.json         # runs the manifest's first command
@@ -157,7 +158,7 @@ names the field and the rule, such as
 | Reply on stdout | 1 MiB (1048576 bytes) |
 | Diagnostics on stderr | 8 KiB (8192 bytes) |
 | Manifest file; `disabled-plugins.json` | 64 KiB |
-| Plugin ID | 1–80 bytes of `a-z`, `0-9`, `.` and `-`, not ending in `.json`; `builtin`, `builtin.*`, `kajo.git` and `kajo.workflow` are reserved |
+| Plugin ID | 1–80 bytes of `a-z`, `0-9`, `.` and `-`, starting with a letter or digit, not ending in `.json`; `builtin`, `builtin.*`, `kajo.git` and `kajo.workflow` are reserved |
 | Command ID | 1–80 bytes of `a-z`, `0-9` and `-`, unique in the manifest |
 | Plugin, command and action labels, view title | 1–160 bytes, not blank, no control characters |
 | Arguments, manifest's and command's together | at most 64, each at most 4096 bytes, no NUL |

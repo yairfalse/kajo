@@ -27,7 +27,8 @@ struct PluginPane: View {
                     Text(page?.reply.title ?? "Workbench").font(.title3.weight(.semibold))
                         .lineLimit(1).accessibilityAddTraits(.isHeader)
                     Spacer(minLength: 0)
-                    if let page, page.follows {
+                    // Switches the view's first page, so it shows only there, as on Linux.
+                    if let page, page.follows, model.pluginPages.count == 1 {
                         Button("Repositories", systemImage: "arrow.triangle.branch", action: model.switchRepository)
                             .labelStyle(.iconOnly).help("Show another repository you are working in")
                     }

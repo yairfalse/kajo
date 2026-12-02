@@ -12,7 +12,7 @@ ARCH = $(shell uname -m)
 PREFIX ?= $(HOME)/.local
 CARGO_TARGET_DIR ?= $(abspath .build/cargo)
 export CARGO_TARGET_DIR
-RUST_SOURCES = $(wildcard rust/*.rs) Cargo.toml Cargo.lock
+RUST_SOURCES = $(wildcard rust/*.rs) $(wildcard plugins/*.json) Cargo.toml Cargo.lock
 RUST_CORE = $(CARGO_TARGET_DIR)/release/libkajo.a
 CORE_SOURCES = Sources/Instrument.swift Sources/Transport.swift
 MAC_SOURCES = $(wildcard Sources/*.swift)
