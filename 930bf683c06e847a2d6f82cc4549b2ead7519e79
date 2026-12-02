@@ -1,0 +1,43 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "930bf683c06e847a2d6f82cc4549b2ead7519e79",
+  "head": "daffe30b1e2938aa4081fda45f5dd7ed59b0cb4a",
+  "base": "2ac01705fa8bab940d289bdeafec84f7630ef009",
+  "level": "blocking",
+  "findings": [
+    {
+      "level": "blocking",
+      "text": "rust/plugin.rs:264 — A previously valid user registration named `kajo.workflow` now prevents Kajo from loading any plugins, and `kajo plugin remove` fails on the same validation before it can remove the conflicting entry."
+    },
+    {
+      "level": "blocking",
+      "text": "rust/workflow.rs:311 — The Sessions command discards stderr on exit 4, so warnings printed there disappear from the partial report."
+    },
+    {
+      "level": "look",
+      "text": "rust/workflow.rs:279 — The bundled Sessions and Proof commands buffer all tool output before applying reply limits, so a large report can exhaust memory before the deadline."
+    },
+    {
+      "level": "look",
+      "text": "rust/plugin_setup.rs:257 — The Linux plugin manager’s empty state names Git as the only bundled plugin Kajo manages and omits Workflow."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [
+    "claude"
+  ],
+  "independent": "yes",
+  "at": 1796223753,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v2",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0,
+  "reviewer_program": {
+    "path": "/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js",
+    "sha256": "0e0c66f50074965a40cbd12f625b0a35963baf41bbd8c201a93e32fddbe2e073",
+    "interpreter": {
+      "path": "/opt/homebrew/Cellar/node/26.13.1/bin/node",
+      "sha256": "a56388d53be92f39c69f60e25f18ef2d6c84b9692c67ac03fe4f9f208c40c208"
+    }
+  }
+}
