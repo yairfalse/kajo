@@ -503,58 +503,15 @@ fn kajo_keeps_at_most_32_user_plugins() {
     assert_eq!(kajo::plugin::registered_plugins(&data).unwrap().len(), 32);
 }
 
-/// The workflow example, built once for all tests: Cargo re-links an
-/// example's executable on each build, so tests building it side by side
-/// could start it while it is being replaced.
-fn workflow_example() -> &'static Path {
-    static BUILT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-    BUILT.get_or_init(|| example("workflow-instrument"))
-}
-
-/// Build an example of this package with Cargo and return its executable.
-fn example(name: &str) -> PathBuf {
-    let output = Command::new(env!("CARGO"))
-        .args([
-            "build",
-            "--locked",
-            "--message-format=json",
-            "--example",
-            name,
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8(output.stdout)
-        .unwrap()
-        .lines()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .filter(|message| message["reason"] == "compiler-artifact")
-        .filter(|message| message["target"]["name"] == name)
-        .find_map(|message| message["executable"].as_str().map(PathBuf::from))
-        .expect("Cargo reported no executable for the example")
-}
-
-fn repository_file(path: &str) -> String {
-    let cwd = std::env::current_dir().unwrap();
-    let file = cwd
-        .ancestors()
-        .map(|folder| folder.join(path))
-        .find(|file| file.is_file())
-        .unwrap_or_else(|| panic!("no {path} above {}", cwd.display()));
-    fs::read_to_string(file).unwrap()
-}
-
-/// The workflow example, run through `kajo plugin run` in a checkout with
-/// fake `toimija` and `sykli` programs that print what a test gives them.
+/// The bundled Workflow plugin, run through `kajo plugin run kajo.workflow`
+/// in a checkout. Fake `toimija`, `sykli`, `ohjaa` and `vessa` come first
+/// on Kajo's PATH and print what a test gives them; HOME is a scratch
+/// folder, so no installed tool is found instead.
 struct Workflow {
     scratch: Scratch,
     data: PathBuf,
     worktree: PathBuf,
-    manifest: PathBuf,
+    home: PathBuf,
 }
 
 type Row = (String, String, String);
@@ -573,37 +530,29 @@ impl Workflow {
         let scratch = Scratch::new();
         let data = private_folder(scratch.0.join("data"));
         let worktree = scratch.worktree(name);
+        let home = private_folder(scratch.0.join("home"));
+        fs::create_dir(scratch.0.join("bin")).unwrap();
         // Each tool notes the folder it ran in, prints its report and exits
         // with its code.
-        let tool = |name: &str| {
+        for tool in ["toimija", "sykli", "ohjaa", "vessa"] {
             scratch.script(
-                name,
+                &format!("bin/{tool}"),
                 &format!(
-                    "/bin/pwd -P >> '{0}/tool-folders'\nif [ -f '{0}/{name}.err' ]; then /bin/cat '{0}/{name}.err' >&2; fi\n/bin/cat '{0}/{name}.json'\nexit \"$(/bin/cat '{0}/{name}.code')\"\n",
+                    "/bin/pwd -P >> '{0}/tool-folders'\nif [ -f '{0}/{tool}.err' ]; then /bin/cat '{0}/{tool}.err' >&2; fi\n/bin/cat '{0}/{tool}.out'\nexit \"$(/bin/cat '{0}/{tool}.code')\"\n",
                     scratch.0.display()
                 ),
-            )
-        };
-        // The repository's manifest, with the three absolute paths filled in.
-        let mut manifest: Value = serde_json::from_str(&repository_file(
-            "examples/workflow-instrument/manifest.json",
-        ))
-        .unwrap();
-        manifest["executable"] = json!(workflow_example());
-        assert_eq!(manifest["arguments"][0], "--toimija");
-        assert_eq!(manifest["arguments"][2], "--sykli");
-        manifest["arguments"][1] = json!(tool("toimija"));
-        manifest["arguments"][3] = json!(tool("sykli"));
-        let path = scratch.0.join("workflow.json");
-        fs::write(&path, manifest.to_string()).unwrap();
+            );
+        }
         let workflow = Self {
             scratch,
             data,
             worktree,
-            manifest: path,
+            home,
         };
         workflow.says("toimija", &sessions_report().to_string(), 0);
         workflow.says("sykli", &branch_report(&["main", "feature"]).to_string(), 0);
+        workflow.says("ohjaa", "Knowledge (ohjaa): build small.\n", 0);
+        workflow.says("vessa", "2026-12-01 · 1200 tokens\n", 0);
         workflow
     }
 
@@ -612,7 +561,7 @@ impl Workflow {
     }
 
     fn says(&self, tool: &str, stdout: &str, code: i32) {
-        fs::write(self.scratch.0.join(format!("{tool}.json")), stdout).unwrap();
+        fs::write(self.scratch.0.join(format!("{tool}.out")), stdout).unwrap();
         fs::write(
             self.scratch.0.join(format!("{tool}.code")),
             code.to_string(),
@@ -620,9 +569,28 @@ impl Workflow {
         .unwrap();
     }
 
-    fn run(&self) -> (Value, Vec<Row>) {
-        let path = self.manifest.to_str().unwrap();
-        let reply = stdout_json(&kajo(&self.data, &self.worktree, &["plugin", "run", path]));
+    /// `kajo` run from the checkout with the fake tools.
+    fn kajo(&self, args: &[&str]) -> std::process::Output {
+        Command::new(env!("CARGO_BIN_EXE_kajo"))
+            .env("KAJO_DATA_DIR", &self.data)
+            .env("HOME", &self.home)
+            .env(
+                "PATH",
+                format!("{}/bin:/usr/bin:/bin", self.scratch.0.display()),
+            )
+            .current_dir(&self.worktree)
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    /// The reply to one of the plugin's commands.
+    fn reply(&self, command: &str) -> Value {
+        stdout_json(&self.kajo(&["plugin", "run", "kajo.workflow", command]))
+    }
+
+    fn run(&self, command: &str) -> (Value, Vec<Row>) {
+        let reply = self.reply(command);
         let rows = reply["view"]["rows"]
             .as_array()
             .unwrap()
@@ -635,12 +603,19 @@ impl Workflow {
         (reply, rows)
     }
 
+    /// The rows of `toimija sessions` or of `sykli status`.
     fn rows_of(&self, group: &str) -> Vec<Row> {
-        self.run()
-            .1
-            .into_iter()
-            .filter(|row| row.0 == group)
-            .collect()
+        let command = if group == SESSIONS {
+            "sessions"
+        } else {
+            "proof"
+        };
+        self.run(command).1
+    }
+
+    /// The folders the tools ran in, in order.
+    fn tool_folders(&self) -> String {
+        fs::read_to_string(self.scratch.0.join("tool-folders")).unwrap_or_default()
     }
 }
 
@@ -687,15 +662,16 @@ const SESSIONS: &str = "Sessions · toimija";
 const PROOF: &str = "Proof · sykli";
 
 #[test]
-fn the_workflow_example_shows_sessions_and_proof_through_plugin_run() {
+fn the_workflow_plugin_shows_sessions_and_proof_for_the_worktree() {
     let workflow = Workflow::new();
-    let (reply, rows) = workflow.run();
+    let (reply, sessions) = workflow.run("sessions");
+    assert_eq!(reply["view"]["title"], "Toimija: Sessions");
     assert_eq!(
         reply["view"]["text"],
         format!("Worktree: {}", workflow.worktree.display())
     );
     assert_eq!(
-        rows,
+        sessions,
         [
             row(
                 SESSIONS,
@@ -707,6 +683,13 @@ fn the_workflow_example_shows_sessions_and_proof_through_plugin_run() {
                 "claude · Review every repository",
                 "active · branch unknown · /work"
             ),
+        ]
+    );
+    let (reply, proof) = workflow.run("proof");
+    assert_eq!(reply["view"]["title"], "Sykli: Proof Status");
+    assert_eq!(
+        proof,
+        [
             row(
                 PROOF,
                 "main (checked out)",
@@ -721,8 +704,7 @@ fn the_workflow_example_shows_sessions_and_proof_through_plugin_run() {
     );
     // Both tools ran in the worktree.
     let expected = format!("{}\n", workflow.worktree.display()).repeat(2);
-    let folders = fs::read_to_string(workflow.scratch.0.join("tool-folders")).unwrap();
-    assert_eq!(folders, expected);
+    assert_eq!(workflow.tool_folders(), expected);
 
     // A failed tool is unknown, not empty.
     workflow.says("sykli", "", 1);
@@ -730,7 +712,7 @@ fn the_workflow_example_shows_sessions_and_proof_through_plugin_run() {
     assert_eq!(proof.len(), 1, "{proof:?}");
     assert_eq!(proof[0].1, "Unknown");
     assert!(
-        proof[0].2.ends_with("sykli printed no JSON (exit Some(1))"),
+        proof[0].2.ends_with("sykli printed no JSON (exit 1)"),
         "{proof:?}"
     );
 }
@@ -740,7 +722,7 @@ const NO_ELSEWHERE: &str =
     "toimija's report has no list of sessions in other worktrees or naming this one in scope";
 
 #[test]
-fn the_workflow_example_never_reads_a_report_without_sessions_as_none() {
+fn the_workflow_plugin_never_reads_a_report_without_sessions_as_none() {
     let workflow = Workflow::new();
     let session = sessions_report()["sessions"][0].clone();
     let available = json!({"status": "available", "source": "scan"});
@@ -805,7 +787,7 @@ fn the_workflow_example_never_reads_a_report_without_sessions_as_none() {
 }
 
 #[test]
-fn the_workflow_example_keeps_toimijas_partial_coverage_and_exit_code() {
+fn the_workflow_plugin_keeps_toimijas_partial_coverage_and_exit_code() {
     let workflow = Workflow::new();
     workflow.says("toimija", &sessions_report().to_string(), 4);
     let sessions = workflow.rows_of(SESSIONS);
@@ -833,7 +815,7 @@ fn the_workflow_example_keeps_toimijas_partial_coverage_and_exit_code() {
 }
 
 #[test]
-fn the_workflow_example_keeps_its_reply_within_kajos_limit() {
+fn the_workflow_plugin_keeps_its_reply_within_kajos_limit() {
     let workflow = Workflow::new();
     // 300 rows of about 4 KiB each would be about 1.2 MiB of reply.
     let names: Vec<String> = (0..300)
@@ -841,12 +823,7 @@ fn the_workflow_example_keeps_its_reply_within_kajos_limit() {
         .collect();
     let names: Vec<&str> = names.iter().map(String::as_str).collect();
     workflow.says("sykli", &branch_report(&names).to_string(), 0);
-    let output = kajo(
-        &workflow.data,
-        &workflow.worktree,
-        &["plugin", "run", workflow.manifest.to_str().unwrap()],
-    );
-    let reply = stdout_json(&output);
+    let reply = workflow.reply("proof");
     let rows = reply["view"]["rows"].as_array().unwrap();
     let last = rows.last().unwrap();
     assert_eq!(last["label"], "More rows");
@@ -858,7 +835,7 @@ fn the_workflow_example_keeps_its_reply_within_kajos_limit() {
 }
 
 #[test]
-fn the_workflow_example_keeps_coverage_and_warnings_when_the_session_list_is_missing() {
+fn the_workflow_plugin_keeps_coverage_and_warnings_when_the_session_list_is_missing() {
     let workflow = Workflow::new();
     let report = json!({
         "warnings": [{"severity": "warning", "message": "two sessions share a branch"}],
@@ -880,7 +857,7 @@ fn the_workflow_example_keeps_coverage_and_warnings_when_the_session_list_is_mis
 }
 
 #[test]
-fn the_workflow_example_says_branch_proof_is_unknown_without_a_branch_list() {
+fn the_workflow_plugin_says_branch_proof_is_unknown_without_a_branch_list() {
     let workflow = Workflow::new();
     for branches in [None, Some(json!("main")), Some(json!({}))] {
         let mut report = branch_report(&["main"]);
@@ -902,7 +879,7 @@ fn the_workflow_example_says_branch_proof_is_unknown_without_a_branch_list() {
 }
 
 #[test]
-fn the_workflow_example_cuts_list_rows_before_any_warning() {
+fn the_workflow_plugin_cuts_list_rows_before_any_warning() {
     let workflow = Workflow::new();
     let mut sessions = sessions_report();
     let session = sessions["sessions"][0].clone();
@@ -916,24 +893,17 @@ fn the_workflow_example_cuts_list_rows_before_any_warning() {
     sessions["warnings"] =
         json!([{"severity": "warning", "message": "two sessions share a branch"}]);
     workflow.says("toimija", &sessions.to_string(), 0);
-    let mut branches = branch_report(&["main", "feature"]);
-    branches["warnings"] = json!(["proof store unreadable"]);
-    workflow.says("sykli", &branches.to_string(), 0);
-    let (_, rows) = workflow.run();
-    for warning in [
-        row(SESSIONS, "Warning", "two sessions share a branch"),
-        row(PROOF, "Warning", "proof store unreadable"),
-    ] {
-        assert!(rows.contains(&warning), "{warning:?} was cut");
-    }
+    let (_, rows) = workflow.run("sessions");
+    let warning = row(SESSIONS, "Warning", "two sessions share a branch");
+    assert!(rows.contains(&warning), "{warning:?} was cut");
     let last = rows.last().unwrap();
     assert_eq!((last.0.as_str(), last.1.as_str()), ("Kajo", "More rows"));
-    // 300 sessions here, 1 elsewhere and 2 branches; every row not shown is counted.
+    // 300 sessions here and 1 elsewhere; every row not shown is counted.
     let listed = rows
         .iter()
         .filter(|row| row.1 != "Warning" && row.0 != "Kajo")
         .count();
-    assert_eq!(last.2, format!("{} not shown", 303 - listed));
+    assert_eq!(last.2, format!("{} not shown", 301 - listed));
 }
 
 #[test]
@@ -982,7 +952,7 @@ fn plugin_run_never_reads_a_bare_word_as_a_file_in_the_current_folder() {
 }
 
 #[test]
-fn the_workflow_example_shows_toimijas_exit_code_after_a_long_reason() {
+fn the_workflow_plugin_shows_toimijas_exit_code_after_a_long_reason() {
     let workflow = Workflow::new();
     let mut report = sessions_report();
     let reason = "r".repeat(9000);
@@ -999,7 +969,7 @@ fn the_workflow_example_shows_toimijas_exit_code_after_a_long_reason() {
 }
 
 #[test]
-fn the_workflow_example_counts_its_heading_as_json_when_fitting_rows() {
+fn the_workflow_plugin_counts_its_heading_as_json_when_fitting_rows() {
     // Each control character in the checkout's path is six bytes of JSON.
     let component = "\u{1}".repeat(250);
     let workflow = Workflow::in_checkout(&format!("{component}/{component}"));
@@ -1013,12 +983,7 @@ fn the_workflow_example_counts_its_heading_as_json_when_fitting_rows() {
         })
         .collect();
     workflow.says("toimija", &sessions.to_string(), 0);
-    let output = kajo(
-        &workflow.data,
-        &workflow.worktree,
-        &["plugin", "run", workflow.manifest.to_str().unwrap()],
-    );
-    let reply = stdout_json(&output);
+    let reply = workflow.reply("sessions");
     let rows = reply["view"]["rows"].as_array().unwrap();
     // Kajo read the reply, so it was within its 1 MiB limit.
     assert_eq!(rows.last().unwrap()["label"], "More rows");
@@ -1066,30 +1031,30 @@ fn a_plugin_id_can_never_be_read_as_a_manifest_path() {
 }
 
 #[test]
-fn the_workflow_example_keeps_both_tools_notices_and_counts_cut_warnings() {
+fn the_workflow_plugin_keeps_its_notices_and_counts_cut_warnings() {
     let workflow = Workflow::new();
     let mut sessions = sessions_report();
+    sessions["coverage"] =
+        json!({"status": "degraded", "reason": "1 marker unreadable", "source": "scan"});
     sessions["warnings"] = (0..1000)
         .map(|index| json!({"severity": "warning", "message": format!("{index:04} {}", "w".repeat(1500))}))
         .collect();
     workflow.says("toimija", &sessions.to_string(), 0);
-    let mut branches = branch_report(&["main"]);
-    branches["warnings"] = json!(["proof store unreadable"]);
-    branches.as_object_mut().unwrap().remove("branches");
-    workflow.says("sykli", &branches.to_string(), 0);
-    let (_, rows) = workflow.run();
-    for notice in [
-        row(PROOF, "Warning", "proof store unreadable"),
-        row(PROOF, "Unknown", "sykli's report has no list of branches"),
-    ] {
-        assert!(rows.contains(&notice), "{notice:?} was cut");
-    }
+    let (_, rows) = workflow.run("sessions");
+    assert_eq!(
+        rows[0],
+        row(
+            SESSIONS,
+            "Coverage is partial",
+            "1 marker unreadable (exit 0)"
+        )
+    );
     let warnings = rows.iter().filter(|row| row.1 == "Warning").count();
     assert!(warnings > 100, "only {warnings} warnings fit");
     let cut = row(
         "Kajo",
         "Warnings not shown",
-        &format!("{} warnings not shown", 1001 - warnings),
+        &format!("{} warnings not shown", 1000 - warnings),
     );
     assert!(rows.contains(&cut), "{:?}", &rows[rows.len() - 2..]);
     // Both sessions gave way to the warnings.
@@ -1150,7 +1115,7 @@ fn an_old_plugin_id_ending_in_json_is_refused_until_removed() {
 }
 
 #[test]
-fn the_workflow_example_says_why_a_tool_failed() {
+fn the_workflow_plugin_says_why_a_tool_failed() {
     let workflow = Workflow::new();
     workflow.says("sykli", "", 2);
     workflow.says_on_stderr("sykli", "\nerror: not inside a git repository\n\n");
@@ -1159,7 +1124,7 @@ fn the_workflow_example_says_why_a_tool_failed() {
     assert!(
         proof[0]
             .2
-            .ends_with("sykli printed no JSON (exit Some(2)): error: not inside a git repository"),
+            .ends_with("sykli printed no JSON (exit 2): error: not inside a git repository"),
         "{proof:?}"
     );
     // A report with an exit code that is not a result keeps stderr too, at most 1 KiB.
@@ -1169,9 +1134,90 @@ fn the_workflow_example_says_why_a_tool_failed() {
     assert_eq!(sessions.len(), 1, "{sessions:?}");
     let detail = &sessions[0].2;
     assert!(
-        detail.starts_with("toimija exited with Some(1): fatal: xxx"),
+        detail.starts_with("toimija exited with 1: fatal: xxx"),
         "{detail}"
     );
     assert!(detail.ends_with("x…"), "{detail}");
     assert!(detail.len() <= 1100, "{} bytes", detail.len());
+}
+
+#[test]
+fn the_workflow_plugin_shows_a_partial_vessa_report_with_its_warnings() {
+    let workflow = Workflow::new();
+    workflow.says(
+        "vessa",
+        "2026-12-01 · 1200 tokens\n2026-12-02 · unknown\n",
+        4,
+    );
+    workflow.says_on_stderr(
+        "vessa",
+        "vessa: claude 1-1: No usage records found; consumption is unknown, not zero\n",
+    );
+    let reply = workflow.reply("usage");
+    assert_eq!(reply["view"]["title"], "vessa stats --period day");
+    let text = reply["view"]["text"].as_str().unwrap();
+    assert!(
+        text.starts_with("Local recorded usage, grouped by UTC day\nPartial coverage (exit 4)\n\n"),
+        "{text}"
+    );
+    let warning = text
+        .find("consumption is unknown, not zero")
+        .expect("the warning was lost");
+    let report = text
+        .find("2026-12-02 · unknown")
+        .expect("the report was lost");
+    assert!(warning < report, "{text}");
+    // Usage is recorded per user: vessa ran in the home folder.
+    assert_eq!(
+        workflow.tool_folders(),
+        format!("{}\n", workflow.home.display())
+    );
+}
+
+#[test]
+fn the_workflow_plugin_shows_ohjaas_briefing_and_says_when_it_is_partial() {
+    let workflow = Workflow::new();
+    let reply = workflow.reply("briefing");
+    assert_eq!(reply["view"]["title"], "ohjaa brief --knowledge-only");
+    let worktree = workflow.worktree.display();
+    assert_eq!(
+        reply["view"]["text"],
+        format!("Worktree: {worktree}\nExit: 0\n\nKnowledge (ohjaa): build small.\n")
+    );
+    workflow.says("ohjaa", "Knowledge (ohjaa): build small.\n", 4);
+    workflow.says_on_stderr("ohjaa", "ohjaa: 1 knowledge file could not be read\n");
+    assert_eq!(
+        workflow.reply("briefing")["view"]["text"],
+        format!(
+            "Worktree: {worktree}\nPartial coverage (exit 4)\n\n\
+             ohjaa: 1 knowledge file could not be read\n\n\
+             Knowledge (ohjaa): build small.\n"
+        )
+    );
+    assert_eq!(workflow.tool_folders(), format!("{worktree}\n").repeat(2));
+}
+
+#[test]
+fn no_registration_can_take_a_bundled_plugins_id() {
+    let scratch = Scratch::new();
+    let data = private_folder(scratch.0.join("data"));
+    for id in ["kajo.git", "kajo.workflow"] {
+        let manifest = scratch.0.join(format!("{id}-manifest.json"));
+        fs::write(
+            &manifest,
+            json!({"version": 1, "id": id, "label": "Mine", "executable": "/bin/echo",
+                   "output": "text", "commands": [{"id": "show", "label": "Show"}]})
+            .to_string(),
+        )
+        .unwrap();
+        let path = manifest.to_str().unwrap();
+        let import = kajo(&data, &scratch.0, &["plugin", "import", path, "--apply"]);
+        assert!(!import.status.success(), "{id} was registered");
+        assert_eq!(
+            stderr_text(&import),
+            "kajo: That plugin ID is reserved by Kajo.\n",
+            "{id}"
+        );
+    }
+    assert!(!data.join("plugins.json").exists());
 }

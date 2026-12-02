@@ -372,12 +372,6 @@ builtins! {
         mac: ["primary+shift+k"], linux: [];
     "agent-sessions", "Agent Sessions", "Toimija · Who’s working, why, and where",
         mac: ["primary+shift+s"], linux: ["primary+shift+s"];
-    "ohjaa-briefing", "Ohjaa · Briefing", "Accepted knowledge for a worktree",
-        mac: [], linux: [];
-    "vessa-token-usage", "Vessa · Token Usage", "Local recorded usage by UTC day",
-        mac: [], linux: [];
-    "sykli-proof-status", "Sykli · Proof Status", "Read local proof and review status",
-        mac: [], linux: [];
 }
 
 /// Chords the platform keeps for itself. They cannot be given to a command.

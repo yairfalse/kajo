@@ -750,12 +750,55 @@ fn workbench_tool_preserves_nonzero_exit_and_explicit_worktree() {
         .status()
         .unwrap()
         .success());
-    let command = fixture.0.join("sykli");
+    let command = fixture.0.join("ohjaa");
     symlink("/usr/bin/false", &command).unwrap();
-    let view = ToolView::Sykli.read(&command, &fixture.0).unwrap();
-    assert_eq!(view.title, "sykli status");
+    let view = ToolView::Ohjaa.read(&command, &fixture.0).unwrap();
+    assert_eq!(view.title, "ohjaa brief --knowledge-only");
     assert!(view.text.contains("Exit: 1") && view.text.contains("Worktree: "));
     assert!(ToolView::Vessa.read(&command, &fixture.0).is_err());
+}
+
+#[test]
+fn workflow_offers_only_the_commands_of_the_tools_it_finds() {
+    use crate::workflow::{manifest, Tools};
+    use std::{os::unix::fs::PermissionsExt, path::Path};
+    let fixture = Fixture::new();
+    let bin = fixture.0.join("bin");
+    fs::create_dir(&bin).unwrap();
+    // sykli can run; vessa is not executable and ohjaa is a folder.
+    for (name, mode) in [("sykli", 0o755), ("vessa", 0o644)] {
+        fs::write(bin.join(name), "#!/bin/sh\n").unwrap();
+        fs::set_permissions(bin.join(name), fs::Permissions::from_mode(mode)).unwrap();
+    }
+    fs::create_dir(bin.join("ohjaa")).unwrap();
+    let tools = Tools::found_in(&[PathBuf::from("relative"), bin.clone()]);
+    let executable = Path::new("/opt/kajo/kajo-workflow");
+    let plugin = manifest(executable, &tools).unwrap();
+    assert_eq!(
+        (plugin.id.as_str(), plugin.label.as_str()),
+        ("kajo.workflow", "Workflow")
+    );
+    assert_eq!(plugin.executable, executable);
+    let commands: Vec<&str> = plugin
+        .commands
+        .iter()
+        .map(|command| command.id.as_str())
+        .collect();
+    assert_eq!(commands, ["proof"]);
+    let sykli = bin.join("sykli").to_str().unwrap().to_string();
+    assert_eq!(plugin.arguments, ["--sykli".to_string(), sykli]);
+    // The plugin reads back what the manifest passes.
+    assert_eq!(Tools::from_arguments(&plugin.arguments).unwrap(), tools);
+    // Without a tool there is nothing to offer.
+    assert!(manifest(executable, &Tools::found_in(&[])).is_none());
+    for arguments in [
+        &["--sykli"][..],
+        &["--sykli", "sykli"],
+        &["--git", "/usr/bin/git"],
+    ] {
+        let arguments: Vec<String> = arguments.iter().map(|text| text.to_string()).collect();
+        assert!(Tools::from_arguments(&arguments).is_err(), "{arguments:?}");
+    }
 }
 
 #[test]

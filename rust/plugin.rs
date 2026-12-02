@@ -42,9 +42,11 @@ pub const ARGUMENT_BYTES: usize = 4096;
 pub const COMMAND_LIMIT: usize = 64;
 /// Plugin runs at once, across all plugins.
 pub const RUN_LIMIT: usize = 4;
-/// User plugins in plugins.json, besides bundled Git.
+/// User plugins in plugins.json, besides the bundled ones.
 pub const PLUGIN_LIMIT: usize = 32;
 const BUNDLED_GIT: &str = "kajo.git";
+/// The bundled plugins' IDs, which no registration can take.
+const BUNDLED: [&str; 2] = [BUNDLED_GIT, crate::workflow::ID];
 const CONFIG_LIMIT: usize = 64 * 1024;
 /// How long a command may run when its manifest does not say.
 pub const DEFAULT_TIMEOUT_SECONDS: u64 = 8;
@@ -198,13 +200,24 @@ struct Config {
     plugins: Vec<Manifest>,
 }
 
-pub fn manifests(directory: &Path, bundled: &Path) -> Result<Vec<Manifest>> {
+/// The plugins to offer: bundled Git, bundled Workflow when a tool it reads
+/// is installed, then the registrations in `directory`. The bundled
+/// executables sit beside `kajo`, Kajo's own executable.
+pub fn manifests(directory: &Path, kajo: &Path) -> Result<Vec<Manifest>> {
     let mut config = load_config(directory)?;
     refuse_manifest_names(&config)?;
-    if !config.disable_bundled_git && bundled.is_file() {
+    let workflow = kajo.with_file_name(crate::workflow::EXECUTABLE);
+    if workflow.is_file() {
+        let tools = crate::workflow::Tools::installed();
+        if let Some(manifest) = crate::workflow::manifest(&workflow, &tools) {
+            config.plugins.insert(0, manifest);
+        }
+    }
+    let git = kajo.with_file_name("kajo-git");
+    if !config.disable_bundled_git && git.is_file() {
         config
             .plugins
-            .insert(0, crate::git_workbench::manifest(bundled));
+            .insert(0, crate::git_workbench::manifest(&git));
     }
     Ok(config.plugins)
 }
@@ -248,7 +261,7 @@ fn load_config(directory: &Path) -> Result<Config> {
     if config.version != VERSION || config.plugins.len() > PLUGIN_LIMIT {
         return Err(Error::new("Unsupported plugin configuration."));
     }
-    let mut seen = HashSet::from([BUNDLED_GIT.to_string()]);
+    let mut seen = HashSet::from(BUNDLED.map(String::from));
     for manifest in &config.plugins {
         manifest.validate()?;
         if manifest.id == "builtin"
@@ -384,7 +397,10 @@ fn lock_config(directory: &Path) -> Result<File> {
 
 impl Manifest {
     fn validate_registration(&self) -> Result<()> {
-        if self.id == BUNDLED_GIT || self.id == "builtin" || self.id.starts_with("builtin.") {
+        if BUNDLED.contains(&self.id.as_str())
+            || self.id == "builtin"
+            || self.id.starts_with("builtin.")
+        {
             return Err(Error::new("That plugin ID is reserved by Kajo."));
         }
         if !identifier(&self.id) {
@@ -772,16 +788,9 @@ pub fn cancel(ticket: &str) {
     }
 }
 
-pub fn bundled_next_to(executable: &Path) -> PathBuf {
-    executable.with_file_name("kajo-git")
-}
-
 pub fn load_current() -> Result<Vec<Manifest>> {
     let dir = crate::Locations::resolve()?.data;
-    manifests(
-        &dir,
-        &bundled_next_to(&fs::canonicalize(std::env::current_exe()?)?),
-    )
+    manifests(&dir, &fs::canonicalize(std::env::current_exe()?)?)
 }
 
 pub type Bindings = BTreeMap<String, String>;

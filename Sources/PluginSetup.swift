@@ -85,9 +85,9 @@ struct PluginSetupView: View {
                 }
             case .manage:
                 Text("Removing a registration leaves the executable and its saved shortcuts on disk.")
-                let users = model.pluginManifests.filter { $0.id != "kajo.git" }
+                let users = model.pluginManifests.filter { !["kajo.git", "kajo.workflow"].contains($0.id) }
                 if users.isEmpty {
-                    Text("No user plugins registered. Bundled Git is managed by Kajo.")
+                    Text("No user plugins registered. Kajo manages its bundled Git and Workflow plugins.")
                         .foregroundStyle(.secondary)
                 } else {
                     ScrollView {

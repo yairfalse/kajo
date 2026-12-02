@@ -15,12 +15,12 @@ const PREVIEW_LIMIT: usize = 128 * 1024;
 /// Lines of Toimija's stderr shown beside its session report.
 const STDERR_LINES: usize = 20;
 
-#[derive(Clone, Copy, Deserialize)]
-#[serde(rename_all = "lowercase")]
+/// A tool whose text report the Workflow plugin shows. Both tools exit 4
+/// when they could see only part of what they report.
+#[derive(Clone, Copy)]
 pub enum ToolView {
     Ohjaa,
     Vessa,
-    Sykli,
 }
 
 impl ToolView {
@@ -28,7 +28,6 @@ impl ToolView {
         match self {
             Self::Ohjaa => ("ohjaa", &["brief", "--knowledge-only"]),
             Self::Vessa => ("vessa", &["stats", "--period", "day"]),
-            Self::Sykli => ("sykli", &["status"]),
         }
     }
 
@@ -41,7 +40,7 @@ impl ToolView {
         }
         let directory = match self {
             Self::Vessa => directory.canonicalize()?,
-            _ => PathBuf::from(resolve_worktree(directory)?),
+            Self::Ohjaa => PathBuf::from(resolve_worktree(directory)?),
         };
         let timeout = if matches!(self, Self::Vessa) { 45 } else { 10 };
         // Vessa prints the oldest day first; keep the newest when it is long.
@@ -58,7 +57,7 @@ impl ToolView {
             keep,
         )?;
         let code = exit_label(output.code);
-        let heading = if matches!(self, Self::Vessa) && output.code == Some(4) {
+        let heading = if output.code == Some(4) {
             "Partial coverage (exit 4)".into()
         } else {
             format!("Exit: {code}")

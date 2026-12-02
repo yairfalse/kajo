@@ -498,19 +498,6 @@ final class Workshop: ObservableObject {
         } else { terminals.focus() }
     }
 
-    func tool(_ name: String) {
-        guard let executable = TerminalEnvironment.executable(name) else {
-            status = "\(name) isn’t installed or isn’t on Kajo’s PATH."
-            return
-        }
-        let session = terminals.active
-        let run: (String) -> Void = { [weak self] directory in
-            self?.present(from: session) { try Inspector.tool(name, executable: executable, directory: directory) }
-        }
-        if name == "vessa" { run(NSHomeDirectory()) }
-        else if let path = chosenWorktree { run(path) }
-        else { chooseWorktree(run) }
-    }
 
     func openSessions() {
         guard !loadingSessions else { return }

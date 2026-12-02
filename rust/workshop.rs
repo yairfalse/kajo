@@ -18,7 +18,7 @@ use crate::workspace_navigation::Navigator;
 use crate::workspace_state::State;
 use gtk::{gio, glib, prelude::*};
 use kajo::preferences::Preferences;
-use kajo::workbench::{preview_file, work_sessions, ToolView};
+use kajo::workbench::{preview_file, work_sessions};
 use kajo::{
     context, inspect, resolve_worktree, transport::Server, worktree_changes, Error, Request,
     Selection,
@@ -341,16 +341,6 @@ impl Workshop {
 
     fn status(&self, text: &str) {
         self.panel.status.set_text(&safe(text));
-    }
-
-    /// The worktree an action should use: the focused shell's, or the one
-    /// selected in Workshop.
-    fn worktree(&self) -> Option<String> {
-        self.deck
-            .active_worktree()
-            .ok()
-            .map(|(_, path)| path)
-            .or_else(|| self.panel.repo.active_id().map(|id| id.to_string()))
     }
 
     /// Save each natural terminal exit in Return, a few at a time.
@@ -881,38 +871,6 @@ impl Workshop {
         });
     }
 
-    /// Show what Ohjaa, Vessa or Sykli reports for the current worktree.
-    fn run_tool(&self, tool: ToolView) {
-        let Some(window) = self.window() else {
-            return;
-        };
-        let (program, _) = tool.command();
-        let Some(executable) = local_tool(program) else {
-            self.status(&format!(
-                "{program} isn’t installed or isn’t on Kajo’s PATH."
-            ));
-            return;
-        };
-        let path = self.worktree().map(PathBuf::from);
-        let origin = self.deck.active();
-        let bench = self.clone();
-        glib::spawn_future_local(async move {
-            let directory = if matches!(tool, ToolView::Vessa) {
-                std::env::var_os("HOME").map(PathBuf::from)
-            } else if path.is_some() {
-                path
-            } else {
-                choose_path(&window, true).await
-            };
-            if let Some(directory) = directory {
-                bench.panel.status.set_text("Working…");
-                let result = gio::spawn_blocking(move || tool.read(&executable, &directory)).await;
-                bench.panel.show(result, origin.as_ref());
-            }
-            bench.deck.focus();
-        });
-    }
-
     /// Show Toimija's sessions for every worktree Kajo knows about.
     fn agent_sessions(&self) {
         let Some(window) = self.window() else {
@@ -1197,18 +1155,6 @@ fn command_table() -> Vec<(&'static str, Run)> {
         ("builtin.inspect-commit", method(Workshop::inspect_commit)),
         ("builtin.workshop", method(Workshop::toggle_workshop)),
         ("builtin.agent-sessions", method(Workshop::agent_sessions)),
-        (
-            "builtin.ohjaa-briefing",
-            Rc::new(|bench: &Workshop| bench.run_tool(ToolView::Ohjaa)),
-        ),
-        (
-            "builtin.vessa-token-usage",
-            Rc::new(|bench: &Workshop| bench.run_tool(ToolView::Vessa)),
-        ),
-        (
-            "builtin.sykli-proof-status",
-            Rc::new(|bench: &Workshop| bench.run_tool(ToolView::Sykli)),
-        ),
     ]
 }
 

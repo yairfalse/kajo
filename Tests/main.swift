@@ -258,12 +258,8 @@ func verifyRemainingBridgeCalls(in dir: URL) throws {
     try require(preview.text.contains("Hello from a real worktree."), "File preview was lost across the bridge")
     let tools = dir.appendingPathComponent("bridge-tools", isDirectory: true)
     try FileManager.default.createDirectory(at: tools, withIntermediateDirectories: false)
-    for name in ["sykli", "toimija"] {
-        try FileManager.default.createSymbolicLink(atPath: tools.appendingPathComponent(name).path,
-                                                   withDestinationPath: "/usr/bin/false")
-    }
-    let tool = try Inspector.tool("sykli", executable: tools.appendingPathComponent("sykli").path, directory: dir.path)
-    try require(tool.text.contains("Exit: 1"), "A tool view was lost across the bridge")
+    try FileManager.default.createSymbolicLink(atPath: tools.appendingPathComponent("toimija").path,
+                                               withDestinationPath: "/usr/bin/false")
     let sessions = try Inspector.workSessions(tools.appendingPathComponent("toimija").path, worktrees: [dir.path])
     try require(sessions.partial && sessions.sessions.isEmpty, "Work sessions were lost across the bridge")
     let token = try AttentionSignal.issue()

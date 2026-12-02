@@ -2,7 +2,7 @@ use crate::attention::{issue_attention_token, AttentionSignal};
 use crate::commands::{self, Platform, Registry};
 use crate::deck::{self, Deck, PaneId};
 use crate::transport::{FRAME_TIMEOUT, REPLY_TIMEOUT};
-use crate::workbench::{preview_file, work_sessions, ToolView};
+use crate::workbench::{preview_file, work_sessions};
 use crate::{
     agent_context, inspect, resolve_worktree, worktree_changes, AgentContext, AgentTool, Error,
     Request, Result, Workspace,
@@ -221,11 +221,6 @@ pub(crate) enum Call {
     PreviewFile {
         path: String,
         reference: Option<String>,
-    },
-    ToolView {
-        tool: ToolView,
-        executable: String,
-        path: String,
     },
     WorkSessions {
         executable: String,
@@ -657,11 +652,6 @@ pub(crate) fn dispatch(call: Call) -> Result<Value> {
         Call::PreviewFile { path, reference } => {
             serde_json::to_value(preview_file(Path::new(&path), reference.as_deref())?)?
         }
-        Call::ToolView {
-            tool,
-            executable,
-            path,
-        } => serde_json::to_value(tool.read(Path::new(&executable), Path::new(&path))?)?,
         Call::WorkSessions {
             executable,
             worktrees,

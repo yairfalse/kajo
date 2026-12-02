@@ -51,9 +51,6 @@ extension Workshop {
             "builtin.inspect-commit": inspectSelection,
             "builtin.workshop": toggleWorkshop,
             "builtin.agent-sessions": openSessions,
-            "builtin.ohjaa-briefing": { [self] in tool("ohjaa") },
-            "builtin.vessa-token-usage": { [self] in tool("vessa") },
-            "builtin.sykli-proof-status": { [self] in tool("sykli") },
         ]
     }
 

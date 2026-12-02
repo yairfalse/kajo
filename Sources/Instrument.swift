@@ -873,9 +873,6 @@ enum Inspector {
         try call(CoreCall(operation: "preview_file", path: path, reference: reference))
     }
 
-    static func tool(_ name: String, executable: String, directory: String) throws -> ViewData {
-        try call(CoreCall(operation: "tool_view", path: directory, tool: name, executable: executable))
-    }
     static func inspect(_ request: Request) throws -> ViewData {
         try call(CoreCall(operation: "inspect", request: request))
     }
