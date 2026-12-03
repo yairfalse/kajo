@@ -25,6 +25,18 @@ fn short(id: &str) -> &str {
     id.get(..12).unwrap_or(id)
 }
 
+/// Keep the rows one view can hold, and say how many were left out.
+fn cut_rows(rows: &mut Vec<Row>) -> Option<String> {
+    let cut = rows
+        .len()
+        .checked_sub(plugin::ROW_LIMIT)
+        .filter(|&cut| cut > 0)?;
+    rows.truncate(plugin::ROW_LIMIT);
+    Some(format!(
+        "{cut} rows did not fit in one view and are not shown"
+    ))
+}
+
 // --- Sykli -----------------------------------------------------------------
 
 /// What `sykli status` says of a branch's proof, as a mark.
@@ -215,6 +227,34 @@ fn tool_text(
     ))
 }
 
+/// The items of `ohjaa review --list`, as Ohjaa prints them: each item's
+/// label on a line of its own, its body, reasons and changes indented under
+/// it (joined as the detail), and a closing count, which is left out.
+fn waiting_items(list: &str) -> Vec<(String, String)> {
+    let mut items: Vec<(String, Vec<String>)> = Vec::new();
+    for line in list.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if line.starts_with(char::is_whitespace) {
+            if let Some((_, detail)) = items.last_mut() {
+                detail.push(line.trim().to_string());
+            }
+            continue;
+        }
+        let closing = line.starts_with("nothing is waiting")
+            || line.starts_with("No readable proposals")
+            || line.contains(" waiting; decide with `ohjaa review`");
+        if !closing {
+            items.push((line.trim().to_string(), Vec::new()));
+        }
+    }
+    items
+        .into_iter()
+        .map(|(label, detail)| (label, detail.join(" · ")))
+        .collect()
+}
+
 /// One node of `ohjaa list`: scope, status, kind, id, as-of date and text,
 /// in its columns. None when the line is not such a row.
 fn knowledge_node(line: &str) -> Option<[&str; 6]> {
@@ -275,17 +315,19 @@ pub(crate) fn knowledge(ohjaa: &Path, worktree: &Path) -> View {
     // What waits for a person comes first.
     let mut waiting = 0;
     match tool_text(ohjaa, &["review", "--list"], worktree) {
-        Ok((list, Some(0), _)) => {
-            let nothing = list.trim().is_empty() || list.trim().starts_with("nothing is waiting");
-            for line in list
-                .lines()
-                .map(str::trim)
-                .filter(|line| !line.is_empty() && !nothing)
-            {
-                let mut item = row("Waiting for you", line, "");
+        Ok((list, code @ Some(0 | 4), stderr)) => {
+            for (label, detail) in waiting_items(&list) {
+                let mut item = row("Waiting for you", &label, &detail);
                 item.marks = vec![mark("waiting", Tone::Warn)];
                 rows.push(item);
                 waiting += 1;
+            }
+            // Exit 4: some proposals could not be read; the rest are kept.
+            if code == Some(4) {
+                partial.push(format!(
+                    "ohjaa could read only part of what waits (exit 4){}",
+                    said(&stderr)
+                ));
             }
         }
         Ok((_, code, stderr)) => {
@@ -364,7 +406,9 @@ pub(crate) fn knowledge(ohjaa: &Path, worktree: &Path) -> View {
             "ohjaa could list only part of the knowledge (exit 4); what it said is shown.".into(),
         );
     }
-    rows.truncate(plugin::ROW_LIMIT);
+    if let Some(note) = cut_rows(&mut rows) {
+        partial.push(note);
+    }
     let nodes = if current == 1 { "node" } else { "nodes" };
     View {
         title,
@@ -467,6 +511,15 @@ pub(crate) fn digest(vessa: &Path, home: &Path) -> View {
     }
     if !digest["collect_unfinished"].is_null() {
         partial.push("vessa's last collect did not finish".into());
+    }
+    if digest["now"]["more"] == true {
+        let shown = digest["now"]["pull_requests"]
+            .as_array()
+            .map_or(0, Vec::len);
+        partial.push(format!(
+            "vessa lists the first {shown} of {} open pull requests",
+            text(&digest["now"]["total"])
+        ));
     }
     let mut rows = Vec::new();
     let mut section = |name: &str, list: &Value, partial: &mut Vec<String>| -> Vec<Value> {
@@ -581,7 +634,9 @@ pub(crate) fn digest(vessa: &Path, home: &Path) -> View {
         )];
         rows.push(item);
     }
-    rows.truncate(plugin::ROW_LIMIT);
+    if let Some(note) = cut_rows(&mut rows) {
+        partial.push(note);
+    }
     let snapshot = digest["snapshot_age_seconds"].as_u64().map_or_else(
         || "of unknown age".to_string(),
         |seconds| format!("{} old", age(seconds)),
@@ -632,6 +687,38 @@ mod tests {
         ] {
             assert_eq!(knowledge_node(line), None, "{line}");
         }
+    }
+
+    #[test]
+    fn waiting_items_are_read_as_ohjaa_prints_them() {
+        let list = "\none-id  [decision · mine]\n    The body.\n    why: a reason\n\ntwo-id  [fact · repo · kajo]\n    Another.\n\n2 waiting; decide with `ohjaa review` at a terminal\n";
+        assert_eq!(
+            waiting_items(list),
+            [
+                (
+                    "one-id  [decision · mine]".to_string(),
+                    "The body. · why: a reason".to_string()
+                ),
+                (
+                    "two-id  [fact · repo · kajo]".to_string(),
+                    "Another.".to_string()
+                ),
+            ]
+        );
+        assert!(waiting_items("nothing is waiting for a decision\n").is_empty());
+    }
+
+    #[test]
+    fn rows_past_one_view_are_cut_and_counted() {
+        let mut rows: Vec<Row> = (0..plugin::ROW_LIMIT + 5)
+            .map(|_| row("g", "l", ""))
+            .collect();
+        assert_eq!(
+            cut_rows(&mut rows).as_deref(),
+            Some("5 rows did not fit in one view and are not shown")
+        );
+        assert_eq!(rows.len(), plugin::ROW_LIMIT);
+        assert_eq!(cut_rows(&mut rows), None);
     }
 
     #[test]

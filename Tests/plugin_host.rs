@@ -1626,10 +1626,12 @@ a line the table does not hold
 fn ohjaa_knowledge_groups_nodes_by_kind_and_shows_what_waits() {
     let workflow = Workflow::new();
     workflow.says_to("ohjaa", "list", OHJAA_LIST, 0);
+    // `ohjaa review --list` as Ohjaa prints it: each item's label, its body
+    // and reasons indented under it, and a count.
     workflow.says_to(
         "ohjaa",
         "review",
-        "proposal repo kajo-graphs: Lay out graphs in the core\n",
+        "\nkajo-graphs  [decision · repo · kajo]\n    Lay out graphs in the core.\n    why: Git Graph broke on wide graphs\n\n1 waiting; decide with `ohjaa review` at a terminal\n",
         0,
     );
     let reply = workflow.reply("knowledge");
@@ -1650,7 +1652,7 @@ fn ohjaa_knowledge_groups_nodes_by_kind_and_shows_what_waits() {
         [
             (
                 "Waiting for you".to_string(),
-                "proposal repo kajo-graphs: Lay out graphs in the core".to_string()
+                "kajo-graphs  [decision · repo · kajo]".to_string()
             ),
             ("Decisions".to_string(), "build-small".to_string()),
             ("Decisions".to_string(), "prove-it".to_string()),
@@ -1662,6 +1664,10 @@ fn ohjaa_knowledge_groups_nodes_by_kind_and_shows_what_waits() {
         ]
     );
     assert_eq!(mark_words(&rows[0]), ["waiting/warn"]);
+    assert_eq!(
+        rows[0]["detail"],
+        "Lay out graphs in the core. · why: Git Graph broke on wide graphs"
+    );
     assert_eq!(
         mark_words(&rows[1]),
         ["repo/quiet", "as of 2026-12-01/quiet"]
@@ -1704,6 +1710,25 @@ fn ohjaa_knowledge_groups_nodes_by_kind_and_shows_what_waits() {
         rows.iter()
             .any(|row| row["detail"] == "a node file could not be read: x.md"),
         "{reply}"
+    );
+    // What waits, read in part (exit 4): the readable items are kept.
+    workflow.says_on_stderr("ohjaa", "ohjaa: unreadable proposal x.md: not a node\n");
+    workflow.says_to(
+        "ohjaa",
+        "review",
+        "\nkajo-graphs  [decision · repo · kajo]\n    Lay out graphs in the core.\n\n1 waiting; decide with `ohjaa review` at a terminal\n",
+        4,
+    );
+    let reply = workflow.reply("knowledge");
+    let rows = reply["view"]["rows"].as_array().unwrap();
+    assert_eq!(
+        rows[0]["label"], "kajo-graphs  [decision · repo · kajo]",
+        "{reply}"
+    );
+    let partial = reply["view"]["partial"].as_str().unwrap();
+    assert!(
+        partial.contains("could read only part of what waits"),
+        "{partial}"
     );
 }
 
@@ -1802,6 +1827,17 @@ fn vessa_digest_shows_who_is_live_what_is_open_and_the_snapshots_age() {
         partial.contains("opencode store unreadable")
             && partial.contains("2 sessions vessa could not place"),
         "{partial}"
+    );
+    // A capped pull request list is not shown as all of them.
+    let mut report = digest_report();
+    report["now"]["more"] = json!(true);
+    report["now"]["total"] = json!(120);
+    workflow.says_to("vessa", "digest", &report.to_string(), 0);
+    let reply = workflow.reply("digest");
+    let partial = reply["view"]["partial"].as_str().unwrap_or_default();
+    assert!(
+        partial.contains("the first 1 of 120 open pull requests"),
+        "{reply}"
     );
 }
 
