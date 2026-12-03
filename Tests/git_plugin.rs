@@ -291,13 +291,8 @@ fn history_reaches_this_worktrees_head_past_busier_branches() {
     assert_eq!(history["rows"].as_array().unwrap().len(), 7, "{history}");
 }
 
-#[test]
-fn history_shows_this_worktrees_head_last_when_it_is_past_every_window() {
-    let repo = Repository::new();
-    repo.git(&["commit", "--allow-empty", "-qm", "root"]);
-    repo.git(&["commit", "--allow-empty", "-qm", "here"]);
-    let head = repo.git(&["rev-parse", "HEAD"]);
-    // 905 commits on a branch built on HEAD, so HEAD comes after them all.
+/// 905 commits on a branch `busy` built on HEAD, so HEAD comes after them.
+fn bury_head(repo: &Repository, head: &str) {
     let mut stream = String::new();
     for index in 1..=905 {
         let message = format!("busy {index}");
@@ -323,6 +318,38 @@ fn history_shows_this_worktrees_head_last_when_it_is_past_every_window() {
         .write_all(stream.as_bytes())
         .unwrap();
     assert!(import.wait().unwrap().success());
+}
+
+#[test]
+fn a_buried_head_that_cannot_be_read_is_said_so_once() {
+    let repo = Repository::new();
+    repo.git(&["commit", "--allow-empty", "-qm", "root"]);
+    // A HEAD whose record is larger than Kajo reads for one commit.
+    let message = repo.0.join("message.txt");
+    fs::write(&message, "y".repeat(70 * 1024)).unwrap();
+    repo.git(&[
+        "commit",
+        "--allow-empty",
+        "-q",
+        "-F",
+        message.to_str().unwrap(),
+    ]);
+    let head = repo.git(&["rev-parse", "HEAD"]);
+    bury_head(&repo, &head);
+    let history = repo.run("history", Value::Null);
+    let text = history["text"].as_str().unwrap();
+    assert!(text.contains("could not be read"), "{text}");
+    assert!(!text.contains("widened to reach"), "{text}");
+    assert!(history.get("focus").is_none(), "{history}");
+}
+
+#[test]
+fn history_shows_this_worktrees_head_last_when_it_is_past_every_window() {
+    let repo = Repository::new();
+    repo.git(&["commit", "--allow-empty", "-qm", "root"]);
+    repo.git(&["commit", "--allow-empty", "-qm", "here"]);
+    let head = repo.git(&["rev-parse", "HEAD"]);
+    bury_head(&repo, &head);
 
     let history = repo.run("history", Value::Null);
     let rows = history["rows"].as_array().unwrap();

@@ -926,7 +926,10 @@ fn history(root: &Path, input: &Value) -> Result<View> {
     }
     let shown = rows.len();
     // HEAD was among the commits Git gave, not added after them.
-    let reached = head_id.is_some() && !last;
+    let reached = !last
+        && head_id
+            .as_deref()
+            .is_some_and(|head| records.iter().any(|record| record.id == head));
     // Open with this worktree's HEAD selected, wherever newer tips put it.
     let focus = head_id.as_deref().and_then(|head| {
         rows.iter().position(|row| {
