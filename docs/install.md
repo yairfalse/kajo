@@ -2,7 +2,10 @@
 
 ## From a release
 
-Each release on GitHub has:
+Pick your platform below. Archives, the Debian package and checksums are
+on the [latest release page](https://github.com/yairfalse/kajo/releases/latest).
+
+Each release has:
 
 | File | For |
 | --- | --- |
@@ -40,13 +43,20 @@ com.apple.quarantine Kajo.app kajo kajo-git kajo-workflow` where you
 extracted it, then move `Kajo.app` to `~/Applications` and the three
 commands together to a directory on your `PATH`.
 
-**Ubuntu 24.04:** `sudo apt install ./kajo_VERSION_ubuntu-24.04_arm64.deb`.
+**Ubuntu 24.04 (arm64):** download the `.deb`. From your downloads folder,
+run `sudo apt install ./kajo_VERSION_ubuntu-24.04_arm64.deb`, replacing
+`VERSION` with the version in the downloaded filename.
 
 **Other Linux:** extract the Linux archive under `~/.local` and keep
 `~/.local/bin` on the desktop session's `PATH` for the menu entry.
 
 Fedora and Ubuntu package repositories (`dnf copr enable`, a PPA) and
 packages for x86_64 come later; `packaging/` holds what they build from.
+
+**First launch:** open **Kajo** from your app launcher, or run `kajo open`.
+In Kajo, click **Commands** to find splits, themes, and native views. Try
+the [one-minute walkthrough](../README.md#try-it-in-one-minute) for an
+example that works without any extra tools.
 
 ## From source
 

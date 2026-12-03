@@ -600,6 +600,7 @@ struct PluginRow {
     executable: String,
     context: crate::plugin::Context,
     confirm: bool,
+    pinned: bool,
 }
 
 /// The outcome of asking for a binding, before it is saved.
@@ -667,6 +668,7 @@ impl Registry {
                         executable: exact_path(&provider.executable),
                         context: command.context,
                         confirm: command.confirm,
+                        pinned: command.pinned,
                     })
             })
             .collect();
@@ -776,7 +778,8 @@ impl Registry {
             })
     }
 
-    /// Palette rows in registry order, with the shortcut each shows.
+    /// Palette rows, with everyday actions and instruments first in the
+    /// general palette. Plugin-only browsing retains manifest order.
     pub fn entries(&self, plugins_only: bool) -> Vec<Entry> {
         let builtins = self
             .builtins
@@ -789,7 +792,7 @@ impl Registry {
                 shortcut: None,
                 bindable: true,
             });
-        builtins
+        let mut entries: Vec<_> = builtins
             .chain(self.plugins.iter().map(|row| row.entry.clone()))
             .map(|mut entry| {
                 entry.shortcut = self
@@ -798,7 +801,29 @@ impl Registry {
                     .map(|chord| chord.label(self.platform));
                 entry
             })
-            .collect()
+            .collect();
+        if !plugins_only {
+            const FIRST: &[&str] = &[
+                "builtin.new-shell",
+                "builtin.split-terminal",
+                "builtin.workspaces",
+                "builtin.return",
+                "builtin.terminal-settings",
+            ];
+            let pinned: BTreeSet<_> = self
+                .plugins
+                .iter()
+                .filter(|row| row.pinned)
+                .map(|row| row.entry.id.as_str())
+                .collect();
+            entries.sort_by_key(|entry| {
+                FIRST
+                    .iter()
+                    .position(|id| *id == entry.id)
+                    .unwrap_or(FIRST.len() + usize::from(!pinned.contains(entry.id.as_str())))
+            });
+        }
+        entries
     }
 
     /// Work out the bindings that give `id` the user's choice. A chord the
@@ -1462,6 +1487,44 @@ mod tests {
         assert!(titles("ozp").is_empty(), "abbreviations read left to right");
         assert!(titles("xyzzy").is_empty());
         assert_eq!(titles("SHOW review"), ["Show Review"]);
+    }
+
+    #[test]
+    fn the_palette_puts_everyday_actions_and_instruments_within_first_view() {
+        for platform in [Platform::Mac, Platform::Linux] {
+            let registry = Registry::new(
+                platform,
+                &all_builtin_ids(),
+                &crate::plugin::bundled(),
+                Bindings::new(),
+            );
+            let entries = registry.entries(false);
+            let first: Vec<_> = matching(&entries, "")
+                .into_iter()
+                .take(7)
+                .map(|entry| entry.title.as_str())
+                .collect();
+            assert_eq!(
+                first,
+                [
+                    "New Shell",
+                    "Split Terminal",
+                    "Workspaces",
+                    "Return",
+                    "Terminal Settings",
+                    "Git Graph",
+                    "Toimija: Work"
+                ]
+            );
+            assert_eq!(
+                matching(&entries, "split terminal below")[0].title,
+                "Split Terminal Below"
+            );
+            assert!(registry
+                .entries(true)
+                .iter()
+                .all(|entry| !entry.id.starts_with("builtin.")));
+        }
     }
 
     #[test]
