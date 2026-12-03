@@ -98,6 +98,8 @@ commit. Sykli is asked about that full ID, so a branch or tag of the same
 name, an option or a revision such as `HEAD~1` never reaches it, and an
 answer about any other commit is unknown. Sykli's receipts bind a tree, not
 a commit: a run of another commit with the same tree counts for this one.
+In a repository with Git replacement refs the command does not ask Sykli,
+which follows them where Kajo's Git does not, and shows the proof as unknown.
 From the Kajo checkout:
 
 ```sh

@@ -113,10 +113,10 @@ pub fn invoke(request: Invocation) -> Result<View> {
         (Tool::Toimija, _) => sessions(&executable, worktree),
         (Tool::Sykli, Some(selected)) => {
             let commit = crate::core::resolve_commit(worktree, selected)?;
-            let tree = crate::core::commit_tree(worktree, &commit)?;
+            let replaced = crate::core::has_replacements(worktree)?;
             title = "Sykli: Proof for Selected Commit";
             text.push_str(&format!("\nSelected: {}", selected.to_ascii_lowercase()));
-            commit_proof(&executable, worktree, &commit, &tree)
+            commit_proof(&executable, worktree, &commit, replaced)
         }
         (Tool::Sykli, None) => proof(&executable, worktree),
         _ => {
@@ -187,6 +187,8 @@ struct Part {
     list: Rows,
     /// Why the list may be incomplete.
     partial: Option<String>,
+    /// Notices and tool lines cut to fit a row.
+    cut: usize,
 }
 
 /// Rows in order, the first of them only: as many as one reply could show.
@@ -223,6 +225,7 @@ fn size(row: &Row) -> usize {
 impl Part {
     /// A notice in `group`; warnings are kept apart from status notices.
     fn notice(&mut self, group: &str, label: &str, detail: &str) {
+        self.cut += usize::from(detail.len() > plugin::DETAIL_BYTES);
         let notice = row(group, label, detail);
         match label {
             "Warning" => self.warnings.push(notice),
@@ -236,6 +239,7 @@ impl Part {
         let label = format!("{tool} said");
         let lines = report.stderr.lines().map(str::trim);
         for line in lines.filter(|line| !line.is_empty()) {
+            self.cut += usize::from(line.len() > plugin::DETAIL_BYTES);
             self.warnings.push(row(group, &label, line));
         }
         // Like partial coverage, kept ahead of every warning.
@@ -256,6 +260,7 @@ fn fit(part: Part, heading: usize) -> (Vec<Row>, usize) {
         warnings,
         list,
         partial: _,
+        cut: _,
     } = part;
     // Rows a part did not hold could never be shown: count them as cut.
     let mut warnings_cut = warnings.dropped;
@@ -503,12 +508,19 @@ fn proof(sykli: &Path, worktree: &Path) -> Part {
     part
 }
 
-/// What Sykli keeps for `commit`, a full commit ID with the tree Git gives
-/// it, in `worktree`: its verdict, what that verdict establishes, and each
-/// run of the commit's tree.
-fn commit_proof(sykli: &Path, worktree: &Path, commit: &str, tree: &str) -> Part {
+/// What Sykli keeps for `commit`, a full commit ID, in `worktree`: its
+/// verdict, what that verdict establishes, and each run of the commit's
+/// tree. `replaced` says the repository has Git replacement refs.
+fn commit_proof(sykli: &Path, worktree: &Path, commit: &str, replaced: bool) -> Part {
     const GROUP: &str = "Proof · sykli";
     let mut part = Part::default();
+    // Sykli follows replacement refs and Kajo's Git does not: it could judge
+    // other content under this commit's ID, so it is not asked.
+    if replaced {
+        let detail = "This repository has Git replacement refs (git replace -l), which sykli follows and Kajo does not: the proof could be of other content than this commit.";
+        part.notice(GROUP, "Unknown", detail);
+        return part;
+    }
     let args = ["status", "--commit", commit, "--json"];
     let report = match tool_json("sykli", sykli, &args, worktree) {
         Ok(report)
@@ -534,14 +546,6 @@ fn commit_proof(sykli: &Path, worktree: &Path, commit: &str, tree: &str) -> Part
     let answered = text(&report["commit"]);
     if answered != commit {
         let detail = format!("sykli answered about commit {answered}, not {commit}");
-        part.notice(GROUP, "Unknown", &detail);
-        return part;
-    }
-    // And about the tree Git gives that commit: sykli follows replacement
-    // refs, which Kajo's Git does not, and would judge the replacement's tree.
-    let judged = text(&report["tree"]);
-    if judged != tree {
-        let detail = format!("sykli judged tree {judged}, but Git gives this commit tree {tree}");
         part.notice(GROUP, "Unknown", &detail);
         return part;
     }
@@ -591,8 +595,9 @@ fn commit_proof(sykli: &Path, worktree: &Path, commit: &str, tree: &str) -> Part
             part.notice(GROUP, "Unknown", &detail);
         }
     }
-    // Rows too long for Kajo's limits are cut, and counted.
-    let mut cut = 0;
+    // Rows too long for Kajo's limits are cut, and counted with the notices
+    // and tool lines cut above.
+    let mut cut = part.cut;
     let mut list = |label: &str, detail: &str| {
         if label.len() > plugin::ROW_LABEL_BYTES || detail.len() > plugin::DETAIL_BYTES {
             cut += 1;

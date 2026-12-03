@@ -948,18 +948,26 @@ fn the_workflow_plugin_keeps_a_commit_sykli_cannot_judge_unknown() {
     unknown(&format!(
         "sykli answered about commit unknown, not {commit}"
     ));
-    // The right commit, but another tree than Git gives it: sykli follows
-    // replacement refs, and Kajo's Git does not.
-    const OTHER: &str = "0123456789abcdef0123456789abcdef01234567";
-    let mut report = commit_report(&commit, OTHER);
-    workflow.says("sykli", &report.to_string(), 0);
-    unknown(&format!(
-        "sykli judged tree {OTHER}, but Git gives this commit tree {}",
-        workflow.tree()
-    ));
-    report["tree"] = Value::Null;
-    workflow.says("sykli", &report.to_string(), 0);
-    unknown("sykli judged tree unknown, but Git gives this commit tree");
+    // A repository with a Git replacement: sykli would follow it and judge
+    // other content than the commit Kajo's Git resolved. Sykli is not asked.
+    workflow.says(
+        "sykli",
+        &commit_report(&commit, &workflow.tree()).to_string(),
+        0,
+    );
+    let other = workflow.commit();
+    workflow.git(&["replace", &commit, &other]);
+    let asked = workflow.tool_runs();
+    unknown("This repository has Git replacement refs");
+    assert_eq!(workflow.tool_runs(), asked, "sykli must not run");
+    // A long line sykli wrote beside a usable report is cut, and counted.
+    workflow.git(&["replace", "-d", &commit]);
+    workflow.says_on_stderr("sykli", &format!("{}\n", "w".repeat(9000)));
+    let (reply, _) = workflow.commit_proof(&commit[..7]);
+    assert_eq!(
+        reply["view"]["partial"],
+        "Kajo cut 1 row that did not fit; each says where."
+    );
 }
 
 #[test]
