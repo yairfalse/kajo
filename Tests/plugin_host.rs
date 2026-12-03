@@ -793,16 +793,9 @@ fn the_workflow_plugin_shows_sessions_and_proof_for_the_worktree() {
     assert_eq!(
         proof,
         [
-            row(
-                PROOF,
-                "main (checked out)",
-                "proof proven · review none · 0 ahead, 0 behind"
-            ),
-            row(
-                PROOF,
-                "feature",
-                "proof unknown · review - · 2 ahead, unknown behind"
-            ),
+            // The branch once; proof and review are its marks.
+            row(PROOF, "main", "fedcba987654 · 0 ahead, 0 behind"),
+            row(PROOF, "feature", "fedcba987654 · 2 ahead, unknown behind"),
         ]
     );
     // Both tools ran in the worktree.
@@ -833,6 +826,7 @@ fn the_workflow_plugin_asks_sykli_about_the_exact_selected_commit() {
     // The selection as the terminal gives it: an abbreviation, with spaces.
     let (reply, proof) = workflow.commit_proof(&format!(" {short}\n"));
     assert_eq!(reply["view"]["title"], "Sykli: Proof for Selected Commit");
+    assert_ne!(reply["view"]["compact"], true, "proof details can wrap");
     assert_eq!(
         reply["view"]["text"],
         format!(
@@ -1435,6 +1429,56 @@ fn the_work_view_says_when_its_walk_of_the_branches_was_cut() {
 }
 
 #[test]
+fn the_work_view_keeps_each_branch_on_its_own_line_down_to_the_base() {
+    let workflow = Workflow::new();
+    let repo = work_repo(&workflow);
+    let mut report = graph_report(&repo);
+    // aside and first, both from the base, and nobody working or waiting.
+    let lines = report["lines"].as_array_mut().unwrap();
+    lines.remove(0);
+    workflow.says("toimija", &report.to_string(), 0);
+    let reply = workflow.reply("work");
+    let rows = reply["view"]["rows"].as_array().unwrap();
+    let labels: Vec<_> = rows
+        .iter()
+        .map(|row| row["label"].as_str().unwrap())
+        .collect();
+    assert_eq!(labels, ["Aside", "First change", "Base"]);
+    // first does not bend into aside's line: it keeps its own column.
+    assert_eq!(rows[1]["graph"]["node"]["col"], 1, "{}", rows[1]);
+    assert_eq!(
+        rows[1]["graph"]["down"],
+        json!([{"col": 1, "tone": 1}]),
+        "{}",
+        rows[1]
+    );
+    assert_eq!(rows[2]["graph"]["up"].as_array().unwrap().len(), 2);
+    let text = reply["view"]["text"].as_str().unwrap();
+    assert!(
+        text.ends_with("2 branches in progress against origin/main · nobody working there now · nothing waiting for you"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_partial_report_never_says_nobody_works_or_nothing_waits() {
+    let workflow = Workflow::new();
+    let repo = work_repo(&workflow);
+    let mut report = graph_report(&repo);
+    report["lines"].as_array_mut().unwrap().remove(0);
+    report["warnings"] = json!(["sessions could not be read"]);
+    workflow.says("toimija", &report.to_string(), 0);
+    let reply = workflow.reply("work");
+    let text = reply["view"]["text"].as_str().unwrap();
+    assert!(
+        text.ends_with(
+            "· nobody working that toimija could see · nothing waiting that toimija could see"
+        ),
+        "{text}"
+    );
+}
+
+#[test]
 fn a_partial_report_without_tips_is_not_nothing_in_progress() {
     let workflow = Workflow::new();
     let repo = work_repo(&workflow);
@@ -1477,6 +1521,7 @@ fn the_work_view_says_when_it_used_toimijas_default_base() {
 fn toimija_sessions_carry_their_agent_and_liveness_as_marks() {
     let workflow = Workflow::new();
     let reply = workflow.reply("sessions");
+    assert_ne!(reply["view"]["compact"], true, "session details can wrap");
     let rows = reply["view"]["rows"].as_array().unwrap();
     assert_eq!(mark_words(&rows[0]), ["codex/accent", "active/good"]);
 }
@@ -1496,17 +1541,13 @@ fn sykli_proof_status_marks_each_branch_and_offers_its_proof_and_findings() {
     let rows = reply["view"]["rows"].as_array().unwrap();
     assert_eq!(
         mark_words(&rows[0]),
-        ["main/accent", "proven/good", "no review/quiet"]
+        ["checked out/accent", "proven/good", "no review/quiet"]
     );
     assert_eq!(
         mark_words(&rows[1]),
-        [
-            "feature/plain",
-            "proof unknown/quiet",
-            "blocking/bad",
-            "needs you/warn"
-        ]
+        ["proof unknown/quiet", "blocking/bad", "needs you/warn"]
     );
+    assert_eq!(reply["view"]["compact"], true);
     let actions = rows[1]["actions"].as_array().unwrap();
     assert_eq!(actions[0]["command"], "commit-proof");
     assert_eq!(
@@ -1518,10 +1559,27 @@ fn sykli_proof_status_marks_each_branch_and_offers_its_proof_and_findings() {
         actions[1]["input"],
         json!({"tree": "b".repeat(40), "branch": "feature"})
     );
-    // The detail is as before.
+    assert_eq!(rows[1]["label"], "feature");
+    assert_eq!(rows[1]["detail"], "fedcba987654 · 2 ahead, unknown behind");
+    // Sykli's warnings about one branch go with it; others stay rows.
+    let mut report = branch_report(&["main", "feature"]);
+    report["warnings"] = json!([
+        "feature: the proof is unknown: commit fedcba987654 has no sykli.json",
+        "proof store unreadable"
+    ]);
+    workflow.says("sykli", &report.to_string(), 0);
+    let proof = workflow.rows_of(PROOF);
     assert_eq!(
-        rows[1]["detail"],
-        "proof unknown · review blocking · 2 ahead, unknown behind"
+        proof,
+        [
+            row(PROOF, "Warning", "proof store unreadable"),
+            row(PROOF, "main", "fedcba987654 · 0 ahead, 0 behind"),
+            row(
+                PROOF,
+                "feature",
+                "fedcba987654 · 2 ahead, unknown behind · sykli: the proof is unknown: commit fedcba987654 has no sykli.json"
+            ),
+        ]
     );
 }
 
@@ -1696,6 +1754,13 @@ fn ohjaa_knowledge_groups_nodes_by_kind_and_shows_what_waits() {
     );
     workflow.says_on_stderr("ohjaa", "a node file could not be read: x.md\n");
     let reply = workflow.reply("knowledge");
+    assert!(
+        reply["view"]["text"]
+            .as_str()
+            .unwrap()
+            .ends_with("1 current node · nothing waiting for you"),
+        "{reply}"
+    );
     let rows = reply["view"]["rows"].as_array().unwrap();
     assert!(
         rows.iter().all(|row| row["group"] != "Waiting for you"),
@@ -1805,6 +1870,10 @@ fn vessa_digest_shows_who_is_live_what_is_open_and_the_snapshots_age() {
     );
     let rows = view["rows"].as_array().unwrap();
     assert_eq!(rows[1]["label"], "Graph engine");
+    assert_eq!(
+        rows[1]["detail"],
+        "someone · updated 2026-12-03 01:00 UTC · https://example.invalid/pr/37"
+    );
     assert_eq!(
         mark_words(&rows[1]),
         ["kajo/plain", "#37/accent", "draft/quiet"]
@@ -2861,7 +2930,11 @@ fn the_workflow_plugin_keeps_a_partial_sykli_report() {
         "sykli could see only part of the proof (exit 4)."
     );
     assert_eq!(rows.len(), 2, "{rows:?}");
-    assert_eq!(rows[0].1, "main (checked out)");
+    assert_eq!(rows[0].1, "main");
+    assert_eq!(
+        mark_words(&reply["view"]["rows"][0])[0],
+        "checked out/accent"
+    );
 }
 
 #[test]

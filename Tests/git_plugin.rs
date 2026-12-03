@@ -213,6 +213,31 @@ fn history_shows_every_branch_and_worktree_and_marks_where_you_are() {
 }
 
 #[test]
+fn a_remotes_head_alias_is_not_a_mark() {
+    let repo = Repository::new();
+    repo.git(&["commit", "--allow-empty", "-qm", "root"]);
+    repo.git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    repo.git(&[
+        "symbolic-ref",
+        "refs/remotes/origin/HEAD",
+        "refs/remotes/origin/main",
+    ]);
+    // A real remote branch whose name ends in HEAD is still a mark.
+    repo.git(&["update-ref", "refs/remotes/origin/topic/HEAD", "HEAD"]);
+    let history = repo.run("history", Value::Null);
+    assert_eq!(
+        marks(&history["rows"][0]),
+        // In the order git decorates the commit.
+        [
+            "HEAD/accent",
+            "main/accent",
+            "origin/topic/HEAD/quiet",
+            "origin/main/quiet"
+        ]
+    );
+}
+
+#[test]
 fn history_loads_older_commits_on_request() {
     let repo = Repository::new();
     for index in 0..5 {

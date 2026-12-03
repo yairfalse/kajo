@@ -152,6 +152,7 @@ pub fn invoke(request: Invocation) -> Result<View> {
     let worktree = Path::new(&worktree);
     let mut text = format!("Worktree: {}", worktree.display());
     let mut title = tool.title();
+    let compact = tool == Tool::Sykli && selected.is_none();
     let part = match (tool, &selected) {
         (Tool::Toimija, _) => sessions(&executable, worktree),
         (Tool::Sykli, Some(selected)) => {
@@ -188,7 +189,7 @@ pub fn invoke(request: Invocation) -> Result<View> {
         text,
         rows,
         partial,
-        compact: false,
+        compact,
         focus: None,
     })
 }
@@ -426,7 +427,9 @@ fn work(toimija: &Path, git: &Path, worktree: &Path) -> View {
         .zip(&parents)
         .map(|(id, parents)| crate::graph::Commit { id, parents })
         .collect();
-    let cells = crate::graph::layout(&commits, WORK_COLUMNS);
+    // Each branch keeps its own line down to the base: joined early,
+    // independent branches would read as a chain.
+    let cells = crate::graph::layout_meeting_at_parents(&commits, WORK_COLUMNS);
     let here = text_of(
         git,
         &["symbolic-ref", "--quiet", "--short", "HEAD"],
@@ -578,11 +581,29 @@ fn work(toimija: &Path, git: &Path, worktree: &Path) -> View {
         } else {
             format!(", at {}", plural(tips_in_progress, "tip", "tips"))
         };
+        // With a partial report, zero is only what Toimija could see.
+        let seen = if partial.is_some() {
+            " that toimija could see"
+        } else {
+            ""
+        };
+        let working = if working == 0 && seen.is_empty() {
+            "nobody working there now".to_string()
+        } else if working == 0 {
+            format!("nobody working{seen}")
+        } else {
+            format!("someone working at {}", plural(working, "tip", "tips"))
+        };
+        let waiting = if waiting == 0 && seen.is_empty() {
+            "nothing waiting for you".to_string()
+        } else if waiting == 0 {
+            format!("nothing waiting{seen}")
+        } else {
+            format!("{} waiting for you", plural(waiting, "tip", "tips"))
+        };
         summary.push_str(&format!(
-            "{} in progress against {shown_base}{at} · someone working at {} · {} waiting for you",
-            plural(in_progress, "branch", "branches"),
-            plural(working, "tip", "tips"),
-            plural(waiting, "tip", "tips")
+            "{} in progress against {shown_base}{at} · {working} · {waiting}",
+            plural(in_progress, "branch", "branches")
         ));
     }
     if base.is_none() {
@@ -942,29 +963,47 @@ fn proof(sykli: &Path, worktree: &Path) -> Part {
             return part;
         }
     };
-    let mut notice = |label: &str, detail: &str| part.notice(GROUP, label, detail);
+    let branches = report["branches"].as_array();
+    let names: Vec<String> = branches
+        .into_iter()
+        .flatten()
+        .map(|branch| text(&branch["branch"]))
+        .collect();
+    // A warning about one branch (`<branch>: ...`) goes with that branch,
+    // in its detail; the others stay rows of their own. None is dropped.
+    let mut about: std::collections::HashMap<&str, Vec<String>> = Default::default();
     for warning in report["warnings"].as_array().into_iter().flatten() {
-        notice("Warning", &text(warning));
+        let warning = text(warning);
+        let owner = names
+            .iter()
+            .filter(|name| warning.starts_with(&format!("{name}: ")))
+            .max_by_key(|name| name.len());
+        match owner {
+            Some(name) => about
+                .entry(name.as_str())
+                .or_default()
+                .push(warning[name.len() + 2..].to_string()),
+            None => part.notice(GROUP, "Warning", &warning),
+        }
     }
-    let Some(branches) = report["branches"].as_array() else {
-        notice("Unknown", "sykli's report has no list of branches");
+    let Some(branches) = branches else {
+        part.notice(GROUP, "Unknown", "sykli's report has no list of branches");
         return part;
     };
     for branch in branches {
-        let current = if branch["current"] == true {
-            " (checked out)"
-        } else {
-            ""
-        };
-        let label = format!("{}{current}", text(&branch["branch"]));
-        let detail = format!(
-            "proof {} · review {} · {} ahead, {} behind",
-            text(&branch["proof"]),
-            text(&branch["review"]),
+        let name = text(&branch["branch"]);
+        let commit = text(&branch["commit"]);
+        // The branch once; its proof, review and approval are its marks.
+        let mut detail = format!(
+            "{} · {} ahead, {} behind",
+            commit.get(..12).unwrap_or(&commit),
             text(&branch["ahead"]),
             text(&branch["behind"])
         );
-        let mut item = row(GROUP, &label, &detail);
+        for warning in about.get(name.as_str()).into_iter().flatten() {
+            detail.push_str(&format!(" · sykli: {warning}"));
+        }
+        let mut item = row(GROUP, &name, &detail);
         crate::workflow_views::sykli_branch(&mut item, branch);
         part.list.push(item);
     }

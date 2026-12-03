@@ -67,7 +67,7 @@ test-terminal: build
 	$(CARGO) test --locked --release --features linux-desktop --bin kajo-desktop --test terminal
 
 GHOSTTY ?= ghostty
-.PHONY: compare-terminal probe-typing
+.PHONY: compare-terminal probe-typing probe-views
 compare-terminal: build
 	python3 Tests/wayland-output.py .build/kajo-desktop "$(GHOSTTY)"
 
@@ -121,6 +121,13 @@ test-terminal: build
 	$(APP_EXECUTABLE) --repository-probe
 	$(APP_EXECUTABLE) --shortcut-probe
 	$(APP_EXECUTABLE) --deck-probe
+
+# Opens every bundled plugin view on a demo repository and renders the
+# window to .build/views/<view>.png. Uses the Toimija, Sykli, Ohjaa and Vessa
+# installed here; a view whose tool is missing is skipped. Knowledge and
+# Digest show your own data: their images need KAJO_PROBE_PERSONAL=1.
+probe-views: build
+	KAJO_PROBE_IMAGES="$(abspath .build/views)" $(APP_EXECUTABLE) --views-probe
 
 GHOSTTY ?= /Applications/Ghostty.app/Contents/MacOS/ghostty
 .PHONY: compare-terminal

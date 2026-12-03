@@ -115,11 +115,17 @@ struct PluginPane: View {
 
     /// The row's marks, then its label, on one line: marks in their role
     /// colours, the label in the text colour.
+    /// The row's label and its marks on one line. Beside a graph the marks
+    /// lead, as git prints a commit's names before its subject; elsewhere
+    /// they trail, so every label starts at the same left edge.
     private func titled(_ row: PluginReply.Row) -> Text {
-        (row.marks ?? []).reduce(Text("")) { line, mark in
-            line + Text(mark.text).font(.system(.caption, design: .monospaced))
-                .foregroundColor(Color(nsColor: InstrumentStyle.mark(mark.tone))) + Text("  ")
-        } + Text(row.label)
+        let marks = (row.marks ?? []).map { mark in
+            Text(mark.text).font(.system(.caption, design: .monospaced))
+                .foregroundColor(Color(nsColor: InstrumentStyle.mark(mark.tone)))
+        }
+        guard !marks.isEmpty else { return Text(row.label) }
+        let joined = marks.dropFirst().reduce(marks[0]) { $0 + Text("  ") + $1 }
+        return row.graph != nil ? joined + Text("  ") + Text(row.label) : Text(row.label) + Text("   ") + joined
     }
 
     private func rowList(_ page: PluginPage, columns: Int, cells: Int) -> some View {
@@ -129,7 +135,8 @@ struct PluginPane: View {
                 let row = reply.rows[index]
                 HStack(alignment: .top, spacing: 12) {
                     if cells > 0 {
-                        PluginGraphCell(graph: row.graph, columns: cells)
+                        PluginGraphCell(graph: row.graph, columns: cells,
+                                        roomForMore: reply.rows.contains { ($0.graph?.more ?? 0) > 0 })
                     } else if columns > 0 {
                         PluginGraphLane(lines: row.lanes ?? [], columns: columns,
                                         previous: index > 0 ? reply.rows[index - 1].lanes?.last : nil,
@@ -141,8 +148,11 @@ struct PluginPane: View {
                                 .accessibilityAddTraits(.isHeader).padding(.bottom, 3)
                         }
                         // Rows drawn beside graph lanes read as names, not as code.
-                        titled(row).font(.system(.body, design: columns > 0 ? .default : .monospaced)
-                            .weight(columns > 0 ? .medium : .regular))
+                        // A row beside a graph, or with marks, reads as a name;
+                        // other labels are paths and code, in monospace.
+                        let named = columns > 0 || !(row.marks ?? []).isEmpty
+                        titled(row).font(.system(.body, design: named ? .default : .monospaced)
+                            .weight(named ? .medium : .regular))
                             .lineLimit(columns > 0 ? 1 : page.isCompact ? 2 : nil).help(row.label)
                         if !row.detail.isEmpty {
                             Text(row.detail).font(.caption).foregroundStyle(.secondary)
@@ -192,6 +202,8 @@ extension PluginCommand {
 private struct PluginGraphCell: View {
     let graph: PluginReply.Row.Graph?
     let columns: Int
+    /// Some row left lanes out: keep room for its "+N".
+    let roomForMore: Bool
 
     var body: some View {
         // Colours are resolved here, on the main actor; the canvas draws off it.
@@ -240,7 +252,7 @@ private struct PluginGraphCell: View {
                     .foregroundColor(detail),
                              at: CGPoint(x: x(columns) + 2, y: 8), anchor: .leading)
             }
-        }.frame(width: CGFloat(columns) * 10 + 34, height: 44)
+        }.frame(width: CGFloat(columns) * 10 + (roomForMore ? 34 : 12), height: 44)
             .accessibilityHidden(true)
     }
 }

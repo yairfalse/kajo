@@ -266,6 +266,8 @@ make package      # Archive the current target OS and architecture
 make test         # Rust core, plugin and contract tests; on macOS also
                   # the Swift bridge harness and a type-check of every Swift file
 make test-desktop # Run in a graphical session
+make probe-views  # Check the bundled overview views and save demo images
+                  # to .build/views/ (macOS; personal views are opt-in)
 ```
 
 Use `make test-terminal` on macOS. On Linux, use
