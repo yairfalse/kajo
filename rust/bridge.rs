@@ -258,6 +258,7 @@ pub(crate) enum Call {
         root: String,
         reason: String,
         context_source: Option<context::Source>,
+        context_review: Option<context::ReviewHandoff>,
     },
     ContextTerminalExit {
         root: String,
@@ -266,6 +267,11 @@ pub(crate) enum Call {
     ContextEvidence {
         root: String,
         record_id: u64,
+    },
+    ContextReviewView {
+        root: String,
+        record_id: u64,
+        context_review_action: context::ReviewAction,
     },
     ContextAttentionRoots {},
     LoadPreferences {},
@@ -712,7 +718,13 @@ pub(crate) fn dispatch(call: Call) -> Result<Value> {
             worktrees,
         } => serde_json::to_value(work_sessions(Path::new(&executable), &worktrees)?)?,
         Call::AttentionToken {} => json!(issue_attention_token()?),
-        Call::AttentionSignal { request } => serde_json::to_value(AttentionSignal::read(request)?)?,
+        Call::AttentionSignal { request } => {
+            let signal = AttentionSignal::read(request)?;
+            if let Some(review) = &signal.review {
+                review.check(&crate::Locations::resolve()?.data)?;
+            }
+            serde_json::to_value(signal)?
+        }
         Call::NavigationLoad {} => {
             serde_json::to_value(navigation::load(&crate::Locations::resolve()?.data)?)?
         }
@@ -768,12 +780,14 @@ pub(crate) fn dispatch(call: Call) -> Result<Value> {
             root,
             reason,
             context_source,
+            context_review,
         } => {
-            context::record_attention(
+            context::record_attention_with_review(
                 &crate::Locations::resolve()?.data,
                 &root,
                 &reason,
                 context_source,
+                context_review,
             )?;
             json!(true)
         }
@@ -785,6 +799,16 @@ pub(crate) fn dispatch(call: Call) -> Result<Value> {
             &crate::Locations::resolve()?.data,
             &root,
             record_id,
+        )?)?,
+        Call::ContextReviewView {
+            root,
+            record_id,
+            context_review_action,
+        } => serde_json::to_value(context::review_view(
+            &crate::Locations::resolve()?.data,
+            &root,
+            record_id,
+            context_review_action,
         )?)?,
         Call::LoadPreferences {} => serde_json::to_value(preferences::Preferences::load(
             &crate::Locations::resolve()?.data,

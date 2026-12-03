@@ -460,6 +460,9 @@ impl Workshop {
                 }
                 let _ = ack.send(result);
             }
+            Event::ReviewOrigin(signal, receipt, ack) => {
+                let _ = ack.send(self.deck.attention_route(&signal, &receipt));
+            }
             Event::Present(view, pane, ack) => {
                 panel.layout.set_visible(true);
                 let origin = pane
@@ -990,10 +993,7 @@ impl Workshop {
                     .filter(|terminal| terminal.parent().is_some());
                 evidence.panel.inspector.present(&view, origin.as_ref());
                 evidence.panel.layout.set_visible(true);
-                evidence
-                    .panel
-                    .status
-                    .set_text("Showing a saved tool publication.");
+                evidence.status(&format!("Opened {} from Return.", view.title));
             },
             move || {
                 live_deck

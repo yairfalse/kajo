@@ -109,16 +109,24 @@ fn publish(args: &[String]) -> Result<()> {
         [help] if help == "help" || help == "--help" => {
             println!("{USAGE}");
             println!("From a Kajo terminal: kajo attention REASON");
+            println!("Hand off the current worktree from a Kajo terminal: kajo review SUMMARY [SAVED_DIAGNOSTIC]");
             println!("Save and share a diagnostic: kajo result save PATH:LINE[:COLUMN] MESSAGE [DIRECTORY]\n       kajo result show REFERENCE\n       kajo result open REFERENCE");
             return Ok(());
         }
         [attention, reason] if attention == "attention" => {
-            use kajo::attention::{AttentionSignal, ATTENTION_TOKEN_ENV};
-            let token = env::var(ATTENTION_TOKEN_ENV)
-                .map_err(|_| Error::new("Run this command from a Kajo terminal."))?;
-            let request = AttentionSignal::request(&token, reason)?;
-            transport::publish(&Locations::resolve()?.runtime, &request)?;
+            send_attention(reason, None)?;
             println!("Requested attention in Kajo.");
+            return Ok(());
+        }
+        [review, summary, diagnostic @ ..] if review == "review" && diagnostic.len() <= 1 => {
+            send_attention(
+                summary,
+                Some(kajo::context::ReviewHandoff {
+                    worktree: kajo::resolve_worktree(&env::current_dir()?)?,
+                    diagnostic: diagnostic.first().cloned(),
+                }),
+            )?;
+            println!("Requested review in Kajo.");
             return Ok(());
         }
         [view, json] if view == "view" && json == "json" => {
@@ -160,6 +168,14 @@ fn publish(args: &[String]) -> Result<()> {
     transport::publish(&Locations::resolve()?.runtime, &request)?;
     println!("Opened {name} in Kajo.");
     Ok(())
+}
+
+fn send_attention(reason: &str, review: Option<kajo::context::ReviewHandoff>) -> Result<()> {
+    use kajo::attention::{AttentionSignal, ATTENTION_TOKEN_ENV};
+    let token = env::var(ATTENTION_TOKEN_ENV)
+        .map_err(|_| Error::new("Run this command from a Kajo terminal."))?;
+    let request = AttentionSignal::request_with_review(&token, reason, review)?;
+    transport::publish(&Locations::resolve()?.runtime, &request)
 }
 
 fn manage_result(action: &str, args: &[String]) -> Result<()> {

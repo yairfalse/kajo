@@ -20,6 +20,7 @@ pub(crate) type PublicationAck = mpsc::Sender<(Option<SourceRoute>, ViewData)>;
 pub(crate) enum Event {
     Ready(PathBuf, Workspace),
     Attention(AttentionSignal, String, mpsc::Sender<Result<SourceRoute>>),
+    ReviewOrigin(AttentionSignal, String, mpsc::Sender<Result<SourceRoute>>),
     Present(ViewData, Option<String>, Option<PublicationAck>),
     Worktree(String, Result<String>),
     Status(String),
@@ -89,21 +90,47 @@ pub(crate) fn serve_publications(
             return;
         }
         if let Err(error) = server.serve(|request| {
-            if matches!(request.kind, Selection::Attention) {
+            if matches!(request.kind, Selection::Attention | Selection::Review) {
                 let signal = AttentionSignal::read(request)?;
                 let reason = signal.reason.clone();
+                let review = signal.review.clone();
+                if let Some(review) = &review {
+                    review.check(&data)?;
+                }
                 let receipt = issue_attention_token()?;
                 let (ack, applied) = mpsc::channel();
+                let event = if review.is_some() {
+                    Event::ReviewOrigin(signal.clone(), receipt.clone(), ack)
+                } else {
+                    Event::Attention(signal.clone(), receipt.clone(), ack)
+                };
                 publisher
-                    .send(Event::Attention(signal, receipt, ack))
+                    .send(event)
                     .map_err(|_| Error::new("Kajo is closing."))?;
                 let (workspace, source) = applied
                     .recv()
                     .map_err(|_| Error::new("Kajo did not accept the attention request."))??;
-                if let Err(error) =
-                    context::record_attention(&data, &workspace, &reason, Some(source))
-                {
+                let is_review = review.is_some();
+                if let Err(error) = context::record_attention_with_review(
+                    &data,
+                    &workspace,
+                    &reason,
+                    Some(source),
+                    review,
+                ) {
                     let _ = publisher.send(Event::Status(format!("Return: {error}")));
+                    if is_review {
+                        return Err(error);
+                    }
+                } else if is_review {
+                    let (ack, marked) = mpsc::channel();
+                    // The durable review is still useful if its origin closed.
+                    if publisher
+                        .send(Event::Attention(signal, receipt, ack))
+                        .is_ok()
+                    {
+                        let _ = marked.recv();
+                    }
                 }
                 return Ok(());
             }
