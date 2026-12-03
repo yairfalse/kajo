@@ -1,0 +1,36 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "f0db2cae6233cf87fb66179ad634846b3ed0e88f",
+  "head": "838381e7c87d00254e3836ea4287b174aef82416",
+  "base": "36403e35bd67bf03b7b8cc2a8fc67bb584397626",
+  "level": "look",
+  "findings": [
+    {
+      "level": "look",
+      "text": "rust/workflow_views.rs:338 A truncated `ohjaa review --list` can display a proposal with a cut-off title or rationale, while the warning only says that more output exists."
+    },
+    {
+      "level": "look",
+      "text": "rust/workflow_views.rs:444 When Ohjaa exits 4 or Kajo truncates its output, Knowledge still presents the number of current nodes it could read as the total."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [
+    "claude"
+  ],
+  "independent": "yes",
+  "at": 1796294318,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v3",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0,
+  "reviewer_program": {
+    "path": "/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js",
+    "sha256": "0e0c66f50074965a40cbd12f625b0a35963baf41bbd8c201a93e32fddbe2e073",
+    "interpreter": {
+      "path": "/opt/homebrew/Cellar/node/26.14.0/bin/node",
+      "sha256": "3d20eb74a0cc2d807e8b97a8b214010321592abe0c0f237b900e076fd5eefc2c"
+    }
+  },
+  "follows": "d8519fba6d32b8a86ecb724d356d4bf0cfb2879d"
+}
