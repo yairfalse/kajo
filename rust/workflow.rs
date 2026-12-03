@@ -1,6 +1,7 @@
 //! The bundled Workflow plugin, run as `kajo-workflow`: who works in a
 //! repository (`toimija sessions --json`), the proof of each branch (`sykli
-//! status --json`), the accepted knowledge (`ohjaa brief --knowledge-only`)
+//! status --json`) and of the commit selected in the terminal (`sykli status
+//! --commit`), the accepted knowledge (`ohjaa brief --knowledge-only`)
 //! and the recorded token usage (`vessa stats --period day`).
 //!
 //! Its manifest, `plugins/workflow.json`, has Kajo find each tool and offer
@@ -64,14 +65,30 @@ impl Tool {
     }
 }
 
+/// The command that asks Sykli about one commit, as the manifest names it.
+const COMMIT_PROOF: &str = "commit-proof";
+
 pub fn invoke(request: Invocation) -> Result<View> {
     if request.version != plugin::VERSION {
         return Err(Error::new("Unsupported Workflow plugin protocol."));
     }
-    let tool = Tool::ALL
-        .into_iter()
-        .find(|tool| tool.command() == request.command)
-        .ok_or_else(|| Error::new(format!("Unknown command {}.", request.command)))?;
+    // The selection is terminal text: Git reads it below, only as the digits
+    // of one commit's ID, before any tool sees it.
+    let selected = (request.command == COMMIT_PROOF).then(|| {
+        request
+            .input
+            .as_str()
+            .unwrap_or_default()
+            .trim()
+            .to_string()
+    });
+    let tool = match selected {
+        Some(_) => Tool::Sykli,
+        None => Tool::ALL
+            .into_iter()
+            .find(|tool| tool.command() == request.command)
+            .ok_or_else(|| Error::new(format!("Unknown command {}.", request.command)))?,
+    };
     let executable = request
         .tools
         .get(tool.name())
@@ -90,15 +107,22 @@ pub fn invoke(request: Invocation) -> Result<View> {
         .worktree
         .ok_or_else(|| Error::new("Run this from a tab in a Git worktree."))?;
     let worktree = Path::new(&worktree);
-    let part = match tool {
-        Tool::Toimija => sessions(&executable, worktree),
-        Tool::Sykli => proof(&executable, worktree),
+    let mut text = format!("Worktree: {}", worktree.display());
+    let mut title = tool.title();
+    let part = match (tool, &selected) {
+        (Tool::Toimija, _) => sessions(&executable, worktree),
+        (Tool::Sykli, Some(selected)) => {
+            let commit = crate::core::resolve_commit(worktree, selected)?;
+            title = "Sykli: Proof for Selected Commit";
+            text.push_str(&format!("\nSelected: {}", selected.to_ascii_lowercase()));
+            commit_proof(&executable, worktree, &commit)
+        }
+        (Tool::Sykli, None) => proof(&executable, worktree),
         _ => {
             let report = ToolView::Ohjaa.read(&executable, worktree)?;
             return Ok(text_view(tool, report));
         }
     };
-    let text = format!("Worktree: {}", worktree.display());
     // The tool's own word that it is partial, or else what it could not give.
     let unknown = part.status.kept.iter().find(|row| row.label == "Unknown");
     let partial = part
@@ -117,7 +141,7 @@ pub fn invoke(request: Invocation) -> Result<View> {
             .then(|| format!("Kajo shows the first rows only: {cut} more did not fit in one view."))
     });
     Ok(View {
-        title: tool.title().into(),
+        title: title.into(),
         text,
         rows,
         partial,
@@ -162,6 +186,8 @@ struct Part {
     list: Rows,
     /// Why the list may be incomplete.
     partial: Option<String>,
+    /// Notices and tool lines cut to fit a row.
+    cut: usize,
 }
 
 /// Rows in order, the first of them only: as many as one reply could show.
@@ -198,6 +224,7 @@ fn size(row: &Row) -> usize {
 impl Part {
     /// A notice in `group`; warnings are kept apart from status notices.
     fn notice(&mut self, group: &str, label: &str, detail: &str) {
+        self.cut += usize::from(detail.len() > plugin::DETAIL_BYTES);
         let notice = row(group, label, detail);
         match label {
             "Warning" => self.warnings.push(notice),
@@ -211,6 +238,7 @@ impl Part {
         let label = format!("{tool} said");
         let lines = report.stderr.lines().map(str::trim);
         for line in lines.filter(|line| !line.is_empty()) {
+            self.cut += usize::from(line.len() > plugin::DETAIL_BYTES);
             self.warnings.push(row(group, &label, line));
         }
         // Like partial coverage, kept ahead of every warning.
@@ -231,6 +259,7 @@ fn fit(part: Part, heading: usize) -> (Vec<Row>, usize) {
         warnings,
         list,
         partial: _,
+        cut: _,
     } = part;
     // Rows a part did not hold could never be shown: count them as cut.
     let mut warnings_cut = warnings.dropped;
@@ -476,6 +505,209 @@ fn proof(sykli: &Path, worktree: &Path) -> Part {
         part.list.push(row(GROUP, &label, &detail));
     }
     part
+}
+
+/// What Sykli keeps for `commit`, a full commit ID, in `worktree`: its
+/// verdict, what that verdict establishes, and each run of the commit's
+/// tree. Sykli reads Git without replacement refs, as Kajo resolved the
+/// commit (`capture` sets that for every tool).
+fn commit_proof(sykli: &Path, worktree: &Path, commit: &str) -> Part {
+    const GROUP: &str = "Proof · sykli";
+    let mut part = Part::default();
+    let args = ["status", "--commit", commit, "--json"];
+    let report = match tool_json("sykli", sykli, &args, worktree) {
+        Ok(report)
+            if report.code == Some(0) && report.json["schema"] == "sykli-commit-status.v1" =>
+        {
+            part.said(GROUP, "sykli", &report);
+            report.json
+        }
+        // Exit 2 is sykli's word that it cannot say, such as no such commit.
+        Ok(report) => {
+            let (code, said) = (exit(report.code), said(&report.stderr));
+            let schema = &report.json["schema"];
+            let detail = format!("sykli exited with {code}, schema {schema}{said}");
+            part.notice(GROUP, "Unknown", &detail);
+            return part;
+        }
+        Err(why) => {
+            part.notice(GROUP, "Unknown", &why);
+            return part;
+        }
+    };
+    // The answer must be about that commit, whatever sykli resolved.
+    let answered = text(&report["commit"]);
+    if answered != commit {
+        let detail = format!("sykli answered about commit {answered}, not {commit}");
+        part.notice(GROUP, "Unknown", &detail);
+        return part;
+    }
+    // A missing verdict or list is unknown, never none.
+    if !report["verdict"].is_string() {
+        part.notice(GROUP, "Unknown", "sykli's report has no verdict");
+    }
+    let runs = report["runs"].as_array();
+    if runs.is_none() {
+        part.notice(GROUP, "Unknown", "sykli's report has no list of runs");
+    }
+    // Runs sykli could not read: those it lists apart, and those it lists
+    // among the runs as unreadable.
+    let listed = runs.into_iter().flatten();
+    let listed = listed.filter(|run| run["state"] == "unreadable").count();
+    let apart = report["unreadable_runs"].as_array();
+    if apart.is_none() {
+        part.notice(
+            GROUP,
+            "Unknown",
+            "sykli's report has no list of runs it could not read",
+        );
+    }
+    // Those listed apart have no readable first record, so no known tree.
+    let apart = apart.map(Vec::as_slice).unwrap_or_default();
+    let runs_word = |count: usize| if count == 1 { "run" } else { "runs" };
+    let mut unread = Vec::new();
+    if listed > 0 {
+        let runs = runs_word(listed);
+        unread.push(format!(
+            "sykli could not read {listed} {runs} of this commit's tree."
+        ));
+    }
+    if !apart.is_empty() {
+        let (count, runs) = (apart.len(), runs_word(apart.len()));
+        let they = if count == 1 { "it is" } else { "they are" };
+        unread.push(format!(
+            "sykli could not read {count} {runs}, so cannot tell whether {they} of this commit's tree."
+        ));
+    }
+    if !unread.is_empty() {
+        part.partial = Some(unread.join(" "));
+    }
+    for kind in ["current", "historical"] {
+        if !report[kind].is_array() {
+            let detail = format!("sykli's report has no list of {kind} receipts");
+            part.notice(GROUP, "Unknown", &detail);
+        }
+    }
+    // Rows too long for Kajo's limits are cut, and counted with the notices
+    // and tool lines cut above.
+    let mut cut = part.cut;
+    let mut list = |label: &str, detail: &str| {
+        if label.len() > plugin::ROW_LABEL_BYTES || detail.len() > plugin::DETAIL_BYTES {
+            cut += 1;
+        }
+        part.list.push(row(GROUP, label, detail));
+    };
+    list("Commit", commit);
+    let verdict = format!(
+        "{} · contract {}",
+        text(&report["verdict"]),
+        text(&report["contract"]["path"])
+    );
+    list("Verdict", &verdict);
+    if !report["conflict"].is_null() {
+        list("Conflict", &words(&report["conflict"]));
+    }
+    let count = |key: &str| {
+        let receipts = report[key].as_array();
+        receipts.map_or_else(|| "unknown".into(), |receipts| receipts.len().to_string())
+    };
+    let receipts = format!(
+        "{} current · {} historical",
+        count("current"),
+        count("historical")
+    );
+    list("Receipts", &receipts);
+    // Sykli's own account of what the verdict does and does not establish.
+    list("Sykli establishes", &text(&report["trust"]));
+    for run in runs.into_iter().flatten() {
+        let id = text(&run["run"]);
+        let label = format!(
+            "Run {} · {} · {}",
+            clip(&id, 12),
+            text(&run["state"]),
+            text(&run["outcome"])
+        );
+        let tasks = run["tasks"].as_array().map_or_else(
+            || "tasks unknown".to_string(),
+            |tasks| {
+                // More than one attempt is shown: a pass after a lost or
+                // interrupted attempt is not a first-attempt pass.
+                let task = |task: &Value| {
+                    let attempts = task["attempts"].as_array().map(Vec::as_slice);
+                    let attempts = match attempts.unwrap_or_default() {
+                        [_, _, ..] => {
+                            let all: Vec<_> = task["attempts"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .map(text)
+                                .collect();
+                            format!(" (attempts: {})", all.join(", "))
+                        }
+                        _ => String::new(),
+                    };
+                    format!("{} {}{attempts}", text(&task["name"]), text(&task["state"]))
+                };
+                match tasks.as_slice() {
+                    // Sykli lists none for a run it could not read.
+                    [] if run["state"] == "unreadable" => "tasks unknown".into(),
+                    [] => "no tasks listed".into(),
+                    tasks => tasks.iter().map(task).collect::<Vec<_>>().join(" · "),
+                }
+            },
+        );
+        let dirty = if run["dirty"] == true {
+            "dirty checkout · "
+        } else {
+            ""
+        };
+        list(&label, &format!("{dirty}{tasks}"));
+    }
+    // Sykli's own reason for each run it could not read.
+    for run in apart {
+        let label = format!(
+            "Run {} · unreadable, tree unknown",
+            clip(&text(&run["run"]), 12)
+        );
+        list(&label, &text(&run["error"]));
+    }
+    // Each receipt as sykli judged it, and why one is not current evidence.
+    for kind in ["current", "historical"] {
+        for receipt in report[kind].as_array().into_iter().flatten() {
+            let label = format!("Receipt {} · {kind}", clip(&text(&receipt["digest"]), 12));
+            let recorded = match receipt["recorded"].as_bool() {
+                Some(true) => "recorded by its run",
+                Some(false) => "not recorded by a run",
+                None => "recorded unknown",
+            };
+            let mut detail = format!(
+                "{} · {} · {recorded}",
+                text(&receipt["judgement"]),
+                text(&receipt["outcome"])
+            );
+            if !receipt["refusal"].is_null() {
+                detail.push_str(&format!(" · {}", words(&receipt["refusal"])));
+            }
+            list(&label, &detail);
+        }
+    }
+    if cut > 0 {
+        let rows = if cut == 1 { "row" } else { "rows" };
+        let why = format!("Kajo cut {cut} {rows} that did not fit; each says where.");
+        // After sykli's own reason, when it gave one.
+        part.partial = Some(match part.partial.take() {
+            Some(reason) => format!("{reason} {why}"),
+            None => why,
+        });
+    }
+    part
+}
+
+/// A value in sykli's words: its text, or its JSON when it is not text.
+fn words(value: &Value) -> String {
+    value
+        .as_str()
+        .map_or_else(|| value.to_string(), str::to_string)
 }
 
 /// A field as text. Anything missing or null is "unknown".

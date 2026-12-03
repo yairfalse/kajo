@@ -85,18 +85,30 @@ The bundled Workflow plugin is an ordinary manifest,
 [`plugins/workflow.json`](../plugins/workflow.json), and a program,
 [`rust/workflow.rs`](../rust/workflow.rs) run as `kajo-workflow`. It shows
 rows for who works in the repository (`toimija sessions --json`) and the
-proof of each branch (`sykli status --json`), and text for the accepted
+proof of each branch (`sykli status --json`) and of the commit selected in
+the terminal (`sykli status --commit HASH --json`), and text for the accepted
 knowledge (`ohjaa brief --knowledge-only`) and the recorded token usage
 (`vessa stats --period day`). Each command `requires` its tool, so Kajo
 offers only those it finds and passes each tool's path in the request's
 `tools`. A tool's own word that its report is partial becomes the view's
 `partial`; what a tool could not give is shown as unknown, never as none.
+The selected-commit command reads the selection as Kajo's commit inspector
+does: 7 to 64 hexadecimal digits that Git resolves to the full ID of one
+commit. Sykli is asked about that full ID, so a branch or tag of the same
+name, an option or a revision such as `HEAD~1` never reaches it, and an
+answer about any other commit is unknown. Sykli's receipts bind a tree, not
+a commit, and leave out anything tracked under `.sykli`: a run of another
+commit whose tree is otherwise the same counts for this one. Every tool the
+Workflow plugin runs gets `GIT_NO_REPLACE_OBJECTS=1`, so it reads Git as
+Kajo does, never through replacement refs.
 From the Kajo checkout:
 
 ```sh
 make cli .build/kajo-workflow
 .build/kajo plugin run kajo.workflow sessions --worktree .
 .build/kajo plugin run kajo.workflow proof --worktree .
+.build/kajo plugin run kajo.workflow commit-proof --worktree . \
+  --input "\"$(git rev-parse HEAD)\""
 ```
 
 The plugin host tests run it this way, with fake tools.

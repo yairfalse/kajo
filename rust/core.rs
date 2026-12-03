@@ -496,17 +496,22 @@ fn directory(request: &Request, message: &str) -> Result<PathBuf> {
         .ok_or_else(|| Error::new(message))
 }
 
-fn inspect_commit(request: &Request) -> Result<ViewData> {
-    let deadline = Instant::now() + INSPECTION_TIMEOUT;
-    let dir = directory(request, "Choose the repository containing the commit.")?;
-    let hash = request.value.trim();
+/// The full ID of the one commit `hash` abbreviates in the repository at
+/// `directory`. `hash` is read only as the digits of an object ID: a branch
+/// or tag of that name, or any other revision, is never resolved.
+pub fn resolve_commit(directory: &Path, hash: &str) -> Result<String> {
+    resolve_commit_by(directory, hash, Instant::now() + INSPECTION_TIMEOUT)
+}
+
+fn resolve_commit_by(dir: &Path, hash: &str, deadline: Instant) -> Result<String> {
+    let hash = hash.trim();
     if !(7..=64).contains(&hash.len()) || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err(Error::new(
             "Select a hexadecimal commit ID (at least seven digits).",
         ));
     }
     let result = git_by(
-        &dir,
+        dir,
         &[
             "rev-parse",
             &format!("--disambiguate={}", hash.to_ascii_lowercase()),
@@ -519,9 +524,16 @@ fn inspect_commit(request: &Request) -> Result<ViewData> {
             "No unique Git object matches this ID in the selected repository.",
         ));
     }
-    if git_by(&dir, &["cat-file", "-t", oid], deadline)?.text != "commit\n" {
+    if git_by(dir, &["cat-file", "-t", oid], deadline)?.text != "commit\n" {
         return Err(Error::new("The selected object is not a Git commit."));
     }
+    Ok(oid.to_string())
+}
+
+fn inspect_commit(request: &Request) -> Result<ViewData> {
+    let deadline = Instant::now() + INSPECTION_TIMEOUT;
+    let dir = directory(request, "Choose the repository containing the commit.")?;
+    let oid = &resolve_commit_by(&dir, &request.value, deadline)?;
     let show = git_by(
         &dir,
         &[

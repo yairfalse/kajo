@@ -229,6 +229,9 @@ pub(crate) fn capture(
         .current_dir(directory)
         .env("NO_COLOR", "1")
         .env("TERM", "dumb")
+        // A tool that runs Git reads the repository as Kajo's own Git does
+        // (`--no-replace-objects`): never through replacement refs.
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
         .stdin(Stdio::null())
         .stdout(out_write)
         .stderr(err_write);
