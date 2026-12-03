@@ -1,0 +1,32 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "d32062001cf8d28376606746946b72206d60ed6d",
+  "head": "ca82259aa801beb218068d7c8afe7064d6576385",
+  "base": "973df819ef595cafc150e56e26257c56dde8be05",
+  "level": "blocking",
+  "findings": [
+    {
+      "level": "blocking",
+      "text": "rust/workflow.rs:438 — Toimija pools sessions from all branches at a shared tip, so one session on `second` now counts `second-copy` and `second-backup` as branches with someone working too."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [
+    "claude"
+  ],
+  "independent": "yes",
+  "at": 1796293405,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v3",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0,
+  "reviewer_program": {
+    "path": "/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js",
+    "sha256": "0e0c66f50074965a40cbd12f625b0a35963baf41bbd8c201a93e32fddbe2e073",
+    "interpreter": {
+      "path": "/opt/homebrew/Cellar/node/26.14.0/bin/node",
+      "sha256": "3d20eb74a0cc2d807e8b97a8b214010321592abe0c0f237b900e076fd5eefc2c"
+    }
+  },
+  "follows": "e950c0e73d7342bc0fbfc5b08617ffcb527b6e14"
+}
