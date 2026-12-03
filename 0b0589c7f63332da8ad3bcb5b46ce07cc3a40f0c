@@ -1,0 +1,35 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "0b0589c7f63332da8ad3bcb5b46ce07cc3a40f0c",
+  "head": "558a9cab4dc7b1221a40fca8e804abfb4b4ec533",
+  "base": "8468eecc431987bc1ed68d10a8ac54c79ab2333f",
+  "level": "blocking",
+  "findings": [
+    {
+      "level": "blocking",
+      "text": "rust/commands.rs:413 — `one_line` leaves Unicode line and paragraph separators intact, allowing a valid plugin label or executable path to insert lines that look like Kajo’s own shortcut or confirmation text."
+    },
+    {
+      "level": "blocking",
+      "text": "rust/commands.rs:851 — Describe can promise to restore Inspect Commit’s default when it owns `primary+shift+i` and a plugin also has the accepted spelling `⇧⌘I`, because Use Default removes the built-in override and lets the plugin inherit the chord."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [
+    "claude"
+  ],
+  "independent": "yes",
+  "at": 1796258186,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v2",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0,
+  "reviewer_program": {
+    "path": "/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js",
+    "sha256": "0e0c66f50074965a40cbd12f625b0a35963baf41bbd8c201a93e32fddbe2e073",
+    "interpreter": {
+      "path": "/opt/homebrew/Cellar/node/26.14.0/bin/node",
+      "sha256": "3d20eb74a0cc2d807e8b97a8b214010321592abe0c0f237b900e076fd5eefc2c"
+    }
+  }
+}
