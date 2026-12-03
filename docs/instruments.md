@@ -97,9 +97,10 @@ does: 7 to 64 hexadecimal digits that Git resolves to the full ID of one
 commit. Sykli is asked about that full ID, so a branch or tag of the same
 name, an option or a revision such as `HEAD~1` never reaches it, and an
 answer about any other commit is unknown. Sykli's receipts bind a tree, not
-a commit: a run of another commit with the same tree counts for this one.
-In a repository with Git replacement refs the command does not ask Sykli,
-which follows them where Kajo's Git does not, and shows the proof as unknown.
+a commit, and leave out anything tracked under `.sykli`: a run of another
+commit whose tree is otherwise the same counts for this one. Every tool the
+Workflow plugin runs gets `GIT_NO_REPLACE_OBJECTS=1`, so it reads Git as
+Kajo does, never through replacement refs.
 From the Kajo checkout:
 
 ```sh

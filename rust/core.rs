@@ -503,13 +503,6 @@ pub fn resolve_commit(directory: &Path, hash: &str) -> Result<String> {
     resolve_commit_by(directory, hash, Instant::now() + INSPECTION_TIMEOUT)
 }
 
-/// Whether the repository has any Git replacement ref. Kajo's Git never
-/// follows them; a tool that runs Git its own way may.
-pub fn has_replacements(directory: &Path) -> Result<bool> {
-    let refs = git(directory, &["for-each-ref", "--count=1", "refs/replace"])?;
-    Ok(!refs.text.trim().is_empty())
-}
-
 fn resolve_commit_by(dir: &Path, hash: &str, deadline: Instant) -> Result<String> {
     let hash = hash.trim();
     if !(7..=64).contains(&hash.len()) || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {

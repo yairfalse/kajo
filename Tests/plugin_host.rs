@@ -549,7 +549,7 @@ impl Workflow {
             scratch.script(
                 &format!("bin/{tool}"),
                 &format!(
-                    "/bin/pwd -P >> '{0}/tool-folders'\nprintf '%s\\n' \"{tool} $*\" >> '{0}/tool-args'\nprintf '%s|%s|%s\\n' \"${{TOIMIJA_STATE_DIR:-unset}}\" \"${{XDG_DATA_HOME:-unset}}\" \"${{SECRET:-unset}}\" >> '{0}/tool-env'\nif [ -f '{0}/{tool}.err' ]; then /bin/cat '{0}/{tool}.err' >&2; fi\n/bin/cat '{0}/{tool}.out'\nexit \"$(/bin/cat '{0}/{tool}.code')\"\n",
+                    "/bin/pwd -P >> '{0}/tool-folders'\nprintf '%s\\n' \"{tool} $*\" >> '{0}/tool-args'\nprintf '%s\\n' \"${{GIT_NO_REPLACE_OBJECTS:-unset}}\" >> '{0}/tool-git'\nprintf '%s|%s|%s\\n' \"${{TOIMIJA_STATE_DIR:-unset}}\" \"${{XDG_DATA_HOME:-unset}}\" \"${{SECRET:-unset}}\" >> '{0}/tool-env'\nif [ -f '{0}/{tool}.err' ]; then /bin/cat '{0}/{tool}.err' >&2; fi\n/bin/cat '{0}/{tool}.out'\nexit \"$(/bin/cat '{0}/{tool}.code')\"\n",
                     scratch.0.display()
                 ),
             );
@@ -948,8 +948,8 @@ fn the_workflow_plugin_keeps_a_commit_sykli_cannot_judge_unknown() {
     unknown(&format!(
         "sykli answered about commit unknown, not {commit}"
     ));
-    // A repository with a Git replacement: sykli would follow it and judge
-    // other content than the commit Kajo's Git resolved. Sykli is not asked.
+    // In a repository with a Git replacement, sykli is told to read Git as
+    // Kajo does, without replacements: it judges the commit Kajo resolved.
     workflow.says(
         "sykli",
         &commit_report(&commit, &workflow.tree()).to_string(),
@@ -957,9 +957,11 @@ fn the_workflow_plugin_keeps_a_commit_sykli_cannot_judge_unknown() {
     );
     let other = workflow.commit();
     workflow.git(&["replace", &commit, &other]);
-    let asked = workflow.tool_runs();
-    unknown("This repository has Git replacement refs");
-    assert_eq!(workflow.tool_runs(), asked, "sykli must not run");
+    let (reply, proof) = workflow.commit_proof(&commit[..7]);
+    assert!(reply["view"]["partial"].is_null(), "{reply}");
+    assert_eq!(proof[0], row(PROOF, "Commit", &commit));
+    let told = fs::read_to_string(workflow.scratch.0.join("tool-git")).unwrap();
+    assert!(told.lines().all(|line| line == "1"), "{told:?}");
     // A long line sykli wrote beside a usable report is cut, and counted.
     workflow.git(&["replace", "-d", &commit]);
     workflow.says_on_stderr("sykli", &format!("{}\n", "w".repeat(9000)));

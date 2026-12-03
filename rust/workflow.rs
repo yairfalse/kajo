@@ -113,10 +113,9 @@ pub fn invoke(request: Invocation) -> Result<View> {
         (Tool::Toimija, _) => sessions(&executable, worktree),
         (Tool::Sykli, Some(selected)) => {
             let commit = crate::core::resolve_commit(worktree, selected)?;
-            let replaced = crate::core::has_replacements(worktree)?;
             title = "Sykli: Proof for Selected Commit";
             text.push_str(&format!("\nSelected: {}", selected.to_ascii_lowercase()));
-            commit_proof(&executable, worktree, &commit, replaced)
+            commit_proof(&executable, worktree, &commit)
         }
         (Tool::Sykli, None) => proof(&executable, worktree),
         _ => {
@@ -510,17 +509,11 @@ fn proof(sykli: &Path, worktree: &Path) -> Part {
 
 /// What Sykli keeps for `commit`, a full commit ID, in `worktree`: its
 /// verdict, what that verdict establishes, and each run of the commit's
-/// tree. `replaced` says the repository has Git replacement refs.
-fn commit_proof(sykli: &Path, worktree: &Path, commit: &str, replaced: bool) -> Part {
+/// tree. Sykli reads Git without replacement refs, as Kajo resolved the
+/// commit (`capture` sets that for every tool).
+fn commit_proof(sykli: &Path, worktree: &Path, commit: &str) -> Part {
     const GROUP: &str = "Proof · sykli";
     let mut part = Part::default();
-    // Sykli follows replacement refs and Kajo's Git does not: it could judge
-    // other content under this commit's ID, so it is not asked.
-    if replaced {
-        let detail = "This repository has Git replacement refs (git replace -l), which sykli follows and Kajo does not: the proof could be of other content than this commit.";
-        part.notice(GROUP, "Unknown", detail);
-        return part;
-    }
     let args = ["status", "--commit", commit, "--json"];
     let report = match tool_json("sykli", sykli, &args, worktree) {
         Ok(report)
