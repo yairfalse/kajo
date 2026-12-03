@@ -429,6 +429,13 @@ pub(crate) enum CommandsCall {
         choice: commands::Choice,
         loaded: CommandInputs,
     },
+    /// What one command is, where it comes from, what it takes and its
+    /// shortcuts, as the palette shows it.
+    Describe {
+        available: Vec<String>,
+        id: String,
+        loaded: CommandInputs,
+    },
 }
 
 #[derive(Deserialize)]
@@ -529,6 +536,16 @@ fn consult(call: CommandsCall) -> Result<Value> {
             let manifests = registry_manifests(loaded.manifests);
             let registry = Registry::new(platform, &ids, &manifests, loaded.bindings);
             json!(registry.assign(&id, &choice)?)
+        }
+        CommandsCall::Describe {
+            available,
+            id,
+            loaded,
+        } => {
+            let ids = available.iter().map(String::as_str).collect::<Vec<_>>();
+            let manifests = registry_manifests(loaded.manifests);
+            let registry = Registry::new(platform, &ids, &manifests, loaded.bindings);
+            json!(registry.describe(&id)?)
         }
     })
 }

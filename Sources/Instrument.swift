@@ -238,6 +238,13 @@ struct CommandRegistry: Decodable {
         let mac: Key?
     }
 
+    /// What the palette shows about one command; `text` is shown as is.
+    struct Help: Decodable {
+        let id: String
+        let title: String
+        let text: String
+    }
+
     struct Assignment: Decodable {
         let bindings: [String: String]
         /// Names or IDs of the commands that lose the chord, for the user to confirm.
@@ -294,6 +301,12 @@ struct CommandRegistry: Decodable {
                        id: String, choice: Choice) throws -> Assignment {
         let loaded = Inputs(manifests: manifests, bindings: bindings)
         return try call(CommandsAction(action: "assign", available: available, loaded: loaded, id: id, choice: choice).call)
+    }
+
+    static func describe(available: [String], manifests: [PluginManifest], bindings: [String: String],
+                         id: String) throws -> Help {
+        let loaded = Inputs(manifests: manifests, bindings: bindings)
+        return try call(CommandsAction(action: "describe", available: available, loaded: loaded, id: id).call)
     }
 }
 

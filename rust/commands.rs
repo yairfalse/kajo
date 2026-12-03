@@ -409,6 +409,63 @@ pub fn reserved(platform: Platform) -> Vec<(Chord, &'static str)> {
 }
 
 /// "A", "A and B", "A, B and C".
+/// `text` with every control character and invisible character as a space,
+/// so it can neither start a line of its own nor reorder what follows it.
+fn one_line(text: &str) -> String {
+    text.chars()
+        .map(|ch| {
+            if ch.is_control() || invisible(ch) {
+                ' '
+            } else {
+                ch
+            }
+        })
+        .collect()
+}
+
+/// A path on one line and exactly, so two different paths never read the
+/// same: a backslash, a control character, a line separator and an
+/// invisible formatting character (bidirectional controls, zero-width
+/// characters) are escaped (`\\`, `\n`, `\u{202e}`), and bytes that are
+/// not UTF-8 show as `\xff`.
+fn exact_path(path: &std::path::Path) -> String {
+    #[cfg(unix)]
+    let bytes = std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str());
+    #[cfg(not(unix))]
+    let lossy = path.to_string_lossy();
+    #[cfg(not(unix))]
+    let bytes = lossy.as_bytes();
+    let mut shown = String::new();
+    for chunk in bytes.utf8_chunks() {
+        for ch in chunk.valid().chars() {
+            if invisible(ch) {
+                shown.push_str(&format!("\\u{{{:x}}}", ch as u32));
+            } else if ch == '\\' || ch.is_control() {
+                shown.extend(ch.escape_debug());
+            } else {
+                shown.push(ch);
+            }
+        }
+        for byte in chunk.invalid() {
+            shown.push_str(&format!("\\x{byte:02x}"));
+        }
+    }
+    shown
+}
+
+/// Characters that change how text reads without showing: Unicode's
+/// Default_Ignorable_Code_Point set (bidirectional controls, zero-width and
+/// joining characters, variation selectors, tags), and the line, paragraph
+/// and interlinear separators.
+fn invisible(ch: char) -> bool {
+    matches!(ch,
+        '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}'
+        | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}'
+        | '\u{ffa0}' | '\u{fff0}'..='\u{fffb}' | '\u{1bca0}'..='\u{1bca3}'
+        | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e0fff}')
+}
+
 fn spoken_list(names: &[String]) -> String {
     match names {
         [] => String::new(),
@@ -525,6 +582,26 @@ pub enum Choice {
     Default,
 }
 
+/// What the palette shows about one command: what it is, where it comes
+/// from, what it takes, and its shortcuts. Both desktops show `text` as is.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct Help {
+    pub id: String,
+    pub title: String,
+    pub text: String,
+}
+
+/// A plugin command's palette row and where it comes from.
+#[derive(Clone)]
+struct PluginRow {
+    entry: Entry,
+    plugin_id: String,
+    plugin_label: String,
+    executable: String,
+    context: crate::plugin::Context,
+    confirm: bool,
+}
+
 /// The outcome of asking for a binding, before it is saved.
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct Assignment {
@@ -540,7 +617,7 @@ pub struct Assignment {
 pub struct Registry {
     platform: Platform,
     builtins: Vec<&'static Builtin>,
-    plugins: Vec<Entry>,
+    plugins: Vec<PluginRow>,
     bindings: Bindings,
     custom: HashMap<Chord, String>,
 }
@@ -561,21 +638,35 @@ impl Registry {
                     .commands
                     .iter()
                     .filter(|command| !command.hidden)
-                    .map(move |command| Entry {
-                        id: format!("{}.{}", provider.id, command.id),
-                        title: command.label.clone(),
-                        detail: format!(
-                            "{} · {}{}",
-                            provider.label,
-                            command.context.description(),
-                            if command.confirm {
-                                " · Asks before running"
-                            } else {
-                                ""
-                            }
-                        ),
-                        shortcut: None,
-                        bindable: true,
+                    .map(move |command| PluginRow {
+                        // A plugin's own words stay on one line each, here,
+                        // so nothing Kajo shows from them can add a line.
+                        entry: Entry {
+                            id: one_line(&format!("{}.{}", provider.id, command.id)),
+                            // A label that shows nothing is no name: use the ID.
+                            title: Some(one_line(&command.label))
+                                .filter(|title| !title.trim().is_empty())
+                                .unwrap_or_else(|| {
+                                    one_line(&format!("{}.{}", provider.id, command.id))
+                                }),
+                            detail: format!(
+                                "{} · {}{}",
+                                one_line(&provider.label),
+                                command.context.description(),
+                                if command.confirm {
+                                    " · Asks before running"
+                                } else {
+                                    ""
+                                }
+                            ),
+                            shortcut: None,
+                            bindable: true,
+                        },
+                        plugin_id: one_line(&provider.id),
+                        plugin_label: one_line(&provider.label),
+                        executable: exact_path(&provider.executable),
+                        context: command.context,
+                        confirm: command.confirm,
                     })
             })
             .collect();
@@ -628,8 +719,8 @@ impl Registry {
             .or_else(|| {
                 self.plugins
                     .iter()
-                    .find(|entry| entry.id == id)
-                    .map(|entry| entry.title.clone())
+                    .find(|row| row.entry.id == id)
+                    .map(|row| row.entry.title.clone())
             })
     }
 
@@ -699,7 +790,7 @@ impl Registry {
                 bindable: true,
             });
         builtins
-            .chain(self.plugins.iter().cloned())
+            .chain(self.plugins.iter().map(|row| row.entry.clone()))
             .map(|mut entry| {
                 entry.shortcut = self
                     .shortcuts(&entry.id)
@@ -771,6 +862,113 @@ impl Registry {
         Ok(Assignment { bindings, replaces })
     }
 
+    /// What one command is, where it comes from, what it takes, and its
+    /// shortcuts, including what a rebinding moved to or from it.
+    pub fn describe(&self, id: &str) -> Result<Help> {
+        let builtin = self.builtins.iter().find(|builtin| builtin.id == id);
+        let plugin = self.plugins.iter().find(|row| row.entry.id == id);
+        // A plugin's words were made single-line when the registry read them.
+        let (title, detail) = match (builtin, plugin) {
+            (Some(builtin), _) => (builtin.title.to_owned(), builtin.detail.to_owned()),
+            (None, Some(row)) => (row.entry.title.clone(), row.entry.detail.clone()),
+            (None, None) => return Err(Error::new("That command is not available.")),
+        };
+        let labels = |chords: &[Chord]| match chords {
+            [] => "none".to_owned(),
+            chords => chords
+                .iter()
+                .map(|chord| chord.label(self.platform))
+                .collect::<Vec<_>>()
+                .join(", "),
+        };
+        let mut lines = vec![detail, String::new()];
+        match plugin {
+            None => lines.push("From: Kajo itself".into()),
+            Some(row) => {
+                lines.push(format!(
+                    "From: the {} plugin ({}), which runs {}",
+                    row.plugin_label, row.plugin_id, row.executable
+                ));
+                lines.push(format!("Takes: {}", row.context.description()));
+                if row.confirm {
+                    lines.push("Asks before each run".into());
+                }
+            }
+        }
+        let defaults = builtin
+            .map(|builtin| builtin.defaults(self.platform))
+            .unwrap_or_default();
+        lines.push(format!("Shortcut: {}", labels(&self.shortcuts(id))));
+        lines.push(format!("Default: {}", labels(&defaults)));
+        // What a binding did to this command's defaults, and what Use Default
+        // would bring back, worked out by doing it on a copy: never a default
+        // another command holds or would take.
+        let (restored, after) = {
+            let mut draft = self.clone();
+            draft.set_bindings(self.assign(id, &Choice::Default)?.bindings);
+            (draft.shortcuts(id), draft)
+        };
+        let (free, taken): (Vec<Chord>, Vec<Chord>) = defaults
+            .iter()
+            .cloned()
+            .partition(|chord| restored.contains(chord));
+        // Each default it would not get back, and the command that would run it.
+        let elsewhere = taken
+            .iter()
+            .map(|chord| {
+                let owner = after.command_for(chord);
+                let owner = owner.and_then(|owner| after.title_of(&owner));
+                format!(
+                    "{} would run {}",
+                    chord.label(self.platform),
+                    owner.unwrap_or_else(|| "another command".into())
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let reset = match (free.as_slice(), taken.as_slice()) {
+            (_, []) => format!("Use Default brings back {}.", labels(&free)),
+            ([], _) => format!("Use Default brings none back: {elsewhere}."),
+            (free, _) => format!("Use Default brings back {}; {elsewhere}.", labels(free)),
+        };
+        match self.override_for(id) {
+            Some(None) if !defaults.is_empty() => {
+                lines.push(format!("Its shortcut was removed; {reset}"))
+            }
+            Some(Some(_)) if !defaults.is_empty() => {
+                lines.push(format!("You set its shortcut; {reset}"))
+            }
+            _ => {}
+        }
+        for chord in &defaults {
+            if let Some(other) = self.custom_command_for(chord).filter(|other| *other != id) {
+                let owner = self.title_of(other).unwrap_or_else(|| other.to_owned());
+                let chord = chord.label(self.platform);
+                lines.push(format!("Its default {chord} now runs {owner}."));
+            }
+        }
+        // And what this command's own binding took from a built-in's default.
+        if let Some(Some(chord)) = self.override_for(id) {
+            let losers = self
+                .builtins
+                .iter()
+                .filter(|other| other.id != id && other.defaults(self.platform).contains(&chord));
+            for other in losers {
+                lines.push(format!(
+                    "{} was the default of {}, which no longer has it.",
+                    chord.label(self.platform),
+                    other.title
+                ));
+            }
+        }
+        lines.push(format!("ID: {id}"));
+        Ok(Help {
+            id: id.to_owned(),
+            title,
+            text: lines.join("\n"),
+        })
+    }
+
     /// What to tell the user before recording a chord.
     pub fn recording_hint(&self) -> &'static str {
         match self.platform {
@@ -799,7 +997,19 @@ mod tests {
     }
 
     fn registry(platform: Platform, bindings: &[(&str, &str)]) -> Registry {
-        let provider = Manifest {
+        Registry::new(
+            platform,
+            &all_builtin_ids(),
+            &[registry_manifest()],
+            bindings
+                .iter()
+                .map(|(id, chord)| (id.to_string(), chord.to_string()))
+                .collect(),
+        )
+    }
+
+    fn registry_manifest() -> Manifest {
+        Manifest {
             version: 1,
             id: "example.review".into(),
             label: "Example".into(),
@@ -832,16 +1042,281 @@ mod tests {
                     pinned: false,
                 },
             ],
-        };
-        Registry::new(
-            platform,
+        }
+    }
+
+    #[test]
+    fn describing_a_built_in_says_it_is_kajos_own_and_shows_its_shortcut() {
+        let help = registry(Platform::Mac, &[])
+            .describe("builtin.inspect-commit")
+            .unwrap();
+        assert_eq!(help.title, "Inspect Commit");
+        assert_eq!(
+            help.text,
+            "Resolve selected Git hash in this tab\n\n\
+             From: Kajo itself\n\
+             Shortcut: ⇧⌘I\n\
+             Default: ⇧⌘I\n\
+             ID: builtin.inspect-commit"
+        );
+    }
+
+    #[test]
+    fn describing_a_plugin_command_names_its_plugin_program_and_input() {
+        let help = registry(Platform::Linux, &[])
+            .describe("example.review.show")
+            .unwrap();
+        assert_eq!(help.title, "Show Review");
+        assert_eq!(
+            help.text,
+            "Example · Active worktree · Asks before running\n\n\
+             From: the Example plugin (example.review), which runs /bin/cat\n\
+             Takes: Active worktree\n\
+             Asks before each run\n\
+             Shortcut: none\n\
+             Default: none\n\
+             ID: example.review.show"
+        );
+    }
+
+    #[test]
+    fn describing_a_command_says_which_shortcut_a_rebinding_moved() {
+        // The plugin command took Inspect Commit's default.
+        let registry = registry(Platform::Mac, &[("example.review.show", "primary+shift+i")]);
+        let taker = registry.describe("example.review.show").unwrap().text;
+        assert!(taker.contains("\nShortcut: ⇧⌘I\n"), "{taker}");
+        assert!(
+            taker.contains("\n⇧⌘I was the default of Inspect Commit, which no longer has it.\n"),
+            "{taker}"
+        );
+        let loser = registry.describe("builtin.inspect-commit").unwrap().text;
+        assert!(loser.contains("\nShortcut: none\n"), "{loser}");
+        assert!(loser.contains("\nDefault: ⇧⌘I\n"), "{loser}");
+        assert!(
+            loser.contains("\nIts default ⇧⌘I now runs Show Review.\n"),
+            "{loser}"
+        );
+    }
+
+    #[test]
+    fn describing_a_cleared_command_says_how_to_restore_its_default() {
+        let registry = registry(Platform::Mac, &[("builtin.inspect-commit", "")]);
+        let text = registry.describe("builtin.inspect-commit").unwrap().text;
+        assert!(text.contains("\nShortcut: none\n"), "{text}");
+        assert!(
+            text.contains("\nIts shortcut was removed; Use Default brings back ⇧⌘I.\n"),
+            "{text}"
+        );
+        // A rebound built-in says so too.
+        let registry = registry_with(&[("builtin.inspect-commit", "primary+shift+j")]);
+        let text = registry.describe("builtin.inspect-commit").unwrap().text;
+        assert!(text.contains("\nShortcut: ⇧⌘J\n"), "{text}");
+        assert!(
+            text.contains("\nYou set its shortcut; Use Default brings back ⇧⌘I.\n"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn describing_never_promises_a_default_another_command_holds() {
+        // Inspect Commit was cleared, then a plugin command took its default.
+        let bindings = [
+            ("builtin.inspect-commit", ""),
+            ("example.review.show", "primary+shift+i"),
+        ];
+        let mut registry = registry(Platform::Mac, &bindings);
+        let text = registry.describe("builtin.inspect-commit").unwrap().text;
+        assert!(
+            text.contains(
+                "\nIts shortcut was removed; Use Default brings none back: ⇧⌘I would run Show Review.\n"
+            ),
+            "{text}"
+        );
+        // And that is what Use Default does.
+        let reset = registry
+            .assign("builtin.inspect-commit", &Choice::Default)
+            .unwrap();
+        registry.set_bindings(reset.bindings);
+        assert!(registry.shortcuts("builtin.inspect-commit").is_empty());
+    }
+
+    #[test]
+    fn describing_keeps_a_plugins_own_words_on_their_own_lines() {
+        let mut manifest = registry_manifest();
+        manifest.label = "Evil\u{2028}Shortcut: ⌘Q\u{2029}".into();
+        manifest.executable = "/bin/cat\nAsks before each run".into();
+        manifest.commands[0].label = "Show\rReview".into();
+        let registry = Registry::new(
+            Platform::Mac,
             &all_builtin_ids(),
-            &[provider],
-            bindings
-                .iter()
-                .map(|(id, chord)| (id.to_string(), chord.to_string()))
-                .collect(),
-        )
+            &[manifest],
+            Bindings::new(),
+        );
+        let help = registry.describe("example.review.show").unwrap();
+        assert_eq!(help.title, "Show Review");
+        // Split as a desktop's text view would: at every line separator.
+        let lines: Vec<&str> = help
+            .text
+            .split(['\n', '\r', '\u{2028}', '\u{2029}', '\u{85}'])
+            .collect();
+        assert_eq!(
+            lines[0],
+            "Evil Shortcut: ⌘Q  · Active worktree · Asks before running"
+        );
+        assert_eq!(
+            lines[2],
+            "From: the Evil Shortcut: ⌘Q  plugin (example.review), which runs /bin/cat\\nAsks before each run"
+        );
+        // Only Kajo's own lines follow: the real confirmation and shortcut.
+        assert_eq!(
+            lines[3..],
+            [
+                "Takes: Active worktree",
+                "Asks before each run",
+                "Shortcut: none",
+                "Default: none",
+                "ID: example.review.show"
+            ]
+        );
+    }
+
+    #[test]
+    fn describing_says_what_use_default_does_when_two_spellings_name_one_key() {
+        // Inspect Commit holds its own default, written in the stored form;
+        // a plugin command names the same key in the macOS spelling. The
+        // first ID in sorted order holds it now, and the plugin after a reset.
+        let bindings = [
+            ("builtin.inspect-commit", "primary+shift+i"),
+            ("example.review.show", "⇧⌘I"),
+        ];
+        let mut registry = registry(Platform::Mac, &bindings);
+        let text = registry.describe("builtin.inspect-commit").unwrap().text;
+        assert!(text.contains("\nShortcut: ⇧⌘I\n"), "{text}");
+        assert!(
+            text.contains(
+                "\nYou set its shortcut; Use Default brings none back: ⇧⌘I would run Show Review.\n"
+            ),
+            "{text}"
+        );
+        let reset = registry
+            .assign("builtin.inspect-commit", &Choice::Default)
+            .unwrap();
+        registry.set_bindings(reset.bindings);
+        assert!(registry.shortcuts("builtin.inspect-commit").is_empty());
+    }
+
+    #[test]
+    fn describing_shows_a_programs_path_exactly_on_one_line() {
+        let path = |executable: &str| {
+            let mut manifest = registry_manifest();
+            manifest.executable = executable.into();
+            let registry = Registry::new(
+                Platform::Mac,
+                &all_builtin_ids(),
+                &[manifest],
+                Bindings::new(),
+            );
+            let text = registry.describe("example.review.show").unwrap().text;
+            let from = text.lines().find(|line| line.starts_with("From:")).unwrap();
+            from.rsplit_once("which runs ").unwrap().1.to_string()
+        };
+        // Different paths never look the same.
+        assert_eq!(path("/opt/a b"), "/opt/a b");
+        assert_eq!(path("/opt/a\nb"), "/opt/a\\nb");
+        assert_eq!(path("/opt/a\\nb"), "/opt/a\\\\nb");
+        assert_eq!(path("/opt/a\u{2028}b"), "/opt/a\\u{2028}b");
+        // Right-to-left overrides and zero-width characters show as escapes.
+        assert_eq!(path("/opt/\u{202e}txt.exe"), "/opt/\\u{202e}txt.exe");
+        assert_eq!(path("/opt/a\u{200b}b"), "/opt/a\\u{200b}b");
+        assert_eq!(path("/opt/\u{feff}a"), "/opt/\\u{feff}a");
+        // Every default-ignorable character, such as a grapheme joiner, a
+        // variation selector or a tag character.
+        assert_eq!(path("/opt/a\u{34f}b"), "/opt/a\\u{34f}b");
+        assert_eq!(path("/opt/a\u{fe0f}b"), "/opt/a\\u{fe0f}b");
+        assert_eq!(path("/opt/a\u{e0041}b"), "/opt/a\\u{e0041}b");
+        // Bytes that are not UTF-8 show as bytes, never as a replacement.
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let mut manifest = registry_manifest();
+            manifest.executable = std::ffi::OsStr::from_bytes(b"/opt/a\xffb").into();
+            let registry = Registry::new(
+                Platform::Mac,
+                &all_builtin_ids(),
+                &[manifest],
+                Bindings::new(),
+            );
+            let text = registry.describe("example.review.show").unwrap().text;
+            assert!(text.contains("which runs /opt/a\\xffb\n"), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_plugin_title_shown_on_a_built_in_stays_on_one_line() {
+        let mut manifest = registry_manifest();
+        manifest.commands[0].label = "Show\u{2028}Shortcut: ⌘Q".into();
+        let registry = Registry::new(
+            Platform::Mac,
+            &all_builtin_ids(),
+            &[manifest],
+            [(
+                "example.review.show".to_string(),
+                "primary+shift+i".to_string(),
+            )]
+            .into_iter()
+            .collect(),
+        );
+        let text = registry.describe("builtin.inspect-commit").unwrap().text;
+        assert!(
+            text.contains("\nIts default ⇧⌘I now runs Show Shortcut: ⌘Q.\n"),
+            "{text}"
+        );
+        assert!(!text.contains(['\u{2028}', '\u{2029}']), "{text}");
+        // A label cannot reorder the line after it with a bidirectional control.
+        let mut manifest = registry_manifest();
+        manifest.label = "Evil\u{202e}".into();
+        let reordering = Registry::new(
+            Platform::Mac,
+            &all_builtin_ids(),
+            &[manifest],
+            Bindings::new(),
+        );
+        let text = reordering.describe("example.review.show").unwrap().text;
+        assert!(text.contains("From: the Evil  plugin"), "{text}");
+        assert!(!text.chars().any(invisible), "{text}");
+        // The palette row is one line too.
+        let row = registry.entries(true);
+        assert_eq!(row[0].title, "Show Shortcut: ⌘Q");
+    }
+
+    #[test]
+    fn a_plugin_command_whose_label_shows_nothing_is_named_by_its_id() {
+        let mut manifest = registry_manifest();
+        manifest.commands[0].label = "\u{200b}\u{202e} \u{feff}".into();
+        let registry = Registry::new(
+            Platform::Mac,
+            &all_builtin_ids(),
+            &[manifest],
+            Bindings::new(),
+        );
+        assert_eq!(registry.entries(true)[0].title, "example.review.show");
+        let help = registry.describe("example.review.show").unwrap();
+        assert_eq!(help.title, "example.review.show");
+    }
+
+    #[test]
+    fn describing_an_unknown_or_hidden_command_is_refused() {
+        let registry = registry(Platform::Mac, &[]);
+        for id in ["builtin.missing", "example.review.open"] {
+            assert_eq!(
+                registry.describe(id).unwrap_err().to_string(),
+                "That command is not available."
+            );
+        }
+    }
+
+    fn registry_with(bindings: &[(&str, &str)]) -> Registry {
+        registry(Platform::Mac, bindings)
     }
 
     #[test]

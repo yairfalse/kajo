@@ -83,6 +83,11 @@ func verifyPluginBridge(in dir: URL, commit: String) throws {
     try require(assignment.bindings["builtin.new-shell"] == "primary+j" &&
                 assignment.bindings["kajo.git.history"] == "" && historyTitle != nil && assignment.replaces == historyTitle,
                 "The command bridge did not canonicalize and displace the recorded shortcut: \(String(describing: assignment.replaces))")
+    let help = try CommandRegistry.describe(available: available, manifests: providers, bindings: restored,
+                                            id: "kajo.git.history")
+    try require(help.title == historyTitle && help.text.contains("From: the Git plugin (kajo.git)")
+                && help.text.contains("\nShortcut: ⌘J\n") && help.text.hasSuffix("ID: kajo.git.history"),
+                "The command bridge did not describe the Git plugin's command: \(help.text)")
     print("PASS Swift-to-Rust plugin bridge, real Git history and diff, and shortcut persistence")
 
     let initial = try ContextSnapshot.load(workspace: dir.path)

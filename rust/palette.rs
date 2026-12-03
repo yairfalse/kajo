@@ -89,15 +89,27 @@ impl Mode {
     }
 }
 
+/// What a button on the selected row asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowAction {
+    /// Show what the command is, where it comes from and its shortcuts.
+    Describe,
+    SetShortcut,
+}
+
+/// What the desktop does with a row's button.
+pub type RowHandler = Rc<dyn Fn(Entry, RowAction)>;
+
 #[derive(Default)]
 struct State {
     /// `None` while the palette is closed.
     mode: Option<Mode>,
     entries: Vec<Entry>,
     shown: Vec<Entry>,
-    set_buttons: Vec<Option<gtk::Button>>,
+    /// Each shown row's buttons, visible only on the selected row.
+    set_buttons: Vec<Option<gtk::Box>>,
     origin: Option<glib::WeakRef<gtk::Widget>>,
-    set_shortcut: Option<Rc<dyn Fn(Entry)>>,
+    set_shortcut: Option<RowHandler>,
     /// The fill the palette waits for before it can run a command.
     loading: Option<u64>,
     /// Enter was pressed while loading; run the best match once filled.
@@ -300,7 +312,7 @@ impl Palette {
 
     /// Open the palette, or refresh it in place when it already shows `mode`
     /// (the query is kept, so typing ahead is never lost).
-    pub fn show(&self, mode: Mode, entries: Vec<Entry>, set_shortcut: Option<Rc<dyn Fn(Entry)>>) {
+    pub fn show(&self, mode: Mode, entries: Vec<Entry>, set_shortcut: Option<RowHandler>) {
         let previous = {
             let mut state = self.state.borrow_mut();
             let previous = state.mode.replace(mode);
@@ -337,7 +349,7 @@ impl Palette {
         &self,
         mode: Mode,
         entries: Vec<Entry>,
-        set_shortcut: Option<Rc<dyn Fn(Entry)>>,
+        set_shortcut: Option<RowHandler>,
         note: &str,
     ) -> u64 {
         self.show(mode, entries, set_shortcut);
@@ -426,7 +438,7 @@ impl Palette {
         self.list.select_row(self.list.row_at_index(0).as_ref());
     }
 
-    fn row(&self, entry: &Entry) -> (gtk::ListBoxRow, Option<gtk::Button>) {
+    fn row(&self, entry: &Entry) -> (gtk::ListBoxRow, Option<gtk::Box>) {
         let line = gtk::Box::new(gtk::Orientation::Horizontal, 10);
         let text = gtk::Box::new(gtk::Orientation::Vertical, 2);
         text.set_hexpand(true);
@@ -442,28 +454,36 @@ impl Palette {
             text.append(&detail);
         }
         line.append(&text);
-        // "Set Shortcut" appears only on the selected row; Alt+S presses it.
-        let button = entry.bindable.then(|| {
-            let button = gtk::Button::with_mnemonic("_Set Shortcut");
-            button.set_valign(gtk::Align::Center);
-            button.set_focus_on_click(false);
-            button.set_visible(false);
-            let label = format!("Set shortcut for {}", entry.title);
-            button.update_property(&[gtk::accessible::Property::Label(&label)]);
-            button.set_tooltip_text(Some(&label));
-            let (palette, entry) = (self.me.clone(), entry.clone());
-            button.connect_clicked(move |_| {
-                let Some(palette) = palette.upgrade() else {
-                    return;
-                };
-                let set = palette.state.borrow().set_shortcut.clone();
-                if let Some(set) = set {
-                    palette.dismiss();
-                    set(entry.clone());
-                }
-            });
-            line.append(&button);
-            button
+        // "Describe" and "Set Shortcut" appear only on the selected row;
+        // Alt+D and Alt+S press them.
+        let buttons = entry.bindable.then(|| {
+            let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            buttons.set_valign(gtk::Align::Center);
+            buttons.set_visible(false);
+            for (mnemonic, action, verb) in [
+                ("_Describe", RowAction::Describe, "Describe"),
+                ("_Set Shortcut", RowAction::SetShortcut, "Set shortcut for"),
+            ] {
+                let button = gtk::Button::with_mnemonic(mnemonic);
+                button.set_focus_on_click(false);
+                let label = format!("{verb} {}", entry.title);
+                button.update_property(&[gtk::accessible::Property::Label(&label)]);
+                button.set_tooltip_text(Some(&label));
+                let (palette, entry) = (self.me.clone(), entry.clone());
+                button.connect_clicked(move |_| {
+                    let Some(palette) = palette.upgrade() else {
+                        return;
+                    };
+                    let handler = palette.state.borrow().set_shortcut.clone();
+                    if let Some(handler) = handler {
+                        palette.dismiss();
+                        handler(entry.clone(), action);
+                    }
+                });
+                buttons.append(&button);
+            }
+            line.append(&buttons);
+            buttons
         });
         if let Some(shortcut) = &entry.shortcut {
             let keycap = gtk::Label::new(Some(shortcut));
@@ -473,7 +493,7 @@ impl Palette {
         }
         let row = gtk::ListBoxRow::new();
         row.set_child(Some(&line));
-        (row, button)
+        (row, buttons)
     }
 
     fn step(&self, direction: i32) {
@@ -539,6 +559,24 @@ pub fn chord(key: gdk::Key, mods: gdk::ModifierType) -> Option<String> {
         return None;
     }
     Some(gtk::accelerator_name(key, mods).into())
+}
+
+/// Show a command's help as the core words it; true when the person chose
+/// Set Shortcut.
+pub async fn show_help(window: &gtk::ApplicationWindow, help: &kajo::commands::Help) -> bool {
+    let dialog = gtk::MessageDialog::builder()
+        .transient_for(window)
+        .modal(true)
+        .title("Describe Command")
+        .text(&help.title)
+        .secondary_text(&help.text)
+        .build();
+    dialog.add_button("Close", gtk::ResponseType::Close);
+    dialog.add_button("Set Shortcut…", gtk::ResponseType::Accept);
+    dialog.set_default_response(gtk::ResponseType::Close);
+    let response = dialog.run_future().await;
+    dialog.close();
+    response == gtk::ResponseType::Accept
 }
 
 pub async fn record(window: &gtk::ApplicationWindow, title: &str) -> Option<Option<String>> {
@@ -658,6 +696,46 @@ mod tests {
             assert!(ran.get() && !palette.card.is_visible());
             assert_eq!(focus(), Some(shell_widget));
             assert_eq!(fallbacks.get(), 0, "the shell was available every time");
+
+            // The selected row offers Describe and Set Shortcut; a choice
+            // that cannot be bound offers neither.
+            let asked = Rc::new(RefCell::new(Vec::new()));
+            let handler: RowHandler = Rc::new({
+                let asked = asked.clone();
+                move |entry: Entry, action| asked.borrow_mut().push((entry.title, action))
+            });
+            palette.show(
+                Mode::Commands,
+                vec![
+                    Entry::new("First", "", || {}),
+                    Entry::new("Second", "", || {}),
+                    Entry::new("Repository", "", || {}).choice("repository.one"),
+                ],
+                Some(handler),
+            );
+            let visible = |index: usize| {
+                palette.state.borrow().set_buttons[index]
+                    .as_ref()
+                    .map(|buttons| buttons.is_visible())
+            };
+            assert_eq!(visible(0), Some(true));
+            assert_eq!(visible(1), Some(false));
+            assert_eq!(visible(2), None, "a choice has no buttons");
+            palette.step(1);
+            assert_eq!((visible(0), visible(1)), (Some(false), Some(true)));
+            let buttons = palette.state.borrow().set_buttons[1].clone().unwrap();
+            let describe = buttons
+                .first_child()
+                .unwrap()
+                .downcast::<gtk::Button>()
+                .unwrap();
+            assert_eq!(describe.label().as_deref(), Some("_Describe"));
+            describe.emit_clicked();
+            assert!(!palette.card.is_visible(), "the palette closes first");
+            assert_eq!(
+                *asked.borrow(),
+                [("Second".to_string(), RowAction::Describe)]
+            );
             window.close();
         });
     }
