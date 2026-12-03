@@ -835,16 +835,33 @@ impl Registry {
             .unwrap_or_default();
         lines.push(format!("Shortcut: {}", labels(&self.shortcuts(id))));
         lines.push(format!("Default: {}", labels(&defaults)));
-        // What a binding did to this command's defaults.
+        // What a binding did to this command's defaults, and what Use Default
+        // would bring back: never a default another command now holds.
+        let held = |chord: &Chord| {
+            self.custom_command_for(chord)
+                .is_some_and(|other| other != id)
+        };
+        let (taken, free): (Vec<Chord>, Vec<Chord>) =
+            defaults.iter().cloned().partition(|chord| held(chord));
+        let reset = match (free.as_slice(), taken.as_slice()) {
+            (_, []) => format!("Use Default brings back {}.", labels(&free)),
+            ([], taken) => format!(
+                "Use Default brings none back while another command holds {}.",
+                labels(taken)
+            ),
+            (free, taken) => format!(
+                "Use Default brings back {}; another command holds {}.",
+                labels(free),
+                labels(taken)
+            ),
+        };
         match self.override_for(id) {
-            Some(None) if !defaults.is_empty() => lines.push(format!(
-                "You removed its shortcut; Use Default brings back {}.",
-                labels(&defaults)
-            )),
-            Some(Some(_)) if !defaults.is_empty() => lines.push(format!(
-                "You set its shortcut; Use Default brings back {}.",
-                labels(&defaults)
-            )),
+            Some(None) if !defaults.is_empty() => {
+                lines.push(format!("You removed its shortcut; {reset}"))
+            }
+            Some(Some(_)) if !defaults.is_empty() => {
+                lines.push(format!("You set its shortcut; {reset}"))
+            }
             _ => {}
         }
         for chord in &defaults {
@@ -1019,6 +1036,29 @@ mod tests {
             text.contains("\nYou set its shortcut; Use Default brings back ⇧⌘I.\n"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn describing_never_promises_a_default_another_command_holds() {
+        // Inspect Commit was cleared, then a plugin command took its default.
+        let bindings = [
+            ("builtin.inspect-commit", ""),
+            ("example.review.show", "primary+shift+i"),
+        ];
+        let mut registry = registry(Platform::Mac, &bindings);
+        let text = registry.describe("builtin.inspect-commit").unwrap().text;
+        assert!(
+            text.contains(
+                "\nYou removed its shortcut; Use Default brings none back while another command holds ⇧⌘I.\n"
+            ),
+            "{text}"
+        );
+        // And that is what Use Default does.
+        let reset = registry
+            .assign("builtin.inspect-commit", &Choice::Default)
+            .unwrap();
+        registry.set_bindings(reset.bindings);
+        assert!(registry.shortcuts("builtin.inspect-commit").is_empty());
     }
 
     #[test]
