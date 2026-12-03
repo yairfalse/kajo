@@ -124,7 +124,8 @@ test-terminal: build
 
 # Opens every bundled plugin view on a demo repository and renders the
 # window to .build/views/<view>.png. Uses the Toimija, Sykli, Ohjaa and Vessa
-# installed here; a view whose tool is missing is skipped.
+# installed here; a view whose tool is missing is skipped. Knowledge and
+# Digest show your own data: their images need KAJO_PROBE_PERSONAL=1.
 probe-views: build
 	KAJO_PROBE_IMAGES="$(abspath .build/views)" $(APP_EXECUTABLE) --views-probe
 

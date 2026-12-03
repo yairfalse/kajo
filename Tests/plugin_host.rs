@@ -1460,6 +1460,24 @@ fn the_work_view_keeps_each_branch_on_its_own_line_down_to_the_base() {
 }
 
 #[test]
+fn a_partial_report_never_says_nobody_works_or_nothing_waits() {
+    let workflow = Workflow::new();
+    let repo = work_repo(&workflow);
+    let mut report = graph_report(&repo);
+    report["lines"].as_array_mut().unwrap().remove(0);
+    report["warnings"] = json!(["sessions could not be read"]);
+    workflow.says("toimija", &report.to_string(), 0);
+    let reply = workflow.reply("work");
+    let text = reply["view"]["text"].as_str().unwrap();
+    assert!(
+        text.ends_with(
+            "· nobody working that toimija could see · nothing waiting that toimija could see"
+        ),
+        "{text}"
+    );
+}
+
+#[test]
 fn a_partial_report_without_tips_is_not_nothing_in_progress() {
     let workflow = Workflow::new();
     let repo = work_repo(&workflow);

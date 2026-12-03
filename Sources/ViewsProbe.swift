@@ -7,7 +7,9 @@ import AppKit
 /// KAJO_PROBE_IMAGES set to an absolute folder, it also renders its own
 /// window to `<view>.png` there, the way the window draws itself: it never
 /// captures the screen, so it needs no screen-recording permission. Views
-/// whose tool is not installed are skipped and said so.
+/// whose tool is not installed are skipped and said so. Knowledge and Digest
+/// show the person's own data (their knowledge, their pull requests and
+/// sessions), so their images are written only with KAJO_PROBE_PERSONAL=1.
 extension KajoApp {
     @MainActor
     func runViewsProbe(_ window: NSWindow) {
@@ -97,8 +99,10 @@ extension KajoApp {
             model.pluginManifests.contains { $0.id == "kajo.git" } && model.pluginManifests.contains { $0.id == "kajo.workflow" }
         }
 
+        let personalImages = ProcessInfo.processInfo.environment["KAJO_PROBE_PERSONAL"] == "1"
         /// Open one command, wait for its rows, render the window, close it.
-        func show(_ pluginID: String, _ commandID: String, title: String, name: String) async throws {
+        func show(_ pluginID: String, _ commandID: String, title: String, name: String,
+                  personal: Bool = false) async throws {
             guard let provider = model.pluginManifests.first(where: { $0.id == pluginID }),
                   let command = provider.commands.first(where: { $0.id == commandID && !$0.hidden }) else {
                 print("SKIP \(name): not offered here (its tool is not installed)")
@@ -113,10 +117,16 @@ extension KajoApp {
             guard let reply = model.pluginPages.last?.reply, !reply.rows.isEmpty else {
                 throw KajoError("\(name) opened with no rows.")
             }
+            // A view of nothing but "Unknown" is its tool failing, not the view.
+            if reply.rows.allSatisfy({ $0.label == "Unknown" }) {
+                throw KajoError("\(name) could not read its tool: \(reply.rows.first?.detail ?? "")")
+            }
             // Let SwiftUI lay out and draw the rows before rendering.
             try await Task.sleep(for: .milliseconds(700))
-            if let images {
+            if let images, !personal || personalImages {
                 try renderWindow(window, to: images.appendingPathComponent("\(name).png"))
+            } else if images != nil {
+                print("NOTE \(name): its image holds your own data; set KAJO_PROBE_PERSONAL=1 to write it")
             }
             print("PASS Kajo.app: \(name) opened with \(reply.rows.count) rows\(reply.partial == nil ? "" : ", partial")")
             fflush(stdout)
@@ -126,8 +136,8 @@ extension KajoApp {
         try await show("kajo.git", "history", title: "Git: History", name: "git-graph")
         try await show("kajo.workflow", "work", title: "Toimija: Work", name: "work")
         try await show("kajo.workflow", "proof", title: "Sykli: Proof Status", name: "proof-status")
-        try await show("kajo.workflow", "knowledge", title: "Ohjaa: Knowledge", name: "knowledge")
-        try await show("kajo.workflow", "digest", title: "Vessa: Digest", name: "digest")
+        try await show("kajo.workflow", "knowledge", title: "Ohjaa: Knowledge", name: "knowledge", personal: true)
+        try await show("kajo.workflow", "digest", title: "Vessa: Digest", name: "digest", personal: true)
     }
 }
 

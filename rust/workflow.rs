@@ -580,13 +580,23 @@ fn work(toimija: &Path, git: &Path, worktree: &Path) -> View {
         } else {
             format!(", at {}", plural(tips_in_progress, "tip", "tips"))
         };
-        let working = if working == 0 {
+        // With a partial report, zero is only what Toimija could see.
+        let seen = if partial.is_some() {
+            " that toimija could see"
+        } else {
+            ""
+        };
+        let working = if working == 0 && seen.is_empty() {
             "nobody working there now".to_string()
+        } else if working == 0 {
+            format!("nobody working{seen}")
         } else {
             format!("someone working at {}", plural(working, "tip", "tips"))
         };
-        let waiting = if waiting == 0 {
+        let waiting = if waiting == 0 && seen.is_empty() {
             "nothing waiting for you".to_string()
+        } else if waiting == 0 {
+            format!("nothing waiting{seen}")
         } else {
             format!("{} waiting for you", plural(waiting, "tip", "tips"))
         };

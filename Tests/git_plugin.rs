@@ -222,10 +222,18 @@ fn a_remotes_head_alias_is_not_a_mark() {
         "refs/remotes/origin/HEAD",
         "refs/remotes/origin/main",
     ]);
+    // A real remote branch whose name ends in HEAD is still a mark.
+    repo.git(&["update-ref", "refs/remotes/origin/topic/HEAD", "HEAD"]);
     let history = repo.run("history", Value::Null);
     assert_eq!(
         marks(&history["rows"][0]),
-        ["HEAD/accent", "main/accent", "origin/main/quiet"]
+        // In the order git decorates the commit.
+        [
+            "HEAD/accent",
+            "main/accent",
+            "origin/topic/HEAD/quiet",
+            "origin/main/quiet"
+        ]
     );
 }
 
