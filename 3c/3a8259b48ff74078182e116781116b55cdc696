@@ -1,0 +1,28 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "3c3a8259b48ff74078182e116781116b55cdc696",
+  "head": "04284c24a87846a8113cdf6de2649dd167c9cc6a",
+  "base": "6813718a580e8996760ab11c94aa2ba8c4f2b719",
+  "level": "look",
+  "findings": [
+    {
+      "level": "look",
+      "text": "rust/events.rs:121 — Still open from the earlier review: the Linux route-save-then-mark order for reviews has no test for the failed-save path; only the macOS probe (Sources/GitReviewProbe.swift:170) checks that a failed review save leaves the earlier attention badge alone, and the one commit since then only changes how that probe spells the worktree path."
+    }
+  ],
+  "reviewer": "claude",
+  "authors": [
+    "codex"
+  ],
+  "independent": "yes",
+  "at": 1796338803,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v3",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0,
+  "reviewer_program": {
+    "path": "/Users/yair/.local/share/claude/versions/2.1.336",
+    "sha256": "5ff7d132ea6b4c7bed79e6d51d617585a7e3dd24b69bec55904fbed685e47772"
+  },
+  "follows": "d0479f9d37183df40e44b1f79d33da1db7dbec4a"
+}
