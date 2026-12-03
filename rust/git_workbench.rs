@@ -652,6 +652,23 @@ fn commit_marks(
     marks
 }
 
+/// Keep the first rows whose JSON fits in `room` bytes; return how many
+/// were left out.
+fn fit_rows(rows: &mut Vec<Row>, room: usize) -> usize {
+    let mut used = 0;
+    let mut keep = rows.len();
+    for (index, row) in rows.iter().enumerate() {
+        used += serde_json::to_vec(row).map_or(room, |bytes| bytes.len()) + 1;
+        if used > room {
+            keep = index;
+            break;
+        }
+    }
+    let dropped = rows.len() - keep;
+    rows.truncate(keep);
+    dropped
+}
+
 /// One commit as Git Graph reads it.
 struct Record {
     id: String,
@@ -808,10 +825,17 @@ fn history(root: &Path, input: &Value) -> Result<View> {
     // Past every window: show HEAD itself last. Everything above it comes
     // before it in topological order, so its children's lines still join it.
     let mut last = false;
+    let mut unreadable_head = false;
     if let Some(head) = head_id.as_deref() {
         if !records.iter().any(|record| record.id == head) {
-            records.push(read_commit(root, head)?);
-            last = true;
+            // A HEAD that cannot be read leaves the commits read as they are.
+            match read_commit(root, head) {
+                Ok(record) => {
+                    records.push(record);
+                    last = true;
+                }
+                Err(_) => unreadable_head = true,
+            }
         }
     }
     let commits: Vec<crate::graph::Commit<'_>> = records
@@ -867,17 +891,31 @@ fn history(root: &Path, input: &Value) -> Result<View> {
             }
         })
         .collect();
+    // Wide graphs at 900 commits can pass one reply: keep the rows that fit,
+    // and HEAD's row when it was added last.
+    let text_room = 64 * 1024;
+    let held = if last { rows.pop() } else { None };
+    let held_size = held.as_ref().map_or(0, |row| {
+        serde_json::to_vec(row).map_or(0, |bytes| bytes.len()) + 1
+    });
+    let dropped = fit_rows(&mut rows, plugin::REPLY_LIMIT - text_room - held_size);
+    rows.extend(held);
     let shown = rows.len();
     let reached = head_id
         .as_deref()
         .is_none_or(|head| records.iter().any(|record| record.id == head));
     // Open with this worktree's HEAD selected, wherever newer tips put it.
-    let focus = head_id
-        .as_deref()
-        .and_then(|head| records.iter().position(|record| record.id == head));
+    let focus = head_id.as_deref().and_then(|head| {
+        rows.iter().position(|row| {
+            row.actions
+                .first()
+                .is_some_and(|action| action.input == head)
+        })
+    });
     let next = (window * 2).min(HISTORY_MOST);
     // Past the byte cap a longer window reads the same prefix: no offer.
-    if limited && !cut && next > shown {
+    // Nor once rows were left out to fit one reply.
+    if limited && !cut && dropped == 0 && next > shown {
         rows.push(Row {
             group: "Commits".into(),
             label: "Show older commits".into(),
@@ -902,11 +940,14 @@ fn history(root: &Path, input: &Value) -> Result<View> {
             if shown == 1 { "commit" } else { "commits" }
         )
     };
-    if widened && reached {
+    if widened && reached && !last {
         note.push_str(" The window widened to reach this worktree's HEAD.");
     }
     if last {
         note.push_str(" This worktree's HEAD comes after them and is shown last.");
+    }
+    if unreadable_head {
+        note.push_str(" This worktree's HEAD comes after them and could not be read.");
     }
     Ok(View {
         title: "Git: History".into(),
@@ -915,12 +956,18 @@ fn history(root: &Path, input: &Value) -> Result<View> {
             display_path(&root.to_string_lossy())
         ),
         rows,
-        partial: cut.then(|| {
-            format!(
+        partial: if cut {
+            Some(format!(
                 "Git's history was longer than Kajo reads ({} KiB): older commits are not shown.",
                 HISTORY_BYTES / 1024
-            )
-        }),
+            ))
+        } else if dropped > 0 {
+            Some(format!(
+                "{dropped} older commits did not fit in one reply and are not shown."
+            ))
+        } else {
+            None
+        },
         compact: true,
         focus,
     })
@@ -928,4 +975,37 @@ fn history(root: &Path, input: &Value) -> Result<View> {
 
 fn oid(value: &str) -> bool {
     matches!(value.len(), 40 | 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(label: &str) -> Row {
+        Row {
+            group: "Commits".into(),
+            label: label.into(),
+            detail: String::new(),
+            lanes: vec![],
+            graph: None,
+            marks: vec![],
+            actions: vec![],
+        }
+    }
+
+    #[test]
+    fn rows_past_one_reply_are_cut_and_counted() {
+        let mut rows: Vec<Row> = (0..10)
+            .map(|index| row(&format!("{index:0>100}")))
+            .collect();
+        let each = serde_json::to_vec(&rows[0]).unwrap().len() + 1;
+        // Room for four rows and a little.
+        let cut = fit_rows(&mut rows, each * 4 + 10);
+        assert_eq!(rows.len(), 4);
+        assert_eq!(cut, 6);
+        // Rows that fit are left alone.
+        let mut few: Vec<Row> = (0..3).map(|index| row(&index.to_string())).collect();
+        assert_eq!(fit_rows(&mut few, plugin::REPLY_LIMIT), 0);
+        assert_eq!(few.len(), 3);
+    }
 }

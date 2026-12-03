@@ -346,6 +346,14 @@ fn history_shows_this_worktrees_head_last_when_it_is_past_every_window() {
         rows[focus]
     );
     assert!(
+        !history["text"]
+            .as_str()
+            .unwrap()
+            .contains("widened to reach"),
+        "HEAD was added, not reached: {}",
+        history["text"]
+    );
+    assert!(
         history["text"].as_str().unwrap().contains("shown last"),
         "{}",
         history["text"]
