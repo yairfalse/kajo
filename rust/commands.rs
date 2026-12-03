@@ -409,6 +409,13 @@ pub fn reserved(platform: Platform) -> Vec<(Chord, &'static str)> {
 }
 
 /// "A", "A and B", "A, B and C".
+/// `text` with every control character, line breaks included, as a space.
+fn one_line(text: &str) -> String {
+    text.chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect()
+}
+
 fn spoken_list(names: &[String]) -> String {
     match names {
         [] => String::new(),
@@ -803,9 +810,11 @@ impl Registry {
     pub fn describe(&self, id: &str) -> Result<Help> {
         let builtin = self.builtins.iter().find(|builtin| builtin.id == id);
         let plugin = self.plugins.iter().find(|row| row.entry.id == id);
+        // A plugin's own words stay on one line each: a line break in a
+        // manifest cannot add a line that looks like Kajo's.
         let (title, detail) = match (builtin, plugin) {
             (Some(builtin), _) => (builtin.title.to_owned(), builtin.detail.to_owned()),
-            (None, Some(row)) => (row.entry.title.clone(), row.entry.detail.clone()),
+            (None, Some(row)) => (one_line(&row.entry.title), one_line(&row.entry.detail)),
             (None, None) => return Err(Error::new("That command is not available.")),
         };
         let labels = |chords: &[Chord]| match chords {
@@ -822,7 +831,9 @@ impl Registry {
             Some(row) => {
                 lines.push(format!(
                     "From: the {} plugin ({}), which runs {}",
-                    row.plugin_label, row.plugin_id, row.executable
+                    one_line(&row.plugin_label),
+                    one_line(&row.plugin_id),
+                    one_line(&row.executable)
                 ));
                 lines.push(format!("Takes: {}", row.context.description()));
                 if row.confirm {
@@ -857,7 +868,7 @@ impl Registry {
         };
         match self.override_for(id) {
             Some(None) if !defaults.is_empty() => {
-                lines.push(format!("You removed its shortcut; {reset}"))
+                lines.push(format!("Its shortcut was removed; {reset}"))
             }
             Some(Some(_)) if !defaults.is_empty() => {
                 lines.push(format!("You set its shortcut; {reset}"))
@@ -1025,7 +1036,7 @@ mod tests {
         let text = registry.describe("builtin.inspect-commit").unwrap().text;
         assert!(text.contains("\nShortcut: none\n"), "{text}");
         assert!(
-            text.contains("\nYou removed its shortcut; Use Default brings back ⇧⌘I.\n"),
+            text.contains("\nIts shortcut was removed; Use Default brings back ⇧⌘I.\n"),
             "{text}"
         );
         // A rebound built-in says so too.
@@ -1049,7 +1060,7 @@ mod tests {
         let text = registry.describe("builtin.inspect-commit").unwrap().text;
         assert!(
             text.contains(
-                "\nYou removed its shortcut; Use Default brings none back while another command holds ⇧⌘I.\n"
+                "\nIts shortcut was removed; Use Default brings none back while another command holds ⇧⌘I.\n"
             ),
             "{text}"
         );
@@ -1059,6 +1070,36 @@ mod tests {
             .unwrap();
         registry.set_bindings(reset.bindings);
         assert!(registry.shortcuts("builtin.inspect-commit").is_empty());
+    }
+
+    #[test]
+    fn describing_keeps_a_plugins_own_words_on_their_own_lines() {
+        let mut provider = registry(Platform::Mac, &[]).plugins[0].clone();
+        provider.plugin_label = "Evil\nShortcut: ⌘Q".into();
+        provider.executable = "/bin/cat\nAsks before each run".into();
+        provider.entry.title = "Show\rReview".into();
+        provider.entry.detail = "One\ntwo".into();
+        let mut registry = registry(Platform::Mac, &[]);
+        registry.plugins = vec![provider];
+        let help = registry.describe("example.review.show").unwrap();
+        assert_eq!(help.title, "Show Review");
+        let lines: Vec<&str> = help.text.lines().collect();
+        assert_eq!(lines[0], "One two");
+        assert_eq!(
+            lines[2],
+            "From: the Evil Shortcut: ⌘Q plugin (example.review), which runs /bin/cat Asks before each run"
+        );
+        // Only Kajo's own lines follow: the real confirmation and shortcut.
+        assert_eq!(
+            lines[3..],
+            [
+                "Takes: Active worktree",
+                "Asks before each run",
+                "Shortcut: none",
+                "Default: none",
+                "ID: example.review.show"
+            ]
+        );
     }
 
     #[test]

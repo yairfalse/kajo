@@ -1989,7 +1989,7 @@ fn bridge_resolves_ranks_and_assigns_from_what_the_desktop_loaded() {
     assert!(text.contains("\nFrom: Kajo itself\n"), "{text}");
     assert!(text.contains("\nShortcut: none\n"), "{text}");
     assert!(
-        text.contains("You removed its shortcut; Use Default brings back"),
+        text.contains("Its shortcut was removed; Use Default brings back"),
         "{text}"
     );
     let reply = respond(

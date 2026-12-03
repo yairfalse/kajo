@@ -65,8 +65,9 @@ another command now holds, or one this command took. **Set Shortcut…**
 there goes straight on to recording.
 
 To change a binding, highlight a command in the palette and use **Set
-Shortcut** (on Linux, **Alt+S**). Use **Clear Shortcut** to remove a binding or **Use Default**
-to restore the built-in key. On macOS, record **⌘** with a letter or
+Shortcut** (on Linux, **Alt+S**). Use **Clear Shortcut** to remove a
+binding or **Use Default** to restore the built-in key, unless another
+command now holds it: **Describe** says which. On macOS, record **⌘** with a letter or
 digit, optionally with **⇧**, **⌥** or **⌃**. On Linux, record
 **Ctrl+Shift** with a letter, optionally with **Alt**, **Super**, **Hyper**
 or **Meta**: Shift turns a digit into a symbol, which GTK would never match.
