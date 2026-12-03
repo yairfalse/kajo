@@ -204,7 +204,11 @@ A tool in a Kajo shell can call `kajo attention 'Review ready'` without
 stealing focus. **Next Attention** jumps to the tab when you ask.
 
 The bundled **Workflow** plugin adds a command for each of these tools it
-finds: **Toimija: Sessions** (who works in this repository), **Sykli: Proof
+finds. **Toimija: Work**, pinned beside **Git Graph**, shows where the work
+is: every branch in progress against the remote's default branch, drawn as
+a graph of their tips, each with who is working there, its proof, its
+review, and **needs you** where a person's approval is asked; it opens on
+the branch you are on. **Toimija: Sessions** (who works in this repository), **Sykli: Proof
 Status** (each branch's proof and review), **Sykli: Proof for Selected
 Commit** (what Sykli keeps for the hash selected in the terminal),
 **Ohjaa: Briefing** (accepted

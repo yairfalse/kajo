@@ -1090,6 +1090,257 @@ fn the_workflow_plugin_never_shows_a_missing_verdict_or_unread_runs_as_complete(
     );
 }
 
+/// A checkout for the Work view: main at a base commit (origin/main, which
+/// origin/HEAD names), `first` with two commits and `second` stacked on it,
+/// and `aside` from the base. `second` is checked out.
+struct WorkRepo {
+    base: String,
+    first: String,
+    second: String,
+    aside: String,
+}
+
+fn work_repo(workflow: &Workflow) -> WorkRepo {
+    // Each commit has its own message: two empty commits with one parent,
+    // message and second would be the same commit.
+    let commit = |message: &str| {
+        workflow.git(&["commit", "--allow-empty", "-qm", message]);
+        workflow.git(&["rev-parse", "HEAD"])
+    };
+    workflow.git(&["checkout", "-qb", "main"]);
+    let base = commit("base");
+    workflow.git(&["update-ref", "refs/remotes/origin/main", &base]);
+    workflow.git(&[
+        "symbolic-ref",
+        "refs/remotes/origin/HEAD",
+        "refs/remotes/origin/main",
+    ]);
+    workflow.git(&["switch", "-qc", "first"]);
+    commit("first, part one");
+    let first = commit("first, part two");
+    workflow.git(&["switch", "-qc", "second"]);
+    let second = commit("second");
+    workflow.git(&["switch", "-qc", "aside", &base]);
+    let aside = commit("aside");
+    workflow.git(&["switch", "-q", "second"]);
+    WorkRepo {
+        base,
+        first,
+        second,
+        aside,
+    }
+}
+
+/// `toimija graph --json` for `work_repo`: second (proven, blocking, a
+/// session, waiting for a person), aside (not proven), first (proof
+/// unknown, stale review), and the base.
+fn graph_report(repo: &WorkRepo) -> Value {
+    json!({"schema": "toimija-graph.v1", "base": "origin/main", "warnings": [], "lines": [
+        {"graph": "* ", "tip": {"commit": repo.second, "branches": ["second"], "subject": "Second change",
+            "proof": {"state": "passed"}, "review": "blocking",
+            "sessions": [{"agent": "claude", "liveness": "active", "intent": "Fix the parser", "worktree": "/work/kajo"}],
+            "approval": {"state": "needed", "waits": ["CLAUDE.md"]}}},
+        {"graph": "| * ", "tip": {"commit": repo.aside, "branches": ["aside"], "subject": "Aside",
+            "proof": {"state": "not_run"}, "review": "none", "sessions": []}},
+        {"graph": "|/ "},
+        {"graph": "* ", "tip": {"commit": repo.first, "branches": ["first"], "subject": "First change",
+            "proof": {"state": "unknown", "detail": "sykli is not installed"}, "review": "stale", "sessions": []}},
+        {"graph": "base", "tip": {"commit": repo.base, "branches": ["origin/main"], "subject": "Base",
+            "proof": {"state": "passed"}, "review": "none", "sessions": []}}
+    ]})
+}
+
+/// A row's marks as `text/tone`.
+fn mark_words(row: &Value) -> Vec<String> {
+    row["marks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|mark| {
+            format!(
+                "{}/{}",
+                mark["text"].as_str().unwrap(),
+                mark["tone"].as_str().unwrap()
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn the_work_view_shows_each_branch_in_progress_with_who_works_there_and_what_waits() {
+    let workflow = Workflow::new();
+    let repo = work_repo(&workflow);
+    workflow.says("toimija", &graph_report(&repo).to_string(), 0);
+    let reply = workflow.reply("work");
+    let view = &reply["view"];
+    assert_eq!(view["title"], "Toimija: Work", "{reply}");
+    assert!(
+        workflow
+            .tool_runs()
+            .contains("toimija graph --json --base origin/main\n"),
+        "{}",
+        workflow.tool_runs()
+    );
+    let rows = view["rows"].as_array().unwrap();
+    let labels: Vec<_> = rows
+        .iter()
+        .map(|row| row["label"].as_str().unwrap())
+        .collect();
+    assert_eq!(labels, ["Second change", "Aside", "First change", "Base"]);
+    assert_eq!(
+        mark_words(&rows[0]),
+        [
+            "second/accent",
+            "1 working/accent",
+            "proven/good",
+            "blocking/bad",
+            "needs you/warn"
+        ]
+    );
+    assert_eq!(
+        mark_words(&rows[1]),
+        ["aside/plain", "not proven/warn", "no review/quiet"]
+    );
+    assert_eq!(
+        mark_words(&rows[2]),
+        ["first/plain", "proof unknown/quiet", "review stale/warn"]
+    );
+    assert_eq!(mark_words(&rows[3]), ["origin/main/quiet", "base/quiet"]);
+    let detail = rows[0]["detail"].as_str().unwrap();
+    assert!(
+        detail.contains("claude · active · /work/kajo · Fix the parser"),
+        "{detail}"
+    );
+    assert!(detail.contains("waits for a person: CLAUDE.md"), "{detail}");
+    assert!(rows[2]["detail"]
+        .as_str()
+        .unwrap()
+        .contains("sykli is not installed"));
+    // The graph of the tips: second is stacked on first, aside and first
+    // come from the base.
+    assert_eq!(rows[0]["graph"]["down"], json!([{"col": 0, "tone": 0}]));
+    assert_eq!(rows[1]["graph"]["node"]["col"], 1);
+    assert_eq!(rows[2]["graph"]["up"], json!([{"col": 0, "tone": 0}]));
+    assert_eq!(
+        rows[3]["graph"]["up"].as_array().unwrap().len(),
+        2,
+        "{}",
+        rows[3]
+    );
+    // It opens on the branch checked out here, and can ask Sykli about it.
+    assert_eq!(view["focus"], 0);
+    assert_eq!(rows[0]["actions"][0]["command"], "commit-proof");
+    assert_eq!(rows[0]["actions"][0]["input"], repo.second.as_str());
+    assert!(rows[3]["actions"].as_array().unwrap().is_empty());
+    assert_eq!(
+        view["text"],
+        format!(
+            "Worktree: {}\n3 branches in progress against origin/main · 1 with someone working · 1 waiting for you",
+            workflow.worktree.display()
+        )
+    );
+    assert!(view["partial"].is_null(), "{reply}");
+}
+
+#[test]
+fn the_work_view_never_shows_a_failed_or_partial_report_as_nothing_in_progress() {
+    let workflow = Workflow::new();
+    let repo = work_repo(&workflow);
+    // Toimija failed.
+    workflow.says("toimija", "", 1);
+    workflow.says_on_stderr("toimija", "error: not a git repository\n");
+    let reply = workflow.reply("work");
+    let rows = reply["view"]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{reply}");
+    assert_eq!(rows[0]["label"], "Unknown");
+    assert!(rows[0]["detail"]
+        .as_str()
+        .unwrap()
+        .contains("not a git repository"));
+    assert!(!reply["view"]["partial"].is_null());
+    workflow.says_on_stderr("toimija", "");
+    // Toimija's own warnings make it partial, and are kept.
+    let mut report = graph_report(&repo);
+    report["warnings"] = json!(["whether a person's approval is needed is unknown for: aside"]);
+    workflow.says("toimija", &report.to_string(), 0);
+    let reply = workflow.reply("work");
+    assert_eq!(
+        reply["view"]["partial"],
+        "toimija could not read everything: whether a person's approval is needed is unknown for: aside"
+    );
+    // No lines at all is said, not shown as an empty success.
+    let mut report = graph_report(&repo);
+    report["lines"] = json!([]);
+    workflow.says("toimija", &report.to_string(), 0);
+    let reply = workflow.reply("work");
+    assert!(
+        reply["view"]["text"]
+            .as_str()
+            .unwrap()
+            .ends_with("Nothing in progress against origin/main."),
+        "{reply}"
+    );
+    assert!(reply["view"]["partial"].is_null());
+    // A report without lines is unknown.
+    report.as_object_mut().unwrap().remove("lines");
+    workflow.says("toimija", &report.to_string(), 0);
+    let reply = workflow.reply("work");
+    assert_eq!(reply["view"]["rows"][0]["label"], "Unknown", "{reply}");
+}
+
+#[test]
+fn the_work_view_draws_the_base_when_toimija_leaves_it_out() {
+    let workflow = Workflow::new();
+    let repo = work_repo(&workflow);
+    let mut report = graph_report(&repo);
+    report["lines"].as_array_mut().unwrap().pop();
+    workflow.says("toimija", &report.to_string(), 0);
+    let reply = workflow.reply("work");
+    let rows = reply["view"]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 4, "{reply}");
+    let base = &rows[3];
+    assert_eq!(
+        base["label"], "base",
+        "the base commit's own subject: {base}"
+    );
+    assert_eq!(mark_words(base), ["origin/main/quiet", "base/quiet"]);
+    assert!(base["detail"]
+        .as_str()
+        .unwrap()
+        .starts_with(&repo.base[..12]));
+    // aside and first meet there.
+    assert_eq!(base["graph"]["up"].as_array().unwrap().len(), 2, "{base}");
+}
+
+#[test]
+fn the_work_view_says_when_it_used_toimijas_default_base() {
+    let workflow = Workflow::new();
+    let repo = work_repo(&workflow);
+    workflow.git(&["symbolic-ref", "--delete", "refs/remotes/origin/HEAD"]);
+    workflow.says("toimija", &graph_report(&repo).to_string(), 0);
+    let reply = workflow.reply("work");
+    assert!(
+        workflow.tool_runs().contains("toimija graph --json\n"),
+        "{}",
+        workflow.tool_runs()
+    );
+    assert!(
+        reply["view"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("origin has no default branch here; toimija's own base"),
+        "{reply}"
+    );
+}
+
+#[test]
+fn toimija_sessions_carry_their_agent_and_liveness_as_marks() {
+    let workflow = Workflow::new();
+    let reply = workflow.reply("sessions");
+    let rows = reply["view"]["rows"].as_array().unwrap();
+    assert_eq!(mark_words(&rows[0]), ["codex/accent", "active/good"]);
+}
+
 const NO_HERE: &str = "toimija's report has no list of this worktree's sessions";
 const NO_ELSEWHERE: &str =
     "toimija's report has no list of sessions in other worktrees or naming this one in scope";

@@ -11,7 +11,7 @@
 //! or Toimija's coverage) becomes the view's `partial`.
 
 use crate::{
-    plugin::{self, Invocation, Row, View},
+    plugin::{self, Action, Invocation, Mark, Row, Tone, View},
     workbench::{capture, Keep, ToolView, Watch},
     Error, Result,
 };
@@ -67,10 +67,20 @@ impl Tool {
 
 /// The command that asks Sykli about one commit, as the manifest names it.
 const COMMIT_PROOF: &str = "commit-proof";
+/// The command that shows the branches in progress (`toimija graph`).
+const WORK: &str = "work";
 
 pub fn invoke(request: Invocation) -> Result<View> {
     if request.version != plugin::VERSION {
         return Err(Error::new("Unsupported Workflow plugin protocol."));
+    }
+    if request.command == WORK {
+        let toimija = tool_path(&request, "toimija")?;
+        let git = tool_path(&request, "git")?;
+        let worktree = request
+            .worktree
+            .ok_or_else(|| Error::new("Run this from a tab in a Git worktree."))?;
+        return Ok(work(&toimija, &git, Path::new(&worktree)));
     }
     // The selection is terminal text: Git reads it below, only as the digits
     // of one commit's ID, before any tool sees it.
@@ -148,6 +158,366 @@ pub fn invoke(request: Invocation) -> Result<View> {
         compact: false,
         focus: None,
     })
+}
+
+/// The absolute path Kajo passed for `tool`.
+fn tool_path(request: &Invocation, tool: &str) -> Result<PathBuf> {
+    request
+        .tools
+        .get(tool)
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .ok_or_else(|| Error::new(format!("Kajo passed no path for {tool}.")))
+}
+
+/// What `executable` printed, trimmed, when it exits 0 within `limit` bytes.
+fn text_of(executable: &Path, args: &[&str], directory: &Path, limit: usize) -> Option<String> {
+    let output = capture(
+        executable,
+        args,
+        directory,
+        Keep::First,
+        limit,
+        Watch::Caller,
+    )
+    .ok()?;
+    (output.code == Some(0) && !output.truncated)
+        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+/// A mark within Kajo's limits.
+fn mark(text: &str, tone: Tone) -> Mark {
+    let mut text = clip(text, plugin::MARK_BYTES);
+    if text.trim().is_empty() {
+        text = "unknown".into();
+    }
+    Mark { text, tone }
+}
+
+/// Graph columns the Work view draws.
+const WORK_COLUMNS: usize = 16;
+/// Commits of the branches in progress read to link their tips.
+const WORK_COMMITS: &str = "5000";
+
+/// What Toimija says of a tip's proof, as a mark.
+fn proof_mark(proof: &Value) -> Mark {
+    match proof["state"].as_str() {
+        Some("passed") => mark("proven", Tone::Good),
+        Some("failed") => mark("proof failed", Tone::Bad),
+        Some("not_run") => mark("not proven", Tone::Warn),
+        Some("no_gate") => mark("no gate", Tone::Quiet),
+        Some("other") => mark(&text(&proof["detail"]), Tone::Quiet),
+        _ => mark("proof unknown", Tone::Quiet),
+    }
+}
+
+/// What Toimija says of a tip's review, as a mark.
+fn review_mark(review: &Value) -> Mark {
+    match review.as_str() {
+        Some("fine") => mark("review fine", Tone::Good),
+        Some("look") => mark("review: look", Tone::Warn),
+        Some("blocking") => mark("blocking", Tone::Bad),
+        Some("overruled") => mark("overruled", Tone::Quiet),
+        Some("stale") => mark("review stale", Tone::Warn),
+        Some("none") => mark("no review", Tone::Quiet),
+        Some("unreadable") => mark("review unreadable", Tone::Warn),
+        _ => mark("review unknown", Tone::Quiet),
+    }
+}
+
+/// What Toimija says of a person's approval, as a mark, where one is asked.
+fn approval_mark(approval: &Value) -> Option<Mark> {
+    match approval["state"].as_str()? {
+        "needed" => Some(mark("needs you", Tone::Warn)),
+        "stale" => Some(mark("approve again", Tone::Warn)),
+        _ => Some(mark("approval unknown", Tone::Quiet)),
+    }
+}
+
+/// A Work view that could not be read: one row that says why, and partial.
+fn unknown_work(worktree: &Path, why: &str) -> View {
+    let detail = clip(why, plugin::PARTIAL_BYTES);
+    View {
+        title: "Toimija: Work".into(),
+        text: format!("Worktree: {}", worktree.display()),
+        rows: vec![row("Work · toimija", "Unknown", &detail)],
+        partial: Some(detail),
+        compact: true,
+        focus: None,
+    }
+}
+
+/// The branches in progress in `worktree`'s clone, as `toimija graph`
+/// reports them against origin's default branch: each tip with its
+/// branches, who is working there, its proof and review, and what waits
+/// for a person, laid out as a graph of the tips (a branch stacked on
+/// another joins it; the others meet at the base).
+fn work(toimija: &Path, git: &Path, worktree: &Path) -> View {
+    let base = text_of(
+        git,
+        &[
+            "symbolic-ref",
+            "--quiet",
+            "--short",
+            "refs/remotes/origin/HEAD",
+        ],
+        worktree,
+        4096,
+    )
+    .filter(|base| !base.is_empty());
+    let mut args = vec!["graph", "--json"];
+    if let Some(base) = &base {
+        args.extend(["--base", base.as_str()]);
+    }
+    let report = match tool_json("toimija", toimija, &args, worktree) {
+        Ok(report)
+            if matches!(report.code, Some(0 | 4))
+                && report.json["schema"] == "toimija-graph.v1" =>
+        {
+            report
+        }
+        Ok(report) => {
+            let (code, said) = (exit(report.code), said(&report.stderr));
+            let schema = &report.json["schema"];
+            return unknown_work(
+                worktree,
+                &format!("toimija exited with {code}, schema {schema}{said}"),
+            );
+        }
+        Err(why) => return unknown_work(worktree, &why),
+    };
+    let Some(lines) = report.json["lines"].as_array() else {
+        return unknown_work(worktree, "toimija's report has no lines");
+    };
+
+    let shown_base = report.json["base"]
+        .as_str()
+        .map(str::to_string)
+        .or(base.clone())
+        .unwrap_or_else(|| "unknown".into());
+    let mut tips: Vec<(&Value, bool)> = lines
+        .iter()
+        .filter(|line| line["tip"].is_object())
+        .map(|line| (&line["tip"], line["graph"] == "base"))
+        .collect();
+    // Toimija may leave the base out; read it from Git, so the branches
+    // still meet somewhere. It is not added when Git cannot name it.
+    let read_base = (!tips.iter().any(|(_, is_base)| *is_base))
+        .then(|| {
+            let spec = format!("{shown_base}^{{commit}}");
+            let commit = text_of(
+                git,
+                &["rev-parse", "--verify", "--quiet", &spec],
+                worktree,
+                4096,
+            )?;
+            let subject = text_of(
+                git,
+                &["log", "-1", "--format=%s", &commit, "--"],
+                worktree,
+                64 * 1024,
+            )
+            .unwrap_or_default();
+            Some(
+                serde_json::json!({"commit": commit, "branches": [shown_base], "subject": subject}),
+            )
+        })
+        .flatten();
+    tips.extend(read_base.iter().map(|tip| (tip, true)));
+    let commit_of = |tip: &Value| tip["commit"].as_str().unwrap_or_default().to_string();
+    let base_commit = tips
+        .iter()
+        .find(|(_, is_base)| *is_base)
+        .map(|(tip, _)| commit_of(tip));
+    // The first parent of each commit of the branches in progress: one walk.
+    let ids: Vec<String> = tips
+        .iter()
+        .map(|(tip, _)| commit_of(tip))
+        .filter(|id| !id.is_empty())
+        .collect();
+    let mut walk = vec!["log", "--topo-order", "--format=%H %P", "-n", WORK_COMMITS];
+    walk.extend(ids.iter().map(String::as_str));
+    let not_base = base_commit.as_ref().map(|base| format!("^{base}"));
+    walk.extend(not_base.as_deref());
+    walk.push("--");
+    let first_parent: std::collections::HashMap<String, String> =
+        text_of(git, &walk, worktree, 2 * 1024 * 1024)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| {
+                let mut ids = line.split_ascii_whitespace();
+                Some((ids.next()?.to_string(), ids.next()?.to_string()))
+            })
+            .collect();
+    let tip_ids: std::collections::HashSet<&str> = ids.iter().map(String::as_str).collect();
+    // A tip joins the nearest tip on its first-parent line, or the base.
+    let joins = |id: &str| -> Option<String> {
+        let mut at = first_parent.get(id)?;
+        for _ in 0..first_parent.len() {
+            if tip_ids.contains(at.as_str()) {
+                return Some(at.clone());
+            }
+            match first_parent.get(at) {
+                Some(next) => at = next,
+                None => break,
+            }
+        }
+        base_commit.clone()
+    };
+    let parents: Vec<Vec<String>> = tips
+        .iter()
+        .map(|(tip, is_base)| {
+            if *is_base {
+                Vec::new()
+            } else {
+                joins(&commit_of(tip)).into_iter().collect()
+            }
+        })
+        .collect();
+    let commits: Vec<crate::graph::Commit<'_>> = ids
+        .iter()
+        .zip(&parents)
+        .map(|(id, parents)| crate::graph::Commit { id, parents })
+        .collect();
+    let cells = crate::graph::layout(&commits, WORK_COLUMNS);
+    let here = text_of(
+        git,
+        &["symbolic-ref", "--quiet", "--short", "HEAD"],
+        worktree,
+        4096,
+    );
+    let (mut working, mut waiting, mut in_progress) = (0, 0, 0);
+    let mut focus = None;
+    let mut rows = Vec::new();
+    for (((tip, is_base), cell), index) in tips.iter().zip(cells).zip(0..) {
+        let commit = commit_of(tip);
+        let branches: Vec<String> = tip["branches"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(text)
+            .collect();
+        let current = here.as_ref().is_some_and(|here| branches.contains(here));
+        if current {
+            focus = Some(index);
+        }
+        let mut marks = Vec::new();
+        let tone = if *is_base {
+            Tone::Quiet
+        } else if current {
+            Tone::Accent
+        } else {
+            Tone::Plain
+        };
+        for branch in branches.iter().take(2) {
+            marks.push(mark(branch, tone));
+        }
+        if branches.len() > 2 {
+            marks.push(mark(&format!("+{} more", branches.len() - 2), Tone::Quiet));
+        }
+        let sessions = tip["sessions"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let mut detail = commit.get(..12).unwrap_or(&commit).to_string();
+        if *is_base {
+            marks.push(mark("base", Tone::Quiet));
+            detail.push_str(" · the base the branches are measured against");
+        } else {
+            in_progress += 1;
+            if !sessions.is_empty() {
+                working += 1;
+                marks.push(mark(&format!("{} working", sessions.len()), Tone::Accent));
+            }
+            marks.push(proof_mark(&tip["proof"]));
+            marks.push(review_mark(&tip["review"]));
+            if let Some(approval) = approval_mark(&tip["approval"]) {
+                if tip["approval"]["state"] == "needed" || tip["approval"]["state"] == "stale" {
+                    waiting += 1;
+                }
+                marks.push(approval);
+            }
+            if matches!(tip["proof"]["state"].as_str(), Some("unknown" | "other")) {
+                detail.push_str(&format!(" · proof: {}", text(&tip["proof"]["detail"])));
+            }
+            for session in sessions {
+                detail.push_str(&format!(
+                    " · {} · {} · {} · {}",
+                    text(&session["agent"]),
+                    text(&session["liveness"]),
+                    text(&session["worktree"]),
+                    text(&session["intent"])
+                ));
+            }
+            let waits: Vec<String> = tip["approval"]["waits"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(text)
+                .collect();
+            if !waits.is_empty() {
+                detail.push_str(&format!(" · waits for a person: {}", waits.join(", ")));
+            }
+        }
+        marks.truncate(plugin::MARK_LIMIT);
+        let mut item = row("Work", &text(&tip["subject"]), &detail);
+        item.marks = marks;
+        item.graph = Some(cell);
+        if !*is_base && !commit.is_empty() {
+            item.actions.push(Action {
+                command: COMMIT_PROOF.into(),
+                label: "Proof for This Commit".into(),
+                input: Value::from(commit.clone()),
+            });
+        }
+        rows.push(item);
+    }
+    rows.truncate(plugin::ROW_LIMIT);
+    let plural = |count: usize, one: &str, many: &str| {
+        if count == 1 {
+            format!("1 {one}")
+        } else {
+            format!("{count} {many}")
+        }
+    };
+    let mut summary = format!("Worktree: {}\n", worktree.display());
+    if in_progress == 0 {
+        summary.push_str(&format!("Nothing in progress against {shown_base}."));
+    } else {
+        summary.push_str(&format!(
+            "{} in progress against {shown_base} · {working} with someone working · {waiting} waiting for you",
+            plural(in_progress, "branch", "branches")
+        ));
+    }
+    if base.is_none() {
+        summary.push_str(&format!(
+            "\norigin has no default branch here; toimija's own base ({shown_base}) is used."
+        ));
+    }
+    let warnings: Vec<String> = report.json["warnings"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(text)
+        .collect();
+    let partial = if !warnings.is_empty() {
+        Some(clip(
+            &format!("toimija could not read everything: {}", warnings.join("; ")),
+            plugin::PARTIAL_BYTES,
+        ))
+    } else if report.code == Some(4) {
+        Some("toimija could see only part of the clone (exit 4).".into())
+    } else {
+        None
+    };
+    View {
+        title: "Toimija: Work".into(),
+        text: summary,
+        rows,
+        partial,
+        compact: true,
+        focus,
+    }
 }
 
 /// A text report; exit 4 is the tool's word that it could see only part.
@@ -450,7 +820,18 @@ fn sessions(toimija: &Path, worktree: &Path) -> Part {
             text(&session["branch"]),
             text(&session["worktree"])
         );
-        part.list.push(row(GROUP, &label, &detail));
+        let mut item = row(GROUP, &label, &detail);
+        let liveness = text(&session["liveness"]);
+        let tone = match liveness.as_str() {
+            "active" => Tone::Good,
+            "stale" | "gone" => Tone::Warn,
+            _ => Tone::Quiet,
+        };
+        item.marks = vec![
+            mark(&text(&session["agent"][0]), Tone::Accent),
+            mark(&liveness, tone),
+        ];
+        part.list.push(item);
     }
     part
 }

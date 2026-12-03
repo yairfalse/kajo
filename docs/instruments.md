@@ -84,7 +84,9 @@ with `"output": "text"` and a command per subcommand is enough.
 The bundled Workflow plugin is an ordinary manifest,
 [`plugins/workflow.json`](../plugins/workflow.json), and a program,
 [`rust/workflow.rs`](../rust/workflow.rs) run as `kajo-workflow`. It shows
-rows for who works in the repository (`toimija sessions --json`) and the
+rows for the branches in progress, as a graph of their tips with marks for
+who works there, proof, review and what waits for a person (`toimija graph
+--json`, against `origin/HEAD`), for who works in the repository (`toimija sessions --json`) and the
 proof of each branch (`sykli status --json`) and of the commit selected in
 the terminal (`sykli status --commit HASH --json`), and text for the accepted
 knowledge (`ohjaa brief --knowledge-only`) and the recorded token usage
