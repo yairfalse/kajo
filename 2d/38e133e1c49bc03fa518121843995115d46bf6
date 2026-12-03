@@ -1,0 +1,40 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "2d38e133e1c49bc03fa518121843995115d46bf6",
+  "head": "0ea4ec4fa6c3d6e91c7495773c84fe1d3b705ab3",
+  "base": "1c73a90fd19c1ce97b58a4b1068f77f6c6b2722c",
+  "level": "blocking",
+  "findings": [
+    {
+      "level": "blocking",
+      "text": "Sources/ViewsProbe.swift:99 The probe times out before opening Git Graph on a clean macOS installation because Kajo omits the Workflow manifest when all its visible commands require missing tools."
+    },
+    {
+      "level": "look",
+      "text": "Sources/ViewsProbe.swift:121 A failed Proof Status report with an `Unknown` row and a warning row can still produce `PASS` even though it contains no branch results."
+    },
+    {
+      "level": "look",
+      "text": "rust/workflow.rs:191 The shared compact flag also collapses Toimija Sessions and selected-commit Proof details to one line on macOS, where readers must hover to see longer details that previously wrapped."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [
+    "codex",
+    "claude"
+  ],
+  "independent": "no",
+  "at": 1796301384,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v3",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0,
+  "reviewer_program": {
+    "path": "/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js",
+    "sha256": "0e0c66f50074965a40cbd12f625b0a35963baf41bbd8c201a93e32fddbe2e073",
+    "interpreter": {
+      "path": "/opt/homebrew/Cellar/node/26.14.0/bin/node",
+      "sha256": "3d20eb74a0cc2d807e8b97a8b214010321592abe0c0f237b900e076fd5eefc2c"
+    }
+  }
+}
