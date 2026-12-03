@@ -178,7 +178,7 @@ extension KajoApp {
                     try? FileManager.default.moveItem(at: backup, to: lock)
                 }
                 try FileManager.default.createDirectory(at: lock, withIntermediateDirectories: false)
-                let accepted = try? await Task.detached { try LocalTransport.publish(handoff, directory: directory) }.value
+                let accepted: Void? = try? await Task.detached { try LocalTransport.publish(handoff, directory: directory) }.value
                 guard accepted == nil, let receipt = card.source?.receipt, origin.attentionReceipt == receipt else {
                     throw KajoError("A failed review save displaced the older attention badge.")
                 }
