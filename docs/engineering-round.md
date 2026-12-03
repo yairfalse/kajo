@@ -2,8 +2,11 @@
 
 `kajo --views-probe` (`make probe-views`) opens Git Graph, Toimija: Work,
 Sykli: Proof Status, Ohjaa: Knowledge and Vessa: Digest on a disposable demo
-repository (a merge, a tag, an unmerged branch, an agent's worktree), checks
-each opens with rows, and renders the window to `.build/views/<view>.png`.
+repository (a merge, a tag, an unmerged branch, an agent's worktree) and
+checks that each available view opens with rows. Missing tools are reported
+as skips. The probe renders the window to `.build/views/<view>.png`.
+Knowledge and Digest can show personal data, so the probe only saves their
+images if you explicitly set `KAJO_PROBE_PERSONAL=1`.
 It draws only its own window with `cacheDisplay`, so it needs no
 screen-recording permission; the terminal itself, drawn with Metal, renders
 blank there.
@@ -12,7 +15,8 @@ Looking at the images on 2026-12-03 led to these changes:
 
 - Work: independent branches joined one line early and read as a chain;
   its tips now keep their own column down to the base
-  (`graph::layout_meeting_at_parents`). Zero counts read as words.
+  (`graph::layout_meeting_at_parents`). Zero counts read as words; a partial
+  report says what Toimija could see rather than claiming nobody is working.
 - Proof Status named each branch three times (a mark, the label, the
   detail) and put four per-branch warnings on top as rows; the branch is now
   named once, a warning about one branch is in that branch's detail, and the
