@@ -1979,6 +1979,27 @@ fn bridge_resolves_ranks_and_assigns_from_what_the_desktop_loaded() {
         dispatch,
     );
     assert_eq!(reply["error"], reserved_error, "{reply}");
+
+    // Describe reads the same loaded snapshot: a cleared command says how
+    // to bring its default back.
+    let help = call(json!({"action": "describe", "available": available,
+        "loaded": {"manifests": [], "bindings": loaded}, "id": "builtin.new-shell"}));
+    assert_eq!(help["title"], "New Shell");
+    let text = help["text"].as_str().unwrap();
+    assert!(text.contains("\nFrom: Kajo itself\n"), "{text}");
+    assert!(text.contains("\nShortcut: none\n"), "{text}");
+    assert!(
+        text.contains("You removed its shortcut; Use Default brings back"),
+        "{text}"
+    );
+    let reply = respond(
+        json!({"operation": "commands", "commands": {"action": "describe", "available": available,
+            "loaded": {"manifests": [], "bindings": loaded}, "id": "builtin.missing"}})
+        .to_string()
+        .as_bytes(),
+        dispatch,
+    );
+    assert_eq!(reply["error"], "That command is not available.", "{reply}");
 }
 
 #[test]

@@ -56,8 +56,16 @@ shell when you press **Esc** or click outside it. On macOS the title bar's
 **Commands ⌘K** opens it too, and a one-line hint under the terminal lists
 the first shortcuts until you choose **Got it**.
 
+To learn what a command does before you run or bind it, highlight it in
+the palette and choose **Describe** (on Linux, **Alt+D**). It shows where
+the command comes from (Kajo itself, or which plugin and which program it
+runs), what it takes, such as the active worktree or the terminal
+selection, its shortcut and default, and what a rebinding moved: a default
+another command now holds, or one this command took. **Set Shortcut…**
+there goes straight on to recording.
+
 To change a binding, highlight a command in the palette and use **Set
-Shortcut**. Use **Clear Shortcut** to remove a binding or **Use Default**
+Shortcut** (on Linux, **Alt+S**). Use **Clear Shortcut** to remove a binding or **Use Default**
 to restore the built-in key. On macOS, record **⌘** with a letter or
 digit, optionally with **⇧**, **⌥** or **⌃**. On Linux, record
 **Ctrl+Shift** with a letter, optionally with **Alt**, **Super**, **Hyper**

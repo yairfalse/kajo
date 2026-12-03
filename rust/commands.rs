@@ -525,6 +525,26 @@ pub enum Choice {
     Default,
 }
 
+/// What the palette shows about one command: what it is, where it comes
+/// from, what it takes, and its shortcuts. Both desktops show `text` as is.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct Help {
+    pub id: String,
+    pub title: String,
+    pub text: String,
+}
+
+/// A plugin command's palette row and where it comes from.
+#[derive(Clone)]
+struct PluginRow {
+    entry: Entry,
+    plugin_id: String,
+    plugin_label: String,
+    executable: String,
+    context: crate::plugin::Context,
+    confirm: bool,
+}
+
 /// The outcome of asking for a binding, before it is saved.
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct Assignment {
@@ -540,7 +560,7 @@ pub struct Assignment {
 pub struct Registry {
     platform: Platform,
     builtins: Vec<&'static Builtin>,
-    plugins: Vec<Entry>,
+    plugins: Vec<PluginRow>,
     bindings: Bindings,
     custom: HashMap<Chord, String>,
 }
@@ -561,21 +581,28 @@ impl Registry {
                     .commands
                     .iter()
                     .filter(|command| !command.hidden)
-                    .map(move |command| Entry {
-                        id: format!("{}.{}", provider.id, command.id),
-                        title: command.label.clone(),
-                        detail: format!(
-                            "{} · {}{}",
-                            provider.label,
-                            command.context.description(),
-                            if command.confirm {
-                                " · Asks before running"
-                            } else {
-                                ""
-                            }
-                        ),
-                        shortcut: None,
-                        bindable: true,
+                    .map(move |command| PluginRow {
+                        entry: Entry {
+                            id: format!("{}.{}", provider.id, command.id),
+                            title: command.label.clone(),
+                            detail: format!(
+                                "{} · {}{}",
+                                provider.label,
+                                command.context.description(),
+                                if command.confirm {
+                                    " · Asks before running"
+                                } else {
+                                    ""
+                                }
+                            ),
+                            shortcut: None,
+                            bindable: true,
+                        },
+                        plugin_id: provider.id.clone(),
+                        plugin_label: provider.label.clone(),
+                        executable: provider.executable.display().to_string(),
+                        context: command.context,
+                        confirm: command.confirm,
                     })
             })
             .collect();
@@ -628,8 +655,8 @@ impl Registry {
             .or_else(|| {
                 self.plugins
                     .iter()
-                    .find(|entry| entry.id == id)
-                    .map(|entry| entry.title.clone())
+                    .find(|row| row.entry.id == id)
+                    .map(|row| row.entry.title.clone())
             })
     }
 
@@ -699,7 +726,7 @@ impl Registry {
                 bindable: true,
             });
         builtins
-            .chain(self.plugins.iter().cloned())
+            .chain(self.plugins.iter().map(|row| row.entry.clone()))
             .map(|mut entry| {
                 entry.shortcut = self
                     .shortcuts(&entry.id)
@@ -769,6 +796,84 @@ impl Registry {
             }
         }
         Ok(Assignment { bindings, replaces })
+    }
+
+    /// What one command is, where it comes from, what it takes, and its
+    /// shortcuts, including what a rebinding moved to or from it.
+    pub fn describe(&self, id: &str) -> Result<Help> {
+        let builtin = self.builtins.iter().find(|builtin| builtin.id == id);
+        let plugin = self.plugins.iter().find(|row| row.entry.id == id);
+        let (title, detail) = match (builtin, plugin) {
+            (Some(builtin), _) => (builtin.title.to_owned(), builtin.detail.to_owned()),
+            (None, Some(row)) => (row.entry.title.clone(), row.entry.detail.clone()),
+            (None, None) => return Err(Error::new("That command is not available.")),
+        };
+        let labels = |chords: &[Chord]| match chords {
+            [] => "none".to_owned(),
+            chords => chords
+                .iter()
+                .map(|chord| chord.label(self.platform))
+                .collect::<Vec<_>>()
+                .join(", "),
+        };
+        let mut lines = vec![detail, String::new()];
+        match plugin {
+            None => lines.push("From: Kajo itself".into()),
+            Some(row) => {
+                lines.push(format!(
+                    "From: the {} plugin ({}), which runs {}",
+                    row.plugin_label, row.plugin_id, row.executable
+                ));
+                lines.push(format!("Takes: {}", row.context.description()));
+                if row.confirm {
+                    lines.push("Asks before each run".into());
+                }
+            }
+        }
+        let defaults = builtin
+            .map(|builtin| builtin.defaults(self.platform))
+            .unwrap_or_default();
+        lines.push(format!("Shortcut: {}", labels(&self.shortcuts(id))));
+        lines.push(format!("Default: {}", labels(&defaults)));
+        // What a binding did to this command's defaults.
+        match self.override_for(id) {
+            Some(None) if !defaults.is_empty() => lines.push(format!(
+                "You removed its shortcut; Use Default brings back {}.",
+                labels(&defaults)
+            )),
+            Some(Some(_)) if !defaults.is_empty() => lines.push(format!(
+                "You set its shortcut; Use Default brings back {}.",
+                labels(&defaults)
+            )),
+            _ => {}
+        }
+        for chord in &defaults {
+            if let Some(other) = self.custom_command_for(chord).filter(|other| *other != id) {
+                let owner = self.title_of(other).unwrap_or_else(|| other.to_owned());
+                let chord = chord.label(self.platform);
+                lines.push(format!("Its default {chord} now runs {owner}."));
+            }
+        }
+        // And what this command's own binding took from a built-in's default.
+        if let Some(Some(chord)) = self.override_for(id) {
+            let losers = self
+                .builtins
+                .iter()
+                .filter(|other| other.id != id && other.defaults(self.platform).contains(&chord));
+            for other in losers {
+                lines.push(format!(
+                    "{} was the default of {}, which no longer has it.",
+                    chord.label(self.platform),
+                    other.title
+                ));
+            }
+        }
+        lines.push(format!("ID: {id}"));
+        Ok(Help {
+            id: id.to_owned(),
+            title,
+            text: lines.join("\n"),
+        })
     }
 
     /// What to tell the user before recording a chord.
@@ -842,6 +947,93 @@ mod tests {
                 .map(|(id, chord)| (id.to_string(), chord.to_string()))
                 .collect(),
         )
+    }
+
+    #[test]
+    fn describing_a_built_in_says_it_is_kajos_own_and_shows_its_shortcut() {
+        let help = registry(Platform::Mac, &[])
+            .describe("builtin.inspect-commit")
+            .unwrap();
+        assert_eq!(help.title, "Inspect Commit");
+        assert_eq!(
+            help.text,
+            "Resolve selected Git hash in this tab\n\n\
+             From: Kajo itself\n\
+             Shortcut: ⇧⌘I\n\
+             Default: ⇧⌘I\n\
+             ID: builtin.inspect-commit"
+        );
+    }
+
+    #[test]
+    fn describing_a_plugin_command_names_its_plugin_program_and_input() {
+        let help = registry(Platform::Linux, &[])
+            .describe("example.review.show")
+            .unwrap();
+        assert_eq!(help.title, "Show Review");
+        assert_eq!(
+            help.text,
+            "Example · Active worktree · Asks before running\n\n\
+             From: the Example plugin (example.review), which runs /bin/cat\n\
+             Takes: Active worktree\n\
+             Asks before each run\n\
+             Shortcut: none\n\
+             Default: none\n\
+             ID: example.review.show"
+        );
+    }
+
+    #[test]
+    fn describing_a_command_says_which_shortcut_a_rebinding_moved() {
+        // The plugin command took Inspect Commit's default.
+        let registry = registry(Platform::Mac, &[("example.review.show", "primary+shift+i")]);
+        let taker = registry.describe("example.review.show").unwrap().text;
+        assert!(taker.contains("\nShortcut: ⇧⌘I\n"), "{taker}");
+        assert!(
+            taker.contains("\n⇧⌘I was the default of Inspect Commit, which no longer has it.\n"),
+            "{taker}"
+        );
+        let loser = registry.describe("builtin.inspect-commit").unwrap().text;
+        assert!(loser.contains("\nShortcut: none\n"), "{loser}");
+        assert!(loser.contains("\nDefault: ⇧⌘I\n"), "{loser}");
+        assert!(
+            loser.contains("\nIts default ⇧⌘I now runs Show Review.\n"),
+            "{loser}"
+        );
+    }
+
+    #[test]
+    fn describing_a_cleared_command_says_how_to_restore_its_default() {
+        let registry = registry(Platform::Mac, &[("builtin.inspect-commit", "")]);
+        let text = registry.describe("builtin.inspect-commit").unwrap().text;
+        assert!(text.contains("\nShortcut: none\n"), "{text}");
+        assert!(
+            text.contains("\nYou removed its shortcut; Use Default brings back ⇧⌘I.\n"),
+            "{text}"
+        );
+        // A rebound built-in says so too.
+        let registry = registry_with(&[("builtin.inspect-commit", "primary+shift+j")]);
+        let text = registry.describe("builtin.inspect-commit").unwrap().text;
+        assert!(text.contains("\nShortcut: ⇧⌘J\n"), "{text}");
+        assert!(
+            text.contains("\nYou set its shortcut; Use Default brings back ⇧⌘I.\n"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn describing_an_unknown_or_hidden_command_is_refused() {
+        let registry = registry(Platform::Mac, &[]);
+        for id in ["builtin.missing", "example.review.open"] {
+            assert_eq!(
+                registry.describe(id).unwrap_err().to_string(),
+                "That command is not available."
+            );
+        }
+    }
+
+    fn registry_with(bindings: &[(&str, &str)]) -> Registry {
+        registry(Platform::Mac, bindings)
     }
 
     #[test]

@@ -248,6 +248,9 @@ struct KajoView: View {
                         }, setShortcut: { command in
                             model.palette.pending = { model.setShortcut(command) }
                             model.paletteVisible = false
+                        }, describe: { command in
+                            model.palette.pending = { model.describe(command) }
+                            model.paletteVisible = false
                         }, setup: model.pluginSetupCommands, close: { model.paletteVisible = false },
                            state: model.palette)
                             .padding(.top, 52)

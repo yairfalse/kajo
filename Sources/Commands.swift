@@ -139,6 +139,27 @@ extension Workshop {
         registry.keys[id]?.first?.label
     }
 
+    /// Show what `command` is, where it comes from, what it takes and its
+    /// shortcuts, as the core words it, with Set Shortcut one button away.
+    func describe(_ command: KajoCommand) {
+        guard let id = command.identity, command.bindable else { return }
+        let help: CommandRegistry.Help
+        do {
+            help = try CommandRegistry.describe(available: builtinIDs, manifests: pluginManifests,
+                                                bindings: shortcutBindings, id: id)
+        } catch {
+            status = error.localizedDescription
+            terminals.focus()
+            return
+        }
+        let alert = NSAlert()
+        alert.messageText = help.title
+        alert.informativeText = help.text
+        alert.addButton(withTitle: "Close")
+        alert.addButton(withTitle: "Set Shortcut…")
+        if alert.runModal() == .alertSecondButtonReturn { setShortcut(command) } else { terminals.focus() }
+    }
+
     /// Record a chord for `command`, let the core refuse or explain it, and
     /// save what the core decides.
     func setShortcut(_ command: KajoCommand) {

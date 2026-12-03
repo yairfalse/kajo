@@ -46,6 +46,7 @@ struct CommandPalette: View {
     let commands: [KajoCommand]
     let choose: (KajoCommand) -> Void
     let setShortcut: (KajoCommand) -> Void
+    let describe: (KajoCommand) -> Void
     let setup: [KajoCommand]
     let close: () -> Void
     @ObservedObject var state: PaletteState
@@ -126,6 +127,9 @@ struct CommandPalette: View {
                     .truncationMode(.middle)
             }.frame(maxWidth: .infinity, alignment: .leading)
             if selected && command.bindable {
+                Button("Describe") { describe(command) }
+                    .buttonStyle(.plain).font(.system(size: 11)).foregroundStyle(detail)
+                    .accessibilityLabel("Describe \(command.title)")
                 Button(command.shortcut == nil ? "Set Shortcut" : "Change") { setShortcut(command) }
                     .buttonStyle(.plain).font(.system(size: 11)).foregroundStyle(detail)
                     .accessibilityLabel("Set shortcut for \(command.title)")

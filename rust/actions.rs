@@ -197,7 +197,7 @@ pub(crate) fn wire_plugins(
                 .collect()
         }
     };
-    let set_shortcut: Rc<dyn Fn(palette::Entry)> = Rc::new({
+    let set_shortcut: palette::RowHandler = Rc::new({
         let (app, window, deck, status) = (
             app.downgrade(),
             window.downgrade(),
@@ -210,13 +210,29 @@ pub(crate) fn wire_plugins(
             installed.clone(),
             host.hints.clone(),
         );
-        move |command: palette::Entry| {
+        move |command: palette::Entry, action: palette::RowAction| {
             let (Some(app), Some(parent)) = (app.upgrade(), window.upgrade()) else {
                 return;
             };
             let (registry, deck, status) = (registry.clone(), deck.clone(), status.clone());
             let (entries, installed, hints) = (entries.clone(), installed.clone(), hints.clone());
             glib::spawn_future_local(async move {
+                // Describe first; its Set Shortcut button goes on to record.
+                if action == palette::RowAction::Describe {
+                    let help = registry.borrow().describe(&command.id);
+                    let help = match help {
+                        Ok(help) => help,
+                        Err(error) => {
+                            status.set_text(&safe(&error.to_string()));
+                            deck.focus();
+                            return;
+                        }
+                    };
+                    if !palette::show_help(&parent, &help).await {
+                        deck.focus();
+                        return;
+                    }
+                }
                 if let Some(choice) = palette::record(&parent, &command.title).await {
                     let choice = match choice {
                         Some(chord) if chord.is_empty() => Choice::Clear,
