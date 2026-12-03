@@ -39,6 +39,24 @@ pub fn layout_from<'a>(
     columns: usize,
     first: Option<&'a str>,
 ) -> Vec<Graph> {
+    lay_out(commits, columns, first, true)
+}
+
+/// `layout` for a few tips that share their parents, such as branches in
+/// progress and their base: a lane keeps its own column down to its parent
+/// and meets the others there, instead of joining the first lane that waits
+/// for the same commit. Joined early, independent branches would share one
+/// line and read as a chain.
+pub fn layout_meeting_at_parents(commits: &[Commit<'_>], columns: usize) -> Vec<Graph> {
+    lay_out(commits, columns, None, false)
+}
+
+fn lay_out<'a>(
+    commits: &[Commit<'a>],
+    columns: usize,
+    first: Option<&'a str>,
+    join_early: bool,
+) -> Vec<Graph> {
     let mut lanes: Vec<Option<Open<'a>>> = Vec::new();
     let mut tones = (0..GRAPH_TONES).cycle();
     if let Some(first) = first.filter(|first| commits.iter().any(|commit| commit.id == *first)) {
@@ -82,7 +100,7 @@ pub fn layout_from<'a>(
             let waiting = lanes
                 .iter()
                 .position(|lane| lane.is_some_and(|lane| lane.waits_for == parent))
-                .filter(|&to| index > 0 || to < column);
+                .filter(|&to| join_early && (index > 0 || to < column));
             let (to, to_tone) = match waiting {
                 Some(to) => {
                     // Joining a reserved lane starts it: the line runs on.
@@ -376,6 +394,61 @@ mod tests {
         assert_eq!(
             layout_from(&commits, 16, Some("gone")),
             layout(&commits, 16)
+        );
+    }
+
+    #[test]
+    fn lanes_that_meet_at_their_parent_keep_their_own_column_until_it() {
+        // Three tips on one base: joined early, they would share one line
+        // and read as a chain; here each keeps a column down to the base.
+        let owned: Vec<(String, Vec<String>)> = [
+            ("a", vec!["r"]),
+            ("b", vec!["r"]),
+            ("c", vec!["r"]),
+            ("r", vec![]),
+        ]
+        .iter()
+        .map(|(id, parents)| {
+            (
+                id.to_string(),
+                parents.iter().map(|p| p.to_string()).collect(),
+            )
+        })
+        .collect();
+        let commits: Vec<Commit<'_>> = owned
+            .iter()
+            .map(|(id, parents)| Commit { id, parents })
+            .collect();
+        let cells = layout_meeting_at_parents(&commits, 16);
+        assert_eq!(cells[0].down, [at(0, 0)]);
+        assert_eq!(cells[1].node, Some(at(1, 1)));
+        assert_eq!(cells[1].down, [at(1, 1)]);
+        assert_eq!(cells[1].pass, [at(0, 0)]);
+        assert_eq!(cells[2].node, Some(at(2, 2)));
+        assert_eq!(cells[2].pass, [at(0, 0), at(1, 1)]);
+        assert_eq!(cells[3].up, [at(0, 0), at(1, 1), at(2, 2)]);
+        assert_eq!(cells[3].node, Some(at(0, 0)));
+        // A stacked tip still joins its own parent.
+        let owned: Vec<(String, Vec<String>)> =
+            [("top", vec!["mid"]), ("mid", vec!["r"]), ("r", vec![])]
+                .iter()
+                .map(|(id, parents)| {
+                    (
+                        id.to_string(),
+                        parents.iter().map(|p| p.to_string()).collect(),
+                    )
+                })
+                .collect();
+        let commits: Vec<Commit<'_>> = owned
+            .iter()
+            .map(|(id, parents)| Commit { id, parents })
+            .collect();
+        let cells = layout_meeting_at_parents(&commits, 16);
+        assert!(
+            cells
+                .iter()
+                .all(|cell| cell.node.map(|node| node.col) == Some(0)),
+            "{cells:?}"
         );
     }
 

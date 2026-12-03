@@ -504,7 +504,9 @@ impl Pane {
                 .build();
             title.set_tooltip_text(Some(&plain(&row.label)));
             // Rows drawn beside graph lanes read as names, not as code.
-            title.add_css_class(if graph_columns > 0 {
+            // A row beside a graph, or with marks, reads as a name; other
+            // labels are paths and code, in monospace.
+            title.add_css_class(if graph_columns > 0 || !row.marks.is_empty() {
                 "heading"
             } else {
                 "monospace"
@@ -512,16 +514,24 @@ impl Pane {
             if row.marks.is_empty() {
                 item.append(&title);
             } else {
-                // Marks first, in their tones' colours, then the label.
+                // Beside a graph the marks lead, as git prints a commit's
+                // names before its subject; elsewhere they trail, so every
+                // label starts at the same left edge.
                 let heading = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+                let leading = row.graph.is_some();
+                if !leading {
+                    heading.append(&title);
+                }
                 for mark in &row.marks {
                     let word = gtk::Label::new(Some(&plain(&mark.text)));
                     word.add_css_class("kajo-mark");
                     word.add_css_class(tone_class(mark.tone));
                     heading.append(&word);
                 }
-                title.set_hexpand(true);
-                heading.append(&title);
+                if leading {
+                    title.set_hexpand(true);
+                    heading.append(&title);
+                }
                 item.append(&heading);
             }
             if !row.detail.is_empty() {
@@ -542,7 +552,12 @@ impl Pane {
             } else {
                 let line = gtk::Box::new(gtk::Orientation::Horizontal, 12);
                 if cells > 0 {
-                    line.append(&graph_cell(row.graph.clone(), cells));
+                    let room = page
+                        .content
+                        .rows
+                        .iter()
+                        .any(|row| row.graph.as_ref().is_some_and(|graph| graph.more > 0));
+                    line.append(&graph_cell(row.graph.clone(), cells, room));
                     item.set_valign(gtk::Align::Start);
                     item.set_hexpand(true);
                     line.append(&item);
@@ -689,10 +704,14 @@ fn tone_class(tone: kajo::plugin::Tone) -> &'static str {
 /// the lines that come down into the node and leave it for the parents,
 /// and the node, each in its lane's colour (`chrome::lanes`). A graph too
 /// wide to draw says how many lanes it left out.
-fn graph_cell(graph: Option<kajo::plugin::Graph>, columns: usize) -> gtk::DrawingArea {
+fn graph_cell(
+    graph: Option<kajo::plugin::Graph>,
+    columns: usize,
+    room_for_more: bool,
+) -> gtk::DrawingArea {
     const WIDTH: f64 = 10.0;
     let area = gtk::DrawingArea::builder()
-        .content_width((columns * 10 + 34) as i32)
+        .content_width((columns * 10 + if room_for_more { 34 } else { 12 }) as i32)
         .content_height(44)
         .build();
     area.set_draw_func(move |area, ctx, _, height| {

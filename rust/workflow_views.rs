@@ -88,21 +88,17 @@ fn sykli_person(land: &Value) -> Option<Mark> {
     }
 }
 
-/// The marks and actions of one branch of `sykli status --json`: its name
-/// (the accent where it is checked out), proof, review and approval, and
+/// The marks and actions of one branch of `sykli status --json`: `checked
+/// out` where it is, its proof, review and approval, and
 /// its commit's proof and kept review findings.
 pub(crate) fn sykli_branch(item: &mut Row, branch: &Value) {
     let name = text(&branch["branch"]);
-    let tone = if branch["current"] == true {
-        Tone::Accent
-    } else {
-        Tone::Plain
-    };
-    item.marks = vec![
-        mark(&name, tone),
-        sykli_proof(&branch["proof"]),
-        sykli_review(&branch["review"]),
-    ];
+    item.marks = Vec::new();
+    if branch["current"] == true {
+        item.marks.push(mark("checked out", Tone::Accent));
+    }
+    item.marks.push(sykli_proof(&branch["proof"]));
+    item.marks.push(sykli_review(&branch["review"]));
     item.marks.extend(sykli_person(&branch["land"]));
     if let Some(commit) = branch["commit"].as_str().filter(|id| object_id(id)) {
         item.actions.push(Action {
@@ -446,6 +442,8 @@ pub(crate) fn knowledge(ohjaa: &Path, worktree: &Path) -> View {
                 || "what waits for you is unknown".to_string(),
                 |waiting| if waiting_in_part {
                     format!("at least {waiting} waiting for you; more could not be read")
+                } else if waiting == 0 {
+                    "nothing waiting for you".to_string()
                 } else {
                     format!("{waiting} waiting for you")
                 }
@@ -459,6 +457,19 @@ pub(crate) fn knowledge(ohjaa: &Path, worktree: &Path) -> View {
 }
 
 // --- Vessa -----------------------------------------------------------------
+
+/// A UTC time as people read it: `2026-12-03 01:00 UTC`. Anything else,
+/// another offset included, is shown as it is.
+fn when(value: &Value) -> String {
+    let time = text(value);
+    let utc = time.ends_with('Z') || time.ends_with("+00:00");
+    match (time.get(..10), time.get(11..16)) {
+        (Some(date), Some(clock)) if utc && time.as_bytes().get(10) == Some(&b'T') => {
+            format!("{date} {clock} UTC")
+        }
+        _ => time,
+    }
+}
 
 /// A snapshot's age in words: seconds, minutes, hours and minutes, or days
 /// and hours.
@@ -590,7 +601,7 @@ pub(crate) fn digest(vessa: &Path, home: &Path) -> View {
             &format!(
                 "{} · updated {} · {}",
                 text(&pull["author"]),
-                text(&pull["updated_at"]),
+                when(&pull["updated_at"]),
                 text(&pull["url"])
             ),
         );
@@ -644,8 +655,8 @@ pub(crate) fn digest(vessa: &Path, home: &Path) -> View {
             &format!("{agent} · {folder}"),
             &format!(
                 "started {} · last {} · {}",
-                text(&session["started_at"]),
-                text(&session["last_at"]),
+                when(&session["started_at"]),
+                when(&session["last_at"]),
                 tokens(session)
             ),
         );

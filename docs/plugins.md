@@ -102,7 +102,12 @@ A row can carry two more things any plugin can use:
   `plain`, `quiet` (secondary or unknown), `good` (done, proven), `warn`
   (needs a look), `bad` (failed, blocks) or `accent` (where you are, or a
   name to find). Kajo draws each in its role colour from the theme, always
-  as the words themselves, so colour never carries the meaning alone.
+  as the words themselves, so colour never carries the meaning alone. A row
+  with marks, like one beside a graph, reads as a name: its label is drawn
+  in the interface font, where other labels are monospace, as paths and
+  code are. Beside a graph the marks come before the label, as git prints a
+  commit's names before its subject; elsewhere they follow it, so labels
+  line up.
 - `graph`: a laid-out graph cell: the row's `node`, the lines that come down
   into it (`up`), the lines it sends down (`down`), the lines that pass by in
   their column (`pass`), each a `{"col", "tone"}`, and `more`, how many lanes

@@ -636,7 +636,10 @@ fn commit_marks(
         } else if let Some(branch) = name.strip_prefix("refs/heads/") {
             marks.push(mark(branch, Tone::Plain));
         } else if let Some(remote) = name.strip_prefix("refs/remotes/") {
-            marks.push(mark(remote, Tone::Quiet));
+            // A remote's HEAD only names its default branch, already marked.
+            if !remote.ends_with("/HEAD") {
+                marks.push(mark(remote, Tone::Quiet));
+            }
         } else if let Some(tag) = name.strip_prefix("tag: refs/tags/") {
             marks.push(mark(&format!("tag {tag}"), Tone::Quiet));
         }

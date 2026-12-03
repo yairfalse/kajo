@@ -1,3 +1,29 @@
+# A visual pass over the plugin views (macOS)
+
+`kajo --views-probe` (`make probe-views`) opens Git Graph, Toimija: Work,
+Sykli: Proof Status, Ohjaa: Knowledge and Vessa: Digest on a disposable demo
+repository (a merge, a tag, an unmerged branch, an agent's worktree), checks
+each opens with rows, and renders the window to `.build/views/<view>.png`.
+It draws only its own window with `cacheDisplay`, so it needs no
+screen-recording permission; the terminal itself, drawn with Metal, renders
+blank there.
+
+Looking at the images on 2026-12-03 led to these changes:
+
+- Work: independent branches joined one line early and read as a chain;
+  its tips now keep their own column down to the base
+  (`graph::layout_meeting_at_parents`). Zero counts read as words.
+- Proof Status named each branch three times (a mark, the label, the
+  detail) and put four per-branch warnings on top as rows; the branch is now
+  named once, a warning about one branch is in that branch's detail, and the
+  view is compact instead of a tall empty text box.
+- Rows with marks use the interface font, and their marks follow the label
+  except beside a graph, where they lead as git's names do. PR titles no
+  longer wrap in monospace.
+- Git Graph: the graph cell keeps room for `+N` only when lanes were left
+  out, and a remote's `HEAD` alias is not a mark.
+- Digest times read `2026-12-03 01:00 UTC`.
+
 # Git Graph on a laid-out graph (PR #37)
 
 Measured on 2026-12-03, macOS 27.2 on an M4 Pro, with `kajo plugin run
