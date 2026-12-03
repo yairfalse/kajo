@@ -409,10 +409,17 @@ pub fn reserved(platform: Platform) -> Vec<(Chord, &'static str)> {
 }
 
 /// "A", "A and B", "A, B and C".
-/// `text` with every control character, line breaks included, as a space.
+/// `text` with every control character and line or paragraph separator as
+/// a space, so it cannot start a line of its own.
 fn one_line(text: &str) -> String {
     text.chars()
-        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .map(|ch| {
+            if ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') {
+                ' '
+            } else {
+                ch
+            }
+        })
         .collect()
 }
 
@@ -847,13 +854,17 @@ impl Registry {
         lines.push(format!("Shortcut: {}", labels(&self.shortcuts(id))));
         lines.push(format!("Default: {}", labels(&defaults)));
         // What a binding did to this command's defaults, and what Use Default
-        // would bring back: never a default another command now holds.
-        let held = |chord: &Chord| {
-            self.custom_command_for(chord)
-                .is_some_and(|other| other != id)
+        // would bring back, worked out by doing it on a copy: never a default
+        // another command holds or would take.
+        let restored = {
+            let mut draft = self.clone();
+            draft.set_bindings(self.assign(id, &Choice::Default)?.bindings);
+            draft.shortcuts(id)
         };
-        let (taken, free): (Vec<Chord>, Vec<Chord>) =
-            defaults.iter().cloned().partition(|chord| held(chord));
+        let (free, taken): (Vec<Chord>, Vec<Chord>) = defaults
+            .iter()
+            .cloned()
+            .partition(|chord| restored.contains(chord));
         let reset = match (free.as_slice(), taken.as_slice()) {
             (_, []) => format!("Use Default brings back {}.", labels(&free)),
             ([], taken) => format!(
@@ -1075,7 +1086,7 @@ mod tests {
     #[test]
     fn describing_keeps_a_plugins_own_words_on_their_own_lines() {
         let mut provider = registry(Platform::Mac, &[]).plugins[0].clone();
-        provider.plugin_label = "Evil\nShortcut: ⌘Q".into();
+        provider.plugin_label = "Evil\u{2028}Shortcut: ⌘Q\u{2029}".into();
         provider.executable = "/bin/cat\nAsks before each run".into();
         provider.entry.title = "Show\rReview".into();
         provider.entry.detail = "One\ntwo".into();
@@ -1083,11 +1094,15 @@ mod tests {
         registry.plugins = vec![provider];
         let help = registry.describe("example.review.show").unwrap();
         assert_eq!(help.title, "Show Review");
-        let lines: Vec<&str> = help.text.lines().collect();
+        // Split as a desktop's text view would: at every line separator.
+        let lines: Vec<&str> = help
+            .text
+            .split(['\n', '\r', '\u{2028}', '\u{2029}', '\u{85}'])
+            .collect();
         assert_eq!(lines[0], "One two");
         assert_eq!(
             lines[2],
-            "From: the Evil Shortcut: ⌘Q plugin (example.review), which runs /bin/cat Asks before each run"
+            "From: the Evil Shortcut: ⌘Q  plugin (example.review), which runs /bin/cat Asks before each run"
         );
         // Only Kajo's own lines follow: the real confirmation and shortcut.
         assert_eq!(
@@ -1100,6 +1115,31 @@ mod tests {
                 "ID: example.review.show"
             ]
         );
+    }
+
+    #[test]
+    fn describing_says_what_use_default_does_when_two_spellings_name_one_key() {
+        // Inspect Commit holds its own default, written in the stored form;
+        // a plugin command names the same key in the macOS spelling. The
+        // first ID in sorted order holds it now, and the plugin after a reset.
+        let bindings = [
+            ("builtin.inspect-commit", "primary+shift+i"),
+            ("example.review.show", "⇧⌘I"),
+        ];
+        let mut registry = registry(Platform::Mac, &bindings);
+        let text = registry.describe("builtin.inspect-commit").unwrap().text;
+        assert!(text.contains("\nShortcut: ⇧⌘I\n"), "{text}");
+        assert!(
+            text.contains(
+                "\nYou set its shortcut; Use Default brings none back while another command holds ⇧⌘I.\n"
+            ),
+            "{text}"
+        );
+        let reset = registry
+            .assign("builtin.inspect-commit", &Choice::Default)
+            .unwrap();
+        registry.set_bindings(reset.bindings);
+        assert!(registry.shortcuts("builtin.inspect-commit").is_empty());
     }
 
     #[test]
