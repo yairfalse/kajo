@@ -1,0 +1,40 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "2f5cf7670f3a11645a5582edc0cceb65bab53056",
+  "head": "72926c27280ae904906f68f5a4b71dc32308412d",
+  "base": "0f60d20b0085602c3037b650e0069e2c8c407027",
+  "level": "look",
+  "findings": [
+    {
+      "level": "look",
+      "text": "`rust/git_workbench.rs:752` If HEAD is outside the visible history and its log record exceeds 64 KiB, the fallback discards the entire view, including the commits already read."
+    },
+    {
+      "level": "look",
+      "text": "`rust/git_workbench.rs:905` When widening stops short and HEAD is appended separately, the summary still says the window widened to reach HEAD."
+    },
+    {
+      "level": "look",
+      "text": "`rust/plugin.rs:1150` A wide graph can fit within the Git history byte cap but exceed the host’s 1 MiB reply limit after its cells are serialized, so choosing Show Older Commits can return an error instead of more history."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [
+    "claude"
+  ],
+  "independent": "yes",
+  "at": 1796264271,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v3",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0,
+  "reviewer_program": {
+    "path": "/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js",
+    "sha256": "0e0c66f50074965a40cbd12f625b0a35963baf41bbd8c201a93e32fddbe2e073",
+    "interpreter": {
+      "path": "/opt/homebrew/Cellar/node/26.14.0/bin/node",
+      "sha256": "3d20eb74a0cc2d807e8b97a8b214010321592abe0c0f237b900e076fd5eefc2c"
+    }
+  },
+  "follows": "0d11ee09339eb32cbecc9b6e19b8b9397362a844"
+}
