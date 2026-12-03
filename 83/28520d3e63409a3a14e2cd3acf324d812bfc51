@@ -1,0 +1,33 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "8328520d3e63409a3a14e2cd3acf324d812bfc51",
+  "head": "e5fd9297df7411c9084c145a06fcf471f71e735f",
+  "base": "1c73a90fd19c1ce97b58a4b1068f77f6c6b2722c",
+  "level": "look",
+  "findings": [
+    {
+      "level": "look",
+      "text": "rust/workflow.rs:1004 Proof Status still appends branch warnings to a single-line detail, so readers may need to hover to learn why proof is unknown, as the updated guide now explains."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [
+    "codex",
+    "claude"
+  ],
+  "independent": "no",
+  "at": 1796301581,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v3",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0,
+  "reviewer_program": {
+    "path": "/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js",
+    "sha256": "0e0c66f50074965a40cbd12f625b0a35963baf41bbd8c201a93e32fddbe2e073",
+    "interpreter": {
+      "path": "/opt/homebrew/Cellar/node/26.14.0/bin/node",
+      "sha256": "3d20eb74a0cc2d807e8b97a8b214010321592abe0c0f237b900e076fd5eefc2c"
+    }
+  },
+  "follows": "6c42f1ea5405c04b9a721bb4da5c517c57b4de93"
+}
