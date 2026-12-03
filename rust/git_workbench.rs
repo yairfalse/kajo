@@ -652,21 +652,90 @@ fn commit_marks(
     marks
 }
 
-/// Keep the first rows whose JSON fits in `room` bytes; return how many
-/// were left out.
-fn fit_rows(rows: &mut Vec<Row>, room: usize) -> usize {
-    let mut used = 0;
-    let mut keep = rows.len();
-    for (index, row) in rows.iter().enumerate() {
-        used += serde_json::to_vec(row).map_or(room, |bytes| bytes.len()) + 1;
-        if used > room {
-            keep = index;
+/// The rows of `records`, laid out with `head` in column 0: each commit's
+/// subject, its ID and parents (and whether one is outside these records),
+/// its marks and its graph cell.
+fn commit_rows(records: &[Record], head: Option<&str>, elsewhere: &[Elsewhere]) -> Vec<Row> {
+    let commits: Vec<crate::graph::Commit<'_>> = records
+        .iter()
+        .map(|record| crate::graph::Commit {
+            id: &record.id,
+            parents: &record.parents,
+        })
+        .collect();
+    let cells = crate::graph::layout_from(&commits, GRAPH_DRAWN, head);
+    let visible: std::collections::HashSet<_> =
+        records.iter().map(|record| record.id.as_str()).collect();
+    records
+        .iter()
+        .zip(cells)
+        .map(|(record, cell)| {
+            let parents = record
+                .parents
+                .iter()
+                .take(16)
+                .map(|parent| &parent[..12])
+                .collect::<Vec<_>>()
+                .join(" ");
+            let outside = record
+                .parents
+                .iter()
+                .any(|parent| !visible.contains(parent.as_str()));
+            Row {
+                group: "Commits".into(),
+                label: if record.subject.is_empty() {
+                    "(No commit message)".into()
+                } else {
+                    record.subject.chars().take(240).collect()
+                },
+                detail: format!(
+                    "{} · {}{}",
+                    &record.id[..12],
+                    if record.parents.is_empty() {
+                        "root".into()
+                    } else {
+                        format!("parents: {parents}")
+                    },
+                    if outside {
+                        " · parent outside view"
+                    } else {
+                        ""
+                    }
+                ),
+                lanes: vec![],
+                marks: commit_marks(&record.id, head, &record.refs, elsewhere),
+                graph: Some(cell),
+                actions: vec![action("commit", "Open Commit", json!(record.id))],
+            }
+        })
+        .collect()
+}
+
+/// A row's bytes in a reply: its JSON and a separator.
+fn row_bytes(row: &Row) -> usize {
+    serde_json::to_vec(row).map_or(usize::MAX / 2, |bytes| bytes.len()) + 1
+}
+
+/// Which records to keep, in order, so their rows (`sizes`) fit in `room`:
+/// the first ones, and HEAD's (`head`) always, added last when the cut falls
+/// before it. Also says whether HEAD was moved there.
+fn fit_records(sizes: &[usize], head: Option<usize>, room: usize) -> (Vec<usize>, bool) {
+    let mut used = head.map_or(0, |index| sizes[index]);
+    let mut keep = Vec::new();
+    for (index, &size) in sizes.iter().enumerate() {
+        if Some(index) == head {
+            keep.push(index);
+            continue;
+        }
+        if used + size > room {
             break;
         }
+        used += size;
+        keep.push(index);
     }
-    let dropped = rows.len() - keep;
-    rows.truncate(keep);
-    dropped
+    let moved = head.is_some_and(|head| !keep.contains(&head));
+    keep.extend(head.filter(|_| moved));
+    (keep, moved)
 }
 
 /// One commit as Git Graph reads it.
@@ -838,72 +907,26 @@ fn history(root: &Path, input: &Value) -> Result<View> {
             }
         }
     }
-    let commits: Vec<crate::graph::Commit<'_>> = records
-        .iter()
-        .map(|record| crate::graph::Commit {
-            id: &record.id,
-            parents: &record.parents,
-        })
-        .collect();
-    let cells = crate::graph::layout_from(&commits, GRAPH_DRAWN, head_id.as_deref());
-    let visible: std::collections::HashSet<_> =
-        records.iter().map(|record| record.id.as_str()).collect();
-    let mut rows: Vec<Row> = records
-        .iter()
-        .zip(cells)
-        .map(|(record, cell)| {
-            let parents = record
-                .parents
-                .iter()
-                .take(16)
-                .map(|parent| &parent[..12])
-                .collect::<Vec<_>>()
-                .join(" ");
-            let outside = record
-                .parents
-                .iter()
-                .any(|parent| !visible.contains(parent.as_str()));
-            Row {
-                group: "Commits".into(),
-                label: if record.subject.is_empty() {
-                    "(No commit message)".into()
-                } else {
-                    record.subject.chars().take(240).collect()
-                },
-                detail: format!(
-                    "{} · {}{}",
-                    &record.id[..12],
-                    if record.parents.is_empty() {
-                        "root".into()
-                    } else {
-                        format!("parents: {parents}")
-                    },
-                    if outside {
-                        " · parent outside view"
-                    } else {
-                        ""
-                    }
-                ),
-                lanes: vec![],
-                marks: commit_marks(&record.id, head_id.as_deref(), &record.refs, &elsewhere),
-                graph: Some(cell),
-                actions: vec![action("commit", "Open Commit", json!(record.id))],
-            }
-        })
-        .collect();
-    // Wide graphs at 900 commits can pass one reply: keep the rows that fit,
-    // and HEAD's row when it was added last.
+    // Wide graphs at 900 commits can pass one reply. Keep the commits whose
+    // rows fit, and HEAD always (last, when the cut falls before it); then
+    // lay out only what is kept, so lanes and parent labels match the view.
     let text_room = 64 * 1024;
-    let held = if last { rows.pop() } else { None };
-    let held_size = held.as_ref().map_or(0, |row| {
-        serde_json::to_vec(row).map_or(0, |bytes| bytes.len()) + 1
-    });
-    let dropped = fit_rows(&mut rows, plugin::REPLY_LIMIT - text_room - held_size);
-    rows.extend(held);
-    let shown = rows.len();
-    let reached = head_id
+    let mut rows = commit_rows(&records, head_id.as_deref(), &elsewhere);
+    let sizes: Vec<usize> = rows.iter().map(row_bytes).collect();
+    let head_at = head_id
         .as_deref()
-        .is_none_or(|head| records.iter().any(|record| record.id == head));
+        .and_then(|head| records.iter().position(|record| record.id == head));
+    let (keep, moved) = fit_records(&sizes, head_at, plugin::REPLY_LIMIT - text_room);
+    let dropped = records.len() - keep.len();
+    if dropped > 0 {
+        let mut all: Vec<Option<Record>> = records.into_iter().map(Some).collect();
+        records = keep.iter().filter_map(|&index| all[index].take()).collect();
+        rows = commit_rows(&records, head_id.as_deref(), &elsewhere);
+        last |= moved;
+    }
+    let shown = rows.len();
+    // HEAD was among the commits Git gave, not added after them.
+    let reached = head_id.is_some() && !last;
     // Open with this worktree's HEAD selected, wherever newer tips put it.
     let focus = head_id.as_deref().and_then(|head| {
         rows.iter().position(|row| {
@@ -981,31 +1004,19 @@ fn oid(value: &str) -> bool {
 mod tests {
     use super::*;
 
-    fn row(label: &str) -> Row {
-        Row {
-            group: "Commits".into(),
-            label: label.into(),
-            detail: String::new(),
-            lanes: vec![],
-            graph: None,
-            marks: vec![],
-            actions: vec![],
-        }
-    }
-
     #[test]
-    fn rows_past_one_reply_are_cut_and_counted() {
-        let mut rows: Vec<Row> = (0..10)
-            .map(|index| row(&format!("{index:0>100}")))
-            .collect();
-        let each = serde_json::to_vec(&rows[0]).unwrap().len() + 1;
-        // Room for four rows and a little.
-        let cut = fit_rows(&mut rows, each * 4 + 10);
-        assert_eq!(rows.len(), 4);
-        assert_eq!(cut, 6);
-        // Rows that fit are left alone.
-        let mut few: Vec<Row> = (0..3).map(|index| row(&index.to_string())).collect();
-        assert_eq!(fit_rows(&mut few, plugin::REPLY_LIMIT), 0);
-        assert_eq!(few.len(), 3);
+    fn records_past_one_reply_are_cut_and_head_is_always_kept() {
+        let sizes = [10, 10, 10, 10, 10];
+        // No HEAD: the first rows that fit.
+        assert_eq!(fit_records(&sizes, None, 25), (vec![0, 1], false));
+        // HEAD inside what fits stays where it is.
+        assert_eq!(fit_records(&sizes, Some(1), 30), (vec![0, 1, 2], false));
+        // HEAD past the cut comes last, its room taken first.
+        assert_eq!(fit_records(&sizes, Some(4), 30), (vec![0, 1, 4], true));
+        // Everything fits: nothing moves.
+        assert_eq!(
+            fit_records(&sizes, Some(4), 100),
+            (vec![0, 1, 2, 3, 4], false)
+        );
     }
 }
