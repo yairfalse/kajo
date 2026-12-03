@@ -93,7 +93,8 @@ offers only those it finds and passes each tool's path in the request's
 `tools`. A tool's own word that its report is partial becomes the view's
 `partial`; what a tool could not give is shown as unknown, never as none.
 The selected-commit command takes the selection only as 4 to 64 hexadecimal
-digits: a branch name, another revision or an option never reaches Sykli.
+digits, so an option or a revision such as `HEAD~1` never reaches Sykli, and
+an answer about a commit the selection does not abbreviate is unknown.
 From the Kajo checkout:
 
 ```sh

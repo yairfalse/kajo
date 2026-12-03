@@ -897,6 +897,31 @@ fn the_workflow_plugin_never_shows_a_missing_verdict_or_unread_runs_as_complete(
         )),
         "{proof:?}"
     );
+    // A run sykli lists but could not read is counted too.
+    report["runs"][0]["state"] = json!("unreadable");
+    workflow.says("sykli", &report.to_string(), 0);
+    let (reply, _) = workflow.commit_proof("eb394b5");
+    assert_eq!(
+        reply["view"]["partial"],
+        "sykli could not read 3 runs of this commit's tree."
+    );
+    report["unreadable_runs"] = json!([]);
+    workflow.says("sykli", &report.to_string(), 0);
+    let (reply, _) = workflow.commit_proof("eb394b5");
+    assert_eq!(
+        reply["view"]["partial"],
+        "sykli could not read 1 run of this commit's tree."
+    );
+    // A missing receipt list alone is unknown, and the view partial.
+    for (key, name) in [("current", "current"), ("historical", "historical")] {
+        let mut report = commit_report();
+        report.as_object_mut().unwrap().remove(key);
+        workflow.says("sykli", &report.to_string(), 0);
+        let (reply, proof) = workflow.commit_proof("eb394b5");
+        let why = format!("sykli's report has no list of {name} receipts");
+        assert_eq!(reply["view"]["partial"], why.as_str());
+        assert_eq!(proof[0], row(PROOF, "Unknown", &why));
+    }
     // Missing fields are unknown, never none or zero.
     for key in ["verdict", "runs", "current", "unreadable_runs", "contract"] {
         report.as_object_mut().unwrap().remove(key);
@@ -905,7 +930,7 @@ fn the_workflow_plugin_never_shows_a_missing_verdict_or_unread_runs_as_complete(
     let (reply, proof) = workflow.commit_proof("eb394b5");
     assert_eq!(reply["view"]["partial"], "sykli's report has no verdict");
     assert_eq!(
-        proof[..5],
+        proof[..6],
         [
             row(PROOF, "Unknown", "sykli's report has no verdict"),
             row(PROOF, "Unknown", "sykli's report has no list of runs"),
@@ -913,6 +938,11 @@ fn the_workflow_plugin_never_shows_a_missing_verdict_or_unread_runs_as_complete(
                 PROOF,
                 "Unknown",
                 "sykli's report has no list of runs it could not read"
+            ),
+            row(
+                PROOF,
+                "Unknown",
+                "sykli's report has no list of current receipts"
             ),
             row(PROOF, "Commit", COMMIT),
             row(PROOF, "Verdict", "unknown · contract unknown"),

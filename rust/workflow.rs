@@ -496,8 +496,10 @@ fn proof(sykli: &Path, worktree: &Path) -> Part {
 }
 
 /// The selected text as a commit hash: 4 to 64 hexadecimal digits, in lower
-/// case. Nothing else reaches Sykli, so a selection is never read as a
-/// branch, another revision or an option.
+/// case. Nothing else reaches Sykli, so a selection is never read as an
+/// option or a revision expression. A branch or tag whose whole name is
+/// hexadecimal can still pass: `commit_proof` then refuses an answer about a
+/// commit the selection does not abbreviate.
 fn selected_commit(input: &Value) -> Result<String> {
     let hash = input.as_str().unwrap_or_default().trim();
     if !(4..=64).contains(&hash.len()) || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
@@ -549,18 +551,29 @@ fn commit_proof(sykli: &Path, worktree: &Path, hash: &str) -> Part {
     if runs.is_none() {
         part.notice(GROUP, "Unknown", "sykli's report has no list of runs");
     }
-    match report["unreadable_runs"].as_array().map(Vec::len) {
-        None => part.notice(
+    // Runs sykli could not read: those it lists apart, and those it lists
+    // among the runs as unreadable.
+    let listed = runs.into_iter().flatten();
+    let listed = listed.filter(|run| run["state"] == "unreadable").count();
+    let apart = report["unreadable_runs"].as_array().map(Vec::len);
+    if apart.is_none() {
+        part.notice(
             GROUP,
             "Unknown",
             "sykli's report has no list of runs it could not read",
-        ),
-        Some(0) => {}
-        Some(count) => {
-            let plural = if count == 1 { "" } else { "s" };
-            part.partial = Some(format!(
-                "sykli could not read {count} run{plural} of this commit's tree."
-            ));
+        );
+    }
+    let unread = listed + apart.unwrap_or(0);
+    if unread > 0 {
+        let plural = if unread == 1 { "" } else { "s" };
+        part.partial = Some(format!(
+            "sykli could not read {unread} run{plural} of this commit's tree."
+        ));
+    }
+    for kind in ["current", "historical"] {
+        if !report[kind].is_array() {
+            let detail = format!("sykli's report has no list of {kind} receipts");
+            part.notice(GROUP, "Unknown", &detail);
         }
     }
     let mut list = |label: &str, detail: &str| part.list.push(row(GROUP, label, detail));
