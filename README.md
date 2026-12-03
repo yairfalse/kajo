@@ -10,28 +10,29 @@ tools produce — a JSON result, a commit, a Git history — opens in a native
 view beside it, and focus stays where you were typing. Local only: no
 account, no daemon, no cloud. Agents are welcome, never required.
 
+[Install](#install) · [Try it](#try-it-in-one-minute) · [What it does](#what-it-does) ·
+[Instruments](#instruments--plugins) · [Agents](#agent-workflows) · [Philosophy](#philosophy) ·
+[Contributing](#contributing)
+
 ![Kajo on macOS: git log in the shell on the left, Kajo's native Git Graph of the same repository on the right, in the Kajo Ink theme.](assets/branding/screenshots/macos-ink-shell-and-git-graph.png)
 
 *A demo repository: `git log` in the shell, Kajo’s Git Graph of the same history beside it. Kajo Ink theme on macOS.*
 
-[Try it](#try-it-in-one-minute) · [What it does](#what-it-does) · [Install](#install) ·
-[Instruments](#instruments--plugins) · [Agents](#agent-workflows) · [Philosophy](#philosophy) ·
-[Contributing](#contributing)
-
 ## Try it in one minute
 
-From the checkout ([build requirements](#contributing)):
+1. [Install Kajo](#install) and open it from your app launcher, or run `kajo open`.
+2. Click **Commands** (**⌘K** on macOS, **Ctrl+Shift+K** on Linux). Try
+   **Split Terminal** for two shells, **Git Graph** for a repository, or
+   **Terminal Settings** to preview a new theme. Press **Esc** to get back
+   to your shell.
+3. Give the shell something to show beside it. Paste this into Kajo's shell:
 
-```sh
-make install    # the app, plus the kajo CLI in ~/.local/bin
-kajo open       # on Linux this runs Kajo from this terminal; the app menu works too
-```
+   ```sh
+   printf '%s\n' '{"instruments":["shell","inspector"],"ready":true}' | kajo view json
+   ```
 
-Then, in Kajo’s shell, pipe any JSON into a native view. Your shell keeps focus:
-
-```sh
-printf '%s\n' '{"checks":["build","test"],"passed":true}' | kajo view json
-```
+   A native JSON pane opens and your shell keeps the keyboard. No repository,
+   agent or account is needed for this example.
 
 | | macOS | Linux |
 | --- | --- | --- |
