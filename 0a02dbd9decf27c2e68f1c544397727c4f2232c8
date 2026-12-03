@@ -1,0 +1,39 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "0a02dbd9decf27c2e68f1c544397727c4f2232c8",
+  "head": "45403404a0775a8c4bde655b743b07406e9781c7",
+  "base": "8468eecc431987bc1ed68d10a8ac54c79ab2333f",
+  "level": "blocking",
+  "findings": [
+    {
+      "level": "blocking",
+      "text": "rust/commands.rs:825 — An executable path can contain newlines, so displaying it verbatim lets a plugin insert fake shortcut or confirmation details into the Describe dialog."
+    },
+    {
+      "level": "look",
+      "text": "rust/commands.rs:860 — Describe says “You removed its shortcut” even when Kajo cleared the binding automatically because the user assigned that key to another command."
+    },
+    {
+      "level": "look",
+      "text": "docs/shortcuts.md:69 — The guide still promises that Use Default restores the built-in key when another command can retain it."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [
+    "claude"
+  ],
+  "independent": "yes",
+  "at": 1796258102,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v2",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0,
+  "reviewer_program": {
+    "path": "/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js",
+    "sha256": "0e0c66f50074965a40cbd12f625b0a35963baf41bbd8c201a93e32fddbe2e073",
+    "interpreter": {
+      "path": "/opt/homebrew/Cellar/node/26.14.0/bin/node",
+      "sha256": "3d20eb74a0cc2d807e8b97a8b214010321592abe0c0f237b900e076fd5eefc2c"
+    }
+  }
+}
