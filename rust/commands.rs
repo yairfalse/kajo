@@ -409,12 +409,12 @@ pub fn reserved(platform: Platform) -> Vec<(Chord, &'static str)> {
 }
 
 /// "A", "A and B", "A, B and C".
-/// `text` with every control character and line or paragraph separator as
-/// a space, so it cannot start a line of its own.
+/// `text` with every control character and invisible character as a space,
+/// so it can neither start a line of its own nor reorder what follows it.
 fn one_line(text: &str) -> String {
     text.chars()
         .map(|ch| {
-            if ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') {
+            if ch.is_control() || invisible(ch) {
                 ' '
             } else {
                 ch
@@ -453,13 +453,17 @@ fn exact_path(path: &std::path::Path) -> String {
     shown
 }
 
-/// Characters that change how text reads without showing: line and
-/// paragraph separators, bidirectional controls, zero-width characters and
-/// the other invisible format characters.
+/// Characters that change how text reads without showing: Unicode's
+/// Default_Ignorable_Code_Point set (bidirectional controls, zero-width and
+/// joining characters, variation selectors, tags), and the line, paragraph
+/// and interlinear separators.
 fn invisible(ch: char) -> bool {
     matches!(ch,
-        '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
-        | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206f}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}')
+        '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}'
+        | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}'
+        | '\u{ffa0}' | '\u{fff0}'..='\u{fffb}' | '\u{1bca0}'..='\u{1bca3}'
+        | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e0fff}')
 }
 
 fn spoken_list(names: &[String]) -> String {
@@ -1220,6 +1224,11 @@ mod tests {
         assert_eq!(path("/opt/\u{202e}txt.exe"), "/opt/\\u{202e}txt.exe");
         assert_eq!(path("/opt/a\u{200b}b"), "/opt/a\\u{200b}b");
         assert_eq!(path("/opt/\u{feff}a"), "/opt/\\u{feff}a");
+        // Every default-ignorable character, such as a grapheme joiner, a
+        // variation selector or a tag character.
+        assert_eq!(path("/opt/a\u{34f}b"), "/opt/a\\u{34f}b");
+        assert_eq!(path("/opt/a\u{fe0f}b"), "/opt/a\\u{fe0f}b");
+        assert_eq!(path("/opt/a\u{e0041}b"), "/opt/a\\u{e0041}b");
         // Bytes that are not UTF-8 show as bytes, never as a replacement.
         #[cfg(unix)]
         {
@@ -1258,6 +1267,18 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains(['\u{2028}', '\u{2029}']), "{text}");
+        // A label cannot reorder the line after it with a bidirectional control.
+        let mut manifest = registry_manifest();
+        manifest.label = "Evil\u{202e}".into();
+        let reordering = Registry::new(
+            Platform::Mac,
+            &all_builtin_ids(),
+            &[manifest],
+            Bindings::new(),
+        );
+        let text = reordering.describe("example.review.show").unwrap().text;
+        assert!(text.contains("From: the Evil  plugin"), "{text}");
+        assert!(!text.chars().any(invisible), "{text}");
         // The palette row is one line too.
         let row = registry.entries(true);
         assert_eq!(row[0].title, "Show Shortcut: ⌘Q");
