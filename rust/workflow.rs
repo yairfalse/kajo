@@ -74,6 +74,39 @@ pub fn invoke(request: Invocation) -> Result<View> {
     if request.version != plugin::VERSION {
         return Err(Error::new("Unsupported Workflow plugin protocol."));
     }
+    // The fuller views (`workflow_views`).
+    match request.command.as_str() {
+        "review-findings" => {
+            let git = tool_path(&request, "git")?;
+            let worktree = request
+                .worktree
+                .clone()
+                .ok_or_else(|| Error::new("Run this from a tab in a Git worktree."))?;
+            return crate::workflow_views::review_findings(
+                &git,
+                Path::new(&worktree),
+                &request.input,
+            );
+        }
+        "knowledge" => {
+            let ohjaa = tool_path(&request, "ohjaa")?;
+            let worktree = request
+                .worktree
+                .clone()
+                .ok_or_else(|| Error::new("Run this from a tab in a Git worktree."))?;
+            return Ok(crate::workflow_views::knowledge(
+                &ohjaa,
+                Path::new(&worktree),
+            ));
+        }
+        "digest" => {
+            let vessa = tool_path(&request, "vessa")?;
+            // Like usage, the digest is per user, not per checkout.
+            let home = env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from);
+            return Ok(crate::workflow_views::digest(&vessa, &home));
+        }
+        _ => {}
+    }
     if request.command == WORK {
         let toimija = tool_path(&request, "toimija")?;
         let git = tool_path(&request, "git")?;
@@ -161,7 +194,7 @@ pub fn invoke(request: Invocation) -> Result<View> {
 }
 
 /// The absolute path Kajo passed for `tool`.
-fn tool_path(request: &Invocation, tool: &str) -> Result<PathBuf> {
+pub(crate) fn tool_path(request: &Invocation, tool: &str) -> Result<PathBuf> {
     request
         .tools
         .get(tool)
@@ -186,7 +219,7 @@ fn text_of(executable: &Path, args: &[&str], directory: &Path, limit: usize) -> 
 }
 
 /// A mark within Kajo's limits.
-fn mark(text: &str, tone: Tone) -> Mark {
+pub(crate) fn mark(text: &str, tone: Tone) -> Mark {
     let mut text = clip(text, plugin::MARK_BYTES);
     if text.trim().is_empty() {
         text = "unknown".into();
@@ -700,16 +733,16 @@ fn fit(part: Part, heading: usize) -> (Vec<Row>, usize) {
 }
 
 /// What a tool gave: its exit code, its JSON and what it wrote on stderr.
-struct Report {
-    code: Option<i32>,
-    json: Value,
-    stderr: String,
+pub(crate) struct Report {
+    pub(crate) code: Option<i32>,
+    pub(crate) json: Value,
+    pub(crate) stderr: String,
     /// The tool wrote more on stderr than `stderr` holds.
-    stderr_cut: bool,
+    pub(crate) stderr_cut: bool,
 }
 
 /// Run a tool in `directory` and read its JSON, at most `REPORT_LIMIT` bytes.
-fn tool_json(
+pub(crate) fn tool_json(
     tool: &str,
     executable: &Path,
     args: &[&str],
@@ -750,12 +783,12 @@ fn tool_json(
     })
 }
 
-fn exit(code: Option<i32>) -> String {
+pub(crate) fn exit(code: Option<i32>) -> String {
     code.map_or_else(|| "signal".into(), |code| code.to_string())
 }
 
 /// Stderr as ": <text>", trimmed and at most 1 KiB, or nothing when empty.
-fn said(stderr: &str) -> String {
+pub(crate) fn said(stderr: &str) -> String {
     let text = stderr.trim();
     if text.is_empty() {
         return String::new();
@@ -912,7 +945,9 @@ fn proof(sykli: &Path, worktree: &Path) -> Part {
             text(&branch["ahead"]),
             text(&branch["behind"])
         );
-        part.list.push(row(GROUP, &label, &detail));
+        let mut item = row(GROUP, &label, &detail);
+        crate::workflow_views::sykli_branch(&mut item, branch);
+        part.list.push(item);
     }
     part
 }
@@ -1121,7 +1156,7 @@ fn words(value: &Value) -> String {
 }
 
 /// A field as text. Anything missing or null is "unknown".
-fn text(value: &Value) -> String {
+pub(crate) fn text(value: &Value) -> String {
     match value {
         Value::String(text) => text.clone(),
         Value::Number(number) => number.to_string(),
@@ -1131,7 +1166,7 @@ fn text(value: &Value) -> String {
 }
 
 /// One row within Kajo's limits.
-fn row(group: &str, label: &str, detail: &str) -> Row {
+pub(crate) fn row(group: &str, label: &str, detail: &str) -> Row {
     Row {
         group: clip(group, plugin::GROUP_BYTES),
         label: marked(label, plugin::ROW_LABEL_BYTES, "[cut at 4 KiB]"),
@@ -1155,7 +1190,7 @@ fn marked(text: &str, bytes: usize, note: &str) -> String {
 
 /// At most `bytes` of `text`, whole characters, with control characters as
 /// spaces.
-fn clip(text: &str, bytes: usize) -> String {
+pub(crate) fn clip(text: &str, bytes: usize) -> String {
     let mut clipped = String::new();
     for ch in text
         .chars()

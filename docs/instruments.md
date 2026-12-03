@@ -90,7 +90,10 @@ who works there, proof, review and what waits for a person (`toimija graph
 proof of each branch (`sykli status --json`) and of the commit selected in
 the terminal (`sykli status --commit HASH --json`), and text for the accepted
 knowledge (`ohjaa brief --knowledge-only`) and the recorded token usage
-(`vessa stats --period day`). Each command `requires` its tool, so Kajo
+(`vessa stats --period day`); and rows, with marks, for the accepted
+knowledge by kind and what waits for a decision (`ohjaa list`, `ohjaa review
+--list`), Vessa's last digest snapshot (`vessa digest --json --no-collect`),
+and a branch's kept review findings (the `sykli-review.v1` note on its tree). Each command `requires` its tool, so Kajo
 offers only those it finds and passes each tool's path in the request's
 `tools`. A tool's own word that its report is partial becomes the view's
 `partial`; what a tool could not give is shown as unknown, never as none.

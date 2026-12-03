@@ -15,6 +15,7 @@ pub mod theme;
 pub mod transport;
 pub mod workbench;
 pub mod workflow;
+mod workflow_views;
 
 pub use core::*;
 pub use paths::*;

@@ -210,9 +210,13 @@ a graph of their tips, each with who is working there, its proof, its
 review, and **needs you** where a person's approval is asked; it opens on
 the branch you are on. **Toimija: Sessions** (who works in this repository), **Sykli: Proof
 Status** (each branch's proof and review), **Sykli: Proof for Selected
-Commit** (what Sykli keeps for the hash selected in the terminal),
-**Ohjaa: Briefing** (accepted
-knowledge) and **Vessa: Token Usage** (recorded usage by UTC day). It looks
+Commit** (what Sykli keeps for the hash selected in the terminal), with
+**Review Findings** for any branch's kept review, by severity, **Ohjaa:
+Knowledge** (accepted knowledge by kind, and what waits for your decision),
+**Ohjaa: Briefing**, **Vessa: Digest** (who is live, the open pull requests,
+each session's measured tokens, from Vessa's last snapshot, whose age it
+says; Kajo never refreshes it) and **Vessa: Token Usage** (recorded usage by
+UTC day). It looks
 on Kajo’s `PATH`, then in `~/.local/bin`, `~/.cargo/bin`, `/opt/homebrew/bin`
 and `/usr/local/bin`. When a tool says its report is partial, so does the
 view. A tool that is not installed adds no command: you can use the shell
