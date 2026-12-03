@@ -1,0 +1,31 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "52ffe74e34ef5d203404b6df79421ff0a2fef182",
+  "head": "36883f71537773dba6138f7b1003262ed62b2991",
+  "base": "8468eecc431987bc1ed68d10a8ac54c79ab2333f",
+  "level": "blocking",
+  "findings": [
+    {
+      "level": "blocking",
+      "text": "rust/commands.rs:840 — Describe promises that Use Default restores the original shortcut, but resetting a command only removes its own override, so any default chord claimed by another command stays with that command."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [
+    "claude"
+  ],
+  "independent": "yes",
+  "at": 1796258027,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v2",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0,
+  "reviewer_program": {
+    "path": "/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js",
+    "sha256": "0e0c66f50074965a40cbd12f625b0a35963baf41bbd8c201a93e32fddbe2e073",
+    "interpreter": {
+      "path": "/opt/homebrew/Cellar/node/26.14.0/bin/node",
+      "sha256": "3d20eb74a0cc2d807e8b97a8b214010321592abe0c0f237b900e076fd5eefc2c"
+    }
+  }
+}
