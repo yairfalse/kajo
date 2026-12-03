@@ -1,0 +1,36 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "fe3e80fc6f6dc5aed2b8b27e1744e3009ad019c5",
+  "head": "e950c0e73d7342bc0fbfc5b08617ffcb527b6e14",
+  "base": "973df819ef595cafc150e56e26257c56dde8be05",
+  "level": "blocking",
+  "findings": [
+    {
+      "level": "blocking",
+      "text": "rust/workflow.rs:315 — The base fix leaves the base in Toimija’s row order, so a divergent tip listed below it, such as `refactor/linux-command-registry` in this checkout, draws a dangling lane because the graph can only connect to a later row."
+    },
+    {
+      "level": "look",
+      "text": "rust/workflow.rs:435 — The summary counts branches in progress but still counts shared tips for “with someone working” and “waiting for you,” which makes those figures read as branch counts even when several branches share a tip."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [
+    "claude"
+  ],
+  "independent": "yes",
+  "at": 1796293299,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v3",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0,
+  "reviewer_program": {
+    "path": "/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js",
+    "sha256": "0e0c66f50074965a40cbd12f625b0a35963baf41bbd8c201a93e32fddbe2e073",
+    "interpreter": {
+      "path": "/opt/homebrew/Cellar/node/26.14.0/bin/node",
+      "sha256": "3d20eb74a0cc2d807e8b97a8b214010321592abe0c0f237b900e076fd5eefc2c"
+    }
+  },
+  "follows": "2c754136169435ba1e2dc122a15f056fdf63f5b6"
+}
