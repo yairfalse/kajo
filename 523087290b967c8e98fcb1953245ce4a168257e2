@@ -1,0 +1,39 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "523087290b967c8e98fcb1953245ce4a168257e2",
+  "head": "d1da25e224ec071e8e95f9b2869f6e4b7f37b953",
+  "base": "8468eecc431987bc1ed68d10a8ac54c79ab2333f",
+  "level": "blocking",
+  "findings": [
+    {
+      "level": "blocking",
+      "text": "[rust/commands.rs:619](/Users/yair/projects/_worktrees/kajo-command-help/rust/commands.rs:619) Describe replaces line separators in valid executable paths with spaces, so two different programs can appear to run from the same path."
+    },
+    {
+      "level": "look",
+      "text": "[rust/commands.rs:869](/Users/yair/projects/_worktrees/kajo-command-help/rust/commands.rs:869) When two saved bindings spell the same chord and Use Default hands it to the other command, Describe reports the lost chord without naming the command that will receive it."
+    },
+    {
+      "level": "look",
+      "text": "[rust/palette.rs:733](/Users/yair/projects/_worktrees/kajo-command-help/rust/palette.rs:733) The Linux palette test emits a click directly, leaving the documented Alt+D shortcut untested."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [
+    "claude"
+  ],
+  "independent": "yes",
+  "at": 1796258382,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v2",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0,
+  "reviewer_program": {
+    "path": "/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js",
+    "sha256": "0e0c66f50074965a40cbd12f625b0a35963baf41bbd8c201a93e32fddbe2e073",
+    "interpreter": {
+      "path": "/opt/homebrew/Cellar/node/26.14.0/bin/node",
+      "sha256": "3d20eb74a0cc2d807e8b97a8b214010321592abe0c0f237b900e076fd5eefc2c"
+    }
+  }
+}
