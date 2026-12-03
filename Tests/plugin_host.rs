@@ -1235,7 +1235,7 @@ fn the_work_view_shows_each_branch_in_progress_with_who_works_there_and_what_wai
     assert_eq!(
         view["text"],
         format!(
-            "Worktree: {}\n3 branches in progress against origin/main · someone working at 1 · 1 waiting for you",
+            "Worktree: {}\n3 branches in progress against origin/main · someone working at 1 tip · 1 tip waiting for you",
             workflow.worktree.display()
         )
     );
@@ -1340,7 +1340,7 @@ fn the_work_view_knows_the_base_by_its_commit_and_counts_branches() {
     );
     let text = reply["view"]["text"].as_str().unwrap();
     assert!(
-        text.ends_with("5 branches in progress against origin/main, at 3 tips · someone working at 1 · 1 waiting for you"),
+        text.ends_with("5 branches in progress against origin/main, at 3 tips · someone working at 1 tip · 1 tip waiting for you"),
         "{text}"
     );
 }
@@ -1370,6 +1370,54 @@ fn the_base_comes_last_wherever_toimija_lists_it() {
         2,
         "{}",
         rows[3]
+    );
+}
+
+#[test]
+fn the_work_view_says_when_its_walk_of_the_branches_was_cut() {
+    let workflow = Workflow::new();
+    let repo = work_repo(&workflow);
+    // A branch of 5001 commits from the base: more than the walk reads.
+    let mut stream = String::new();
+    for index in 1..=5001 {
+        let message = format!("long {index}");
+        stream.push_str(&format!(
+            "commit refs/heads/long\nmark :{index}\ncommitter Demo <demo@example.invalid> {} +0000\ndata {}\n{message}\n",
+            1_900_000_000 + index,
+            message.len()
+        ));
+        if index == 1 {
+            stream.push_str(&format!("from {}\n", repo.base));
+        }
+    }
+    let mut import = Command::new("/usr/bin/git")
+        .current_dir(&workflow.worktree)
+        .args(["fast-import", "--quiet"])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::io::Write::write_all(&mut import.stdin.take().unwrap(), stream.as_bytes()).unwrap();
+    assert!(import.wait().unwrap().success());
+    let long = workflow.git(&["rev-parse", "long"]);
+    let mut report = graph_report(&repo);
+    report["lines"].as_array_mut().unwrap().insert(
+        0,
+        json!({"graph": "* ", "tip": {"commit": long, "branches": ["long"],
+        "subject": "Long", "proof": {"state": "not_run"}, "review": "none", "sessions": []}}),
+    );
+    workflow.says("toimija", &report.to_string(), 0);
+    let reply = workflow.reply("work");
+    let partial = reply["view"]["partial"].as_str().unwrap_or_default();
+    assert!(partial.contains("first 5000 commits"), "{reply}");
+    // With Toimija's own warnings too, both are kept, Toimija's first.
+    report["warnings"] = json!(["approval unknown for: long"]);
+    workflow.says("toimija", &report.to_string(), 0);
+    let reply = workflow.reply("work");
+    let partial = reply["view"]["partial"].as_str().unwrap_or_default();
+    assert!(
+        partial.starts_with("toimija could not read everything: approval unknown for: long")
+            && partial.contains("first 5000 commits"),
+        "{partial}"
     );
 }
 

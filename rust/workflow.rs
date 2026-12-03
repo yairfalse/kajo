@@ -352,15 +352,17 @@ fn work(toimija: &Path, git: &Path, worktree: &Path) -> View {
     let not_base = base_commit.as_ref().map(|base| format!("^{base}"));
     walk.extend(not_base.as_deref());
     walk.push("--");
-    let first_parent: std::collections::HashMap<String, String> =
-        text_of(git, &walk, worktree, 2 * 1024 * 1024)
-            .unwrap_or_default()
-            .lines()
-            .filter_map(|line| {
-                let mut ids = line.split_ascii_whitespace();
-                Some((ids.next()?.to_string(), ids.next()?.to_string()))
-            })
-            .collect();
+    let walked = text_of(git, &walk, worktree, 2 * 1024 * 1024).unwrap_or_default();
+    // A walk that read as many commits as it may was likely cut short: a
+    // tip past it is drawn without its link, and the view says so.
+    let walk_cut = walked.lines().count() >= WORK_COMMITS.parse::<usize>().unwrap_or(usize::MAX);
+    let first_parent: std::collections::HashMap<String, String> = walked
+        .lines()
+        .filter_map(|line| {
+            let mut ids = line.split_ascii_whitespace();
+            Some((ids.next()?.to_string(), ids.next()?.to_string()))
+        })
+        .collect();
     let tip_ids: std::collections::HashSet<&str> = ids.iter().map(String::as_str).collect();
     // A tip joins the nearest tip on its first-parent line, or the base.
     let joins = |id: &str| -> Option<String> {
@@ -508,16 +510,22 @@ fn work(toimija: &Path, git: &Path, worktree: &Path) -> View {
         .flatten()
         .map(text)
         .collect();
-    let partial = if !warnings.is_empty() {
-        Some(clip(
-            &format!("toimija could not read everything: {}", warnings.join("; ")),
-            plugin::PARTIAL_BYTES,
-        ))
+    // Every reason the view may be incomplete, Toimija's own words first.
+    let mut notes = Vec::new();
+    if !warnings.is_empty() {
+        notes.push(format!(
+            "toimija could not read everything: {}",
+            warnings.join("; ")
+        ));
     } else if report.code == Some(4) {
-        Some("toimija could see only part of the clone (exit 4).".into())
-    } else {
-        None
-    };
+        notes.push("toimija could see only part of the clone (exit 4).".into());
+    }
+    if walk_cut {
+        notes.push(format!(
+            "Kajo read the first {WORK_COMMITS} commits of the branches in progress; a tip past them is drawn without its link."
+        ));
+    }
+    let partial = (!notes.is_empty()).then(|| clip(&notes.join(" "), plugin::PARTIAL_BYTES));
     let plural = |count: usize, one: &str, many: &str| {
         if count == 1 {
             format!("1 {one}")
@@ -538,8 +546,10 @@ fn work(toimija: &Path, git: &Path, worktree: &Path) -> View {
             format!(", at {}", plural(tips_in_progress, "tip", "tips"))
         };
         summary.push_str(&format!(
-            "{} in progress against {shown_base}{at} · someone working at {working} · {waiting} waiting for you",
-            plural(in_progress, "branch", "branches")
+            "{} in progress against {shown_base}{at} · someone working at {} · {} waiting for you",
+            plural(in_progress, "branch", "branches"),
+            plural(working, "tip", "tips"),
+            plural(waiting, "tip", "tips")
         ));
     }
     if base.is_none() {
