@@ -1,0 +1,40 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "bcf8683640772e3982974994efc1a2680b84b8c9",
+  "head": "0d11ee09339eb32cbecc9b6e19b8b9397362a844",
+  "base": "0f60d20b0085602c3037b650e0069e2c8c407027",
+  "level": "blocking",
+  "findings": [
+    {
+      "level": "blocking",
+      "text": "Tests/git_plugin.rs:300 The new byte-cap test passes a 200 KiB commit message as one argument, which exceeds the 128 KiB per-argument limit on Linux with 4 KiB pages and fails before Git Graph runs."
+    },
+    {
+      "level": "blocking",
+      "text": "rust/git_workbench.rs:765 The earlier missing-HEAD finding still holds when more than 900 commits precede the current worktree’s HEAD, because widening stops at that cap and the view opens without the HEAD row or its selection."
+    },
+    {
+      "level": "look",
+      "text": "rust/plugin_ui.rs:453 GTK leaves row separators enabled for laid-out graphs, interrupting the lane lines between adjacent commits."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [
+    "claude"
+  ],
+  "independent": "yes",
+  "at": 1796264076,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v3",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0,
+  "reviewer_program": {
+    "path": "/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js",
+    "sha256": "0e0c66f50074965a40cbd12f625b0a35963baf41bbd8c201a93e32fddbe2e073",
+    "interpreter": {
+      "path": "/opt/homebrew/Cellar/node/26.14.0/bin/node",
+      "sha256": "3d20eb74a0cc2d807e8b97a8b214010321592abe0c0f237b900e076fd5eefc2c"
+    }
+  },
+  "follows": "6ffe329e6ac441eed12a35f7cb5ac2f3a3f4bcee"
+}
