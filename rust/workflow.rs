@@ -113,9 +113,10 @@ pub fn invoke(request: Invocation) -> Result<View> {
         (Tool::Toimija, _) => sessions(&executable, worktree),
         (Tool::Sykli, Some(selected)) => {
             let commit = crate::core::resolve_commit(worktree, selected)?;
+            let tree = crate::core::commit_tree(worktree, &commit)?;
             title = "Sykli: Proof for Selected Commit";
             text.push_str(&format!("\nSelected: {}", selected.to_ascii_lowercase()));
-            commit_proof(&executable, worktree, &commit)
+            commit_proof(&executable, worktree, &commit, &tree)
         }
         (Tool::Sykli, None) => proof(&executable, worktree),
         _ => {
@@ -502,9 +503,10 @@ fn proof(sykli: &Path, worktree: &Path) -> Part {
     part
 }
 
-/// What Sykli keeps for `commit`, a full commit ID, in `worktree`: its
-/// verdict, what that verdict establishes, and each run of the commit's tree.
-fn commit_proof(sykli: &Path, worktree: &Path, commit: &str) -> Part {
+/// What Sykli keeps for `commit`, a full commit ID with the tree Git gives
+/// it, in `worktree`: its verdict, what that verdict establishes, and each
+/// run of the commit's tree.
+fn commit_proof(sykli: &Path, worktree: &Path, commit: &str, tree: &str) -> Part {
     const GROUP: &str = "Proof · sykli";
     let mut part = Part::default();
     let args = ["status", "--commit", commit, "--json"];
@@ -532,6 +534,14 @@ fn commit_proof(sykli: &Path, worktree: &Path, commit: &str) -> Part {
     let answered = text(&report["commit"]);
     if answered != commit {
         let detail = format!("sykli answered about commit {answered}, not {commit}");
+        part.notice(GROUP, "Unknown", &detail);
+        return part;
+    }
+    // And about the tree Git gives that commit: sykli follows replacement
+    // refs, which Kajo's Git does not, and would judge the replacement's tree.
+    let judged = text(&report["tree"]);
+    if judged != tree {
+        let detail = format!("sykli judged tree {judged}, but Git gives this commit tree {tree}");
         part.notice(GROUP, "Unknown", &detail);
         return part;
     }
@@ -581,7 +591,14 @@ fn commit_proof(sykli: &Path, worktree: &Path, commit: &str) -> Part {
             part.notice(GROUP, "Unknown", &detail);
         }
     }
-    let mut list = |label: &str, detail: &str| part.list.push(row(GROUP, label, detail));
+    // Rows too long for Kajo's limits are cut, and counted.
+    let mut cut = 0;
+    let mut list = |label: &str, detail: &str| {
+        if label.len() > plugin::ROW_LABEL_BYTES || detail.len() > plugin::DETAIL_BYTES {
+            cut += 1;
+        }
+        part.list.push(row(GROUP, label, detail));
+    };
     list("Commit", commit);
     let verdict = format!(
         "{} · contract {}",
@@ -675,6 +692,15 @@ fn commit_proof(sykli: &Path, worktree: &Path, commit: &str) -> Part {
             }
             list(&label, &detail);
         }
+    }
+    if cut > 0 {
+        let rows = if cut == 1 { "row" } else { "rows" };
+        let why = format!("Kajo cut {cut} {rows} that did not fit; each says where.");
+        // After sykli's own reason, when it gave one.
+        part.partial = Some(match part.partial.take() {
+            Some(reason) => format!("{reason} {why}"),
+            None => why,
+        });
     }
     part
 }

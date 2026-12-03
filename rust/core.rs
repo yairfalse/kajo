@@ -503,6 +503,16 @@ pub fn resolve_commit(directory: &Path, hash: &str) -> Result<String> {
     resolve_commit_by(directory, hash, Instant::now() + INSPECTION_TIMEOUT)
 }
 
+/// The tree of the commit `oid`, a full ID, as this repository's own objects
+/// give it: replacement refs are not followed.
+pub fn commit_tree(directory: &Path, oid: &str) -> Result<String> {
+    let tree = git(
+        directory,
+        &["rev-parse", "--verify", &format!("{oid}^{{tree}}")],
+    )?;
+    Ok(tree.text.trim_end_matches('\n').to_string())
+}
+
 fn resolve_commit_by(dir: &Path, hash: &str, deadline: Instant) -> Result<String> {
     let hash = hash.trim();
     if !(7..=64).contains(&hash.len()) || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
