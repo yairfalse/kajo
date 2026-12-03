@@ -450,8 +450,14 @@ impl Pane {
             .set_min_content_height(if has_rows { 72 } else { -1 });
         self.text_scroll.set_vexpand(!has_rows);
         self.list_scroll.set_visible(has_rows);
+        // Separators would cut a graph's lines between rows.
         self.rows.set_show_separators(
-            !has_rows || page.content.rows.iter().all(|row| row.lanes.is_empty()),
+            !has_rows
+                || page
+                    .content
+                    .rows
+                    .iter()
+                    .all(|row| row.lanes.is_empty() && row.graph.is_none()),
         );
         // A laid-out graph (`graph`) takes its widest column; ASCII lanes
         // their longest line. A view has one or the other.

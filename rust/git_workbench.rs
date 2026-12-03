@@ -734,6 +734,43 @@ fn read_history(
     Ok((records, limited, cut))
 }
 
+/// The one commit `id`, read as `read_history` reads each.
+fn read_commit(root: &Path, id: &str) -> Result<Record> {
+    let output = complete(git(
+        root,
+        &[
+            "log",
+            "--no-walk",
+            "--no-color",
+            "--no-show-signature",
+            "--no-notes",
+            "--decorate=full",
+            "--format=format:%H%x00%P%x00%D%x00%s",
+            id,
+            "--",
+        ],
+        64 * 1024,
+    )?)?;
+    let fields: Vec<_> = output.splitn(4, |byte| *byte == 0).collect();
+    let [found, parents, refs, subject]: [&[u8]; 4] = fields
+        .try_into()
+        .map_err(|_| Error::new("Incomplete Git history record."))?;
+    let parents: Vec<String> = String::from_utf8_lossy(parents)
+        .split_ascii_whitespace()
+        .map(str::to_string)
+        .collect();
+    if found != id.as_bytes() || parents.iter().any(|parent| !oid(parent)) {
+        return Err(Error::new("Invalid Git graph ID."));
+    }
+    let subject = String::from_utf8_lossy(subject);
+    Ok(Record {
+        id: id.to_string(),
+        parents,
+        refs: String::from_utf8_lossy(refs).chars().take(4000).collect(),
+        subject: subject.trim_end_matches('\n').to_string(),
+    })
+}
+
 fn history(root: &Path, input: &Value) -> Result<View> {
     let limit = history_limit(input)?;
     let head = git(root, &["rev-parse", "--verify", "--quiet", "HEAD"], 1024)?;
@@ -757,7 +794,7 @@ fn history(root: &Path, input: &Value) -> Result<View> {
     // this worktree's HEAD, wherever busier branches put it.
     let mut window = limit;
     let mut widened = false;
-    let (records, limited, cut) = loop {
+    let (mut records, limited, cut) = loop {
         let read = read_history(root, window, head_id.as_deref(), &elsewhere)?;
         let reached = head_id
             .as_deref()
@@ -768,6 +805,15 @@ fn history(root: &Path, input: &Value) -> Result<View> {
         window = (window * 2).min(HISTORY_MOST);
         widened = true;
     };
+    // Past every window: show HEAD itself last. Everything above it comes
+    // before it in topological order, so its children's lines still join it.
+    let mut last = false;
+    if let Some(head) = head_id.as_deref() {
+        if !records.iter().any(|record| record.id == head) {
+            records.push(read_commit(root, head)?);
+            last = true;
+        }
+    }
     let commits: Vec<crate::graph::Commit<'_>> = records
         .iter()
         .map(|record| crate::graph::Commit {
@@ -859,8 +905,8 @@ fn history(root: &Path, input: &Value) -> Result<View> {
     if widened && reached {
         note.push_str(" The window widened to reach this worktree's HEAD.");
     }
-    if !reached {
-        note.push_str(" This worktree's HEAD is older than the commits shown.");
+    if last {
+        note.push_str(" This worktree's HEAD comes after them and is shown last.");
     }
     Ok(View {
         title: "Git: History".into(),

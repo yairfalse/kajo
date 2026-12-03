@@ -292,12 +292,82 @@ fn history_reaches_this_worktrees_head_past_busier_branches() {
 }
 
 #[test]
+fn history_shows_this_worktrees_head_last_when_it_is_past_every_window() {
+    let repo = Repository::new();
+    repo.git(&["commit", "--allow-empty", "-qm", "root"]);
+    repo.git(&["commit", "--allow-empty", "-qm", "here"]);
+    let head = repo.git(&["rev-parse", "HEAD"]);
+    // 905 commits on a branch built on HEAD, so HEAD comes after them all.
+    let mut stream = String::new();
+    for index in 1..=905 {
+        let message = format!("busy {index}");
+        stream.push_str(&format!(
+            "commit refs/heads/busy\nmark :{index}\ncommitter Demo <demo@example.invalid> {} +0000\ndata {}\n{message}\n",
+            1_900_000_000 + index,
+            message.len()
+        ));
+        if index == 1 {
+            stream.push_str(&format!("from {}\n", head.trim()));
+        }
+    }
+    let mut import = Command::new("/usr/bin/git")
+        .current_dir(&repo.0)
+        .args(["fast-import", "--quiet"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    import
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(stream.as_bytes())
+        .unwrap();
+    assert!(import.wait().unwrap().success());
+
+    let history = repo.run("history", Value::Null);
+    let rows = history["rows"].as_array().unwrap();
+    let focus = history["focus"].as_u64().expect("HEAD is shown") as usize;
+    assert_eq!(rows[focus]["actions"][0]["input"], head.trim());
+    assert_eq!(focus, rows.len() - 1, "HEAD comes last");
+    assert_eq!(rows.len(), 901, "900 commits and HEAD: {}", rows.len());
+    // HEAD's child is not among the commits shown, so no line comes into
+    // HEAD: the busy branch's line passes it, down to its parent outside
+    // the view, and HEAD keeps column 0.
+    let cell = &rows[focus]["graph"];
+    assert_eq!(cell["node"]["col"], 0, "{cell}");
+    assert!(cell.get("up").is_none(), "{cell}");
+    assert!(!cell["pass"].as_array().unwrap().is_empty(), "{cell}");
+    assert!(
+        rows[focus]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("parent outside view"),
+        "{}",
+        rows[focus]
+    );
+    assert!(
+        history["text"].as_str().unwrap().contains("shown last"),
+        "{}",
+        history["text"]
+    );
+}
+
+#[test]
 fn history_cut_by_size_says_so_and_offers_no_older_commits() {
     let repo = Repository::new();
-    // Six commits whose subjects together pass the 768 KiB Kajo reads.
+    // Six commits whose subjects together pass the 768 KiB Kajo reads. The
+    // message goes through a file: Linux caps one argument at 128 KiB.
     let long = "x".repeat(200 * 1024);
+    let message = repo.0.join("message.txt");
     for index in 0..6 {
-        repo.git(&["commit", "--allow-empty", "-qm", &format!("{index} {long}")]);
+        fs::write(&message, format!("{index} {long}")).unwrap();
+        repo.git(&[
+            "commit",
+            "--allow-empty",
+            "-q",
+            "-F",
+            message.to_str().unwrap(),
+        ]);
     }
     let history = repo.run("history", Value::Null);
     let rows = history["rows"].as_array().unwrap();
