@@ -1,0 +1,35 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "54092e24074580547ec8fdc58125412bb13765d1",
+  "head": "be7baa82f97c1e4171b566736197864630912088",
+  "base": "8468eecc431987bc1ed68d10a8ac54c79ab2333f",
+  "level": "blocking",
+  "findings": [
+    {
+      "level": "blocking",
+      "text": "rust/commands.rs:432 — Describe leaves Unicode bidirectional controls and zero-width characters in executable paths, allowing a plugin to display a different-looking name or make two distinct paths look identical."
+    },
+    {
+      "level": "look",
+      "text": "rust/commands.rs:634 — On Linux, an executable discovered through a non-UTF-8 `PATH` entry can appear under a different name in Describe because `Path::display()` replaces invalid bytes before escaping them."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [
+    "claude"
+  ],
+  "independent": "yes",
+  "at": 1796258472,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v2",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0,
+  "reviewer_program": {
+    "path": "/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js",
+    "sha256": "0e0c66f50074965a40cbd12f625b0a35963baf41bbd8c201a93e32fddbe2e073",
+    "interpreter": {
+      "path": "/opt/homebrew/Cellar/node/26.14.0/bin/node",
+      "sha256": "3d20eb74a0cc2d807e8b97a8b214010321592abe0c0f237b900e076fd5eefc2c"
+    }
+  }
+}
