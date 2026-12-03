@@ -310,7 +310,7 @@ pub fn worktree_changes(directory: &Path) -> Result<ViewData> {
     })
 }
 
-fn new_id() -> Result<String> {
+pub(crate) fn new_id() -> Result<String> {
     let mut bytes = [0u8; 16];
     fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
@@ -333,6 +333,7 @@ pub enum Selection {
     Path,
     Json,
     Attention,
+    Saved,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -484,6 +485,12 @@ pub fn inspect(request: &Request) -> Result<ViewData> {
         Selection::Commit => inspect_commit(request),
         Selection::Path => inspect_path(request),
         Selection::Attention => Err(Error::new("Attention is separate from inspection.")),
+        Selection::Saved => {
+            if request.directory.is_some() || request.pane.is_some() {
+                return Err(Error::new("A saved result needs only its reference."));
+            }
+            crate::context::result(&crate::Locations::resolve()?.data, &request.value)
+        }
     }
 }
 

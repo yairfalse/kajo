@@ -92,3 +92,25 @@ workspace's retained data without touching its files or terminals.
 Kajo's socket accepts same-user clients and checks live pane hints to
 associate activity. Those hints do not prove a person's or program's
 identity. See [local IPC](protocol.md) for the trust boundaries.
+
+## Hand off a diagnostic
+
+From a Git worktree, save the line a tool pointed at and the message it gave:
+
+```sh
+ref=$(kajo result save 'src/lib.rs:42:5' 'Cannot find `check` in this scope')
+kajo result open "$ref"
+```
+
+Use a real path and message from your check. Pass a worktree as the last
+argument if running outside that checkout; the source path is relative to
+its root. Saving prints only the reference and works with the app closed.
+It adds a tool publication to that worktree's Return. It does not open a
+pane, ask for attention, or run the check again.
+
+Hand someone `kajo result open REFERENCE` on the same Kajo profile, or use
+`kajo result show REFERENCE` to read the inspector JSON from a script. Both
+use the saved diagnostic and marked source excerpt, even if the source has
+changed. Results that cannot be retained in 8 KiB are rejected before a
+reference is issued. A reference stops working if Return trims its evidence
+or you clear the workspace's history. Nothing is sent to another machine.

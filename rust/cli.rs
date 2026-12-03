@@ -98,6 +98,7 @@ fn publish(args: &[String]) -> Result<()> {
         [] => return open_desktop(),
         [open] if open == "open" => return open_desktop(),
         [plugin, action, rest @ ..] if plugin == "plugin" => return manage_plugin(action, rest),
+        [result, action, rest @ ..] if result == "result" => return manage_result(action, rest),
         [preferences, action, rest @ ..] if preferences == "preferences" => {
             return manage_preferences(action, rest)
         }
@@ -108,6 +109,7 @@ fn publish(args: &[String]) -> Result<()> {
         [help] if help == "help" || help == "--help" => {
             println!("{USAGE}");
             println!("From a Kajo terminal: kajo attention REASON");
+            println!("Save and share a diagnostic: kajo result save PATH:LINE[:COLUMN] MESSAGE [WORKTREE]\n       kajo result show REFERENCE\n       kajo result open REFERENCE");
             return Ok(());
         }
         [attention, reason] if attention == "attention" => {
@@ -157,6 +159,34 @@ fn publish(args: &[String]) -> Result<()> {
         .filter(|token| token.len() == 32 && token.bytes().all(|byte| byte.is_ascii_hexdigit()));
     transport::publish(&Locations::resolve()?.runtime, &request)?;
     println!("Opened {name} in Kajo.");
+    Ok(())
+}
+
+fn manage_result(action: &str, args: &[String]) -> Result<()> {
+    let locations = Locations::resolve()?;
+    match (action, args) {
+        ("save", [reference, message, directory @ ..]) if directory.len() <= 1 => {
+            let directory = match directory.first() {
+                Some(dir) if PathBuf::from(dir).is_absolute() => PathBuf::from(dir),
+                Some(dir) => env::current_dir()?.join(dir),
+                None => env::current_dir()?,
+            };
+            let worktree = kajo::resolve_worktree(&directory)?;
+            let view = kajo::workbench::diagnostic(std::path::Path::new(&worktree), reference, message)?;
+            let reference = kajo::context::save_result(&locations.data, &worktree, &view)?;
+            println!("{reference}");
+        }
+        ("show", [reference]) => {
+            let view = kajo::context::result(&locations.data, reference)?;
+            println!("{}", serde_json::to_string(&view)?);
+        }
+        ("open", [reference]) => {
+            let request = Request::new(Selection::Saved, reference.clone(), None);
+            transport::publish(&locations.runtime, &request)?;
+            println!("Opened saved result in Kajo.");
+        }
+        _ => return Err(Error::new("Usage: kajo result save PATH:LINE[:COLUMN] MESSAGE [WORKTREE]\n       kajo result show REFERENCE\n       kajo result open REFERENCE")),
+    }
     Ok(())
 }
 

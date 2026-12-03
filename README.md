@@ -149,6 +149,11 @@ leave the current view alone. To preview a file at a compiler location, select
 a reference such as `src/lib.rs:42:7` in a worktree pane and choose **Open
 File Reference**.
 
+To hand a check's diagnostic and source line to someone using the same
+Kajo profile, [save it as a result](docs/return.md#hand-off-a-diagnostic)
+and share the reference. Reopening it shows the saved excerpt, not the
+current version of the file.
+
 ### Register a command
 
 Turn a command you already use into a palette action:

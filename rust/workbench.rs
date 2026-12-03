@@ -536,6 +536,28 @@ pub fn preview_file(path: &Path, reference: Option<&str>) -> Result<ViewData> {
     }
 }
 
+/// Keep the exact diagnostic and source as the publisher saw them. The
+/// existing worktree preview confines the read and marks the selected line.
+pub fn diagnostic(worktree: &Path, reference: &str, message: &str) -> Result<ViewData> {
+    if message.trim().is_empty() || message.len() > 1024 || message.chars().any(char::is_control) {
+        return Err(Error::new(
+            "Enter a single-line diagnostic of at most 1024 bytes.",
+        ));
+    }
+    if reference_parts(reference)?.1.is_none() {
+        return Err(Error::new(
+            "Enter a worktree-relative path and line, such as src/lib.rs:42.",
+        ));
+    }
+    let mut view = preview_file(worktree, Some(reference))?;
+    view.text = format!(
+        "Published diagnostic: {}\nSaved source excerpt:\n\n{}",
+        message.trim(),
+        view.text
+    );
+    Ok(view)
+}
+
 pub(crate) fn preview_path(path: &Path, root: Option<&Path>) -> Result<ViewData> {
     preview(path, root, None)
 }
