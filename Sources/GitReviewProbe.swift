@@ -143,6 +143,22 @@ extension KajoApp {
         print("PASS Kajo.app: Git History and review retain their originating pane inside a live split.")
         print("PASS Kajo.app: Git History opened; Review Changes replaced it without changing tabs.")
         try await verifyReturn(origin: origin, linked: linked, directory: directory, window: window)
+        if let reference = ProcessInfo.processInfo.environment["KAJO_GIT_PROBE_RESULT"] {
+            try await openHistory()
+            let request = Request(kind: .saved, value: reference)
+            try await Task.detached { try LocalTransport.publish(request, directory: directory) }.value
+            guard model.pluginVisible, !model.resultVisible else {
+                throw KajoError("Opening a saved result displaced the Git graph.")
+            }
+            model.closePlugin()
+            guard model.resultVisible,
+                  model.inspector?.text.contains("Published diagnostic: Test diagnostic") == true,
+                  window.firstResponder === origin.terminal else {
+                throw KajoError("Closing Git Graph did not reveal the saved diagnostic and restore shell focus.")
+            }
+            model.hideResult()
+            print("PASS Kajo.app: a saved diagnostic waited for Git Graph and appeared without stealing shell focus.")
+        }
         try Plugins.add(id: "setup-echo", name: "Setup Echo", executable: "/bin/echo",
                         arguments: ["literal $HOME"], context: .none, confirm: false)
         model.showCommands(pluginsOnly: true)

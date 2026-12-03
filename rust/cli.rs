@@ -109,7 +109,7 @@ fn publish(args: &[String]) -> Result<()> {
         [help] if help == "help" || help == "--help" => {
             println!("{USAGE}");
             println!("From a Kajo terminal: kajo attention REASON");
-            println!("Save and share a diagnostic: kajo result save PATH:LINE[:COLUMN] MESSAGE [WORKTREE]\n       kajo result show REFERENCE\n       kajo result open REFERENCE");
+            println!("Save and share a diagnostic: kajo result save PATH:LINE[:COLUMN] MESSAGE [DIRECTORY]\n       kajo result show REFERENCE\n       kajo result open REFERENCE");
             return Ok(());
         }
         [attention, reason] if attention == "attention" => {
@@ -185,7 +185,7 @@ fn manage_result(action: &str, args: &[String]) -> Result<()> {
             transport::publish(&locations.runtime, &request)?;
             println!("Opened saved result in Kajo.");
         }
-        _ => return Err(Error::new("Usage: kajo result save PATH:LINE[:COLUMN] MESSAGE [WORKTREE]\n       kajo result show REFERENCE\n       kajo result open REFERENCE")),
+        _ => return Err(Error::new("Usage: kajo result save PATH:LINE[:COLUMN] MESSAGE [DIRECTORY]\n       kajo result show REFERENCE\n       kajo result open REFERENCE")),
     }
     Ok(())
 }
