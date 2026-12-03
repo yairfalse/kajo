@@ -555,7 +555,7 @@ fn commit_proof(sykli: &Path, worktree: &Path, hash: &str) -> Part {
     // among the runs as unreadable.
     let listed = runs.into_iter().flatten();
     let listed = listed.filter(|run| run["state"] == "unreadable").count();
-    let apart = report["unreadable_runs"].as_array().map(Vec::len);
+    let apart = report["unreadable_runs"].as_array();
     if apart.is_none() {
         part.notice(
             GROUP,
@@ -563,12 +563,25 @@ fn commit_proof(sykli: &Path, worktree: &Path, hash: &str) -> Part {
             "sykli's report has no list of runs it could not read",
         );
     }
-    let unread = listed + apart.unwrap_or(0);
-    if unread > 0 {
-        let plural = if unread == 1 { "" } else { "s" };
-        part.partial = Some(format!(
-            "sykli could not read {unread} run{plural} of this commit's tree."
+    // Those listed apart have no readable first record, so no known tree.
+    let apart = apart.map(Vec::as_slice).unwrap_or_default();
+    let runs_word = |count: usize| if count == 1 { "run" } else { "runs" };
+    let mut unread = Vec::new();
+    if listed > 0 {
+        let runs = runs_word(listed);
+        unread.push(format!(
+            "sykli could not read {listed} {runs} of this commit's tree."
         ));
+    }
+    if !apart.is_empty() {
+        let (count, runs) = (apart.len(), runs_word(apart.len()));
+        let they = if count == 1 { "it is" } else { "they are" };
+        unread.push(format!(
+            "sykli could not read {count} {runs}, so cannot tell whether {they} of this commit's tree."
+        ));
+    }
+    if !unread.is_empty() {
+        part.partial = Some(unread.join(" "));
     }
     for kind in ["current", "historical"] {
         if !report[kind].is_array() {
@@ -610,9 +623,28 @@ fn commit_proof(sykli: &Path, worktree: &Path, hash: &str) -> Part {
         let tasks = run["tasks"].as_array().map_or_else(
             || "tasks unknown".to_string(),
             |tasks| {
-                let task =
-                    |task: &Value| format!("{} {}", text(&task["name"]), text(&task["state"]));
-                tasks.iter().map(task).collect::<Vec<_>>().join(" · ")
+                // More than one attempt is shown: a pass after a lost or
+                // interrupted attempt is not a first-attempt pass.
+                let task = |task: &Value| {
+                    let attempts = task["attempts"].as_array().map(Vec::as_slice);
+                    let attempts = match attempts.unwrap_or_default() {
+                        [_, _, ..] => {
+                            let all: Vec<_> = task["attempts"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .map(text)
+                                .collect();
+                            format!(" (attempts: {})", all.join(", "))
+                        }
+                        _ => String::new(),
+                    };
+                    format!("{} {}{attempts}", text(&task["name"]), text(&task["state"]))
+                };
+                match tasks.as_slice() {
+                    [] => "no tasks listed".into(),
+                    tasks => tasks.iter().map(task).collect::<Vec<_>>().join(" · "),
+                }
             },
         );
         let dirty = if run["dirty"] == true {
@@ -621,6 +653,34 @@ fn commit_proof(sykli: &Path, worktree: &Path, hash: &str) -> Part {
             ""
         };
         list(&label, &format!("{dirty}{tasks}"));
+    }
+    // Sykli's own reason for each run it could not read.
+    for run in apart {
+        let label = format!(
+            "Run {} · unreadable, tree unknown",
+            clip(&text(&run["run"]), 12)
+        );
+        list(&label, &text(&run["error"]));
+    }
+    // Each receipt as sykli judged it, and why one is not current evidence.
+    for kind in ["current", "historical"] {
+        for receipt in report[kind].as_array().into_iter().flatten() {
+            let label = format!("Receipt {} · {kind}", clip(&text(&receipt["digest"]), 12));
+            let recorded = match receipt["recorded"].as_bool() {
+                Some(true) => "recorded by its run",
+                Some(false) => "not recorded by a run",
+                None => "recorded unknown",
+            };
+            let mut detail = format!(
+                "{} · {} · {recorded}",
+                text(&receipt["judgement"]),
+                text(&receipt["outcome"])
+            );
+            if !receipt["refusal"].is_null() {
+                detail.push_str(&format!(" · {}", words(&receipt["refusal"])));
+            }
+            list(&label, &detail);
+        }
     }
     part
 }

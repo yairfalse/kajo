@@ -669,12 +669,14 @@ fn commit_report() -> Value {
         "contract": {"hash": "6dbc", "path": "sykli.json"},
         "verdict": "passed", "conflict": null,
         "trust": "established: a valid receipt; not established: that the tasks ran",
-        "current": [{"digest": "37c0", "judgement": "verified", "outcome": "passed"}],
-        "historical": [],
+        "current": [{"digest": "37c046b1f2971ace0307", "judgement": "verified", "outcome": "passed",
+                     "recorded": true, "refusal": null, "stage": null}],
+        "historical": [{"digest": "0a0b0c0d0e0f0a0b0c0d", "judgement": "not-applicable", "outcome": "passed",
+                        "recorded": false, "refusal": "another contract", "stage": "contract"}],
         "runs": [{"run": "8b31b111d2ddd7d46f759aa7d3125409", "state": "completed", "outcome": "passed",
                   "dirty": false,
                   "tasks": [{"name": "fmt", "state": "cached", "attempts": []},
-                            {"name": "test", "state": "passed", "attempts": ["passed"]}]}],
+                            {"name": "test", "state": "passed", "attempts": ["lost", "passed"]}]}],
         "unreadable_runs": []
     })
 }
@@ -797,7 +799,7 @@ fn the_workflow_plugin_asks_sykli_about_the_exact_selected_commit() {
         [
             row(PROOF, "Commit", COMMIT),
             row(PROOF, "Verdict", "passed · contract sykli.json"),
-            row(PROOF, "Receipts", "1 current · 0 historical"),
+            row(PROOF, "Receipts", "1 current · 1 historical"),
             row(
                 PROOF,
                 "Sykli establishes",
@@ -806,7 +808,17 @@ fn the_workflow_plugin_asks_sykli_about_the_exact_selected_commit() {
             row(
                 PROOF,
                 "Run 8b31b111d2dd · completed · passed",
-                "fmt cached · test passed"
+                "fmt cached · test passed (attempts: lost, passed)"
+            ),
+            row(
+                PROOF,
+                "Receipt 37c046b1f297 · current",
+                "verified · passed · recorded by its run"
+            ),
+            row(
+                PROOF,
+                "Receipt 0a0b0c0d0e0f · historical",
+                "not-applicable · passed · not recorded by a run · another contract"
             ),
         ]
     );
@@ -881,14 +893,25 @@ fn the_workflow_plugin_keeps_a_commit_sykli_cannot_judge_unknown() {
 fn the_workflow_plugin_never_shows_a_missing_verdict_or_unread_runs_as_complete() {
     let workflow = Workflow::new();
     let mut report = commit_report();
-    report["unreadable_runs"] = json!(["9f00", "9f01"]);
+    report["unreadable_runs"] = json!([
+        {"run": "9f009f009f009f009f00", "error": "records/1: no such file"},
+        {"run": "9f019f019f019f019f01", "error": "records/1: not JSON"},
+    ]);
     report["conflict"] = json!("a recorded failure is newer than the pass");
     workflow.says("sykli", &report.to_string(), 0);
     let (reply, proof) = workflow.commit_proof("EB394B5");
-    assert_eq!(
-        reply["view"]["partial"],
-        "sykli could not read 2 runs of this commit's tree."
-    );
+    // Their tree is unknown: they may or may not be runs of this commit.
+    const NO_TREE: &str =
+        "sykli could not read 2 runs, so cannot tell whether they are of this commit's tree.";
+    assert_eq!(reply["view"]["partial"], NO_TREE);
+    // Sykli's own reason for each is kept.
+    for (run, error) in [
+        ("9f009f009f00", "records/1: no such file"),
+        ("9f019f019f01", "records/1: not JSON"),
+    ] {
+        let label = format!("Run {run} · unreadable, tree unknown");
+        assert!(proof.contains(&row(PROOF, &label, error)), "{proof:?}");
+    }
     assert!(
         proof.contains(&row(
             PROOF,
@@ -903,7 +926,7 @@ fn the_workflow_plugin_never_shows_a_missing_verdict_or_unread_runs_as_complete(
     let (reply, _) = workflow.commit_proof("eb394b5");
     assert_eq!(
         reply["view"]["partial"],
-        "sykli could not read 3 runs of this commit's tree."
+        format!("sykli could not read 1 run of this commit's tree. {NO_TREE}").as_str()
     );
     report["unreadable_runs"] = json!([]);
     workflow.says("sykli", &report.to_string(), 0);
@@ -950,7 +973,7 @@ fn the_workflow_plugin_never_shows_a_missing_verdict_or_unread_runs_as_complete(
         "{proof:?}"
     );
     assert!(
-        proof.contains(&row(PROOF, "Receipts", "unknown current · 0 historical")),
+        proof.contains(&row(PROOF, "Receipts", "unknown current · 1 historical")),
         "{proof:?}"
     );
 }
