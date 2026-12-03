@@ -145,9 +145,10 @@ extension KajoApp {
         try await verifyReturn(origin: origin, linked: linked, directory: directory, window: window)
         if let reference = ProcessInfo.processInfo.environment["KAJO_GIT_PROBE_RESULT"] {
             let workspace = origin.workspaceKey
+            let worktree = try Workspace.resolveWorktree(URL(fileURLWithPath: workspace))
             let payload = try JSONSerialization.data(withJSONObject: [
                 "token": origin.token, "reason": "Two checks passed",
-                "review": ["worktree": workspace, "diagnostic": reference]
+                "review": ["worktree": worktree, "diagnostic": reference]
             ])
             let handoff = Request(kind: .review, value: String(decoding: payload, as: UTF8.self))
             let snapshot = try await Task.detached {
@@ -155,7 +156,7 @@ extension KajoApp {
                 return try ContextSnapshot.load(workspace: workspace)
             }.value
             guard let card = snapshot.records.first(where: { $0.review != nil }), card.outstanding,
-                  card.source?.terminal == origin.sourceID, card.review?.worktree == workspace,
+                  card.source?.terminal == origin.sourceID, card.review?.worktree == worktree,
                   snapshot.reviewDiagnostics?.contains(card.id) == true,
                   card.text == "Two checks passed" else {
                 throw KajoError("Return did not save the requested review with its live origin.")
