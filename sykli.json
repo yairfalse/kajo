@@ -169,6 +169,7 @@
         "Sources/WorkshopView.swift",
         "Sources/WorkspaceNavigation.swift",
         "Sources/WorkspaceProbe.swift",
+        "Sources/ViewsProbe.swift",
         "Sources/main.swift",
         "Tests/contract.rs",
         "Tests/desktop.rs",
@@ -275,6 +276,7 @@
         "Sources/WorkshopView.swift",
         "Sources/WorkspaceNavigation.swift",
         "Sources/WorkspaceProbe.swift",
+        "Sources/ViewsProbe.swift",
         "Sources/main.swift",
         "include/kajo.h",
         "include/module.modulemap"
@@ -317,6 +319,7 @@
         "Sources/WorkshopView.swift",
         "Sources/WorkspaceNavigation.swift",
         "Sources/WorkspaceProbe.swift",
+        "Sources/ViewsProbe.swift",
         "Sources/main.swift",
         "Tests/contract.rs",
         "Tests/desktop.rs",
