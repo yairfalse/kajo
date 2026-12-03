@@ -221,7 +221,7 @@ fn tool_text(
     executable: &Path,
     args: &[&str],
     directory: &Path,
-) -> std::result::Result<(String, Option<i32>, String), String> {
+) -> std::result::Result<(String, Option<i32>, String, bool), String> {
     let output = capture(
         executable,
         args,
@@ -235,6 +235,7 @@ fn tool_text(
         String::from_utf8_lossy(&output.stdout).into_owned(),
         output.code,
         String::from_utf8_lossy(&output.stderr).into_owned(),
+        output.truncated,
     ))
 }
 
@@ -296,7 +297,7 @@ fn knowledge_node(line: &str) -> Option<[&str; 6]> {
 pub(crate) fn knowledge(ohjaa: &Path, worktree: &Path) -> View {
     let title = "Ohjaa: Knowledge".to_string();
     let heading = format!("Worktree: {}", worktree.display());
-    let (listed, code, stderr) = match tool_text(ohjaa, &["list"], worktree) {
+    let (mut listed, code, stderr, listed_cut) = match tool_text(ohjaa, &["list"], worktree) {
         Ok(listed) => listed,
         Err(error) => {
             let why = format!("Could not run ohjaa: {error}");
@@ -324,10 +325,16 @@ pub(crate) fn knowledge(ohjaa: &Path, worktree: &Path) -> View {
     let mut partial = Vec::new();
     let mut rows = Vec::new();
     // What waits for a person comes first.
-    // How many proposals wait: unknown until Ohjaa says.
+    // How many proposals wait: unknown until Ohjaa says, and a lower bound
+    // when it could read only some of them.
     let mut waiting = Some(0);
+    let mut waiting_in_part = false;
     match tool_text(ohjaa, &["review", "--list"], worktree) {
-        Ok((list, code @ Some(0 | 4), stderr)) => {
+        Ok((list, code @ Some(0 | 4), stderr, cut)) => {
+            waiting_in_part = code == Some(4) || cut;
+            if cut {
+                partial.push("ohjaa printed more about what waits than Kajo reads (1 MiB).".into());
+            }
             for (label, detail) in waiting_items(&list) {
                 let mut item = row("Waiting for you", &label, &detail);
                 item.marks = vec![mark("waiting", Tone::Warn)];
@@ -342,7 +349,7 @@ pub(crate) fn knowledge(ohjaa: &Path, worktree: &Path) -> View {
                 ));
             }
         }
-        Ok((_, code, stderr)) => {
+        Ok((_, code, stderr, _)) => {
             let why = format!(
                 "ohjaa review --list exited with {}{}",
                 exit(code),
@@ -358,6 +365,13 @@ pub(crate) fn knowledge(ohjaa: &Path, worktree: &Path) -> View {
             partial.push(why);
             waiting = None;
         }
+    }
+    if listed_cut {
+        // The last line may be cut in two: leave it out, and say so.
+        if let Some(end) = listed.rfind('\n') {
+            listed.truncate(end);
+        }
+        partial.push("ohjaa printed more than Kajo reads (1 MiB); the rest is not shown.".into());
     }
     let (mut current, mut unread) = (0, Vec::new());
     let mut by_kind: Vec<(&str, Vec<Row>)> = ["Decisions", "Facts", "Tastes", "Lessons"]
@@ -430,7 +444,11 @@ pub(crate) fn knowledge(ohjaa: &Path, worktree: &Path) -> View {
             "{heading}\n{current} current {nodes} · {}",
             waiting.map_or_else(
                 || "what waits for you is unknown".to_string(),
-                |waiting| format!("{waiting} waiting for you")
+                |waiting| if waiting_in_part {
+                    format!("at least {waiting} waiting for you; more could not be read")
+                } else {
+                    format!("{waiting} waiting for you")
+                }
             )
         ),
         rows,

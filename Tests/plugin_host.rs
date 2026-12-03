@@ -1732,11 +1732,29 @@ fn ohjaa_knowledge_groups_nodes_by_kind_and_shows_what_waits() {
         partial.contains("could read only part of what waits"),
         "{partial}"
     );
+    let text = reply["view"]["text"].as_str().unwrap();
+    assert!(
+        text.ends_with("at least 1 waiting for you; more could not be read"),
+        "{text}"
+    );
     // When what waits cannot be read, its count is unknown, not 0.
     workflow.says_to("ohjaa", "review", "", 1);
     let reply = workflow.reply("knowledge");
     let text = reply["view"]["text"].as_str().unwrap();
     assert!(text.ends_with("what waits for you is unknown"), "{text}");
+    // A list longer than Kajo reads is partial, not complete.
+    workflow.says_to("ohjaa", "review", "nothing is waiting for a decision\n", 0);
+    let long =
+        "mine     current    lesson    one-lesson                       2026-12-01  A lesson.\n"
+            .repeat(20_000);
+    workflow.says_to("ohjaa", "list", &long, 0);
+    workflow.says_on_stderr("ohjaa", "");
+    let reply = workflow.reply("knowledge");
+    let partial = reply["view"]["partial"].as_str().unwrap_or_default();
+    assert!(
+        partial.contains("ohjaa printed more than Kajo reads"),
+        "{reply}"
+    );
 }
 
 fn digest_report() -> Value {
