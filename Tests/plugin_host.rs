@@ -826,6 +826,7 @@ fn the_workflow_plugin_asks_sykli_about_the_exact_selected_commit() {
     // The selection as the terminal gives it: an abbreviation, with spaces.
     let (reply, proof) = workflow.commit_proof(&format!(" {short}\n"));
     assert_eq!(reply["view"]["title"], "Sykli: Proof for Selected Commit");
+    assert_ne!(reply["view"]["compact"], true, "proof details can wrap");
     assert_eq!(
         reply["view"]["text"],
         format!(
@@ -1520,6 +1521,7 @@ fn the_work_view_says_when_it_used_toimijas_default_base() {
 fn toimija_sessions_carry_their_agent_and_liveness_as_marks() {
     let workflow = Workflow::new();
     let reply = workflow.reply("sessions");
+    assert_ne!(reply["view"]["compact"], true, "session details can wrap");
     let rows = reply["view"]["rows"].as_array().unwrap();
     assert_eq!(mark_words(&rows[0]), ["codex/accent", "active/good"]);
 }

@@ -95,8 +95,10 @@ extension KajoApp {
         }
         deck.active?.terminal.send(txt: "clear && git --no-pager log --oneline -5\r")
         model.loadPlugins()
-        try await waitFor("the bundled plugins") {
-            model.pluginManifests.contains { $0.id == "kajo.git" } && model.pluginManifests.contains { $0.id == "kajo.workflow" }
+        // Git is bundled. Workflow may not be offered at all when none of
+        // its tools is installed; each unavailable view reports a skip.
+        try await waitFor("the bundled Git plugin") {
+            model.pluginManifests.contains { $0.id == "kajo.git" }
         }
 
         let personalImages = ProcessInfo.processInfo.environment["KAJO_PROBE_PERSONAL"] == "1"
@@ -120,6 +122,11 @@ extension KajoApp {
             // A view of nothing but "Unknown" is its tool failing, not the view.
             if reply.rows.allSatisfy({ $0.label == "Unknown" }) {
                 throw KajoError("\(name) could not read its tool: \(reply.rows.first?.detail ?? "")")
+            }
+            if commandID == "proof", !reply.rows.contains(where: { row in
+                row.label == "main" && row.actions.contains { $0.command == "commit-proof" }
+            }) {
+                throw KajoError("\(name) did not show proof status for the demo repository’s main branch.")
             }
             // Let SwiftUI lay out and draw the rows before rendering.
             try await Task.sleep(for: .milliseconds(700))

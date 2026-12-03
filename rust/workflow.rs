@@ -152,6 +152,7 @@ pub fn invoke(request: Invocation) -> Result<View> {
     let worktree = Path::new(&worktree);
     let mut text = format!("Worktree: {}", worktree.display());
     let mut title = tool.title();
+    let compact = tool == Tool::Sykli && selected.is_none();
     let part = match (tool, &selected) {
         (Tool::Toimija, _) => sessions(&executable, worktree),
         (Tool::Sykli, Some(selected)) => {
@@ -188,7 +189,7 @@ pub fn invoke(request: Invocation) -> Result<View> {
         text,
         rows,
         partial,
-        compact: true,
+        compact,
         focus: None,
     })
 }
