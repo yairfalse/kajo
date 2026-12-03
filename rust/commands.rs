@@ -423,19 +423,43 @@ fn one_line(text: &str) -> String {
         .collect()
 }
 
-/// `text` on one line and exactly: a backslash, a control character or a
-/// line separator is escaped (`\\`, `\n`, `\u{2028}`), never replaced, so
-/// two different paths never read the same.
-fn exact_line(text: &str) -> String {
-    text.chars()
-        .map(|ch| {
-            if ch == '\\' || ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') {
-                ch.escape_debug().to_string()
+/// A path on one line and exactly, so two different paths never read the
+/// same: a backslash, a control character, a line separator and an
+/// invisible formatting character (bidirectional controls, zero-width
+/// characters) are escaped (`\\`, `\n`, `\u{202e}`), and bytes that are
+/// not UTF-8 show as `\xff`.
+fn exact_path(path: &std::path::Path) -> String {
+    #[cfg(unix)]
+    let bytes = std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str());
+    #[cfg(not(unix))]
+    let lossy = path.to_string_lossy();
+    #[cfg(not(unix))]
+    let bytes = lossy.as_bytes();
+    let mut shown = String::new();
+    for chunk in bytes.utf8_chunks() {
+        for ch in chunk.valid().chars() {
+            if invisible(ch) {
+                shown.push_str(&format!("\\u{{{:x}}}", ch as u32));
+            } else if ch == '\\' || ch.is_control() {
+                shown.extend(ch.escape_debug());
             } else {
-                ch.to_string()
+                shown.push(ch);
             }
-        })
-        .collect()
+        }
+        for byte in chunk.invalid() {
+            shown.push_str(&format!("\\x{byte:02x}"));
+        }
+    }
+    shown
+}
+
+/// Characters that change how text reads without showing: line and
+/// paragraph separators, bidirectional controls, zero-width characters and
+/// the other invisible format characters.
+fn invisible(ch: char) -> bool {
+    matches!(ch,
+        '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+        | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206f}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}')
 }
 
 fn spoken_list(names: &[String]) -> String {
@@ -631,7 +655,7 @@ impl Registry {
                         },
                         plugin_id: one_line(&provider.id),
                         plugin_label: one_line(&provider.label),
-                        executable: exact_line(&provider.executable.display().to_string()),
+                        executable: exact_path(&provider.executable),
                         context: command.context,
                         confirm: command.confirm,
                     })
@@ -1192,6 +1216,25 @@ mod tests {
         assert_eq!(path("/opt/a\nb"), "/opt/a\\nb");
         assert_eq!(path("/opt/a\\nb"), "/opt/a\\\\nb");
         assert_eq!(path("/opt/a\u{2028}b"), "/opt/a\\u{2028}b");
+        // Right-to-left overrides and zero-width characters show as escapes.
+        assert_eq!(path("/opt/\u{202e}txt.exe"), "/opt/\\u{202e}txt.exe");
+        assert_eq!(path("/opt/a\u{200b}b"), "/opt/a\\u{200b}b");
+        assert_eq!(path("/opt/\u{feff}a"), "/opt/\\u{feff}a");
+        // Bytes that are not UTF-8 show as bytes, never as a replacement.
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let mut manifest = registry_manifest();
+            manifest.executable = std::ffi::OsStr::from_bytes(b"/opt/a\xffb").into();
+            let registry = Registry::new(
+                Platform::Mac,
+                &all_builtin_ids(),
+                &[manifest],
+                Bindings::new(),
+            );
+            let text = registry.describe("example.review.show").unwrap().text;
+            assert!(text.contains("which runs /opt/a\\xffb\n"), "{text}");
+        }
     }
 
     #[test]
