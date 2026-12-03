@@ -866,6 +866,7 @@ fn the_workflow_plugin_never_passes_a_selection_that_is_not_a_hash_to_sykli() {
     // as a revision, but neither is the ID of an object.
     workflow.git(&["tag", "deadbeef"]);
     workflow.git(&["branch", "cafe1234"]);
+    let tree = workflow.git(&["rev-parse", "HEAD^{tree}"]);
     const NOT_A_HASH: &str = "Select a hexadecimal commit ID (at least seven digits).";
     const NO_OBJECT: &str = "No unique Git object matches this ID in the selected repository.";
     // A name Git would resolve, an option, a command, too short, too long.
@@ -880,10 +881,7 @@ fn the_workflow_plugin_never_passes_a_selection_that_is_not_a_hash_to_sykli() {
         ("deadbeef", NO_OBJECT),
         ("cafe1234", NO_OBJECT),
         // The tree is an object, but not a commit.
-        (
-            "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
-            "The selected object is not a Git commit.",
-        ),
+        (tree.as_str(), "The selected object is not a Git commit."),
     ] {
         let input = Value::from(selection).to_string();
         let output = workflow.kajo(&[

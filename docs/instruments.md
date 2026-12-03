@@ -96,7 +96,8 @@ The selected-commit command reads the selection as Kajo's commit inspector
 does: 7 to 64 hexadecimal digits that Git resolves to the full ID of one
 commit. Sykli is asked about that full ID, so a branch or tag of the same
 name, an option or a revision such as `HEAD~1` never reaches it, and an
-answer about any other commit is unknown.
+answer about any other commit is unknown. Sykli's receipts bind a tree, not
+a commit: a run of another commit with the same tree counts for this one.
 From the Kajo checkout:
 
 ```sh
@@ -104,7 +105,7 @@ make cli .build/kajo-workflow
 .build/kajo plugin run kajo.workflow sessions --worktree .
 .build/kajo plugin run kajo.workflow proof --worktree .
 .build/kajo plugin run kajo.workflow commit-proof --worktree . \
-  --input "\"$(git rev-parse --short HEAD)\""
+  --input "\"$(git rev-parse HEAD)\""
 ```
 
 The plugin host tests run it this way, with fake tools.
