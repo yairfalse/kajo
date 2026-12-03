@@ -4,7 +4,9 @@
 Sykli: Proof Status, Ohjaa: Knowledge and Vessa: Digest on a disposable demo
 repository (a merge, a tag, an unmerged branch, an agent's worktree) and
 checks that each available view opens with rows. Missing tools are reported
-as skips. The probe renders the window to `.build/views/<view>.png`.
+as skips. `make probe-views` saves images to `.build/views/<view>.png`.
+When invoking the probe directly, set `KAJO_PROBE_IMAGES` to an absolute
+directory to save images; otherwise it only checks the views.
 Knowledge and Digest can show personal data, so the probe only saves their
 images if you explicitly set `KAJO_PROBE_PERSONAL=1`.
 It draws only its own window with `cacheDisplay`, so it needs no
@@ -20,7 +22,8 @@ Looking at the images on 2026-12-03 led to these changes:
 - Proof Status named each branch three times (a mark, the label, the
   detail) and put four per-branch warnings on top as rows; the branch is now
   named once, a warning about one branch is in that branch's detail, and the
-  view is compact instead of a tall empty text box.
+  view is compact instead of a tall empty text box. Hover over a truncated
+  row to read its full detail, including any branch warning.
 - Rows with marks use the interface font, and their marks follow the label
   except beside a graph, where they lead as git's names do. PR titles no
   longer wrap in monospace.
