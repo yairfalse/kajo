@@ -1,0 +1,43 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "8e0283d2c3f770ff4f0e80fb1a191cede6d9dcc5",
+  "head": "d0319013de725d21a2a8dd9f97426ea4f224324d",
+  "base": "b425f5fa337c7298f17079fadb1984d44f15c969",
+  "level": "blocking",
+  "findings": [
+    {
+      "level": "blocking",
+      "text": "[rust/workflow.rs:583] Work tells users “nobody working there now” and “nothing waiting for you” even when Toimija reports partial coverage, so unread branches can make both statements false."
+    },
+    {
+      "level": "look",
+      "text": "[Sources/ViewsProbe.swift:113] The probe reports PASS when a tool failure produces only an `Unknown` row, so it can succeed without rendering the data rows it was built to inspect."
+    },
+    {
+      "level": "look",
+      "text": "[Sources/ViewsProbe.swift:130] The Digest screenshot uses the current user’s Vessa snapshot and can save real pull request titles and session paths alongside the demo images."
+    },
+    {
+      "level": "look",
+      "text": "[rust/git_workbench.rs:640] The suffix check also hides real remote-tracking branches such as `origin/topic/HEAD`."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [
+    "claude"
+  ],
+  "independent": "yes",
+  "at": 1796298719,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v3",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0,
+  "reviewer_program": {
+    "path": "/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js",
+    "sha256": "0e0c66f50074965a40cbd12f625b0a35963baf41bbd8c201a93e32fddbe2e073",
+    "interpreter": {
+      "path": "/opt/homebrew/Cellar/node/26.14.0/bin/node",
+      "sha256": "3d20eb74a0cc2d807e8b97a8b214010321592abe0c0f237b900e076fd5eefc2c"
+    }
+  }
+}
