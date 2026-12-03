@@ -10,13 +10,13 @@ tools produce — a JSON result, a commit, a Git history — opens in a native
 view beside it, and focus stays where you were typing. Local only: no
 account, no daemon, no cloud. Agents are welcome, never required.
 
-![Kajo on macOS: git log in the shell on the left, Kajo's native Git Graph of the same repository on the right, in the Kajo Ink theme.](assets/branding/screenshots/macos-ink-shell-and-git-graph.png)
-
-*A demo repository: `git log` in the shell, Kajo’s Git Graph of the same history beside it. Kajo Ink theme on macOS.*
-
 [Install](#install) · [Try it](#try-it-in-one-minute) · [What it does](#what-it-does) ·
 [Instruments](#instruments--plugins) · [Agents](#agent-workflows) · [Philosophy](#philosophy) ·
 [Contributing](#contributing)
+
+![Kajo on macOS: git log in the shell on the left, Kajo's native Git Graph of the same repository on the right, in the Kajo Ink theme.](assets/branding/screenshots/macos-ink-shell-and-git-graph.png)
+
+*A demo repository: `git log` in the shell, Kajo’s Git Graph of the same history beside it. Kajo Ink theme on macOS.*
 
 ## Try it in one minute
 
