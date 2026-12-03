@@ -1,0 +1,43 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "518297deacc6e75d8bd5efaff86b1361fa2431d6",
+  "head": "2c754136169435ba1e2dc122a15f056fdf63f5b6",
+  "base": "973df819ef595cafc150e56e26257c56dde8be05",
+  "level": "blocking",
+  "findings": [
+    {
+      "level": "blocking",
+      "text": "rust/workflow.rs:301 — The installed Toimija returned Kajo’s base as an ordinary tip, so Work counts it as a branch in progress and appends a duplicate base row."
+    },
+    {
+      "level": "blocking",
+      "text": "rust/workflow.rs:485 — When a partial report contains no branch tips, the view still says “Nothing in progress” even though Toimija could not establish that."
+    },
+    {
+      "level": "blocking",
+      "text": "rust/workflow.rs:427 — Toimija groups branches that share a commit into one tip, so incrementing the branch count once per tip undercounts those branches."
+    },
+    {
+      "level": "blocking",
+      "text": "rust/workflow.rs:462 — A tip shared by three or more branches drops its approval badge when it also has a session, hiding “needs you” behind the branch overflow badge."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [
+    "claude"
+  ],
+  "independent": "yes",
+  "at": 1796265699,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v3",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0,
+  "reviewer_program": {
+    "path": "/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js",
+    "sha256": "0e0c66f50074965a40cbd12f625b0a35963baf41bbd8c201a93e32fddbe2e073",
+    "interpreter": {
+      "path": "/opt/homebrew/Cellar/node/26.14.0/bin/node",
+      "sha256": "3d20eb74a0cc2d807e8b97a8b214010321592abe0c0f237b900e076fd5eefc2c"
+    }
+  }
+}
