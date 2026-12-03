@@ -20,6 +20,7 @@ pub(crate) type PublicationAck = mpsc::Sender<(Option<SourceRoute>, ViewData)>;
 pub(crate) enum Event {
     Ready(PathBuf, Workspace),
     Attention(AttentionSignal, String, mpsc::Sender<Result<SourceRoute>>),
+    CancelAttention(SourceRoute),
     Present(ViewData, Option<String>, Option<PublicationAck>),
     Worktree(String, Result<String>),
     Status(String),
@@ -92,6 +93,10 @@ pub(crate) fn serve_publications(
             if matches!(request.kind, Selection::Attention) {
                 let signal = AttentionSignal::read(request)?;
                 let reason = signal.reason.clone();
+                let review = signal.review.clone();
+                if let Some(review) = &review {
+                    review.check(&data)?;
+                }
                 let receipt = issue_attention_token()?;
                 let (ack, applied) = mpsc::channel();
                 publisher
@@ -100,10 +105,19 @@ pub(crate) fn serve_publications(
                 let (workspace, source) = applied
                     .recv()
                     .map_err(|_| Error::new("Kajo did not accept the attention request."))??;
-                if let Err(error) =
-                    context::record_attention(&data, &workspace, &reason, Some(source))
-                {
+                let is_review = review.is_some();
+                if let Err(error) = context::record_attention_with_review(
+                    &data,
+                    &workspace,
+                    &reason,
+                    Some(source.clone()),
+                    review,
+                ) {
                     let _ = publisher.send(Event::Status(format!("Return: {error}")));
+                    if is_review {
+                        let _ = publisher.send(Event::CancelAttention((workspace, source)));
+                        return Err(error);
+                    }
                 }
                 return Ok(());
             }

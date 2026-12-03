@@ -144,6 +144,28 @@ extension KajoApp {
         print("PASS Kajo.app: Git History opened; Review Changes replaced it without changing tabs.")
         try await verifyReturn(origin: origin, linked: linked, directory: directory, window: window)
         if let reference = ProcessInfo.processInfo.environment["KAJO_GIT_PROBE_RESULT"] {
+            let workspace = origin.workspaceKey
+            let payload = try JSONSerialization.data(withJSONObject: [
+                "token": origin.token, "reason": "Two checks passed",
+                "review": ["worktree": workspace, "diagnostic": reference]
+            ])
+            let handoff = Request(kind: .attention, value: String(decoding: payload, as: UTF8.self))
+            let snapshot = try await Task.detached {
+                try LocalTransport.publish(handoff, directory: directory)
+                return try ContextSnapshot.load(workspace: workspace)
+            }.value
+            guard let card = snapshot.records.first(where: { $0.review != nil }), card.outstanding,
+                  card.source?.terminal == origin.sourceID, card.review?.worktree == workspace,
+                  card.text == "Two checks passed" else {
+                throw KajoError("Return did not save the requested review with its live origin.")
+            }
+            let saved = try ContextSnapshot.reviewView(workspace: workspace, id: card.id, action: .diagnostic)
+            let diff = try ContextSnapshot.reviewView(workspace: workspace, id: card.id, action: .diff)
+            guard saved.text.contains("Published diagnostic: Test diagnostic"), diff.title == "Worktree changes",
+                  window.firstResponder === origin.terminal else {
+                throw KajoError("The review lost its actions or moved keyboard focus.")
+            }
+            print("PASS Kajo.app: a review links its live shell, diff and saved diagnostic without moving focus.")
             try await openHistory()
             let request = Request(kind: .saved, value: reference)
             try await Task.detached { try LocalTransport.publish(request, directory: directory) }.value

@@ -74,6 +74,67 @@ fn workspace_recents_are_bounded_and_do_not_repair_corrupt_storage() {
 }
 
 #[test]
+fn attention_wire_keeps_the_review_target_separate_from_the_pane() {
+    let payload = serde_json::json!({
+        "token": "0".repeat(32),
+        "reason": "Two checks passed",
+        "review": {"worktree": "/tmp/worktree"}
+    });
+    let request = Request::new(Selection::Attention, payload.to_string(), None);
+    let signal = crate::attention::AttentionSignal::read(request).unwrap();
+    assert_eq!(serde_json::to_value(signal).unwrap(), payload);
+}
+
+#[test]
+fn a_review_can_only_attach_a_retained_diagnostic_from_its_named_checkout() {
+    use crate::{context, ViewData};
+    let fixture = Fixture::new();
+    let target = fixture.0.join("target");
+    fs::create_dir(&target).unwrap();
+    let target = target.canonicalize().unwrap();
+    assert!(Command::new("/usr/bin/git")
+        .args(["init", "-q"])
+        .current_dir(&target)
+        .status()
+        .unwrap()
+        .success());
+    let worktree = target.to_str().unwrap();
+    let snapshot = ViewData {
+        title: "Saved diagnostic".into(),
+        text: "original line".into(),
+        tree: None,
+    };
+    let foreign = context::save_result(&fixture.0, "/other-checkout", &snapshot).unwrap();
+    let saved = context::save_result(&fixture.0, worktree, &snapshot).unwrap();
+    let mut review = context::ReviewHandoff {
+        worktree: worktree.into(),
+        diagnostic: Some(foreign),
+    };
+    assert!(review.check(&fixture.0).is_err());
+    review.diagnostic = Some(saved);
+    review.check(&fixture.0).unwrap();
+    context::record_attention_with_review(
+        &fixture.0,
+        "/origin",
+        "One test passed",
+        None,
+        Some(review),
+    )
+    .unwrap();
+    let snapshot = context::snapshot(&fixture.0, "/origin").unwrap();
+    let id = snapshot.records[0].id;
+    assert!(snapshot.records[0].outstanding);
+    let saved =
+        context::review_view(&fixture.0, "/origin", id, context::ReviewAction::Diagnostic).unwrap();
+    assert_eq!(saved.text, "original line");
+    assert!(context::snapshot(&fixture.0, "/origin").unwrap().records[0].outstanding);
+    context::change(&fixture.0, worktree, context::Action::Clear).unwrap();
+    assert!(
+        context::review_view(&fixture.0, "/origin", id, context::ReviewAction::Diagnostic).is_err()
+    );
+}
+
+#[test]
 fn workspace_attention_survives_navigation_changes_and_excludes_dismissed_requests() {
     use crate::context::{self, Action};
     let fixture = Fixture::new();

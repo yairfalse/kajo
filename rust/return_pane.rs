@@ -1,14 +1,14 @@
 use gtk::{gdk, gio, glib, pango, prelude::*};
 use kajo::{
     context::{
-        self, Action, Group, GroupKind, NoteKind, Record, RecordKind, Snapshot, Source,
-        WorktreeChanges,
+        self, Action, Group, GroupKind, NoteKind, Record, RecordKind, ReviewAction, Snapshot,
+        Source, WorktreeChanges,
     },
     ViewData,
 };
 use std::{
     cell::{Cell, RefCell},
-    path::PathBuf,
+    path::{Path, PathBuf},
     rc::Rc,
 };
 
@@ -341,6 +341,10 @@ impl Pane {
         text.set_hexpand(true);
         let title = match record.kind {
             RecordKind::Publication => "Tool publication",
+            RecordKind::Attention if record.review.is_some() && record.outstanding => {
+                "Review requested · tool report"
+            }
+            RecordKind::Attention if record.review.is_some() => "Dismissed review · tool report",
             RecordKind::Attention if record.outstanding => "Attention request",
             RecordKind::Attention => "Dismissed attention request",
             RecordKind::TerminalExit => "Observed by Kajo",
@@ -353,8 +357,27 @@ impl Pane {
         meta.add_css_class("dim-label");
         text.append(&meta);
         text.append(&label(&record.text));
-        row.append(&text);
         let id = record.id;
+        if let Some(review) = &record.review {
+            let path = label(&review.worktree);
+            path.add_css_class("dim-label");
+            text.append(&path);
+            let actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            text.append(&actions);
+            actions.append(&action_button("Open Live Diff", self, move |pane| {
+                pane.open_view("Opening the live diff…", move |data, workspace| {
+                    context::review_view(data, workspace, id, ReviewAction::Diff)
+                });
+            }));
+            if review.diagnostic.is_some() {
+                actions.append(&action_button("Open Saved Diagnostic", self, move |pane| {
+                    pane.open_view("Opening the saved diagnostic…", move |data, workspace| {
+                        context::review_view(data, workspace, id, ReviewAction::Diagnostic)
+                    });
+                }));
+            }
+        }
+        row.append(&text);
         let button = match record.kind {
             RecordKind::Attention if record.outstanding => {
                 let source = record.source.clone();
@@ -397,19 +420,29 @@ impl Pane {
     }
 
     fn evidence(self: &Rc<Self>, id: u64) {
+        self.open_view(
+            "Loading the saved tool publication…",
+            move |data, workspace| context::evidence(data, workspace, id),
+        );
+    }
+
+    fn open_view(
+        self: &Rc<Self>,
+        message: &str,
+        load: impl FnOnce(&Path, &str) -> kajo::Result<ViewData> + Send + 'static,
+    ) {
         if self.busy.get() {
             return;
         }
         self.set_busy(true);
-        self.status.set_text("Loading the saved tool publication…");
+        self.status.set_text(message);
         let (data, workspace, pane) = (
             self.data.clone(),
             self.workspace.clone(),
             Rc::downgrade(self),
         );
         glib::spawn_future_local(async move {
-            let result =
-                gio::spawn_blocking(move || context::evidence(&data, &workspace, id)).await;
+            let result = gio::spawn_blocking(move || load(&data, &workspace)).await;
             if let Some(pane) = pane.upgrade() {
                 pane.set_busy(false);
                 match result {
@@ -420,9 +453,7 @@ impl Pane {
                         }
                     }
                     Ok(Err(error)) => pane.status.set_text(&display(&error.to_string())),
-                    Err(_) => pane
-                        .status
-                        .set_text("Could not load the saved tool publication."),
+                    Err(_) => pane.status.set_text("Could not open this Return result."),
                 }
             }
         });

@@ -41,6 +41,42 @@ pub struct Source {
     pub receipt: Option<String>,
 }
 
+/// A tool names the checkout it wants reviewed independently of its pane.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewHandoff {
+    pub worktree: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diagnostic: Option<String>,
+}
+
+impl ReviewHandoff {
+    fn worktree(&self) -> Result<&Path> {
+        let path = Path::new(workspace_key(&self.worktree)?);
+        if core::resolve_worktree(path)? != self.worktree {
+            return Err(Error::new(
+                "The review worktree has moved or is no longer available.",
+            ));
+        }
+        Ok(path)
+    }
+
+    pub fn check(&self, data: &Path) -> Result<()> {
+        self.worktree()?;
+        if let Some(reference) = &self.diagnostic {
+            saved_result(&load(data)?, reference, Some(&self.worktree))?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewAction {
+    Diff,
+    Diagnostic,
+}
+
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NoteKind {
@@ -73,6 +109,8 @@ pub struct Record {
     pub source: Option<Source>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reference: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review: Option<ReviewHandoff>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -505,6 +543,7 @@ pub fn change(data: &Path, workspace: &str, action: Action) -> Result<()> {
                         has_evidence: false,
                         source: None,
                         reference: None,
+                        review: None,
                     })?;
                 }
             }
@@ -590,7 +629,7 @@ fn save_publication(
         title,
         evidence,
         source,
-        reference,
+        reference.map(RecordLink::Result),
     )
 }
 
@@ -599,6 +638,16 @@ pub fn record_attention(
     workspace: &str,
     reason: &str,
     source: Option<Source>,
+) -> Result<()> {
+    record_attention_with_review(data, workspace, reason, source, None)
+}
+
+pub fn record_attention_with_review(
+    data: &Path,
+    workspace: &str,
+    reason: &str,
+    source: Option<Source>,
+    review: Option<ReviewHandoff>,
 ) -> Result<()> {
     let reason = text(reason, 256)?;
     if reason.chars().any(char::is_control) {
@@ -611,7 +660,7 @@ pub fn record_attention(
         reason,
         None,
         source,
-        None,
+        review.map(RecordLink::Review),
     )
 }
 
@@ -631,6 +680,11 @@ pub fn record_terminal_exit(data: &Path, workspace: &str, code: Option<u8>) -> R
     )
 }
 
+enum RecordLink {
+    Result(String),
+    Review(ReviewHandoff),
+}
+
 fn record_entry(
     data: &Path,
     workspace: &str,
@@ -638,7 +692,7 @@ fn record_entry(
     text: &str,
     evidence: Option<Box<RawValue>>,
     source: Option<Source>,
-    reference: Option<String>,
+    link: Option<RecordLink>,
 ) -> Result<()> {
     let workspace = workspace_key(workspace)?;
     let is_identifier =
@@ -657,6 +711,11 @@ fn record_entry(
     update(data, |store| {
         let id = store.next()?;
         let area = store.areas.entry(workspace.into()).or_default();
+        let (reference, review) = match link {
+            Some(RecordLink::Result(reference)) => (Some(reference), None),
+            Some(RecordLink::Review(review)) => (None, Some(review)),
+            None => (None, None),
+        };
         area.append(Record {
             id,
             timestamp: timestamp(),
@@ -666,6 +725,7 @@ fn record_entry(
             has_evidence: evidence.is_some(),
             source,
             reference,
+            review,
         })?;
         if let Some(evidence) = evidence {
             area.evidence.insert(id, evidence);
@@ -693,6 +753,10 @@ pub fn evidence(data: &Path, workspace: &str, id: u64) -> Result<ViewData> {
 }
 
 pub fn result(data: &Path, reference: &str) -> Result<ViewData> {
+    saved_result(&load(data)?, reference, None)
+}
+
+fn saved_result(store: &Store, reference: &str, workspace: Option<&str>) -> Result<ViewData> {
     if reference.len() != 36
         || !reference.bytes().enumerate().all(|(index, byte)| {
             if matches!(index, 8 | 13 | 18 | 23) {
@@ -706,11 +770,11 @@ pub fn result(data: &Path, reference: &str) -> Result<ViewData> {
             "Expected a result reference from `kajo result save`.",
         ));
     }
-    let store = load(data)?;
     let evidence = store
         .areas
-        .values()
-        .find_map(|area| {
+        .iter()
+        .filter(|(root, _)| workspace.is_none_or(|workspace| root.as_str() == workspace))
+        .find_map(|(_, area)| {
             let entry = area.records.iter().find(|entry| {
                 entry.kind == RecordKind::Publication
                     && entry
@@ -726,4 +790,34 @@ pub fn result(data: &Path, reference: &str) -> Result<ViewData> {
             )
         })?;
     Ok(serde_json::from_str(evidence.get())?)
+}
+
+pub fn review_view(
+    data: &Path,
+    workspace: &str,
+    id: u64,
+    action: ReviewAction,
+) -> Result<ViewData> {
+    let workspace = workspace_key(workspace)?;
+    let store = load(data)?;
+    let review = store
+        .areas
+        .get(workspace)
+        .and_then(|area| {
+            area.records
+                .iter()
+                .find(|record| record.id == id && record.kind == RecordKind::Attention)
+        })
+        .and_then(|record| record.review.as_ref())
+        .ok_or_else(|| Error::new("This review handoff is no longer available."))?;
+    match action {
+        ReviewAction::Diff => core::worktree_changes(review.worktree()?),
+        ReviewAction::Diagnostic => {
+            let reference = review
+                .diagnostic
+                .as_deref()
+                .ok_or_else(|| Error::new("No saved diagnostic was attached."))?;
+            saved_result(&store, reference, Some(&review.worktree))
+        }
+    }
 }

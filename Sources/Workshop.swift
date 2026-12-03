@@ -123,8 +123,17 @@ final class Workshop: ObservableObject {
             let (workspace, source) = try DispatchQueue.main.sync {
                 try terminals.note(request, signal: signal, receipt: receipt)
             }
-            recordContext {
-                try ContextSnapshot.recordAttention(workspace: workspace, reason: signal.reason, source: source)
+            if let review = signal.review {
+                do {
+                    try ContextSnapshot.recordAttention(workspace: workspace, reason: signal.reason, source: source, review: review)
+                } catch {
+                    DispatchQueue.main.sync { terminals.dismissAttention(source, workspace: workspace) }
+                    throw error
+                }
+            } else {
+                recordContext {
+                    try ContextSnapshot.recordAttention(workspace: workspace, reason: signal.reason, source: source)
+                }
             }
         } else {
             let view = try Inspector.inspect(request)

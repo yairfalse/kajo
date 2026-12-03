@@ -1,4 +1,4 @@
-use crate::{Error, Request, Result, Selection, VERSION};
+use crate::{context::ReviewHandoff, Error, Request, Result, Selection, VERSION};
 use serde::{Deserialize, Serialize};
 use std::{fs::File, io::Read};
 
@@ -14,6 +14,8 @@ pub fn issue_attention_token() -> Result<String> {
 pub struct AttentionSignal {
     token: String,
     pub reason: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review: Option<ReviewHandoff>,
 }
 
 impl AttentionSignal {
@@ -31,11 +33,21 @@ impl AttentionSignal {
         Ok(Self {
             token: token.into(),
             reason: reason.into(),
+            review: None,
         })
     }
 
     pub fn request(token: &str, reason: &str) -> Result<Request> {
-        let signal = Self::new(token, reason.trim())?;
+        Self::request_with_review(token, reason, None)
+    }
+
+    pub fn request_with_review(
+        token: &str,
+        reason: &str,
+        review: Option<ReviewHandoff>,
+    ) -> Result<Request> {
+        let mut signal = Self::new(token, reason.trim())?;
+        signal.review = review;
         Ok(Request::new(
             Selection::Attention,
             serde_json::to_string(&signal)?,
@@ -47,12 +59,17 @@ impl AttentionSignal {
         if request.version != VERSION
             || !matches!(request.kind, Selection::Attention)
             || request.directory.is_some()
-            || request.value.len() > 1024
+            || request.value.len() > 8192
         {
             return Err(Error::new("Invalid attention request."));
         }
         let signal: Self = serde_json::from_str(&request.value)?;
-        Self::new(&signal.token, &signal.reason)
+        if signal.review.is_none() && request.value.len() > 1024 {
+            return Err(Error::new("Invalid attention request."));
+        }
+        let mut validated = Self::new(&signal.token, &signal.reason)?;
+        validated.review = signal.review;
+        Ok(validated)
     }
 
     pub fn matches(&self, token: &str) -> bool {
