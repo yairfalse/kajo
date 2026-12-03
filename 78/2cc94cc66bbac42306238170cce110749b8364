@@ -1,0 +1,32 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "782cc94cc66bbac42306238170cce110749b8364",
+  "head": "9df6a0fed33dee175bf069de43795abfca5e9d60",
+  "base": "5691f0b1532725f089cbd65be312e2c86e31ae17",
+  "level": "look",
+  "findings": [
+    {
+      "level": "look",
+      "text": "rust/cli.rs:112 — The help and usage text still name the last argument `[WORKTREE]`, but since 9df6a0f it is the directory that `PATH` is resolved against (as docs/return.md now says), so a caller passing the worktree root with a subdirectory-relative path gets a failure or the wrong same-named file."
+    },
+    {
+      "level": "look",
+      "text": "Sources/Workshop.swift:118 — The switch to `showPublication` makes a `saved` request queue behind an open Git, Workshop or Return view as docs/protocol.md:44 now promises, but nothing tests it: the macOS harness only checks the acknowledgement and that `context.json` is unchanged."
+    }
+  ],
+  "reviewer": "claude",
+  "authors": [
+    "codex"
+  ],
+  "independent": "yes",
+  "at": 1796333930,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v3",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0,
+  "reviewer_program": {
+    "path": "/Users/yair/.local/share/claude/versions/2.1.336",
+    "sha256": "5ff7d132ea6b4c7bed79e6d51d617585a7e3dd24b69bec55904fbed685e47772"
+  },
+  "follows": "77c64f5fad98d8cf85df0dc2c09d85ee6df35a4f"
+}
