@@ -16,7 +16,10 @@
   ],
   "independent": "yes",
   "at": 1796258763,
-  "overruled": null,
+  "overruled": {
+    "why": "NFC/NFD lookalike paths, as ls shows them; v3 replay rated it look",
+    "at": 1796261221
+  },
   "prompt": "sykli-review-prompt.v2",
   "addressed_reviewer": false,
   "verdict_like_lines": 0,
