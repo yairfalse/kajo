@@ -1,0 +1,43 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "82896dc5a348464edc5c7ef8902e2eadd84439c0",
+  "head": "c908fcfe4d0189a62540aa877a81c14879ee8b4a",
+  "base": "36403e35bd67bf03b7b8cc2a8fc67bb584397626",
+  "level": "blocking",
+  "findings": [
+    {
+      "level": "blocking",
+      "text": "rust/workflow_views.rs:71 The installed Sykli reports approval state in `land.approval` and supplies an array in `land.person`, so the new Proof Status view omits approval marks for real branches."
+    },
+    {
+      "level": "blocking",
+      "text": "rust/workflow_views.rs:415 A failed proposal query leaves the waiting count at zero, so Knowledge tells the user “0 waiting for you” even when Ohjaa could not determine the count."
+    },
+    {
+      "level": "blocking",
+      "text": "rust/workflow_views.rs:29 The row cap ignores Kajo’s 1 MiB serialized reply limit, so a valid large digest can be rejected outright even when it contains fewer than 1,000 rows."
+    },
+    {
+      "level": "look",
+      "text": "rust/workflow_views.rs:196 Review Findings silently drops findings beyond the row cap and gives no indication that the list is partial."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [
+    "claude"
+  ],
+  "independent": "yes",
+  "at": 1796294123,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v3",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0,
+  "reviewer_program": {
+    "path": "/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js",
+    "sha256": "0e0c66f50074965a40cbd12f625b0a35963baf41bbd8c201a93e32fddbe2e073",
+    "interpreter": {
+      "path": "/opt/homebrew/Cellar/node/26.14.0/bin/node",
+      "sha256": "3d20eb74a0cc2d807e8b97a8b214010321592abe0c0f237b900e076fd5eefc2c"
+    }
+  }
+}
