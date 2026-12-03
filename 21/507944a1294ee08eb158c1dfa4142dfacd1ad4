@@ -1,0 +1,31 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "21507944a1294ee08eb158c1dfa4142dfacd1ad4",
+  "head": "4147c9dfe06ce572cf98635d3e4094cb4866bb8d",
+  "base": "6813718a580e8996760ab11c94aa2ba8c4f2b719",
+  "level": "look",
+  "findings": [
+    {
+      "level": "look",
+      "text": "rust/context.rs:819 — An outstanding review does not pin its attached diagnostic: the saved result is still an evictable publication in the worktree's area (16-snapshot trim, store-limit eviction, or clearing that worktree's history), so **Open Saved Diagnostic** can stay on a still-waiting review and only fail when pressed, although docs/return.md calls it the \"retained excerpt\"."
+    },
+    {
+      "level": "look",
+      "text": "rust/events.rs:117 — The new rollback when a review cannot be recorded (`Event::CancelAttention` on Linux, `terminals.dismissAttention` in Sources/Workshop.swift:130) has no test, and it clears the pane's whole pending mark, so an earlier attention request from the same pane that is still outstanding in Return loses its tab mark."
+    }
+  ],
+  "reviewer": "claude",
+  "authors": [
+    "codex"
+  ],
+  "independent": "yes",
+  "at": 1796338387,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v3",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0,
+  "reviewer_program": {
+    "path": "/Users/yair/.local/share/claude/versions/2.1.336",
+    "sha256": "5ff7d132ea6b4c7bed79e6d51d617585a7e3dd24b69bec55904fbed685e47772"
+  }
+}
