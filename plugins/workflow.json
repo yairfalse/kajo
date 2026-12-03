@@ -5,6 +5,7 @@
   "executable": "kajo-workflow",
   "environment": ["TOIMIJA_STATE_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"],
   "commands": [
+    {"id": "work", "label": "Toimija: Work", "context": "worktree", "requires": ["toimija", "git"], "pinned": true, "timeout_seconds": 20},
     {"id": "sessions", "label": "Toimija: Sessions", "context": "worktree", "requires": ["toimija"], "timeout_seconds": 20},
     {"id": "proof", "label": "Sykli: Proof Status", "context": "worktree", "requires": ["sykli"], "timeout_seconds": 20},
     {"id": "commit-proof", "label": "Sykli: Proof for Selected Commit", "context": "worktree_selection", "requires": ["sykli"], "timeout_seconds": 20},

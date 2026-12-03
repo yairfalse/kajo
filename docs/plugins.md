@@ -141,7 +141,8 @@ plugin removed or changed since is not run under its old registration.
 
 - **Git** (`kajo.git`, `kajo-git`): Review Worktree, Git Graph (pinned),
   Inspect Selected Commit, and its hidden row commands.
-- **Workflow** (`kajo.workflow`, `kajo-workflow`): Toimija: Sessions,
+- **Workflow** (`kajo.workflow`, `kajo-workflow`): Toimija: Work (pinned),
+  Toimija: Sessions,
   Sykli: Proof Status, Sykli: Proof for Selected Commit, Ohjaa: Briefing
   and Vessa: Token Usage, each requiring its tool and passed `TOIMIJA_STATE_DIR` and the XDG folders.
 
