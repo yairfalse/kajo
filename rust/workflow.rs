@@ -72,10 +72,16 @@ pub fn invoke(request: Invocation) -> Result<View> {
     if request.version != plugin::VERSION {
         return Err(Error::new("Unsupported Workflow plugin protocol."));
     }
-    // Read the selection before anything runs: it is terminal text.
-    let selected = (request.command == COMMIT_PROOF)
-        .then(|| selected_commit(&request.input))
-        .transpose()?;
+    // The selection is terminal text: Git reads it below, only as the digits
+    // of one commit's ID, before any tool sees it.
+    let selected = (request.command == COMMIT_PROOF).then(|| {
+        request
+            .input
+            .as_str()
+            .unwrap_or_default()
+            .trim()
+            .to_string()
+    });
     let tool = match selected {
         Some(_) => Tool::Sykli,
         None => Tool::ALL
@@ -105,10 +111,11 @@ pub fn invoke(request: Invocation) -> Result<View> {
     let mut title = tool.title();
     let part = match (tool, &selected) {
         (Tool::Toimija, _) => sessions(&executable, worktree),
-        (Tool::Sykli, Some(hash)) => {
+        (Tool::Sykli, Some(selected)) => {
+            let commit = crate::core::resolve_commit(worktree, selected)?;
             title = "Sykli: Proof for Selected Commit";
-            text.push_str(&format!("\nSelected: {hash}"));
-            commit_proof(&executable, worktree, hash)
+            text.push_str(&format!("\nSelected: {}", selected.to_ascii_lowercase()));
+            commit_proof(&executable, worktree, &commit)
         }
         (Tool::Sykli, None) => proof(&executable, worktree),
         _ => {
@@ -495,27 +502,12 @@ fn proof(sykli: &Path, worktree: &Path) -> Part {
     part
 }
 
-/// The selected text as a commit hash: 4 to 64 hexadecimal digits, in lower
-/// case. Nothing else reaches Sykli, so a selection is never read as an
-/// option or a revision expression. A branch or tag whose whole name is
-/// hexadecimal can still pass: `commit_proof` then refuses an answer about a
-/// commit the selection does not abbreviate.
-fn selected_commit(input: &Value) -> Result<String> {
-    let hash = input.as_str().unwrap_or_default().trim();
-    if !(4..=64).contains(&hash.len()) || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err(Error::new(
-            "Select a commit hash in the terminal: 4 to 64 hexadecimal digits.",
-        ));
-    }
-    Ok(hash.to_ascii_lowercase())
-}
-
-/// What Sykli keeps for the commit `hash` names in `worktree`: its verdict,
-/// what that verdict establishes, and each run of the commit's tree.
-fn commit_proof(sykli: &Path, worktree: &Path, hash: &str) -> Part {
+/// What Sykli keeps for `commit`, a full commit ID, in `worktree`: its
+/// verdict, what that verdict establishes, and each run of the commit's tree.
+fn commit_proof(sykli: &Path, worktree: &Path, commit: &str) -> Part {
     const GROUP: &str = "Proof · sykli";
     let mut part = Part::default();
-    let args = ["status", "--commit", hash, "--json"];
+    let args = ["status", "--commit", commit, "--json"];
     let report = match tool_json("sykli", sykli, &args, worktree) {
         Ok(report)
             if report.code == Some(0) && report.json["schema"] == "sykli-commit-status.v1" =>
@@ -536,10 +528,10 @@ fn commit_proof(sykli: &Path, worktree: &Path, hash: &str) -> Part {
             return part;
         }
     };
-    // The answer must be about the selected commit, whatever sykli resolved.
-    let commit = text(&report["commit"]);
-    if !commit.to_ascii_lowercase().starts_with(hash) {
-        let detail = format!("sykli answered about commit {commit}, not {hash}");
+    // The answer must be about that commit, whatever sykli resolved.
+    let answered = text(&report["commit"]);
+    if answered != commit {
+        let detail = format!("sykli answered about commit {answered}, not {commit}");
         part.notice(GROUP, "Unknown", &detail);
         return part;
     }
@@ -590,7 +582,7 @@ fn commit_proof(sykli: &Path, worktree: &Path, hash: &str) -> Part {
         }
     }
     let mut list = |label: &str, detail: &str| part.list.push(row(GROUP, label, detail));
-    list("Commit", &commit);
+    list("Commit", commit);
     let verdict = format!(
         "{} · contract {}",
         text(&report["verdict"]),
@@ -642,6 +634,8 @@ fn commit_proof(sykli: &Path, worktree: &Path, hash: &str) -> Part {
                     format!("{} {}{attempts}", text(&task["name"]), text(&task["state"]))
                 };
                 match tasks.as_slice() {
+                    // Sykli lists none for a run it could not read.
+                    [] if run["state"] == "unreadable" => "tasks unknown".into(),
                     [] => "no tasks listed".into(),
                     tasks => tasks.iter().map(task).collect::<Vec<_>>().join(" · "),
                 }

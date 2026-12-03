@@ -92,9 +92,11 @@ knowledge (`ohjaa brief --knowledge-only`) and the recorded token usage
 offers only those it finds and passes each tool's path in the request's
 `tools`. A tool's own word that its report is partial becomes the view's
 `partial`; what a tool could not give is shown as unknown, never as none.
-The selected-commit command takes the selection only as 4 to 64 hexadecimal
-digits, so an option or a revision such as `HEAD~1` never reaches Sykli, and
-an answer about a commit the selection does not abbreviate is unknown.
+The selected-commit command reads the selection as Kajo's commit inspector
+does: 7 to 64 hexadecimal digits that Git resolves to the full ID of one
+commit. Sykli is asked about that full ID, so a branch or tag of the same
+name, an option or a revision such as `HEAD~1` never reaches it, and an
+answer about any other commit is unknown.
 From the Kajo checkout:
 
 ```sh
