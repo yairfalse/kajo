@@ -333,6 +333,9 @@ fn work(toimija: &Path, git: &Path, worktree: &Path) -> View {
         })
         .flatten();
     tips.extend(read_base.iter().map(|tip| (tip, true)));
+    // The base comes last, wherever Toimija lists it: every branch is laid
+    // out above the commit it is measured against, so each lane can end there.
+    tips.sort_by_key(|(_, is_base)| *is_base);
     let commit_of = |tip: &Value| tip["commit"].as_str().unwrap_or_default().to_string();
     let base_commit = tips
         .iter()
@@ -432,14 +435,14 @@ fn work(toimija: &Path, git: &Path, worktree: &Path) -> View {
             // Toimija groups the branches at one commit into one tip.
             in_progress += branches.len().max(1);
             if !sessions.is_empty() {
-                working += 1;
+                working += branches.len().max(1);
                 status.push(mark(&format!("{} working", sessions.len()), Tone::Accent));
             }
             status.push(proof_mark(&tip["proof"]));
             status.push(review_mark(&tip["review"]));
             if let Some(approval) = approval_mark(&tip["approval"]) {
                 if tip["approval"]["state"] == "needed" || tip["approval"]["state"] == "stale" {
-                    waiting += 1;
+                    waiting += branches.len().max(1);
                 }
                 status.push(approval);
             }

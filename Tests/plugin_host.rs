@@ -1340,8 +1340,36 @@ fn the_work_view_knows_the_base_by_its_commit_and_counts_branches() {
     );
     let text = reply["view"]["text"].as_str().unwrap();
     assert!(
-        text.ends_with("5 branches in progress against origin/main · 1 with someone working · 1 waiting for you"),
+        text.ends_with("5 branches in progress against origin/main · 3 with someone working · 3 waiting for you"),
         "{text}"
+    );
+}
+
+#[test]
+fn the_base_comes_last_wherever_toimija_lists_it() {
+    let workflow = Workflow::new();
+    let repo = work_repo(&workflow);
+    let mut report = graph_report(&repo);
+    // The base listed before a branch that diverges from it.
+    let lines = report["lines"].as_array_mut().unwrap();
+    let base = lines.pop().unwrap();
+    lines.insert(1, base);
+    workflow.says("toimija", &report.to_string(), 0);
+    let reply = workflow.reply("work");
+    let rows = reply["view"]["rows"].as_array().unwrap();
+    let labels: Vec<_> = rows
+        .iter()
+        .map(|row| row["label"].as_str().unwrap())
+        .collect();
+    assert_eq!(labels, ["Second change", "Aside", "First change", "Base"]);
+    // Every lane ends at the base: nothing runs past the last row.
+    assert!(rows[3]["graph"].get("down").is_none(), "{}", rows[3]);
+    assert!(rows[3]["graph"].get("pass").is_none(), "{}", rows[3]);
+    assert_eq!(
+        rows[3]["graph"]["up"].as_array().unwrap().len(),
+        2,
+        "{}",
+        rows[3]
     );
 }
 
