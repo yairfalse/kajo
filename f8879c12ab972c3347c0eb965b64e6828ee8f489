@@ -1,0 +1,36 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "f8879c12ab972c3347c0eb965b64e6828ee8f489",
+  "head": "f81b059ea14dc0febfa348da0e05cfaf806ef326",
+  "base": "0f60d20b0085602c3037b650e0069e2c8c407027",
+  "level": "look",
+  "findings": [
+    {
+      "level": "look",
+      "text": "`rust/git_workbench.rs:929` If the window widens and the fallback read of HEAD fails, the summary can claim it reached HEAD and then say HEAD could not be read."
+    },
+    {
+      "level": "look",
+      "text": "`rust/git_workbench.rs:1007` The synthetic-size test covers record selection but misses the end-to-end case where a wide graph hits the reply cap and must still serialize successfully with HEAD selected and omitted parents labeled."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [
+    "claude"
+  ],
+  "independent": "yes",
+  "at": 1796264488,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v3",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0,
+  "reviewer_program": {
+    "path": "/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js",
+    "sha256": "0e0c66f50074965a40cbd12f625b0a35963baf41bbd8c201a93e32fddbe2e073",
+    "interpreter": {
+      "path": "/opt/homebrew/Cellar/node/26.14.0/bin/node",
+      "sha256": "3d20eb74a0cc2d807e8b97a8b214010321592abe0c0f237b900e076fd5eefc2c"
+    }
+  },
+  "follows": "47c1c601fe05a3d2c835158141cad4487de38c86"
+}
