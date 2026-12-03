@@ -1,0 +1,35 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "386457ab2c5fa466920f20a995992118f2a15bef",
+  "head": "94fd51f0dc55a2a14a1531372b8f1682a40aaada",
+  "base": "8468eecc431987bc1ed68d10a8ac54c79ab2333f",
+  "level": "blocking",
+  "findings": [
+    {
+      "level": "blocking",
+      "text": "rust/commands.rs:646 A valid plugin command label made entirely of default-ignorable characters becomes blank in the palette and Describe dialog, leaving the command without a usable name."
+    },
+    {
+      "level": "look",
+      "text": "rust/bridge.rs:811 The byte-preserving path formatter only helps on Linux because the macOS plugin-loading bridge tries to serialize the resolved path as UTF-8 before Describe can escape invalid bytes."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [
+    "claude"
+  ],
+  "independent": "yes",
+  "at": 1796258681,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v2",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0,
+  "reviewer_program": {
+    "path": "/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js",
+    "sha256": "0e0c66f50074965a40cbd12f625b0a35963baf41bbd8c201a93e32fddbe2e073",
+    "interpreter": {
+      "path": "/opt/homebrew/Cellar/node/26.14.0/bin/node",
+      "sha256": "3d20eb74a0cc2d807e8b97a8b214010321592abe0c0f237b900e076fd5eefc2c"
+    }
+  }
+}
