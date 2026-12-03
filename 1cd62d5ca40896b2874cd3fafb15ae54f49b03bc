@@ -1,0 +1,51 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "1cd62d5ca40896b2874cd3fafb15ae54f49b03bc",
+  "head": "6ffe329e6ac441eed12a35f7cb5ac2f3a3f4bcee",
+  "base": "0f60d20b0085602c3037b650e0069e2c8c407027",
+  "level": "blocking",
+  "findings": [
+    {
+      "level": "blocking",
+      "text": "rust/graph.rs:87 A commit that names the current HEAD as a parent draws an edge into its reserved lane without starting that lane, so the edge stops before reaching the HEAD node."
+    },
+    {
+      "level": "blocking",
+      "text": "rust/git_workbench.rs:687 An unborn sibling worktree can contribute an all-zero object ID, which Git rejects and which prevents Git Graph from opening even in a healthy checkout."
+    },
+    {
+      "level": "blocking",
+      "text": "rust/git_workbench.rs:794 The commit limit can exclude the current worktree’s HEAD when another branch has a long history ahead of it, leaving the initial view without its promised HEAD row or selection."
+    },
+    {
+      "level": "blocking",
+      "text": "rust/git_workbench.rs:798 Once Git output hits the byte cap, “Show older commits” keeps fetching the same prefix and can offer the same 900-commit request indefinitely."
+    },
+    {
+      "level": "blocking",
+      "text": "rust/plugin_ui.rs:538 Both desktops suppress ASCII lanes across the entire view when any row has a laid-out graph, even though the plugin contract allows different rows to use different graph formats."
+    },
+    {
+      "level": "look",
+      "text": "rust/git_workbench.rs:816 The summary promises newest-first order, but `--topo-order` can put older commits ahead of newer ones to keep branch histories together."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [
+    "claude"
+  ],
+  "independent": "yes",
+  "at": 1796263830,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v3",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0,
+  "reviewer_program": {
+    "path": "/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js",
+    "sha256": "0e0c66f50074965a40cbd12f625b0a35963baf41bbd8c201a93e32fddbe2e073",
+    "interpreter": {
+      "path": "/opt/homebrew/Cellar/node/26.14.0/bin/node",
+      "sha256": "3d20eb74a0cc2d807e8b97a8b214010321592abe0c0f237b900e076fd5eefc2c"
+    }
+  }
+}
