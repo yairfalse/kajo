@@ -1488,7 +1488,9 @@ fn sykli_proof_status_marks_each_branch_and_offers_its_proof_and_findings() {
     report["branches"][0]["tree"] = json!("a".repeat(40));
     report["branches"][1]["tree"] = json!("b".repeat(40));
     report["branches"][1]["review"] = json!("blocking");
-    report["branches"][1]["land"] = json!({"person": "needed", "review": "on"});
+    // As sykli writes it: the approval's state, and the person patterns.
+    report["branches"][1]["land"] = json!({"approval": "needed", "person": ["CLAUDE.md"], "review": "on",
+        "needs": {"review": true, "person": true, "touched": ["CLAUDE.md"], "changes_land": false}, "approved_by": null});
     workflow.says("sykli", &report.to_string(), 0);
     let reply = workflow.reply("proof");
     let rows = reply["view"]["rows"].as_array().unwrap();
@@ -1730,6 +1732,11 @@ fn ohjaa_knowledge_groups_nodes_by_kind_and_shows_what_waits() {
         partial.contains("could read only part of what waits"),
         "{partial}"
     );
+    // When what waits cannot be read, its count is unknown, not 0.
+    workflow.says_to("ohjaa", "review", "", 1);
+    let reply = workflow.reply("knowledge");
+    let text = reply["view"]["text"].as_str().unwrap();
+    assert!(text.ends_with("what waits for you is unknown"), "{text}");
 }
 
 fn digest_report() -> Value {

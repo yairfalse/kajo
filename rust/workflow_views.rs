@@ -25,16 +25,24 @@ fn short(id: &str) -> &str {
     id.get(..12).unwrap_or(id)
 }
 
-/// Keep the rows one view can hold, and say how many were left out.
+/// The bytes of a reply kept for a view's title, text and partial note.
+const VIEW_ROOM: usize = 64 * 1024;
+
+/// Keep the rows one view can hold, by count and by the bytes of one reply,
+/// and say how many were left out.
 fn cut_rows(rows: &mut Vec<Row>) -> Option<String> {
-    let cut = rows
-        .len()
-        .checked_sub(plugin::ROW_LIMIT)
-        .filter(|&cut| cut > 0)?;
-    rows.truncate(plugin::ROW_LIMIT);
-    Some(format!(
-        "{cut} rows did not fit in one view and are not shown"
-    ))
+    let mut used = 0;
+    let mut keep = rows.len().min(plugin::ROW_LIMIT);
+    for (index, row) in rows.iter().enumerate().take(keep) {
+        used += serde_json::to_vec(row).map_or(plugin::REPLY_LIMIT, |bytes| bytes.len()) + 1;
+        if used > plugin::REPLY_LIMIT - VIEW_ROOM {
+            keep = index;
+            break;
+        }
+    }
+    let cut = rows.len() - keep;
+    rows.truncate(keep);
+    (cut > 0).then(|| format!("{cut} rows did not fit in one view and are not shown"))
 }
 
 // --- Sykli -----------------------------------------------------------------
@@ -66,9 +74,11 @@ fn sykli_review(review: &Value) -> Mark {
     }
 }
 
-/// What `sykli status` says of a person's approval, where one is asked.
+/// What `sykli status` says of a person's approval (`land.approval`; its
+/// `land.person` lists the path patterns that ask for one), where it says
+/// anything worth a mark.
 fn sykli_person(land: &Value) -> Option<Mark> {
-    match land["person"].as_str()? {
+    match land["approval"].as_str()? {
         "needed" => Some(mark("needs you", Tone::Warn)),
         "stale" => Some(mark("approve again", Tone::Warn)),
         "approved" => Some(mark("approved", Tone::Good)),
@@ -193,11 +203,12 @@ pub(crate) fn review_findings(git: &Path, worktree: &Path, input: &Value) -> Res
             rows.push(item);
         }
     }
-    rows.truncate(plugin::ROW_LIMIT);
+    let partial = cut_rows(&mut rows);
     Ok(View {
         title,
         text: summary,
         rows,
+        partial,
         compact: true,
         ..View::default()
     })
@@ -313,14 +324,15 @@ pub(crate) fn knowledge(ohjaa: &Path, worktree: &Path) -> View {
     let mut partial = Vec::new();
     let mut rows = Vec::new();
     // What waits for a person comes first.
-    let mut waiting = 0;
+    // How many proposals wait: unknown until Ohjaa says.
+    let mut waiting = Some(0);
     match tool_text(ohjaa, &["review", "--list"], worktree) {
         Ok((list, code @ Some(0 | 4), stderr)) => {
             for (label, detail) in waiting_items(&list) {
                 let mut item = row("Waiting for you", &label, &detail);
                 item.marks = vec![mark("waiting", Tone::Warn)];
                 rows.push(item);
-                waiting += 1;
+                waiting = waiting.map(|count| count + 1);
             }
             // Exit 4: some proposals could not be read; the rest are kept.
             if code == Some(4) {
@@ -338,11 +350,13 @@ pub(crate) fn knowledge(ohjaa: &Path, worktree: &Path) -> View {
             );
             rows.push(row("Waiting for you", "Unknown", &why));
             partial.push(why);
+            waiting = None;
         }
         Err(error) => {
             let why = format!("Could not ask ohjaa what waits: {error}");
             rows.push(row("Waiting for you", "Unknown", &why));
             partial.push(why);
+            waiting = None;
         }
     }
     let (mut current, mut unread) = (0, Vec::new());
@@ -412,7 +426,13 @@ pub(crate) fn knowledge(ohjaa: &Path, worktree: &Path) -> View {
     let nodes = if current == 1 { "node" } else { "nodes" };
     View {
         title,
-        text: format!("{heading}\n{current} current {nodes} · {waiting} waiting for you"),
+        text: format!(
+            "{heading}\n{current} current {nodes} · {}",
+            waiting.map_or_else(
+                || "what waits for you is unknown".to_string(),
+                |waiting| format!("{waiting} waiting for you")
+            )
+        ),
         rows,
         partial: (!partial.is_empty()).then(|| clip(&partial.join(" "), plugin::PARTIAL_BYTES)),
         compact: true,
@@ -706,6 +726,26 @@ mod tests {
             ]
         );
         assert!(waiting_items("nothing is waiting for a decision\n").is_empty());
+    }
+
+    #[test]
+    fn rows_past_one_reply_s_bytes_are_cut_and_counted() {
+        // 200 rows of 8 KiB details: well under 1000 rows, over 1 MiB.
+        let detail = "d".repeat(plugin::DETAIL_BYTES - 100);
+        let mut rows: Vec<Row> = (0..200).map(|_| row("g", "l", &detail)).collect();
+        let note = cut_rows(&mut rows).expect("cut");
+        let bytes: usize = rows
+            .iter()
+            .map(|row| serde_json::to_vec(row).unwrap().len() + 1)
+            .sum();
+        assert!(bytes <= plugin::REPLY_LIMIT - VIEW_ROOM, "{bytes}");
+        assert_eq!(
+            note,
+            format!(
+                "{} rows did not fit in one view and are not shown",
+                200 - rows.len()
+            )
+        );
     }
 
     #[test]
