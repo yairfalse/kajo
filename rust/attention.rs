@@ -49,22 +49,28 @@ impl AttentionSignal {
         let mut signal = Self::new(token, reason.trim())?;
         signal.review = review;
         Ok(Request::new(
-            Selection::Attention,
+            if signal.review.is_some() {
+                Selection::Review
+            } else {
+                Selection::Attention
+            },
             serde_json::to_string(&signal)?,
             None,
         ))
     }
 
     pub fn read(request: Request) -> Result<Self> {
+        let is_review = matches!(request.kind, Selection::Review);
+        let limit = if is_review { 8192 } else { 1024 };
         if request.version != VERSION
-            || !matches!(request.kind, Selection::Attention)
+            || !matches!(request.kind, Selection::Attention | Selection::Review)
             || request.directory.is_some()
-            || request.value.len() > 8192
+            || request.value.len() > limit
         {
             return Err(Error::new("Invalid attention request."));
         }
         let signal: Self = serde_json::from_str(&request.value)?;
-        if signal.review.is_none() && request.value.len() > 1024 {
+        if signal.review.is_some() != is_review {
             return Err(Error::new("Invalid attention request."));
         }
         let mut validated = Self::new(&signal.token, &signal.reason)?;

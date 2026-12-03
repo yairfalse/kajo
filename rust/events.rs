@@ -90,7 +90,7 @@ pub(crate) fn serve_publications(
             return;
         }
         if let Err(error) = server.serve(|request| {
-            if matches!(request.kind, Selection::Attention) {
+            if matches!(request.kind, Selection::Attention | Selection::Review) {
                 let signal = AttentionSignal::read(request)?;
                 let reason = signal.reason.clone();
                 let review = signal.review.clone();

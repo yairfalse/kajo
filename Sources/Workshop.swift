@@ -117,7 +117,7 @@ final class Workshop: ObservableObject {
             DispatchQueue.main.sync {
                 showPublication(view, from: terminals.active)
             }
-        } else if request.kind == .attention {
+        } else if request.kind == .attention || request.kind == .review {
             let signal = try AttentionSignal.read(request)
             let receipt = UUID().uuidString.replacingOccurrences(of: "-", with: "")
             let (workspace, source) = try DispatchQueue.main.sync {

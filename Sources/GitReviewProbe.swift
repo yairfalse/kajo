@@ -149,7 +149,7 @@ extension KajoApp {
                 "token": origin.token, "reason": "Two checks passed",
                 "review": ["worktree": workspace, "diagnostic": reference]
             ])
-            let handoff = Request(kind: .attention, value: String(decoding: payload, as: UTF8.self))
+            let handoff = Request(kind: .review, value: String(decoding: payload, as: UTF8.self))
             let snapshot = try await Task.detached {
                 try LocalTransport.publish(handoff, directory: directory)
                 return try ContextSnapshot.load(workspace: workspace)

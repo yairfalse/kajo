@@ -45,8 +45,8 @@ On macOS it waits behind an open view, as an ordinary publication does.
 An invalid or unavailable reference fails without changing the open view.
 The reference identifies local data; it is not a credential.
 
-`kajo review SUMMARY [SAVED_DIAGNOSTIC]` uses the attention token and adds a
-`review` object to the attention `value`: the canonical `worktree` root
+`kajo review SUMMARY [SAVED_DIAGNOSTIC]` uses a separate `review` kind with
+the attention token and reason plus a `review` object in `value`: the canonical `worktree` root
 and, if supplied, `diagnostic`, a saved result reference from that worktree
 in the same profile. A review payload is at most 8 KiB. Kajo validates the
 target and reference before marking the terminal. The review stays in the

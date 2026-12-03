@@ -80,7 +80,9 @@ fn attention_wire_keeps_the_review_target_separate_from_the_pane() {
         "reason": "Two checks passed",
         "review": {"worktree": "/tmp/worktree"}
     });
-    let request = Request::new(Selection::Attention, payload.to_string(), None);
+    let incorrect = Request::new(Selection::Attention, payload.to_string(), None);
+    assert!(crate::attention::AttentionSignal::read(incorrect).is_err());
+    let request = Request::new(Selection::Review, payload.to_string(), None);
     let signal = crate::attention::AttentionSignal::read(request).unwrap();
     assert_eq!(serde_json::to_value(signal).unwrap(), payload);
 }
