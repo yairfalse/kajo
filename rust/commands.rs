@@ -643,7 +643,12 @@ impl Registry {
                         // so nothing Kajo shows from them can add a line.
                         entry: Entry {
                             id: one_line(&format!("{}.{}", provider.id, command.id)),
-                            title: one_line(&command.label),
+                            // A label that shows nothing is no name: use the ID.
+                            title: Some(one_line(&command.label))
+                                .filter(|title| !title.trim().is_empty())
+                                .unwrap_or_else(|| {
+                                    one_line(&format!("{}.{}", provider.id, command.id))
+                                }),
                             detail: format!(
                                 "{} · {}{}",
                                 one_line(&provider.label),
@@ -1282,6 +1287,21 @@ mod tests {
         // The palette row is one line too.
         let row = registry.entries(true);
         assert_eq!(row[0].title, "Show Shortcut: ⌘Q");
+    }
+
+    #[test]
+    fn a_plugin_command_whose_label_shows_nothing_is_named_by_its_id() {
+        let mut manifest = registry_manifest();
+        manifest.commands[0].label = "\u{200b}\u{202e} \u{feff}".into();
+        let registry = Registry::new(
+            Platform::Mac,
+            &all_builtin_ids(),
+            &[manifest],
+            Bindings::new(),
+        );
+        assert_eq!(registry.entries(true)[0].title, "example.review.show");
+        let help = registry.describe("example.review.show").unwrap();
+        assert_eq!(help.title, "example.review.show");
     }
 
     #[test]
