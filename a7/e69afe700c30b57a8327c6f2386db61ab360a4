@@ -1,0 +1,37 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "a7e69afe700c30b57a8327c6f2386db61ab360a4",
+  "head": "6c42f1ea5405c04b9a721bb4da5c517c57b4de93",
+  "base": "1c73a90fd19c1ce97b58a4b1068f77f6c6b2722c",
+  "level": "look",
+  "findings": [
+    {
+      "level": "look",
+      "text": "rust/workflow.rs:1004 Folding branch warnings into the end of a single-line detail can hide why proof is unknown until the reader hovers over the row."
+    },
+    {
+      "level": "look",
+      "text": "docs/engineering-round.md:7 The direct `kajo --views-probe` invocation saves images only when `KAJO_PROBE_IMAGES` names an absolute directory, while `make probe-views` sets that directory to `.build/views`."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [
+    "codex",
+    "claude"
+  ],
+  "independent": "no",
+  "at": 1796301526,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v3",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0,
+  "reviewer_program": {
+    "path": "/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js",
+    "sha256": "0e0c66f50074965a40cbd12f625b0a35963baf41bbd8c201a93e32fddbe2e073",
+    "interpreter": {
+      "path": "/opt/homebrew/Cellar/node/26.14.0/bin/node",
+      "sha256": "3d20eb74a0cc2d807e8b97a8b214010321592abe0c0f237b900e076fd5eefc2c"
+    }
+  },
+  "follows": "0ea4ec4fa6c3d6e91c7495773c84fe1d3b705ab3"
+}
