@@ -28,7 +28,10 @@
   ],
   "independent": "yes",
   "at": 1796257058,
-  "overruled": null,
+  "overruled": {
+    "why": "unknown, never a false pass",
+    "at": 1796257319
+  },
   "prompt": "sykli-review-prompt.v2",
   "addressed_reviewer": false,
   "verdict_like_lines": 0,
