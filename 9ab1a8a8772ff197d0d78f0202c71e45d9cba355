@@ -1,0 +1,35 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "9ab1a8a8772ff197d0d78f0202c71e45d9cba355",
+  "head": "0a06f4a2cf9e8d6af32578cb1ab378d4d157ec90",
+  "base": "eb394b54dbe47769a1fbec68c9f22c82b298d00d",
+  "level": "blocking",
+  "findings": [
+    {
+      "level": "blocking",
+      "text": "rust/workflow.rs:541 A hex-named branch or tag can resolve an ambiguous abbreviation to one of several matching commits, and the prefix check accepts its proof as if the selection identified that commit uniquely."
+    },
+    {
+      "level": "look",
+      "text": "rust/workflow.rs:623 An unreadable run whose tree is known shows `no tasks listed` because Sykli emits an empty task list for it, so the row should say the tasks are unknown."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [
+    "claude"
+  ],
+  "independent": "yes",
+  "at": 1796256426,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v2",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0,
+  "reviewer_program": {
+    "path": "/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js",
+    "sha256": "0e0c66f50074965a40cbd12f625b0a35963baf41bbd8c201a93e32fddbe2e073",
+    "interpreter": {
+      "path": "/opt/homebrew/Cellar/node/26.14.0/bin/node",
+      "sha256": "3d20eb74a0cc2d807e8b97a8b214010321592abe0c0f237b900e076fd5eefc2c"
+    }
+  }
+}
