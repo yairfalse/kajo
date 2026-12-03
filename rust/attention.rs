@@ -10,7 +10,7 @@ pub fn issue_attention_token() -> Result<String> {
     Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct AttentionSignal {
     token: String,
     pub reason: String,

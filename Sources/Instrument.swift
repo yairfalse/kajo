@@ -768,10 +768,12 @@ struct ContextSnapshot: Decodable, Sendable {
     let records: [Record]
     let groups: [Group]
     let historyTrimmed: Bool
+    let reviewDiagnostics: [UInt64]?
 
     private enum CodingKeys: String, CodingKey {
         case through, checkpoint, revision, changes, records, groups
         case revisionStatus = "revision_status", historyTrimmed = "history_trimmed"
+        case reviewDiagnostics = "review_diagnostics"
     }
 
     var markReviewed: ContextAction { .checkpoint(through: through, revision: revision, changes: changes) }

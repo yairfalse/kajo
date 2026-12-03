@@ -460,8 +460,8 @@ impl Workshop {
                 }
                 let _ = ack.send(result);
             }
-            Event::CancelAttention((workspace, source)) => {
-                self.deck.dismiss_attention(&workspace, &source);
+            Event::ReviewOrigin(signal, receipt, ack) => {
+                let _ = ack.send(self.deck.attention_route(&signal, &receipt));
             }
             Event::Present(view, pane, ack) => {
                 panel.layout.set_visible(true);

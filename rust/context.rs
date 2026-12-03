@@ -132,6 +132,8 @@ pub struct Snapshot {
     /// Record IDs as Return shows them, so both desktops group alike.
     pub groups: Vec<Group>,
     pub history_trimmed: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub review_diagnostics: Vec<u64>,
 }
 
 /// A Return section. Outstanding attention comes first; new publications are
@@ -333,6 +335,17 @@ pub fn attention_roots(data: &Path) -> Result<Vec<String>> {
 pub fn snapshot(data: &Path, workspace: &str) -> Result<Snapshot> {
     let workspace = workspace_key(workspace)?;
     let mut store = load(data)?;
+    let review_diagnostics = store
+        .areas
+        .get(workspace)
+        .into_iter()
+        .flat_map(|area| &area.records)
+        .filter_map(|record| {
+            let review = record.review.as_ref()?;
+            let reference = review.diagnostic.as_deref()?;
+            find_saved_result(&store, reference, Some(&review.worktree)).map(|_| record.id)
+        })
+        .collect();
     let mut area = store.areas.remove(workspace).unwrap_or_default();
     let path = Path::new(workspace);
     let (revision, changes, revision_status) = if !path.is_dir() {
@@ -357,6 +370,7 @@ pub fn snapshot(data: &Path, workspace: &str) -> Result<Snapshot> {
         changes,
         records: area.records,
         history_trimmed: area.history_trimmed,
+        review_diagnostics,
     })
 }
 
@@ -770,7 +784,18 @@ fn saved_result(store: &Store, reference: &str, workspace: Option<&str>) -> Resu
             "Expected a result reference from `kajo result save`.",
         ));
     }
-    let evidence = store
+    let evidence = find_saved_result(store, reference, workspace).ok_or_else(|| {
+        Error::new("This result was not retained or is no longer available in this Kajo profile.")
+    })?;
+    Ok(serde_json::from_str(evidence.get())?)
+}
+
+fn find_saved_result<'a>(
+    store: &'a Store,
+    reference: &str,
+    workspace: Option<&str>,
+) -> Option<&'a RawValue> {
+    store
         .areas
         .iter()
         .filter(|(root, _)| workspace.is_none_or(|workspace| root.as_str() == workspace))
@@ -782,14 +807,8 @@ fn saved_result(store: &Store, reference: &str, workspace: Option<&str>) -> Resu
                         .as_deref()
                         .is_some_and(|saved| saved.eq_ignore_ascii_case(reference))
             })?;
-            area.evidence.get(&entry.id)
+            area.evidence.get(&entry.id).map(Box::as_ref)
         })
-        .ok_or_else(|| {
-            Error::new(
-                "This result was not retained or is no longer available in this Kajo profile.",
-            )
-        })?;
-    Ok(serde_json::from_str(evidence.get())?)
 }
 
 pub fn review_view(

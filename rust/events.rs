@@ -20,7 +20,7 @@ pub(crate) type PublicationAck = mpsc::Sender<(Option<SourceRoute>, ViewData)>;
 pub(crate) enum Event {
     Ready(PathBuf, Workspace),
     Attention(AttentionSignal, String, mpsc::Sender<Result<SourceRoute>>),
-    CancelAttention(SourceRoute),
+    ReviewOrigin(AttentionSignal, String, mpsc::Sender<Result<SourceRoute>>),
     Present(ViewData, Option<String>, Option<PublicationAck>),
     Worktree(String, Result<String>),
     Status(String),
@@ -99,8 +99,13 @@ pub(crate) fn serve_publications(
                 }
                 let receipt = issue_attention_token()?;
                 let (ack, applied) = mpsc::channel();
+                let event = if review.is_some() {
+                    Event::ReviewOrigin(signal.clone(), receipt.clone(), ack)
+                } else {
+                    Event::Attention(signal.clone(), receipt.clone(), ack)
+                };
                 publisher
-                    .send(Event::Attention(signal, receipt, ack))
+                    .send(event)
                     .map_err(|_| Error::new("Kajo is closing."))?;
                 let (workspace, source) = applied
                     .recv()
@@ -110,13 +115,21 @@ pub(crate) fn serve_publications(
                     &data,
                     &workspace,
                     &reason,
-                    Some(source.clone()),
+                    Some(source),
                     review,
                 ) {
                     let _ = publisher.send(Event::Status(format!("Return: {error}")));
                     if is_review {
-                        let _ = publisher.send(Event::CancelAttention((workspace, source)));
                         return Err(error);
+                    }
+                } else if is_review {
+                    let (ack, marked) = mpsc::channel();
+                    // The durable review is still useful if its origin closed.
+                    if publisher
+                        .send(Event::Attention(signal, receipt, ack))
+                        .is_ok()
+                    {
+                        let _ = marked.recv();
                     }
                 }
                 return Ok(());

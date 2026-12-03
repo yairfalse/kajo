@@ -293,19 +293,24 @@ impl Pane {
         }
         let mut groups = snapshot.groups.iter().peekable();
         if let Some(group) = groups.next_if(|group| group.kind == GroupKind::Attention) {
-            self.render_group(group, &snapshot.records, &shells);
+            self.render_group(group, &snapshot, &shells);
         }
         self.render_live_shells(&shells);
         for group in groups {
-            self.render_group(group, &snapshot.records, &shells);
+            self.render_group(group, &snapshot, &shells);
         }
     }
 
-    fn render_group(self: &Rc<Self>, group: &Group, records: &[Record], shells: &[LiveShell]) {
+    fn render_group(self: &Rc<Self>, group: &Group, snapshot: &Snapshot, shells: &[LiveShell]) {
         let section = section(&self.content, group.title);
         for id in &group.records {
-            if let Some(record) = records.iter().find(|record| record.id == *id) {
-                self.record_row(&section, record, shells);
+            if let Some(record) = snapshot.records.iter().find(|record| record.id == *id) {
+                self.record_row(
+                    &section,
+                    record,
+                    shells,
+                    snapshot.review_diagnostics.contains(id),
+                );
             }
         }
     }
@@ -335,7 +340,13 @@ impl Pane {
         }
     }
 
-    fn record_row(self: &Rc<Self>, group: &gtk::Box, record: &Record, shells: &[LiveShell]) {
+    fn record_row(
+        self: &Rc<Self>,
+        group: &gtk::Box,
+        record: &Record,
+        shells: &[LiveShell],
+        diagnostic_available: bool,
+    ) {
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
         let text = gtk::Box::new(gtk::Orientation::Vertical, 3);
         text.set_hexpand(true);
@@ -369,12 +380,16 @@ impl Pane {
                     context::review_view(data, workspace, id, ReviewAction::Diff)
                 });
             }));
-            if review.diagnostic.is_some() {
+            if diagnostic_available {
                 actions.append(&action_button("Open Saved Diagnostic", self, move |pane| {
                     pane.open_view("Opening the saved diagnostic…", move |data, workspace| {
                         context::review_view(data, workspace, id, ReviewAction::Diagnostic)
                     });
                 }));
+            } else if review.diagnostic.is_some() {
+                let missing = label("Saved diagnostic no longer available.");
+                missing.add_css_class("dim-label");
+                text.append(&missing);
             }
         }
         row.append(&text);

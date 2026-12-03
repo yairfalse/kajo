@@ -156,6 +156,7 @@ extension KajoApp {
             }.value
             guard let card = snapshot.records.first(where: { $0.review != nil }), card.outstanding,
                   card.source?.terminal == origin.sourceID, card.review?.worktree == workspace,
+                  snapshot.reviewDiagnostics?.contains(card.id) == true,
                   card.text == "Two checks passed" else {
                 throw KajoError("Return did not save the requested review with its live origin.")
             }
@@ -166,6 +167,23 @@ extension KajoApp {
                 throw KajoError("The review lost its actions or moved keyboard focus.")
             }
             print("PASS Kajo.app: a review links its live shell, diff and saved diagnostic without moving focus.")
+            // A directory in place of the lock rejects writes while the
+            // existing review and its diagnostic stay readable.
+            let lock = directory.appendingPathComponent("context.lock")
+            let backup = directory.appendingPathComponent("context.lock.backup")
+            try FileManager.default.moveItem(at: lock, to: backup)
+            do {
+                defer {
+                    try? FileManager.default.removeItem(at: lock)
+                    try? FileManager.default.moveItem(at: backup, to: lock)
+                }
+                try FileManager.default.createDirectory(at: lock, withIntermediateDirectories: false)
+                let accepted = try? await Task.detached { try LocalTransport.publish(handoff, directory: directory) }.value
+                guard accepted == nil, let receipt = card.source?.receipt, origin.attentionReceipt == receipt else {
+                    throw KajoError("A failed review save displaced the older attention badge.")
+                }
+            }
+            print("PASS Kajo.app: a failed review save leaves the earlier attention badge alone.")
             try await openHistory()
             let request = Request(kind: .saved, value: reference)
             try await Task.detached { try LocalTransport.publish(request, directory: directory) }.value

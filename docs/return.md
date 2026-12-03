@@ -136,6 +136,7 @@ shell used `cd`. Return still belongs to the shell's starting workspace.
 
 **Open Live Diff** reads the worktree's current staged and unstaged changes;
 it does not compare committed branches. **Open Saved Diagnostic** shows the
-retained excerpt, not today's file. **Go to Terminal** is available while
+retained excerpt, not today's file. If Return trims or clears that saved
+excerpt, the review says it is no longer available. **Go to Terminal** is available while
 the originating shell lives. None of these actions dismisses the request
 or independently verifies a claim made by the tool.

@@ -126,11 +126,14 @@ fn a_review_can_only_attach_a_retained_diagnostic_from_its_named_checkout() {
     let snapshot = context::snapshot(&fixture.0, "/origin").unwrap();
     let id = snapshot.records[0].id;
     assert!(snapshot.records[0].outstanding);
+    assert_eq!(snapshot.review_diagnostics, [id]);
     let saved =
         context::review_view(&fixture.0, "/origin", id, context::ReviewAction::Diagnostic).unwrap();
     assert_eq!(saved.text, "original line");
     assert!(context::snapshot(&fixture.0, "/origin").unwrap().records[0].outstanding);
     context::change(&fixture.0, worktree, context::Action::Clear).unwrap();
+    let updated = context::snapshot(&fixture.0, "/origin").unwrap();
+    assert!(updated.records[0].outstanding && updated.review_diagnostics.is_empty());
     assert!(
         context::review_view(&fixture.0, "/origin", id, context::ReviewAction::Diagnostic).is_err()
     );

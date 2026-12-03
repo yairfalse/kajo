@@ -604,15 +604,20 @@ final class TerminalDeck: ObservableObject {
     /// Mark the pane a `kajo attention` request names. Its shell must have
     /// started, so a request cannot reach a pane that never ran.
     func note(_ request: Request, signal: AttentionSignal, receipt: String) throws -> (String, ContextSource) {
-        guard sessions.contains(where: {
-            $0.token == signal.token && !$0.finished && ($0.terminal.process?.shellPid ?? 0) > 0
-        }) else {
-            throw KajoError("No open Kajo terminal matches this attention token.")
-        }
+        _ = try attentionRoute(signal, receipt: receipt)
         let noted = try DeckModel.noteAttention(request, receipt: receipt)
         show(noted.view)
         status = "A terminal requested attention. Press ⌘⇧N to go there."
         return (noted.result.workspace, noted.result.source)
+    }
+
+    func attentionRoute(_ signal: AttentionSignal, receipt: String) throws -> (String, ContextSource) {
+        guard let session = sessions.first(where: {
+            $0.token == signal.token && !$0.finished && ($0.terminal.process?.shellPid ?? 0) > 0
+        }) else {
+            throw KajoError("No open Kajo terminal matches this attention token.")
+        }
+        return (session.workspaceKey, ContextSource(terminal: session.sourceID, receipt: receipt))
     }
 
     func dismissAttention(_ source: ContextSource, workspace: String) {

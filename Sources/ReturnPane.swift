@@ -181,10 +181,13 @@ struct ReturnPane: View {
                     .lineLimit(2).truncationMode(.middle).help(review.worktree).textSelection(.enabled)
                 HStack {
                     Button("Open Live Diff") { openReview(item.id, .diff) }
-                    if review.diagnostic != nil {
+                    if state.snapshot?.reviewDiagnostics?.contains(item.id) == true {
                         Button("Open Saved Diagnostic") { openReview(item.id, .diagnostic) }
                     }
                 }.controlSize(.small).disabled(state.working)
+                if review.diagnostic != nil && state.snapshot?.reviewDiagnostics?.contains(item.id) != true {
+                    Text("Saved diagnostic no longer available.").font(.caption).foregroundStyle(.secondary)
+                }
             }
             HStack {
                 switch item.kind {
