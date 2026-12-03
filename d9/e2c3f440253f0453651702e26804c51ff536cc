@@ -1,0 +1,22 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "d9e2c3f440253f0453651702e26804c51ff536cc",
+  "head": "aa9a4e599f37945929c70e9847a118367a637cde",
+  "base": "b425f5fa337c7298f17079fadb1984d44f15c969",
+  "level": "fine",
+  "findings": [],
+  "reviewer": "claude",
+  "authors": [
+    "codex"
+  ],
+  "independent": "yes",
+  "at": 1796301028,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v3",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0,
+  "reviewer_program": {
+    "path": "/Users/yair/.local/share/claude/versions/2.1.335",
+    "sha256": "b76fab0438c7eecafb5461d11bec1fa038268f393795bed932f3b124bb12d27c"
+  }
+}
