@@ -1,0 +1,35 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "3e393ac69685c582f771a5e6f9996552665cbfe7",
+  "head": "c1f9253aa7c1dd7d8e718718d5d577b412192165",
+  "base": "8468eecc431987bc1ed68d10a8ac54c79ab2333f",
+  "level": "blocking",
+  "findings": [
+    {
+      "level": "blocking",
+      "text": "`rust/commands.rs:893` — A plugin that holds a built-in command’s default shortcut can use Unicode line separators in its title to insert a fake Kajo help line into the built-in command’s Describe dialog."
+    },
+    {
+      "level": "look",
+      "text": "`rust/commands.rs:871` — When two saved bindings spell the same chord differently, Describe says another command already holds the key even though that command only gains it after Use Default."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [
+    "claude"
+  ],
+  "independent": "yes",
+  "at": 1796258266,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v2",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0,
+  "reviewer_program": {
+    "path": "/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js",
+    "sha256": "0e0c66f50074965a40cbd12f625b0a35963baf41bbd8c201a93e32fddbe2e073",
+    "interpreter": {
+      "path": "/opt/homebrew/Cellar/node/26.14.0/bin/node",
+      "sha256": "3d20eb74a0cc2d807e8b97a8b214010321592abe0c0f237b900e076fd5eefc2c"
+    }
+  }
+}
