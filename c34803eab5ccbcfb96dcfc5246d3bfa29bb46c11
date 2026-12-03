@@ -1,0 +1,39 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "c34803eab5ccbcfb96dcfc5246d3bfa29bb46c11",
+  "head": "2b1a57371b07a0079df59a041084df2f8f6ee23b",
+  "base": "8468eecc431987bc1ed68d10a8ac54c79ab2333f",
+  "level": "blocking",
+  "findings": [
+    {
+      "level": "blocking",
+      "text": "`rust/commands.rs:880` permits a plugin label to open a right-to-left override that can reorder Kajo’s provenance text and the executable path that follows it."
+    },
+    {
+      "level": "blocking",
+      "text": "`rust/commands.rs:459` leaves invisible characters such as U+034F COMBINING GRAPHEME JOINER unescaped, so two distinct executable paths can look identical in Describe."
+    },
+    {
+      "level": "look",
+      "text": "`rust/palette.rs:732` tests Describe by emitting a click directly, leaving the documented Alt+D shortcut and the dialog’s Set Shortcut button unverified."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [
+    "claude"
+  ],
+  "independent": "yes",
+  "at": 1796258581,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v2",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0,
+  "reviewer_program": {
+    "path": "/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js",
+    "sha256": "0e0c66f50074965a40cbd12f625b0a35963baf41bbd8c201a93e32fddbe2e073",
+    "interpreter": {
+      "path": "/opt/homebrew/Cellar/node/26.14.0/bin/node",
+      "sha256": "3d20eb74a0cc2d807e8b97a8b214010321592abe0c0f237b900e076fd5eefc2c"
+    }
+  }
+}
