@@ -423,6 +423,21 @@ fn one_line(text: &str) -> String {
         .collect()
 }
 
+/// `text` on one line and exactly: a backslash, a control character or a
+/// line separator is escaped (`\\`, `\n`, `\u{2028}`), never replaced, so
+/// two different paths never read the same.
+fn exact_line(text: &str) -> String {
+    text.chars()
+        .map(|ch| {
+            if ch == '\\' || ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') {
+                ch.escape_debug().to_string()
+            } else {
+                ch.to_string()
+            }
+        })
+        .collect()
+}
+
 fn spoken_list(names: &[String]) -> String {
     match names {
         [] => String::new(),
@@ -616,7 +631,7 @@ impl Registry {
                         },
                         plugin_id: one_line(&provider.id),
                         plugin_label: one_line(&provider.label),
-                        executable: one_line(&provider.executable.display().to_string()),
+                        executable: exact_line(&provider.executable.display().to_string()),
                         context: command.context,
                         confirm: command.confirm,
                     })
@@ -855,26 +870,33 @@ impl Registry {
         // What a binding did to this command's defaults, and what Use Default
         // would bring back, worked out by doing it on a copy: never a default
         // another command holds or would take.
-        let restored = {
+        let (restored, after) = {
             let mut draft = self.clone();
             draft.set_bindings(self.assign(id, &Choice::Default)?.bindings);
-            draft.shortcuts(id)
+            (draft.shortcuts(id), draft)
         };
         let (free, taken): (Vec<Chord>, Vec<Chord>) = defaults
             .iter()
             .cloned()
             .partition(|chord| restored.contains(chord));
+        // Each default it would not get back, and the command that would run it.
+        let elsewhere = taken
+            .iter()
+            .map(|chord| {
+                let owner = after.command_for(chord);
+                let owner = owner.and_then(|owner| after.title_of(&owner));
+                format!(
+                    "{} would run {}",
+                    chord.label(self.platform),
+                    owner.unwrap_or_else(|| "another command".into())
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
         let reset = match (free.as_slice(), taken.as_slice()) {
             (_, []) => format!("Use Default brings back {}.", labels(&free)),
-            ([], taken) => format!(
-                "Use Default brings none back, as another command's binding takes {}.",
-                labels(taken)
-            ),
-            (free, taken) => format!(
-                "Use Default brings back {}; another command's binding takes {}.",
-                labels(free),
-                labels(taken)
-            ),
+            ([], _) => format!("Use Default brings none back: {elsewhere}."),
+            (free, _) => format!("Use Default brings back {}; {elsewhere}.", labels(free)),
         };
         match self.override_for(id) {
             Some(None) if !defaults.is_empty() => {
@@ -1073,7 +1095,7 @@ mod tests {
         let text = registry.describe("builtin.inspect-commit").unwrap().text;
         assert!(
             text.contains(
-                "\nIts shortcut was removed; Use Default brings none back, as another command's binding takes ⇧⌘I.\n"
+                "\nIts shortcut was removed; Use Default brings none back: ⇧⌘I would run Show Review.\n"
             ),
             "{text}"
         );
@@ -1110,7 +1132,7 @@ mod tests {
         );
         assert_eq!(
             lines[2],
-            "From: the Evil Shortcut: ⌘Q  plugin (example.review), which runs /bin/cat Asks before each run"
+            "From: the Evil Shortcut: ⌘Q  plugin (example.review), which runs /bin/cat\\nAsks before each run"
         );
         // Only Kajo's own lines follow: the real confirmation and shortcut.
         assert_eq!(
@@ -1139,7 +1161,7 @@ mod tests {
         assert!(text.contains("\nShortcut: ⇧⌘I\n"), "{text}");
         assert!(
             text.contains(
-                "\nYou set its shortcut; Use Default brings none back, as another command's binding takes ⇧⌘I.\n"
+                "\nYou set its shortcut; Use Default brings none back: ⇧⌘I would run Show Review.\n"
             ),
             "{text}"
         );
@@ -1148,6 +1170,28 @@ mod tests {
             .unwrap();
         registry.set_bindings(reset.bindings);
         assert!(registry.shortcuts("builtin.inspect-commit").is_empty());
+    }
+
+    #[test]
+    fn describing_shows_a_programs_path_exactly_on_one_line() {
+        let path = |executable: &str| {
+            let mut manifest = registry_manifest();
+            manifest.executable = executable.into();
+            let registry = Registry::new(
+                Platform::Mac,
+                &all_builtin_ids(),
+                &[manifest],
+                Bindings::new(),
+            );
+            let text = registry.describe("example.review.show").unwrap().text;
+            let from = text.lines().find(|line| line.starts_with("From:")).unwrap();
+            from.rsplit_once("which runs ").unwrap().1.to_string()
+        };
+        // Different paths never look the same.
+        assert_eq!(path("/opt/a b"), "/opt/a b");
+        assert_eq!(path("/opt/a\nb"), "/opt/a\\nb");
+        assert_eq!(path("/opt/a\\nb"), "/opt/a\\\\nb");
+        assert_eq!(path("/opt/a\u{2028}b"), "/opt/a\\u{2028}b");
     }
 
     #[test]
