@@ -1,0 +1,36 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "2999a8766f8913b149f610dd249c20f25b863d89",
+  "head": "26397c5f1e19d611c4ebdb0bc8c94d9b263ce55b",
+  "base": "973df819ef595cafc150e56e26257c56dde8be05",
+  "level": "look",
+  "findings": [
+    {
+      "level": "look",
+      "text": "rust/workflow.rs:366 — If a tip falls outside the 5,000-commit Git walk, its lane silently loses its connection and the view gives no indication that the graph is incomplete."
+    },
+    {
+      "level": "look",
+      "text": "rust/workflow.rs:541 — The summary leaves the unit implicit in “someone working at 1” and “1 waiting for you,” so readers can still mistake tip counts for branch counts when several branches share a commit."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [
+    "claude"
+  ],
+  "independent": "yes",
+  "at": 1796293530,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v3",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0,
+  "reviewer_program": {
+    "path": "/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js",
+    "sha256": "0e0c66f50074965a40cbd12f625b0a35963baf41bbd8c201a93e32fddbe2e073",
+    "interpreter": {
+      "path": "/opt/homebrew/Cellar/node/26.14.0/bin/node",
+      "sha256": "3d20eb74a0cc2d807e8b97a8b214010321592abe0c0f237b900e076fd5eefc2c"
+    }
+  },
+  "follows": "ca82259aa801beb218068d7c8afe7064d6576385"
+}
