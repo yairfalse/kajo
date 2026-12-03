@@ -1313,6 +1313,57 @@ fn the_work_view_draws_the_base_when_toimija_leaves_it_out() {
 }
 
 #[test]
+fn the_work_view_knows_the_base_by_its_commit_and_counts_branches() {
+    let workflow = Workflow::new();
+    let repo = work_repo(&workflow);
+    let mut report = graph_report(&repo);
+    // The installed Toimija can list the base as an ordinary tip.
+    report["lines"][4]["graph"] = json!("* ");
+    // Branches that share a commit are one tip: three here, with a session
+    // and an approval asked, so a status mark must not be crowded out.
+    report["lines"][0]["tip"]["branches"] = json!(["second", "second-copy", "second-backup"]);
+    workflow.says("toimija", &report.to_string(), 0);
+    let reply = workflow.reply("work");
+    let rows = reply["view"]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 4, "the base once: {reply}");
+    assert_eq!(mark_words(&rows[3]), ["origin/main/quiet", "base/quiet"]);
+    assert_eq!(
+        mark_words(&rows[0]),
+        [
+            "second/accent",
+            "+2 more/quiet",
+            "1 working/accent",
+            "proven/good",
+            "blocking/bad",
+            "needs you/warn"
+        ]
+    );
+    let text = reply["view"]["text"].as_str().unwrap();
+    assert!(
+        text.ends_with("5 branches in progress against origin/main · 1 with someone working · 1 waiting for you"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_partial_report_without_tips_is_not_nothing_in_progress() {
+    let workflow = Workflow::new();
+    let repo = work_repo(&workflow);
+    let mut report = graph_report(&repo);
+    report["lines"] = json!([]);
+    report["warnings"] = json!(["git log failed"]);
+    workflow.says("toimija", &report.to_string(), 0);
+    let reply = workflow.reply("work");
+    let text = reply["view"]["text"].as_str().unwrap();
+    assert!(!text.contains("Nothing in progress"), "{text}");
+    assert!(
+        text.ends_with("No branch in progress that toimija could read."),
+        "{text}"
+    );
+    assert!(!reply["view"]["partial"].is_null());
+}
+
+#[test]
 fn the_work_view_says_when_it_used_toimijas_default_base() {
     let workflow = Workflow::new();
     let repo = work_repo(&workflow);

@@ -295,22 +295,31 @@ fn work(toimija: &Path, git: &Path, worktree: &Path) -> View {
         .map(str::to_string)
         .or(base.clone())
         .unwrap_or_else(|| "unknown".into());
+    // The base is the tip at the base's commit, however Toimija draws it.
+    let spec = format!("{shown_base}^{{commit}}");
+    let base_from_git = text_of(
+        git,
+        &["rev-parse", "--verify", "--quiet", &spec],
+        worktree,
+        4096,
+    )
+    .filter(|commit| !commit.is_empty());
     let mut tips: Vec<(&Value, bool)> = lines
         .iter()
         .filter(|line| line["tip"].is_object())
-        .map(|line| (&line["tip"], line["graph"] == "base"))
+        .map(|line| {
+            let tip = &line["tip"];
+            let at_base = base_from_git
+                .as_deref()
+                .is_some_and(|base| tip["commit"].as_str() == Some(base));
+            (tip, line["graph"] == "base" || at_base)
+        })
         .collect();
     // Toimija may leave the base out; read it from Git, so the branches
     // still meet somewhere. It is not added when Git cannot name it.
     let read_base = (!tips.iter().any(|(_, is_base)| *is_base))
         .then(|| {
-            let spec = format!("{shown_base}^{{commit}}");
-            let commit = text_of(
-                git,
-                &["rev-parse", "--verify", "--quiet", &spec],
-                worktree,
-                4096,
-            )?;
+            let commit = base_from_git.clone()?;
             let subject = text_of(
                 git,
                 &["log", "-1", "--format=%s", &commit, "--"],
@@ -401,7 +410,6 @@ fn work(toimija: &Path, git: &Path, worktree: &Path) -> View {
         if current {
             focus = Some(index);
         }
-        let mut marks = Vec::new();
         let tone = if *is_base {
             Tone::Quiet
         } else if current {
@@ -409,33 +417,31 @@ fn work(toimija: &Path, git: &Path, worktree: &Path) -> View {
         } else {
             Tone::Plain
         };
-        for branch in branches.iter().take(2) {
-            marks.push(mark(branch, tone));
-        }
-        if branches.len() > 2 {
-            marks.push(mark(&format!("+{} more", branches.len() - 2), Tone::Quiet));
-        }
         let sessions = tip["sessions"]
             .as_array()
             .map(Vec::as_slice)
             .unwrap_or_default();
         let mut detail = commit.get(..12).unwrap_or(&commit).to_string();
+        // Status first: branch names take the room that is left, so a mark
+        // such as `needs you` is never crowded out.
+        let mut status = Vec::new();
         if *is_base {
-            marks.push(mark("base", Tone::Quiet));
+            status.push(mark("base", Tone::Quiet));
             detail.push_str(" · the base the branches are measured against");
         } else {
-            in_progress += 1;
+            // Toimija groups the branches at one commit into one tip.
+            in_progress += branches.len().max(1);
             if !sessions.is_empty() {
                 working += 1;
-                marks.push(mark(&format!("{} working", sessions.len()), Tone::Accent));
+                status.push(mark(&format!("{} working", sessions.len()), Tone::Accent));
             }
-            marks.push(proof_mark(&tip["proof"]));
-            marks.push(review_mark(&tip["review"]));
+            status.push(proof_mark(&tip["proof"]));
+            status.push(review_mark(&tip["review"]));
             if let Some(approval) = approval_mark(&tip["approval"]) {
                 if tip["approval"]["state"] == "needed" || tip["approval"]["state"] == "stale" {
                     waiting += 1;
                 }
-                marks.push(approval);
+                status.push(approval);
             }
             if matches!(tip["proof"]["state"].as_str(), Some("unknown" | "other")) {
                 detail.push_str(&format!(" · proof: {}", text(&tip["proof"]["detail"])));
@@ -459,6 +465,23 @@ fn work(toimija: &Path, git: &Path, worktree: &Path) -> View {
                 detail.push_str(&format!(" · waits for a person: {}", waits.join(", ")));
             }
         }
+        let room = plugin::MARK_LIMIT.saturating_sub(status.len()).max(1);
+        let mut marks: Vec<Mark> = if branches.len() <= room {
+            branches.iter().map(|branch| mark(branch, tone)).collect()
+        } else {
+            let shown = room.saturating_sub(1).max(1);
+            let mut names: Vec<Mark> = branches
+                .iter()
+                .take(shown)
+                .map(|branch| mark(branch, tone))
+                .collect();
+            names.push(mark(
+                &format!("+{} more", branches.len() - shown),
+                Tone::Quiet,
+            ));
+            names
+        };
+        marks.extend(status);
         marks.truncate(plugin::MARK_LIMIT);
         let mut item = row("Work", &text(&tip["subject"]), &detail);
         item.marks = marks;
@@ -473,27 +496,6 @@ fn work(toimija: &Path, git: &Path, worktree: &Path) -> View {
         rows.push(item);
     }
     rows.truncate(plugin::ROW_LIMIT);
-    let plural = |count: usize, one: &str, many: &str| {
-        if count == 1 {
-            format!("1 {one}")
-        } else {
-            format!("{count} {many}")
-        }
-    };
-    let mut summary = format!("Worktree: {}\n", worktree.display());
-    if in_progress == 0 {
-        summary.push_str(&format!("Nothing in progress against {shown_base}."));
-    } else {
-        summary.push_str(&format!(
-            "{} in progress against {shown_base} · {working} with someone working · {waiting} waiting for you",
-            plural(in_progress, "branch", "branches")
-        ));
-    }
-    if base.is_none() {
-        summary.push_str(&format!(
-            "\norigin has no default branch here; toimija's own base ({shown_base}) is used."
-        ));
-    }
     let warnings: Vec<String> = report.json["warnings"]
         .as_array()
         .into_iter()
@@ -510,6 +512,29 @@ fn work(toimija: &Path, git: &Path, worktree: &Path) -> View {
     } else {
         None
     };
+    let plural = |count: usize, one: &str, many: &str| {
+        if count == 1 {
+            format!("1 {one}")
+        } else {
+            format!("{count} {many}")
+        }
+    };
+    let mut summary = format!("Worktree: {}\n", worktree.display());
+    if in_progress == 0 && partial.is_some() {
+        summary.push_str("No branch in progress that toimija could read.");
+    } else if in_progress == 0 {
+        summary.push_str(&format!("Nothing in progress against {shown_base}."));
+    } else {
+        summary.push_str(&format!(
+            "{} in progress against {shown_base} · {working} with someone working · {waiting} waiting for you",
+            plural(in_progress, "branch", "branches")
+        ));
+    }
+    if base.is_none() {
+        summary.push_str(&format!(
+            "\norigin has no default branch here; toimija's own base ({shown_base}) is used."
+        ));
+    }
     View {
         title: "Toimija: Work".into(),
         text: summary,
