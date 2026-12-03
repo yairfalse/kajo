@@ -413,7 +413,7 @@ enum WorkspaceNavigation {
     }
 }
 
-enum Selection: String, Codable { case commit, path, json, attention }
+enum Selection: String, Codable { case commit, path, json, attention, saved }
 
 struct AgentContext: Codable, Equatable {
     let worktree: String

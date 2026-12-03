@@ -37,4 +37,12 @@ closes:
 
 An unsuccessful request replies with `error` and leaves the current inspector intact. Unauthenticated connections are closed. Request and reply frames are capped at 1 MiB, with a 512 KiB inspection payload limit; JSON additionally has node-count and depth limits. The JSON view keeps object members in source order and shows every member of a repeated key, marked "(duplicate key)", because parsers disagree on which value wins. Git output that exceeds 512 KiB is visibly truncated. A commit inspection spends at most 10 seconds in Git, and `kajo` waits up to 20 seconds for the reply. The app handles up to eight requests at once, so a slow inspection does not hold up other publishers; further clients wait in its bounded listen backlog. Each socket frame has a deadline. If the app briefly runs out of file descriptors or memory, it pauses and keeps listening; if its listening socket fails, the window says so and Kajo must be restarted before it accepts publications again. A stale socket after app exit is reclaimed on the next launch under the instance lock. A successful publication associated with a matching live pane can be retained in [Return](return.md), subject to its storage bounds. Kajo does not store a raw request log.
 
+A `saved` request opens a previously retained result in the native inspector.
+Its `value` is the reference printed by `kajo result save`; it takes neither
+`directory` nor `pane`. It reads only the current profile's saved snapshot,
+does not inspect the current file, and does not create another Return entry.
+On macOS it waits behind an open view, as an ordinary publication does.
+An invalid or unavailable reference fails without changing the open view.
+The reference identifies local data; it is not a credential.
+
 On macOS and Linux, a separate `attention` request may mark one open tab. Its `value` is a JSON string containing `token` and `reason`, with no `directory`. Each Kajo-launched shell or agent receives a random, ephemeral `KAJO_ATTENTION_TOKEN`; a tool or hook can pass it via `kajo attention REASON`. Peer UID alone does not authorize marking a tab. The token routes the request; it does not isolate processes that run as the same user or prove the identity of a tool. A reason is nonempty and single-line (up to 256 UTF-8 bytes). The token stops working when the originating pane closes. A request cannot move focus, run a command, or update the inspector. The user decides when to jump to the next live request or dismiss a retained request in Return.

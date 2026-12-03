@@ -542,12 +542,13 @@ func verifyDesktop(appExecutable: URL, cliExecutable: URL, in dir: URL) throws {
     let startup = #"[[ -t 0 && -t 1 ]] && print -r -- "$PWD" > "$KAJO_DESKTOP_TEST_SHELL_MARKER""#
     try Data((startup + "\n").utf8).write(to: dir.appendingPathComponent(".zshrc"))
 
-    func launch(_ executable: URL, _ args: [String], input: FileHandle = .nullDevice) throws -> Process {
+    func launch(_ executable: URL, _ args: [String], input: FileHandle = .nullDevice, output: Pipe? = nil) throws -> Process {
         let process = Process()
         process.executableURL = executable
         process.arguments = args
         process.environment = environment
         process.standardInput = input
+        if let output { process.standardOutput = output }
         try process.run()
         return process
     }
@@ -567,9 +568,28 @@ func verifyDesktop(appExecutable: URL, cliExecutable: URL, in dir: URL) throws {
         process.waitUntilExit()
     }
 
+    @discardableResult
+    func publish(_ args: [String], input: String = "", expectedStatus: Int32 = 0) throws -> String {
+        let file = dir.appendingPathComponent("stdin")
+        try Data(input.utf8).write(to: file)
+        let stdin = try FileHandle(forReadingFrom: file)
+        defer { try? stdin.close() }
+        let output = Pipe()
+        let publisher = try launch(cliExecutable, args, input: stdin, output: output)
+        defer { stop(publisher) }
+        try require(wait(upTo: 8, for: { !publisher.isRunning }), "CLI timed out: \(args.joined(separator: " "))")
+        try require(publisher.terminationReason == .exit && publisher.terminationStatus == expectedStatus,
+                    "CLI did not return exit \(expectedStatus): \(args.joined(separator: " "))")
+        return String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+    }
+
+    let ref = try publish(["result", "save", "hello.txt:1", "Test diagnostic", dir.path])
+        .trimmingCharacters(in: .newlines)
     environment["KAJO_GIT_PROBE_ROOT"] = dir.path
+    environment["KAJO_GIT_PROBE_RESULT"] = ref
     let gitProbe = try launch(appExecutable, ["--git-review-probe"])
     environment.removeValue(forKey: "KAJO_GIT_PROBE_ROOT")
+    environment.removeValue(forKey: "KAJO_GIT_PROBE_RESULT")
     defer { stop(gitProbe) }
     try require(wait(upTo: 25, for: { !gitProbe.isRunning }), "Git review probe timed out")
     try require(gitProbe.terminationReason == .exit && gitProbe.terminationStatus == 0, "Git review probe failed")
@@ -601,22 +621,19 @@ func verifyDesktop(appExecutable: URL, cliExecutable: URL, in dir: URL) throws {
         return text.trimmingCharacters(in: .newlines) == NSHomeDirectory()
     }, "Normal Kajo launch did not open an interactive shell in the home directory")
 
-    func publish(_ args: [String], input: String = "", expectedStatus: Int32 = 0) throws {
-        let file = dir.appendingPathComponent("stdin")
-        try Data(input.utf8).write(to: file)
-        let stdin = try FileHandle(forReadingFrom: file)
-        defer { try? stdin.close() }
-        let publisher = try launch(cliExecutable, args, input: stdin)
-        defer { stop(publisher) }
-        try require(wait(upTo: 8, for: { !publisher.isRunning }), "CLI timed out: \(args.joined(separator: " "))")
-        try require(publisher.terminationReason == .exit && publisher.terminationStatus == expectedStatus,
-                    "CLI did not return exit \(expectedStatus): \(args.joined(separator: " "))")
-    }
-
     try publish(["view", "json"], input: #"{"source":"desktop-smoke","runs":[1,2]}"#)
     try publish(["view", "json"], input: "{", expectedStatus: 1)
     try publish(["inspect", "commit", String(oid.prefix(8)), dir.path])
     try publish(["attention", "Synthetic forged attention"], expectedStatus: 1)
+    let contextFile = dir.appendingPathComponent("context.json")
+    let savedContext = try Data(contentsOf: contextFile)
+    let reopened = try publish(["result", "open", ref])
+    try require(reopened == "Opened saved result in Kajo.\n",
+                "Desktop did not acknowledge the exact saved result")
+    try publish(["result", "open", "AAAAAAAA-AAAA-4AAA-AAAA-AAAAAAAAAAAA"], expectedStatus: 1)
+    let reopenedContext = try Data(contentsOf: contextFile)
+    try require(savedContext == reopenedContext, "Reopening a saved result changed Return")
+    print("PASS built app acknowledged a saved reference without publishing it again")
     let keptWorkspace = try Data(contentsOf: workspace)
     let keptPreferences = try Data(contentsOf: preferences)
     try require(keptWorkspace == broken && keptPreferences == prefs, "Startup rewrote optional state")

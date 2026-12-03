@@ -528,12 +528,49 @@ pub fn preview_file(path: &Path, reference: Option<&str>) -> Result<ViewData> {
         None => preview(path, None, None),
         Some(reference) => {
             let (name, location) = reference_parts(reference)?;
-            if Path::new(name).is_absolute() {
-                return Err(Error::new("Select a path relative to the tab’s worktree."));
-            }
-            preview(&path.join(name), Some(path), location)
+            preview_reference(path, path, name, location)
         }
     }
+}
+
+/// Keep the exact diagnostic and source as the publisher saw them. The
+/// existing worktree preview confines the read and marks the selected line.
+pub fn diagnostic(
+    worktree: &Path,
+    directory: &Path,
+    reference: &str,
+    message: &str,
+) -> Result<ViewData> {
+    if message.trim().is_empty() || message.len() > 1024 || message.chars().any(char::is_control) {
+        return Err(Error::new(
+            "Enter a single-line diagnostic of at most 1024 bytes.",
+        ));
+    }
+    let (name, location) = reference_parts(reference)?;
+    if location.is_none() {
+        return Err(Error::new(
+            "Enter a relative path and line, such as src/lib.rs:42.",
+        ));
+    }
+    let mut view = preview_reference(worktree, directory, name, location)?;
+    view.text = format!(
+        "Published diagnostic: {}\nSaved source excerpt:\n\n{}",
+        message.trim(),
+        view.text
+    );
+    Ok(view)
+}
+
+fn preview_reference(
+    root: &Path,
+    directory: &Path,
+    name: &str,
+    location: Option<Location>,
+) -> Result<ViewData> {
+    if Path::new(name).is_absolute() {
+        return Err(Error::new("Select a relative path inside the worktree."));
+    }
+    preview(&directory.join(name), Some(root), location)
 }
 
 pub(crate) fn preview_path(path: &Path, root: Option<&Path>) -> Result<ViewData> {

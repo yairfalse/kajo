@@ -2,13 +2,14 @@
 //! the CLI use this code, so a fixture that passes here holds on every platform.
 //! An expected error of `"*"` accepts any message; others must match exactly.
 
-use kajo::{inspect, plugin::Manifest, transport::Server};
+use kajo::{context, inspect, plugin::Manifest, transport::Server};
 use serde_json::{json, Value};
 use std::{
     fs::{self, DirBuilder},
     io::{BufRead, BufReader, Write},
     os::unix::{fs::DirBuilderExt, net::UnixStream},
     path::PathBuf,
+    process::Command,
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc, Mutex,
@@ -63,6 +64,74 @@ fn check_error(case: &Value, expected: &Value, actual: Option<&str>) {
         (_, None) => panic!("{name}: expected error {expected}, got success"),
         (None, Some(actual)) => panic!("{name}: unexpected error {actual}"),
     }
+}
+
+#[test]
+fn a_handoff_reference_reopens_the_saved_diagnostic_not_the_current_source() {
+    let scratch = Scratch::new();
+    let project = scratch.0.join("project");
+    fs::create_dir(&project).unwrap();
+    let project = project.canonicalize().unwrap();
+    assert!(Command::new("/usr/bin/git")
+        .args(["init", "-q"])
+        .current_dir(&project)
+        .status()
+        .unwrap()
+        .success());
+    let nested = project.join("nested");
+    fs::create_dir(&nested).unwrap();
+    fs::write(project.join("check.rs"), "fn main() {\n    wrong();\n}\n").unwrap();
+    let file = nested.join("check.rs");
+    fs::write(&file, "fn main() {\n    missing();\n}\n").unwrap();
+    let kajo = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_kajo"))
+            .args(args)
+            .current_dir(&nested)
+            .env("KAJO_DATA_DIR", &scratch.0)
+            .output()
+            .unwrap()
+    };
+    let output = kajo(&["result", "save", "check.rs:2:5", "Cannot find `missing`"]);
+    assert!(output.status.success(), "{output:?}");
+    let reference = std::str::from_utf8(&output.stdout).unwrap().trim();
+    let next = kajo(&["result", "save", "check.rs:1", "A different result"]);
+    assert!(next.status.success(), "{next:?}");
+    assert_ne!(output.stdout, next.stdout);
+    fs::write(&file, "fn main() {}\n").unwrap();
+    let shown = kajo(&["result", "show", reference]);
+    assert!(shown.status.success(), "{shown:?}");
+    let view: Value = serde_json::from_slice(&shown.stdout).unwrap();
+    assert!(view["title"]
+        .as_str()
+        .unwrap()
+        .ends_with("nested/check.rs:2:5"));
+    let text = view["text"].as_str().unwrap();
+    assert!(text.contains("Cannot find `missing`") && text.contains(">     2      missing();"));
+    let snapshot = context::snapshot(&scratch.0, project.to_str().unwrap()).unwrap();
+    assert_eq!(snapshot.records.len(), 2);
+    assert!(snapshot.records.iter().all(|record| record.has_evidence));
+    assert!(!kajo(&["result", "save", "check.rs", "No line"])
+        .status
+        .success());
+    fs::write(scratch.0.join("outside"), "not in the worktree\n").unwrap();
+    assert!(
+        !kajo(&["result", "save", "../../outside:1", "Outside the worktree"])
+            .status
+            .success()
+    );
+    fs::write(nested.join("long.rs"), "x".repeat(9000)).unwrap();
+    let oversized = kajo(&["result", "save", "long.rs:1", "Too big to retain"]);
+    assert!(!oversized.status.success() && oversized.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&oversized.stderr).contains("must fit in 8 KiB"));
+    let malformed = kajo(&["result", "show", "not-a-reference"]);
+    assert!(!malformed.status.success() && malformed.stdout.is_empty());
+    context::change(
+        &scratch.0,
+        project.to_str().unwrap(),
+        context::Action::Clear,
+    )
+    .unwrap();
+    assert!(!kajo(&["result", "show", reference]).status.success());
 }
 
 #[test]

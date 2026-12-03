@@ -112,7 +112,12 @@ final class Workshop: ObservableObject {
     }
 
     private nonisolated func acceptPublication(_ request: Request) throws {
-        if request.kind == .attention {
+        if request.kind == .saved {
+            let view = try Inspector.inspect(request)
+            DispatchQueue.main.sync {
+                showPublication(view, from: terminals.active)
+            }
+        } else if request.kind == .attention {
             let signal = try AttentionSignal.read(request)
             let receipt = UUID().uuidString.replacingOccurrences(of: "-", with: "")
             let (workspace, source) = try DispatchQueue.main.sync {

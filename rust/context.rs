@@ -71,6 +71,8 @@ pub struct Record {
     pub has_evidence: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<Source>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reference: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -502,6 +504,7 @@ pub fn change(data: &Path, workspace: &str, action: Action) -> Result<()> {
                         outstanding: false,
                         has_evidence: false,
                         source: None,
+                        reference: None,
                     })?;
                 }
             }
@@ -540,6 +543,23 @@ pub fn record_publication(
     view: &ViewData,
     source: Option<Source>,
 ) -> Result<()> {
+    save_publication(data, workspace, view, source, None)
+}
+
+/// A reference is issued only when the complete inspector snapshot is saved.
+pub fn save_result(data: &Path, workspace: &str, view: &ViewData) -> Result<String> {
+    let reference = core::new_id()?;
+    save_publication(data, workspace, view, None, Some(reference.clone()))?;
+    Ok(reference)
+}
+
+fn save_publication(
+    data: &Path,
+    workspace: &str,
+    view: &ViewData,
+    source: Option<Source>,
+    reference: Option<String>,
+) -> Result<()> {
     let title: String = view
         .title
         .chars()
@@ -558,6 +578,11 @@ pub fn record_publication(
     } else {
         None
     };
+    if reference.is_some() && evidence.is_none() {
+        return Err(Error::new(
+            "A saved result must fit in 8 KiB. Choose a smaller excerpt.",
+        ));
+    }
     record_entry(
         data,
         workspace,
@@ -565,6 +590,7 @@ pub fn record_publication(
         title,
         evidence,
         source,
+        reference,
     )
 }
 
@@ -578,7 +604,15 @@ pub fn record_attention(
     if reason.chars().any(char::is_control) {
         return Err(Error::new("Enter a single-line attention reason."));
     }
-    record_entry(data, workspace, RecordKind::Attention, reason, None, source)
+    record_entry(
+        data,
+        workspace,
+        RecordKind::Attention,
+        reason,
+        None,
+        source,
+        None,
+    )
 }
 
 pub fn record_terminal_exit(data: &Path, workspace: &str, code: Option<u8>) -> Result<()> {
@@ -593,6 +627,7 @@ pub fn record_terminal_exit(data: &Path, workspace: &str, code: Option<u8>) -> R
         &message,
         None,
         None,
+        None,
     )
 }
 
@@ -603,6 +638,7 @@ fn record_entry(
     text: &str,
     evidence: Option<Box<RawValue>>,
     source: Option<Source>,
+    reference: Option<String>,
 ) -> Result<()> {
     let workspace = workspace_key(workspace)?;
     let is_identifier =
@@ -629,6 +665,7 @@ fn record_entry(
             outstanding: kind == RecordKind::Attention,
             has_evidence: evidence.is_some(),
             source,
+            reference,
         })?;
         if let Some(evidence) = evidence {
             area.evidence.insert(id, evidence);
@@ -652,5 +689,41 @@ pub fn evidence(data: &Path, workspace: &str, id: u64) -> Result<ViewData> {
         .get(workspace)
         .and_then(|area| area.evidence.get(&id))
         .ok_or_else(|| Error::new("This result was not retained or is no longer available."))?;
+    Ok(serde_json::from_str(evidence.get())?)
+}
+
+pub fn result(data: &Path, reference: &str) -> Result<ViewData> {
+    if reference.len() != 36
+        || !reference.bytes().enumerate().all(|(index, byte)| {
+            if matches!(index, 8 | 13 | 18 | 23) {
+                byte == b'-'
+            } else {
+                byte.is_ascii_hexdigit()
+            }
+        })
+    {
+        return Err(Error::new(
+            "Expected a result reference from `kajo result save`.",
+        ));
+    }
+    let store = load(data)?;
+    let evidence = store
+        .areas
+        .values()
+        .find_map(|area| {
+            let entry = area.records.iter().find(|entry| {
+                entry.kind == RecordKind::Publication
+                    && entry
+                        .reference
+                        .as_deref()
+                        .is_some_and(|saved| saved.eq_ignore_ascii_case(reference))
+            })?;
+            area.evidence.get(&entry.id)
+        })
+        .ok_or_else(|| {
+            Error::new(
+                "This result was not retained or is no longer available in this Kajo profile.",
+            )
+        })?;
     Ok(serde_json::from_str(evidence.get())?)
 }

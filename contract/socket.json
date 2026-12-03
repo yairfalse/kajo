@@ -88,6 +88,16 @@
       "reply": {"version": 1, "error": "*"}
     },
     {
+      "case": "a saved result cannot select a different directory",
+      "send": "{\"version\":1,\"kind\":\"saved\",\"value\":\"AAAAAAAA-AAAA-4AAA-AAAA-AAAAAAAAAAAA\",\"directory\":\"/tmp\"}",
+      "reply": {"version": 1, "error": "A saved result needs only its reference."}
+    },
+    {
+      "case": "a saved result cannot claim a publishing pane",
+      "send": "{\"version\":1,\"kind\":\"saved\",\"value\":\"AAAAAAAA-AAAA-4AAA-AAAA-AAAAAAAAAAAA\",\"pane\":\"any-token\"}",
+      "reply": {"version": 1, "error": "A saved result needs only its reference."}
+    },
+    {
       "case": "a relative path needs an explicit local directory",
       "send": "{\"version\":1,\"kind\":\"path\",\"value\":\"README.md\"}",
       "reply": {"version": 1, "error": "Relative paths need an explicit local directory."}

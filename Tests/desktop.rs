@@ -175,6 +175,34 @@ fi
             ),
             "path",
         );
+        // Save once; reopen the same reference even after the app restarts.
+        if run == 1 {
+            let saved = publish(
+                &fixture.0,
+                &[
+                    "result",
+                    "save",
+                    "local.txt:1",
+                    "Test diagnostic",
+                    repo.to_str().unwrap(),
+                ],
+                b"",
+            );
+            assert!(saved.status.success(), "{saved:?}");
+            fs::write(fixture.0.join("result-ref"), saved.stdout).unwrap();
+        }
+        let reference = fs::read_to_string(fixture.0.join("result-ref")).unwrap();
+        require_success(
+            publish(&fixture.0, &["result", "open", reference.trim()], b""),
+            "saved result",
+        );
+        let repo_snapshot =
+            context::snapshot(&fixture.0, repo.canonicalize().unwrap().to_str().unwrap()).unwrap();
+        assert_eq!(
+            repo_snapshot.records.len(),
+            1,
+            "opening a result must not publish it again"
+        );
         let deadline = Instant::now() + Duration::from_secs(10);
         let directory = loop {
             if let Ok(value) = fs::read_to_string(&ready) {
