@@ -1235,7 +1235,7 @@ fn the_work_view_shows_each_branch_in_progress_with_who_works_there_and_what_wai
     assert_eq!(
         view["text"],
         format!(
-            "Worktree: {}\n3 branches in progress against origin/main · 1 with someone working · 1 waiting for you",
+            "Worktree: {}\n3 branches in progress against origin/main · someone working at 1 · 1 waiting for you",
             workflow.worktree.display()
         )
     );
@@ -1340,7 +1340,7 @@ fn the_work_view_knows_the_base_by_its_commit_and_counts_branches() {
     );
     let text = reply["view"]["text"].as_str().unwrap();
     assert!(
-        text.ends_with("5 branches in progress against origin/main · 3 with someone working · 3 waiting for you"),
+        text.ends_with("5 branches in progress against origin/main, at 3 tips · someone working at 1 · 1 waiting for you"),
         "{text}"
     );
 }

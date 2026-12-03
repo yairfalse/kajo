@@ -398,7 +398,7 @@ fn work(toimija: &Path, git: &Path, worktree: &Path) -> View {
         worktree,
         4096,
     );
-    let (mut working, mut waiting, mut in_progress) = (0, 0, 0);
+    let (mut working, mut waiting, mut in_progress, mut tips_in_progress) = (0, 0, 0, 0);
     let mut focus = None;
     let mut rows = Vec::new();
     for (((tip, is_base), cell), index) in tips.iter().zip(cells).zip(0..) {
@@ -434,15 +434,18 @@ fn work(toimija: &Path, git: &Path, worktree: &Path) -> View {
         } else {
             // Toimija groups the branches at one commit into one tip.
             in_progress += branches.len().max(1);
+            tips_in_progress += 1;
+            // Sessions and approvals belong to the tip: Toimija pools them
+            // across the branches at one commit, so they are counted by tip.
             if !sessions.is_empty() {
-                working += branches.len().max(1);
+                working += 1;
                 status.push(mark(&format!("{} working", sessions.len()), Tone::Accent));
             }
             status.push(proof_mark(&tip["proof"]));
             status.push(review_mark(&tip["review"]));
             if let Some(approval) = approval_mark(&tip["approval"]) {
                 if tip["approval"]["state"] == "needed" || tip["approval"]["state"] == "stale" {
-                    waiting += branches.len().max(1);
+                    waiting += 1;
                 }
                 status.push(approval);
             }
@@ -528,8 +531,14 @@ fn work(toimija: &Path, git: &Path, worktree: &Path) -> View {
     } else if in_progress == 0 {
         summary.push_str(&format!("Nothing in progress against {shown_base}."));
     } else {
+        // Branches and tips differ where branches share a commit: say both.
+        let at = if tips_in_progress == in_progress {
+            String::new()
+        } else {
+            format!(", at {}", plural(tips_in_progress, "tip", "tips"))
+        };
         summary.push_str(&format!(
-            "{} in progress against {shown_base} · {working} with someone working · {waiting} waiting for you",
+            "{} in progress against {shown_base}{at} · someone working at {working} · {waiting} waiting for you",
             plural(in_progress, "branch", "branches")
         ));
     }
