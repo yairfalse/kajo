@@ -727,6 +727,8 @@ fn row(group: &str, label: &str, detail: &str) -> Row {
         label: marked(label, plugin::ROW_LABEL_BYTES, "[cut at 4 KiB]"),
         detail: marked(detail, plugin::DETAIL_BYTES, "[cut at 8 KiB]"),
         lanes: Vec::new(),
+        graph: None,
+        marks: Vec::new(),
         actions: Vec::new(),
     }
 }

@@ -501,7 +501,10 @@ fn plugin_schemas_name_the_same_fields_as_the_host() {
     let reply: Reply = serde_json::from_value(json!({"version": 1, "view": {
         "title": "Fields", "text": "t", "partial": "p", "compact": true,
         "rows": [{"group": "g", "label": "l", "detail": "d", "lanes": ["*"],
-                  "actions": [{"command": "show", "label": "Go", "input": 1}]}]}}))
+                  "actions": [{"command": "show", "label": "Go", "input": 1}]},
+                 {"label": "graph", "marks": [{"text": "main", "tone": "accent"}],
+                  "graph": {"node": {"col": 0, "tone": 0}, "up": [{"col": 0, "tone": 0}],
+                            "down": [{"col": 1, "tone": 1}], "pass": [{"col": 2, "tone": 2}], "more": 1}}]}}))
     .unwrap();
     let reply = serde_json::to_value(reply).unwrap();
     let schema_reply = schema("plugin-reply.schema.json");
@@ -513,9 +516,21 @@ fn plugin_schemas_name_the_same_fields_as_the_host() {
         keys(&reply["view"]),
         properties(&schema_reply, "/$defs/view")
     );
+    // The first row has lanes, the second a graph and marks.
+    let mut row_keys = keys(&reply["view"]["rows"][0]);
+    row_keys.extend(keys(&reply["view"]["rows"][1]));
+    row_keys.sort();
+    row_keys.dedup();
+    assert_eq!(row_keys, properties(&schema_reply, "/$defs/row"));
+    let graph = &reply["view"]["rows"][1]["graph"];
+    assert_eq!(keys(graph), properties(&schema_reply, "/$defs/graph"));
     assert_eq!(
-        keys(&reply["view"]["rows"][0]),
-        properties(&schema_reply, "/$defs/row")
+        keys(&graph["node"]),
+        properties(&schema_reply, "/$defs/lane")
+    );
+    assert_eq!(
+        keys(&reply["view"]["rows"][1]["marks"][0]),
+        properties(&schema_reply, "/$defs/mark")
     );
     assert_eq!(
         keys(&reply["view"]["rows"][0]["actions"][0]),

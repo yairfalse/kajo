@@ -35,6 +35,16 @@ pub const GROUP_BYTES: usize = 160;
 pub const DETAIL_BYTES: usize = 8192;
 pub const LANE_BYTES: usize = 160;
 pub const LANE_CHARACTERS: &str = " *|/\\-_.";
+/// Columns a row's `graph` may use, numbered from 0.
+pub const GRAPH_COLUMNS: usize = 32;
+/// Lines in each of a `graph`'s lists.
+pub const GRAPH_LINES: usize = 32;
+/// Lane tones, numbered from 0: the desktops draw each in one of the
+/// theme's lane colours.
+pub const GRAPH_TONES: u8 = 6;
+/// Marks on one row.
+pub const MARK_LIMIT: usize = 6;
+pub const MARK_BYTES: usize = 40;
 /// Bytes in a plugin or command ID.
 pub const ID_BYTES: usize = 80;
 pub const ARGUMENT_LIMIT: usize = 64;
@@ -183,6 +193,68 @@ pub struct Action {
     pub input: Value,
 }
 
+/// One line of a `Graph`: its column and its tone.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Lane {
+    pub col: u8,
+    pub tone: u8,
+}
+
+/// The graph beside one row, laid out by the plugin (`graph::layout` does it
+/// for a list of commits): the row's node, the lines that come down into it,
+/// the lines it sends down, and the lines that pass by from top to bottom in
+/// their column. `more` counts lanes left out of a graph too wide to draw.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Graph {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<Lane>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub up: Vec<Lane>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub down: Vec<Lane>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pass: Vec<Lane>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub more: u32,
+}
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
+}
+
+/// What a mark says about its row. The desktops draw it in a role colour,
+/// always as the mark's own words: the colour never carries the meaning
+/// alone.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Tone {
+    /// Ordinary text.
+    #[default]
+    Plain,
+    /// Secondary, or not known.
+    Quiet,
+    /// Done or proven.
+    Good,
+    /// Needs a look.
+    Warn,
+    /// Failed, or blocks.
+    Bad,
+    /// Where you are, or a name to find.
+    Accent,
+}
+
+/// A short word or two beside a row's label, such as a branch name or
+/// `proven`.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Mark {
+    pub text: String,
+    #[serde(default)]
+    pub tone: Tone,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Row {
@@ -193,6 +265,10 @@ pub struct Row {
     pub detail: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lanes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graph: Option<Graph>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub marks: Vec<Mark>,
     #[serde(default)]
     pub actions: Vec<Action>,
 }
@@ -1165,6 +1241,29 @@ impl Manifest {
                     LANE_CHARACTERS.trim_start()
                 ));
             }
+            if let Some(graph) = &row.graph {
+                if let Some(problem) = graph_problem(graph) {
+                    return Some(format!("rows[{index}].graph {problem}"));
+                }
+                if !row.lanes.is_empty() {
+                    return Some(format!("rows[{index}] has both lanes and a graph"));
+                }
+            }
+            if row.marks.len() > MARK_LIMIT {
+                return Some(format!(
+                    "rows[{index}] has {} marks; at most {MARK_LIMIT}",
+                    row.marks.len()
+                ));
+            }
+            if let Some(mark) = row.marks.iter().position(|mark| {
+                mark.text.trim().is_empty()
+                    || mark.text.len() > MARK_BYTES
+                    || mark.text.chars().any(char::is_control)
+            }) {
+                return Some(format!(
+                    "rows[{index}].marks[{mark}].text must be 1–{MARK_BYTES} bytes, not blank, without control characters"
+                ));
+            }
             if row.actions.len() > ACTION_LIMIT {
                 return Some(format!(
                     "rows[{index}] has {} actions; at most {ACTION_LIMIT}",
@@ -1193,6 +1292,40 @@ impl Manifest {
 }
 
 const LABEL_RULE: &str = "must be 1–160 bytes, not blank, without control characters";
+
+/// The first rule a row's graph breaks, if any.
+fn graph_problem(graph: &Graph) -> Option<String> {
+    for (name, lines) in [
+        ("up", &graph.up),
+        ("down", &graph.down),
+        ("pass", &graph.pass),
+    ] {
+        if lines.len() > GRAPH_LINES {
+            return Some(format!(
+                "has {} {name} lines; at most {GRAPH_LINES}",
+                lines.len()
+            ));
+        }
+    }
+    let lines = graph
+        .node
+        .iter()
+        .chain(&graph.up)
+        .chain(&graph.down)
+        .chain(&graph.pass);
+    for line in lines {
+        if usize::from(line.col) >= GRAPH_COLUMNS || line.tone >= GRAPH_TONES {
+            return Some(format!(
+                "uses column {} and tone {}; columns are 0–{} and tones 0–{}",
+                line.col,
+                line.tone,
+                GRAPH_COLUMNS - 1,
+                GRAPH_TONES - 1
+            ));
+        }
+    }
+    None
+}
 
 fn identifier(value: &str) -> bool {
     !value.is_empty()

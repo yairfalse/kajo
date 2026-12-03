@@ -4,6 +4,7 @@ pub mod context;
 mod core;
 pub mod deck;
 pub mod git_workbench;
+pub mod graph;
 pub mod navigation;
 mod paths;
 pub mod plugin;

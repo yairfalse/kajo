@@ -321,6 +321,8 @@ fn review(root: &Path) -> Result<View> {
                 label,
                 detail,
                 lanes: vec![],
+                graph: None,
+                marks: vec![],
                 actions,
             });
         }
@@ -645,6 +647,8 @@ fn history(root: &Path) -> Result<View> {
                     format!("parents: {parent_labels}")
                 }
             ),
+            graph: None,
+            marks: vec![],
             actions: vec![action("commit", "Open Commit", json!(id))],
         });
         parents_by_row.push((id, parents));
