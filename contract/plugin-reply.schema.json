@@ -34,7 +34,8 @@
         "text": {"description": "Plain text above the rows.", "type": "string", "default": ""},
         "rows": {"type": "array", "maxItems": 1000, "items": {"$ref": "#/$defs/row"}, "default": []},
         "partial": {"description": "Why the view may be incomplete, such as a tool's own exit 4. Kajo shows it above the view.", "type": ["string", "null"], "minLength": 1, "maxLength": 8192, "x-kajo-max-bytes": 8192},
-        "compact": {"description": "Show `text` as a one-line summary above the rows, each row on one or two lines.", "type": "boolean", "default": false}
+        "compact": {"description": "Show `text` as a one-line summary above the rows, each row on one or two lines.", "type": "boolean", "default": false},
+        "focus": {"description": "The index of the row selected when the view opens, such as Git Graph's HEAD; the first row when absent. It must name a row.", "type": "integer", "minimum": 0}
       }
     },
     "row": {
@@ -52,7 +53,41 @@
           "items": {"type": "string", "maxLength": 160, "x-kajo-max-bytes": 160, "pattern": "^[ *|/\\\\_.-]*$"},
           "default": []
         },
+        "graph": {"$ref": "#/$defs/graph"},
+        "marks": {"description": "Short words beside the label, such as a branch name or a status. Kajo draws each in its tone's role colour, always as these words.", "type": "array", "maxItems": 6, "items": {"$ref": "#/$defs/mark"}, "default": []},
         "actions": {"type": "array", "maxItems": 6, "items": {"$ref": "#/$defs/action"}, "default": []}
+      },
+      "$comment": "A row has lanes or a graph, not both, and so does every row of one view."
+    },
+    "lane": {
+      "description": "One line of a graph cell: its column, numbered from 0 at the left, and its tone, one of six lane colours of the theme.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["col", "tone"],
+      "properties": {
+        "col": {"type": "integer", "minimum": 0, "maximum": 31},
+        "tone": {"type": "integer", "minimum": 0, "maximum": 5}
+      }
+    },
+    "graph": {
+      "description": "The graph beside one row, laid out by the plugin: the row's node, the lines that come down into it, the lines it sends down, the lines that pass by in their column, and how many lanes were left out of a graph too wide to draw.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "node": {"$ref": "#/$defs/lane"},
+        "up": {"type": "array", "maxItems": 32, "items": {"$ref": "#/$defs/lane"}, "default": []},
+        "down": {"type": "array", "maxItems": 32, "items": {"$ref": "#/$defs/lane"}, "default": []},
+        "pass": {"type": "array", "maxItems": 32, "items": {"$ref": "#/$defs/lane"}, "default": []},
+        "more": {"type": "integer", "minimum": 0, "default": 0}
+      }
+    },
+    "mark": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["text"],
+      "properties": {
+        "text": {"description": "1–40 bytes, not blank, without control characters.", "type": "string", "minLength": 1, "maxLength": 40, "x-kajo-max-bytes": 40, "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*[^\\s\\u0000-\\u001F\\u007F-\\u009F][^\\u0000-\\u001F\\u007F-\\u009F]*$"},
+        "tone": {"description": "plain: ordinary text; quiet: secondary or unknown; good: done or proven; warn: needs a look; bad: failed or blocks; accent: where you are, or a name to find.", "enum": ["plain", "quiet", "good", "warn", "bad", "accent"], "default": "plain"}
       }
     },
     "action": {

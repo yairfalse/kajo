@@ -44,6 +44,18 @@ pub struct Chrome {
     pub focus: u32,
     /// A tool asked for the person's attention.
     pub attention: u32,
+    /// Graph lanes, by tone: the terminal's blue, green, magenta, cyan,
+    /// yellow and red, as `git log --graph --color` colours its lines, with
+    /// blue (a data path) first and red (attention) last. Each is at least
+    /// 3:1 on the rail, or the detail colour.
+    pub lanes: [u32; 6],
+    /// Mark tones that are not chrome roles: `good` (the terminal's green),
+    /// `warn` (yellow) and `accent` (blue). Each is at least 4.5:1 on the
+    /// rail, or the text colour. `bad` is attention, `quiet` is detail and
+    /// `plain` is text.
+    pub good: u32,
+    pub warn: u32,
+    pub accent: u32,
 }
 
 struct Preset {
@@ -135,6 +147,21 @@ impl Palette {
             .map(|share| mix(background, foreground, f64::from(share) / 100.0))
             .find(|&detail| contrast(detail, raised) >= 4.5)
             .unwrap_or(foreground);
+        let line = |color: u32| {
+            if contrast(color, raised) >= 3.0 {
+                color
+            } else {
+                detail
+            }
+        };
+        let word = |color: u32| {
+            if contrast(color, raised) >= 4.5 {
+                color
+            } else {
+                foreground
+            }
+        };
+        let lanes = [ansi[4], ansi[2], ansi[5], ansi[6], ansi[3], ansi[1]].map(line);
         Self {
             foreground,
             background,
@@ -155,6 +182,10 @@ impl Palette {
                 } else {
                     foreground
                 },
+                lanes,
+                good: word(ansi[2]),
+                warn: word(ansi[3]),
+                accent: word(ansi[4]),
             },
         }
     }
@@ -254,6 +285,46 @@ mod tests {
         assert_eq!(palette(Theme::Kajo).cursor, SIGNAL);
         // Secondary labels in the default theme land on the brand Neutral.
         assert!(contrast(palette(Theme::Kajo).chrome.detail, 0xA49E91) < 1.05);
+    }
+
+    #[test]
+    fn graph_lanes_and_marks_take_the_terminal_colours_and_stay_legible_on_the_rail() {
+        for theme in [Theme::Kajo, Theme::Light, Theme::Dark] {
+            let p = palette(theme);
+            let c = &p.chrome;
+            // Lines are graphics: 3:1 on the rail the plugin pane draws on.
+            for (tone, &lane) in c.lanes.iter().enumerate() {
+                assert!(contrast(lane, c.raised) >= 3.0, "{theme:?} lane {tone}");
+            }
+            // Marks are words: 4.5:1.
+            for (name, mark) in [("good", c.good), ("warn", c.warn), ("accent", c.accent)] {
+                assert!(contrast(mark, c.raised) >= 4.5, "{theme:?} {name}");
+            }
+        }
+        // In the default theme the lanes are the terminal's own colours,
+        // blue first (a data path) and red, the attention colour, last.
+        let p = palette(Theme::Kajo);
+        let ansi = p.ansi;
+        assert_eq!(
+            p.chrome.lanes,
+            [ansi[4], ansi[2], ansi[5], ansi[6], ansi[3], ansi[1]]
+        );
+        assert_eq!(p.chrome.good, ansi[2]);
+        assert_eq!(p.chrome.accent, ansi[4]);
+        // A custom colour too faint on the rail falls back to a legible one.
+        let mut ansi: [String; 16] = std::array::from_fn(|_| "#F2E8D5".to_string());
+        ansi[2] = "#1A1917".into(); // green, all but invisible on Ink
+        let faint = Palette::resolve(&Preferences {
+            colors: Some(Colors {
+                foreground: None,
+                background: None,
+                selection: None,
+                ansi: Some(ansi),
+            }),
+            ..Preferences::default()
+        });
+        assert_eq!(faint.chrome.good, faint.chrome.text);
+        assert_eq!(faint.chrome.lanes[1], faint.chrome.detail);
     }
 
     #[test]

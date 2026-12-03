@@ -11,7 +11,11 @@ use std::{
 };
 
 const PATH_LIMIT: usize = 230;
-const HISTORY_LIMIT: usize = 80;
+/// Commits Git Graph shows at first, and at most when asked for more.
+const HISTORY_LIMIT: usize = 200;
+const HISTORY_MOST: usize = 900;
+/// Graph columns Git Graph draws; lanes past them are counted, not drawn.
+const GRAPH_DRAWN: usize = 16;
 const PATCH_LIMIT: usize = 384 * 1024;
 
 pub fn invoke(request: Invocation) -> Result<View> {
@@ -26,7 +30,7 @@ pub fn invoke(request: Invocation) -> Result<View> {
     ))?);
     match request.command.as_str() {
         "review" => review(&root),
-        "history" => history(&root),
+        "history" => history(&root, &request.input),
         "inspect-selection" | "commit" => commit(&root, string(&request.input)?),
         "diff" => diff(&root, serde_json::from_value(request.input)?),
         "stage" | "unstage" => index(
@@ -321,6 +325,8 @@ fn review(root: &Path) -> Result<View> {
                 label,
                 detail,
                 lanes: vec![],
+                graph: None,
+                marks: vec![],
                 actions,
             });
         }
@@ -529,12 +535,336 @@ fn commit(root: &Path, hash: &str) -> Result<View> {
     })
 }
 
-fn history(root: &Path) -> Result<View> {
+/// How many commits to show: the request's `{"limit": n}`, or the default.
+fn history_limit(input: &Value) -> Result<usize> {
+    let refused = || Error::new(format!("Show between 1 and {HISTORY_MOST} commits."));
+    match input {
+        Value::Null => Ok(HISTORY_LIMIT),
+        input => input["limit"]
+            .as_u64()
+            .and_then(|limit| usize::try_from(limit).ok())
+            .filter(|limit| (1..=HISTORY_MOST).contains(limit))
+            .ok_or_else(refused),
+    }
+}
+
+/// A worktree of this clone other than the one asked about: its folder's
+/// name and the commit checked out there.
+struct Elsewhere {
+    name: String,
+    head: String,
+}
+
+/// The other worktrees of this clone, from `git worktree list --porcelain
+/// -z`, and the HEAD of each. Bare and prunable entries without a HEAD are
+/// left out.
+fn other_worktrees(root: &Path) -> Result<Vec<Elsewhere>> {
+    let listed = complete(git(
+        root,
+        &["worktree", "list", "--porcelain", "-z"],
+        256 * 1024,
+    )?)?;
+    let here = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let mut found = Vec::new();
+    let (mut path, mut head) = (None::<PathBuf>, None::<String>);
+    for field in listed.split(|byte| *byte == 0) {
+        if field.is_empty() {
+            if let (Some(path), Some(head)) = (path.take(), head.take()) {
+                if path.canonicalize().unwrap_or_else(|_| path.clone()) != here {
+                    let name = path
+                        .file_name()
+                        .map_or_else(|| path.to_string_lossy(), |name| name.to_string_lossy())
+                        .into_owned();
+                    found.push(Elsewhere { name, head });
+                }
+            }
+            continue;
+        }
+        let field = String::from_utf8_lossy(field);
+        if let Some(value) = field.strip_prefix("worktree ") {
+            path = Some(PathBuf::from(value));
+        } else if let Some(value) = field
+            .strip_prefix("HEAD ")
+            // An unborn branch's worktree reports the all-zero ID: no commit.
+            .filter(|value| oid(value) && value.bytes().any(|byte| byte != b'0'))
+        {
+            head = Some(value.to_string());
+        }
+    }
+    Ok(found)
+}
+
+/// `text` within `MARK_BYTES`, whole characters, with `…` where it was cut.
+fn mark_text(text: &str) -> String {
+    let text = display_path(text);
+    if text.len() <= plugin::MARK_BYTES {
+        return text;
+    }
+    let mut kept = String::new();
+    for ch in text.chars() {
+        if kept.len() + ch.len_utf8() + '…'.len_utf8() > plugin::MARK_BYTES {
+            break;
+        }
+        kept.push(ch);
+    }
+    kept.push('…');
+    kept
+}
+
+/// The marks of one commit: HEAD if it is this worktree's, the branches,
+/// remote branches and tags at it (`%D` with full ref names), then the
+/// other worktrees checked out at it. At most `MARK_LIMIT`: past that, the
+/// last says how many more there are.
+fn commit_marks(
+    id: &str,
+    head: Option<&str>,
+    refs: &str,
+    elsewhere: &[Elsewhere],
+) -> Vec<plugin::Mark> {
+    use plugin::{Mark, Tone};
+    let mark = |text: &str, tone| Mark {
+        text: mark_text(text),
+        tone,
+    };
+    let mut marks = Vec::new();
+    if head == Some(id) {
+        marks.push(mark("HEAD", Tone::Accent));
+    }
+    for name in refs.split(", ").filter(|name| !name.is_empty()) {
+        if let Some(branch) = name.strip_prefix("HEAD -> refs/heads/") {
+            marks.push(mark(branch, Tone::Accent));
+        } else if let Some(branch) = name.strip_prefix("refs/heads/") {
+            marks.push(mark(branch, Tone::Plain));
+        } else if let Some(remote) = name.strip_prefix("refs/remotes/") {
+            marks.push(mark(remote, Tone::Quiet));
+        } else if let Some(tag) = name.strip_prefix("tag: refs/tags/") {
+            marks.push(mark(&format!("tag {tag}"), Tone::Quiet));
+        }
+    }
+    for other in elsewhere.iter().filter(|other| other.head == id) {
+        marks.push(mark(&format!("worktree {}", other.name), Tone::Plain));
+    }
+    if marks.len() > plugin::MARK_LIMIT {
+        let more = marks.len() - (plugin::MARK_LIMIT - 1);
+        marks.truncate(plugin::MARK_LIMIT - 1);
+        marks.push(mark(&format!("+{more} more"), Tone::Quiet));
+    }
+    marks
+}
+
+/// The rows of `records`, laid out with `head` in column 0: each commit's
+/// subject, its ID and parents (and whether one is outside these records),
+/// its marks and its graph cell.
+fn commit_rows(records: &[Record], head: Option<&str>, elsewhere: &[Elsewhere]) -> Vec<Row> {
+    let commits: Vec<crate::graph::Commit<'_>> = records
+        .iter()
+        .map(|record| crate::graph::Commit {
+            id: &record.id,
+            parents: &record.parents,
+        })
+        .collect();
+    let cells = crate::graph::layout_from(&commits, GRAPH_DRAWN, head);
+    let visible: std::collections::HashSet<_> =
+        records.iter().map(|record| record.id.as_str()).collect();
+    records
+        .iter()
+        .zip(cells)
+        .map(|(record, cell)| {
+            let parents = record
+                .parents
+                .iter()
+                .take(16)
+                .map(|parent| &parent[..12])
+                .collect::<Vec<_>>()
+                .join(" ");
+            let outside = record
+                .parents
+                .iter()
+                .any(|parent| !visible.contains(parent.as_str()));
+            Row {
+                group: "Commits".into(),
+                label: if record.subject.is_empty() {
+                    "(No commit message)".into()
+                } else {
+                    record.subject.chars().take(240).collect()
+                },
+                detail: format!(
+                    "{} · {}{}",
+                    &record.id[..12],
+                    if record.parents.is_empty() {
+                        "root".into()
+                    } else {
+                        format!("parents: {parents}")
+                    },
+                    if outside {
+                        " · parent outside view"
+                    } else {
+                        ""
+                    }
+                ),
+                lanes: vec![],
+                marks: commit_marks(&record.id, head, &record.refs, elsewhere),
+                graph: Some(cell),
+                actions: vec![action("commit", "Open Commit", json!(record.id))],
+            }
+        })
+        .collect()
+}
+
+/// A row's bytes in a reply: its JSON and a separator.
+fn row_bytes(row: &Row) -> usize {
+    serde_json::to_vec(row).map_or(usize::MAX / 2, |bytes| bytes.len()) + 1
+}
+
+/// Which records to keep, in order, so their rows (`sizes`) fit in `room`:
+/// the first ones, and HEAD's (`head`) always, added last when the cut falls
+/// before it. Also says whether HEAD was moved there.
+fn fit_records(sizes: &[usize], head: Option<usize>, room: usize) -> (Vec<usize>, bool) {
+    let mut used = head.map_or(0, |index| sizes[index]);
+    let mut keep = Vec::new();
+    for (index, &size) in sizes.iter().enumerate() {
+        if Some(index) == head {
+            keep.push(index);
+            continue;
+        }
+        if used + size > room {
+            break;
+        }
+        used += size;
+        keep.push(index);
+    }
+    let moved = head.is_some_and(|head| !keep.contains(&head));
+    keep.extend(head.filter(|_| moved));
+    (keep, moved)
+}
+
+/// One commit as Git Graph reads it.
+struct Record {
+    id: String,
+    parents: Vec<String>,
+    refs: String,
+    subject: String,
+}
+
+/// The bytes of `git log` Git Graph reads.
+const HISTORY_BYTES: usize = 768 * 1024;
+
+/// The first `window` commits of every local branch, `head` and the other
+/// worktrees' heads, in topological order; whether there were more; and
+/// whether Git's output passed the bytes Kajo reads, in which case only the
+/// whole records before the cut are kept.
+fn read_history(
+    root: &Path,
+    window: usize,
+    head: Option<&str>,
+    elsewhere: &[Elsewhere],
+) -> Result<(Vec<Record>, bool, bool)> {
+    let count = (window + 1).to_string();
+    let mut args = vec![
+        "log",
+        "--topo-order",
+        "--no-color",
+        "--no-show-signature",
+        "--no-notes",
+        "--decorate=full",
+        "--format=format:%x1e%H%x00%P%x00%D%x00%s",
+        "-n",
+        &count,
+        "--branches",
+    ];
+    args.extend(head);
+    args.extend(elsewhere.iter().map(|other| other.head.as_str()));
+    args.push("--");
+    let output = git(root, &args, HISTORY_BYTES)?;
+    let (bytes, cut) = if output.truncated {
+        let mut bytes = output.stdout;
+        let end = bytes.iter().rposition(|byte| *byte == b'\n').unwrap_or(0);
+        bytes.truncate(end);
+        (bytes, true)
+    } else {
+        (complete(output)?, false)
+    };
+    let mut records = Vec::new();
+    let mut limited = cut;
+    for line in bytes
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty())
+    {
+        let Some(line) = line.strip_prefix(&[0x1e]) else {
+            return Err(Error::new("Unexpected output in the Git history."));
+        };
+        if records.len() == window {
+            limited = true;
+            break;
+        }
+        let fields: Vec<_> = line.splitn(4, |byte| *byte == 0).collect();
+        let [id, parents, refs, subject]: [&[u8]; 4] = fields
+            .try_into()
+            .map_err(|_| Error::new("Incomplete Git history record."))?;
+        let id = std::str::from_utf8(id).map_err(|_| Error::new("Invalid Git commit ID."))?;
+        let parents: Vec<String> = std::str::from_utf8(parents)
+            .map_err(|_| Error::new("Invalid Git parent IDs."))?
+            .split_ascii_whitespace()
+            .map(str::to_string)
+            .collect();
+        if !oid(id) || parents.iter().any(|parent| !oid(parent)) {
+            return Err(Error::new("Invalid Git graph ID."));
+        }
+        records.push(Record {
+            id: id.to_string(),
+            parents,
+            refs: String::from_utf8_lossy(refs).chars().take(4000).collect(),
+            subject: String::from_utf8_lossy(subject).into_owned(),
+        });
+    }
+    Ok((records, limited, cut))
+}
+
+/// The one commit `id`, read as `read_history` reads each.
+fn read_commit(root: &Path, id: &str) -> Result<Record> {
+    let output = complete(git(
+        root,
+        &[
+            "log",
+            "--no-walk",
+            "--no-color",
+            "--no-show-signature",
+            "--no-notes",
+            "--decorate=full",
+            "--format=format:%H%x00%P%x00%D%x00%s",
+            id,
+            "--",
+        ],
+        64 * 1024,
+    )?)?;
+    let fields: Vec<_> = output.splitn(4, |byte| *byte == 0).collect();
+    let [found, parents, refs, subject]: [&[u8]; 4] = fields
+        .try_into()
+        .map_err(|_| Error::new("Incomplete Git history record."))?;
+    let parents: Vec<String> = String::from_utf8_lossy(parents)
+        .split_ascii_whitespace()
+        .map(str::to_string)
+        .collect();
+    if found != id.as_bytes() || parents.iter().any(|parent| !oid(parent)) {
+        return Err(Error::new("Invalid Git graph ID."));
+    }
+    let subject = String::from_utf8_lossy(subject);
+    Ok(Record {
+        id: id.to_string(),
+        parents,
+        refs: String::from_utf8_lossy(refs).chars().take(4000).collect(),
+        subject: subject.trim_end_matches('\n').to_string(),
+    })
+}
+
+fn history(root: &Path, input: &Value) -> Result<View> {
+    let limit = history_limit(input)?;
     let head = git(root, &["rev-parse", "--verify", "--quiet", "HEAD"], 1024)?;
     let has_head = head.status.success();
     if !has_head && (head.status.code() != Some(1) || !head.stderr.is_empty()) {
         return Err(git_error(&head));
     }
+    let head_id = has_head.then(|| String::from_utf8_lossy(&head.stdout).trim().to_string());
     let branch = git(root, &["symbolic-ref", "--quiet", "--short", "HEAD"], 4096)?;
     let branch = if branch.status.code() == Some(1) && branch.stderr.is_empty() {
         "Detached HEAD".into()
@@ -545,160 +875,151 @@ fn history(root: &Path) -> Result<View> {
             String::from_utf8_lossy(&name).trim_end_matches('\n')
         )
     };
-    let mut args = vec![
-        "log",
-        "--graph",
-        "--topo-order",
-        "--no-color",
-        "--no-show-signature",
-        "--no-notes",
-        "--decorate=short",
-        "--format=format:%x1e%H%x00%P%x00%D%x00%s",
-        "-n",
-    ];
-    let limit = (HISTORY_LIMIT + 1).to_string();
-    args.push(&limit);
-    args.extend(["HEAD", "--"]);
-    const OUTPUT_LIMIT: usize = 768 * 1024;
-    let mut draw_lanes = has_head;
-    let bytes = if has_head {
-        let output = git(root, &args, OUTPUT_LIMIT)?;
-        if output.truncated {
-            args.remove(1); // Retry without --graph; never parse a partial record.
-            draw_lanes = false;
-            complete(git(root, &args, OUTPUT_LIMIT)?)?
-        } else {
-            complete(output)?
+    let elsewhere = other_worktrees(root)?;
+    // The window widens, up to the most Git Graph shows, until it reaches
+    // this worktree's HEAD, wherever busier branches put it.
+    let mut window = limit;
+    let mut widened = false;
+    let (mut records, limited, cut) = loop {
+        let read = read_history(root, window, head_id.as_deref(), &elsewhere)?;
+        let reached = head_id
+            .as_deref()
+            .is_none_or(|head| read.0.iter().any(|record| record.id == head));
+        if reached || !read.1 || read.2 || window >= HISTORY_MOST {
+            break read;
         }
-    } else {
-        Vec::new()
+        window = (window * 2).min(HISTORY_MOST);
+        widened = true;
     };
-    let mut parents_by_row = Vec::new();
-    let mut rows: Vec<Row> = Vec::new();
-    let mut limited = false;
-    for line in bytes
-        .split(|byte| *byte == b'\n')
-        .filter(|line| !line.is_empty())
-    {
-        let Some(marker) = line.iter().position(|byte| *byte == 0x1e) else {
-            if !line.iter().copied().all(graph_byte) {
-                return Err(Error::new("Unexpected output in the Git graph."));
-            }
-            if let Some(row) = rows.last_mut().filter(|_| draw_lanes) {
-                if row.lanes.len() == 128 || line.trim_ascii_end().len() > 160 {
-                    draw_lanes = false;
-                } else {
-                    row.lanes.push(lane_line(line));
+    // Past every window: show HEAD itself last. Everything above it comes
+    // before it in topological order, so its children's lines still join it.
+    let mut last = false;
+    let mut unreadable_head = false;
+    if let Some(head) = head_id.as_deref() {
+        if !records.iter().any(|record| record.id == head) {
+            // A HEAD that cannot be read leaves the commits read as they are.
+            match read_commit(root, head) {
+                Ok(record) => {
+                    records.push(record);
+                    last = true;
                 }
+                Err(_) => unreadable_head = true,
             }
-            continue;
-        };
-        if rows.len() == HISTORY_LIMIT {
-            limited = true;
-            break;
         }
-        let graph = &line[..marker];
-        if !graph.is_empty() && (!graph.contains(&b'*') || !graph.iter().copied().all(graph_byte)) {
-            return Err(Error::new("Invalid Git graph lane."));
-        }
-        draw_lanes &= graph.trim_ascii_end().len() <= 160;
-        let fields: Vec<_> = line[marker + 1..].splitn(4, |byte| *byte == 0).collect();
-        let [id, parents, refs, subject]: [&[u8]; 4] = fields
-            .try_into()
-            .map_err(|_| Error::new("Incomplete Git history record."))?;
-        let id = std::str::from_utf8(id).map_err(|_| Error::new("Invalid Git commit ID."))?;
-        let parents = std::str::from_utf8(parents)
-            .map_err(|_| Error::new("Invalid Git parent IDs."))?
-            .split_ascii_whitespace()
-            .collect::<Vec<_>>();
-        if !oid(id) || parents.iter().any(|parent| !oid(parent)) {
-            return Err(Error::new("Invalid Git graph ID."));
-        }
-        let refs = String::from_utf8_lossy(refs);
-        let subject = String::from_utf8_lossy(subject);
-        let parent_labels = parents
-            .iter()
-            .take(16)
-            .map(|parent| &parent[..12])
-            .collect::<Vec<_>>()
-            .join(" ");
+    }
+    // Wide graphs at 900 commits can pass one reply. Keep the commits whose
+    // rows fit, and HEAD always (last, when the cut falls before it); then
+    // lay out only what is kept, so lanes and parent labels match the view.
+    let text_room = 64 * 1024;
+    let mut rows = commit_rows(&records, head_id.as_deref(), &elsewhere);
+    let sizes: Vec<usize> = rows.iter().map(row_bytes).collect();
+    let head_at = head_id
+        .as_deref()
+        .and_then(|head| records.iter().position(|record| record.id == head));
+    let (keep, moved) = fit_records(&sizes, head_at, plugin::REPLY_LIMIT - text_room);
+    let dropped = records.len() - keep.len();
+    if dropped > 0 {
+        let mut all: Vec<Option<Record>> = records.into_iter().map(Some).collect();
+        records = keep.iter().filter_map(|&index| all[index].take()).collect();
+        rows = commit_rows(&records, head_id.as_deref(), &elsewhere);
+        last |= moved;
+    }
+    let shown = rows.len();
+    // HEAD was among the commits Git gave, not added after them.
+    let reached = !last
+        && head_id
+            .as_deref()
+            .is_some_and(|head| records.iter().any(|record| record.id == head));
+    // Open with this worktree's HEAD selected, wherever newer tips put it.
+    let focus = head_id.as_deref().and_then(|head| {
+        rows.iter().position(|row| {
+            row.actions
+                .first()
+                .is_some_and(|action| action.input == head)
+        })
+    });
+    let next = (window * 2).min(HISTORY_MOST);
+    // Past the byte cap a longer window reads the same prefix: no offer.
+    // Nor once rows were left out to fit one reply.
+    if limited && !cut && dropped == 0 && next > shown {
         rows.push(Row {
             group: "Commits".into(),
-            label: if subject.is_empty() {
-                "(No commit message)".into()
-            } else {
-                subject.chars().take(240).collect()
-            },
-            lanes: if draw_lanes {
-                vec![lane_line(graph)]
-            } else {
-                vec![]
-            },
-            detail: format!(
-                "{} · {}{}{}",
-                &id[..12],
-                refs.chars().take(800).collect::<String>(),
-                if refs.is_empty() { "" } else { " · " },
-                if parents.is_empty() {
-                    "root".into()
-                } else {
-                    format!("parents: {parent_labels}")
-                }
-            ),
-            actions: vec![action("commit", "Open Commit", json!(id))],
+            label: "Show older commits".into(),
+            detail: format!("{shown} shown; show the first {next}"),
+            lanes: vec![],
+            graph: None,
+            marks: vec![],
+            actions: vec![action(
+                "history",
+                "Show Older Commits",
+                json!({"limit": next}),
+            )],
         });
-        parents_by_row.push((id, parents));
     }
-    let visible: std::collections::HashSet<_> = parents_by_row.iter().map(|(id, _)| *id).collect();
-    for (row, (_, parents)) in rows.iter_mut().zip(&parents_by_row) {
-        if !draw_lanes {
-            row.lanes.clear();
-        }
-        if parents.iter().any(|parent| !visible.contains(parent)) {
-            row.detail.push_str(" · parent outside view");
-        }
-    }
-    let note = if rows.is_empty() {
-        "No commits on this branch yet.".into()
+    let mut note = if shown == 0 {
+        "No commits yet.".to_string()
     } else if limited {
-        format!("First {HISTORY_LIMIT} commits from HEAD. Older parents may be outside this view.")
+        format!("First {shown} commits from every local branch and worktree.")
     } else {
         format!(
-            "{} {}",
-            rows.len(),
-            if rows.len() == 1 { "commit" } else { "commits" }
+            "{shown} {} from every local branch and worktree.",
+            if shown == 1 { "commit" } else { "commits" }
         )
     };
-    let graph_note = if has_head && !draw_lanes {
-        "\nGraph too complex to draw here. Commit details are still available."
-    } else {
-        ""
-    };
+    if widened && reached && !last {
+        note.push_str(" The window widened to reach this worktree's HEAD.");
+    }
+    if last {
+        note.push_str(" This worktree's HEAD comes after them and is shown last.");
+    }
+    if unreadable_head {
+        note.push_str(" This worktree's HEAD comes after them and could not be read.");
+    }
     Ok(View {
         title: "Git: History".into(),
         text: format!(
-            "{}\n{branch}\n{note}{graph_note}",
+            "{}\n{branch}\n{note}",
             display_path(&root.to_string_lossy())
         ),
         rows,
+        partial: if cut {
+            Some(format!(
+                "Git's history was longer than Kajo reads ({} KiB): older commits are not shown.",
+                HISTORY_BYTES / 1024
+            ))
+        } else if dropped > 0 {
+            Some(format!(
+                "{dropped} older commits did not fit in one reply and are not shown."
+            ))
+        } else {
+            None
+        },
         compact: true,
-        ..View::default()
+        focus,
     })
-}
-
-fn graph_byte(byte: u8) -> bool {
-    b" *|/\\-_.".contains(&byte)
-}
-
-fn lane_line(bytes: &[u8]) -> String {
-    bytes
-        .trim_ascii_end()
-        .iter()
-        .copied()
-        .map(char::from)
-        .collect()
 }
 
 fn oid(value: &str) -> bool {
     matches!(value.len(), 40 | 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn records_past_one_reply_are_cut_and_head_is_always_kept() {
+        let sizes = [10, 10, 10, 10, 10];
+        // No HEAD: the first rows that fit.
+        assert_eq!(fit_records(&sizes, None, 25), (vec![0, 1], false));
+        // HEAD inside what fits stays where it is.
+        assert_eq!(fit_records(&sizes, Some(1), 30), (vec![0, 1, 2], false));
+        // HEAD past the cut comes last, its room taken first.
+        assert_eq!(fit_records(&sizes, Some(4), 30), (vec![0, 1, 4], true));
+        // Everything fits: nothing moves.
+        assert_eq!(
+            fit_records(&sizes, Some(4), 100),
+            (vec![0, 1, 2, 3, 4], false)
+        );
+    }
 }

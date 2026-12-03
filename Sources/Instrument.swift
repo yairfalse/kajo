@@ -127,10 +127,36 @@ struct PluginReply: Decodable {
             let label: String
             let input: PluginValue
         }
+        /// One line of a laid-out graph cell.
+        struct Lane: Decodable {
+            let col: Int
+            let tone: Int
+        }
+        /// The graph beside a row, laid out by the plugin (the core's `graph::layout`).
+        struct Graph: Decodable {
+            let node: Lane?
+            let up: [Lane]?
+            let down: [Lane]?
+            let pass: [Lane]?
+            let more: Int?
+
+            /// The rightmost column any of its lines uses.
+            var widest: Int {
+                ([node].compactMap { $0 } + (up ?? []) + (down ?? []) + (pass ?? [])).map(\.col).max() ?? -1
+            }
+        }
+        /// A few words beside the label, drawn in a role colour.
+        struct Mark: Decodable {
+            enum Tone: String, Decodable { case plain, quiet, good, warn, bad, accent }
+            let text: String
+            let tone: Tone
+        }
         let group: String
         let label: String
         let detail: String
         let lanes: [String]?
+        let graph: Graph?
+        let marks: [Mark]?
         let actions: [Action]
     }
     let title: String
@@ -140,6 +166,8 @@ struct PluginReply: Decodable {
     let partial: String?
     /// The text is a one-line summary above rows of one or two lines.
     let compact: Bool?
+    /// The row selected when the view opens; the first when absent.
+    let focus: Int?
 }
 
 struct PluginImport: Decodable {
@@ -767,6 +795,11 @@ struct CoreChrome: Decodable, Equatable, Sendable {
     let detail: UInt32
     let focus: UInt32
     let attention: UInt32
+    /// Graph lanes by tone, and the mark tones that are not chrome roles.
+    let lanes: [UInt32]
+    let good: UInt32
+    let warn: UInt32
+    let accent: UInt32
 }
 
 /// A resolved terminal theme. The table lives in rust/theme.rs so both desktops agree.

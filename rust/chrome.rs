@@ -25,6 +25,7 @@ pub fn css(chrome: &Chrome) -> String {
     let detail = hex(chrome.detail);
     let focus = hex(chrome.focus);
     let attention = hex(chrome.attention);
+    let (good, warn, accent) = (hex(chrome.good), hex(chrome.warn), hex(chrome.accent));
     // A selected palette row sits between the rail and the ground.
     let selected = hex(mix(chrome.raised, chrome.ground, 0.55));
     format!(
@@ -115,8 +116,29 @@ notebook.kajo-tabs > stack {{ background: {ground}; }}
 
 /* Theme row padding would separate the graph segments at every commit. */
 .kajo-plugin-row {{ padding: 0; }}
+/* Marks: a plugin row's words in their tone's role colour. */
+.kajo-mark {{ font-family: monospace; font-size: 0.85em; }}
+.kajo-tone-plain {{ color: {text}; }}
+.kajo-tone-quiet {{ color: {detail}; }}
+.kajo-tone-good {{ color: {good}; }}
+.kajo-tone-warn {{ color: {warn}; }}
+.kajo-tone-bad {{ color: {attention}; }}
+.kajo-tone-accent {{ color: {accent}; }}
 "
     )
+}
+
+thread_local! {
+    /// The lane colours of the chrome applied last, for widgets that draw.
+    static LANES: std::cell::Cell<Option<[u32; 6]>> = const { std::cell::Cell::new(None) };
+}
+
+/// The graph lane colours of the theme applied last (the default theme's
+/// before any), by tone.
+pub fn lanes() -> [u32; 6] {
+    LANES
+        .with(|lanes| lanes.get())
+        .unwrap_or_else(|| Palette::resolve(&Preferences::default()).chrome.lanes)
 }
 
 /// The display's chrome stylesheet. Apply it again whenever the terminal
@@ -146,6 +168,7 @@ impl Look {
         gtk::Settings::for_display(&self.display)
             .set_gtk_application_prefer_dark_theme(chrome.dark);
         self.provider.load_from_data(&css(&chrome));
+        LANES.with(|lanes| lanes.set(Some(chrome.lanes)));
     }
 }
 
@@ -178,7 +201,12 @@ mod tests {
             window.add_css_class("kajo-window");
             let status = gtk::Label::new(Some("Status"));
             status.add_css_class("kajo-status");
-            window.set_child(Some(&status));
+            let good = gtk::Label::new(Some("proven"));
+            good.add_css_class("kajo-tone-good");
+            let column = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            column.append(&status);
+            column.append(&good);
+            window.set_child(Some(&column));
             window.present();
             let look = Look::install(&WidgetExt::display(&window));
             let errors = Rc::new(RefCell::new(Vec::new()));
@@ -215,6 +243,14 @@ mod tests {
                     same(&drawn, &rgba(chrome.detail)),
                     "{theme:?}: status drawn in {drawn:?}"
                 );
+                // A mark takes its tone's colour, and graph lanes the theme's.
+                #[allow(deprecated)]
+                let marked = good.style_context().color();
+                assert!(
+                    same(&marked, &rgba(chrome.good)),
+                    "{theme:?}: good drawn in {marked:?}"
+                );
+                assert_eq!(lanes(), chrome.lanes, "{theme:?} lanes");
                 seen.push((chrome.ground, chrome.dark, sheet));
             }
             let (ink, paper) = (&seen[0], &seen[1]);

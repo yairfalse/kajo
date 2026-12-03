@@ -84,6 +84,79 @@
       "case": "output that is not JSON is an error",
       "stdout": "Everything is fine\n",
       "error": "*"
+    },
+    {
+      "case": "a row can carry a laid-out graph cell and marks",
+      "stdout": {"version": 1, "view": {"title": "Graph", "rows": [
+        {"label": "Merge", "marks": [{"text": "main", "tone": "accent"}, {"text": "proven", "tone": "good"}],
+         "graph": {"node": {"col": 0, "tone": 0}, "down": [{"col": 0, "tone": 0}, {"col": 1, "tone": 1}],
+                   "pass": [{"col": 2, "tone": 2}], "more": 3}},
+        {"label": "Plain mark", "marks": [{"text": "worktree"}], "graph": {"pass": [{"col": 0, "tone": 0}]}}
+      ]}},
+      "view": {"title": "Graph", "text": "", "rows": [
+        {"group": "", "label": "Merge", "detail": "",
+         "graph": {"node": {"col": 0, "tone": 0}, "down": [{"col": 0, "tone": 0}, {"col": 1, "tone": 1}],
+                   "pass": [{"col": 2, "tone": 2}], "more": 3},
+         "marks": [{"text": "main", "tone": "accent"}, {"text": "proven", "tone": "good"}], "actions": []},
+        {"group": "", "label": "Plain mark", "detail": "", "graph": {"pass": [{"col": 0, "tone": 0}]},
+         "marks": [{"text": "worktree", "tone": "plain"}], "actions": []}
+      ]}
+    },
+    {
+      "case": "graph columns and tones stay within the standard",
+      "stdout": {"version": 1, "view": {"title": "Graph", "rows": [
+        {"label": "Wide", "graph": {"node": {"col": 32, "tone": 0}}}
+      ]}},
+      "error": "Invalid plugin view: rows[0].graph uses column 32 and tone 0; columns are 0–31 and tones 0–5."
+    },
+    {
+      "case": "a tone is a lane colour's number, not a colour",
+      "stdout": {"version": 1, "view": {"title": "Graph", "rows": [
+        {"label": "Red", "graph": {"node": {"col": 0, "tone": 6}}}
+      ]}},
+      "error": "Invalid plugin view: rows[0].graph uses column 0 and tone 6; columns are 0–31 and tones 0–5."
+    },
+    {
+      "case": "a row has lanes or a graph, not both",
+      "stdout": {"version": 1, "view": {"title": "Graph", "rows": [
+        {"label": "Both", "lanes": ["*"], "graph": {"node": {"col": 0, "tone": 0}}}
+      ]}},
+      "error": "Invalid plugin view: rows[0] has both lanes and a graph."
+    },
+    {
+      "case": "the rows of one view use lanes or graph cells, not both",
+      "stdout": {"version": 1, "view": {"title": "Graph", "rows": [
+        {"label": "Cell", "graph": {"node": {"col": 0, "tone": 0}}},
+        {"label": "Ascii", "lanes": ["*"]}
+      ]}},
+      "error": "Invalid plugin view: rows[1] has lanes, but other rows of this view have a graph; use one or the other."
+    },
+    {
+      "case": "a mark is a few words, not a paragraph",
+      "stdout": {"version": 1, "view": {"title": "Marks", "rows": [
+        {"label": "Row", "marks": [{"text": "this mark goes on for far more than forty bytes"}]}
+      ]}},
+      "error": "Invalid plugin view: rows[0].marks[0].text must be 1–40 bytes, not blank, without control characters."
+    },
+    {
+      "case": "a view can name the row selected when it opens",
+      "stdout": {"version": 1, "view": {"title": "Graph", "focus": 1, "rows": [{"label": "Newer"}, {"label": "Here"}]}},
+      "view": {"title": "Graph", "text": "", "focus": 1, "rows": [
+        {"group": "", "label": "Newer", "detail": "", "actions": []},
+        {"group": "", "label": "Here", "detail": "", "actions": []}
+      ]}
+    },
+    {
+      "case": "the row a view selects first is one of its rows",
+      "stdout": {"version": 1, "view": {"title": "Graph", "focus": 2, "rows": [{"label": "One"}, {"label": "Two"}]}},
+      "error": "Invalid plugin view: focus is row 2, but the view has 2 rows."
+    },
+    {
+      "case": "a mark's tone is one of the named roles, never a colour",
+      "stdout": {"version": 1, "view": {"title": "Marks", "rows": [
+        {"label": "Row", "marks": [{"text": "red", "tone": "#ff0000"}]}
+      ]}},
+      "error": "*"
     }
   ]
 }

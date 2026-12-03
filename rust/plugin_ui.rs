@@ -450,10 +450,26 @@ impl Pane {
             .set_min_content_height(if has_rows { 72 } else { -1 });
         self.text_scroll.set_vexpand(!has_rows);
         self.list_scroll.set_visible(has_rows);
+        // Separators would cut a graph's lines between rows.
         self.rows.set_show_separators(
-            !has_rows || page.content.rows.iter().all(|row| row.lanes.is_empty()),
+            !has_rows
+                || page
+                    .content
+                    .rows
+                    .iter()
+                    .all(|row| row.lanes.is_empty() && row.graph.is_none()),
         );
-        let graph_columns = page
+        // A laid-out graph (`graph`) takes its widest column; ASCII lanes
+        // their longest line. A view has one or the other.
+        let cells = page
+            .content
+            .rows
+            .iter()
+            .filter_map(|row| row.graph.as_ref())
+            .flat_map(graph_columns_of)
+            .max()
+            .map_or(0, |widest| widest + 1);
+        let ascii = page
             .content
             .rows
             .iter()
@@ -461,6 +477,7 @@ impl Pane {
             .map(String::len)
             .max()
             .unwrap_or(0);
+        let graph_columns = if cells > 0 { cells } else { ascii };
         let mut group = "";
         for (index, row) in page.content.rows.iter().enumerate() {
             let item = gtk::Box::new(gtk::Orientation::Vertical, 2);
@@ -492,7 +509,21 @@ impl Pane {
             } else {
                 "monospace"
             });
-            item.append(&title);
+            if row.marks.is_empty() {
+                item.append(&title);
+            } else {
+                // Marks first, in their tones' colours, then the label.
+                let heading = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+                for mark in &row.marks {
+                    let word = gtk::Label::new(Some(&plain(&mark.text)));
+                    word.add_css_class("kajo-mark");
+                    word.add_css_class(tone_class(mark.tone));
+                    heading.append(&word);
+                }
+                title.set_hexpand(true);
+                heading.append(&title);
+                item.append(&heading);
+            }
             if !row.detail.is_empty() {
                 let detail = gtk::Label::builder()
                     .label(plain(&row.detail))
@@ -510,6 +541,15 @@ impl Pane {
                 list_row.set_child(Some(&item));
             } else {
                 let line = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+                if cells > 0 {
+                    line.append(&graph_cell(row.graph.clone(), cells));
+                    item.set_valign(gtk::Align::Start);
+                    item.set_hexpand(true);
+                    line.append(&item);
+                    list_row.set_child(Some(&line));
+                    self.rows.append(&list_row);
+                    continue;
+                }
                 let previous = index
                     .checked_sub(1)
                     .and_then(|i| page.content.rows[i].lanes.last())
@@ -533,11 +573,22 @@ impl Pane {
             }
             self.rows.append(&list_row);
         }
+        // The plugin may name the row to start on, such as Git Graph's HEAD.
+        let start = pages
+            .last()
+            .and_then(|page| page.content.focus)
+            .unwrap_or(0);
         drop(pages);
         self.changing_rows.set(false);
-        let first = self.rows.row_at_index(0);
+        let first = self
+            .rows
+            .row_at_index(i32::try_from(start).unwrap_or(0))
+            .or_else(|| self.rows.row_at_index(0));
+        let start = first
+            .as_ref()
+            .map_or(0, |row| usize::try_from(row.index()).unwrap_or(0));
         self.rows.select_row(first.as_ref());
-        self.actions(first.as_ref().map(|_| 0));
+        self.actions(first.as_ref().map(|_| start));
         if let Some(first) = first {
             first.grab_focus();
         } else if self.text_scroll.is_visible() {
@@ -608,6 +659,102 @@ impl Pane {
         dialog.close();
         response == gtk::ResponseType::Accept
     }
+}
+
+/// Every column a graph cell's lines use.
+fn graph_columns_of(graph: &kajo::plugin::Graph) -> impl Iterator<Item = usize> + '_ {
+    graph
+        .node
+        .iter()
+        .chain(&graph.up)
+        .chain(&graph.down)
+        .chain(&graph.pass)
+        .map(|line| usize::from(line.col))
+}
+
+/// The stylesheet class of a mark's tone (`chrome::css`).
+fn tone_class(tone: kajo::plugin::Tone) -> &'static str {
+    use kajo::plugin::Tone;
+    match tone {
+        Tone::Plain => "kajo-tone-plain",
+        Tone::Quiet => "kajo-tone-quiet",
+        Tone::Good => "kajo-tone-good",
+        Tone::Warn => "kajo-tone-warn",
+        Tone::Bad => "kajo-tone-bad",
+        Tone::Accent => "kajo-tone-accent",
+    }
+}
+
+/// One row's laid-out graph cell: the lines that pass by in their column,
+/// the lines that come down into the node and leave it for the parents,
+/// and the node, each in its lane's colour (`chrome::lanes`). A graph too
+/// wide to draw says how many lanes it left out.
+fn graph_cell(graph: Option<kajo::plugin::Graph>, columns: usize) -> gtk::DrawingArea {
+    const WIDTH: f64 = 10.0;
+    let area = gtk::DrawingArea::builder()
+        .content_width((columns * 10 + 34) as i32)
+        .content_height(44)
+        .build();
+    area.set_draw_func(move |area, ctx, _, height| {
+        let Some(graph) = &graph else {
+            return;
+        };
+        let lanes = crate::chrome::lanes();
+        let height = f64::from(height);
+        let middle = height / 2.0;
+        let x = |column: u8| f64::from(column) * WIDTH + 8.0;
+        let colour = |tone: u8| {
+            let rgb = lanes[usize::from(tone) % lanes.len()];
+            let channel = |shift: u32| f64::from((rgb >> shift) & 255) / 255.0;
+            (channel(16), channel(8), channel(0))
+        };
+        let pen = |tone: u8| {
+            let (r, g, b) = colour(tone);
+            ctx.set_source_rgb(r, g, b);
+            ctx.set_line_width(2.0);
+            ctx.set_line_cap(gtk::cairo::LineCap::Round);
+        };
+        for lane in &graph.pass {
+            pen(lane.tone);
+            ctx.move_to(x(lane.col), 0.0);
+            ctx.line_to(x(lane.col), height);
+            let _ = ctx.stroke();
+        }
+        if let Some(node) = graph.node {
+            let (nx, ny) = (x(node.col), middle);
+            for lane in &graph.up {
+                pen(lane.tone);
+                ctx.move_to(x(lane.col), 0.0);
+                ctx.curve_to(x(lane.col), middle / 2.0, nx, middle / 2.0, nx, ny);
+                let _ = ctx.stroke();
+            }
+            let below = middle + (height - middle) / 2.0;
+            for lane in &graph.down {
+                pen(lane.tone);
+                ctx.move_to(nx, ny);
+                ctx.curve_to(nx, below, x(lane.col), below, x(lane.col), height);
+                let _ = ctx.stroke();
+            }
+            let (r, g, b) = colour(node.tone);
+            ctx.set_source_rgb(r, g, b);
+            ctx.arc(nx, ny, 4.5, 0.0, std::f64::consts::TAU);
+            let _ = ctx.fill();
+        }
+        if graph.more > 0 {
+            #[allow(deprecated)]
+            let detail = area.style_context().color();
+            ctx.set_source_rgba(
+                detail.red().into(),
+                detail.green().into(),
+                detail.blue().into(),
+                0.8,
+            );
+            ctx.set_font_size(9.0);
+            ctx.move_to(x(u8::try_from(columns).unwrap_or(u8::MAX)) + 2.0, 11.0);
+            let _ = ctx.show_text(&format!("+{}", graph.more));
+        }
+    });
+    area
 }
 
 fn plain(text: &str) -> String {
