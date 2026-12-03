@@ -172,7 +172,7 @@ fn manage_result(action: &str, args: &[String]) -> Result<()> {
                 None => env::current_dir()?,
             };
             let worktree = kajo::resolve_worktree(&directory)?;
-            let view = kajo::workbench::diagnostic(std::path::Path::new(&worktree), reference, message)?;
+            let view = kajo::workbench::diagnostic(std::path::Path::new(&worktree), &directory, reference, message)?;
             let reference = kajo::context::save_result(&locations.data, &worktree, &view)?;
             println!("{reference}");
         }

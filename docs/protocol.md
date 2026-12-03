@@ -41,6 +41,7 @@ A `saved` request opens a previously retained result in the native inspector.
 Its `value` is the reference printed by `kajo result save`; it takes neither
 `directory` nor `pane`. It reads only the current profile's saved snapshot,
 does not inspect the current file, and does not create another Return entry.
+On macOS it waits behind an open view, as an ordinary publication does.
 An invalid or unavailable reference fails without changing the open view.
 The reference identifies local data; it is not a credential.
 

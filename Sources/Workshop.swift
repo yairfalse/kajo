@@ -115,7 +115,7 @@ final class Workshop: ObservableObject {
         if request.kind == .saved {
             let view = try Inspector.inspect(request)
             DispatchQueue.main.sync {
-                show(view, from: terminals.active, clearDeferred: false)
+                showPublication(view, from: terminals.active)
             }
         } else if request.kind == .attention {
             let signal = try AttentionSignal.read(request)

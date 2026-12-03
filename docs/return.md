@@ -102,15 +102,19 @@ ref=$(kajo result save 'src/lib.rs:42:5' 'Cannot find `check` in this scope')
 kajo result open "$ref"
 ```
 
-Use a real path and message from your check. Pass a worktree as the last
-argument if running outside that checkout; the source path is relative to
-its root. Saving prints only the reference and works with the app closed.
+Use the directory where you ran the check: the source path is relative to
+the current directory, or to the directory passed as the last argument.
+The file must resolve inside that Git worktree. Saving prints only the
+reference and works with the app closed.
 It adds a tool publication to that worktree's Return. It does not open a
 pane, ask for attention, or run the check again.
 
-Hand someone `kajo result open REFERENCE` on the same Kajo profile, or use
+Hand someone `kajo result open REFERENCE` on the same Kajo profile with the
+app running, or use
 `kajo result show REFERENCE` to read the inspector JSON from a script. Both
 use the saved diagnostic and marked source excerpt, even if the source has
 changed. Results that cannot be retained in 8 KiB are rejected before a
-reference is issued. A reference stops working if Return trims its evidence
-or you clear the workspace's history. Nothing is sent to another machine.
+reference is issued. Saved results share Return's 16 snapshots per
+worktree with ordinary publications. A reference stops working when its
+snapshot is trimmed or the worktree's history is cleared. Nothing is sent
+to another machine.
