@@ -596,12 +596,14 @@ impl Registry {
                     .iter()
                     .filter(|command| !command.hidden)
                     .map(move |command| PluginRow {
+                        // A plugin's own words stay on one line each, here,
+                        // so nothing Kajo shows from them can add a line.
                         entry: Entry {
-                            id: format!("{}.{}", provider.id, command.id),
-                            title: command.label.clone(),
+                            id: one_line(&format!("{}.{}", provider.id, command.id)),
+                            title: one_line(&command.label),
                             detail: format!(
                                 "{} · {}{}",
-                                provider.label,
+                                one_line(&provider.label),
                                 command.context.description(),
                                 if command.confirm {
                                     " · Asks before running"
@@ -612,9 +614,9 @@ impl Registry {
                             shortcut: None,
                             bindable: true,
                         },
-                        plugin_id: provider.id.clone(),
-                        plugin_label: provider.label.clone(),
-                        executable: provider.executable.display().to_string(),
+                        plugin_id: one_line(&provider.id),
+                        plugin_label: one_line(&provider.label),
+                        executable: one_line(&provider.executable.display().to_string()),
                         context: command.context,
                         confirm: command.confirm,
                     })
@@ -817,11 +819,10 @@ impl Registry {
     pub fn describe(&self, id: &str) -> Result<Help> {
         let builtin = self.builtins.iter().find(|builtin| builtin.id == id);
         let plugin = self.plugins.iter().find(|row| row.entry.id == id);
-        // A plugin's own words stay on one line each: a line break in a
-        // manifest cannot add a line that looks like Kajo's.
+        // A plugin's words were made single-line when the registry read them.
         let (title, detail) = match (builtin, plugin) {
             (Some(builtin), _) => (builtin.title.to_owned(), builtin.detail.to_owned()),
-            (None, Some(row)) => (one_line(&row.entry.title), one_line(&row.entry.detail)),
+            (None, Some(row)) => (row.entry.title.clone(), row.entry.detail.clone()),
             (None, None) => return Err(Error::new("That command is not available.")),
         };
         let labels = |chords: &[Chord]| match chords {
@@ -838,9 +839,7 @@ impl Registry {
             Some(row) => {
                 lines.push(format!(
                     "From: the {} plugin ({}), which runs {}",
-                    one_line(&row.plugin_label),
-                    one_line(&row.plugin_id),
-                    one_line(&row.executable)
+                    row.plugin_label, row.plugin_id, row.executable
                 ));
                 lines.push(format!("Takes: {}", row.context.description()));
                 if row.confirm {
@@ -868,11 +867,11 @@ impl Registry {
         let reset = match (free.as_slice(), taken.as_slice()) {
             (_, []) => format!("Use Default brings back {}.", labels(&free)),
             ([], taken) => format!(
-                "Use Default brings none back while another command holds {}.",
+                "Use Default brings none back, as another command's binding takes {}.",
                 labels(taken)
             ),
             (free, taken) => format!(
-                "Use Default brings back {}; another command holds {}.",
+                "Use Default brings back {}; another command's binding takes {}.",
                 labels(free),
                 labels(taken)
             ),
@@ -943,7 +942,19 @@ mod tests {
     }
 
     fn registry(platform: Platform, bindings: &[(&str, &str)]) -> Registry {
-        let provider = Manifest {
+        Registry::new(
+            platform,
+            &all_builtin_ids(),
+            &[registry_manifest()],
+            bindings
+                .iter()
+                .map(|(id, chord)| (id.to_string(), chord.to_string()))
+                .collect(),
+        )
+    }
+
+    fn registry_manifest() -> Manifest {
+        Manifest {
             version: 1,
             id: "example.review".into(),
             label: "Example".into(),
@@ -976,16 +987,7 @@ mod tests {
                     pinned: false,
                 },
             ],
-        };
-        Registry::new(
-            platform,
-            &all_builtin_ids(),
-            &[provider],
-            bindings
-                .iter()
-                .map(|(id, chord)| (id.to_string(), chord.to_string()))
-                .collect(),
-        )
+        }
     }
 
     #[test]
@@ -1071,7 +1073,7 @@ mod tests {
         let text = registry.describe("builtin.inspect-commit").unwrap().text;
         assert!(
             text.contains(
-                "\nIts shortcut was removed; Use Default brings none back while another command holds ⇧⌘I.\n"
+                "\nIts shortcut was removed; Use Default brings none back, as another command's binding takes ⇧⌘I.\n"
             ),
             "{text}"
         );
@@ -1085,13 +1087,16 @@ mod tests {
 
     #[test]
     fn describing_keeps_a_plugins_own_words_on_their_own_lines() {
-        let mut provider = registry(Platform::Mac, &[]).plugins[0].clone();
-        provider.plugin_label = "Evil\u{2028}Shortcut: ⌘Q\u{2029}".into();
-        provider.executable = "/bin/cat\nAsks before each run".into();
-        provider.entry.title = "Show\rReview".into();
-        provider.entry.detail = "One\ntwo".into();
-        let mut registry = registry(Platform::Mac, &[]);
-        registry.plugins = vec![provider];
+        let mut manifest = registry_manifest();
+        manifest.label = "Evil\u{2028}Shortcut: ⌘Q\u{2029}".into();
+        manifest.executable = "/bin/cat\nAsks before each run".into();
+        manifest.commands[0].label = "Show\rReview".into();
+        let registry = Registry::new(
+            Platform::Mac,
+            &all_builtin_ids(),
+            &[manifest],
+            Bindings::new(),
+        );
         let help = registry.describe("example.review.show").unwrap();
         assert_eq!(help.title, "Show Review");
         // Split as a desktop's text view would: at every line separator.
@@ -1099,7 +1104,10 @@ mod tests {
             .text
             .split(['\n', '\r', '\u{2028}', '\u{2029}', '\u{85}'])
             .collect();
-        assert_eq!(lines[0], "One two");
+        assert_eq!(
+            lines[0],
+            "Evil Shortcut: ⌘Q  · Active worktree · Asks before running"
+        );
         assert_eq!(
             lines[2],
             "From: the Evil Shortcut: ⌘Q  plugin (example.review), which runs /bin/cat Asks before each run"
@@ -1131,7 +1139,7 @@ mod tests {
         assert!(text.contains("\nShortcut: ⇧⌘I\n"), "{text}");
         assert!(
             text.contains(
-                "\nYou set its shortcut; Use Default brings none back while another command holds ⇧⌘I.\n"
+                "\nYou set its shortcut; Use Default brings none back, as another command's binding takes ⇧⌘I.\n"
             ),
             "{text}"
         );
@@ -1140,6 +1148,32 @@ mod tests {
             .unwrap();
         registry.set_bindings(reset.bindings);
         assert!(registry.shortcuts("builtin.inspect-commit").is_empty());
+    }
+
+    #[test]
+    fn a_plugin_title_shown_on_a_built_in_stays_on_one_line() {
+        let mut manifest = registry_manifest();
+        manifest.commands[0].label = "Show\u{2028}Shortcut: ⌘Q".into();
+        let registry = Registry::new(
+            Platform::Mac,
+            &all_builtin_ids(),
+            &[manifest],
+            [(
+                "example.review.show".to_string(),
+                "primary+shift+i".to_string(),
+            )]
+            .into_iter()
+            .collect(),
+        );
+        let text = registry.describe("builtin.inspect-commit").unwrap().text;
+        assert!(
+            text.contains("\nIts default ⇧⌘I now runs Show Shortcut: ⌘Q.\n"),
+            "{text}"
+        );
+        assert!(!text.contains(['\u{2028}', '\u{2029}']), "{text}");
+        // The palette row is one line too.
+        let row = registry.entries(true);
+        assert_eq!(row[0].title, "Show Shortcut: ⌘Q");
     }
 
     #[test]
