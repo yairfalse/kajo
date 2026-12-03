@@ -549,7 +549,7 @@ impl Workflow {
             scratch.script(
                 &format!("bin/{tool}"),
                 &format!(
-                    "/bin/pwd -P >> '{0}/tool-folders'\nprintf '%s\\n' \"{tool} $*\" >> '{0}/tool-args'\nprintf '%s\\n' \"${{GIT_NO_REPLACE_OBJECTS:-unset}}\" >> '{0}/tool-git'\nprintf '%s|%s|%s\\n' \"${{TOIMIJA_STATE_DIR:-unset}}\" \"${{XDG_DATA_HOME:-unset}}\" \"${{SECRET:-unset}}\" >> '{0}/tool-env'\nif [ -f '{0}/{tool}.err' ]; then /bin/cat '{0}/{tool}.err' >&2; fi\n/bin/cat '{0}/{tool}.out'\nexit \"$(/bin/cat '{0}/{tool}.code')\"\n",
+                    "/bin/pwd -P >> '{0}/tool-folders'\nprintf '%s\\n' \"{tool} $*\" >> '{0}/tool-args'\nprintf '%s\\n' \"${{GIT_NO_REPLACE_OBJECTS:-unset}}\" >> '{0}/tool-git'\nprintf '%s|%s|%s\\n' \"${{TOIMIJA_STATE_DIR:-unset}}\" \"${{XDG_DATA_HOME:-unset}}\" \"${{SECRET:-unset}}\" >> '{0}/tool-env'\nif [ -f '{0}/{tool}.err' ]; then /bin/cat '{0}/{tool}.err' >&2; fi\nif [ -f \"{0}/{tool}.$1.out\" ]; then /bin/cat \"{0}/{tool}.$1.out\"; exit \"$(/bin/cat \"{0}/{tool}.$1.code\")\"; fi\n/bin/cat '{0}/{tool}.out'\nexit \"$(/bin/cat '{0}/{tool}.code')\"\n",
                     scratch.0.display()
                 ),
             );
@@ -569,6 +569,19 @@ impl Workflow {
 
     fn says_on_stderr(&self, tool: &str, stderr: &str) {
         fs::write(self.scratch.0.join(format!("{tool}.err")), stderr).unwrap();
+    }
+
+    /// What `tool` prints for `subcommand` (its first argument) alone.
+    fn says_to(&self, tool: &str, subcommand: &str, stdout: &str, code: i32) {
+        let file = |end: &str| self.scratch.0.join(format!("{tool}.{subcommand}.{end}"));
+        fs::write(file("out"), stdout).unwrap();
+        fs::write(file("code"), code.to_string()).unwrap();
+    }
+
+    /// The reply to a hidden command, run with `input` as a row action would.
+    fn act(&self, command: &str, input: &Value) -> Value {
+        let input = input.to_string();
+        stdout_json(&self.kajo(&["plugin", "run", "kajo.workflow", command, "--input", &input]))
     }
 
     fn says(&self, tool: &str, stdout: &str, code: i32) {
@@ -1466,6 +1479,391 @@ fn toimija_sessions_carry_their_agent_and_liveness_as_marks() {
     let reply = workflow.reply("sessions");
     let rows = reply["view"]["rows"].as_array().unwrap();
     assert_eq!(mark_words(&rows[0]), ["codex/accent", "active/good"]);
+}
+
+#[test]
+fn sykli_proof_status_marks_each_branch_and_offers_its_proof_and_findings() {
+    let workflow = Workflow::new();
+    let mut report = branch_report(&["main", "feature"]);
+    report["branches"][0]["tree"] = json!("a".repeat(40));
+    report["branches"][1]["tree"] = json!("b".repeat(40));
+    report["branches"][1]["review"] = json!("blocking");
+    // As sykli writes it: the approval's state, and the person patterns.
+    report["branches"][1]["land"] = json!({"approval": "needed", "person": ["CLAUDE.md"], "review": "on",
+        "needs": {"review": true, "person": true, "touched": ["CLAUDE.md"], "changes_land": false}, "approved_by": null});
+    workflow.says("sykli", &report.to_string(), 0);
+    let reply = workflow.reply("proof");
+    let rows = reply["view"]["rows"].as_array().unwrap();
+    assert_eq!(
+        mark_words(&rows[0]),
+        ["main/accent", "proven/good", "no review/quiet"]
+    );
+    assert_eq!(
+        mark_words(&rows[1]),
+        [
+            "feature/plain",
+            "proof unknown/quiet",
+            "blocking/bad",
+            "needs you/warn"
+        ]
+    );
+    let actions = rows[1]["actions"].as_array().unwrap();
+    assert_eq!(actions[0]["command"], "commit-proof");
+    assert_eq!(
+        actions[0]["input"],
+        "fedcba9876543210fedcba9876543210fedcba98"
+    );
+    assert_eq!(actions[1]["command"], "review-findings");
+    assert_eq!(
+        actions[1]["input"],
+        json!({"tree": "b".repeat(40), "branch": "feature"})
+    );
+    // The detail is as before.
+    assert_eq!(
+        rows[1]["detail"],
+        "proof unknown · review blocking · 2 ahead, unknown behind"
+    );
+}
+
+#[test]
+fn review_findings_lists_the_kept_review_by_severity() {
+    let workflow = Workflow::new();
+    let commit = workflow.commit();
+    let tree = workflow.tree();
+    let note = |overruled: Value| {
+        json!({"schema": "sykli-review.v1", "tree": tree, "head": commit, "base": "0123456789abcdef0123456789abcdef01234567",
+               "level": "blocking", "reviewer": "codex", "authors": ["claude"], "independent": "yes", "at": 1,
+               "overruled": overruled, "follows": "abcdef0123456789abcdef0123456789abcdef01",
+               "findings": [{"level": "blocking", "text": "src/a.rs:1 says the wrong thing"},
+                            {"level": "look", "text": "docs/a.md:3 is stale"}]})
+    };
+    let keep = |note: &Value| {
+        workflow.git(&[
+            "notes",
+            "--ref",
+            "refs/notes/sykli/review",
+            "add",
+            "-f",
+            "-m",
+            &note.to_string(),
+            &tree,
+        ]);
+    };
+    keep(&note(Value::Null));
+    let input = json!({"tree": tree, "branch": "main"});
+    let reply = workflow.act("review-findings", &input);
+    let view = &reply["view"];
+    assert_eq!(view["title"], "Sykli: Review Findings");
+    let text = view["text"].as_str().unwrap();
+    assert!(
+        text.contains("main · blocking · by codex · against 0123456789ab · follows abcdef012345"),
+        "{text}"
+    );
+    let rows = view["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        (
+            rows[0]["group"].as_str().unwrap(),
+            rows[0]["label"].as_str().unwrap()
+        ),
+        ("Blocking", "src/a.rs:1 says the wrong thing")
+    );
+    assert_eq!(mark_words(&rows[0]), ["blocking/bad"]);
+    assert_eq!(
+        (
+            rows[1]["group"].as_str().unwrap(),
+            rows[1]["label"].as_str().unwrap()
+        ),
+        ("To look at", "docs/a.md:3 is stale")
+    );
+    assert_eq!(mark_words(&rows[1]), ["look/warn"]);
+    // An overruled review says so, with the person's reason.
+    keep(&note(json!({"why": "accepted for now", "at": 2})));
+    let text = workflow.act("review-findings", &input)["view"]["text"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        text.contains("overruled by a person: accepted for now"),
+        "{text}"
+    );
+    // No review kept: said, not an error and not a clean review.
+    workflow.git(&["notes", "--ref", "refs/notes/sykli/review", "remove", &tree]);
+    let reply = workflow.act("review-findings", &input);
+    assert!(
+        reply["view"]["text"]
+            .as_str()
+            .unwrap()
+            .ends_with("No review is kept for this tree."),
+        "{reply}"
+    );
+    assert!(reply["view"]["rows"].as_array().unwrap().is_empty());
+    // A note that is not a review is unknown, and partial.
+    keep(&json!("not a review"));
+    let reply = workflow.act("review-findings", &input);
+    assert_eq!(reply["view"]["rows"][0]["label"], "Unknown", "{reply}");
+    assert!(!reply["view"]["partial"].is_null());
+    // The tree comes from a row action, but is still checked.
+    let error = workflow.kajo(&[
+        "plugin",
+        "run",
+        "kajo.workflow",
+        "review-findings",
+        "--input",
+        r#"{"tree": "HEAD", "branch": "main"}"#,
+    ]);
+    assert!(
+        String::from_utf8_lossy(&error.stderr).contains("not a tree ID"),
+        "{error:?}"
+    );
+}
+
+const OHJAA_LIST: &str = "repo     current    decision  build-small                      2026-12-01  Build the smallest thing that works.
+mine     current    taste     plain-words                      2026-11-20  Answer first, in plain English.
+mine     current    decision  prove-it                         2026-12-02  Verify locally first.
+a line the table does not hold
+";
+
+#[test]
+fn ohjaa_knowledge_groups_nodes_by_kind_and_shows_what_waits() {
+    let workflow = Workflow::new();
+    workflow.says_to("ohjaa", "list", OHJAA_LIST, 0);
+    // `ohjaa review --list` as Ohjaa prints it: each item's label, its body
+    // and reasons indented under it, and a count.
+    workflow.says_to(
+        "ohjaa",
+        "review",
+        "\nkajo-graphs  [decision · repo · kajo]\n    Lay out graphs in the core.\n    why: Git Graph broke on wide graphs\n\n1 waiting; decide with `ohjaa review` at a terminal\n",
+        0,
+    );
+    let reply = workflow.reply("knowledge");
+    let view = &reply["view"];
+    assert_eq!(view["title"], "Ohjaa: Knowledge");
+    let rows = view["rows"].as_array().unwrap();
+    let seen: Vec<(String, String)> = rows
+        .iter()
+        .map(|row| {
+            (
+                row["group"].as_str().unwrap().to_string(),
+                row["label"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            (
+                "Waiting for you".to_string(),
+                "kajo-graphs  [decision · repo · kajo]".to_string()
+            ),
+            ("Decisions".to_string(), "build-small".to_string()),
+            ("Decisions".to_string(), "prove-it".to_string()),
+            ("Tastes".to_string(), "plain-words".to_string()),
+            (
+                "Not read".to_string(),
+                "a line the table does not hold".to_string()
+            ),
+        ]
+    );
+    assert_eq!(mark_words(&rows[0]), ["waiting/warn"]);
+    assert_eq!(
+        rows[0]["detail"],
+        "Lay out graphs in the core. · why: Git Graph broke on wide graphs"
+    );
+    assert_eq!(
+        mark_words(&rows[1]),
+        ["repo/quiet", "as of 2026-12-01/quiet"]
+    );
+    assert_eq!(rows[1]["detail"], "Build the smallest thing that works.");
+    assert_eq!(
+        view["text"],
+        format!(
+            "Worktree: {}\n3 current nodes · 1 waiting for you",
+            workflow.worktree.display()
+        )
+    );
+    assert_eq!(
+        view["partial"],
+        "ohjaa list printed 1 line Kajo could not read; it is shown as it is."
+    );
+    // Nothing waiting is no row; exit 4 is partial with ohjaa's words.
+    workflow.says_to("ohjaa", "review", "nothing is waiting for a decision\n", 0);
+    workflow.says_to(
+        "ohjaa",
+        "list",
+        "mine     current    lesson    one-lesson                       2026-12-01  A lesson.\n",
+        4,
+    );
+    workflow.says_on_stderr("ohjaa", "a node file could not be read: x.md\n");
+    let reply = workflow.reply("knowledge");
+    let rows = reply["view"]["rows"].as_array().unwrap();
+    assert!(
+        rows.iter().all(|row| row["group"] != "Waiting for you"),
+        "{reply}"
+    );
+    assert!(
+        reply["view"]["partial"]
+            .as_str()
+            .unwrap()
+            .contains("exit 4"),
+        "{reply}"
+    );
+    assert!(
+        rows.iter()
+            .any(|row| row["detail"] == "a node file could not be read: x.md"),
+        "{reply}"
+    );
+    // What waits, read in part (exit 4): the readable items are kept.
+    workflow.says_on_stderr("ohjaa", "ohjaa: unreadable proposal x.md: not a node\n");
+    workflow.says_to(
+        "ohjaa",
+        "review",
+        "\nkajo-graphs  [decision · repo · kajo]\n    Lay out graphs in the core.\n\n1 waiting; decide with `ohjaa review` at a terminal\n",
+        4,
+    );
+    let reply = workflow.reply("knowledge");
+    let rows = reply["view"]["rows"].as_array().unwrap();
+    assert_eq!(
+        rows[0]["label"], "kajo-graphs  [decision · repo · kajo]",
+        "{reply}"
+    );
+    let partial = reply["view"]["partial"].as_str().unwrap();
+    assert!(
+        partial.contains("could read only part of what waits"),
+        "{partial}"
+    );
+    let text = reply["view"]["text"].as_str().unwrap();
+    assert!(
+        text.ends_with("at least 1 waiting for you; more could not be read"),
+        "{text}"
+    );
+    // When what waits cannot be read, its count is unknown, not 0.
+    workflow.says_to("ohjaa", "review", "", 1);
+    let reply = workflow.reply("knowledge");
+    let text = reply["view"]["text"].as_str().unwrap();
+    assert!(text.ends_with("what waits for you is unknown"), "{text}");
+    // A list longer than Kajo reads is partial, not complete.
+    workflow.says_to("ohjaa", "review", "nothing is waiting for a decision\n", 0);
+    let long =
+        "mine     current    lesson    one-lesson                       2026-12-01  A lesson.\n"
+            .repeat(20_000);
+    workflow.says_to("ohjaa", "list", &long, 0);
+    workflow.says_on_stderr("ohjaa", "");
+    let reply = workflow.reply("knowledge");
+    let partial = reply["view"]["partial"].as_str().unwrap_or_default();
+    assert!(
+        partial.contains("ohjaa printed more than Kajo reads"),
+        "{reply}"
+    );
+}
+
+fn digest_report() -> Value {
+    json!({"schema": "vessa-digest.v1", "since": "2026-12-02T00:00:00Z", "snapshot_age_seconds": 5400,
+        "collect_pending": false, "collect_unfinished": null, "collected_at": "2026-12-03T00:00:00Z",
+        "live": ["claude in kajo · feat/graph-engine"],
+        "now": {"pull_requests": [{"author": "someone", "draft": true, "number": 37, "repository": "kajo",
+            "title": "Graph engine", "updated_at": "2026-12-03T01:00:00Z", "url": "https://example.invalid/pr/37"}],
+            "total": 1, "more": false, "owners": ["someone"], "warning": null},
+        "repos": [{"name": "kajo", "branch": "feat/graph-engine", "ahead": 2, "behind": 0, "commit": "abc",
+            "proof": "passed", "reason": "", "remote": "origin", "root": "/w/kajo", "warning": null}],
+        "sessions": [{"agent": "claude", "id": "s1", "cwd": "/w/kajo", "started_at": "2026-12-03T00:10:00Z",
+            "last_at": "2026-12-03T01:10:00Z", "input_tokens": 100, "output_tokens": 50, "cache_read_tokens": 1000,
+            "cache_write_tokens": 10, "subagents": 2, "limitations": 1}],
+        "by_agent": [{"agent": "claude", "sessions": 1, "input_tokens": 100, "output_tokens": 50,
+            "cache_read_tokens": 1000, "cache_write_tokens": 10}],
+        "unplaced": 0, "waiting": 0, "waiting_unread": null, "work_unread": null, "warnings": []})
+}
+
+#[test]
+fn vessa_digest_shows_who_is_live_what_is_open_and_the_snapshots_age() {
+    let workflow = Workflow::new();
+    workflow.says_to("vessa", "digest", &digest_report().to_string(), 0);
+    let reply = workflow.reply("digest");
+    let view = &reply["view"];
+    assert_eq!(view["title"], "Vessa: Digest");
+    assert!(
+        workflow
+            .tool_runs()
+            .contains("vessa digest --json --no-collect\n"),
+        "Kajo never refreshes it"
+    );
+    let groups: Vec<&str> = view["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["group"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        groups,
+        [
+            "Live now",
+            "Open pull requests",
+            "Repositories",
+            "Sessions",
+            "By agent"
+        ]
+    );
+    let rows = view["rows"].as_array().unwrap();
+    assert_eq!(rows[1]["label"], "Graph engine");
+    assert_eq!(
+        mark_words(&rows[1]),
+        ["kajo/plain", "#37/accent", "draft/quiet"]
+    );
+    assert_eq!(
+        mark_words(&rows[2]),
+        ["feat/graph-engine/accent", "proven/good", "2 ahead/quiet"]
+    );
+    assert_eq!(
+        mark_words(&rows[3]),
+        ["claude/accent", "2 subagents/quiet", "1 limitation/warn"]
+    );
+    let tokens = rows[3]["detail"].as_str().unwrap();
+    assert!(
+        tokens.contains("input 100 · output 50 · cache read 1000 · cache write 10"),
+        "{tokens}"
+    );
+    let text = view["text"].as_str().unwrap();
+    assert!(
+        text.contains("Since 2026-12-02T00:00:00Z · snapshot 1 h 30 min old"),
+        "{text}"
+    );
+    assert!(
+        text.contains("run `vessa digest` in a shell to refresh it"),
+        "{text}"
+    );
+    assert!(view["partial"].is_null());
+    // Missing numbers are unknown, never zero; Vessa's warnings are partial.
+    let mut report = digest_report();
+    report["sessions"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("output_tokens");
+    report["warnings"] = json!(["opencode store unreadable"]);
+    report["unplaced"] = json!(2);
+    workflow.says_to("vessa", "digest", &report.to_string(), 0);
+    let reply = workflow.reply("digest");
+    let tokens = reply["view"]["rows"][3]["detail"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(tokens.contains("output unknown"), "{tokens}");
+    let partial = reply["view"]["partial"].as_str().unwrap();
+    assert!(
+        partial.contains("opencode store unreadable")
+            && partial.contains("2 sessions vessa could not place"),
+        "{partial}"
+    );
+    // A capped pull request list is not shown as all of them.
+    let mut report = digest_report();
+    report["now"]["more"] = json!(true);
+    report["now"]["total"] = json!(120);
+    workflow.says_to("vessa", "digest", &report.to_string(), 0);
+    let reply = workflow.reply("digest");
+    let partial = reply["view"]["partial"].as_str().unwrap_or_default();
+    assert!(
+        partial.contains("the first 1 of 120 open pull requests"),
+        "{reply}"
+    );
 }
 
 const NO_HERE: &str = "toimija's report has no list of this worktree's sessions";
