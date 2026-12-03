@@ -146,6 +146,7 @@ pub fn invoke(request: Invocation) -> Result<View> {
         rows,
         partial,
         compact: false,
+        focus: None,
     })
 }
 

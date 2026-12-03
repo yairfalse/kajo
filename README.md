@@ -53,9 +53,10 @@ The rest is in the palette, and in [all shortcuts](docs/shortcuts.md).
 - **Instruments beside the shell.** `kajo view json`, `kajo inspect commit`
   and `kajo inspect path` open native views without moving focus. Plugins are
   ordinary executables that answer from the palette.
-- **Git that knows where you work.** **Git Graph** follows the focused shell.
-  Outside a checkout it lists the repositories in your shells and workspaces,
-  not a file browser.
+- **Git that knows where you work.** **Git Graph** follows the focused shell
+  and shows every branch and worktree, in colour, so an agent's worktree is
+  on the same graph as yours. Outside a checkout it lists the repositories in
+  your shells and workspaces, not a file browser.
 - **Return.** What tools published while you were away, your notes, requests
   that need you, and Git changes since your last checkpoint. Nothing is
   guessed from terminal output. [More](docs/return.md)
@@ -163,8 +164,9 @@ arguments. Registering a command does not run it.
 For a structured instrument, write an independent executable that speaks the
 [JSON plugin protocol](docs/git-plugin.md#public-plugin-contract) used by
 bundled Git. It returns text and a native list of rows with explicit
-follow-up actions; a row can carry graph lanes drawn from the characters
-`*|/\-_.` and spaces, as `git log --graph` prints them. Try it with
+follow-up actions; a row can carry a graph cell and marks, short words
+such as `proven` drawn in the theme's colours ([the standard](docs/plugins.md)).
+Try it with
 `kajo plugin run manifest.json`, which runs it as Kajo would and registers
 nothing, then use **Plugins → Import Manifest…** to review and register it.
 [Write an instrument](docs/instruments.md) walks through it; the bundled
@@ -175,8 +177,9 @@ file.
 ### See a bundled instrument: Git
 
 **Git Graph** follows the focused local shell, including after you `cd` into
-another checkout. It starts at that worktree's HEAD; select a commit and
-press **Enter** to open its details. If that shell is not in a worktree,
+another checkout. It shows every local branch and every worktree, so you
+see where work is happening, in the terminal's own colours, with your HEAD
+selected; select a commit and press **Enter** to open its details. If that shell is not in a worktree,
 Kajo offers the repositories you are working in: those of your open
 shells first, then saved and recent workspaces and Workshop, with
 **Choose Folder…** last. The graph's **Repositories** button switches

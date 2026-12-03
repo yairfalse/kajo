@@ -56,7 +56,11 @@ func verifyPluginBridge(in dir: URL, commit: String) throws {
         throw KajoError("Could not load the bundled Git provider")
     }
     let history = try Plugins.run(git, "history", path: dir.path, input: .null, confirmed: false, ticket: "mac-history")
-    try require(history.rows.first?.lanes?.first?.contains("*") == true, "Git history lost its graph lanes across the Swift bridge")
+    let first = history.rows.first
+    try require(first?.graph?.node?.col == 0 && first?.graph?.node?.tone == 0 && first?.lanes == nil,
+                "Git history lost its laid-out graph across the Swift bridge")
+    try require(first?.marks?.first.map { $0.text == "HEAD" && $0.tone == .accent } == true,
+                "Git history lost its HEAD mark across the Swift bridge")
     guard let action = history.rows.first?.actions.first else { throw KajoError("Git history did not produce a commit action") }
     let view = try Plugins.run(git, action.command, path: dir.path, input: action.input, confirmed: false, ticket: "mac-commit")
     try require(view.title.contains(commit) && view.text.contains("+Hello from a real worktree."), "Git plugin bridge lost the commit or patch")

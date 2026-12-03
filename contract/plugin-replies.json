@@ -131,6 +131,19 @@
       "error": "Invalid plugin view: rows[0].marks[0].text must be 1–40 bytes, not blank, without control characters."
     },
     {
+      "case": "a view can name the row selected when it opens",
+      "stdout": {"version": 1, "view": {"title": "Graph", "focus": 1, "rows": [{"label": "Newer"}, {"label": "Here"}]}},
+      "view": {"title": "Graph", "text": "", "focus": 1, "rows": [
+        {"group": "", "label": "Newer", "detail": "", "actions": []},
+        {"group": "", "label": "Here", "detail": "", "actions": []}
+      ]}
+    },
+    {
+      "case": "the row a view selects first is one of its rows",
+      "stdout": {"version": 1, "view": {"title": "Graph", "focus": 2, "rows": [{"label": "One"}, {"label": "Two"}]}},
+      "error": "Invalid plugin view: focus is row 2, but the view has 2 rows."
+    },
+    {
       "case": "a mark's tone is one of the named roles, never a colour",
       "stdout": {"version": 1, "view": {"title": "Marks", "rows": [
         {"label": "Row", "marks": [{"text": "red", "tone": "#ff0000"}]}

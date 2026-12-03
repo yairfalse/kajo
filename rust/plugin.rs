@@ -288,6 +288,10 @@ pub struct View {
     /// two lines.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub compact: bool,
+    /// The row selected when the view opens, such as Git Graph's HEAD; the
+    /// first row when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -1213,6 +1217,12 @@ impl Manifest {
         }
         if view.rows.len() > ROW_LIMIT {
             return Some(format!("{} rows; at most {ROW_LIMIT}", view.rows.len()));
+        }
+        if let Some(focus) = view.focus.filter(|&focus| focus >= view.rows.len()) {
+            return Some(format!(
+                "focus is row {focus}, but the view has {} rows",
+                view.rows.len()
+            ));
         }
         for (index, row) in view.rows.iter().enumerate() {
             for (field, value, limit) in [

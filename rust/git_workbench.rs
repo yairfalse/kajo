@@ -11,7 +11,11 @@ use std::{
 };
 
 const PATH_LIMIT: usize = 230;
-const HISTORY_LIMIT: usize = 80;
+/// Commits Git Graph shows at first, and at most when asked for more.
+const HISTORY_LIMIT: usize = 200;
+const HISTORY_MOST: usize = 900;
+/// Graph columns Git Graph draws; lanes past them are counted, not drawn.
+const GRAPH_DRAWN: usize = 16;
 const PATCH_LIMIT: usize = 384 * 1024;
 
 pub fn invoke(request: Invocation) -> Result<View> {
@@ -26,7 +30,7 @@ pub fn invoke(request: Invocation) -> Result<View> {
     ))?);
     match request.command.as_str() {
         "review" => review(&root),
-        "history" => history(&root),
+        "history" => history(&root, &request.input),
         "inspect-selection" | "commit" => commit(&root, string(&request.input)?),
         "diff" => diff(&root, serde_json::from_value(request.input)?),
         "stage" | "unstage" => index(
@@ -531,12 +535,127 @@ fn commit(root: &Path, hash: &str) -> Result<View> {
     })
 }
 
-fn history(root: &Path) -> Result<View> {
+/// How many commits to show: the request's `{"limit": n}`, or the default.
+fn history_limit(input: &Value) -> Result<usize> {
+    let refused = || Error::new(format!("Show between 1 and {HISTORY_MOST} commits."));
+    match input {
+        Value::Null => Ok(HISTORY_LIMIT),
+        input => input["limit"]
+            .as_u64()
+            .and_then(|limit| usize::try_from(limit).ok())
+            .filter(|limit| (1..=HISTORY_MOST).contains(limit))
+            .ok_or_else(refused),
+    }
+}
+
+/// A worktree of this clone other than the one asked about: its folder's
+/// name and the commit checked out there.
+struct Elsewhere {
+    name: String,
+    head: String,
+}
+
+/// The other worktrees of this clone, from `git worktree list --porcelain
+/// -z`, and the HEAD of each. Bare and prunable entries without a HEAD are
+/// left out.
+fn other_worktrees(root: &Path) -> Result<Vec<Elsewhere>> {
+    let listed = complete(git(
+        root,
+        &["worktree", "list", "--porcelain", "-z"],
+        256 * 1024,
+    )?)?;
+    let here = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let mut found = Vec::new();
+    let (mut path, mut head) = (None::<PathBuf>, None::<String>);
+    for field in listed.split(|byte| *byte == 0) {
+        if field.is_empty() {
+            if let (Some(path), Some(head)) = (path.take(), head.take()) {
+                if path.canonicalize().unwrap_or_else(|_| path.clone()) != here {
+                    let name = path
+                        .file_name()
+                        .map_or_else(|| path.to_string_lossy(), |name| name.to_string_lossy())
+                        .into_owned();
+                    found.push(Elsewhere { name, head });
+                }
+            }
+            continue;
+        }
+        let field = String::from_utf8_lossy(field);
+        if let Some(value) = field.strip_prefix("worktree ") {
+            path = Some(PathBuf::from(value));
+        } else if let Some(value) = field.strip_prefix("HEAD ").filter(|value| oid(value)) {
+            head = Some(value.to_string());
+        }
+    }
+    Ok(found)
+}
+
+/// `text` within `MARK_BYTES`, whole characters, with `…` where it was cut.
+fn mark_text(text: &str) -> String {
+    let text = display_path(text);
+    if text.len() <= plugin::MARK_BYTES {
+        return text;
+    }
+    let mut kept = String::new();
+    for ch in text.chars() {
+        if kept.len() + ch.len_utf8() + '…'.len_utf8() > plugin::MARK_BYTES {
+            break;
+        }
+        kept.push(ch);
+    }
+    kept.push('…');
+    kept
+}
+
+/// The marks of one commit: HEAD if it is this worktree's, the branches,
+/// remote branches and tags at it (`%D` with full ref names), then the
+/// other worktrees checked out at it. At most `MARK_LIMIT`: past that, the
+/// last says how many more there are.
+fn commit_marks(
+    id: &str,
+    head: Option<&str>,
+    refs: &str,
+    elsewhere: &[Elsewhere],
+) -> Vec<plugin::Mark> {
+    use plugin::{Mark, Tone};
+    let mark = |text: &str, tone| Mark {
+        text: mark_text(text),
+        tone,
+    };
+    let mut marks = Vec::new();
+    if head == Some(id) {
+        marks.push(mark("HEAD", Tone::Accent));
+    }
+    for name in refs.split(", ").filter(|name| !name.is_empty()) {
+        if let Some(branch) = name.strip_prefix("HEAD -> refs/heads/") {
+            marks.push(mark(branch, Tone::Accent));
+        } else if let Some(branch) = name.strip_prefix("refs/heads/") {
+            marks.push(mark(branch, Tone::Plain));
+        } else if let Some(remote) = name.strip_prefix("refs/remotes/") {
+            marks.push(mark(remote, Tone::Quiet));
+        } else if let Some(tag) = name.strip_prefix("tag: refs/tags/") {
+            marks.push(mark(&format!("tag {tag}"), Tone::Quiet));
+        }
+    }
+    for other in elsewhere.iter().filter(|other| other.head == id) {
+        marks.push(mark(&format!("worktree {}", other.name), Tone::Plain));
+    }
+    if marks.len() > plugin::MARK_LIMIT {
+        let more = marks.len() - (plugin::MARK_LIMIT - 1);
+        marks.truncate(plugin::MARK_LIMIT - 1);
+        marks.push(mark(&format!("+{more} more"), Tone::Quiet));
+    }
+    marks
+}
+
+fn history(root: &Path, input: &Value) -> Result<View> {
+    let limit = history_limit(input)?;
     let head = git(root, &["rev-parse", "--verify", "--quiet", "HEAD"], 1024)?;
     let has_head = head.status.success();
     if !has_head && (head.status.code() != Some(1) || !head.stderr.is_empty()) {
         return Err(git_error(&head));
     }
+    let head_id = has_head.then(|| String::from_utf8_lossy(&head.stdout).trim().to_string());
     let branch = git(root, &["symbolic-ref", "--quiet", "--short", "HEAD"], 4096)?;
     let branch = if branch.status.code() == Some(1) && branch.stderr.is_empty() {
         "Detached HEAD".into()
@@ -547,160 +666,176 @@ fn history(root: &Path) -> Result<View> {
             String::from_utf8_lossy(&name).trim_end_matches('\n')
         )
     };
+    let elsewhere = other_worktrees(root)?;
+    // Every local branch, this worktree's HEAD and the other worktrees'.
+    let count = (limit + 1).to_string();
     let mut args = vec![
         "log",
-        "--graph",
         "--topo-order",
         "--no-color",
         "--no-show-signature",
         "--no-notes",
-        "--decorate=short",
+        "--decorate=full",
         "--format=format:%x1e%H%x00%P%x00%D%x00%s",
         "-n",
+        &count,
+        "--branches",
     ];
-    let limit = (HISTORY_LIMIT + 1).to_string();
-    args.push(&limit);
-    args.extend(["HEAD", "--"]);
+    if let Some(head) = &head_id {
+        args.push(head);
+    }
+    args.extend(elsewhere.iter().map(|other| other.head.as_str()));
+    args.push("--");
     const OUTPUT_LIMIT: usize = 768 * 1024;
-    let mut draw_lanes = has_head;
-    let bytes = if has_head {
-        let output = git(root, &args, OUTPUT_LIMIT)?;
-        if output.truncated {
-            args.remove(1); // Retry without --graph; never parse a partial record.
-            draw_lanes = false;
-            complete(git(root, &args, OUTPUT_LIMIT)?)?
-        } else {
-            complete(output)?
-        }
+    let output = git(root, &args, OUTPUT_LIMIT)?;
+    // Past the limit, keep the whole records only, and say so.
+    let (bytes, cut) = if output.truncated {
+        let mut bytes = output.stdout;
+        let end = bytes.iter().rposition(|byte| *byte == b'\n').unwrap_or(0);
+        bytes.truncate(end);
+        (bytes, true)
     } else {
-        Vec::new()
+        (complete(output)?, false)
     };
-    let mut parents_by_row = Vec::new();
-    let mut rows: Vec<Row> = Vec::new();
-    let mut limited = false;
+    struct Record {
+        id: String,
+        parents: Vec<String>,
+        refs: String,
+        subject: String,
+    }
+    let mut records = Vec::new();
+    let mut limited = cut;
     for line in bytes
         .split(|byte| *byte == b'\n')
         .filter(|line| !line.is_empty())
     {
-        let Some(marker) = line.iter().position(|byte| *byte == 0x1e) else {
-            if !line.iter().copied().all(graph_byte) {
-                return Err(Error::new("Unexpected output in the Git graph."));
-            }
-            if let Some(row) = rows.last_mut().filter(|_| draw_lanes) {
-                if row.lanes.len() == 128 || line.trim_ascii_end().len() > 160 {
-                    draw_lanes = false;
-                } else {
-                    row.lanes.push(lane_line(line));
-                }
-            }
-            continue;
+        let Some(line) = line.strip_prefix(&[0x1e]) else {
+            return Err(Error::new("Unexpected output in the Git history."));
         };
-        if rows.len() == HISTORY_LIMIT {
+        if records.len() == limit {
             limited = true;
             break;
         }
-        let graph = &line[..marker];
-        if !graph.is_empty() && (!graph.contains(&b'*') || !graph.iter().copied().all(graph_byte)) {
-            return Err(Error::new("Invalid Git graph lane."));
-        }
-        draw_lanes &= graph.trim_ascii_end().len() <= 160;
-        let fields: Vec<_> = line[marker + 1..].splitn(4, |byte| *byte == 0).collect();
+        let fields: Vec<_> = line.splitn(4, |byte| *byte == 0).collect();
         let [id, parents, refs, subject]: [&[u8]; 4] = fields
             .try_into()
             .map_err(|_| Error::new("Incomplete Git history record."))?;
         let id = std::str::from_utf8(id).map_err(|_| Error::new("Invalid Git commit ID."))?;
-        let parents = std::str::from_utf8(parents)
+        let parents: Vec<String> = std::str::from_utf8(parents)
             .map_err(|_| Error::new("Invalid Git parent IDs."))?
             .split_ascii_whitespace()
-            .collect::<Vec<_>>();
+            .map(str::to_string)
+            .collect();
         if !oid(id) || parents.iter().any(|parent| !oid(parent)) {
             return Err(Error::new("Invalid Git graph ID."));
         }
-        let refs = String::from_utf8_lossy(refs);
-        let subject = String::from_utf8_lossy(subject);
-        let parent_labels = parents
-            .iter()
-            .take(16)
-            .map(|parent| &parent[..12])
-            .collect::<Vec<_>>()
-            .join(" ");
+        records.push(Record {
+            id: id.to_string(),
+            parents,
+            refs: String::from_utf8_lossy(refs).chars().take(4000).collect(),
+            subject: String::from_utf8_lossy(subject).into_owned(),
+        });
+    }
+    let commits: Vec<crate::graph::Commit<'_>> = records
+        .iter()
+        .map(|record| crate::graph::Commit {
+            id: &record.id,
+            parents: &record.parents,
+        })
+        .collect();
+    let cells = crate::graph::layout_from(&commits, GRAPH_DRAWN, head_id.as_deref());
+    let visible: std::collections::HashSet<_> =
+        records.iter().map(|record| record.id.as_str()).collect();
+    let mut rows: Vec<Row> = records
+        .iter()
+        .zip(cells)
+        .map(|(record, cell)| {
+            let parents = record
+                .parents
+                .iter()
+                .take(16)
+                .map(|parent| &parent[..12])
+                .collect::<Vec<_>>()
+                .join(" ");
+            let outside = record
+                .parents
+                .iter()
+                .any(|parent| !visible.contains(parent.as_str()));
+            Row {
+                group: "Commits".into(),
+                label: if record.subject.is_empty() {
+                    "(No commit message)".into()
+                } else {
+                    record.subject.chars().take(240).collect()
+                },
+                detail: format!(
+                    "{} · {}{}",
+                    &record.id[..12],
+                    if record.parents.is_empty() {
+                        "root".into()
+                    } else {
+                        format!("parents: {parents}")
+                    },
+                    if outside {
+                        " · parent outside view"
+                    } else {
+                        ""
+                    }
+                ),
+                lanes: vec![],
+                marks: commit_marks(&record.id, head_id.as_deref(), &record.refs, &elsewhere),
+                graph: Some(cell),
+                actions: vec![action("commit", "Open Commit", json!(record.id))],
+            }
+        })
+        .collect();
+    let shown = rows.len();
+    // Open with this worktree's HEAD selected, wherever newer tips put it.
+    let focus = head_id
+        .as_deref()
+        .and_then(|head| records.iter().position(|record| record.id == head));
+    let next = (limit * 2).min(HISTORY_MOST);
+    if limited && next > shown {
         rows.push(Row {
             group: "Commits".into(),
-            label: if subject.is_empty() {
-                "(No commit message)".into()
-            } else {
-                subject.chars().take(240).collect()
-            },
-            lanes: if draw_lanes {
-                vec![lane_line(graph)]
-            } else {
-                vec![]
-            },
-            detail: format!(
-                "{} · {}{}{}",
-                &id[..12],
-                refs.chars().take(800).collect::<String>(),
-                if refs.is_empty() { "" } else { " · " },
-                if parents.is_empty() {
-                    "root".into()
-                } else {
-                    format!("parents: {parent_labels}")
-                }
-            ),
+            label: "Show older commits".into(),
+            detail: format!("{shown} shown; show the first {next}"),
+            lanes: vec![],
             graph: None,
             marks: vec![],
-            actions: vec![action("commit", "Open Commit", json!(id))],
+            actions: vec![action(
+                "history",
+                "Show Older Commits",
+                json!({"limit": next}),
+            )],
         });
-        parents_by_row.push((id, parents));
     }
-    let visible: std::collections::HashSet<_> = parents_by_row.iter().map(|(id, _)| *id).collect();
-    for (row, (_, parents)) in rows.iter_mut().zip(&parents_by_row) {
-        if !draw_lanes {
-            row.lanes.clear();
-        }
-        if parents.iter().any(|parent| !visible.contains(parent)) {
-            row.detail.push_str(" · parent outside view");
-        }
-    }
-    let note = if rows.is_empty() {
-        "No commits on this branch yet.".into()
+    let note = if shown == 0 {
+        "No commits yet.".to_string()
     } else if limited {
-        format!("First {HISTORY_LIMIT} commits from HEAD. Older parents may be outside this view.")
+        format!("First {shown} commits from every local branch and worktree, newest first.")
     } else {
         format!(
-            "{} {}",
-            rows.len(),
-            if rows.len() == 1 { "commit" } else { "commits" }
+            "{shown} {} from every local branch and worktree.",
+            if shown == 1 { "commit" } else { "commits" }
         )
-    };
-    let graph_note = if has_head && !draw_lanes {
-        "\nGraph too complex to draw here. Commit details are still available."
-    } else {
-        ""
     };
     Ok(View {
         title: "Git: History".into(),
         text: format!(
-            "{}\n{branch}\n{note}{graph_note}",
+            "{}\n{branch}\n{note}",
             display_path(&root.to_string_lossy())
         ),
         rows,
+        partial: cut.then(|| {
+            format!(
+                "Git's history was longer than Kajo reads ({} KiB): older commits are not shown.",
+                OUTPUT_LIMIT / 1024
+            )
+        }),
         compact: true,
-        ..View::default()
+        focus,
     })
-}
-
-fn graph_byte(byte: u8) -> bool {
-    b" *|/\\-_.".contains(&byte)
-}
-
-fn lane_line(bytes: &[u8]) -> String {
-    bytes
-        .trim_ascii_end()
-        .iter()
-        .copied()
-        .map(char::from)
-        .collect()
 }
 
 fn oid(value: &str) -> bool {

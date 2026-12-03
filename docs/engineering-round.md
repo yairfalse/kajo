@@ -1,3 +1,31 @@
+# Git Graph on a laid-out graph (PR #37)
+
+Measured on 2026-12-03, macOS 27.2 on an M4 Pro, with `kajo plugin run
+kajo.git history` from a release build, against six real clones of
+different sizes (named here only by their shape). Times include starting
+the plugin process; one run each, not a distribution.
+
+| Clone | Branches / worktrees | Rows | Widest column | Lanes left out (most) | Reply | Time |
+| --- | --- | --- | --- | --- | --- | --- |
+| A (this repository) | 26 / 4 | 201 | 3 | 0 | 162 KB | 643 ms |
+| B | 63 / 3 | 201 | 6 | 0 | 171 KB | 355 ms |
+| C | 70 / 3 | 201 | 5 | 0 | 169 KB | 361 ms |
+| D | 105 / 30 | 201 | 15 | 9 | 313 KB | 386 ms |
+| E | 39 / 12 | 201 | 5 | 0 | 190 KB | 368 ms |
+| F | 20 / 4 | 83 | 6 | 0 | 82 KB | 306 ms |
+
+Before, Git Graph read `git log --graph` from HEAD only (80 commits) and
+dropped every lane once a row passed 160 characters; clone D's widest row
+was 42. Now every local branch and worktree head is laid out by
+`kajo::graph::layout`, 16 columns are drawn and the rest counted.
+
+The GTK drawing was checked by rendering the pane's own cells for a demo
+repository (a merge, an unmerged branch, a tag and an agent worktree) to an
+image under Xvfb; that showed a lane drawn above HEAD before HEAD's row,
+fixed by leaving a reserved lane undrawn until its commit. The macOS drawing
+was type-checked and exercised by `make test-desktop`, not seen as pixels:
+this Mac's terminal has no screen-recording permission.
+
 # macOS verification of the shared deck (PRs #21–#24)
 
 The Swift changes in #21 and #24 were finished on Linux and had never

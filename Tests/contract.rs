@@ -499,7 +499,7 @@ fn plugin_schemas_name_the_same_fields_as_the_host() {
         properties(&schema("plugin-request.schema.json"), "")
     );
     let reply: Reply = serde_json::from_value(json!({"version": 1, "view": {
-        "title": "Fields", "text": "t", "partial": "p", "compact": true,
+        "title": "Fields", "text": "t", "partial": "p", "compact": true, "focus": 1,
         "rows": [{"group": "g", "label": "l", "detail": "d", "lanes": ["*"],
                   "actions": [{"command": "show", "label": "Go", "input": 1}]},
                  {"label": "graph", "marks": [{"text": "main", "tone": "accent"}],

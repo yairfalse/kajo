@@ -61,6 +61,8 @@ on dark presets, ANSI 15 on light ones) is exempt.
 | Attention | Signal | dark Signal | A tool asked for attention; always beside words |
 | Selection | Machine | Machine tint | Selected terminal text; an instrument's primary action |
 | Detail | Neutral (mixed) | mixed | Inactive tabs, paths, hints, key caps |
+| Graph lanes | the terminal's blue, green, magenta, cyan, yellow, red | the same | One colour per lane, blue (a data path) first and red (attention) last; 3:1 on the rail |
+| Marks | text, detail, green, yellow, Signal, blue | the same | A plugin row's status words (`plain`, `quiet`, `good`, `warn`, `bad`, `accent`); 4.5:1 on the rail |
 
 The frame is derived from the terminal colours, so custom colours carry the
 window with them. **Neutral Dark** keeps the same roles without the warmth.
@@ -70,7 +72,8 @@ window with them. **Neutral Dark** keeps the same roles without the warmth.
   the keyboard hints or nothing, and keeps its height, so a message never
   resizes a terminal (a resize clears its selection and redraws full-screen
   programs). A message keeps to one line; its whole text is in the tooltip.
-  No pills, cards or gradients.
+  No pills, cards or gradients. A mark is a coloured word beside a label,
+  never a filled chip, and a graph lane always ends at a named commit.
 - The palette and Workspaces float over the terminal and appear in the next
   frame. There is no slide-in animation, and Esc always returns focus to the
   pane that had it. (On Linux, Workspaces is still a modal dialog that opens

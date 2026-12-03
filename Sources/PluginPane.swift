@@ -66,8 +66,11 @@ struct PluginPane: View {
                     }.frame(maxHeight: reply.rows.isEmpty ? .infinity : 105)
                 }
                 if !reply.rows.isEmpty {
-                    let columns = reply.rows.reduce(0) { max($0, $1.lanes?.map(\.utf8.count).max() ?? 0) }
-                    rows(page, columns: columns)
+                    // A laid-out graph takes 10 pt a column; ASCII lanes 7 pt a character.
+                    let cells = reply.rows.reduce(0) { max($0, ($1.graph?.widest ?? -1) + 1) }
+                    let ascii = reply.rows.reduce(0) { max($0, $1.lanes?.map(\.utf8.count).max() ?? 0) }
+                    let columns = cells > 0 ? (cells * 10 + 8) / 7 : ascii
+                    rows(page, columns: columns, cells: cells)
                     if let row = selectedRow(reply), !row.actions.isEmpty {
                         Divider()
                         HStack(spacing: 8) {
@@ -88,33 +91,46 @@ struct PluginPane: View {
         }.frame(minWidth: 350, idealWidth: 510, maxHeight: .infinity, alignment: .topLeading)
             .background(Color(nsColor: InstrumentStyle.rail))
             .onChange(of: model.pluginRevision, initial: true) { _, _ in
-                let rows = model.pluginPages.last?.reply.rows ?? []
-                model.pluginSelection = rows.isEmpty ? nil : 0
+                let reply = model.pluginPages.last?.reply
+                let rows = reply?.rows ?? []
+                // The plugin may name the row to start on, such as Git Graph's HEAD.
+                model.pluginSelection = rows.isEmpty ? nil : min(max(reply?.focus ?? 0, 0), rows.count - 1)
                 rowsFocused = !rows.isEmpty
             }
             .onExitCommand(perform: model.closePlugin)
     }
 
-    private func rows(_ page: PluginPage, columns: Int) -> some View {
+    private func rows(_ page: PluginPage, columns: Int, cells: Int) -> some View {
         let minimum = CGFloat(columns * 7 + 264)
         return GeometryReader { geometry in
             if columns > 0 && geometry.size.width < minimum {
                 ScrollView(.horizontal) {
-                    rowList(page, columns: columns).frame(width: minimum, height: geometry.size.height)
+                    rowList(page, columns: columns, cells: cells).frame(width: minimum, height: geometry.size.height)
                 }
             } else {
-                rowList(page, columns: columns)
+                rowList(page, columns: columns, cells: cells)
             }
         }
     }
 
-    private func rowList(_ page: PluginPage, columns: Int) -> some View {
+    /// The row's marks, then its label, on one line: marks in their role
+    /// colours, the label in the text colour.
+    private func titled(_ row: PluginReply.Row) -> Text {
+        (row.marks ?? []).reduce(Text("")) { line, mark in
+            line + Text(mark.text).font(.system(.caption, design: .monospaced))
+                .foregroundColor(Color(nsColor: InstrumentStyle.mark(mark.tone))) + Text("  ")
+        } + Text(row.label)
+    }
+
+    private func rowList(_ page: PluginPage, columns: Int, cells: Int) -> some View {
         let reply = page.reply
         return List(selection: $model.pluginSelection) {
             ForEach(reply.rows.indices, id: \.self) { index in
                 let row = reply.rows[index]
                 HStack(alignment: .top, spacing: 12) {
-                    if columns > 0 {
+                    if cells > 0 {
+                        PluginGraphCell(graph: row.graph, columns: cells)
+                    } else if columns > 0 {
                         PluginGraphLane(lines: row.lanes ?? [], columns: columns,
                                         previous: index > 0 ? reply.rows[index - 1].lanes?.last : nil,
                                         next: index + 1 < reply.rows.count ? reply.rows[index + 1].lanes?.first : nil)
@@ -125,7 +141,7 @@ struct PluginPane: View {
                                 .accessibilityAddTraits(.isHeader).padding(.bottom, 3)
                         }
                         // Rows drawn beside graph lanes read as names, not as code.
-                        Text(row.label).font(.system(.body, design: columns > 0 ? .default : .monospaced)
+                        titled(row).font(.system(.body, design: columns > 0 ? .default : .monospaced)
                             .weight(columns > 0 ? .medium : .regular))
                             .lineLimit(columns > 0 ? 1 : page.isCompact ? 2 : nil).help(row.label)
                         if !row.detail.isEmpty {
@@ -167,6 +183,66 @@ extension PluginPage {
 
 extension PluginCommand {
     var follows: Bool { context.needsWorktree && !context.needsSelection }
+}
+
+/// One row's laid-out graph cell: lines that pass by in their column, lines
+/// that come down into the node and leave it for the parents, and the node,
+/// each in its lane's colour. A graph too wide to draw says how many lanes
+/// it left out.
+private struct PluginGraphCell: View {
+    let graph: PluginReply.Row.Graph?
+    let columns: Int
+
+    var body: some View {
+        // Colours are resolved here, on the main actor; the canvas draws off it.
+        let lanes = (0..<6).map { Color(nsColor: InstrumentStyle.lane($0)) }
+        let rail = Color(nsColor: InstrumentStyle.rail)
+        let detail = Color(nsColor: InstrumentStyle.detail)
+        return Canvas { context, size in
+            guard let graph else { return }
+            let width: CGFloat = 10
+            let middle = size.height / 2
+            func x(_ column: Int) -> CGFloat { CGFloat(column) * width + 8 }
+            func stroke(_ path: Path, _ tone: Int) {
+                context.stroke(path, with: .color(lanes[tone % lanes.count]),
+                               style: StrokeStyle(lineWidth: 2, lineCap: .round))
+            }
+            for lane in graph.pass ?? [] {
+                var path = Path()
+                path.move(to: CGPoint(x: x(lane.col), y: 0))
+                path.addLine(to: CGPoint(x: x(lane.col), y: size.height))
+                stroke(path, lane.tone)
+            }
+            if let node = graph.node {
+                let at = CGPoint(x: x(node.col), y: middle)
+                for lane in graph.up ?? [] {
+                    var path = Path()
+                    path.move(to: CGPoint(x: x(lane.col), y: 0))
+                    path.addCurve(to: at, control1: CGPoint(x: x(lane.col), y: middle / 2),
+                                  control2: CGPoint(x: at.x, y: middle / 2))
+                    stroke(path, lane.tone)
+                }
+                for lane in graph.down ?? [] {
+                    let below = middle + (size.height - middle) / 2
+                    var path = Path()
+                    path.move(to: at)
+                    path.addCurve(to: CGPoint(x: x(lane.col), y: size.height),
+                                  control1: CGPoint(x: at.x, y: below), control2: CGPoint(x: x(lane.col), y: below))
+                    stroke(path, lane.tone)
+                }
+                context.fill(Path(ellipseIn: CGRect(x: at.x - 4.5, y: middle - 4.5, width: 9, height: 9)),
+                             with: .color(lanes[node.tone % lanes.count]))
+                context.stroke(Path(ellipseIn: CGRect(x: at.x - 4.5, y: middle - 4.5, width: 9, height: 9)),
+                               with: .color(rail), lineWidth: 1.5)
+            }
+            if let more = graph.more, more > 0 {
+                context.draw(Text("+\(more)").font(.system(size: 9, design: .monospaced))
+                    .foregroundColor(detail),
+                             at: CGPoint(x: x(columns) + 2, y: 8), anchor: .leading)
+            }
+        }.frame(width: CGFloat(columns) * 10 + 34, height: 44)
+            .accessibilityHidden(true)
+    }
 }
 
 private struct PluginGraphLane: View {

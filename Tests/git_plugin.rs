@@ -109,8 +109,37 @@ fn unborn_worktree_stages_one_nested_file_and_rejects_filters() {
         .contains("external Git filters"));
 }
 
+/// The marks of a history row, as `text/tone` words.
+fn marks(row: &Value) -> Vec<String> {
+    row["marks"]
+        .as_array()
+        .map(|marks| {
+            marks
+                .iter()
+                .map(|mark| {
+                    format!(
+                        "{}/{}",
+                        mark["text"].as_str().unwrap(),
+                        mark["tone"].as_str().unwrap()
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The row whose commit is `id`.
+fn row_of<'a>(history: &'a Value, id: &str) -> &'a Value {
+    history["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["actions"][0]["input"] == id.trim())
+        .unwrap_or_else(|| panic!("no row for {id}: {history}"))
+}
+
 #[test]
-fn history_starts_at_the_linked_worktrees_own_head() {
+fn history_shows_every_branch_and_worktree_and_marks_where_you_are() {
     let repo = Repository::new();
     repo.git(&["commit", "--allow-empty", "-qm", "common ancestor"]);
     let linked_path = repo.0.join("linked checkout");
@@ -123,18 +152,103 @@ fn history_starts_at_the_linked_worktrees_own_head() {
     ]);
     let linked = Repository(linked_path);
     linked.git(&["commit", "--allow-empty", "-qm", "linked tip"]);
-    let head = linked.git(&["rev-parse", "HEAD"]);
-    repo.git(&["commit", "--allow-empty", "-qm", "unrelated main tip"]);
+    let linked_tip = linked.git(&["rev-parse", "HEAD"]);
+    repo.git(&["switch", "-qc", "topic"]);
+    repo.git(&["commit", "--allow-empty", "-qm", "topic tip"]);
+    let topic_tip = repo.git(&["rev-parse", "HEAD"]);
+    repo.git(&["switch", "-q", "main"]);
+    repo.git(&["commit", "--allow-empty", "-qm", "main tip"]);
+    let main_tip = repo.git(&["rev-parse", "HEAD"]);
 
+    // From the linked worktree: its own head first, in column 0, and every
+    // other branch beside it.
     let history = linked.run("history", Value::Null);
     let rows = history["rows"].as_array().unwrap();
-    assert_eq!(rows.len(), 2, "{history}");
-    assert_eq!(rows[0]["actions"][0]["input"], head.trim());
-    assert!(history["text"].as_str().unwrap().contains("Branch: linked"));
+    assert_eq!(rows.len(), 4, "{history}");
+    let here = row_of(&history, &linked_tip);
+    assert_eq!(marks(here), ["HEAD/accent", "linked/accent"]);
+    assert_eq!(here["graph"]["node"]["col"], 0, "{here}");
+    assert_eq!(here["graph"]["node"]["tone"], 0, "{here}");
+    // main is checked out in the other worktree, topic nowhere.
+    assert_eq!(
+        marks(row_of(&history, &main_tip)),
+        [
+            "main/plain".to_string(),
+            format!(
+                "worktree {}/plain",
+                repo.0.file_name().unwrap().to_str().unwrap()
+            )
+        ]
+    );
+    assert_eq!(marks(row_of(&history, &topic_tip)), ["topic/plain"]);
+    let text = history["text"].as_str().unwrap();
+    assert!(text.contains("Branch: linked"), "{text}");
+    assert!(text.contains("every local branch and worktree"), "{text}");
+    // Every row has a laid-out cell and no ASCII lanes.
+    assert!(rows
+        .iter()
+        .all(|row| row.get("graph").is_some() && row.get("lanes").is_none()));
+    // The other tips are not on HEAD's lane.
+    assert_ne!(row_of(&history, &topic_tip)["graph"]["node"]["col"], 0);
+    // From the main checkout, newer tips elsewhere come first, but the view
+    // opens with this worktree's HEAD selected.
+    let history = repo.run("history", Value::Null);
+    let focus = history["focus"].as_u64().expect("a row to select first") as usize;
+    assert_eq!(
+        history["rows"][focus]["actions"][0]["input"],
+        main_tip.trim()
+    );
+    linked.git(&["commit", "--allow-empty", "-qm", "newer elsewhere"]);
+    let history = repo.run("history", Value::Null);
+    let focus = history["focus"].as_u64().unwrap() as usize;
+    assert!(focus > 0, "the newer linked commit comes first: {history}");
+    assert_eq!(
+        history["rows"][focus]["actions"][0]["input"],
+        main_tip.trim()
+    );
 }
 
 #[test]
-fn history_keeps_commit_actions_when_git_lanes_exceed_the_wire_limit() {
+fn history_loads_older_commits_on_request() {
+    let repo = Repository::new();
+    for index in 0..5 {
+        repo.git(&["commit", "--allow-empty", "-qm", &format!("commit {index}")]);
+    }
+    let history = repo.run("history", json!({"limit": 2}));
+    let rows = history["rows"].as_array().unwrap();
+    assert_eq!(
+        rows.len(),
+        3,
+        "two commits and a row for the rest: {history}"
+    );
+    let more = &rows[2];
+    assert_eq!(more["label"], "Show older commits");
+    assert!(more.get("graph").is_none());
+    assert_eq!(more["actions"][0]["command"], "history");
+    assert_eq!(more["actions"][0]["input"], json!({"limit": 4}));
+    assert!(history["text"]
+        .as_str()
+        .unwrap()
+        .contains("First 2 commits"));
+    // Asking for it shows them all, and no row for more.
+    let all = repo.run("history", json!({"limit": 4}));
+    assert_eq!(all["rows"].as_array().unwrap().len(), 5);
+    assert_eq!(
+        repo.run("history", Value::Null)["rows"]
+            .as_array()
+            .unwrap()
+            .len(),
+        5
+    );
+    // A limit outside 1–900 is refused, not guessed.
+    for limit in [json!(0), json!(901), json!("ten")] {
+        let error = repo.reply("history", json!({"limit": limit}))["error"].clone();
+        assert_eq!(error, "Show between 1 and 900 commits.", "{limit}");
+    }
+}
+
+#[test]
+fn a_very_wide_merge_narrows_its_graph_and_says_how_many_lanes_it_left_out() {
     let repo = Repository::new();
     let tree = repo.git(&["mktree"]);
     let tree = tree.trim();
@@ -150,14 +264,17 @@ fn history_keeps_commit_actions_when_git_lanes_exceed_the_wire_limit() {
 
     let history = repo.run("history", Value::Null);
     let rows = history["rows"].as_array().unwrap();
-    assert_eq!(rows.len(), 80);
+    assert_eq!(rows.len(), 86);
     assert_eq!(rows[0]["actions"][0]["input"], head.trim());
-    assert!(rows.iter().all(|row| row.get("lanes").is_none()));
-    assert!(history["text"].as_str().unwrap().contains("too complex"));
+    let merge = &rows[0]["graph"];
+    assert_eq!(merge["down"].as_array().unwrap().len(), 16, "{merge}");
+    assert_eq!(merge["more"], 85 - 16, "{merge}");
+    assert!(rows.iter().all(|row| row.get("graph").is_some()));
+    assert!(!history["text"].as_str().unwrap().contains("too complex"));
 }
 
 #[test]
-fn history_uses_real_merge_connectors_and_detached_commit_ids() {
+fn history_draws_a_merge_into_both_parents_and_detached_commit_ids() {
     let repo = Repository::new();
     repo.git(&["commit", "--allow-empty", "-qm", "root"]);
     repo.git(&["switch", "-qc", "topic"]);
@@ -172,11 +289,12 @@ fn history_uses_real_merge_connectors_and_detached_commit_ids() {
     let merge = &history["rows"][0];
     assert_eq!(merge["actions"][0]["input"], head.trim());
     assert!(merge["label"].as_str().unwrap().contains("merge"));
-    assert!(!merge["label"].as_str().unwrap().contains('●'));
-    let lanes = merge["lanes"].as_array().expect("native graph data");
-    assert!(lanes
-        .iter()
-        .any(|line| line.as_str().unwrap().contains('\\')));
+    // Detached: HEAD is marked, and the branches still at this commit.
+    assert_eq!(marks(merge), ["HEAD/accent", "main/plain"]);
+    let down = merge["graph"]["down"].as_array().expect("a laid-out cell");
+    assert_eq!(down.len(), 2, "{merge}");
+    assert_ne!(down[0]["col"], down[1]["col"]);
+    assert_ne!(down[0]["tone"], down[1]["tone"]);
     for parent in parents.split_ascii_whitespace() {
         assert!(merge["detail"].as_str().unwrap().contains(&parent[..12]));
     }

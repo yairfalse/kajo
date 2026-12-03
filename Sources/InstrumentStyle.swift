@@ -21,6 +21,25 @@ enum InstrumentStyle {
     /// Machine blue: selection in instruments and their primary action (a data path).
     static let machine = NSColor(rgb: 0x17469E)
 
+    /// A graph lane's colour by its tone, from the core's palette.
+    static func lane(_ tone: Int) -> NSColor {
+        let lanes = chrome.lanes
+        return lanes.isEmpty ? detail : NSColor(rgb: lanes[tone % lanes.count])
+    }
+
+    /// A mark's colour by its tone. Marks are always words, so the colour
+    /// never carries the meaning alone.
+    static func mark(_ tone: PluginReply.Row.Mark.Tone) -> NSColor {
+        switch tone {
+        case .plain: paper
+        case .quiet: detail
+        case .good: NSColor(rgb: chrome.good)
+        case .warn: NSColor(rgb: chrome.warn)
+        case .bad: attention
+        case .accent: NSColor(rgb: chrome.accent)
+        }
+    }
+
     static func defaultFont(size: CGFloat = fontSize) -> NSFont {
         NSFont(name: "JetBrainsMono-Regular", size: size)
             ?? NSFont(name: "Menlo-Regular", size: size)

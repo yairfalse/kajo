@@ -178,6 +178,9 @@ names the field and the rule, such as
 | Rows per view | 1000 |
 | Row `label` / `group` / `detail` | 4096 / 160 / 8192 bytes |
 | Row `lanes` | at most 128 lines of at most 160 bytes, only spaces and `*\|/\-_.` |
+| Row `graph` | columns 0–31, tones 0–5, at most 32 lines in each of `up`, `down` and `pass`; not beside `lanes` |
+| Row `marks` | at most 6, each 1–40 bytes, not blank, no control characters; tone `plain`, `quiet`, `good`, `warn`, `bad` or `accent` |
+| View `focus` | the index of one of its rows |
 | Row `actions` | at most 6, each naming a command in the same manifest |
 | Action `input` | 16 KiB (16384 bytes) as compact JSON |
 

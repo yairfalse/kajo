@@ -129,8 +129,9 @@ Both desktops take their tab and pane decisions from `deck.rs`: they own
 the widgets and PTYs, tell the model what happened and draw its view.
 On Linux `rust/terminal.rs` calls it directly; on macOS `TerminalDeck` in
 `Sources/MacTerminals.swift` calls it through the bridge (`DeckModel` in
-`Sources/Instrument.swift`) and publishes the view each reply carries. The plugin pane's
-page stack and lane geometry, the Return
+`Sources/Instrument.swift`) and publishes the view each reply carries. Graph
+cells are laid out in the core (`graph.rs`); the plugin pane's page stack,
+the drawing of cells and ASCII lanes, the Return
 view model, workspace restore and picker filtering, and the repository
 chooser and agent-session rows also have desktop-specific logic.
 Check the native callers before changing a rule in the core, and keep

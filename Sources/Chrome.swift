@@ -9,7 +9,9 @@ extension CorePalette {
         ansi: [0x2A2825, 0xEE5232, 0x9DB868, 0xF4C300, 0x6F95E0, 0xC68AB8, 0x6FB5B0, 0xD8CFBE,
                0x7A756B, 0xFF6E4A, 0xB5CF7F, 0xFFD83D, 0x93B1F0, 0xDDA6CF, 0x8FD0CA, 0xFFF8EA],
         chrome: CoreChrome(dark: true, ground: 0x191816, raised: 0x282723, rule: 0x3C3935, text: 0xF2E8D5,
-                           detail: 0xA49D90, focus: 0xF4C300, attention: 0xF0502A))
+                           detail: 0xA49D90, focus: 0xF4C300, attention: 0xF0502A,
+                           lanes: [0x6F95E0, 0x9DB868, 0xC68AB8, 0x6FB5B0, 0xF4C300, 0xEE5232],
+                           good: 0x9DB868, warn: 0xF4C300, accent: 0x6F95E0))
 
     static func resolve(_ preferences: TerminalPreferences) -> CorePalette {
         (try? preferences.palette()) ?? .fallback

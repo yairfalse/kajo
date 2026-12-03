@@ -15,19 +15,40 @@ pub struct Commit<'a> {
     pub parents: &'a [String],
 }
 
-/// A lane: the commit it waits for, and its tone.
+/// A lane: the commit it waits for, its tone, and whether it has started:
+/// a lane reserved for a commit further down draws nothing until then.
 #[derive(Clone, Copy)]
 struct Open<'a> {
     waits_for: &'a str,
     tone: u8,
+    started: bool,
 }
 
 /// The graph cell of each commit. At most `columns` lanes are drawn; a lane
 /// at or past that column is left out of the cell and counted in `more`, so
 /// a wide graph narrows instead of breaking.
 pub fn layout(commits: &[Commit<'_>], columns: usize) -> Vec<Graph> {
-    let mut lanes: Vec<Option<Open<'_>>> = Vec::new();
+    layout_from(commits, columns, None)
+}
+
+/// `layout`, with the lane of commit `first` (such as HEAD) opened before
+/// any row, so it takes column 0 and the first tone even when other tips
+/// are newer.
+pub fn layout_from<'a>(
+    commits: &[Commit<'a>],
+    columns: usize,
+    first: Option<&'a str>,
+) -> Vec<Graph> {
+    let mut lanes: Vec<Option<Open<'a>>> = Vec::new();
     let mut tones = (0..GRAPH_TONES).cycle();
+    if let Some(first) = first.filter(|first| commits.iter().any(|commit| commit.id == *first)) {
+        let tone = tones.next().unwrap_or(0);
+        lanes.push(Some(Open {
+            waits_for: first,
+            tone,
+            started: false,
+        }));
+    }
     let mut cells = Vec::with_capacity(commits.len());
     for commit in commits {
         // Every lane that waits for this commit comes down into its node.
@@ -42,8 +63,10 @@ pub fn layout(commits: &[Commit<'_>], columns: usize) -> Vec<Graph> {
             // A branch tip: a new lane, in the first free column.
             None => (free(&lanes), tones.next().unwrap_or(0)),
         };
+        // A reserved lane that has not started brings no line from above.
         let up = into
             .iter()
+            .filter(|&&from| lanes[from].is_some_and(|lane| lane.started))
             .map(|&from| lane(from, lanes[from].map_or(tone, |lane| lane.tone)))
             .collect();
         for &from in &into {
@@ -102,7 +125,10 @@ fn open(lanes: &[Option<Open<'_>>]) -> Vec<Lane> {
     lanes
         .iter()
         .enumerate()
-        .filter_map(|(column, open)| open.map(|open| lane(column, open.tone)))
+        .filter_map(|(column, open)| {
+            open.filter(|open| open.started)
+                .map(|open| lane(column, open.tone))
+        })
         .collect()
 }
 
@@ -124,7 +150,11 @@ fn put<'a>(lanes: &mut Vec<Option<Open<'a>>>, column: usize, waits_for: &'a str,
     if lanes.len() <= column {
         lanes.resize(column + 1, None);
     }
-    lanes[column] = Some(Open { waits_for, tone });
+    lanes[column] = Some(Open {
+        waits_for,
+        tone,
+        started: true,
+    });
 }
 
 /// Leave out every line at or past `columns`, and count the lanes left out.
@@ -287,6 +317,39 @@ mod tests {
             .iter()
             .flat_map(|cell| cell.up.iter().chain(&cell.down))
             .all(|line| line.col < 3));
+    }
+
+    #[test]
+    fn the_first_commit_named_keeps_column_0_under_newer_tips() {
+        let owned: Vec<(String, Vec<String>)> =
+            [("new", vec!["r"]), ("here", vec!["r"]), ("r", vec![])]
+                .iter()
+                .map(|(id, parents)| {
+                    (
+                        id.to_string(),
+                        parents.iter().map(|p| p.to_string()).collect(),
+                    )
+                })
+                .collect();
+        let commits: Vec<Commit<'_>> = owned
+            .iter()
+            .map(|(id, parents)| Commit { id, parents })
+            .collect();
+        let cells = layout_from(&commits, 16, Some("here"));
+        // The newer tip takes column 1; column 0 waits for `here` but draws
+        // nothing above it, since nothing above it leads there.
+        assert_eq!(cells[0].node, Some(at(1, 1)));
+        assert!(cells[0].pass.is_empty(), "{:?}", cells[0]);
+        assert_eq!(cells[1].node, Some(at(0, 0)));
+        assert!(cells[1].up.is_empty(), "{:?}", cells[1]);
+        // Its line starts at `here` and meets the newer tip's at r.
+        assert_eq!(cells[1].pass, [at(1, 1)]);
+        assert_eq!(cells[2].up, [at(0, 0), at(1, 1)]);
+        // A commit that is not in the list changes nothing.
+        assert_eq!(
+            layout_from(&commits, 16, Some("gone")),
+            layout(&commits, 16)
+        );
     }
 
     #[test]

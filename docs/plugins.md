@@ -93,11 +93,28 @@ can use:
   the same way for every plugin.
 - `compact`: show `text` as a one-line summary above the rows and keep each
   row to one or two lines, as Git's History and Review do.
+- `focus`: the index of the row selected when the view opens, as Git Graph
+  selects your HEAD wherever newer commits put it. The first row when absent.
+
+A row can carry two more things any plugin can use:
+
+- `marks`: up to six short words beside the label, each with a `tone`:
+  `plain`, `quiet` (secondary or unknown), `good` (done, proven), `warn`
+  (needs a look), `bad` (failed, blocks) or `accent` (where you are, or a
+  name to find). Kajo draws each in its role colour from the theme, always
+  as the words themselves, so colour never carries the meaning alone.
+- `graph`: a laid-out graph cell: the row's `node`, the lines that come down
+  into it (`up`), the lines it sends down (`down`), the lines that pass by in
+  their column (`pass`), each a `{"col", "tone"}`, and `more`, how many lanes
+  were left out. Kajo draws tone *n* in the theme's lane colour *n*. A Rust
+  plugin can let `kajo::graph::layout` lay out its commits and parents, as
+  Git Graph does; any other plugin can lay out its own. A row has `lanes`
+  (ASCII, as `git log --graph` prints it) or a `graph`, not both.
 
 A text plugin's exit code means the same for every tool: 0 shows stdout; 4
 shows stdout marked partial, with what it said on stderr; anything else is
-an error with stderr. Rows, groups, graph lanes and row actions are
-unchanged; rows drawn beside lanes read as names rather than code.
+an error with stderr. Rows, groups, graph cells, lanes, marks and row actions
+are unchanged; rows drawn beside a graph read as names rather than code.
 
 ## Which worktree a command gets
 

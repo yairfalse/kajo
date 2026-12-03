@@ -18,7 +18,12 @@ populate the list. Escape returns focus to the originating terminal when it
 still exists.
 
 **Git Graph**, the Git plugin's pinned History command, uses the focused local shell's current
-worktree and draws the history reachable from that worktree's HEAD. If the
+worktree and draws the history of every local branch, that worktree's HEAD
+and the HEAD of every other worktree of the clone, newest first, with that
+worktree's HEAD selected and in the leftmost lane. Each commit carries its
+names as marks: `HEAD` and the branch checked out here (accent), other
+branches, remote branches and tags, and `worktree <folder>` where another
+worktree, such as an agent's, has it checked out. If the
 shell's process directory is unavailable, use its registered worktree; if
 there is no worktree, offer the repositories the operator is working in
 (`kajo::repositories::gather`): the worktrees of live shells, active pane
@@ -196,11 +201,14 @@ just because their view closes. Command output cannot move terminal focus or
 send keystrokes. Plugin registration and invocation do not change the existing
 [local publication and attention socket](protocol.md).
 
-A row can also include `lanes`, a list of graph topology lines using spaces,
-`*`, `|`, `/`, `\`, `-`, `_`, and `.`. The host draws them in an aligned gutter
-beside the row labels. Each row can have up to 128 lines, each up to 160 bytes.
-The Git plugin gets the topology from `git log --graph`; selecting a node
-opens that row's commit action, just like selecting a normal list item.
+A row can also include a `graph` cell, laid out by the plugin, and `marks`
+([the standard](plugins.md#the-reply)); or `lanes`, a list of graph topology
+lines using spaces, `*`, `|`, `/`, `\`, `-`, `_`, and `.`, which the host draws
+in an aligned gutter. The Git plugin lays out commits and parents with
+`kajo::graph::layout`: lanes keep their column, the first-parent line stays
+left, each lane keeps one of six tones, and past 16 columns the graph narrows
+and counts what it left out instead of breaking. Selecting a node opens that
+row's commit action, just like selecting a normal list item.
 
 ## Git details that keep the workbench honest
 
@@ -217,10 +225,11 @@ format, report it as unsupported rather than acting on a different path.
 
 Resolve a selected hash to a unique full object ID in the chosen checkout and
 verify it's a commit. Handle detached and unborn HEAD explicitly. For history,
-start with a bounded window from HEAD, with visible ref labels and Git's
-parent edges. Keep off-screen parents distinguishable from roots. If Git's
-topology exceeds the graph limits, show an explicit notice and keep the commit
-list and its actions available.
+start with a bounded window (200 commits; **Show older commits** doubles it, up
+to 900) of every local branch and worktree HEAD, with visible ref labels and
+Git's parent edges. Keep off-screen parents distinguishable from roots. If
+Git's output passes 768 KiB, keep the whole records read and mark the view
+partial.
 Load diffs separately, with an explicit size cap. A status refresh is a snapshot,
 not a lock on the checkout; concurrent shell or agent edits are normal. Refresh
 explicitly in the first release, rather than watching every checkout in the
@@ -238,10 +247,11 @@ background.
    the same manifest, runner, renderer, and shortcut editor without adding a
    plugin-specific path to either desktop. Have a hanging provider time out while
    the operator continues typing and switching tabs.
-3. **Make history worth opening.** The native list shows Git's graph lanes for
-   up to 80 commits reachable from the selected checkout's HEAD. It uses the same commit
-   details for a graph row and a selected terminal hash. Parents outside the
-   window are labeled. There is no remote fetch or commit pagination yet.
+3. **Make history worth opening.** The native list shows a graph Kajo lays out
+   itself, in the theme's lane colours, for every local branch and worktree,
+   200 commits at a time. It uses the same commit details for a graph row and a
+   selected terminal hash. Parents outside the window are labeled. There is no
+   remote fetch.
 4. **Add explicit writes only after review feels right.** Start with Stage File
    and Unstage File. Confirm the checkout and target when needed, revalidate the
    intended operation against current state, let Git handle locking, and refresh
