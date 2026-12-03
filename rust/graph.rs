@@ -84,7 +84,13 @@ pub fn layout_from<'a>(
                 .position(|lane| lane.is_some_and(|lane| lane.waits_for == parent))
                 .filter(|&to| index > 0 || to < column);
             let (to, to_tone) = match waiting {
-                Some(to) => (to, lanes[to].map_or(tone, |lane| lane.tone)),
+                Some(to) => {
+                    // Joining a reserved lane starts it: the line runs on.
+                    if let Some(open) = lanes[to].as_mut() {
+                        open.started = true;
+                    }
+                    (to, lanes[to].map_or(tone, |lane| lane.tone))
+                }
                 None if index == 0 => {
                     put(&mut lanes, column, parent, tone);
                     (column, tone)
@@ -345,6 +351,27 @@ mod tests {
         // Its line starts at `here` and meets the newer tip's at r.
         assert_eq!(cells[1].pass, [at(1, 1)]);
         assert_eq!(cells[2].up, [at(0, 0), at(1, 1)]);
+        // A branch built on `here` sends its line into the reserved lane,
+        // which starts there and runs down to `here`.
+        let owned: Vec<(String, Vec<String>)> =
+            [("child", vec!["here"]), ("here", vec!["r"]), ("r", vec![])]
+                .iter()
+                .map(|(id, parents)| {
+                    (
+                        id.to_string(),
+                        parents.iter().map(|p| p.to_string()).collect(),
+                    )
+                })
+                .collect();
+        let child: Vec<Commit<'_>> = owned
+            .iter()
+            .map(|(id, parents)| Commit { id, parents })
+            .collect();
+        let cells = layout_from(&child, 16, Some("here"));
+        assert_eq!(cells[0].node, Some(at(1, 1)));
+        assert_eq!(cells[0].down, [at(0, 0)]);
+        assert_eq!(cells[1].node, Some(at(0, 0)));
+        assert_eq!(cells[1].up, [at(0, 0)], "the line reaches here");
         // A commit that is not in the list changes nothing.
         assert_eq!(
             layout_from(&commits, 16, Some("gone")),

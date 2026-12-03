@@ -184,6 +184,10 @@ fn history_shows_every_branch_and_worktree_and_marks_where_you_are() {
     let text = history["text"].as_str().unwrap();
     assert!(text.contains("Branch: linked"), "{text}");
     assert!(text.contains("every local branch and worktree"), "{text}");
+    assert!(
+        !text.contains("newest first"),
+        "topological order is not by date: {text}"
+    );
     // Every row has a laid-out cell and no ASCII lanes.
     assert!(rows
         .iter()
@@ -245,6 +249,64 @@ fn history_loads_older_commits_on_request() {
         let error = repo.reply("history", json!({"limit": limit}))["error"].clone();
         assert_eq!(error, "Show between 1 and 900 commits.", "{limit}");
     }
+}
+
+#[test]
+fn history_reaches_this_worktrees_head_past_busier_branches() {
+    let repo = Repository::new();
+    repo.git(&["commit", "--allow-empty", "-qm", "root"]);
+    let head = repo.git(&["rev-parse", "HEAD"]);
+    // A busier branch, newer than HEAD, with more commits than the window.
+    repo.git(&["switch", "-qc", "busy"]);
+    for index in 0..6 {
+        repo.git(&["commit", "--allow-empty", "-qm", &format!("busy {index}")]);
+    }
+    repo.git(&["switch", "-q", "main"]);
+    let history = repo.run("history", json!({"limit": 2}));
+    let focus = history["focus"].as_u64().expect("HEAD is shown") as usize;
+    assert_eq!(
+        history["rows"][focus]["actions"][0]["input"],
+        head.trim(),
+        "{history}"
+    );
+    assert!(
+        history["text"]
+            .as_str()
+            .unwrap()
+            .contains("widened to reach this worktree's HEAD"),
+        "{history}"
+    );
+    // A worktree on an unborn branch has no commit to show, and does no harm.
+    let unborn = repo.0.join("unborn");
+    repo.git(&[
+        "worktree",
+        "add",
+        "-q",
+        "--orphan",
+        "-b",
+        "empty",
+        unborn.to_str().unwrap(),
+    ]);
+    let history = repo.run("history", Value::Null);
+    assert_eq!(history["rows"].as_array().unwrap().len(), 7, "{history}");
+}
+
+#[test]
+fn history_cut_by_size_says_so_and_offers_no_older_commits() {
+    let repo = Repository::new();
+    // Six commits whose subjects together pass the 768 KiB Kajo reads.
+    let long = "x".repeat(200 * 1024);
+    for index in 0..6 {
+        repo.git(&["commit", "--allow-empty", "-qm", &format!("{index} {long}")]);
+    }
+    let history = repo.run("history", Value::Null);
+    let rows = history["rows"].as_array().unwrap();
+    assert!(rows.len() < 6, "{}", rows.len());
+    assert!(rows.iter().all(|row| row["label"] != "Show older commits"));
+    assert!(history["partial"]
+        .as_str()
+        .unwrap()
+        .contains("older commits are not shown"));
 }
 
 #[test]

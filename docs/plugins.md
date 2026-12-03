@@ -108,8 +108,8 @@ A row can carry two more things any plugin can use:
   their column (`pass`), each a `{"col", "tone"}`, and `more`, how many lanes
   were left out. Kajo draws tone *n* in the theme's lane colour *n*. A Rust
   plugin can let `kajo::graph::layout` lay out its commits and parents, as
-  Git Graph does; any other plugin can lay out its own. A row has `lanes`
-  (ASCII, as `git log --graph` prints it) or a `graph`, not both.
+  Git Graph does; any other plugin can lay out its own. A view's rows use
+  `lanes` (ASCII, as `git log --graph` prints it) or `graph` cells, not both.
 
 A text plugin's exit code means the same for every tool: 0 shows stdout; 4
 shows stdout marked partial, with what it said on stderr; anything else is

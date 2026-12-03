@@ -583,7 +583,11 @@ fn other_worktrees(root: &Path) -> Result<Vec<Elsewhere>> {
         let field = String::from_utf8_lossy(field);
         if let Some(value) = field.strip_prefix("worktree ") {
             path = Some(PathBuf::from(value));
-        } else if let Some(value) = field.strip_prefix("HEAD ").filter(|value| oid(value)) {
+        } else if let Some(value) = field
+            .strip_prefix("HEAD ")
+            // An unborn branch's worktree reports the all-zero ID: no commit.
+            .filter(|value| oid(value) && value.bytes().any(|byte| byte != b'0'))
+        {
             head = Some(value.to_string());
         }
     }
@@ -648,27 +652,28 @@ fn commit_marks(
     marks
 }
 
-fn history(root: &Path, input: &Value) -> Result<View> {
-    let limit = history_limit(input)?;
-    let head = git(root, &["rev-parse", "--verify", "--quiet", "HEAD"], 1024)?;
-    let has_head = head.status.success();
-    if !has_head && (head.status.code() != Some(1) || !head.stderr.is_empty()) {
-        return Err(git_error(&head));
-    }
-    let head_id = has_head.then(|| String::from_utf8_lossy(&head.stdout).trim().to_string());
-    let branch = git(root, &["symbolic-ref", "--quiet", "--short", "HEAD"], 4096)?;
-    let branch = if branch.status.code() == Some(1) && branch.stderr.is_empty() {
-        "Detached HEAD".into()
-    } else {
-        let name = complete(branch)?;
-        format!(
-            "Branch: {}",
-            String::from_utf8_lossy(&name).trim_end_matches('\n')
-        )
-    };
-    let elsewhere = other_worktrees(root)?;
-    // Every local branch, this worktree's HEAD and the other worktrees'.
-    let count = (limit + 1).to_string();
+/// One commit as Git Graph reads it.
+struct Record {
+    id: String,
+    parents: Vec<String>,
+    refs: String,
+    subject: String,
+}
+
+/// The bytes of `git log` Git Graph reads.
+const HISTORY_BYTES: usize = 768 * 1024;
+
+/// The first `window` commits of every local branch, `head` and the other
+/// worktrees' heads, in topological order; whether there were more; and
+/// whether Git's output passed the bytes Kajo reads, in which case only the
+/// whole records before the cut are kept.
+fn read_history(
+    root: &Path,
+    window: usize,
+    head: Option<&str>,
+    elsewhere: &[Elsewhere],
+) -> Result<(Vec<Record>, bool, bool)> {
+    let count = (window + 1).to_string();
     let mut args = vec![
         "log",
         "--topo-order",
@@ -681,14 +686,10 @@ fn history(root: &Path, input: &Value) -> Result<View> {
         &count,
         "--branches",
     ];
-    if let Some(head) = &head_id {
-        args.push(head);
-    }
+    args.extend(head);
     args.extend(elsewhere.iter().map(|other| other.head.as_str()));
     args.push("--");
-    const OUTPUT_LIMIT: usize = 768 * 1024;
-    let output = git(root, &args, OUTPUT_LIMIT)?;
-    // Past the limit, keep the whole records only, and say so.
+    let output = git(root, &args, HISTORY_BYTES)?;
     let (bytes, cut) = if output.truncated {
         let mut bytes = output.stdout;
         let end = bytes.iter().rposition(|byte| *byte == b'\n').unwrap_or(0);
@@ -697,12 +698,6 @@ fn history(root: &Path, input: &Value) -> Result<View> {
     } else {
         (complete(output)?, false)
     };
-    struct Record {
-        id: String,
-        parents: Vec<String>,
-        refs: String,
-        subject: String,
-    }
     let mut records = Vec::new();
     let mut limited = cut;
     for line in bytes
@@ -712,7 +707,7 @@ fn history(root: &Path, input: &Value) -> Result<View> {
         let Some(line) = line.strip_prefix(&[0x1e]) else {
             return Err(Error::new("Unexpected output in the Git history."));
         };
-        if records.len() == limit {
+        if records.len() == window {
             limited = true;
             break;
         }
@@ -736,6 +731,43 @@ fn history(root: &Path, input: &Value) -> Result<View> {
             subject: String::from_utf8_lossy(subject).into_owned(),
         });
     }
+    Ok((records, limited, cut))
+}
+
+fn history(root: &Path, input: &Value) -> Result<View> {
+    let limit = history_limit(input)?;
+    let head = git(root, &["rev-parse", "--verify", "--quiet", "HEAD"], 1024)?;
+    let has_head = head.status.success();
+    if !has_head && (head.status.code() != Some(1) || !head.stderr.is_empty()) {
+        return Err(git_error(&head));
+    }
+    let head_id = has_head.then(|| String::from_utf8_lossy(&head.stdout).trim().to_string());
+    let branch = git(root, &["symbolic-ref", "--quiet", "--short", "HEAD"], 4096)?;
+    let branch = if branch.status.code() == Some(1) && branch.stderr.is_empty() {
+        "Detached HEAD".into()
+    } else {
+        let name = complete(branch)?;
+        format!(
+            "Branch: {}",
+            String::from_utf8_lossy(&name).trim_end_matches('\n')
+        )
+    };
+    let elsewhere = other_worktrees(root)?;
+    // The window widens, up to the most Git Graph shows, until it reaches
+    // this worktree's HEAD, wherever busier branches put it.
+    let mut window = limit;
+    let mut widened = false;
+    let (records, limited, cut) = loop {
+        let read = read_history(root, window, head_id.as_deref(), &elsewhere)?;
+        let reached = head_id
+            .as_deref()
+            .is_none_or(|head| read.0.iter().any(|record| record.id == head));
+        if reached || !read.1 || read.2 || window >= HISTORY_MOST {
+            break read;
+        }
+        window = (window * 2).min(HISTORY_MOST);
+        widened = true;
+    };
     let commits: Vec<crate::graph::Commit<'_>> = records
         .iter()
         .map(|record| crate::graph::Commit {
@@ -790,12 +822,16 @@ fn history(root: &Path, input: &Value) -> Result<View> {
         })
         .collect();
     let shown = rows.len();
+    let reached = head_id
+        .as_deref()
+        .is_none_or(|head| records.iter().any(|record| record.id == head));
     // Open with this worktree's HEAD selected, wherever newer tips put it.
     let focus = head_id
         .as_deref()
         .and_then(|head| records.iter().position(|record| record.id == head));
-    let next = (limit * 2).min(HISTORY_MOST);
-    if limited && next > shown {
+    let next = (window * 2).min(HISTORY_MOST);
+    // Past the byte cap a longer window reads the same prefix: no offer.
+    if limited && !cut && next > shown {
         rows.push(Row {
             group: "Commits".into(),
             label: "Show older commits".into(),
@@ -810,16 +846,22 @@ fn history(root: &Path, input: &Value) -> Result<View> {
             )],
         });
     }
-    let note = if shown == 0 {
+    let mut note = if shown == 0 {
         "No commits yet.".to_string()
     } else if limited {
-        format!("First {shown} commits from every local branch and worktree, newest first.")
+        format!("First {shown} commits from every local branch and worktree.")
     } else {
         format!(
             "{shown} {} from every local branch and worktree.",
             if shown == 1 { "commit" } else { "commits" }
         )
     };
+    if widened && reached {
+        note.push_str(" The window widened to reach this worktree's HEAD.");
+    }
+    if !reached {
+        note.push_str(" This worktree's HEAD is older than the commits shown.");
+    }
     Ok(View {
         title: "Git: History".into(),
         text: format!(
@@ -830,7 +872,7 @@ fn history(root: &Path, input: &Value) -> Result<View> {
         partial: cut.then(|| {
             format!(
                 "Git's history was longer than Kajo reads ({} KiB): older commits are not shown.",
-                OUTPUT_LIMIT / 1024
+                HISTORY_BYTES / 1024
             )
         }),
         compact: true,

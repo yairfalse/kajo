@@ -57,7 +57,7 @@
         "marks": {"description": "Short words beside the label, such as a branch name or a status. Kajo draws each in its tone's role colour, always as these words.", "type": "array", "maxItems": 6, "items": {"$ref": "#/$defs/mark"}, "default": []},
         "actions": {"type": "array", "maxItems": 6, "items": {"$ref": "#/$defs/action"}, "default": []}
       },
-      "$comment": "A row has lanes or a graph, not both."
+      "$comment": "A row has lanes or a graph, not both, and so does every row of one view."
     },
     "lane": {
       "description": "One line of a graph cell: its column, numbered from 0 at the left, and its tone, one of six lane colours of the theme.",

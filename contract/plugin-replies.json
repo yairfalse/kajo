@@ -124,6 +124,14 @@
       "error": "Invalid plugin view: rows[0] has both lanes and a graph."
     },
     {
+      "case": "the rows of one view use lanes or graph cells, not both",
+      "stdout": {"version": 1, "view": {"title": "Graph", "rows": [
+        {"label": "Cell", "graph": {"node": {"col": 0, "tone": 0}}},
+        {"label": "Ascii", "lanes": ["*"]}
+      ]}},
+      "error": "Invalid plugin view: rows[1] has lanes, but other rows of this view have a graph; use one or the other."
+    },
+    {
       "case": "a mark is a few words, not a paragraph",
       "stdout": {"version": 1, "view": {"title": "Marks", "rows": [
         {"label": "Row", "marks": [{"text": "this mark goes on for far more than forty bytes"}]}

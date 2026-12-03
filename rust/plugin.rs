@@ -1224,6 +1224,7 @@ impl Manifest {
                 view.rows.len()
             ));
         }
+        let has_graph = view.rows.iter().any(|row| row.graph.is_some());
         for (index, row) in view.rows.iter().enumerate() {
             for (field, value, limit) in [
                 ("label", &row.label, ROW_LABEL_BYTES),
@@ -1258,6 +1259,11 @@ impl Manifest {
                 if !row.lanes.is_empty() {
                     return Some(format!("rows[{index}] has both lanes and a graph"));
                 }
+            }
+            if has_graph && !row.lanes.is_empty() {
+                return Some(format!(
+                    "rows[{index}] has lanes, but other rows of this view have a graph; use one or the other"
+                ));
             }
             if row.marks.len() > MARK_LIMIT {
                 return Some(format!(

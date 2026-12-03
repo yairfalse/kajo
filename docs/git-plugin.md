@@ -19,8 +19,10 @@ still exists.
 
 **Git Graph**, the Git plugin's pinned History command, uses the focused local shell's current
 worktree and draws the history of every local branch, that worktree's HEAD
-and the HEAD of every other worktree of the clone, newest first, with that
-worktree's HEAD selected and in the leftmost lane. Each commit carries its
+and the HEAD of every other worktree of the clone, children before their
+parents, with that worktree's HEAD selected and in the leftmost lane. When
+busier branches would push that HEAD past the first commits, the window
+widens to reach it (up to 900 commits) and says so. Each commit carries its
 names as marks: `HEAD` and the branch checked out here (accent), other
 branches, remote branches and tags, and `worktree <folder>` where another
 worktree, such as an agent's, has it checked out. If the
