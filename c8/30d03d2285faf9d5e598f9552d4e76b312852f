@@ -1,0 +1,28 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "c830d03d2285faf9d5e598f9552d4e76b312852f",
+  "head": "e0b3886968ba94d4b657074186fb3581b330878f",
+  "base": "6813718a580e8996760ab11c94aa2ba8c4f2b719",
+  "level": "look",
+  "findings": [
+    {
+      "level": "look",
+      "text": "README.md:73 — The gallery fix removed both chooser cells rather than replacing them, so the README now has no picture of Projects and no Linux screenshot at all, and `assets/branding/screenshots/macos-repository-chooser.png` and `linux-repository-chooser.png` are left in the tree unreferenced."
+    }
+  ],
+  "reviewer": "claude",
+  "authors": [
+    "codex"
+  ],
+  "independent": "yes",
+  "at": 1796345025,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v3",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0,
+  "reviewer_program": {
+    "path": "/Users/yair/.local/share/claude/versions/2.1.336",
+    "sha256": "5ff7d132ea6b4c7bed79e6d51d617585a7e3dd24b69bec55904fbed685e47772"
+  },
+  "follows": "a5d60cd0ef23819a3337a9c3ca163d3994212c98"
+}
