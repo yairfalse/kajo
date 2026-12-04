@@ -4,6 +4,7 @@ import AppKit
 /// Projects, shell following, the palette overlay and a theme change.
 /// With KAJO_PROBE_SNAPSHOTS=1 it pauses at each view and prints `SNAPSHOT <name>`
 /// so a screenshot can be taken from outside; it never captures the screen itself.
+/// KAJO_PROBE_IMAGES can instead render the Projects window to an absolute output folder.
 /// Snapshot runs also stage a presentable scene (a larger window, named tabs and a
 /// colour `git log`), and KAJO_PROBE_REPOSITORIES can place the demo repositories,
 /// for example under a disposable HOME, so paths read as `~/src/kajo-demo`.
@@ -38,6 +39,8 @@ extension KajoApp {
     @MainActor
     private func verifyRepositories(in fixture: URL, window: NSWindow) async throws {
         let snapshots = ProcessInfo.processInfo.environment["KAJO_PROBE_SNAPSHOTS"] == "1"
+        let images = ProcessInfo.processInfo.environment["KAJO_PROBE_IMAGES"]
+            .flatMap { $0.hasPrefix("/") ? URL(fileURLWithPath: $0, isDirectory: true) : nil }
         func snapshot(_ name: String) async {
             guard snapshots else { return }
             print("SNAPSHOT \(name)")
@@ -92,6 +95,10 @@ extension KajoApp {
         let deck = model.terminals
         guard let origin = deck.active else { throw KajoError("The probe shell did not open.") }
         try await waitFor("the probe shell") { origin.hasOutput }
+        if images != nil {
+            window.setContentSize(NSSize(width: 1180, height: 720))
+            window.center()
+        }
         if snapshots {
             window.setContentSize(NSSize(width: 1180, height: 720))
             window.center()
@@ -170,6 +177,11 @@ extension KajoApp {
         }
         guard !model.paletteVisible, window.firstResponder === origin.terminal else {
             throw KajoError("Projects took the keyboard from the workspace shell.")
+        }
+        if let images {
+            origin.terminal.send(txt: "PROMPT='demo %1~ %# '; clear\r")
+            try await Task.sleep(for: .milliseconds(200))
+            try renderWindow(window, to: images.appendingPathComponent("projects.png"))
         }
         await snapshot("repository-chooser")
 

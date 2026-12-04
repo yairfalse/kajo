@@ -1,7 +1,7 @@
 # The cask the homebrew-kajo tap publishes. packaging/cask.sh fills in the
 # sha256 of the release archive.
 cask "kajo" do
-  version "0.1.0"
+  version "0.2.0"
   sha256 "SHA256"
 
   url "https://github.com/yairfalse/kajo/releases/download/v#{version}/kajo-#{version}-macos-arm64.tar.gz"
