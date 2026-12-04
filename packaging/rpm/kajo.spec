@@ -3,7 +3,7 @@
 %global debug_package %{nil}
 
 Name:           kajo
-Version:        0.1.0
+Version:        0.2.0
 Release:        1%{?dist}
 Summary:        Terminal workbench: your shell, and native instruments beside it
 # Kajo is MIT; the vendored crates add the rest (cargo metadata --all-features).
@@ -45,5 +45,9 @@ make install PREFIX=%{buildroot}%{_prefix} CARGO_TARGET_DIR=%{_builddir}/kajo-%{
 %{_datadir}/doc/kajo/
 
 %changelog
+* Fri Dec 04 2026 Yair Etziony <154441282+yairfalse@users.noreply.github.com> - 0.2.0-1
+- Follow the shell in Git Graph; add Projects and cross-repo review.
+- Reopen exact saved diagnostics; improve first-run command discovery.
+
 * Wed Dec 02 2026 Yair Etziony <154441282+yairfalse@users.noreply.github.com> - 0.1.0-1
 - First release.

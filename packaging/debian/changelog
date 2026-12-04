@@ -1,3 +1,11 @@
+kajo (0.2.0-1~noble1) noble; urgency=medium
+
+  * Follow the focused checkout in Git Graph and open cross-repo Projects.
+  * Reopen exact saved diagnostics and show worktree and proof status.
+  * Improve first-run guidance and command discovery.
+
+ -- Yair Etziony <154441282+yairfalse@users.noreply.github.com>  Fri, 04 Dec 2026 01:45:32 +0000
+
 kajo (0.1.0-1~noble1) noble; urgency=medium
 
   * First release.
