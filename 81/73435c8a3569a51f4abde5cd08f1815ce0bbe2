@@ -1,0 +1,36 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "8173435c8a3569a51f4abde5cd08f1815ce0bbe2",
+  "head": "3cdb3f7eff146a2509c1a1222d3f40797e9c2e16",
+  "base": "6813718a580e8996760ab11c94aa2ba8c4f2b719",
+  "level": "look",
+  "findings": [
+    {
+      "level": "look",
+      "text": "Sources/PluginPane.swift:664 — The earlier focus finding is fixed for explicit picks, but with `checkResponder` now off for `pickGraph`, Refresh and row actions, a graph reply that lands after the user has clicked back into the same terminal pane will take the keyboard from it; only the background follow path still guards against this."
+    },
+    {
+      "level": "look",
+      "text": "Sources/RepositoryProbe.swift:203 — The new probe check asserts only the `pluginWantsFocus` flag, not that the graph rows actually became first responder after the search field was removed, so the original symptom (no keyboard focus, no Esc) is not directly verified; I did not run it."
+    },
+    {
+      "level": "look",
+      "text": "README.md:73 — The earlier finding still stands: the gallery has no picture of Projects and no Linux screenshot, and `assets/branding/screenshots/macos-repository-chooser.png` and `linux-repository-chooser.png` remain in the tree unreferenced by any document."
+    }
+  ],
+  "reviewer": "claude",
+  "authors": [
+    "codex"
+  ],
+  "independent": "yes",
+  "at": 1796347660,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v3",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0,
+  "reviewer_program": {
+    "path": "/Users/yair/.local/share/claude/versions/2.1.336",
+    "sha256": "5ff7d132ea6b4c7bed79e6d51d617585a7e3dd24b69bec55904fbed685e47772"
+  },
+  "follows": "7956ff8bca623a6bc0d6533905d903df2ac33d36"
+}
