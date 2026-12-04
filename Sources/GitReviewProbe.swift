@@ -87,19 +87,19 @@ extension KajoApp {
         guard try await waitFor({ !model.pluginVisible }) else {
             throw KajoError("Escape did not dismiss the focused Git History pane.")
         }
-        guard try await waitFor({ window.firstResponder === origin.terminal }),
-              model.terminals.active === origin else {
-            throw KajoError("Closing Git History did not refocus its originating shell.")
+        guard try await waitFor({ window.firstResponder === peer.terminal }),
+              model.terminals.active === peer else {
+            throw KajoError("Closing Git History took focus away from the newly active shell.")
         }
         // Execute a command already at the prompt; Return must go through AppKit to reach the shell.
-        origin.terminal.send(txt: "print -r -- KAJO_${ZSH_NAME}_HISTORY_RETURN")
+        peer.terminal.send(txt: "print -r -- KAJO_${ZSH_NAME}_HISTORY_RETURN")
         try postKey("\r", code: 36)
         guard try await waitFor({
-            String(decoding: origin.terminal.getBufferAsData(), as: UTF8.self).contains("KAJO_zsh_HISTORY_RETURN")
+            String(decoding: peer.terminal.getBufferAsData(), as: UTF8.self).contains("KAJO_zsh_HISTORY_RETURN")
         }) else {
-            throw KajoError("The originating shell did not receive keyboard input after closing Git History.")
+            throw KajoError("The active shell did not receive keyboard input after closing Git History.")
         }
-        print("PASS Kajo.app: Escape closed the focused Git graph and Return reached its original zsh PTY.")
+        print("PASS Kajo.app: Escape closed the focused Git graph and Return reached the newly active zsh PTY.")
         guard model.resultVisible, model.inspector?.title == "JSON" else {
             throw KajoError("Closing Git History did not reveal the waiting publication.")
         }

@@ -9,10 +9,27 @@ struct PluginPage {
     let reply: PluginReply
 }
 
+struct GraphPane {
+    enum Mode: Equatable { case following, projects, selected, pinned }
+    let provider: PluginManifest
+    let command: PluginCommand
+    var mode: Mode
+    var path: String?
+    var watch = UUID()
+    var focusOnOpen = true
+    var directoryKnown = false
+    var activityCaptured: Date?
+}
+
 struct PluginPane: View {
     @Environment(\.kajoChrome) private var chrome
     @ObservedObject var model: Workshop
     @FocusState private var rowsFocused: Bool
+    @StateObject private var search = ProjectSearch()
+
+    private final class ProjectSearch: ObservableObject {
+        @Published var query = ""
+    }
 
     var body: some View {
         let _ = chrome // redraw on theme change
@@ -24,21 +41,47 @@ struct PluginPane: View {
                         Button("Back", systemImage: "chevron.left", action: model.backPlugin)
                             .labelStyle(.iconOnly).help("Back to the previous view")
                     }
-                    Text(page?.reply.title ?? "Workbench").font(.title3.weight(.semibold))
+                    Text(model.graph?.mode == .projects ? "Projects" :
+                            page?.reply.title ?? model.graph?.command.label ?? "Workbench")
+                        .font(.title3.weight(.semibold))
                         .lineLimit(1).accessibilityAddTraits(.isHeader)
                     Spacer(minLength: 0)
                     // Switches the view's first page, so it shows only there, as on Linux.
-                    if let page, page.follows, model.pluginPages.count == 1 {
+                    if let graph = model.graph {
+                        if graph.mode != .projects {
+                            Button("Projects", action: model.switchRepository)
+                                .help("Inspect another repository without moving the shell")
+                        }
+                    } else if page?.follows == true && model.pluginPages.count == 1 {
                         Button("Repositories", systemImage: "arrow.triangle.branch", action: model.switchRepository)
                             .labelStyle(.iconOnly).help("Show another repository you are working in")
                     }
-                    if let page, !page.command.confirm {
+                    if model.graph?.mode == .projects || page?.command.confirm == false {
                         Button("Refresh", systemImage: "arrow.clockwise", action: model.refreshPlugin)
                             .labelStyle(.iconOnly).help("Refresh this view").disabled(model.pluginTicket != nil)
                     }
                     Button("Back to Terminal", systemImage: "xmark", action: model.closePlugin)
                         .labelStyle(.iconOnly).help("Back to Terminal (Esc)")
                 }.buttonStyle(.borderless)
+                if let graph = model.graph {
+                    HStack {
+                        switch graph.mode {
+                        case .projects:
+                            Text(graph.directoryKnown ? "Choose a repository. Your shell stays where it is." :
+                                 "Shell directory unavailable. Choose a repository.")
+                        case .following: Text("Following shell")
+                        case .selected: Text("From Projects")
+                        case .pinned: Text("Pinned repository")
+                        }
+                        Spacer()
+                        if graph.mode == .following || graph.mode == .selected, graph.path != nil {
+                            Button("Pin", systemImage: "pin", action: model.pinGraph)
+                        }
+                        if graph.mode != .following {
+                            Button("Follow Shell", systemImage: "location", action: model.resumeGraph)
+                        }
+                    }.font(.caption).foregroundStyle(.secondary)
+                }
                 if let page, page.isCompact {
                     let lines = page.reply.text.split(separator: "\n", maxSplits: 1).map(String.init)
                     if let path = lines.first {
@@ -57,7 +100,9 @@ struct PluginPane: View {
                 if model.pluginTicket != nil { ProgressView("Working…").controlSize(.small) }
             }.padding(.horizontal, 16).padding(.vertical, 12).textSelection(.enabled)
             Rectangle().fill(Color(nsColor: InstrumentStyle.rule)).frame(height: 1)
-            if let page {
+            if model.graph?.mode == .projects {
+                projects
+            } else if let page {
                 let reply = page.reply
                 if !page.isCompact && !reply.text.isEmpty {
                     ScrollView([.vertical, .horizontal]) {
@@ -95,9 +140,74 @@ struct PluginPane: View {
                 let rows = reply?.rows ?? []
                 // The plugin may name the row to start on, such as Git Graph's HEAD.
                 model.pluginSelection = rows.isEmpty ? nil : min(max(reply?.focus ?? 0, 0), rows.count - 1)
-                rowsFocused = !rows.isEmpty
+                if model.pluginWantsFocus { rowsFocused = !rows.isEmpty }
+            }
+            .task(id: model.graph?.watch) {
+                if let watch = model.graph?.watch { await model.followGraph(watch) }
             }
             .onExitCommand(perform: model.closePlugin)
+    }
+
+    private var projects: some View {
+        Group {
+            if let projects = model.graphProjects {
+                if let time = model.graph?.activityCaptured {
+                    Text("Activity as of \(time.formatted(date: .abbreviated, time: .standard)) · Refresh to update")
+                        .font(.caption).foregroundStyle(.secondary).padding(.horizontal, 12).padding(.top, 8)
+                }
+                if projects.inventory_partial {
+                    Text("Some repositories aren’t listed.").font(.caption).padding(12)
+                }
+                if projects.attention_partial {
+                    Text("Saved attention could not be fully read.").font(.caption).padding(12)
+                }
+                if projects.repositories.isEmpty {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("No known Git repositories here yet.")
+                        Text("Open a shell in a checkout, or choose one to inspect.").foregroundStyle(.secondary)
+                    }.padding(16)
+                } else {
+                    TextField("Find a repository", text: $search.query)
+                        .textFieldStyle(.roundedBorder).padding(.horizontal, 12).padding(.vertical, 8)
+                    let query = search.query.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let found = projects.repositories.filter {
+                        let repo = $0.repository
+                        return query.isEmpty || [repo.name, repo.root, repo.branch ?? ""]
+                            .contains { $0.localizedCaseInsensitiveContains(query) }
+                    }
+                    if found.isEmpty {
+                        Text("No matching repositories.").foregroundStyle(.secondary).padding(12)
+                    }
+                    List(found) { item in
+                        let repo = item.repository
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Button(repo.name) { model.pickGraph(repo.root) }
+                                    .font(.body.weight(.medium)).buttonStyle(.borderless)
+                                    .help("Show Git Graph for \(repo.name)")
+                                Spacer()
+                                Button("Review") { model.pickGraph(repo.root, review: true) }
+                                    .buttonStyle(.borderless)
+                                    .help("Review changes in \(repo.name)")
+                                    .accessibilityLabel("Review \(repo.name)")
+                            }
+                            Text([repo.branch ?? "No branch", repo.displayRoot, repo.source.label]
+                                .joined(separator: "  ·  "))
+                                .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                .truncationMode(.middle).help(repo.root)
+                            if item.attention || item.live_agent {
+                                Text([item.attention ? "Needs attention" : nil,
+                                      item.live_agent ? "Live agent" : nil].compactMap { $0 }.joined(separator: "  ·  "))
+                                    .font(.caption.weight(.medium))
+                            }
+                        }.padding(.vertical, 5)
+                    }.listStyle(.plain).scrollContentBackground(.hidden)
+                }
+            } else if model.pluginError == nil {
+                ProgressView("Finding repositories…").controlSize(.small).padding(16)
+            }
+            Button("Choose Folder…", action: model.chooseGraphFolder).padding(12)
+        }
     }
 
     private func rows(_ page: PluginPage, columns: Int, cells: Int) -> some View {
@@ -352,7 +462,9 @@ extension Workshop {
 
     /// Whether the plugin pane shows this pinned command's view.
     func pinnedVisible(_ provider: PluginManifest, _ command: PluginCommand) -> Bool {
-        guard pluginVisible, let page = pluginPages.first else { return false }
+        guard pluginVisible else { return false }
+        if let graph { return graph.provider.id == provider.id && graph.command.id == command.id }
+        guard let page = pluginPages.first else { return false }
         return page.provider.id == provider.id && page.command.id == command.id
     }
 
@@ -365,6 +477,7 @@ extension Workshop {
 
     /// Show the open worktree view for another repository you are working in.
     func switchRepository() {
+        if graph != nil { showGraphProjects(); return }
         guard pluginVisible, let page = pluginPages.first, page.follows else {
             status = "Open a view of a Git worktree first."
             return
@@ -405,6 +518,17 @@ extension Workshop {
     }
 
     func openPlugin(_ provider: PluginManifest, command: PluginCommand, at explicitPath: String? = nil) {
+        if provider.graphCommand == command.id && !command.confirm {
+            discardPlugin()
+            graph = GraphPane(provider: provider, command: command, mode: .following)
+            pluginOrigin = terminals.active?.id
+            pluginWantsFocus = false
+            pluginVisible = true
+            resultVisible = false
+            visible = false
+            if let explicitPath { pickGraph(explicitPath, pinned: true) }
+            return
+        }
         let session = terminals.active
         let follows = command.follows
         let input: PluginValue
@@ -418,6 +542,7 @@ extension Workshop {
             guard let self else { return }
             guard !follows || self.terminals.active === session else { return }
             if command.confirm && !self.confirmPlugin(command.label, row: nil, path: path) { self.terminals.focus(); return }
+            self.discardPlugin()
             self.pluginOrigin = session?.id
             self.pluginPages = []
             self.pluginVisible = true
@@ -450,7 +575,7 @@ extension Workshop {
     }
 
     func closePlugin() {
-        let origin = terminals.sessions.first(where: { $0.id == pluginOrigin })
+        let origin = graph == nil ? terminals.sessions.first(where: { $0.id == pluginOrigin }) : nil
         discardPlugin()
         if let origin { terminals.activate(origin) }
         showDeferredPublication()
@@ -463,6 +588,10 @@ extension Workshop {
         pluginPages = []
         pluginError = nil
         pluginOrigin = nil
+        graph = nil
+        graphProjects = nil
+        graphProjectRequest = nil
+        recheckGraph = false
     }
 
     func backPlugin() {
@@ -472,6 +601,7 @@ extension Workshop {
     }
 
     func refreshPlugin() {
+        if graph?.mode == .projects { recheckGraph = true; return }
         guard let page = pluginPages.last, !page.command.confirm else { return }
         invokePlugin(page.provider, command: page.command, path: page.worktree, input: page.input, mode: .refresh)
     }
@@ -479,7 +609,12 @@ extension Workshop {
     func runPluginAction(_ action: PluginReply.Row.Action, row: String) {
         guard let page = pluginPages.last,
               let command = page.provider.commands.first(where: { $0.id == action.command }) else { return }
-        if command.confirm && !confirmPlugin(action.label, row: row, path: page.worktree) { return }
+        let revision = pluginRevision
+        if command.confirm {
+            guard confirmPlugin(action.label, row: row, path: page.worktree),
+                  pluginVisible, pluginRevision == revision, pluginTicket == nil,
+                  pluginPages.last?.worktree == page.worktree, !pluginPages.isEmpty else { return }
+        }
         invokePlugin(page.provider, command: command, path: page.worktree, input: action.input,
                      mode: command.confirm ? .updated : .push)
     }
@@ -499,12 +634,16 @@ extension Workshop {
         if let ticket = pluginTicket { Plugins.cancel(ticket); pluginTicket = nil }
     }
 
-    private func invokePlugin(_ provider: PluginManifest, command: PluginCommand, path: String?, input: PluginValue, mode: PluginNavigation) {
+    private func invokePlugin(_ provider: PluginManifest, command: PluginCommand, path: String?, input: PluginValue,
+                              mode: PluginNavigation, focus: Bool = true, checkResponder: Bool = false) {
         stopPlugin()
         let ticket = UUID().uuidString
         pluginTicket = ticket
         pluginError = nil
         let original = pluginPages.first
+        let focusPane = graph == nil || !focus ? nil : terminals.active
+        let focusWindow = focusPane?.terminal.window
+        let firstResponder = focusWindow?.firstResponder
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let result = Result {
                 let root = try path.map { try Workspace.resolveWorktree(URL(fileURLWithPath: $0)) }
@@ -519,6 +658,12 @@ extension Workshop {
                 switch result {
                 case let .failure(error): self.pluginError = error.localizedDescription
                 case let .success(page):
+                    // A late reply may still be useful after a same-checkout
+                    // tab switch. Explicit navigation can replace its own
+                    // control, but a background request cannot reclaim focus.
+                    self.pluginWantsFocus = focus && (self.graph == nil ||
+                        (focusWindow != nil && self.terminals.active === focusPane &&
+                            (!checkResponder || focusWindow?.firstResponder === firstResponder)))
                     switch mode {
                     case .replace, .updated: self.pluginPages = [page]
                     case .push:
@@ -531,6 +676,143 @@ extension Workshop {
                     self.pluginRevision += 1
                 }
             }
+        }
+    }
+
+    func showGraphProjects() {
+        guard var graph else { return }
+        stopPlugin()
+        let directory = terminals.active?.childDirectory
+        graph.mode = .projects
+        graph.path = nil
+        graph.focusOnOpen = false
+        graph.directoryKnown = directory != nil
+        graph.activityCaptured = Date()
+        self.graph = graph
+        pluginPages = []
+        graphProjects = nil
+        pluginError = nil
+        let request = UUID()
+        graphProjectRequest = request
+        let live = terminals.sessions.compactMap { session in
+            session.childDirectory.map { (session.isAgent, $0) }
+        }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let result = Result {
+                try Repositories.projects(path: directory, live: live.map { $0.1 },
+                                          agents: live.filter { $0.0 }.map { $0.1 })
+            }
+            DispatchQueue.main.async {
+                guard let self, self.graphProjectRequest == request, self.graph?.mode == .projects else { return }
+                switch result {
+                case let .success(projects): self.graphProjects = projects
+                case let .failure(error): self.pluginError = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    func chooseGraphFolder() {
+        let watch = graph?.watch
+        chooseWorktree { [weak self] path in
+            guard let self, self.graph?.watch == watch, self.graph?.mode == .projects else { return }
+            self.inspectGraphFolder(path)
+        }
+    }
+
+    func inspectGraphFolder(_ path: String) {
+        guard let graph, graph.mode == .projects else { return }
+        let watch = graph.watch
+        let request = graphProjectRequest
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let result = Result { try Workspace.resolveWorktree(URL(fileURLWithPath: path)) }
+            DispatchQueue.main.async {
+                guard let self, self.graph?.watch == watch, self.graph?.mode == .projects,
+                      self.graphProjectRequest == request else { return }
+                switch result {
+                case let .success(root): self.pickGraph(root)
+                case let .failure(error): self.pluginError = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    func pickGraph(_ path: String, review: Bool = false, pinned: Bool = false) {
+        guard var graph else { return }
+        let command = review ? graph.provider.commands.first { $0.id == graph.provider.graphReview } : graph.command
+        guard let command, !command.confirm else { return }
+        graph.path = path
+        graph.mode = pinned ? .pinned : .selected
+        graph.focusOnOpen = false
+        self.graph = graph
+        pluginPages = []
+        invokePlugin(graph.provider, command: command, path: path, input: .null, mode: .replace, focus: !pinned)
+    }
+
+    func pinGraph() {
+        guard graph?.path != nil else { return }
+        graph?.mode = .pinned
+    }
+
+    func resumeGraph() {
+        guard graph != nil else { return }
+        stopPlugin()
+        pluginPages = []
+        pluginError = nil
+        graph?.path = nil
+        graph?.mode = .following
+        graph?.watch = UUID()
+    }
+
+    /// Sample only while this pane is mounted. A cwd change inside the same
+    /// checkout leaves the graph (including an open detail page) alone.
+    func followGraph(_ watch: UUID) async {
+        var pane: UUID?
+        var directory: String?
+        var previousRoot: String?
+        var sampled = false
+        var retryAt = ContinuousClock.now
+        while !Task.isCancelled, graph?.watch == watch {
+            let active = terminals.active
+            let cwd = active?.childDirectory
+            let directoryChanged = active?.id != pane || cwd != directory
+            let requested = recheckGraph
+            let retry = previousRoot == nil && cwd != nil && ContinuousClock.now >= retryAt
+            if graph?.mode != .pinned && (!sampled || directoryChanged || requested || retry) {
+                recheckGraph = false
+                let root: String? = await withCheckedContinuation { continuation in
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        continuation.resume(returning: cwd.flatMap {
+                            try? Workspace.resolveWorktree(URL(fileURLWithPath: $0))
+                        })
+                    }
+                }
+                guard !Task.isCancelled, var graph, graph.watch == watch else { return }
+                if graph.mode != .pinned, terminals.active === active, active?.childDirectory == cwd {
+                    let changedRoot = !sampled || root != previousRoot
+                    sampled = true
+                    retryAt = ContinuousClock.now.advanced(by: .seconds(2))
+                    previousRoot = root
+                    pane = active?.id
+                    directory = cwd
+                    if changedRoot, let root {
+                        if graph.mode != .following || graph.path != root {
+                            let focus = graph.focusOnOpen && active?.id == pluginOrigin
+                            graph.focusOnOpen = false
+                            graph.mode = .following
+                            graph.path = root
+                            self.graph = graph
+                            pluginPages = []
+                            invokePlugin(graph.provider, command: graph.command, path: root,
+                                         input: .null, mode: .replace, focus: focus, checkResponder: true)
+                        }
+                    } else if (root == nil && changedRoot) ||
+                                (graph.mode == .projects && (directoryChanged || requested)) {
+                        showGraphProjects()
+                    }
+                }
+            }
+            try? await Task.sleep(for: .milliseconds(300))
         }
     }
 }

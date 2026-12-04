@@ -180,7 +180,11 @@ impl Workspace {
 }
 
 pub fn resolve_worktree(directory: &Path) -> Result<String> {
-    let root = git(directory, &["rev-parse", "--show-toplevel"])?;
+    resolve_worktree_by(directory, Instant::now() + GIT_TIMEOUT)
+}
+
+pub(crate) fn resolve_worktree_by(directory: &Path, deadline: Instant) -> Result<String> {
+    let root = git_by(directory, &["rev-parse", "--show-toplevel"], deadline)?;
     let path = root
         .text
         .strip_suffix('\n')

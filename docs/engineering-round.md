@@ -229,9 +229,10 @@ launch because the keyboard hint line is visible.
 Wayland, Intel Macs and GNOME Shell window management were not tested. The
 macOS list selection keeps the system accent colour, which is the platform
 convention. Shells now inherit a raised open-file limit (see
-[terminal](terminal.md#shells-and-layouts)). On Linux the Git Graph window
-hosts its own chooser. Clicking Git Graph outside a checkout on Linux is
-covered by a screenshot; its probe uses **Git Graph for Another Repository**.
+[terminal](terminal.md#shells-and-layouts)). In this round, before
+[Projects](git-plugin.md), the Linux Git Graph window hosted a chooser.
+The screenshot documented opening it outside a checkout; the probe used
+**Git Graph for Another Repository**.
 
 ## For future instruments
 

@@ -92,6 +92,31 @@ pub(crate) fn open_plugin_at(
         .find(|pinned| pinned.provider.id == provider.id && pinned.command.id == command.id)
         .map_or_else(|| host.plugins.clone(), |pinned| pinned.instrument.clone());
     let origin = deck.active();
+    if let Some(review) = kajo::git_workbench::graph_review(&provider.id, &command) {
+        let graph = plugin_ui::OpenGraph {
+            deck: deck.clone(),
+            data: host.data().to_owned(),
+            review,
+        };
+        let parent = window.downgrade();
+        let view = plugin_ui::open(
+            &window,
+            provider,
+            command,
+            explicit,
+            serde_json::Value::Null,
+            move || {
+                if let Some(parent) = parent.upgrade() {
+                    parent.present();
+                }
+                deck.focus();
+            },
+            None,
+            Some(graph),
+        );
+        instrument.track(&view);
+        return;
+    }
     let input = if command.context.needs_selection() {
         match origin
             .as_ref()
@@ -152,8 +177,9 @@ pub(crate) fn open_plugin_at(
                 };
                 // Switching reruns the command; one that asks first is reopened instead.
                 let switch = (follows && !command.confirm).then(|| repository_switch(&host));
-                let view =
-                    plugin_ui::open(&window, provider, command, worktree, input, exit, switch);
+                let view = plugin_ui::open(
+                    &window, provider, command, worktree, input, exit, switch, None,
+                );
                 instrument.track(&view);
             }
         };
@@ -322,6 +348,7 @@ pub(crate) fn repository_entry(
         RepositorySource::Saved => "Saved workspace",
         RepositorySource::Recent => "Recent",
         RepositorySource::Registered => "Workshop",
+        RepositorySource::Project => "Projects folder",
     };
     // Shorten the home folder for display only.
     let shown = home

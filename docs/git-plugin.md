@@ -25,16 +25,29 @@ busier branches would push that HEAD past the first commits, the window
 widens to reach it (up to 900 commits) and says so. Each commit carries its
 names as marks: `HEAD` and the branch checked out here (accent), other
 branches, remote branches and tags, and `worktree <folder>` where another
-worktree, such as an agent's, has it checked out. If the
-shell's process directory is unavailable, use its registered worktree; if
-there is no worktree, offer the repositories the operator is working in
-(`kajo::repositories::gather`): the worktrees of live shells, active pane
-first, then saved and recent workspaces, then Workshop registrations, each
-with its branch and source, and **Choose Folder…** last. Never pick one
-silently. The graph's **Repositories** button opens the same list to switch
-in place. Do not use a directory printed by terminal output; the list is
-built only from places Kajo already records, with one bounded
-`git rev-parse` per folder and no scanning or watching. Select a commit or invoke **Git: Inspect Selected Commit** on a hash
+worktree, such as an agent's, has it checked out. Git Graph follows when the
+focused terminal process changes checkouts, not when terminal output prints
+a path. Moving within the same checkout leaves the open commit detail alone.
+While a local directory is outside Git, the graph retries periodically
+so initializing a checkout works without changing directories.
+Automatic following applies only to the shipped History command.
+
+Outside a checkout, open **Projects** in place. It searches live shells,
+saved and recent workspaces, and Workshop registrations. In a Toimija
+workspace it also includes immediate Git checkout folders (no recursive
+scan or Toimija executable required). Local outstanding attention and
+agents started by Kajo appear first; these marks don't claim to cover
+GitHub reviews or agents started elsewhere. Projects shows when it sampled
+that activity. **Refresh** checks the shell's checkout again and updates the
+snapshot if Projects stays open. Choosing a graph or a worktree
+**Review** here doesn't move the shell. **Pin** keeps that checkout on screen;
+**Follow Shell** resumes following. If the shell's directory can't be read,
+Kajo shows Projects rather than assuming a previous checkout. If a
+repository isn't listed, use **Choose Folder…** without moving the shell.
+On Linux, **Ctrl+F** focuses the project search. **Enter** opens the
+first match's graph; **Shift+Enter** opens its review.
+
+Select a commit or invoke **Git: Inspect Selected Commit** on a hash
 selected in the terminal to open the same commit detail view. Show the full ID and parents;
 label which parent a merge diff is against. The Workflow plugin's
 **Sykli: Proof for Selected Commit** asks Sykli about that **exact** commit; a

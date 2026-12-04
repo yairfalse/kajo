@@ -18,6 +18,12 @@ const HISTORY_MOST: usize = 900;
 const GRAPH_DRAWN: usize = 16;
 const PATCH_LIMIT: usize = 384 * 1024;
 
+/// Host-owned binding, never advertised as a capability in a plugin manifest.
+/// The plugin loader reserves bundled IDs and resolves their shipped executables.
+pub fn graph_review(provider: &str, command: &plugin::PluginCommand) -> Option<&'static str> {
+    (provider == "kajo.git" && command.id == "history" && !command.confirm).then_some("review")
+}
+
 pub fn invoke(request: Invocation) -> Result<View> {
     if request.version != plugin::VERSION {
         return Err(Error::new("Unsupported Git plugin protocol."));
