@@ -37,8 +37,9 @@ scan or Toimija executable required). Local outstanding attention and
 agents started by Kajo appear first; these marks don't claim to cover
 GitHub reviews or agents started elsewhere. Choosing a graph or a worktree
 **Review** here doesn't move the shell. **Pin** keeps that checkout on screen;
-**Follow Shell** resumes following. If there are no known checkouts the
-operator can explicitly **Choose Folder…**.
+**Follow Shell** resumes following. If the shell's directory can't be read,
+Kajo shows Projects rather than assuming a previous checkout. If a
+repository isn't listed, use **Choose Folder…** without moving the shell.
 On Linux, **Ctrl+F** focuses the project search. **Enter** opens the
 first match's graph; **Shift+Enter** opens its review.
 

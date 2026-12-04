@@ -17,6 +17,7 @@ struct GraphPane {
     var path: String?
     var watch = UUID()
     var focusOnOpen = true
+    var directoryKnown = false
 }
 
 struct PluginPane: View {
@@ -64,7 +65,9 @@ struct PluginPane: View {
                 if let graph = model.graph {
                     HStack {
                         switch graph.mode {
-                        case .projects: Text("Choose a repository. Your shell stays where it is.")
+                        case .projects:
+                            Text(graph.directoryKnown ? "Choose a repository. Your shell stays where it is." :
+                                 "Shell directory unavailable. Choose a repository.")
                         case .following: Text("Following shell")
                         case .selected: Text("From Projects")
                         case .pinned: Text("Pinned repository")
@@ -147,14 +150,16 @@ struct PluginPane: View {
     private var projects: some View {
         Group {
             if let projects = model.graphProjects {
+                if projects.inventory_partial {
+                    Text("Some repositories aren’t listed.").font(.caption).padding(12)
+                }
                 if projects.attention_partial {
-                    Text("Saved attention could not be read.").font(.caption).padding(12)
+                    Text("Saved attention could not be fully read.").font(.caption).padding(12)
                 }
                 if projects.repositories.isEmpty {
                     VStack(alignment: .leading, spacing: 10) {
                         Text("No known Git repositories here yet.")
                         Text("Open a shell in a checkout, or choose one to inspect.").foregroundStyle(.secondary)
-                        Button("Choose Folder…", action: model.chooseGraphFolder)
                     }.padding(16)
                 } else {
                     TextField("Find a repository", text: $search.query)
@@ -196,6 +201,7 @@ struct PluginPane: View {
             } else if model.pluginError == nil {
                 ProgressView("Finding repositories…").controlSize(.small).padding(16)
             }
+            Button("Choose Folder…", action: model.chooseGraphFolder).padding(12)
         }
     }
 
@@ -662,16 +668,17 @@ extension Workshop {
     func showGraphProjects() {
         guard var graph else { return }
         stopPlugin()
+        let directory = terminals.active?.childDirectory
         graph.mode = .projects
         graph.path = nil
         graph.focusOnOpen = false
+        graph.directoryKnown = directory != nil
         self.graph = graph
         pluginPages = []
         graphProjects = nil
         pluginError = nil
         let request = UUID()
         graphProjectRequest = request
-        let directory = terminals.active?.childDirectory
         let live = terminals.sessions.compactMap { session in
             session.childDirectory.map { (session.isAgent, $0) }
         }

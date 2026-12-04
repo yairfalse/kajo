@@ -91,6 +91,21 @@ struct PluginManifest: Codable {
     let graph_commands: [String]?
     var graphCommand: String? { bundled ? graph_commands?.first : nil }
     var graphReview: String? { bundled ? graph_commands?.last : nil }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, label, executable, commands, revision, bundled, graph_commands
+    }
+
+    // The strict registry request takes the registration, not display metadata.
+    func encode(to encoder: Encoder) throws {
+        var fields = encoder.container(keyedBy: CodingKeys.self)
+        try fields.encode(id, forKey: .id)
+        try fields.encode(label, forKey: .label)
+        try fields.encode(executable, forKey: .executable)
+        try fields.encode(commands, forKey: .commands)
+        try fields.encode(revision, forKey: .revision)
+        try fields.encode(bundled, forKey: .bundled)
+    }
 }
 
 struct PluginList: Decodable {
@@ -352,6 +367,7 @@ enum Repositories {
     struct Projects: Decodable, Sendable {
         let repositories: [ProjectRepository]
         let attention_partial: Bool
+        let inventory_partial: Bool
     }
 
     struct ProjectRepository: Decodable, Sendable, Identifiable {

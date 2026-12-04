@@ -17,6 +17,7 @@ use std::{
 /// Resolving is one short Git call per folder; keep the chooser bounded.
 const CANDIDATE_LIMIT: usize = 64;
 const RESULT_LIMIT: usize = 40;
+const WORKSPACE_ENTRIES: usize = 512;
 const WORKERS: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -49,6 +50,7 @@ pub struct Repository {
 pub struct Projects {
     pub repositories: Vec<ProjectRepository>,
     pub attention_partial: bool,
+    pub inventory_partial: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -75,17 +77,30 @@ pub fn projects(
                 .find(|parent| parent.join(".toimija/workspace.yaml").is_file())
         });
     let mut children = Vec::new();
-    if let Some(entries) = workspace.and_then(|path| fs::read_dir(path).ok()) {
-        children = entries
-            .take(512)
-            .flatten()
-            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-            .map(|entry| entry.path())
-            .filter(|path| {
-                let git = path.join(".git");
-                git.is_dir() || git.is_file()
-            })
-            .collect();
+    let mut inventory_partial = false;
+    if let Some(workspace) = workspace {
+        match fs::read_dir(workspace) {
+            Ok(entries) => {
+                for (index, entry) in entries.enumerate() {
+                    if index == WORKSPACE_ENTRIES {
+                        inventory_partial = true;
+                        break;
+                    }
+                    match entry.and_then(|entry| entry.file_type().map(|kind| (kind, entry.path())))
+                    {
+                        Ok((kind, path)) if kind.is_dir() => {
+                            let git = path.join(".git");
+                            if git.is_dir() || git.is_file() {
+                                children.push(path);
+                            }
+                        }
+                        Err(_) => inventory_partial = true,
+                        _ => {}
+                    }
+                }
+            }
+            Err(_) => inventory_partial = true,
+        }
         children.sort_unstable();
     }
 
@@ -110,7 +125,8 @@ pub fn projects(
         .flatten()
         .map(|(root, _)| root)
         .collect();
-    let mut repositories: Vec<_> = gather_from(data, live, children, CANDIDATE_LIMIT)
+    let (found, limited) = gather_from(data, live, children, CANDIDATE_LIMIT);
+    let mut repositories: Vec<_> = found
         .into_iter()
         .map(|repository| ProjectRepository {
             live_agent: agents.contains(&repository.root),
@@ -123,6 +139,7 @@ pub fn projects(
     Projects {
         repositories,
         attention_partial,
+        inventory_partial: inventory_partial || limited,
     }
 }
 
@@ -132,7 +149,7 @@ pub fn projects(
 /// non-Git folders are left out; a repository appears once, under its most
 /// relevant source.
 pub fn gather(data: &Path, live: &[String]) -> Vec<Repository> {
-    gather_from(data, live, vec![], RESULT_LIMIT)
+    gather_from(data, live, vec![], RESULT_LIMIT).0
 }
 
 fn gather_from(
@@ -140,7 +157,7 @@ fn gather_from(
     live: &[String],
     projects: Vec<PathBuf>,
     limit: usize,
-) -> Vec<Repository> {
+) -> (Vec<Repository>, bool) {
     let mut candidates: Vec<(PathBuf, Source, Option<String>)> = live
         .iter()
         .map(|directory| (PathBuf::from(directory), Source::Live, None))
@@ -169,6 +186,7 @@ fn gather_from(
     let mut seen = HashSet::new();
     candidates
         .retain(|(path, ..)| path.is_absolute() && path.is_dir() && seen.insert(path.clone()));
+    let limited = candidates.len() > CANDIDATE_LIMIT;
     candidates.truncate(CANDIDATE_LIMIT);
 
     let resolved = resolve_all(candidates.iter().map(|(path, ..)| path.as_path()));
@@ -197,7 +215,7 @@ fn gather_from(
             break;
         }
     }
-    repositories
+    (repositories, limited)
 }
 
 /// Resolve folders concurrently; each result keeps its input position.
@@ -334,11 +352,26 @@ mod tests {
         assert!(!report.repositories[2].live_agent);
         assert!(!roots.contains(&nested.as_str()));
         assert!(!report.attention_partial);
+        assert!(!report.inventory_partial);
 
         fs::write(data.join("context.json"), "invalid").unwrap();
         let partial = projects(&data, Some(&cwd), &live, &agents);
         assert!(partial.attention_partial);
         assert_eq!(partial.repositories[0].repository.root, agent);
+    }
+
+    #[test]
+    fn projects_reports_when_a_workspace_scan_is_limited() {
+        let fixture = Fixture::new();
+        let data = fixture.data();
+        fs::create_dir(fixture.0.join(".toimija")).unwrap();
+        fs::write(fixture.0.join(".toimija/workspace.yaml"), "").unwrap();
+        for index in 0..=WORKSPACE_ENTRIES {
+            fs::File::create(fixture.0.join(format!("not-a-checkout-{index}"))).unwrap();
+        }
+        let report = projects(&data, Some(&fixture.0), &[], &[]);
+        assert!(report.inventory_partial);
+        assert!(!report.attention_partial);
     }
 
     #[test]

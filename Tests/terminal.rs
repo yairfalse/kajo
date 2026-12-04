@@ -332,6 +332,32 @@ preexec() {{ print -r -- "$1" > "$KAJO_TERMINAL_TEST_STATE/command"; }}
             .filter(|command| command.trim() == "pwd")
     });
     println!("PASS Git Graph followed cd without taking the keyboard; Projects opened another review without moving the shell");
+
+    // Other worktree commands keep their chooser and in-place switch.
+    // Seed both targets as known; discovery in Projects itself doesn't
+    // register or open a shell in either checkout.
+    kajo::navigation::remember(&data, repo.to_str().unwrap()).unwrap();
+    kajo::navigation::remember(&data, other.to_str().unwrap()).unwrap();
+    keys(&["key", "ctrl+shift+k"]);
+    send("Git: Review Worktree");
+    thread::sleep(Duration::from_millis(450));
+    send("primary");
+    let review = wait_for("ordinary Git Review chooser opened", || {
+        visible_window("^Kajo Workbench — Git: Review Worktree$")
+    });
+    keys(&["windowfocus", "--sync", &review]);
+    keys(&["key", "alt+r"]);
+    keys(&["type", "--", "linked"]);
+    thread::sleep(Duration::from_millis(400));
+    keys(&["key", "Return"]);
+    thread::sleep(Duration::from_millis(400));
+    keys(&["key", "Return"]);
+    assert_eq!(
+        wait_for("ordinary Git Review switches repositories in place", || {
+            visible_window("^Kajo Workbench — File Preview$")
+        }),
+        review
+    );
 }
 
 #[test]

@@ -111,7 +111,7 @@ pub(crate) fn open_plugin_at(
                 }
                 deck.focus();
             },
-            Some(repository_switch(host)),
+            None,
             Some(graph),
         );
         instrument.track(&view);

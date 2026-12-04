@@ -137,6 +137,33 @@ extension KajoApp {
         try Data().write(to: parent.appendingPathComponent(".toimija/workspace.yaml"))
         origin.terminal.send(txt: "cd '\(parent.path)'\r")
         try await waitFor("the Projects shell") { origin.childDirectory == parent.path }
+        // Other worktree commands still use the ordinary chooser, including
+        // switching their repository from an open view.
+        guard let (git, _) = model.probeGitGraph,
+              let review = git.commands.first(where: { $0.id == "review" }) else {
+            throw KajoError("Git review is missing from the test app.")
+        }
+        model.openPlugin(git, command: review)
+        try await waitFor("the ordinary Git Review chooser") {
+            model.paletteVisible && model.palette.mode == .repositories
+        }
+        guard model.palette.choices.map(\.title) == ["kajo-demo", "field-notes", "Choose Folder…"] else {
+            throw KajoError("The worktree plugin chooser lost its live, recent or folder entry.")
+        }
+        model.palette.pending = model.palette.choices[0].action
+        model.paletteVisible = false
+        try await waitFor("ordinary Git Review") { model.pluginPages.last?.worktree == alpha }
+        model.switchRepository()
+        try await waitFor("the ordinary in-place switch") {
+            model.paletteVisible && model.palette.mode == .repositories
+        }
+        model.palette.pending = model.palette.choices[1].action
+        model.paletteVisible = false
+        try await waitFor("ordinary Git Review in the second repository") {
+            model.pluginPages.last?.worktree == beta && model.graph == nil
+        }
+        model.closePlugin()
+        try await waitFor("shell focus after the ordinary chooser") { window.firstResponder === origin.terminal }
         model.probeOpenGitGraph()
         try await waitFor("Projects") {
             model.graph?.mode == .projects && model.graphProjects?.repositories.map(\.repository.root) == [alpha, beta]

@@ -123,7 +123,7 @@ are unchanged; rows drawn beside a graph read as names rather than code.
 
 ## Which worktree a command gets
 
-A `worktree` command follows the focused shell: the checkout of the folder
+A `worktree` command starts in the focused shell's checkout: the folder
 its process is in, as the operating system reports it (never from terminal
 output). If that folder is outside a checkout, Kajo offers the repositories
 you are working in, with **Choose Folder…** last. With no shell to follow,
@@ -132,6 +132,11 @@ choice. Each such view has a **Repositories** button to switch in place; a
 command that asks before each run asks again on macOS and is not switched
 in place on Linux. A `worktree_selection` command uses the selection's own
 terminal.
+
+The shipped **Git Graph** is the exception: it follows checkout changes
+after opening. When the shell is outside Git or its directory can't be read,
+it shows **Projects** rather than assuming a registered checkout is still
+current. This background behavior isn't a plugin manifest capability.
 
 ## Running a plugin
 

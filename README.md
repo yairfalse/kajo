@@ -71,7 +71,7 @@ The rest is in the palette, and in [all shortcuts](docs/shortcuts.md).
 | | |
 | --- | --- |
 | ![Kajo Paper theme: the same shell and Git Graph on a cream ground with ink type.](assets/branding/screenshots/macos-paper-shell-and-git-graph.png) | ![Git Graph from a shell outside any repository: a list of kajo-demo, open in a shell, and field-notes, recent, with their branches.](assets/branding/screenshots/macos-repository-chooser.png) |
-| **Kajo Paper.** The same scene, printed. | **Outside a checkout**, Git Graph offers the repositories you work in. |
+| **Kajo Paper.** The same scene, printed. | The earlier repository chooser. Git Graph now opens **Projects** in place. |
 | ![The command palette floating over two terminal panes, filtered to Git Graph commands.](assets/branding/screenshots/macos-command-palette.png) | ![Kajo on Linux with GTK 4: the same repository chooser and colours.](assets/branding/screenshots/linux-repository-chooser.png) |
 | **The palette** floats over the terminal and is ready to type in. | **Linux** (GTK 4 and VTE): the same instrument. |
 

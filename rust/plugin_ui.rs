@@ -135,7 +135,7 @@ pub fn open(
     bar.append(&back);
     bar.append(&heading);
     // A worktree view can switch to another repository without leaving it.
-    let repositories = switch.as_ref().map(|_| {
+    let repositories = (switch.is_some() || graph.is_some()).then(|| {
         let button = gtk::Button::with_mnemonic(if graph.is_some() {
             "_Projects"
         } else {
@@ -229,6 +229,8 @@ pub fn open(
     if let Some(graph) = &graph {
         root.append(&graph.search);
         root.append(&graph.scroll);
+        graph.choose.set_halign(gtk::Align::Start);
+        root.append(&graph.choose);
     }
     let text = gtk::TextView::builder()
         .editable(false)
@@ -383,12 +385,15 @@ pub fn open(
                 }),
             );
         };
-        if let Some(graph) = &pane.graph {
+        button.connect_clicked(choose);
+    }
+    if let Some(graph) = &pane.graph {
+        if let Some(button) = &pane.repositories {
             button.connect_clicked(with_pane(&pane, |pane| pane.show_projects()));
-            graph.choose.connect_clicked(choose);
-        } else {
-            button.connect_clicked(choose);
         }
+        graph
+            .choose
+            .connect_clicked(with_pane(&pane, |pane| pane.choose_project_folder()));
     }
     pane.back.connect_clicked(with_pane(&pane, |pane| {
         pane.stop();
@@ -525,6 +530,9 @@ impl Pane {
         let scope = graph.scope.get();
         graph.context.set_text(match scope {
             Scope::Following => "Following shell",
+            Scope::Projects if active_directory(&graph.source.deck).is_none() => {
+                "Shell directory unavailable. Choose a repository."
+            }
             Scope::Projects => "Choose a repository. Your shell stays where it is.",
             Scope::Selected => "From Projects",
             Scope::Pinned => "Pinned repository",
@@ -535,6 +543,7 @@ impl Pane {
         );
         graph.scroll.set_visible(scope == Scope::Projects);
         graph.search.set_visible(scope == Scope::Projects);
+        graph.choose.set_visible(scope == Scope::Projects);
     }
 
     fn clear_view(self: &Rc<Self>) {
@@ -599,11 +608,16 @@ impl Pane {
         while let Some(child) = graph.projects.first_child() {
             graph.projects.remove(&child);
         }
-        self.message.set_text(if projects.attention_partial {
-            "Saved attention could not be read."
-        } else {
-            ""
-        });
+        self.message.set_text(
+            match (projects.inventory_partial, projects.attention_partial) {
+                (true, true) => {
+                    "Some repositories aren’t listed. Saved attention could not be fully read."
+                }
+                (true, false) => "Some repositories aren’t listed.",
+                (false, true) => "Saved attention could not be fully read.",
+                (false, false) => "",
+            },
+        );
         if projects.repositories.is_empty() {
             let empty = gtk::Label::builder()
                 .label("No known Git repositories here yet.")
@@ -611,7 +625,6 @@ impl Pane {
                 .wrap(true)
                 .build();
             graph.projects.append(&empty);
-            graph.projects.append(&graph.choose);
             return;
         }
         let query = graph.search.text().trim().to_lowercase();
@@ -703,6 +716,33 @@ impl Pane {
         if let Some(root) = root {
             self.pick_repository(root, review);
         }
+    }
+
+    fn choose_project_folder(self: &Rc<Self>) {
+        let Some(window) = self.window.upgrade() else {
+            return;
+        };
+        let view = self.revision.get();
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let Some(directory) = crate::ui::choose_path(&window, true).await else {
+                return;
+            };
+            let root = gio::spawn_blocking(move || kajo::resolve_worktree(&directory)).await;
+            let Some(pane) = weak
+                .upgrade()
+                .filter(|pane| pane.revision.get() == view && window.is_visible())
+            else {
+                return;
+            };
+            match root {
+                Ok(Ok(root)) => pane.pick_repository(root, false),
+                Ok(Err(error)) => pane.message.set_text(&plain(&error.to_string())),
+                Err(_) => pane
+                    .message
+                    .set_text("Could not read the selected checkout."),
+            }
+        });
     }
 
     fn poll_graph(self: &Rc<Self>) {
