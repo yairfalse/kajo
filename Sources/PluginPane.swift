@@ -635,7 +635,7 @@ extension Workshop {
     }
 
     private func invokePlugin(_ provider: PluginManifest, command: PluginCommand, path: String?, input: PluginValue,
-                              mode: PluginNavigation, focus: Bool = true) {
+                              mode: PluginNavigation, focus: Bool = true, checkResponder: Bool = false) {
         stopPlugin()
         let ticket = UUID().uuidString
         pluginTicket = ticket
@@ -658,11 +658,12 @@ extension Workshop {
                 switch result {
                 case let .failure(error): self.pluginError = error.localizedDescription
                 case let .success(page):
-                    // The view may still be useful after a same-checkout tab
-                    // switch, but its original focus request is not.
+                    // A late reply may still be useful after a same-checkout
+                    // tab switch. Explicit navigation can replace its own
+                    // control, but a background request cannot reclaim focus.
                     self.pluginWantsFocus = focus && (self.graph == nil ||
                         (focusWindow != nil && self.terminals.active === focusPane &&
-                            focusWindow?.firstResponder === firstResponder))
+                            (!checkResponder || focusWindow?.firstResponder === firstResponder)))
                     switch mode {
                     case .replace, .updated: self.pluginPages = [page]
                     case .push:
@@ -803,7 +804,7 @@ extension Workshop {
                             self.graph = graph
                             pluginPages = []
                             invokePlugin(graph.provider, command: graph.command, path: root,
-                                         input: .null, mode: .replace, focus: focus)
+                                         input: .null, mode: .replace, focus: focus, checkResponder: true)
                         }
                     } else if (root == nil && changedRoot) ||
                                 (graph.mode == .projects && (directoryChanged || requested)) {

@@ -183,10 +183,25 @@ extension KajoApp {
         }
         model.switchRepository()
         try await waitFor("Projects after choosing a subfolder") { model.graphProjects != nil }
+        func searchField(in view: NSView) -> NSTextField? {
+            if let field = view as? NSTextField, field.placeholderString == "Find a repository" { return field }
+            return view.subviews.lazy.compactMap { searchField(in: $0) }.first
+        }
+        var field: NSTextField?
+        try await waitFor("the native Projects search field") {
+            field = window.contentView.flatMap(searchField(in:))
+            return field != nil
+        }
+        guard let field, window.makeFirstResponder(field) else {
+            throw KajoError("Could not focus Projects search before selecting a repository.")
+        }
         model.pickGraph(alpha)
         try await waitFor("Git Graph for kajo-demo") {
             model.probeGitGraphVisible && model.pluginPages.last?.worktree == alpha
                 && model.pluginPages.last?.reply.rows.isEmpty == false
+        }
+        guard model.pluginWantsFocus else {
+            throw KajoError("Selecting a repository from Projects lost graph keyboard focus.")
         }
         print("PASS Kajo.app: Projects found both repositories and opened Git Graph without a chooser.")
         await snapshot("git-graph")
