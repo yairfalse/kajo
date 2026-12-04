@@ -1,0 +1,43 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "3dca5290638c808d739bfd4403d7855274360bc7",
+  "head": "8fd1d473b098db47a7ea331dee11af906558ba2b",
+  "base": "6813718a580e8996760ab11c94aa2ba8c4f2b719",
+  "level": "look",
+  "findings": [
+    {
+      "level": "look",
+      "text": "rust/repositories.rs:164 — Workspace checkouts are appended after live, saved, recent and Workshop candidates and then cut at 64 (and `read_dir` is capped at 512 unsorted entries before filtering), so a large projects folder silently loses repositories with no \"partial\" notice."
+    },
+    {
+      "level": "look",
+      "text": "Sources/PluginPane.swift:154 — **Choose Folder…** is now offered only when the Projects list is empty (same in `render_projects` in rust/plugin_ui.rs), so a checkout missing from a non-empty list can only be reached by `cd`-ing the shell there; the old chooser always had it last."
+    },
+    {
+      "level": "look",
+      "text": "Sources/PluginPane.swift:765 — With no readable process directory, Git Graph now goes straight to Projects on both platforms (rust/plugin_host.rs:95 too) instead of falling back to the shell's registered worktree or Workshop's selection."
+    },
+    {
+      "level": "look",
+      "text": "docs/plugins.md:126 — \"Which worktree a command gets\" still describes the chooser, the registered-worktree fallback and a **Repositories** button for every worktree view, none of which now holds for Git Graph; the README screenshot alt texts at README.md:73-75 and docs/engineering-round.md:216-233 are stale the same way."
+    },
+    {
+      "level": "look",
+      "text": "Tests/terminal.rs:671 — The palette repository chooser and in-place **Repositories** switch remain live for other worktree views, but their only desktop coverage (this block and the chooser checks in Sources/RepositoryProbe.swift) was deleted, not retargeted."
+    }
+  ],
+  "reviewer": "claude",
+  "authors": [
+    "codex"
+  ],
+  "independent": "yes",
+  "at": 1796344696,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v3",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0,
+  "reviewer_program": {
+    "path": "/Users/yair/.local/share/claude/versions/2.1.336",
+    "sha256": "5ff7d132ea6b4c7bed79e6d51d617585a7e3dd24b69bec55904fbed685e47772"
+  }
+}
