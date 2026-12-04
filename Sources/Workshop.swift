@@ -47,6 +47,10 @@ final class Workshop: ObservableObject {
     @Published var pluginSelection: Int?
     @Published var pluginTicket: String?
     @Published var pluginError: String?
+    @Published var graph: GraphPane?
+    @Published var graphProjects: Repositories.Projects?
+    var graphProjectRequest: UUID?
+    var pluginWantsFocus = true
     @Published var pluginSetup: PluginSetupMode?
     /// Commands, titles and keys from the core; see Commands.swift.
     @Published var registry = CommandRegistry.empty

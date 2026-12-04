@@ -278,6 +278,11 @@ pub(crate) enum Call {
     Repositories {
         live: Vec<String>,
     },
+    Projects {
+        path: Option<String>,
+        live: Vec<String>,
+        agents: Vec<String>,
+    },
     Plugins {},
     PluginPreview {
         path: String,
@@ -800,6 +805,14 @@ pub(crate) fn dispatch(call: Call) -> Result<Value> {
             &crate::Locations::resolve()?.data,
             &live,
         ))?,
+        Call::Projects { path, live, agents } => {
+            serde_json::to_value(crate::repositories::projects(
+                &crate::Locations::resolve()?.data,
+                path.as_deref().map(Path::new),
+                &live,
+                &agents,
+            ))?
+        }
         Call::Plugins {} => {
             // The desktop keeps each plugin's revision and runs its commands
             // by ID and revision, so it need not mirror the manifest format.
@@ -811,6 +824,10 @@ pub(crate) fn dispatch(call: Call) -> Result<Value> {
                     let mut value = serde_json::to_value(manifest)?;
                     value["revision"] = json!(manifest.revision());
                     value["bundled"] = json!(crate::plugin::is_bundled(&manifest.id));
+                    value["graph_commands"] = json!(manifest.commands.iter().find_map(|command| {
+                        crate::git_workbench::graph_review(&manifest.id, command)
+                            .map(|review| [&*command.id, review])
+                    }));
                     Ok(value)
                 })
                 .collect::<Result<_>>()?;

@@ -1,14 +1,14 @@
 //! The Git repositories a person is working in.
 //!
-//! Git Graph offers these when the focused shell is not inside a checkout,
-//! instead of a file browser. The list comes only from places Kajo already
-//! knows about: the directories of live shells, saved and recent workspaces,
-//! and Workshop registrations. Nothing is scanned or watched.
+//! Sources for the repository chooser and Git Graph's Projects view. The
+//! chooser uses known checkouts; Projects can also look one level down in
+//! a declared workspace and show local activity and attention.
 
 use crate::{core::git_command, navigation, process, Workspace};
 use serde::Serialize;
 use std::{
     collections::HashSet,
+    fs,
     path::{Path, PathBuf},
     thread,
     time::Duration,
@@ -30,6 +30,8 @@ pub enum Source {
     Recent,
     /// Registered in Workshop.
     Registered,
+    /// An immediate checkout in the current Projects folder.
+    Project,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -43,12 +45,102 @@ pub struct Repository {
     pub source: Source,
 }
 
+#[derive(Debug, Serialize)]
+pub struct Projects {
+    pub repositories: Vec<ProjectRepository>,
+    pub attention_partial: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ProjectRepository {
+    #[serde(flatten)]
+    pub repository: Repository,
+    pub live_agent: bool,
+    pub attention: bool,
+}
+
+/// Projects uses the sources of the repository chooser, plus immediate
+/// checkouts beneath a declared workspace. No recursive scan, and no
+/// dependency on the workspace manifest's format or on a Toimija binary.
+pub fn projects(
+    data: &Path,
+    directory: Option<&Path>,
+    live: &[String],
+    agents: &[String],
+) -> Projects {
+    let workspace = directory
+        .filter(|path| path.is_absolute())
+        .and_then(|path| {
+            path.ancestors()
+                .find(|parent| parent.join(".toimija/workspace.yaml").is_file())
+        });
+    let mut children = Vec::new();
+    if let Some(entries) = workspace.and_then(|path| fs::read_dir(path).ok()) {
+        children = entries
+            .take(512)
+            .flatten()
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+            .map(|entry| entry.path())
+            .filter(|path| {
+                let git = path.join(".git");
+                git.is_dir() || git.is_file()
+            })
+            .collect();
+        children.sort_unstable();
+    }
+
+    let attention = crate::context::attention_roots(data);
+    let attention_partial = attention
+        .as_ref()
+        .map_or(true, |roots| roots.len() > CANDIDATE_LIMIT);
+    let attention: HashSet<_> = resolve_all(
+        attention
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .take(CANDIDATE_LIMIT)
+            .map(Path::new),
+    )
+    .into_iter()
+    .flatten()
+    .map(|(root, _)| root)
+    .collect();
+    let agents: HashSet<_> = resolve_all(agents.iter().take(CANDIDATE_LIMIT).map(Path::new))
+        .into_iter()
+        .flatten()
+        .map(|(root, _)| root)
+        .collect();
+    let mut repositories: Vec<_> = gather_from(data, live, children, CANDIDATE_LIMIT)
+        .into_iter()
+        .map(|repository| ProjectRepository {
+            live_agent: agents.contains(&repository.root),
+            attention: attention.contains(&repository.root),
+            repository,
+        })
+        .collect();
+    // Keep the source ordering within each priority band.
+    repositories.sort_by_key(|row| (!row.attention, !row.live_agent));
+    Projects {
+        repositories,
+        attention_partial,
+    }
+}
+
 /// Repositories in order of relevance: live shells first (in the order given,
 /// so the caller can put the active pane first), then saved and recent
 /// workspaces by recency, then Workshop registrations. Missing folders and
 /// non-Git folders are left out; a repository appears once, under its most
 /// relevant source.
 pub fn gather(data: &Path, live: &[String]) -> Vec<Repository> {
+    gather_from(data, live, vec![], RESULT_LIMIT)
+}
+
+fn gather_from(
+    data: &Path,
+    live: &[String],
+    projects: Vec<PathBuf>,
+    limit: usize,
+) -> Vec<Repository> {
     let mut candidates: Vec<(PathBuf, Source, Option<String>)> = live
         .iter()
         .map(|directory| (PathBuf::from(directory), Source::Live, None))
@@ -69,6 +161,11 @@ pub fn gather(data: &Path, live: &[String]) -> Vec<Repository> {
             }
         }
     }
+    candidates.extend(
+        projects
+            .into_iter()
+            .map(|path| (path, Source::Project, None)),
+    );
     let mut seen = HashSet::new();
     candidates
         .retain(|(path, ..)| path.is_absolute() && path.is_dir() && seen.insert(path.clone()));
@@ -96,7 +193,7 @@ pub fn gather(data: &Path, live: &[String]) -> Vec<Repository> {
             branch,
             source,
         });
-        if repositories.len() == RESULT_LIMIT {
+        if repositories.len() == limit {
             break;
         }
     }
@@ -208,6 +305,40 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn projects_prioritizes_verified_signals_and_discovers_only_immediate_checkouts() {
+        let fixture = Fixture::new();
+        let data = fixture.data();
+        let plain = fixture.repository("a-plain", true);
+        let agent = fixture.repository("b-agent", true);
+        let review = fixture.repository("c-attention", true);
+        let nested = fixture.repository("unrelated/nested", true);
+        let cwd = fixture.0.join("tools");
+        fs::create_dir(&cwd).unwrap();
+        fs::create_dir(fixture.0.join(".toimija")).unwrap();
+        fs::write(fixture.0.join(".toimija/workspace.yaml"), "").unwrap();
+        crate::context::record_attention(&data, &review, "Review this checkout", None).unwrap();
+        let live = [plain.clone(), agent.clone()];
+        let agents = [format!("{agent}/src/deep")];
+        let report = projects(&data, Some(&cwd), &live, &agents);
+        let roots: Vec<_> = report
+            .repositories
+            .iter()
+            .map(|row| row.repository.root.as_str())
+            .collect();
+        assert_eq!(roots, [review.as_str(), agent.as_str(), plain.as_str()]);
+        assert!(report.repositories[0].attention);
+        assert!(report.repositories[1].live_agent);
+        assert!(!report.repositories[2].live_agent);
+        assert!(!roots.contains(&nested.as_str()));
+        assert!(!report.attention_partial);
+
+        fs::write(data.join("context.json"), "invalid").unwrap();
+        let partial = projects(&data, Some(&cwd), &live, &agents);
+        assert!(partial.attention_partial);
+        assert_eq!(partial.repositories[0].repository.root, agent);
     }
 
     #[test]

@@ -1,7 +1,7 @@
 import AppKit
 
 /// `kajo --repository-probe`: drives the real app through Git Graph's repository
-/// chooser, the palette overlay and a theme change, in disposable fixtures.
+/// Projects, shell following, the palette overlay and a theme change.
 /// With KAJO_PROBE_SNAPSHOTS=1 it pauses at each view and prints `SNAPSHOT <name>`
 /// so a screenshot can be taken from outside; it never captures the screen itself.
 /// Snapshot runs also stage a presentable scene (a larger window, named tabs and a
@@ -131,44 +131,69 @@ extension KajoApp {
         }
         await snapshot("tabs-and-split")
 
-        // From a shell outside any repository, Git Graph lists the repositories in use.
+        // The workspace is not a checkout. Inspect it without changing shells.
+        try FileManager.default.createDirectory(at: parent.appendingPathComponent(".toimija"),
+                                                withIntermediateDirectories: true)
+        try Data().write(to: parent.appendingPathComponent(".toimija/workspace.yaml"))
+        origin.terminal.send(txt: "cd '\(parent.path)'\r")
+        try await waitFor("the Projects shell") { origin.childDirectory == parent.path }
         model.probeOpenGitGraph()
-        try await waitFor("the repository chooser") { model.paletteVisible && model.palette.mode == .repositories }
-        let titles = model.palette.choices.map(\.title)
-        guard titles == ["kajo-demo", "field-notes", "Choose Folder…"] else {
-            throw KajoError("The chooser offered \(titles), not the live then recent repositories.")
+        try await waitFor("Projects") {
+            model.graph?.mode == .projects && model.graphProjects?.repositories.map(\.repository.root) == [alpha, beta]
         }
-        guard model.palette.choices[0].detail.hasPrefix("main"),
-              model.palette.choices[0].detail.hasSuffix("Open in a shell"),
-              model.palette.choices[1].detail.hasPrefix("notes"),
-              model.palette.choices[1].detail.hasSuffix("Recent") else {
-            throw KajoError("Repository details did not name the branch and source: \(model.palette.choices.map(\.detail))")
+        guard !model.paletteVisible, window.firstResponder === origin.terminal else {
+            throw KajoError("Projects took the keyboard from the workspace shell.")
         }
-        try await waitFor("palette focus") { window.firstResponder is NSTextView }
         await snapshot("repository-chooser")
-        model.palette.pending = model.palette.choices[0].action
-        model.paletteVisible = false
+        model.pickGraph(alpha)
         try await waitFor("Git Graph for kajo-demo") {
             model.probeGitGraphVisible && model.pluginPages.last?.worktree == alpha
                 && model.pluginPages.last?.reply.rows.isEmpty == false
         }
-        print("PASS Kajo.app: Git Graph outside a repository offers live then recent repositories and opens the choice.")
+        print("PASS Kajo.app: Projects found both repositories and opened Git Graph without a chooser.")
         await snapshot("git-graph")
 
-        // Inside Git Graph, switch to another repository without leaving it.
+        // Reach a review in another repo without moving the shell.
         model.switchRepository()
-        try await waitFor("the chooser from Git Graph") { model.paletteVisible && model.palette.mode == .repositories }
-        guard let second = model.palette.choices.first(where: { $0.title == "field-notes" }) else {
-            throw KajoError("The chooser from Git Graph did not list field-notes.")
+        try await waitFor("Projects from Git Graph") { model.graphProjects?.repositories.count == 2 }
+        model.pickGraph(beta, review: true)
+        try await waitFor("Review in field-notes") {
+            model.pluginPages.last?.worktree == beta && model.pluginPages.last?.reply.title == "Git: Review Worktree"
         }
-        model.palette.pending = second.action
-        model.paletteVisible = false
-        try await waitFor("Git Graph for field-notes") { model.probeGitGraphVisible && model.pluginPages.last?.worktree == beta }
+        guard origin.childDirectory == parent.path, deck.active === origin else {
+            throw KajoError("Review moved the workspace shell.")
+        }
+        deck.focus()
+        origin.terminal.send(txt: "cd '\(alpha)/src'\r")
+        try await waitFor("Git Graph to follow cd") {
+            model.graph?.mode == .following && model.pluginPages.last?.worktree == alpha
+        }
+        guard window.firstResponder === origin.terminal else {
+            throw KajoError("Following Git Graph took the keyboard.")
+        }
+        model.pinGraph()
+        origin.terminal.send(txt: "cd '\(beta)'\r")
+        try await waitFor("cd with pinned Graph") { origin.childDirectory == beta }
+        try await Task.sleep(for: .milliseconds(650))
+        guard model.graph?.mode == .pinned, model.pluginPages.last?.worktree == alpha else {
+            throw KajoError("A pinned Git Graph moved with the shell.")
+        }
+        model.resumeGraph()
+        try await waitFor("Git Graph to resume") { model.pluginPages.last?.worktree == beta }
+        deck.activate(work)
+        deck.focus()
+        try await waitFor("Git Graph to follow the focused tab") { model.pluginPages.last?.worktree == alpha }
+        work.terminal.send(txt: "cd '\(parent.path)'\r")
+        try await waitFor("Projects after leaving Git") { model.graph?.mode == .projects && model.graphProjects != nil }
         model.closePlugin()
-        try await waitFor("focus back in the originating shell") {
-            !model.pluginVisible && window.firstResponder === deck.active?.terminal && deck.active === origin
+        try await waitFor("focus back in the current shell") {
+            !model.pluginVisible && window.firstResponder === work.terminal && deck.active === work
         }
-        print("PASS Kajo.app: Git Graph switches repositories in place and Esc returns to the originating shell.")
+        // Restore the scene for the independent palette and theme checks below.
+        work.terminal.send(txt: "cd '\(alpha)'\r")
+        deck.activate(origin)
+        deck.focus()
+        print("PASS Kajo.app: Projects opens a cross-repo review; Graph follows cd and tab focus, respects pins and never moves the shell.")
 
         // The palette is an overlay: it takes focus at once and gives it back on close.
         let paletteStart = ContinuousClock.now

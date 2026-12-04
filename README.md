@@ -56,8 +56,8 @@ The rest is in the palette, and in [all shortcuts](docs/shortcuts.md).
   ordinary executables that answer from the palette.
 - **Git that knows where you work.** **Git Graph** follows the focused shell
   and shows every branch and worktree, in colour, so an agent's worktree is
-  on the same graph as yours. Outside a checkout it lists the repositories in
-  your shells and workspaces, not a file browser.
+  on the same graph as yours. Outside a checkout it stays open as **Projects**:
+  open a graph or review a different checkout without moving the shell.
 - **Return.** What tools published while you were away, your notes, requests
   that need you, and Git changes since your last checkpoint. Nothing is
   guessed from terminal output. [More](docs/return.md)
@@ -185,12 +185,16 @@ file.
 **Git Graph** follows the focused local shell, including after you `cd` into
 another checkout. It shows every local branch and every worktree, so you
 see where work is happening, in the terminal's own colours, with your HEAD
-selected; select a commit and press **Enter** to open its details. If that shell is not in a worktree,
-Kajo offers the repositories you are working in: those of your open
-shells first, then saved and recent workspaces and Workshop, with
-**Choose Folder…** last. The graph's **Repositories** button switches
-repository in place. For staged, unstaged, conflicted, and
-untracked paths, click **Plugins** and choose **Git: Review Worktree**.
+selected; select a commit and press **Enter** to open its details. It also
+switches when you focus a different shell, without taking the keyboard.
+
+Outside a checkout (for example, in `~/projects`), Git Graph stays open as
+**Projects**. Find a repository by name, branch, or path. Open its graph, or
+choose **Review** for its staged, unstaged, conflicted, and untracked paths.
+Neither action changes the directory of your shell. Repositories with saved
+attention or live Kajo agents appear first. Use **Projects** to return
+to the list, **Pin** to keep a checkout visible when you move the shell, or
+**Follow Shell** to start following again.
 
 Stage and unstage operate on one file after confirmation. Kajo does not fetch,
 commit, or push from the workbench.

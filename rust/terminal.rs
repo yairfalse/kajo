@@ -1233,6 +1233,17 @@ impl Deck {
             .filter(|path| path.is_absolute() && path.is_dir())
     }
 
+    pub fn live_agent_directories(&self) -> Vec<String> {
+        self.model
+            .borrow()
+            .live_panes()
+            .filter(|pane| pane.agent.is_some())
+            .filter_map(|pane| self.terminal_of(pane.id))
+            .filter_map(|terminal| self.child_directory(&terminal))
+            .filter_map(|path| path.into_os_string().into_string().ok())
+            .collect()
+    }
+
     pub fn selected_commit(&self) -> Result<SelectedCommit> {
         let (terminal, worktree) = self.active_worktree()?;
         let selection = terminal

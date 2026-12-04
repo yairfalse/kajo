@@ -43,6 +43,7 @@ private struct CoreCall: Encodable {
     var preferences: TerminalPreferences? = nil
     var navigation_tabs: [NavigationTab]? = nil
     var live: [String]? = nil
+    var agents: [String]? = nil
 }
 
 enum PluginValue: Codable {
@@ -86,6 +87,10 @@ struct PluginManifest: Codable {
     /// The core's stamp of this registration; a changed plugin is not run.
     let revision: String
     let bundled: Bool
+    /// Host metadata, added by the core only for the shipped Graph command.
+    let graph_commands: [String]?
+    var graphCommand: String? { bundled ? graph_commands?.first : nil }
+    var graphReview: String? { bundled ? graph_commands?.last : nil }
 }
 
 struct PluginList: Decodable {
@@ -342,6 +347,30 @@ enum Repositories {
     /// Repositories from live shells, workspaces and Workshop, most relevant first.
     static func gather(live: [String]) throws -> [RepositoryEntry] {
         try call(CoreCall(operation: "repositories", live: live))
+    }
+
+    struct Projects: Decodable, Sendable {
+        let repositories: [ProjectRepository]
+        let attention_partial: Bool
+    }
+
+    struct ProjectRepository: Decodable, Sendable, Identifiable {
+        let repository: RepositoryEntry
+        let live_agent: Bool
+        let attention: Bool
+        var id: String { repository.id }
+
+        init(from decoder: Decoder) throws {
+            enum Key: String, CodingKey { case live_agent, attention }
+            let values = try decoder.container(keyedBy: Key.self)
+            repository = try RepositoryEntry(from: decoder)
+            live_agent = try values.decode(Bool.self, forKey: .live_agent)
+            attention = try values.decode(Bool.self, forKey: .attention)
+        }
+    }
+
+    static func projects(path: String?, live: [String], agents: [String]) throws -> Projects {
+        try call(CoreCall(operation: "projects", path: path, live: live, agents: agents))
     }
 }
 
@@ -820,7 +849,7 @@ struct CorePalette: Decodable, Equatable, Sendable {
 
 struct RepositoryEntry: Decodable, Identifiable, Equatable, Sendable {
     enum Source: String, Decodable, Sendable {
-        case live, saved, recent, registered
+        case live, saved, recent, registered, project
 
         var label: String {
             switch self {
@@ -828,6 +857,7 @@ struct RepositoryEntry: Decodable, Identifiable, Equatable, Sendable {
             case .saved: "Saved workspace"
             case .recent: "Recent"
             case .registered: "Workshop"
+            case .project: "Projects folder"
             }
         }
     }

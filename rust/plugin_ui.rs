@@ -1,15 +1,53 @@
 use crate::palette::Palette;
+use crate::terminal::Deck;
 use gtk::{gio, glib, prelude::*};
 use kajo::plugin::{self, Action, Manifest, PluginCommand, View};
 use serde_json::Value;
 use std::{
     cell::{Cell, RefCell},
+    path::{Path, PathBuf},
     rc::{Rc, Weak},
     sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
 };
 
 /// Offer another repository for this view: `(window, palette, open)`.
 pub type Switch = Rc<dyn Fn(&gtk::Window, &Rc<Palette>, Rc<dyn Fn(String)>)>;
+
+pub struct OpenGraph {
+    pub deck: Deck,
+    pub data: PathBuf,
+    pub review: &'static str,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scope {
+    Following,
+    Projects,
+    Selected,
+    Pinned,
+}
+
+struct Graph {
+    source: OpenGraph,
+    scope: Cell<Scope>,
+    sample: RefCell<Option<GraphSample>>,
+    checking: Cell<bool>,
+    projects_request: Cell<u64>,
+    context: gtk::Label,
+    follow: gtk::Button,
+    pin: gtk::Button,
+    projects: gtk::Box,
+    scroll: gtk::ScrolledWindow,
+    choose: gtk::Button,
+    search: gtk::SearchEntry,
+    results: RefCell<Option<kajo::repositories::Projects>>,
+}
+
+struct GraphSample {
+    directory: Option<PathBuf>,
+    root: Option<String>,
+}
 
 #[derive(Clone)]
 struct Page {
@@ -21,6 +59,7 @@ struct Page {
 #[derive(Clone, Copy)]
 enum Mode {
     Root,
+    Follow,
     Child,
     Refresh,
     Updated,
@@ -48,9 +87,12 @@ struct Pane {
     buttons: gtk::Box,
     pages: RefCell<Vec<Page>>,
     ticket: RefCell<Option<String>>,
+    revision: Cell<u64>,
     changing_rows: Cell<bool>,
+    graph: Option<Graph>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn open(
     parent: &gtk::ApplicationWindow,
     provider: Manifest,
@@ -59,6 +101,7 @@ pub fn open(
     input: Value,
     exit: impl FnOnce() + 'static,
     switch: Option<Switch>,
+    graph: Option<OpenGraph>,
 ) -> gtk::Window {
     let window = gtk::Window::builder()
         .transient_for(parent)
@@ -93,7 +136,11 @@ pub fn open(
     bar.append(&heading);
     // A worktree view can switch to another repository without leaving it.
     let repositories = switch.as_ref().map(|_| {
-        let button = gtk::Button::with_mnemonic("_Repositories");
+        let button = gtk::Button::with_mnemonic(if graph.is_some() {
+            "_Projects"
+        } else {
+            "_Repositories"
+        });
         button.add_css_class("flat");
         button.set_tooltip_text(Some("Show another repository you are working in"));
         bar.append(&button);
@@ -102,6 +149,54 @@ pub fn open(
     bar.append(&refresh);
     bar.append(&close);
     root.append(&bar);
+    let graph = graph.map(|source| {
+        let controls = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let context = gtk::Label::builder()
+            .xalign(0.0)
+            .hexpand(true)
+            .wrap(true)
+            .build();
+        context.add_css_class("dim-label");
+        let follow = gtk::Button::with_label("Follow Shell");
+        let pin = gtk::Button::with_label("Pin");
+        for button in [&follow, &pin] {
+            button.add_css_class("flat");
+        }
+        controls.append(&context);
+        controls.append(&pin);
+        controls.append(&follow);
+        root.append(&controls);
+        let projects = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let scroll = gtk::ScrolledWindow::builder()
+            .child(&projects)
+            .vexpand(true)
+            .build();
+        let choose = gtk::Button::with_label("Choose Folder…");
+        let search = gtk::SearchEntry::builder()
+            .placeholder_text("Find a repository")
+            .tooltip_text("Find a repository (Ctrl+F). Shift+Enter reviews the first match.")
+            .build();
+        search.set_key_capture_widget(Some(&window));
+        Graph {
+            source,
+            scope: Cell::new(if worktree.is_some() {
+                Scope::Pinned
+            } else {
+                Scope::Following
+            }),
+            sample: RefCell::new(None),
+            checking: Cell::new(false),
+            projects_request: Cell::new(0),
+            context,
+            follow,
+            pin,
+            projects,
+            scroll,
+            choose,
+            search,
+            results: RefCell::new(None),
+        }
+    });
     let message = gtk::Label::new(None);
     message.set_xalign(0.0);
     message.set_wrap(true);
@@ -131,6 +226,10 @@ pub fn open(
     summary.add_css_class("dim-label");
     root.append(&summary);
     root.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+    if let Some(graph) = &graph {
+        root.append(&graph.search);
+        root.append(&graph.scroll);
+    }
     let text = gtk::TextView::builder()
         .editable(false)
         .monospace(true)
@@ -178,7 +277,9 @@ pub fn open(
         buttons,
         pages: RefCell::new(vec![]),
         ticket: RefCell::new(None),
+        revision: Cell::new(0),
         changing_rows: Cell::new(false),
+        graph,
     });
     let exit = RefCell::new(Some(exit));
     window.connect_close_request({
@@ -197,13 +298,42 @@ pub fn open(
     keys.connect_key_pressed({
         let (window, palette) = (window.downgrade(), Rc::downgrade(&palette));
         let repositories = pane.repositories.as_ref().map(|button| button.downgrade());
+        let pane = Rc::downgrade(&pane);
         move |_, key, _, modifiers| {
+            let shortcut = modifiers & gtk::accelerator_get_default_mod_mask();
+            if let Some(pane) = pane.upgrade() {
+                if let Some(graph) = pane
+                    .graph
+                    .as_ref()
+                    .filter(|graph| graph.scope.get() == Scope::Projects)
+                {
+                    if matches!(key, gtk::gdk::Key::f | gtk::gdk::Key::F)
+                        && shortcut == gtk::gdk::ModifierType::CONTROL_MASK
+                    {
+                        graph.search.grab_focus();
+                        return glib::Propagation::Stop;
+                    }
+                    let in_search = window
+                        .upgrade()
+                        .and_then(|window| gtk::prelude::GtkWindowExt::focus(&window))
+                        .is_some_and(|focus| {
+                            focus == graph.search.clone().upcast::<gtk::Widget>()
+                                || focus.is_ancestor(&graph.search)
+                        });
+                    if in_search
+                        && matches!(key, gtk::gdk::Key::Return | gtk::gdk::Key::KP_Enter)
+                        && shortcut == gtk::gdk::ModifierType::SHIFT_MASK
+                    {
+                        pane.open_first_project(true);
+                        return glib::Propagation::Stop;
+                    }
+                }
+            }
             // A keyboard-activated GTK button clicks only after its pressed
             // animation; answer the Alt+R mnemonic at once so typing that
             // follows reaches the chooser.
             if matches!(key, gtk::gdk::Key::r | gtk::gdk::Key::R)
-                && modifiers & gtk::accelerator_get_default_mod_mask()
-                    == gtk::gdk::ModifierType::ALT_MASK
+                && shortcut == gtk::gdk::ModifierType::ALT_MASK
             {
                 if let Some(button) = repositories
                     .as_ref()
@@ -238,7 +368,7 @@ pub fn open(
     });
     if let (Some(button), Some(switch)) = (pane.repositories.as_ref(), switch) {
         let (weak, window, palette) = (Rc::downgrade(&pane), window.downgrade(), palette.clone());
-        button.connect_clicked(move |_| {
+        let choose = move |_: &gtk::Button| {
             let Some(window) = window.upgrade() else {
                 return;
             };
@@ -248,21 +378,36 @@ pub fn open(
                 &palette,
                 Rc::new(move |root| {
                     if let Some(pane) = weak.upgrade() {
-                        pane.show_repository(root);
+                        pane.pick_repository(root, false);
                     }
                 }),
             );
-        });
+        };
+        if let Some(graph) = &pane.graph {
+            button.connect_clicked(with_pane(&pane, |pane| pane.show_projects()));
+            graph.choose.connect_clicked(choose);
+        } else {
+            button.connect_clicked(choose);
+        }
     }
     pane.back.connect_clicked(with_pane(&pane, |pane| {
         pane.stop();
+        pane.advance_revision();
         if pane.pages.borrow().len() > 1 {
             pane.pages.borrow_mut().pop();
         }
         pane.message.set_text("");
-        pane.render();
+        pane.render(true);
     }));
     pane.refresh.connect_clicked(with_pane(&pane, |pane| {
+        if pane
+            .graph
+            .as_ref()
+            .is_some_and(|graph| graph.scope.get() == Scope::Projects)
+        {
+            pane.show_projects();
+            return;
+        }
         let page = pane.pages.borrow().last().cloned();
         if let Some(page) = page.filter(|page| !page.command.confirm) {
             pane.run(page.command, page.input, Mode::Refresh);
@@ -294,8 +439,50 @@ pub fn open(
             }
         }
     });
-    pane.render();
-    if command.confirm {
+    pane.render(false);
+    if let Some(graph) = &pane.graph {
+        let weak = Rc::downgrade(&pane);
+        graph.search.connect_search_changed(move |_| {
+            if let Some(pane) = weak.upgrade() {
+                pane.render_projects();
+            }
+        });
+        let weak = Rc::downgrade(&pane);
+        graph.search.connect_activate(move |_| {
+            if let Some(pane) = weak.upgrade() {
+                pane.open_first_project(false);
+            }
+        });
+        graph.follow.connect_clicked(with_pane(&pane, |pane| {
+            let graph = pane.graph.as_ref().expect("graph controls");
+            graph.scope.set(Scope::Following);
+            graph.sample.replace(None);
+            pane.worktree.replace(None);
+            pane.clear_view();
+            pane.poll_graph();
+        }));
+        graph.pin.connect_clicked(with_pane(&pane, |pane| {
+            pane.graph
+                .as_ref()
+                .expect("graph controls")
+                .scope
+                .set(Scope::Pinned);
+            pane.render_scope();
+        }));
+        if graph.scope.get() == Scope::Pinned {
+            pane.run(command, input, Mode::Follow);
+        } else {
+            pane.poll_graph();
+        }
+        let weak = Rc::downgrade(&pane);
+        glib::timeout_add_local(Duration::from_millis(300), move || {
+            let Some(pane) = weak.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            pane.poll_graph();
+            glib::ControlFlow::Continue
+        });
+    } else if command.confirm {
         let pane = pane.clone();
         glib::spawn_future_local(async move {
             if pane.confirm(&command.label, None).await {
@@ -321,15 +508,266 @@ fn with_pane(pane: &Rc<Pane>, f: impl Fn(&Rc<Pane>) + 'static) -> impl Fn(&gtk::
 }
 
 impl Pane {
+    fn advance_revision(&self) {
+        self.revision.set(self.revision.get().wrapping_add(1));
+    }
+
     fn stop(&self) {
         if let Some(ticket) = self.ticket.borrow_mut().take() {
             plugin::cancel(&ticket);
         }
     }
 
+    fn render_scope(&self) {
+        let Some(graph) = &self.graph else {
+            return;
+        };
+        let scope = graph.scope.get();
+        graph.context.set_text(match scope {
+            Scope::Following => "Following shell",
+            Scope::Projects => "Choose a repository. Your shell stays where it is.",
+            Scope::Selected => "From Projects",
+            Scope::Pinned => "Pinned repository",
+        });
+        graph.follow.set_visible(scope != Scope::Following);
+        graph.pin.set_visible(
+            matches!(scope, Scope::Following | Scope::Selected) && self.worktree.borrow().is_some(),
+        );
+        graph.scroll.set_visible(scope == Scope::Projects);
+        graph.search.set_visible(scope == Scope::Projects);
+    }
+
+    fn clear_view(self: &Rc<Self>) {
+        self.stop();
+        self.advance_revision();
+        self.pages.borrow_mut().clear();
+        self.message.set_text("");
+        self.render(false);
+    }
+
+    fn show_projects(self: &Rc<Self>) {
+        let Some(graph) = &self.graph else {
+            return;
+        };
+        graph.scope.set(Scope::Projects);
+        self.worktree.replace(None);
+        self.clear_view();
+        graph.results.replace(None);
+        while let Some(child) = graph.projects.first_child() {
+            graph.projects.remove(&child);
+        }
+        self.message.set_text("Finding repositories…");
+        let request = graph.projects_request.get().wrapping_add(1);
+        graph.projects_request.set(request);
+        let data = graph.source.data.clone();
+        let directory = active_directory(&graph.source.deck);
+        let live = graph.source.deck.live_directories();
+        let agents = graph.source.deck.live_agent_directories();
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let result = gio::spawn_blocking(move || {
+                kajo::repositories::projects(&data, directory.as_deref(), &live, &agents)
+            })
+            .await;
+            let Some(pane) = weak.upgrade() else {
+                return;
+            };
+            let Some(graph) = &pane.graph else {
+                return;
+            };
+            if graph.scope.get() != Scope::Projects || graph.projects_request.get() != request {
+                return;
+            }
+            match result {
+                Ok(projects) => {
+                    graph.results.replace(Some(projects));
+                    pane.render_projects();
+                }
+                Err(_) => pane.message.set_text("Could not list repositories."),
+            }
+        });
+    }
+
+    fn render_projects(self: &Rc<Self>) {
+        let Some(graph) = &self.graph else {
+            return;
+        };
+        let results = graph.results.borrow();
+        let Some(projects) = results.as_ref() else {
+            return;
+        };
+        while let Some(child) = graph.projects.first_child() {
+            graph.projects.remove(&child);
+        }
+        self.message.set_text(if projects.attention_partial {
+            "Saved attention could not be read."
+        } else {
+            ""
+        });
+        if projects.repositories.is_empty() {
+            let empty = gtk::Label::builder()
+                .label("No known Git repositories here yet.")
+                .xalign(0.0)
+                .wrap(true)
+                .build();
+            graph.projects.append(&empty);
+            graph.projects.append(&graph.choose);
+            return;
+        }
+        let query = graph.search.text().trim().to_lowercase();
+        let mut found = false;
+        for item in &projects.repositories {
+            let repo = &item.repository;
+            if !matches_project(repo, &query) {
+                continue;
+            }
+            found = true;
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+            row.set_margin_top(5);
+            row.set_margin_bottom(5);
+            let labels = gtk::Box::new(gtk::Orientation::Vertical, 4);
+            labels.set_hexpand(true);
+            let open = gtk::Button::with_label(&plain(&repo.name));
+            open.set_halign(gtk::Align::Start);
+            open.add_css_class("flat");
+            open.set_tooltip_text(Some("Show Git Graph"));
+            let path = repo.root.clone();
+            open.connect_clicked(with_pane(self, move |pane| {
+                pane.pick_repository(path.clone(), false)
+            }));
+            labels.append(&open);
+            let detail = gtk::Label::builder()
+                .label(plain(&format!(
+                    "{} · {}",
+                    repo.branch.as_deref().unwrap_or("No branch"),
+                    repo.root
+                )))
+                .xalign(0.0)
+                .ellipsize(gtk::pango::EllipsizeMode::Middle)
+                .tooltip_text(plain(&repo.root))
+                .build();
+            detail.add_css_class("dim-label");
+            labels.append(&detail);
+            let marks = match (item.attention, item.live_agent) {
+                (true, true) => "Needs attention · Live agent",
+                (true, false) => "Needs attention",
+                (false, true) => "Live agent",
+                (false, false) => "",
+            };
+            if !marks.is_empty() {
+                labels.append(&gtk::Label::builder().label(marks).xalign(0.0).build());
+            }
+            row.append(&labels);
+            let review = gtk::Button::with_label("Review");
+            review.set_valign(gtk::Align::Center);
+            review.update_property(&[gtk::accessible::Property::Label(&format!(
+                "Review {}",
+                plain(&repo.name)
+            ))]);
+            let path = repo.root.clone();
+            review.connect_clicked(with_pane(self, move |pane| {
+                pane.pick_repository(path.clone(), true)
+            }));
+            row.append(&review);
+            graph.projects.append(&row);
+            graph
+                .projects
+                .append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        }
+        if !found {
+            graph.projects.append(
+                &gtk::Label::builder()
+                    .label("No matching repositories.")
+                    .xalign(0.0)
+                    .build(),
+            );
+        }
+    }
+
+    fn open_first_project(self: &Rc<Self>, review: bool) {
+        let Some(graph) = self
+            .graph
+            .as_ref()
+            .filter(|graph| graph.scope.get() == Scope::Projects)
+        else {
+            return;
+        };
+        let query = graph.search.text().trim().to_lowercase();
+        let root = graph.results.borrow().as_ref().and_then(|projects| {
+            projects
+                .repositories
+                .iter()
+                .find(|item| matches_project(&item.repository, &query))
+                .map(|item| item.repository.root.clone())
+        });
+        if let Some(root) = root {
+            self.pick_repository(root, review);
+        }
+    }
+
+    fn poll_graph(self: &Rc<Self>) {
+        let Some(graph) = &self.graph else {
+            return;
+        };
+        if graph.scope.get() == Scope::Pinned || graph.checking.get() {
+            return;
+        }
+        let directory = active_directory(&graph.source.deck);
+        if graph
+            .sample
+            .borrow()
+            .as_ref()
+            .is_some_and(|sample| sample.directory == directory)
+        {
+            return;
+        }
+        graph.checking.set(true);
+        let cwd = directory.clone();
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let root = gio::spawn_blocking(move || cwd.as_deref().and_then(resolve_directory))
+                .await
+                .ok()
+                .flatten();
+            let Some(pane) = weak.upgrade() else {
+                return;
+            };
+            let Some(graph) = &pane.graph else {
+                return;
+            };
+            graph.checking.set(false);
+            if graph.scope.get() == Scope::Pinned
+                || active_directory(&graph.source.deck) != directory
+            {
+                return;
+            }
+            let previous = graph.sample.replace(Some(GraphSample {
+                directory,
+                root: root.clone(),
+            }));
+            let changed = previous.as_ref().is_none_or(|sample| sample.root != root);
+            if let Some(root) = root {
+                if changed {
+                    if graph.scope.get() == Scope::Following
+                        && pane.worktree.borrow().as_ref() == Some(&root)
+                    {
+                        return;
+                    }
+                    graph.scope.set(Scope::Following);
+                    pane.worktree.replace(Some(root));
+                    pane.clear_view();
+                    pane.run(pane.root.0.clone(), pane.root.1.clone(), Mode::Follow);
+                }
+            } else if changed || graph.scope.get() == Scope::Projects {
+                pane.show_projects();
+            }
+        });
+    }
+
     fn run(self: &Rc<Self>, command: PluginCommand, input: Value, mode: Mode) {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         self.stop();
+        self.advance_revision();
         let ticket = format!("gtk-plugin-{}", NEXT.fetch_add(1, Ordering::Relaxed));
         self.ticket.replace(Some(ticket.clone()));
         self.message.set_text("Working…");
@@ -372,7 +810,7 @@ impl Pane {
                     {
                         let mut pages = pane.pages.borrow_mut();
                         match mode {
-                            Mode::Root | Mode::Updated => pages.clear(),
+                            Mode::Root | Mode::Follow | Mode::Updated => pages.clear(),
                             Mode::Refresh => {
                                 pages.pop();
                             }
@@ -385,7 +823,7 @@ impl Pane {
                         pages.push(page);
                     }
                     pane.message.set_text("");
-                    pane.render();
+                    pane.render(!matches!(mode, Mode::Follow));
                 }
                 Ok(Err(error)) => pane.message.set_text(&plain(&error.to_string())),
                 Err(_) => pane.message.set_text("Plugin worker failed."),
@@ -401,17 +839,37 @@ impl Pane {
     }
 
     /// Replace the view with the same command in another repository.
-    fn show_repository(self: &Rc<Self>, root: String) {
+    fn pick_repository(self: &Rc<Self>, root: String, review: bool) {
+        let mut command = self.root.0.clone();
+        if let Some(graph) = &self.graph {
+            if review {
+                let Some(review) = self
+                    .provider
+                    .commands
+                    .iter()
+                    .find(|item| item.id == graph.source.review && !item.confirm)
+                else {
+                    return;
+                };
+                command = review.clone();
+            }
+            graph.scope.set(Scope::Selected);
+            self.clear_view();
+        }
         self.worktree.replace(Some(root));
-        let (command, input) = self.root.clone();
-        self.run(command, input, Mode::Root);
+        self.render_scope();
+        self.run(command, self.root.1.clone(), Mode::Root);
     }
 
-    fn render(self: &Rc<Self>) {
+    fn render(self: &Rc<Self>, focus: bool) {
+        self.render_scope();
         let pages = self.pages.borrow();
         self.back.set_visible(pages.len() > 1);
         if let Some(button) = &self.repositories {
-            button.set_visible(pages.len() <= 1);
+            button.set_visible(self.graph.as_ref().map_or_else(
+                || pages.len() <= 1,
+                |graph| graph.scope.get() != Scope::Projects,
+            ));
         }
         self.refresh
             .set_sensitive(pages.last().is_some_and(|page| !page.command.confirm));
@@ -420,6 +878,22 @@ impl Pane {
             self.rows.remove(&row);
         }
         let Some(page) = pages.last() else {
+            if let Some(graph) = &self.graph {
+                let title = if graph.scope.get() == Scope::Projects {
+                    "Projects"
+                } else {
+                    &self.root.0.label
+                };
+                self.heading.set_text(title);
+                if let Some(window) = self.window.upgrade() {
+                    window.set_title(Some(&format!("Kajo Workbench — {title}")));
+                }
+                self.refresh
+                    .set_sensitive(graph.scope.get() == Scope::Projects);
+            }
+            while let Some(child) = self.buttons.first_child() {
+                self.buttons.remove(&child);
+            }
             self.changing_rows.set(false);
             self.list_scroll.set_visible(false);
             self.partial.set_visible(false);
@@ -604,6 +1078,14 @@ impl Pane {
             .map_or(0, |row| usize::try_from(row.index()).unwrap_or(0));
         self.rows.select_row(first.as_ref());
         self.actions(first.as_ref().map(|_| start));
+        if !focus {
+            // Set the transient's own focus widget for when it next receives
+            // the keyboard; never present it or request top-level focus here.
+            if let Some(window) = self.window.upgrade() {
+                gtk::prelude::GtkWindowExt::set_focus(&window, first.as_ref());
+            }
+            return;
+        }
         if let Some(first) = first {
             first.grab_focus();
         } else if self.text_scroll.is_visible() {
@@ -636,8 +1118,17 @@ impl Pane {
             return;
         };
         let pane = self.clone();
+        let revision = self.revision.get();
         glib::spawn_future_local(async move {
             if command.confirm && !pane.confirm(&action.label, Some(&row)).await {
+                return;
+            }
+            if pane.revision.get() != revision
+                || !pane
+                    .window
+                    .upgrade()
+                    .is_some_and(|window| window.is_visible())
+            {
                 return;
             }
             let mode = if command.confirm {
@@ -659,6 +1150,7 @@ impl Pane {
         );
         let dialog = gtk::MessageDialog::builder()
             .transient_for(&window)
+            .destroy_with_parent(true)
             .modal(true)
             .text(&text)
             .secondary_text(
@@ -674,6 +1166,26 @@ impl Pane {
         dialog.close();
         response == gtk::ResponseType::Accept
     }
+}
+
+fn active_directory(deck: &Deck) -> Option<PathBuf> {
+    deck.active()
+        .and_then(|terminal| deck.child_directory(&terminal))
+}
+
+fn matches_project(repo: &kajo::repositories::Repository, query: &str) -> bool {
+    query.is_empty()
+        || [
+            repo.name.as_str(),
+            &repo.root,
+            repo.branch.as_deref().unwrap_or(""),
+        ]
+        .iter()
+        .any(|value| value.to_lowercase().contains(query))
+}
+
+fn resolve_directory(directory: &Path) -> Option<String> {
+    kajo::resolve_worktree(directory).ok()
 }
 
 /// Every column a graph cell's lines use.

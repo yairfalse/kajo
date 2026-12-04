@@ -196,6 +196,145 @@ fn main() {
 }
 
 #[test]
+fn git_graph_follows_cd_and_projects_opens_a_review_without_moving_the_shell() {
+    let _display = DISPLAY.lock().unwrap_or_else(|error| error.into_inner());
+    let root = PathBuf::from("/tmp").join(format!("kajo-projects-test-{}", std::process::id()));
+    DirBuilder::new().mode(0o700).create(&root).unwrap();
+    let fixture = Fixture(root);
+    let home = &fixture.0;
+    let data = fixture.0.join("data");
+    DirBuilder::new().mode(0o700).create(&data).unwrap();
+    fs::write(
+        home.join(".zshrc"),
+        format!(
+            r#"{READY_ZSHRC}
+precmd() {{ print -r -- "$PWD" > "$KAJO_TERMINAL_TEST_STATE/cwd"; }}
+preexec() {{ print -r -- "$1" > "$KAJO_TERMINAL_TEST_STATE/command"; }}
+"#
+        ),
+    )
+    .unwrap();
+    fs::create_dir(home.join(".toimija")).unwrap();
+    fs::write(home.join(".toimija/workspace.yaml"), "").unwrap();
+    let repo = home.join("primary");
+    let other = home.join("linked");
+    let git = |directory: &Path, args: &[&str]| {
+        let output = Command::new("/usr/bin/git")
+            .arg("-C")
+            .arg(directory)
+            .args([
+                "-c",
+                "user.name=Kajo",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    fs::create_dir(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    git(&repo, &["commit", "--allow-empty", "-qm", "Start graph"]);
+    git(
+        &repo,
+        &["worktree", "add", "-qb", "other", other.to_str().unwrap()],
+    );
+    git(&other, &["commit", "--allow-empty", "-qm", "Other HEAD"]);
+    fs::write(
+        other.join("linked-only.txt"),
+        "A review in the other worktree.",
+    )
+    .unwrap();
+    let (_app, window) = start(home, home, &data);
+    assert_eq!(observed(home, "ready"), home.to_str().unwrap());
+    let cwd = |directory: &Path| {
+        wait_for(
+            &format!(
+                "shell cwd {} (last command: {:?})",
+                directory.display(),
+                fs::read_to_string(home.join("command"))
+            ),
+            || {
+                fs::read_to_string(home.join("cwd"))
+                    .ok()
+                    .filter(|cwd| Path::new(cwd.trim()) == directory)
+            },
+        );
+    };
+    send("cd linked");
+    cwd(&other);
+    let repo_head = git(&repo, &["rev-parse", "HEAD"]);
+    let commit = |head: &str| format!("^Kajo Workbench — Commit {}$", head.trim());
+    keys(&["windowfocus", "--sync", &window]);
+    keys(&["key", "ctrl+shift+k"]);
+    send("Git Graph");
+    let graph = wait_for("history of the linked checkout", || {
+        visible_window("^Kajo Workbench — Git: History$")
+    });
+    keys(&["windowfocus", "--sync", &window]);
+    send("cd ../primary");
+    cwd(&repo);
+    // Typing after the context sample must still reach the terminal.
+    thread::sleep(Duration::from_millis(850));
+    send("pwd");
+    wait_for("typing reached the shell after following", || {
+        fs::read_to_string(home.join("command"))
+            .ok()
+            .filter(|command| command.trim() == "pwd")
+    });
+    keys(&["windowfocus", "--sync", &graph]);
+    keys(&["key", "Return"]);
+    let switched = wait_for("the graph followed the shell to the other HEAD", || {
+        visible_window(&commit(&repo_head))
+    });
+    assert_eq!(switched, graph);
+    keys(&["windowfocus", "--sync", &window]);
+    send("cd ..");
+    cwd(home);
+    assert_eq!(
+        wait_for("Projects replaces the open graph outside Git", || {
+            visible_window("^Kajo Workbench — Projects$")
+        }),
+        graph
+    );
+    keys(&["windowfocus", "--sync", &graph]);
+    keys(&["key", "ctrl+f"]);
+    keys(&["type", "--", "linked"]);
+    thread::sleep(Duration::from_millis(550));
+    keys(&["key", "shift+Return"]);
+    assert_eq!(
+        wait_for("Projects opens the other checkout's review", || {
+            visible_window("^Kajo Workbench — Git: Review Worktree$")
+        }),
+        graph
+    );
+    keys(&["key", "Return"]);
+    assert_eq!(
+        wait_for(
+            "Review opens the file found only in the linked checkout",
+            || { visible_window("^Kajo Workbench — File Preview$") }
+        ),
+        graph
+    );
+    keys(&["key", "Escape"]);
+    wait_for("Escape closes the Projects review", || {
+        visible_window("^Kajo Workbench").is_none().then_some(())
+    });
+    send("pwd");
+    cwd(home);
+    wait_for("typing reached the shell after closing Projects", || {
+        fs::read_to_string(home.join("command"))
+            .ok()
+            .filter(|command| command.trim() == "pwd")
+    });
+    println!("PASS Git Graph followed cd without taking the keyboard; Projects opened another review without moving the shell");
+}
+
+#[test]
 fn real_keyboard_pty_vim_resize_and_worktree_switch() {
     let _display = DISPLAY.lock().unwrap_or_else(|error| error.into_inner());
     let root = PathBuf::from("/tmp").join(format!("kajo-terminal-test-{}", std::process::id()));
@@ -531,32 +670,6 @@ fn real_keyboard_pty_vim_resize_and_worktree_switch() {
         visible_window("^Kajo Workbench").is_none().then_some(())
     });
     println!("PASS native history followed the shell into a linked checkout and opened its HEAD");
-
-    // The repository chooser lists this shell's linked checkout and the
-    // recently opened worktree: Repositories (Alt+R) switches the open graph
-    // in place to the one picked by name.
-    let repo_head = git(&repo, &["rev-parse", "HEAD"]);
-    let commit = |head: &str| format!("^Kajo Workbench — Commit {}$", head.trim());
-    keys(&["windowfocus", "--sync", &window]);
-    keys(&["mousemove", "--window", &window, "192", "23", "click", "1"]);
-    let graph = wait_for("history of the linked checkout", || {
-        visible_window("^Kajo Workbench — Git: History$")
-    });
-    keys(&["windowfocus", "--sync", &graph]);
-    keys(&["key", "alt+r"]);
-    send("my worktree");
-    // The title does not change with the repository; give the new rows time to land.
-    thread::sleep(Duration::from_millis(1500));
-    keys(&["key", "Return"]);
-    let switched = wait_for("the graph switched repository in place", || {
-        visible_window(&commit(&repo_head))
-    });
-    assert_eq!(switched, graph, "the switch opened another window");
-    keys(&["key", "Escape"]);
-    wait_for("Escape closes the switched graph", || {
-        visible_window("^Kajo Workbench").is_none().then_some(())
-    });
-    println!("PASS Git Graph listed known repositories and switched in place to the one chosen");
 
     keys(&["windowfocus", "--sync", &window]);
     send(r#"cd - >/dev/null"#);
