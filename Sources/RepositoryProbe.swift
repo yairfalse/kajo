@@ -227,11 +227,66 @@ extension KajoApp {
         try await waitFor("focus back in the current shell") {
             !model.pluginVisible && window.firstResponder === work.terminal && deck.active === work
         }
-        // Restore the scene for the independent palette and theme checks below.
+
+        let stationary = parent.appendingPathComponent("stationary")
+        try FileManager.default.createDirectory(at: stationary, withIntermediateDirectories: false)
+        work.terminal.send(txt: "cd '\(stationary.path)'\r")
+        try await waitFor("the stationary shell outside Git") { work.childDirectory == stationary.path }
+        model.probeOpenGitGraph()
+        try await waitFor("Projects in the stationary shell") { model.graph?.mode == .projects && model.graphProjects != nil }
+        guard let activity = model.graph?.activityCaptured else {
+            throw KajoError("Projects did not date its activity snapshot.")
+        }
+        model.refreshPlugin()
+        try await waitFor("Refresh retakes the dated snapshot while still outside Git") {
+            model.graph?.mode == .projects && model.graphProjects != nil && model.graph?.activityCaptured != activity
+        }
+        _ = try repository("stationary", [["init", "-q", "-b", "main"], commit("Initialize in place")])
+        try await waitFor("Git Graph recovers without a directory change") {
+            model.graph?.mode == .following && model.pluginPages.last?.worktree == stationary.path
+        }
+        guard window.firstResponder === work.terminal, work.childDirectory == stationary.path else {
+            throw KajoError("Recovering Git Graph moved or took focus from the stationary shell.")
+        }
+        model.closePlugin()
+
+        // Hold the real registered plugin request open until we switch
+        // between two terminals in the same checkout.
+        origin.terminal.send(txt: "cd '\(alpha)'\r")
         work.terminal.send(txt: "cd '\(alpha)'\r")
+        try await waitFor("both terminals in the same checkout") {
+            origin.childDirectory == alpha && work.childDirectory == alpha
+        }
+        let switches = fixture.appendingPathComponent("store/disabled-plugins.json")
+        guard mkfifo(switches.path, 0o600) == 0 else { throw KajoError("Could not hold the Graph request.") }
+        defer { try? FileManager.default.removeItem(at: switches) }
         deck.activate(origin)
         deck.focus()
-        print("PASS Kajo.app: Projects opens a cross-repo review; Graph follows cd and tab focus, respects pins and never moves the shell.")
+        model.probeOpenGitGraph()
+        var writer: Int32 = -1
+        try await waitFor("the Git Graph request reading the switch file") {
+            writer = open(switches.path, O_WRONLY | O_NONBLOCK)
+            return writer >= 0
+        }
+        let pipe = FileHandle(fileDescriptor: writer, closeOnDealloc: true)
+        deck.activate(work)
+        deck.focus()
+        try pipe.write(contentsOf: Data(#"{"version":1}"#.utf8))
+        try pipe.close()
+        try await waitFor("the delayed graph reply") { model.pluginPages.last?.worktree == alpha }
+        // Let the view process the completion's focus decision.
+        try await Task.sleep(for: .milliseconds(150))
+        guard window.firstResponder === work.terminal else {
+            throw KajoError("A late graph reply took the keyboard from the same-checkout tab.")
+        }
+        model.closePlugin()
+        try FileManager.default.removeItem(at: switches)
+
+        // Restore the scene for the independent palette and theme checks below.
+        origin.terminal.send(txt: "cd '\(parent.path)'\r")
+        deck.activate(origin)
+        deck.focus()
+        print("PASS Kajo.app: Projects opens cross-repo review; Graph follows cd, tab focus and git init without reclaiming the keyboard.")
 
         // The palette is an overlay: it takes focus at once and gives it back on close.
         let paletteStart = ContinuousClock.now

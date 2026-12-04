@@ -358,6 +358,30 @@ preexec() {{ print -r -- "$1" > "$KAJO_TERMINAL_TEST_STATE/command"; }}
         }),
         review
     );
+
+    keys(&["key", "Escape"]);
+    wait_for("ordinary review closed", || {
+        visible_window("^Kajo Workbench").is_none().then_some(())
+    });
+    let stationary = home.join("stationary");
+    fs::create_dir(&stationary).unwrap();
+    keys(&["windowfocus", "--sync", &window]);
+    send("cd stationary");
+    cwd(&stationary);
+    keys(&["key", "ctrl+shift+k"]);
+    send("Git Graph");
+    let projects = wait_for("Projects before creating a checkout", || {
+        visible_window("^Kajo Workbench — Projects$")
+    });
+    git(&stationary, &["init", "-q", "-b", "main"]);
+    assert_eq!(
+        wait_for("Git Graph recovers without a directory change", || {
+            visible_window("^Kajo Workbench — Git: History$")
+        }),
+        projects
+    );
+    cwd(&stationary);
+    println!("PASS Projects noticed git init without a shell directory change");
 }
 
 #[test]

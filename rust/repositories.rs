@@ -4,17 +4,20 @@
 //! chooser uses known checkouts; Projects can also look one level down in
 //! a declared workspace and show local activity and attention.
 
-use crate::{core::git_command, navigation, process, Workspace};
+use crate::{
+    core::{git_command, resolve_worktree_by},
+    navigation, process, Workspace,
+};
 use serde::Serialize;
 use std::{
     collections::HashSet,
     fs,
     path::{Path, PathBuf},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
-/// Resolving is one short Git call per folder; keep the chooser bounded.
+/// Keep chooser discovery bounded.
 const CANDIDATE_LIMIT: usize = 64;
 const RESULT_LIMIT: usize = 40;
 const WORKSPACE_ENTRIES: usize = 512;
@@ -125,7 +128,7 @@ pub fn projects(
         .flatten()
         .map(|(root, _)| root)
         .collect();
-    let (found, limited) = gather_from(data, live, children, CANDIDATE_LIMIT);
+    let (found, sources_partial) = gather_from(data, live, children, CANDIDATE_LIMIT);
     let mut repositories: Vec<_> = found
         .into_iter()
         .map(|repository| ProjectRepository {
@@ -139,7 +142,7 @@ pub fn projects(
     Projects {
         repositories,
         attention_partial,
-        inventory_partial: inventory_partial || limited,
+        inventory_partial: inventory_partial || sources_partial,
     }
 }
 
@@ -162,21 +165,31 @@ fn gather_from(
         .iter()
         .map(|directory| (PathBuf::from(directory), Source::Live, None))
         .collect();
-    // An unreadable store narrows the list instead of hiding it.
-    for entry in navigation::load(data).unwrap_or_default() {
-        let source = if entry.name.is_some() {
-            Source::Saved
-        } else {
-            Source::Recent
-        };
-        candidates.push((entry.root.into(), source, entry.name));
-    }
-    if let Ok(workshop) = Workspace::load(&data.join("workspace.json")) {
-        for project in workshop.projects {
-            for root in project.repositories {
-                candidates.push((root.into(), Source::Registered, None));
+    // Missing stores return an empty result. Failed reads leave the other
+    // sources usable, but cannot establish a complete inventory.
+    let mut partial = false;
+    match navigation::load(data) {
+        Ok(entries) => {
+            for entry in entries {
+                let source = if entry.name.is_some() {
+                    Source::Saved
+                } else {
+                    Source::Recent
+                };
+                candidates.push((entry.root.into(), source, entry.name));
             }
         }
+        Err(_) => partial = true,
+    }
+    match Workspace::load(&data.join("workspace.json")) {
+        Ok(workshop) => {
+            for project in workshop.projects {
+                for root in project.repositories {
+                    candidates.push((root.into(), Source::Registered, None));
+                }
+            }
+        }
+        Err(_) => partial = true,
     }
     candidates.extend(
         projects
@@ -186,7 +199,7 @@ fn gather_from(
     let mut seen = HashSet::new();
     candidates
         .retain(|(path, ..)| path.is_absolute() && path.is_dir() && seen.insert(path.clone()));
-    let limited = candidates.len() > CANDIDATE_LIMIT;
+    partial |= candidates.len() > CANDIDATE_LIMIT;
     candidates.truncate(CANDIDATE_LIMIT);
 
     let resolved = resolve_all(candidates.iter().map(|(path, ..)| path.as_path()));
@@ -215,7 +228,7 @@ fn gather_from(
             break;
         }
     }
-    (repositories, limited)
+    (repositories, partial)
 }
 
 /// Resolve folders concurrently; each result keeps its input position.
@@ -235,32 +248,30 @@ fn resolve_all<'a>(paths: impl Iterator<Item = &'a Path>) -> Vec<Option<(String,
     results
 }
 
-/// One Git call: the top-level directory and, when on a branch, its name.
 fn resolve(directory: &Path) -> Option<(String, Option<String>)> {
-    let mut command = git_command(directory).ok()?;
-    command.args([
-        "rev-parse",
-        "--show-toplevel",
-        "--symbolic-full-name",
-        "HEAD",
-    ]);
-    let output = process::run(&mut command, &[], 8192, Duration::from_secs(2), None, false).ok()?;
-    let text = String::from_utf8(output.stdout).ok()?;
-    let mut lines = text.lines();
-    let root = lines.next().filter(|root| Path::new(root).is_absolute())?;
-    if output.truncated {
-        return None;
-    }
-    if !output.status.success() {
-        // An unborn branch fails on HEAD but still names the worktree.
-        let root = crate::resolve_worktree(directory).ok()?;
-        return Some((root, None));
-    }
-    let branch = lines
-        .next()
-        .and_then(|reference| reference.strip_prefix("refs/heads/"))
-        .map(str::to_owned);
-    Some((root.to_owned(), branch))
+    // Git prints the root literally, including embedded newlines. Keep it
+    // separate from the optional branch, which must not determine identity.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let root = resolve_worktree_by(directory, deadline).ok()?;
+    let branch = (|| {
+        let mut command = git_command(Path::new(&root)).ok()?;
+        command.args(["rev-parse", "--symbolic-full-name", "HEAD"]);
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return None;
+        }
+        let output = process::run(&mut command, &[], 8192, remaining, None, false).ok()?;
+        if output.truncated || !output.status.success() {
+            return None;
+        }
+        let text = String::from_utf8(output.stdout).ok()?;
+        Some(
+            text.strip_suffix('\n')?
+                .strip_prefix("refs/heads/")?
+                .to_owned(),
+        )
+    })();
+    Some((root, branch))
 }
 
 #[cfg(test)]
@@ -358,6 +369,51 @@ mod tests {
         let partial = projects(&data, Some(&cwd), &live, &agents);
         assert!(partial.attention_partial);
         assert_eq!(partial.repositories[0].repository.root, agent);
+    }
+
+    #[test]
+    fn projects_keeps_a_checkout_distinct_from_its_newline_prefix() {
+        let fixture = Fixture::new();
+        let data = fixture.data();
+        let prefix = fixture.repository("other", true);
+        let checkout = fixture.repository("other\ncheckout", true);
+        fs::create_dir(fixture.0.join(".toimija")).unwrap();
+        fs::write(fixture.0.join(".toimija/workspace.yaml"), "").unwrap();
+
+        let report = projects(&data, Some(&fixture.0), &[], &[]);
+        let targets: Vec<_> = report
+            .repositories
+            .iter()
+            .map(|row| {
+                (
+                    row.repository.root.as_str(),
+                    row.repository.branch.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            targets,
+            [
+                (prefix.as_str(), Some("main")),
+                (checkout.as_str(), Some("main"))
+            ]
+        );
+    }
+
+    #[test]
+    fn projects_marks_a_failed_store_partial_without_losing_live_repositories() {
+        let fixture = Fixture::new();
+        let data = fixture.data();
+        let live = [fixture.repository("live", true)];
+        for file in ["navigation.json", "workspace.json"] {
+            let path = data.join(file);
+            fs::write(&path, "invalid").unwrap();
+            let report = projects(&data, None, &live, &[]);
+            assert!(report.inventory_partial, "{file} was unreadable");
+            assert_eq!(report.repositories[0].repository.root, live[0]);
+            fs::remove_file(path).unwrap();
+        }
+        assert!(!projects(&data, None, &live, &[]).inventory_partial);
     }
 
     #[test]

@@ -50,6 +50,7 @@ final class Workshop: ObservableObject {
     @Published var graph: GraphPane?
     @Published var graphProjects: Repositories.Projects?
     var graphProjectRequest: UUID?
+    var recheckGraph = false
     var pluginWantsFocus = true
     @Published var pluginSetup: PluginSetupMode?
     /// Commands, titles and keys from the core; see Commands.swift.

@@ -8,8 +8,10 @@ use std::{
     path::{Path, PathBuf},
     rc::{Rc, Weak},
     sync::atomic::{AtomicU64, Ordering},
-    time::Duration,
+    time::{Duration, Instant},
 };
+
+const CHECKOUT_RETRY: Duration = Duration::from_secs(2);
 
 /// Offer another repository for this view: `(window, palette, open)`.
 pub type Switch = Rc<dyn Fn(&gtk::Window, &Rc<Palette>, Rc<dyn Fn(String)>)>;
@@ -33,6 +35,7 @@ struct Graph {
     scope: Cell<Scope>,
     sample: RefCell<Option<GraphSample>>,
     checking: Cell<bool>,
+    recheck: Cell<bool>,
     projects_request: Cell<u64>,
     context: gtk::Label,
     follow: gtk::Button,
@@ -41,12 +44,14 @@ struct Graph {
     scroll: gtk::ScrolledWindow,
     choose: gtk::Button,
     search: gtk::SearchEntry,
+    activity: gtk::Label,
     results: RefCell<Option<kajo::repositories::Projects>>,
 }
 
 struct GraphSample {
     directory: Option<PathBuf>,
     root: Option<String>,
+    retry_at: Instant,
 }
 
 #[derive(Clone)]
@@ -177,6 +182,8 @@ pub fn open(
             .tooltip_text("Find a repository (Ctrl+F). Shift+Enter reviews the first match.")
             .build();
         search.set_key_capture_widget(Some(&window));
+        let activity = gtk::Label::builder().xalign(0.0).wrap(true).build();
+        activity.add_css_class("dim-label");
         Graph {
             source,
             scope: Cell::new(if worktree.is_some() {
@@ -186,6 +193,7 @@ pub fn open(
             }),
             sample: RefCell::new(None),
             checking: Cell::new(false),
+            recheck: Cell::new(false),
             projects_request: Cell::new(0),
             context,
             follow,
@@ -194,6 +202,7 @@ pub fn open(
             scroll,
             choose,
             search,
+            activity,
             results: RefCell::new(None),
         }
     });
@@ -227,6 +236,7 @@ pub fn open(
     root.append(&summary);
     root.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
     if let Some(graph) = &graph {
+        root.append(&graph.activity);
         root.append(&graph.search);
         root.append(&graph.scroll);
         graph.choose.set_halign(gtk::Align::Start);
@@ -405,12 +415,13 @@ pub fn open(
         pane.render(true);
     }));
     pane.refresh.connect_clicked(with_pane(&pane, |pane| {
-        if pane
+        if let Some(graph) = pane
             .graph
             .as_ref()
-            .is_some_and(|graph| graph.scope.get() == Scope::Projects)
+            .filter(|graph| graph.scope.get() == Scope::Projects)
         {
-            pane.show_projects();
+            graph.recheck.set(true);
+            pane.poll_graph();
             return;
         }
         let page = pane.pages.borrow().last().cloned();
@@ -544,6 +555,9 @@ impl Pane {
         graph.scroll.set_visible(scope == Scope::Projects);
         graph.search.set_visible(scope == Scope::Projects);
         graph.choose.set_visible(scope == Scope::Projects);
+        graph
+            .activity
+            .set_visible(scope == Scope::Projects && graph.results.borrow().is_some());
     }
 
     fn clear_view(self: &Rc<Self>) {
@@ -562,6 +576,7 @@ impl Pane {
         self.worktree.replace(None);
         self.clear_view();
         graph.results.replace(None);
+        graph.activity.set_visible(false);
         while let Some(child) = graph.projects.first_child() {
             graph.projects.remove(&child);
         }
@@ -572,6 +587,9 @@ impl Pane {
         let directory = active_directory(&graph.source.deck);
         let live = graph.source.deck.live_directories();
         let agents = graph.source.deck.live_agent_directories();
+        let sampled = glib::DateTime::now_local()
+            .and_then(|now| now.format("%x %X"))
+            .ok();
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
             let result = gio::spawn_blocking(move || {
@@ -590,6 +608,11 @@ impl Pane {
             match result {
                 Ok(projects) => {
                     graph.results.replace(Some(projects));
+                    graph.activity.set_text(&sampled.map_or_else(
+                        || "Activity snapshot · Refresh to update".into(),
+                        |time| format!("Activity as of {time} · Refresh to update"),
+                    ));
+                    graph.activity.set_visible(true);
                     pane.render_projects();
                 }
                 Err(_) => pane.message.set_text("Could not list repositories."),
@@ -753,11 +776,14 @@ impl Pane {
             return;
         }
         let directory = active_directory(&graph.source.deck);
-        if graph
-            .sample
-            .borrow()
-            .as_ref()
-            .is_some_and(|sample| sample.directory == directory)
+        let requested = graph.recheck.replace(false);
+        if !requested
+            && graph.sample.borrow().as_ref().is_some_and(|sample| {
+                sample.directory == directory
+                    && (sample.root.is_some()
+                        || directory.is_none()
+                        || Instant::now() < sample.retry_at)
+            })
         {
             return;
         }
@@ -782,12 +808,16 @@ impl Pane {
                 return;
             }
             let previous = graph.sample.replace(Some(GraphSample {
-                directory,
+                directory: directory.clone(),
                 root: root.clone(),
+                retry_at: Instant::now() + CHECKOUT_RETRY,
             }));
             let changed = previous.as_ref().is_none_or(|sample| sample.root != root);
-            if let Some(root) = root {
-                if changed {
+            let directory_changed = previous
+                .as_ref()
+                .is_none_or(|sample| sample.directory != directory);
+            match root {
+                Some(root) if changed => {
                     if graph.scope.get() == Scope::Following
                         && pane.worktree.borrow().as_ref() == Some(&root)
                     {
@@ -798,8 +828,11 @@ impl Pane {
                     pane.clear_view();
                     pane.run(pane.root.0.clone(), pane.root.1.clone(), Mode::Follow);
                 }
-            } else if changed || graph.scope.get() == Scope::Projects {
-                pane.show_projects();
+                None if changed => pane.show_projects(),
+                _ if graph.scope.get() == Scope::Projects && (directory_changed || requested) => {
+                    pane.show_projects();
+                }
+                _ => {}
             }
         });
     }

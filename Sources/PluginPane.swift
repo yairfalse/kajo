@@ -18,6 +18,7 @@ struct GraphPane {
     var watch = UUID()
     var focusOnOpen = true
     var directoryKnown = false
+    var activityCaptured: Date?
 }
 
 struct PluginPane: View {
@@ -150,6 +151,10 @@ struct PluginPane: View {
     private var projects: some View {
         Group {
             if let projects = model.graphProjects {
+                if let time = model.graph?.activityCaptured {
+                    Text("Activity as of \(time.formatted(date: .abbreviated, time: .standard)) · Refresh to update")
+                        .font(.caption).foregroundStyle(.secondary).padding(.horizontal, 12).padding(.top, 8)
+                }
                 if projects.inventory_partial {
                     Text("Some repositories aren’t listed.").font(.caption).padding(12)
                 }
@@ -586,6 +591,7 @@ extension Workshop {
         graph = nil
         graphProjects = nil
         graphProjectRequest = nil
+        recheckGraph = false
     }
 
     func backPlugin() {
@@ -595,7 +601,7 @@ extension Workshop {
     }
 
     func refreshPlugin() {
-        if graph?.mode == .projects { showGraphProjects(); return }
+        if graph?.mode == .projects { recheckGraph = true; return }
         guard let page = pluginPages.last, !page.command.confirm else { return }
         invokePlugin(page.provider, command: page.command, path: page.worktree, input: page.input, mode: .refresh)
     }
@@ -635,6 +641,9 @@ extension Workshop {
         pluginTicket = ticket
         pluginError = nil
         let original = pluginPages.first
+        let focusPane = graph == nil || !focus ? nil : terminals.active
+        let focusWindow = focusPane?.terminal.window
+        let firstResponder = focusWindow?.firstResponder
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let result = Result {
                 let root = try path.map { try Workspace.resolveWorktree(URL(fileURLWithPath: $0)) }
@@ -649,6 +658,11 @@ extension Workshop {
                 switch result {
                 case let .failure(error): self.pluginError = error.localizedDescription
                 case let .success(page):
+                    // The view may still be useful after a same-checkout tab
+                    // switch, but its original focus request is not.
+                    self.pluginWantsFocus = focus && (self.graph == nil ||
+                        (focusWindow != nil && self.terminals.active === focusPane &&
+                            focusWindow?.firstResponder === firstResponder))
                     switch mode {
                     case .replace, .updated: self.pluginPages = [page]
                     case .push:
@@ -658,7 +672,6 @@ extension Workshop {
                         if !self.pluginPages.isEmpty { self.pluginPages.removeLast() }
                         self.pluginPages.append(page)
                     }
-                    self.pluginWantsFocus = focus
                     self.pluginRevision += 1
                 }
             }
@@ -673,6 +686,7 @@ extension Workshop {
         graph.path = nil
         graph.focusOnOpen = false
         graph.directoryKnown = directory != nil
+        graph.activityCaptured = Date()
         self.graph = graph
         pluginPages = []
         graphProjects = nil
@@ -756,10 +770,15 @@ extension Workshop {
         var directory: String?
         var previousRoot: String?
         var sampled = false
+        var retryAt = ContinuousClock.now
         while !Task.isCancelled, graph?.watch == watch {
             let active = terminals.active
             let cwd = active?.childDirectory
-            if graph?.mode != .pinned && (!sampled || active?.id != pane || cwd != directory) {
+            let directoryChanged = active?.id != pane || cwd != directory
+            let requested = recheckGraph
+            let retry = previousRoot == nil && cwd != nil && ContinuousClock.now >= retryAt
+            if graph?.mode != .pinned && (!sampled || directoryChanged || requested || retry) {
+                recheckGraph = false
                 let root: String? = await withCheckedContinuation { continuation in
                     DispatchQueue.global(qos: .userInitiated).async {
                         continuation.resume(returning: cwd.flatMap {
@@ -770,8 +789,8 @@ extension Workshop {
                 guard !Task.isCancelled, var graph, graph.watch == watch else { return }
                 if graph.mode != .pinned, terminals.active === active, active?.childDirectory == cwd {
                     let changedRoot = !sampled || root != previousRoot
-                    let changedDirectory = cwd != directory || active?.id != pane
                     sampled = true
+                    retryAt = ContinuousClock.now.advanced(by: .seconds(2))
                     previousRoot = root
                     pane = active?.id
                     directory = cwd
@@ -786,7 +805,8 @@ extension Workshop {
                             invokePlugin(graph.provider, command: graph.command, path: root,
                                          input: .null, mode: .replace, focus: focus)
                         }
-                    } else if root == nil && (changedRoot || (changedDirectory && graph.mode == .projects)) {
+                    } else if (root == nil && changedRoot) ||
+                                (graph.mode == .projects && (directoryChanged || requested)) {
                         showGraphProjects()
                     }
                 }

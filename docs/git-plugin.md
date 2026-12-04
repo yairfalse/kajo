@@ -28,6 +28,8 @@ branches, remote branches and tags, and `worktree <folder>` where another
 worktree, such as an agent's, has it checked out. Git Graph follows when the
 focused terminal process changes checkouts, not when terminal output prints
 a path. Moving within the same checkout leaves the open commit detail alone.
+While a local directory is outside Git, the graph retries periodically
+so initializing a checkout works without changing directories.
 Automatic following applies only to the shipped History command.
 
 Outside a checkout, open **Projects** in place. It searches live shells,
@@ -35,7 +37,9 @@ saved and recent workspaces, and Workshop registrations. In a Toimija
 workspace it also includes immediate Git checkout folders (no recursive
 scan or Toimija executable required). Local outstanding attention and
 agents started by Kajo appear first; these marks don't claim to cover
-GitHub reviews or agents started elsewhere. Choosing a graph or a worktree
+GitHub reviews or agents started elsewhere. Projects shows when it sampled
+that activity. **Refresh** checks the shell's checkout again and updates the
+snapshot if Projects stays open. Choosing a graph or a worktree
 **Review** here doesn't move the shell. **Pin** keeps that checkout on screen;
 **Follow Shell** resumes following. If the shell's directory can't be read,
 Kajo shows Projects rather than assuming a previous checkout. If a
