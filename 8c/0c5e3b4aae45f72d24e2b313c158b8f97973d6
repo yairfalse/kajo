@@ -1,0 +1,32 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "8c0c5e3b4aae45f72d24e2b313c158b8f97973d6",
+  "head": "7956ff8bca623a6bc0d6533905d903df2ac33d36",
+  "base": "6813718a580e8996760ab11c94aa2ba8c4f2b719",
+  "level": "look",
+  "findings": [
+    {
+      "level": "look",
+      "text": "Sources/PluginPane.swift:663 — The new focus guard only lets a graph reply take the keyboard if the window's first responder is unchanged since the request, so on macOS picking a repository while the Projects search field has focus appears to open the graph with no keyboard focus (and no Esc-to-close until clicked), because the field is removed before the reply lands; I did not run this, and the probe only drives `pickGraph` from terminal focus."
+    },
+    {
+      "level": "look",
+      "text": "README.md:73 — The earlier finding still stands: the gallery has no picture of Projects and no Linux screenshot, and the two `*-repository-chooser.png` assets stay in the tree unreferenced."
+    }
+  ],
+  "reviewer": "claude",
+  "authors": [
+    "codex"
+  ],
+  "independent": "yes",
+  "at": 1796347502,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v3",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0,
+  "reviewer_program": {
+    "path": "/Users/yair/.local/share/claude/versions/2.1.336",
+    "sha256": "5ff7d132ea6b4c7bed79e6d51d617585a7e3dd24b69bec55904fbed685e47772"
+  },
+  "follows": "e0b3886968ba94d4b657074186fb3581b330878f"
+}
