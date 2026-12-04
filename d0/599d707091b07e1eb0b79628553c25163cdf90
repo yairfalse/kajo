@@ -1,0 +1,32 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "d0599d707091b07e1eb0b79628553c25163cdf90",
+  "head": "a5d60cd0ef23819a3337a9c3ca163d3994212c98",
+  "base": "6813718a580e8996760ab11c94aa2ba8c4f2b719",
+  "level": "look",
+  "findings": [
+    {
+      "level": "look",
+      "text": "README.md:73 — The gallery still shows the old repository-chooser screenshots, now captioned \"The earlier repository chooser\", while the image alt text and the Linux cell (\"the same repository chooser\") still present it as current; no Projects screenshot replaces them."
+    },
+    {
+      "level": "look",
+      "text": "Sources/PluginPane.swift:701 — macOS **Choose Folder…** (now always shown in Projects) passes the picked folder to `pickGraph` unresolved, while the new Linux `choose_project_folder` (rust/plugin_ui.rs:721) resolves it to the worktree root first, so on macOS picking a subfolder leaves `graph.path` and the page's worktree at the subfolder, and a non-Git folder surfaces only as the plugin's own error."
+    }
+  ],
+  "reviewer": "claude",
+  "authors": [
+    "codex"
+  ],
+  "independent": "yes",
+  "at": 1796344844,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v3",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0,
+  "reviewer_program": {
+    "path": "/Users/yair/.local/share/claude/versions/2.1.336",
+    "sha256": "5ff7d132ea6b4c7bed79e6d51d617585a7e3dd24b69bec55904fbed685e47772"
+  },
+  "follows": "8fd1d473b098db47a7ea331dee11af906558ba2b"
+}
