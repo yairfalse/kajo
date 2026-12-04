@@ -172,6 +172,17 @@ extension KajoApp {
             throw KajoError("Projects took the keyboard from the workspace shell.")
         }
         await snapshot("repository-chooser")
+
+        model.inspectGraphFolder(parent.path)
+        try await waitFor("a non-Git folder stays in Projects with an error") {
+            model.pluginError != nil && model.graph?.mode == .projects
+        }
+        model.inspectGraphFolder(alpha + "/src")
+        try await waitFor("a chosen subfolder opens its checkout root") {
+            model.graph?.path == alpha && model.pluginPages.last?.worktree == alpha
+        }
+        model.switchRepository()
+        try await waitFor("Projects after choosing a subfolder") { model.graphProjects != nil }
         model.pickGraph(alpha)
         try await waitFor("Git Graph for kajo-demo") {
             model.probeGitGraphVisible && model.pluginPages.last?.worktree == alpha

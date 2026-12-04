@@ -701,7 +701,24 @@ extension Workshop {
         let watch = graph?.watch
         chooseWorktree { [weak self] path in
             guard let self, self.graph?.watch == watch, self.graph?.mode == .projects else { return }
-            self.pickGraph(path)
+            self.inspectGraphFolder(path)
+        }
+    }
+
+    func inspectGraphFolder(_ path: String) {
+        guard let graph, graph.mode == .projects else { return }
+        let watch = graph.watch
+        let request = graphProjectRequest
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let result = Result { try Workspace.resolveWorktree(URL(fileURLWithPath: path)) }
+            DispatchQueue.main.async {
+                guard let self, self.graph?.watch == watch, self.graph?.mode == .projects,
+                      self.graphProjectRequest == request else { return }
+                switch result {
+                case let .success(root): self.pickGraph(root)
+                case let .failure(error): self.pluginError = error.localizedDescription
+                }
+            }
         }
     }
 
