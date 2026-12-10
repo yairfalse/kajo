@@ -115,6 +115,25 @@ pub fn create(p: &Path, b: &[u8]) -> io::Result<()> {
     f.write_all(b)?;
     f.sync_all()
 }
+/// Install a complete private record; a failed write never publishes a prefix.
+pub fn publish(dir: &Path, name: &str, data: &[u8]) -> io::Result<()> {
+    let pending = dir.join(format!("pending-{}", hex(&random::<16>()?)));
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&pending)?;
+    let install = (|| {
+        f.write_all(data)?;
+        f.sync_all()?;
+        fs::rename(&pending, dir.join(name))
+    })();
+    if let Err(e) = install {
+        let _ = fs::remove_file(pending);
+        return Err(e);
+    }
+    File::open(dir)?.sync_all()
+}
 pub fn random<const N: usize>() -> io::Result<[u8; N]> {
     let mut a = [0; N];
     File::open("/dev/urandom")?.read_exact(&mut a)?;

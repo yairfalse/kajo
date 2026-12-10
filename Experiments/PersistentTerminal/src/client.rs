@@ -587,15 +587,12 @@ fn interactive(w: &mut impl Write, mut reader: impl Read + Send + 'static) -> Re
     let mut keys = Keys::default();
     let mut heartbeat = Instant::now();
     let mut ended = false;
+    let mut write_failed = false;
     let mut mouse_mode = 0u16;
     paint(&Default::default(), &view, &notice, geo, true)?;
     loop {
         if signals::STOP.load(std::sync::atomic::Ordering::Relaxed) {
             return Ok(());
-        }
-        if ctl && heartbeat.elapsed() >= Duration::from_secs(1) {
-            send(w, RENEW, 0, &[])?;
-            heartbeat = Instant::now();
         }
         let mut old = None;
         let mut redraw = false;
@@ -622,8 +619,8 @@ fn interactive(w: &mut impl Write, mut reader: impl Read + Send + 'static) -> Re
                         "{}  |  Ctrl-] d detach, a control, r release, h history",
                         clean(&p)
                     );
-                    if ctl {
-                        resize(w, geo)?
+                    if ctl && !write_failed {
+                        write_failed = resize(w, geo).is_err();
                     }
                     redraw = true
                 }
@@ -651,12 +648,32 @@ fn interactive(w: &mut impl Write, mut reader: impl Read + Send + 'static) -> Re
                     page = None;
                     old = Some(Default::default());
                     ctl = false;
-                    notice = "Terminal stream ended | Ctrl-] d detach".into();
+                    notice = if write_failed {
+                        "Terminal stream ended; last delivery unconfirmed | Ctrl-] d detach"
+                    } else {
+                        "Terminal stream ended | Ctrl-] d detach"
+                    }
+                    .into();
                     redraw = true;
                     break;
                 }
                 _ => return Err(bad("invalid update")),
             }
+        }
+        if !ended && ctl && !write_failed && heartbeat.elapsed() >= Duration::from_secs(1) {
+            write_failed = send(w, RENEW, 0, &[]).is_err();
+            heartbeat = Instant::now();
+        }
+        if write_failed && !ended {
+            // The relay's read half can close before its last rows reach our reader.
+            // No further writes or retries: finish only on an actual host END.
+            drain_end(&rx, &mut seq, &mut view)?;
+            ended = true;
+            ctl = false;
+            page = None;
+            old = Some(Default::default());
+            notice = "Terminal stream ended; last delivery unconfirmed | Ctrl-] d detach".into();
+            redraw = true;
         }
         let desired = if ctl && !ended && page.is_none() {
             view.meta[9]
@@ -684,8 +701,9 @@ fn interactive(w: &mut impl Write, mut reader: impl Read + Send + 'static) -> Re
         let changed = g != geo;
         if changed {
             geo = g;
-            if ctl {
-                resize(w, geo)?
+            if ctl && resize(w, geo).is_err() {
+                write_failed = true;
+                continue;
             }
         }
         if redraw || changed {
@@ -768,22 +786,72 @@ fn interactive(w: &mut impl Write, mut reader: impl Read + Send + 'static) -> Re
                     b'R' => (last, u64::MAX),
                     _ => continue,
                 };
-                page_request(w, s, limit, t)?;
+                write_failed = page_request(w, s, limit, t).is_err();
             }
             continue;
         }
         if !keys.next(&bytes[..n], rc == 0, |op, b| {
+            if write_failed {
+                return Ok(());
+            }
             if op == PAGE && !ended {
-                return page_request(w, last, limit, u64::MAX);
+                write_failed = page_request(w, last, limit, u64::MAX).is_err();
+                return Ok(());
             }
             if !ended && (ctl || op == ACQUIRE || op == RELEASE) {
-                send(w, op, 0, b)
+                write_failed = send(w, op, 0, b).is_err();
+                Ok(())
             } else {
                 Ok(())
             }
         })? {
             return Ok(());
         }
+    }
+}
+type Incoming = Result<(u8, u64, Vec<u8>)>;
+fn drain_end(rx: &mpsc::Receiver<Incoming>, seq: &mut u64, view: &mut wire::View) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let unknown = || bad("connection lost; last input delivery and execution outcome unknown");
+    loop {
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .ok_or_else(unknown)?;
+        let (kind, n, payload) = rx
+            .recv_timeout(remaining)
+            .map_err(|_| unknown())?
+            .map_err(|_| unknown())?;
+        match kind {
+            ROWS => {
+                if Some(n) != seq.checked_add(1) {
+                    return Err(bad("update gap; reattach"));
+                }
+                view.apply(&payload).map_err(bad)?;
+                *seq = n;
+            }
+            END => return Ok(()),
+            ACK | ERR | PAGE => {}
+            _ => return Err(bad("invalid final update")),
+        }
+    }
+}
+#[cfg(test)]
+mod final_frames {
+    use super::*;
+    #[test]
+    fn closed_input_keeps_final_rows_and_requires_explicit_end() {
+        let (tx, rx) = mpsc::channel();
+        let row = vec![0, 0, 0, 1, 0, b'X', 0, 0];
+        let update = wire::delta([1, 1, 0, 0, 0, 0, 0, 0, 0, 0], &[(0, row.clone())]);
+        tx.send(Ok((ROWS, 8, update))).unwrap();
+        tx.send(Ok((END, 9, vec![]))).unwrap();
+        drop(tx);
+        let mut view = wire::View::default();
+        let mut seq = 7;
+        drain_end(&rx, &mut seq, &mut view).unwrap();
+        assert_eq!(view.rows, vec![row]);
+        assert_eq!(seq, 8);
+        assert!(drain_end(&rx, &mut seq, &mut view).is_err());
     }
 }
 fn page_request(w: &mut impl Write, start: u32, limit: u16, cut: u64) -> Result<()> {

@@ -79,19 +79,14 @@ fn host_id(p: &Path) -> Result<String> {
     File::open(p)?.sync_all()?;
     Ok(id)
 }
+const RECORD_LIMIT: usize = 8192;
 fn rec(d: &Path) -> Result<Record> {
     io::validate_dir(d)?;
-    let r: Record = serde_json::from_slice(&io::private_read(&d.join("record"), 8192)?)?;
+    let r: Record = serde_json::from_slice(&io::private_read(&d.join("record"), RECORD_LIMIT)?)?;
     if d.file_name().and_then(|x| x.to_str()) != Some(&r.id) {
         return Err(bad("registry id mismatch"));
     }
     Ok(r)
-}
-fn save(d: &Path, r: &Record) -> Result<()> {
-    let tmp = d.join(format!("pending-{}", hex(&io::random::<8>()?)));
-    io::create(&tmp, &serde_json::to_vec(r)?)?;
-    fs::rename(tmp, d.join("record"))?;
-    File::open(d)?.sync_all()
 }
 fn owner(d: &Path, inc: [u8; 16], op: u8, key: [u8; 32], data: Vec<u8>) -> Result<Vec<u8>> {
     rpc(d, Req { inc, op, key, data })
@@ -167,7 +162,6 @@ fn manage(a: &[String], root: &Path, h: &str) -> Result<Vec<u8>> {
             if d.join("socket").as_os_str().as_encoded_bytes().len() > 100 {
                 return Err(bad("host profile path too long for Unix socket"));
             }
-            mkdir(&d)?;
             let fence = hex(&io::random::<16>()?);
             let r = Record {
                 id,
@@ -177,7 +171,12 @@ fn manage(a: &[String], root: &Path, h: &str) -> Result<Vec<u8>> {
                 context,
                 inc: Some(fence.clone()),
             };
-            save(&d, &r)?;
+            let encoded = serde_json::to_vec(&r)?;
+            if encoded.len() > RECORD_LIMIT {
+                return Err(bad("terminal record exceeds catalogue limit"));
+            }
+            mkdir(&d)?;
+            io::publish(&d, "record", &encoded)?;
             io::create(&d.join("incarnation"), fence.as_bytes())?;
             File::open(root)?.sync_all()?;
             io::create(&d.join("cwd"), r.cwd.as_os_str().as_encoded_bytes())?;

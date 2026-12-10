@@ -460,6 +460,7 @@
         "research/remote-transport/lab/Cargo.toml",
         "research/remote-transport/lab/src/bin/gateway.rs",
         "research/remote-transport/lab/src/bin/kt.rs",
+        "research/remote-transport/lab/src/bin/lab-run.rs",
         "research/remote-transport/lab/src/bin/netlab.rs",
         "research/remote-transport/lab/src/bin/raw-host.rs",
         "research/remote-transport/lab/src/client.rs",

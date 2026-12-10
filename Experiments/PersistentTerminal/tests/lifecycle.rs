@@ -130,6 +130,31 @@ impl Drop for Cleanup<'_> {
     }
 }
 #[test]
+fn stop_retries_the_marker_without_resignalling_the_child() -> R<()> {
+    let d = PathBuf::from("/tmp").join(format!("km{}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&d)?;
+    let l = Lab {
+        d,
+        bin: env!("CARGO_BIN_EXE_kajo-host").into(),
+    };
+    let id = l.cli(&["create", "marker", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    let marker =
+        l.d.join("store")
+            .join(id.split(':').nth(1).unwrap())
+            .join("ended");
+    fs::create_dir(&marker)?;
+    assert!(l.cli(&["stop", &id]).is_err());
+    assert!(!l.cli(&["inspect", &id])?.contains("\"state\":\"stopped\""));
+    fs::remove_dir(&marker)?;
+    // Simulate a short marker left by an interrupted non-atomic write.
+    fs::write(&marker, b"short")?;
+    assert!(l.cli(&["stop", &id])?.contains("reaped"));
+    assert_eq!(fs::read_to_string(&marker)?, id.split(':').nth(2).unwrap());
+    l.cli(&["remove", &id])?;
+    Ok(())
+}
+#[test]
 fn stop_terminates_hangup_resistant_foreground_job_before_confirming() -> R<()> {
     let d = PathBuf::from("/tmp").join(format!("kg{}", std::process::id()));
     fs::DirBuilder::new().mode(0o700).create(&d)?;

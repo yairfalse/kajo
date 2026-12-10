@@ -166,6 +166,7 @@ struct Owner {
     child: Child,
     status: Option<std::process::ExitStatus>,
     eof: bool,
+    stop_completed: bool,
     seq: u64,
     views: Vec<(u8, Tx, u32, Arc<AtomicBool>)>,
     inc: [u8; 16],
@@ -444,8 +445,11 @@ impl Owner {
                 try_send(tx, frame(ACK, self.seq, b"resized"))
             }
             STOP => {
-                self.stop()?;
-                io::create(&dir.join("ended"), hex(&self.inc).as_bytes())?;
+                if !self.stop_completed {
+                    self.stop()?;
+                    self.stop_completed = true;
+                }
+                io::publish(dir, "ended", hex(&self.inc).as_bytes())?;
                 try_send(tx, frame(ACK, self.seq, b"stopped; direct child reaped"));
                 return Ok(true);
             }
@@ -550,6 +554,7 @@ fn serve(dir: &Path) -> Result<()> {
         child,
         status: None,
         eof: false,
+        stop_completed: false,
         seq: 0,
         views: vec![],
         inc,

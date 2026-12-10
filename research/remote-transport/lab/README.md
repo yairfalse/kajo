@@ -16,15 +16,16 @@ described there on each machine (it links the pinned libghostty-vt).
 
 ## A host
 
-```sh
-scripts/host-up.sh BIN_DIR NATIVE_HOST NEW_ROOT 0.0.0.0:47200 "DEVICE observe,control" [relay=URL|n0] [prio=1]
+Use a new private directory on a disposable test machine. With `umask 077` set, create `ROOT` and its subdirectories `t1`, `t2`, `t3`, `raw1` and `ids`. Put the test devices' explicit grant lines (`DEVICE observe,control`, for example) in `ROOT/grants`. `kt identity DIR` prints the two public names for a test device. Start the necessary components separately, in their own foreground terminals:
+
+```text
+native-host serve ROOT/t1       # repeat for t2 and t3
+raw-host ROOT/raw1
+kt-gateway quic ROOT 127.0.0.1:47200 ROOT/ids
+kt-gateway iroh ROOT ROOT/ids   # configure the intended test relay if needed
 ```
 
-starts three terminals (`t1` to `t3`), a raw PTY (`raw1`), a Quinn gateway and an Iroh
-gateway, and prints the host's Quinn fingerprint and Iroh ticket. `NEW_ROOT/grants`
-holds one `DEVICE word,word` line per paired device; words are `observe`, `control`,
-`stop`. `kt identity DIR` prints a device's two public names. Process ids are in
-`NEW_ROOT/pids`; stop them by those ids.
+Choose an explicit reachable lab interface only for cross-machine trials. Read the gateway fingerprint or ticket from its own terminal; do not publish tickets or unsanitized logs.
 
 ## A client
 
@@ -45,10 +46,12 @@ gateway logs its path changes; `KT_TRACE=iroh=debug,noq_udp=debug` prints Iroh's
 ## The experiments
 
 ```sh
-scripts/measure.sh KT OUT_DIR LABEL LINK          # the full latency set for one link
+lab-run measure KT NEW_OUTPUT_DIR LINK          # the full latency set for one link
 netlab LISTEN UPSTREAM delay=20 kbit=5000         # a shaped UDP path; dial LISTEN
-scripts/path-scenarios.sh BIN_DIR LINK_VIA_SHAPER LISTEN UPSTREAM T WORK_DIR
+lab-run paths BIN_DIR LINK_VIA_SHAPER LISTEN UPSTREAM T NEW_OUTPUT_DIR
 ```
+
+Path transcripts are observations, not pass/fail assertions: inspect the individual replies, and redact local addresses and device identifiers before sharing raw logs.
 
 The [recorded firewall trial](../results/connectivity/udp-blocked.log) used a disposable Linux guest. Its original privileged wrapper is not distributed: it assumed ownership of a machine-wide firewall table. The userspace shaper below exercises loss without changing the machine firewall; it is not equivalent to a real firewall trial.
 
