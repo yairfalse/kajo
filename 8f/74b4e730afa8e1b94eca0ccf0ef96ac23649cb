@@ -1,0 +1,34 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "8f74b4e730afa8e1b94eca0ccf0ef96ac23649cb",
+  "head": "c6ad9374a82fecdb30c6833e818cb32427fb724c",
+  "base": "5d926a74fb9ed87b497c785eb27ce121b491a312",
+  "level": "blocking",
+  "findings": [
+    {
+      "level": "blocking",
+      "text": "`Experiments/PersistentTerminal/tests/lifecycle.rs:134` The new Stop regression uses the same PID-based scratch directory as `resource_metrics`, so a full run with `--include-ignored` fails when the second test tries to create it."
+    },
+    {
+      "level": "look",
+      "text": "`Experiments/PersistentTerminal/src/registry.rs:303` If the owner dies during stop-marker publication before the rename, `remove --lost` can move the resource out of the catalogue and then fail to delete it because the temporary marker remains."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [],
+  "independent": "unknown",
+  "at": 1796946700,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v3",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0,
+  "reviewer_program": {
+    "path": "/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js",
+    "sha256": "2df5872e22d0da48d1a4bcc4791ce30ae7e00f9b9214b2dd261ba6d9baae590b",
+    "interpreter": {
+      "path": "/opt/homebrew/Cellar/node/26.14.0_1/bin/node",
+      "sha256": "168019caf1512c841006ba95f2b88e08363719b7f296c9e7a00e6554f7436d9a"
+    }
+  },
+  "follows": "10e914a354e238f5777717cc5f2182ce6643fb04"
+}
