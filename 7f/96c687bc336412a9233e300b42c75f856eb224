@@ -1,0 +1,38 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "7f96c687bc336412a9233e300b42c75f856eb224",
+  "head": "c9b47f58ea5baae8877038ea7df72807401023b8",
+  "base": "5d926a74fb9ed87b497c785eb27ce121b491a312",
+  "level": "look",
+  "findings": [
+    {
+      "level": "look",
+      "text": "docs/salomoniko.md:41 — The shared contract still defines Send in terms of PTY acceptance and omits the current program target, which conflicts with the mobile design’s separately framed follow-up and target-change refusal."
+    },
+    {
+      "level": "look",
+      "text": "docs/salomoniko.md:48 — The revised revocation rule covers queued lease acquisitions, but the proposed test only delays a write and would miss a regression that lets a revoked device reacquire control."
+    },
+    {
+      "level": "look",
+      "text": "Experiments/PersistentTerminal/tests/lifecycle.rs:182 — The earlier Stop test gap remains because the successor assertion can pass with the old signal order if the shell is killed before it gets scheduled to run the queued command."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [],
+  "independent": "unknown",
+  "at": 1796945128,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v3",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0,
+  "reviewer_program": {
+    "path": "/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js",
+    "sha256": "2df5872e22d0da48d1a4bcc4791ce30ae7e00f9b9214b2dd261ba6d9baae590b",
+    "interpreter": {
+      "path": "/opt/homebrew/Cellar/node/26.14.0_1/bin/node",
+      "sha256": "168019caf1512c841006ba95f2b88e08363719b7f296c9e7a00e6554f7436d9a"
+    }
+  },
+  "follows": "6bde3023643905f5d6cdcdcc05d3f7d5afbf86c7"
+}
