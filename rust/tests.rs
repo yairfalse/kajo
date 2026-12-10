@@ -875,27 +875,14 @@ fn kajo_finds_a_program_by_name_only_as_an_executable_file_in_an_absolute_folder
 #[test]
 fn a_tool_that_times_out_is_stopped_with_the_processes_it_started() {
     use crate::workbench::{capture, Keep, Watch, PREVIEW_LIMIT};
-    use std::{
-        os::unix::fs::PermissionsExt,
-        time::{Duration, Instant},
-    };
+    use std::time::{Duration, Instant};
     let fixture = Fixture::new();
     let pid_file = fixture.0.join("helper.pid");
-    // Like a tool that runs Git and waits for it.
-    let tool = fixture.0.join("toimija");
-    fs::write(
-        &tool,
-        format!(
-            "#!/bin/sh\n/bin/sleep 30 &\necho $! > '{}'\nwait\n",
-            pid_file.display()
-        ),
-    )
-    .unwrap();
-    fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+    // Exercise the process group, not macOS's first launch of a new executable.
     let deadline = Instant::now() + Duration::from_millis(500);
     let result = capture(
-        &tool,
-        &[],
+        std::path::Path::new("/bin/sh"),
+        &["-c", "/bin/sleep 30 &\necho $! > helper.pid\nwait"],
         &fixture.0,
         Keep::First,
         PREVIEW_LIMIT,
