@@ -259,7 +259,7 @@ shells, and restoring a workspace does not restart commands.
 
 For an opt-in alternative, see [Persistent Terminal v0](docs/persistent-v0/README.md):
 a separate experimental host keeps a named shell alive while Kajo is closed.
-It is not part of a normal build or installation.
+It is not part of a normal build or installation. Read the [research index](research/README.md) or the [mobile companion design](docs/mobile-companion.md) for the evidence and proposed phone experience.
 
 ## Contributing
 
