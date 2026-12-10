@@ -131,7 +131,7 @@ impl Drop for Cleanup<'_> {
 }
 #[test]
 fn stop_retries_the_marker_without_resignalling_the_child() -> R<()> {
-    let d = PathBuf::from("/tmp").join(format!("km{}", std::process::id()));
+    let d = PathBuf::from("/tmp").join(format!("ksm{}", std::process::id()));
     fs::DirBuilder::new().mode(0o700).create(&d)?;
     let l = Lab {
         d,
@@ -336,6 +336,11 @@ fn owner_crash_is_unknown_not_exit_and_stale_handle_cannot_remove_live_resource(
     assert!(l.cli(&["inspect", &id])?.contains("\"state\":\"unknown\""));
     assert!(l.cli(&["stop", &id]).is_err());
     assert!(l.cli(&["remove", &id]).is_err());
+    let resource = l.d.join("store").join(id.split(':').nth(1).unwrap());
+    fs::write(
+        resource.join("pending-00000000000000000000000000000000"),
+        b"interrupted",
+    )?;
     l.cli(&["remove", &id, "--lost"])?;
     let new = l.cli(&["create", "crash", l.d.to_str().unwrap()])?;
     assert_ne!(new, id);

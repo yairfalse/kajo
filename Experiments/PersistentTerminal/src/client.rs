@@ -555,6 +555,7 @@ fn interactive(w: &mut impl Write, mut reader: impl Read + Send + 'static) -> Re
         });
     }
     let (k, mut seq, p) = super::protocol::read(&mut reader)?;
+    let bootstrap = seq;
     if k != ROWS {
         return Err(bad("missing initial viewport"));
     }
@@ -644,6 +645,7 @@ fn interactive(w: &mut impl Write, mut reader: impl Read + Send + 'static) -> Re
                     redraw = true
                 }
                 END => {
+                    end_sequence(bootstrap, seq, n)?;
                     ended = true;
                     page = None;
                     old = Some(Default::default());
@@ -667,7 +669,7 @@ fn interactive(w: &mut impl Write, mut reader: impl Read + Send + 'static) -> Re
         if write_failed && !ended {
             // The relay's read half can close before its last rows reach our reader.
             // No further writes or retries: finish only on an actual host END.
-            drain_end(&rx, &mut seq, &mut view)?;
+            drain_end(&rx, bootstrap, &mut seq, &mut view)?;
             ended = true;
             ctl = false;
             page = None;
@@ -810,7 +812,19 @@ fn interactive(w: &mut impl Write, mut reader: impl Read + Send + 'static) -> Re
     }
 }
 type Incoming = Result<(u8, u64, Vec<u8>)>;
-fn drain_end(rx: &mpsc::Receiver<Incoming>, seq: &mut u64, view: &mut wire::View) -> Result<()> {
+fn end_sequence(bootstrap: u64, seq: u64, end: u64) -> Result<()> {
+    if seq.checked_add(1) == Some(end) || (seq == bootstrap && end == bootstrap) {
+        Ok(())
+    } else {
+        Err(bad("final update gap; reattach"))
+    }
+}
+fn drain_end(
+    rx: &mpsc::Receiver<Incoming>,
+    bootstrap: u64,
+    seq: &mut u64,
+    view: &mut wire::View,
+) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(2);
     let unknown = || bad("connection lost; last input delivery and execution outcome unknown");
     loop {
@@ -829,7 +843,7 @@ fn drain_end(rx: &mpsc::Receiver<Incoming>, seq: &mut u64, view: &mut wire::View
                 view.apply(&payload).map_err(bad)?;
                 *seq = n;
             }
-            END => return Ok(()),
+            END => return end_sequence(bootstrap, *seq, n),
             ACK | ERR | PAGE => {}
             _ => return Err(bad("invalid final update")),
         }
@@ -848,10 +862,15 @@ mod final_frames {
         drop(tx);
         let mut view = wire::View::default();
         let mut seq = 7;
-        drain_end(&rx, &mut seq, &mut view).unwrap();
+        drain_end(&rx, 7, &mut seq, &mut view).unwrap();
         assert_eq!(view.rows, vec![row]);
         assert_eq!(seq, 8);
-        assert!(drain_end(&rx, &mut seq, &mut view).is_err());
+        assert!(drain_end(&rx, 7, &mut seq, &mut view).is_err());
+        let (tx, rx) = mpsc::channel();
+        tx.send(Ok((END, 10, vec![]))).unwrap();
+        assert!(drain_end(&rx, 7, &mut seq, &mut view).is_err());
+        assert!(end_sequence(7, 8, 8).is_err());
+        assert!(end_sequence(7, 7, 7).is_ok());
     }
 }
 fn page_request(w: &mut impl Write, start: u32, limit: u16, cut: u64) -> Result<()> {

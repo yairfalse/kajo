@@ -280,6 +280,19 @@ fn manage(a: &[String], root: &Path, h: &str) -> Result<Vec<u8>> {
                             "remove requires confirmed stop; --lost forgets an unavailable owner without signalling anything",
                         ));
                     }
+                    // With both locks held, an unfinished publication has no writer.
+                    // Remove only our own scratch names, before hiding the catalogue entry.
+                    for entry in fs::read_dir(&d)? {
+                        let entry = entry?;
+                        if entry
+                            .file_name()
+                            .to_str()
+                            .and_then(|s| s.strip_prefix("pending-"))
+                            .is_some_and(|s| io::unhex::<16>(s).is_ok())
+                        {
+                            fs::remove_file(entry.path())?;
+                        }
+                    }
                     let retired = root.join(format!("removed-{}", r.id));
                     fs::rename(&d, &retired)?;
                     File::open(root)?.sync_all()?;
