@@ -1,0 +1,35 @@
+## iroh-direct: connect-bench 20
+connect link=iroh n=20 min_us=1016223 p50_us=1027741 p95_us=1035185 p99_us=1038401 max_us=1038401
+## iroh-direct: attach-bench t1 B 200
+attach mode=B state_bytes=6695 link=iroh n=200 min_us=845 p50_us=2046 p95_us=8562 p99_us=12820 max_us=16903
+## iroh-direct: attach-bench t1 A 200
+attach mode=A state_bytes=3677 link=iroh n=200 min_us=656 p50_us=2055 p95_us=10269 p99_us=14238 max_us=26147
+## iroh-direct: raw-bench raw1 200
+raw-echo link=iroh n=200 min_us=207 p50_us=892 p95_us=5290 p99_us=7353 max_us=9894
+## iroh-direct: input-bench t1 200 gap=20
+load bytes=0 mbit_s=0.0 viewer_evictions=0
+input-ack link=iroh n=200 min_us=428 p50_us=1996 p95_us=9578 p99_us=13274 max_us=15737
+input-echo link=iroh n=200 min_us=429 p50_us=2113 p95_us=9818 p99_us=13275 max_us=15738
+status [*ip:ADDR rtt_us=819 connects=1]
+## iroh-direct: input-bench t1 200 gap=20 flood=t2
+flood ended_by_itself=true
+load bytes=23228280 mbit_s=36.4 viewer_evictions=549
+input-ack link=iroh n=200 min_us=715 p50_us=3425 p95_us=15440 p99_us=18961 max_us=22728
+input-echo link=iroh n=200 min_us=1048 p50_us=3505 p95_us=15441 p99_us=18963 max_us=22729
+status [*ip:ADDR rtt_us=912 connects=1]
+## iroh-direct: input-bench t1 200 gap=20 flood=t2 floodmode=A
+flood ended_by_itself=true
+load bytes=25094611 mbit_s=38.4 viewer_evictions=547
+input-ack link=iroh n=200 min_us=985 p50_us=3604 p95_us=14012 p99_us=17271 max_us=21942
+input-echo link=iroh n=200 min_us=986 p50_us=3684 p95_us=14049 p99_us=17273 max_us=21943
+status [*ip:ADDR rtt_us=1173 connects=1]
+## iroh-direct: input-bench t1 200 gap=20 hist=t2
+load bytes=46874551 mbit_s=69.0 viewer_evictions=0
+input-ack link=iroh n=200 min_us=993 p50_us=3626 p95_us=24509 p99_us=44783 max_us=61227
+input-echo link=iroh n=200 min_us=994 p50_us=3707 p95_us=24511 p99_us=44785 max_us=61229
+status [*ip:ADDR rtt_us=795 connects=1]
+## iroh-direct: input-bench t1 200 gap=20 bulk=268435456
+load bytes=634129225 mbit_s=882.3 viewer_evictions=0
+input-ack link=iroh n=200 min_us=3519 p50_us=8233 p95_us=12648 p99_us=14074 max_us=16378
+input-echo link=iroh n=200 min_us=3558 p50_us=8339 p95_us=12776 p99_us=14076 max_us=16379
+status [*ip:ADDR rtt_us=335 connects=1]

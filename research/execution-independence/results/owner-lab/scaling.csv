@@ -1,0 +1,14 @@
+sample,idle_owner_plus_shell_total_PSS_KiB,1,586
+sample,idle_owner_plus_shell_total_PSS_KiB,4,1640
+sample,idle_owner_plus_shell_total_PSS_KiB,8,2770
+sample,idle_observation_us,1,3005351
+sample,idle_main_thread_voluntary_context_switches,1,29
+sample,idle_process_cpu_ticks,1,0
+sample,concurrent_500_cursor_roundtrips_each_wall_us,1,21637
+sample,concurrent_owner_cpu_ticks,1,0
+sample,concurrent_500_cursor_roundtrips_each_wall_us,2,10379
+sample,concurrent_owner_cpu_ticks,2,1
+sample,concurrent_500_cursor_roundtrips_each_wall_us,4,4222
+sample,concurrent_owner_cpu_ticks,4,1
+sample,concurrent_500_cursor_roundtrips_each_wall_us,8,7270
+sample,concurrent_owner_cpu_ticks,8,1

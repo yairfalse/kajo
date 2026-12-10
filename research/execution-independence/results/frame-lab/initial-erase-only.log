@@ -1,0 +1,58 @@
+metric,path,flood,sample,us
+libEGL warning: DRI3 error: Could not get DRI3 device
+libEGL warning: Ensure your X server supports DRI3 to get accelerated rendering
+startup,direct,false,0,145983
+key_to_xpixel,direct,false,0,23569
+key_to_xpixel,direct,false,1,19499
+key_to_xpixel,direct,false,2,18571
+key_to_xpixel,direct,false,3,17660
+key_to_xpixel,direct,false,4,15936
+key_to_xpixel,direct,false,5,13115
+key_to_xpixel,direct,false,6,23894
+key_to_xpixel,direct,false,7,23587
+key_to_xpixel,direct,false,8,20927
+key_to_xpixel,direct,false,9,22183
+key_to_xpixel,direct,false,10,21381
+key_to_xpixel,direct,false,11,17598
+key_to_xpixel,direct,false,12,17774
+key_to_xpixel,direct,false,13,17091
+key_to_xpixel,direct,false,14,14642
+key_to_xpixel,direct,false,15,28212
+key_to_xpixel,direct,false,16,20695
+key_to_xpixel,direct,false,17,24211
+key_to_xpixel,direct,false,18,19365
+key_to_xpixel,direct,false,19,20632
+key_to_xpixel,direct,false,20,9894
+key_to_xpixel,direct,false,21,14416
+key_to_xpixel,direct,false,22,15776
+key_to_xpixel,direct,false,23,14762
+key_to_xpixel,direct,false,24,25853
+key_to_xpixel,direct,false,25,23246
+key_to_xpixel,direct,false,26,20847
+key_to_xpixel,direct,false,27,23221
+key_to_xpixel,direct,false,28,22584
+key_to_xpixel,direct,false,29,13666
+key_to_xpixel,direct,false,30,17021
+key_to_xpixel,direct,false,31,16095
+key_to_xpixel,direct,false,32,15531
+key_to_xpixel,direct,false,33,23404
+key_to_xpixel,direct,false,34,24057
+key_to_xpixel,direct,false,35,23026
+key_to_xpixel,direct,false,36,19612
+key_to_xpixel,direct,false,37,20388
+key_to_xpixel,direct,false,38,19614
+key_to_xpixel,direct,false,39,18440
+key_to_xpixel,direct,false,40,16805
+key_to_xpixel,direct,false,41,17242
+key_to_xpixel,direct,false,42,10036
+key_to_xpixel,direct,false,43,22833
+key_to_xpixel,direct,false,44,22957
+key_to_xpixel,direct,false,45,20432
+key_to_xpixel,direct,false,46,20297
+key_to_xpixel,direct,false,47,5491
+key_to_xpixel,direct,false,48,18063
+key_to_xpixel,direct,false,49,15181
+libEGL warning: DRI3 error: Could not get DRI3 device
+libEGL warning: Ensure your X server supports DRI3 to get accelerated rendering
+startup,mux,false,0,155894
+Error: "no drawable transition mux false 0"

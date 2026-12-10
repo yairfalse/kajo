@@ -1,0 +1,3 @@
+libEGL warning: DRI3 error: Could not get DRI3 device
+libEGL warning: Ensure your X server supports DRI3 to get accelerated rendering
+GTK4 picture mapped, original 960x576; accessible label matched GTK test context; XTEST Ctrl+Shift+u e 9 Return: 4 preedit changes, one commit U+00E9; attached PTY writes=0 (none wired)

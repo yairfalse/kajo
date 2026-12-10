@@ -1,0 +1,24 @@
+repo.bundle: OK
+dirty.patch: OK
+sketch.txt: OK
+result.txt: OK
+revision: OK
+context: OK
+unsaved to Git
+ M engine.txt
+?? result.txt
+?? sketch.txt
+branch=review
+attention=Verify dirty engine change before commit
+excluded=cache.tmp
+execution=lost-no-restart
+original execution NOT recovered
+deliberately corrupting disposable copy for negative check
+repo.bundle: OK
+dirty.patch: OK
+sketch.txt: OK
+result.txt: FAILED
+revision: OK
+context: OK
+sha256sum: WARNING: 1 computed checksum did NOT match
+damaged_kit_rejected

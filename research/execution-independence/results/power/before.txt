@@ -1,0 +1,7 @@
+before: pid=1762 id=$0
+926f1022-a1ff-40f3-858b-a901a9516e63
+9
+/usr/sbin/rtcwake
+freeze mem
+/dev/rtc
+/dev/rtc0

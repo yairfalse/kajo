@@ -1,0 +1,162 @@
+warning: ~/Library/org.swift.swiftpm/configuration is not accessible or not writable, disabling user-level cache features.
+warning: ~/Library/org.swift.swiftpm/security is not accessible or not writable, disabling user-level cache features.
+warning: ~/Library/Caches/org.swift.swiftpm is not accessible or not writable, disabling user-level cache features.
+error: 'swiftterm-kajo': Invalid manifest (compiled with: ["/Library/Developer/CommandLineTools/usr/bin/swiftc", "-vfsoverlay", "/<temporary-directory>/T/TemporaryDirectory.flfaRz/vfs.yaml", "-L", "/Library/Developer/CommandLineTools/usr/lib/swift/pm/ManifestAPI", "-lPackageDescription", "-Xlinker", "-rpath", "-Xlinker", "/Library/Developer/CommandLineTools/usr/lib/swift/pm/ManifestAPI", "-target", "arm64-apple-macosx14.0", "-I", "/Library/Developer/CommandLineTools/Library/Developer/Frameworks", "-L", "/Library/Developer/CommandLineTools/Library/Developer/Frameworks", "-plugin-path", "/Library/Developer/CommandLineTools/usr/lib/swift/host/plugins/testing", "-sdk", "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk", "-swift-version", "6", "-I", "/Library/Developer/CommandLineTools/usr/lib/swift/pm/ManifestAPI", "-sdk", "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk", "-package-description-version", "6.2.0", "/private/tmp/kajo-frontier.0ZRAoi/SwiftTerm-kajo/Package.swift", "-o", "/<temporary-directory>/T/TemporaryDirectory.OPr84J/swiftterm-kajo-manifest"])
+sandbox-exec: sandbox_apply: Operation not permitted
+Fetching https://github.com/apple/swift-docc-plugin from cache
+Fetching https://github.com/apple/swift-argument-parser from cache
+Fetching https://github.com/rarestype/h from cache
+Fetching https://github.com/tayloraswift/swift-png from cache
+Fetching https://github.com/swiftlang/swift-docc-symbolkit from cache
+Fetched https://github.com/swiftlang/swift-docc-symbolkit from cache (6.20s)
+Fetched https://github.com/tayloraswift/swift-png from cache (6.21s)
+Fetched https://github.com/apple/swift-docc-plugin from cache (6.21s)
+Fetched https://github.com/rarestype/h from cache (6.21s)
+Fetched https://github.com/apple/swift-argument-parser from cache (6.24s)
+Computing version for https://github.com/tayloraswift/swift-png
+Computed https://github.com/tayloraswift/swift-png at 4.5.1 (6.84s)
+Computing version for https://github.com/apple/swift-docc-plugin
+Computed https://github.com/apple/swift-docc-plugin at 1.4.6 (0.71s)
+Computing version for https://github.com/apple/swift-argument-parser
+Computed https://github.com/apple/swift-argument-parser at 1.7.0 (0.61s)
+Computing version for https://github.com/rarestype/h
+Computed https://github.com/rarestype/h at 1.0.1 (0.58s)
+Computing version for https://github.com/swiftlang/swift-docc-symbolkit
+Computed https://github.com/swiftlang/swift-docc-symbolkit at 1.0.0 (1.80s)
+Creating working copy for https://github.com/swiftlang/swift-docc-symbolkit
+Working copy of https://github.com/swiftlang/swift-docc-symbolkit resolved at 1.0.0
+Creating working copy for https://github.com/apple/swift-argument-parser
+Working copy of https://github.com/apple/swift-argument-parser resolved at 1.7.0
+Creating working copy for https://github.com/tayloraswift/swift-png
+Working copy of https://github.com/tayloraswift/swift-png resolved at 4.5.1
+Creating working copy for https://github.com/rarestype/h
+Working copy of https://github.com/rarestype/h resolved at 1.0.1
+Creating working copy for https://github.com/apple/swift-docc-plugin
+Working copy of https://github.com/apple/swift-docc-plugin resolved at 1.4.6
+Building for debugging...
+[Constructing description]
+[Planning deferred tasks]
+[74 / 135] SwiftTerm_SwiftTermTests
+[74 / 135]
+[76 / 137] ArgumentParserToolInfo
+[78 / 145]
+[79 / 145] SwiftTermBuildInfoGenerator-product
+[86 / 201]
+[90 / 201]
+[94 / 201]
+[97 / 201]
+[99 / 201]
+[103 / 201]
+[105 / 201]
+[108 / 201]
+[110 / 201]
+[112 / 201]
+[113 / 201]
+[114 / 201]
+[117 / 201]
+[122 / 201]
+[124 / 201]
+[127 / 201] ArgumentParserToolInfo
+[134 / 202]
+[137 / 202]
+[140 / 264]
+[147 / 264]
+[153 / 264]
+[154 / 264]
+[155 / 264]
+[159 / 264]
+[164 / 264]
+[167 / 264]
+[174 / 264]
+[176 / 264]
+[177 / 264]
+[179 / 264]
+[183 / 264]
+[187 / 264]
+[190 / 264]
+[192 / 264]
+[193 / 264]
+[194 / 264]
+[198 / 264] SwiftTermBuildInfoGenerator-product
+/private/tmp/kajo-frontier.0ZRAoi/SwiftTerm-kajo/Package.swift: SwiftTermBuildInfoGenerator-product: ld: warning: search path '/Library/Developer/CommandLineTools/Developer/usr/lib' not found
+/private/tmp/kajo-frontier.0ZRAoi/SwiftTerm-kajo/Package.swift: SwiftTermBuildInfoGenerator-product: ld: warning: search path '/Library/Developer/CommandLineTools/Developer/Library/Frameworks' not found
+[201 / 264] SwiftTermBuildInfoGenerator-product
+[204 / 264] SwiftTerm
+[205 / 265]
+[209 / 265] ArgumentParser
+[210 / 265] ArgumentParser
+[220 / 342]
+[223 / 342]
+[226 / 342]
+[231 / 342] ArgumentParser
+[238 / 342]
+[244 / 342]
+[248 / 342]
+[252 / 342]
+[256 / 342]
+[261 / 342]
+[264 / 342] ArgumentParser
+[269 / 342]
+[271 / 342]
+[277 / 342]
+[280 / 342] ArgumentParser
+[281 / 342]
+[283 / 342] ArgumentParser
+[284 / 342] ArgumentParser
+[286 / 342]
+[287 / 342]
+[288 / 342]
+[290 / 342]
+[295 / 342] SwiftTerm
+[296 / 342] SwiftTerm
+[298 / 342] SwiftTerm
+[305 / 342] SwiftTerm
+[306 / 342] termcast-product
+[309 / 342] SwiftTerm
+[309 / 342]
+[316 / 343]
+[317 / 348] termcast-product
+[318 / 348] termcast-product
+[322 / 348] termcast-product
+[322 / 348]
+[324 / 349] SwiftTerm
+[326 / 351] SwiftTermFuzz-product
+/private/tmp/kajo-frontier.0ZRAoi/SwiftTerm-kajo/Sources/SwiftTerm/Mac/MacTerminalView.swift:1382:16: warning: immutable value 'terminal' was never used; consider replacing with '_' or removing it [#NoUsage]
+1380 |         // An asynchronous echo must not apply once the model has moved on to a different color.
+1381 |         // setupOptions broadcasts the defaults on every pass, and that echo can land on main after a host installed its own palette.
+1382 |         if let terminal, withTerminal({ $0.foregroundColor }) != newValue.getTerminalColor() { return }
+     |                `- warning: immutable value 'terminal' was never used; consider replacing with '_' or removing it [#NoUsage]
+1383 |         settingFg = true
+1384 |         _nativeFg = newValue
+
+/private/tmp/kajo-frontier.0ZRAoi/SwiftTerm-kajo/Sources/SwiftTerm/Mac/MacTerminalView.swift:1394:16: warning: immutable value 'terminal' was never used; consider replacing with '_' or removing it [#NoUsage]
+1392 |         // Stale-echo guard, see setNativeForegroundColorFromTerminal.
+1393 |         // The setup-time default stamp used to echo a black background that overwrote a host background for one frame.
+1394 |         if let terminal, withTerminal({ $0.backgroundColor }) != newValue.getTerminalColor() { return }
+     |                `- warning: immutable value 'terminal' was never used; consider replacing with '_' or removing it [#NoUsage]
+1395 |         settingBg = true
+1396 |         // The terminal model stores RGB only. Keep the host opacity when its
+
+/private/tmp/kajo-frontier.0ZRAoi/SwiftTerm-kajo/Sources/SwiftTerm/Mac/MacTerminalView.swift:4829:45: warning: 'init(cString:)' is deprecated: Use String(decoding: array, as: UTF8.self) instead, after truncating the null termination. [#DeprecatedDeclaration]
+4827 |         var buffer = [CChar](repeating: 0, count: Int(MAXHOSTNAMELEN) + 1)
+4828 |         guard gethostname(&buffer, buffer.count - 1) == 0 else { return false }
+4829 |         return shortName(host) == shortName(String(cString: buffer))
+     |                                             `- warning: 'init(cString:)' is deprecated: Use String(decoding: array, as: UTF8.self) instead, after truncating the null termination. [#DeprecatedDeclaration]
+4830 |     }
+4831 | }
+
+[#DeprecatedDeclaration]: <https://docs.swift.org/compiler/documentation/diagnostics/deprecated-declaration>
+[#NoUsage]: <https://docs.swift.org/compiler/documentation/diagnostics/no-usage>
+[328 / 351] SwiftTerm
+[330 / 351] SwiftTerm/private/tmp/kajo-frontier.0ZRAoi/SwiftTerm-kajo/Package.swift: SwiftTerm: ld: warning: search path '/Library/Developer/CommandLineTools/Developer/Library/Frameworks' not found
+
+/private/tmp/kajo-frontier.0ZRAoi/SwiftTerm-kajo/Package.swift: termcast-product: ld: warning: search path '/Library/Developer/CommandLineTools/Developer/usr/lib' not found
+/private/tmp/kajo-frontier.0ZRAoi/SwiftTerm-kajo/Package.swift: termcast-product: ld: warning: search path '/Library/Developer/CommandLineTools/Developer/Library/Frameworks' not found
+[337 / 352] termcast-product
+/private/tmp/kajo-frontier.0ZRAoi/SwiftTerm-kajo/Package.swift: SwiftTermFuzz-product: ld: warning: search path '/Library/Developer/CommandLineTools/Developer/usr/lib' not found
+/private/tmp/kajo-frontier.0ZRAoi/SwiftTerm-kajo/Package.swift: SwiftTermFuzz-product: ld: warning: search path '/Library/Developer/CommandLineTools/Developer/Library/Frameworks' not found
+error: /private/tmp/kajo-frontier.0ZRAoi/SwiftTerm-kajo/Tests/SwiftTermTests/BackingScaleCellDimensionTests.swift:5:8 unable to resolve module dependency: 'XCTest'
+error: SwiftDriver SwiftTermTests normal arm64 com.apple.xcode.tools.swift.compiler failed with a nonzero exit code. Command line:     cd /private/tmp/kajo-frontier.0ZRAoi
+    builtin-SwiftDriver -- /Library/Developer/CommandLineTools/usr/bin/swiftc -parse-as-library -module-name SwiftTermTests -Onone @/private/tmp/kajo-frontier.0ZRAoi/SwiftTerm-kajo/.build/out/Intermediates.noindex/SwiftTerm.build/Debug/SwiftTermTests-p.build/Objects-normal/arm64/SwiftTermTests.SwiftFileList -DSWIFT_PACKAGE -DDEBUG -DSWIFT_MODULE_RESOURCE_BUNDLE_AVAILABLE -DPortableGraphics -DXcode -enable-experimental-feature DebugDescriptionMacro -sdk /Library/Developer/CommandLineTools/SDKs/MacOSX27.2.sdk -target arm64-apple-macos12.0 -g -module-cache-path /private/tmp/kajo-frontier.0ZRAoi/SwiftTerm-kajo/.build/out/ModuleCache.noindex -Xfrontend -serialize-debugging-options -enable-testing -index-store-path /private/tmp/kajo-frontier.0ZRAoi/SwiftTerm-kajo/.build/out -Xcc -D_LIBCPP_HARDENING_MODE\=_LIBCPP_HARDENING_MODE_DEBUG -swift-version 6 -I /private/tmp/kajo-frontier.0ZRAoi/SwiftTerm-kajo/.build/out/Products/Debug -Isystem /Library/Developer/CommandLineTools/Developer/usr/lib -F /private/tmp/kajo-frontier.0ZRAoi/SwiftTerm-kajo/.build/out/Products/Debug/PackageFrameworks -F /private/tmp/kajo-frontier.0ZRAoi/SwiftTerm-kajo/.build/out/Products/Debug -F /Library/Developer/CommandLineTools/Library/Developer/Frameworks -F /Library/Developer/CommandLineTools/Developer/Library/Frameworks -c -j12 -enable-batch-mode -incremental -Xcc -ivfsstatcache -Xcc /private/tmp/kajo-frontier.0ZRAoi/SwiftTerm-kajo/.build/out/SDKStatCaches.noindex/macosx27.2-26B118-a0facfad118c1a7a18f0aad9463f65495818d34bafcb1249783cb8b2c4efe0a2.sdkstatcache -output-file-map /private/tmp/kajo-frontier.0ZRAoi/SwiftTerm-kajo/.build/out/Intermediates.noindex/SwiftTerm.build/Debug/SwiftTermTests-p.build/Objects-normal/arm64/SwiftTermTests-OutputFileMap.json -save-temps -no-color-diagnostics -explicit-module-build -module-cache-path /private/tmp/kajo-frontier.0ZRAoi/SwiftTerm-kajo/.build/out/Intermediates.noindex/SwiftExplicitPrecompiledModules -clang-scanner-module-cache-path /private/tmp/kajo-frontier.0ZRAoi/SwiftTerm-kajo/.build/out/ModuleCache.noindex -sdk-module-cache-path /private/tmp/kajo-frontier.0ZRAoi/SwiftTerm-kajo/.build/out/SDKExplicitPrecompiledModules -emit-dependencies -emit-module -emit-module-path /private/tmp/kajo-frontier.0ZRAoi/SwiftTerm-kajo/.build/out/Intermediates.noindex/SwiftTerm.build/Debug/SwiftTermTests-p.build/Objects-normal/arm64/SwiftTermTests.swiftmodule -serialize-diagnostics -dependency-scan-serialize-diagnostics-path /private/tmp/kajo-frontier.0ZRAoi/SwiftTerm-kajo/.build/out/Intermediates.noindex/SwiftTerm.build/Debug/SwiftTermTests-p.build/Objects-normal/arm64/SwiftTermTests-dependency-scan.dia -validate-clang-modules-once -clang-build-session-file /private/tmp/kajo-frontier.0ZRAoi/SwiftTerm-kajo/.build/out/ModuleCache.noindex/Session.modulevalidation -Xcc -fmodules-prune-interval\=86400 -Xcc -fmodules-prune-after\=345600 -package-name swiftterm_kajo -emit-const-values -const-gather-protocols-list /private/tmp/kajo-frontier.0ZRAoi/SwiftTerm-kajo/.build/out/Intermediates.noindex/SwiftTerm.build/Debug/SwiftTermTests-p.build/Objects-normal/arm64/SwiftTermTests_const_extract_protocols.json -Xcc -I/private/tmp/kajo-frontier.0ZRAoi/SwiftTerm-kajo/.build/out/Products/Debug/include -Xcc -I/private/tmp/kajo-frontier.0ZRAoi/SwiftTerm-kajo/.build/out/Intermediates.noindex/SwiftTerm.build/Debug/SwiftTermTests-p.build/DerivedSources-normal/arm64 -Xcc -I/private/tmp/kajo-frontier.0ZRAoi/SwiftTerm-kajo/.build/out/Intermediates.noindex/SwiftTerm.build/Debug/SwiftTermTests-p.build/DerivedSources/arm64 -Xcc -I/private/tmp/kajo-frontier.0ZRAoi/SwiftTerm-kajo/.build/out/Intermediates.noindex/SwiftTerm.build/Debug/SwiftTermTests-p.build/DerivedSources -Xcc -DSWIFT_PACKAGE -Xcc -DDEBUG\=1 -working-directory /private/tmp/kajo-frontier.0ZRAoi -experimental-emit-module-separately -disable-cmo
+error: Build failed
+error: fatalError

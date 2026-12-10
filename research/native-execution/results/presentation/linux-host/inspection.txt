@@ -1,0 +1,20 @@
+backend=PangoCairo ARGB32 bitmap
+geometry=[80, 24, 5, 1, 0, 1, 0, 0, 0]
+input_bytes=6100
+width_px=960 height_px=576 selection_changed_pixels=4582
+cold_draw_ns=5544566
+dirty_full_equal=true deselect_restores_exact_bytes=true
+text=":"	font=system monospace + Pango fallback	missing=0
+text=">"	font=system monospace + Pango fallback	missing=0
+text="N"	font=system monospace + Pango fallback	missing=0
+text="a"	font=system monospace + Pango fallback	missing=0
+text="b"	font=system monospace + Pango fallback	missing=0
+text="c"	font=system monospace + Pango fallback	missing=0
+text="e"	font=system monospace + Pango fallback	missing=0
+text="e\u{301}"	font=system monospace + Pango fallback	missing=0
+text="i"	font=system monospace + Pango fallback	missing=0
+text="l"	font=system monospace + Pango fallback	missing=0
+text="t"	font=system monospace + Pango fallback	missing=0
+text="v"	font=system monospace + Pango fallback	missing=0
+text="界"	font=system monospace + Pango fallback	missing=1
+text="🧪"	font=system monospace + Pango fallback	missing=1

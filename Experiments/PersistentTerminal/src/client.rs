@@ -1,0 +1,831 @@
+use crate::{
+    bad, io, lease,
+    protocol::*,
+    registry::{secret, send},
+    rpc, wire,
+};
+use std::{
+    env,
+    io::{IsTerminal, Read, Result, Write},
+    os::unix::net::UnixStream,
+    path::Path,
+    process::{Child, Command, Stdio},
+    sync::{Arc, Mutex, mpsc},
+    thread,
+    time::{Duration, Instant},
+};
+type Sink = Arc<Mutex<std::io::Stdout>>;
+fn emit(out: &Sink, k: u8, n: u64, b: &[u8]) -> Result<()> {
+    send(&mut *out.lock().map_err(|_| bad("output closed"))?, k, n, b)
+}
+pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str) -> Result<()> {
+    let query = |op, key, data| rpc(dir, Req { op, key, inc, data });
+    if query(CAPS, [0; 32], vec![])?.as_slice() != PROFILE {
+        return Err(bad("incompatible owner profile"));
+    }
+    let mut view = UnixStream::connect(dir.join("socket"))?;
+    io::peer(&view)?;
+    Req {
+        op: B,
+        key: [0; 32],
+        inc,
+        data: u32::MAX.to_le_bytes().to_vec(),
+    }
+    .write(&mut view)?;
+    let (k, seq, p) = super::protocol::read(&mut view)?;
+    if k != ROWS {
+        return Err(bad("initial state unavailable"));
+    }
+    let out = Arc::new(Mutex::new(std::io::stdout()));
+    emit(&out, CAPS, seq, PROFILE)?;
+    emit(&out, k, seq, &p)?;
+    enum Msg {
+        Command(u8, Vec<u8>),
+        Done,
+        Lost,
+    }
+    let (tx, rx) = mpsc::sync_channel(8);
+    {
+        let tx = tx.clone();
+        let out = out.clone();
+        thread::spawn(move || {
+            let ended = loop {
+                match super::protocol::read(&mut view) {
+                    Ok((k, n, p)) if k == ROWS || k == END => {
+                        if emit(&out, k, n, &p).is_err() {
+                            break false;
+                        }
+                        if k == END {
+                            break true;
+                        }
+                    }
+                    _ => break false,
+                }
+            };
+            let _ = tx.send(if ended { Msg::Done } else { Msg::Lost });
+        });
+    }
+    thread::spawn(move || {
+        let mut r = std::io::stdin().lock();
+        while let Ok((op, _, b)) = super::protocol::read(&mut r) {
+            if b.len() > 8192 || tx.send(Msg::Command(op, b)).is_err() {
+                break;
+            }
+        }
+        let _ = tx.send(Msg::Done);
+    });
+    let mut token = None;
+
+    let result = (|| {
+        if policy == "control" {
+            token = Some(lease(dir, inc, secret(dir)?, 5000)?);
+            emit(&out, ACK, 0, b"controller")?
+        } else {
+            emit(&out, ACK, 0, b"observer")?
+        }
+        loop {
+            match rx.recv_timeout(Duration::from_secs(1)) {
+                Ok(Msg::Command(op, b)) => {
+                    let action = (|| -> Result<()> {
+                        match op {
+                            ACQUIRE if policy != "observe" && token.is_none() => {
+                                token = Some(lease(dir, inc, secret(dir)?, 5000)?);
+
+                                emit(&out, ACK, 0, b"controller")?;
+                            }
+                            RENEW => {
+                                if let Some(t) = token
+                                    && query(RENEW, t, vec![]).is_err()
+                                {
+                                    token = None;
+                                    emit(&out, ACK, 0, b"observer")?;
+                                    return Err(bad("control expired; take control again"));
+                                }
+                            }
+                            PAGE => {
+                                let p = query(PAGE, [0; 32], b)?;
+                                emit(&out, PAGE, 0, &p)?
+                            }
+                            RELEASE => {
+                                if let Some(t) = token.take() {
+                                    query(RELEASE, t, vec![])?;
+                                }
+                                emit(&out, ACK, 0, b"observer")?;
+                            }
+                            INPUT | KEY | SIZE | MOUSE => {
+                                query(
+                                    op,
+                                    token.ok_or_else(|| bad("read-only: take control first"))?,
+                                    b,
+                                )?;
+                            }
+                            _ => return Err(bad("operation denied for attachment")),
+                        }
+                        Ok(())
+                    })();
+                    if let Err(e) = action {
+                        emit(&out, ERR, 0, e.to_string().as_bytes())?
+                    }
+                }
+                Ok(Msg::Lost) => return Err(bad("host unavailable, terminal outcome unknown")),
+                Ok(Msg::Done) | Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+        }
+    })();
+    if let Some(t) = token {
+        let _ = query(RELEASE, t, vec![]);
+    }
+    result
+}
+fn inert(s: &str) -> bool {
+    s.starts_with('/')
+        && s.len() < 512
+        && s.split('/').skip(1).all(|p| {
+            !p.is_empty()
+                && p != "."
+                && p != ".."
+                && p.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        })
+}
+fn start(alias: Option<&str>) -> Result<Child> {
+    let mut cmd = if let Some(alias) = alias {
+        if alias.is_empty()
+            || alias.starts_with('-')
+            || !alias
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+        {
+            return Err(bad("invalid SSH alias"));
+        }
+        let mut c = Command::new("/usr/bin/ssh");
+        if let Some(cfg) = env::var_os("KAJO_SSH_CONFIG") {
+            c.arg("-F").arg(cfg);
+        }
+        c.args([
+            "-T",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "StrictHostKeyChecking=yes",
+            "-o",
+            "ForwardAgent=no",
+            "-o",
+            "ForwardX11=no",
+            "-o",
+            "ClearAllForwardings=yes",
+            "-o",
+            "ControlMaster=no",
+            "-o",
+            "ControlPath=none",
+            "-o",
+            "ServerAliveInterval=10",
+            "-o",
+            "ServerAliveCountMax=3",
+            "--",
+            alias,
+        ]);
+        let bin = env::var("KAJO_REMOTE_HOST_BIN").unwrap_or_else(|_| "kajo-host".into());
+        if bin != "kajo-host" && !inert(&bin) {
+            return Err(bad("unsafe remote helper path"));
+        }
+        c.arg(bin).stderr(Stdio::null());
+        c
+    } else {
+        Command::new(env::current_exe()?)
+    };
+    cmd.arg("rpc")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+}
+const HELP: &str = "kajo terminal [--ssh ALIAS] new NAME [HOST_DIRECTORY [PROJECT]] | create NAME [HOST_DIRECTORY [PROJECT]] | list | inspect HANDLE | attach HANDLE [--control|--observe] | history HANDLE [START [LIMIT [SEQUENCE]]] | search HANDLE TEXT | result HANDLE FILE:LINE MESSAGE | stop HANDLE | remove HANDLE [--lost]\nAttached view: Ctrl-] d detach, Ctrl-] a take control, Ctrl-] r release, Ctrl-] h history. An observer never changes the PTY.";
+pub(super) fn front(mut a: Vec<String>) -> Result<()> {
+    if a.is_empty() || a == ["--help"] {
+        println!("{HELP}");
+        return Ok(());
+    }
+    let alias = if a.first().is_some_and(|s| s == "--ssh") {
+        if a.len() < 3 {
+            return Err(bad(HELP));
+        }
+        let s = a.remove(1);
+        a.remove(0);
+        Some(s)
+    } else {
+        None
+    };
+    let mut created = None;
+    if a.first().is_some_and(|s| s == "new") {
+        if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+            return Err(bad("new needs a terminal; use create for scripting"));
+        }
+        a[0] = "create".into();
+        let mut c = start(alias.as_deref())?;
+        let mut w = c.stdin.take().unwrap();
+        send(&mut w, CAPS, 0, &serde_json::to_vec(&a)?)?;
+        drop(w);
+        let (k, _, b) = super::protocol::read(&mut c.stdout.take().unwrap())?;
+        let exit = c.wait()?;
+        if k != ACK || !exit.success() {
+            return Err(bad(&clean(&b)));
+        }
+        let id = clean(&b);
+        if id.len() != 98 || !id.split(':').all(|i| io::unhex::<16>(i).is_ok()) {
+            return Err(bad("malformed created handle"));
+        }
+        eprintln!("Created {id}");
+        a = vec!["attach".into(), id.clone(), "--control".into()];
+        created = Some(id);
+    }
+    let attach = a.first().is_some_and(|x| x == "attach");
+    if attach {
+        if !(2..=3).contains(&a.len())
+            || !std::io::stdin().is_terminal()
+            || !std::io::stdout().is_terminal()
+        {
+            return Err(bad("attach needs a handle and an interactive terminal"));
+        }
+        let policy = match a.get(2).map(String::as_str) {
+            None => "interactive",
+            Some("--control") => "control",
+            Some("--observe") => "observe",
+            _ => return Err(bad(HELP)),
+        };
+        a.truncate(2);
+        a.push(policy.into());
+    }
+    let mut c = start(alias.as_deref())?;
+    let mut w = c.stdin.take().unwrap();
+    let mut r = c.stdout.take().unwrap();
+    send(&mut w, CAPS, 0, &serde_json::to_vec(&a)?)?;
+    let res = if attach {
+        interactive(&mut w, r)
+    } else {
+        let (k, _, b) = super::protocol::read(&mut r)?;
+        if k == ACK {
+            let (out, partial) = management_output(&a[0], &b)?;
+            println!("{out}");
+            if partial {
+                std::process::exit(4)
+            }
+            Ok(())
+        } else {
+            Err(bad(&clean(&b)))
+        }
+    };
+    drop(w);
+    if attach && res.is_err() {
+        let _ = c.kill();
+    }
+    let x = c.wait()?;
+    res?;
+    if let Some(id) = created {
+        println!("Detached. Reattach with this handle: {id}");
+    }
+    if !x.success() {
+        return Err(bad("connection ended without confirmation"));
+    }
+    Ok(())
+}
+pub(super) fn management_output<'a>(operation: &str, b: &'a [u8]) -> Result<(&'a str, bool)> {
+    let out = std::str::from_utf8(b)
+        .map_err(|_| bad("invalid management response"))?
+        .trim_end_matches('\n');
+    if out.chars().any(char::is_control) {
+        return Err(bad("unsafe management response"));
+    }
+    let partial = if matches!(operation, "list" | "inspect" | "history" | "search") {
+        let v: serde_json::Value = serde_json::from_str(out)?;
+        v.get("partial").and_then(|x| x.as_bool()) == Some(true)
+    } else {
+        false
+    };
+    // Validate the actual output bytes. JSON reserialization can emit literal C1.
+    Ok((out, partial))
+}
+fn clean(b: &[u8]) -> String {
+    String::from_utf8_lossy(b)
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(256)
+        .collect()
+}
+struct Tty(libc::termios);
+impl Tty {
+    fn new() -> Result<Self> {
+        let mut t = unsafe { std::mem::zeroed() };
+        if unsafe { libc::tcgetattr(0, &mut t) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let old = t;
+        unsafe { libc::cfmakeraw(&mut t) }
+        if unsafe { libc::tcsetattr(0, libc::TCSANOW, &t) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Self(old))
+    }
+}
+impl Drop for Tty {
+    fn drop(&mut self) {
+        unsafe {
+            libc::tcsetattr(0, libc::TCSANOW, &self.0);
+        }
+        let _ = std::io::stdout().write_all(
+            b"\x1b[0m\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?25h\x1b[?1049l",
+        );
+        let _ = std::io::stdout().flush();
+    }
+}
+fn geometry() -> (u16, u16) {
+    let mut sz: libc::winsize = unsafe { std::mem::zeroed() };
+    if unsafe { libc::ioctl(0, libc::TIOCGWINSZ, &mut sz) } < 0 {
+        return (80, 24);
+    }
+    (sz.ws_col.max(1), sz.ws_row.max(2))
+}
+fn paint(
+    old: &wire::View,
+    v: &wire::View,
+    notice: &str,
+    geo: (u16, u16),
+    fresh: bool,
+) -> Result<()> {
+    let mut out = b"\x1b[?2026h".to_vec();
+    let (cols, rows) = geo;
+    let all = fresh || old.meta[..2] != v.meta[..2];
+    if all {
+        out.extend(b"\x1b[0m\x1b[2J")
+    }
+    out.extend(b"\x1b[?25l");
+    for (y, row) in v.rows.iter().take(usize::from(rows - 1)).enumerate() {
+        if !all && old.rows.get(y) == Some(row) {
+            continue;
+        }
+        let mut previous = Vec::new();
+        if !all && let Some(row) = old.rows.get(y) {
+            wire::read_cells(row, v.meta[0], |_, w, f, s, fg, bg| {
+                previous.push((w, f, s, fg, bg))
+            })
+            .map_err(bad)?;
+        }
+        let mut last = None;
+        let mut next = None;
+        wire::read_cells(row, v.meta[0], |x, width, flags, s, fg, bg| {
+            if x >= cols
+                || width >= 2
+                || (width == 1 && x + 1 >= cols)
+                || previous.get(x as usize) == Some(&(width, flags, s, fg, bg))
+                || (all && s.is_empty() && bg.is_none() && flags == 0)
+            {
+                return;
+            }
+            if next != Some(x) {
+                write!(out, "\x1b[{};{}H", y + 1, x + 1).unwrap();
+            }
+            if last != Some((flags, fg, bg)) {
+                out.extend(b"\x1b[0");
+                for (bit, code) in [
+                    (0, 1),
+                    (1, 3),
+                    (2, 2),
+                    (3, 5),
+                    (4, 7),
+                    (5, 8),
+                    (6, 9),
+                    (7, 53),
+                ] {
+                    if flags & (1 << bit) != 0 {
+                        write!(out, ";{code}").unwrap()
+                    }
+                }
+                if flags >> 8 != 0 {
+                    out.extend(b";4")
+                }
+                for (base, color) in [(38, fg), (48, bg)] {
+                    if let Some([r, g, b]) = color {
+                        write!(out, ";{base};2;{r};{g};{b}").unwrap()
+                    }
+                }
+                out.push(b'm');
+                last = Some((flags, fg, bg));
+            }
+            out.extend(if s.is_empty() { b" " } else { s.as_bytes() });
+            next = if s.is_ascii() { Some(x + 1) } else { None };
+        })
+        .map_err(bad)?;
+    }
+    write!(
+        out,
+        "\x1b[{};1H\x1b[0m\x1b[2K{}",
+        rows,
+        notice
+            .chars()
+            .take(cols.saturating_sub(1) as usize)
+            .collect::<String>()
+    )?;
+    if v.meta[5] == 1 && v.meta[2] < cols && v.meta[3] < rows - 1 {
+        write!(out, "\x1b[{};{}H\x1b[?25h", v.meta[3] + 1, v.meta[2] + 1)?
+    }
+    out.extend(b"\x1b[?2026l");
+    let mut w = std::io::stdout().lock();
+    w.write_all(&out)?;
+    w.flush()
+}
+#[derive(Default)]
+struct Keys {
+    pending: Vec<u8>,
+    prefix: bool,
+    paste: bool,
+}
+impl Keys {
+    fn next(
+        &mut self,
+        buf: &[u8],
+        flush: bool,
+        mut op: impl FnMut(u8, &[u8]) -> Result<()>,
+    ) -> Result<bool> {
+        self.pending.extend_from_slice(buf);
+        let mut raw = vec![];
+        let mut i = 0;
+        while i < self.pending.len() {
+            let rem = &self.pending[i..];
+            let c = rem[0];
+            if self.prefix {
+                self.prefix = false;
+                i += 1;
+                match c {
+                    b'd' => return Ok(false),
+                    b'a' => op(ACQUIRE, &[])?,
+                    b'r' => op(RELEASE, &[])?,
+                    b'h' => op(PAGE, &[])?,
+                    29 => raw.push(29),
+                    _ => {}
+                }
+                continue;
+            }
+            if c == 29 && !self.paste {
+                if !raw.is_empty() {
+                    op(INPUT, &raw)?;
+                    raw.clear()
+                }
+                self.prefix = true;
+                i += 1;
+                continue;
+            }
+            if !self.paste && rem.starts_with(b"\x1b[<") {
+                if let Some(end) = rem.iter().take(40).position(|b| *b == b'M' || *b == b'm') {
+                    if let Ok(s) = std::str::from_utf8(&rem[3..end]) {
+                        let v: Vec<u16> = s.split(';').filter_map(|s| s.parse().ok()).collect();
+                        if let [button, x, y] = v[..]
+                            && button <= 127
+                        {
+                            if !raw.is_empty() {
+                                op(INPUT, &raw)?;
+                                raw.clear()
+                            }
+                            let mut b = vec![button as u8, u8::from(rem[end] == b'm')];
+                            b.extend(x.to_le_bytes());
+                            b.extend(y.to_le_bytes());
+                            op(MOUSE, &b)?;
+                        }
+                    }
+                    i += end + 1;
+                    continue;
+                } else if rem.len() < 40 && !flush {
+                    break;
+                }
+            }
+            if c == 27 {
+                let mut matched = false;
+                let mut wait = false;
+                for (seq, key) in [
+                    (b"\x1b[200~".as_slice(), b"paste-start".as_slice()),
+                    (b"\x1b[201~", b"paste-end"),
+                    (b"\x1b[A", b"A"),
+                    (b"\x1b[B", b"B"),
+                    (b"\x1b[C", b"C"),
+                    (b"\x1b[D", b"D"),
+                    (b"\x1b[H", b"H"),
+                    (b"\x1b[F", b"F"),
+                ] {
+                    if self.paste && key != b"paste-end" {
+                        continue;
+                    }
+                    if rem.starts_with(seq) {
+                        if !raw.is_empty() {
+                            op(INPUT, &raw)?;
+                            raw.clear()
+                        }
+                        op(KEY, key)?;
+                        self.paste = key == b"paste-start";
+                        i += seq.len();
+                        matched = true;
+                        break;
+                    }
+                    if seq.starts_with(rem) {
+                        wait = true
+                    }
+                }
+                if matched {
+                    continue;
+                }
+                if wait && !flush {
+                    break;
+                }
+            }
+            raw.push(c);
+            i += 1;
+        }
+        if !raw.is_empty() {
+            op(INPUT, &raw)?
+        }
+        self.pending.drain(..i);
+        Ok(true)
+    }
+}
+fn interactive(w: &mut impl Write, mut reader: impl Read + Send + 'static) -> Result<()> {
+    let (k, _, b) = super::protocol::read(&mut reader)?;
+    if k != CAPS || b != PROFILE {
+        return Err(if k == ERR {
+            bad(&clean(&b))
+        } else {
+            bad("incompatible attachment profile")
+        });
+    }
+    let (k, mut seq, p) = super::protocol::read(&mut reader)?;
+    if k != ROWS {
+        return Err(bad("missing initial viewport"));
+    }
+    let mut view = wire::View::default();
+    view.apply(&p).map_err(bad)?;
+    let _signals = signals::Guard::install()?;
+    let _tty = Tty::new()?;
+    {
+        let mut out = std::io::stdout().lock();
+        out.write_all(b"\x1b[?1049h\x1b[?2004h")?;
+        out.flush()?;
+    }
+    let (tx, rx) = mpsc::sync_channel(8);
+    use std::os::fd::AsRawFd;
+    let (mut notify, mut wake) = UnixStream::pair()?;
+    wake.set_nonblocking(true)?;
+    thread::spawn(move || {
+        loop {
+            let r = super::protocol::read(&mut reader);
+            let done = r.is_err();
+            if tx.send(r).is_err() || notify.write_all(&[1]).is_err() || done {
+                break;
+            }
+        }
+    });
+    let mut geo = geometry();
+    let mut ctl = false;
+    let mut notice = "Connecting".to_owned();
+    let mut page: Option<(u32, u64, Vec<String>)> = None;
+    let mut keys = Keys::default();
+    let mut heartbeat = Instant::now();
+    let mut ended = false;
+    let mut mouse_mode = 0u16;
+    paint(&Default::default(), &view, &notice, geo, true)?;
+    loop {
+        if signals::STOP.load(std::sync::atomic::Ordering::Relaxed) {
+            return Ok(());
+        }
+        if ctl && heartbeat.elapsed() >= Duration::from_secs(1) {
+            send(w, RENEW, 0, &[])?;
+            heartbeat = Instant::now();
+        }
+        let mut old = None;
+        let mut redraw = false;
+        for _ in 0..if ended { 0 } else { 8 } {
+            let msg = match rx.try_recv() {
+                Ok(m) => m,
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(_) => return Err(bad("disconnected; execution outcome unknown")),
+            };
+            let (k, n, p) = msg.map_err(|_| bad("disconnected; execution outcome unknown"))?;
+            match k {
+                ROWS => {
+                    if n != seq.checked_add(1).ok_or_else(|| bad("sequence overflow"))? {
+                        return Err(bad("update gap; detach and reattach"));
+                    }
+                    seq = n;
+                    old.get_or_insert_with(|| view.clone());
+                    view.apply(&p).map_err(bad)?;
+                    redraw = true
+                }
+                ACK => {
+                    ctl = p == b"controller";
+                    notice = format!(
+                        "{}  |  Ctrl-] d detach, a control, r release, h history",
+                        clean(&p)
+                    );
+                    if ctl {
+                        resize(w, geo)?
+                    }
+                    redraw = true
+                }
+                PAGE => {
+                    let v: serde_json::Value = serde_json::from_slice(&p)?;
+                    let lines: Vec<String> = serde_json::from_value(v["lines"].clone())?;
+                    if lines.len() > 64 || lines.iter().any(|l| l.chars().any(char::is_control)) {
+                        return Err(bad("invalid history text"));
+                    }
+                    page = Some((
+                        v["start"].as_u64().ok_or_else(|| bad("page start"))? as u32,
+                        v["sequence"].as_u64().ok_or_else(|| bad("page cut"))?,
+                        lines,
+                    ));
+                    redraw = true;
+                }
+                ERR => {
+                    notice = clean(&p);
+                    page = None;
+                    old = Some(Default::default());
+                    redraw = true
+                }
+                END => {
+                    ended = true;
+                    page = None;
+                    old = Some(Default::default());
+                    ctl = false;
+                    notice = "Terminal stream ended | Ctrl-] d detach".into();
+                    redraw = true;
+                    break;
+                }
+                _ => return Err(bad("invalid update")),
+            }
+        }
+        let desired = if ctl && !ended && page.is_none() {
+            view.meta[9]
+        } else {
+            0
+        };
+        if desired != mouse_mode {
+            let mut out = std::io::stdout().lock();
+            out.write_all(b"\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l")?;
+            if desired > 0 {
+                write!(
+                    out,
+                    "\x1b[?1006h\x1b[?{}h",
+                    match desired {
+                        1 => 1000,
+                        2 => 1002,
+                        _ => 1003,
+                    }
+                )?;
+            }
+            out.flush()?;
+            mouse_mode = desired;
+        }
+        let g = geometry();
+        let changed = g != geo;
+        if changed {
+            geo = g;
+            if ctl {
+                resize(w, geo)?
+            }
+        }
+        if redraw || changed {
+            if let Some((start, _, lines)) = &page {
+                let mut out = std::io::stdout().lock();
+                write!(out, "\x1b[?25l\x1b[0m\x1b[2J")?;
+                for (y, line) in lines
+                    .iter()
+                    .take(geo.1.saturating_sub(1) as usize)
+                    .enumerate()
+                {
+                    write!(
+                        out,
+                        "\x1b[{};1H{}",
+                        y + 1,
+                        line.chars().take(geo.0 as usize).collect::<String>()
+                    )?
+                }
+                write!(
+                    out,
+                    "\x1b[{};1HHistory from row {start} | [ older ] newer, R refresh, q live",
+                    geo.1
+                )?;
+                out.flush()?
+            } else {
+                paint(old.as_ref().unwrap_or(&view), &view, &notice, geo, changed)?;
+            }
+        }
+        let mut f = [
+            libc::pollfd {
+                fd: 0,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: if ended { -1 } else { wake.as_raw_fd() },
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let rc = unsafe {
+            libc::poll(
+                f.as_mut_ptr(),
+                2,
+                if keys.pending.is_empty() { 250 } else { 18 },
+            )
+        };
+        if rc < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut bytes = [0; 4096];
+        if f[1].revents != 0 {
+            let mut b = [0; 128];
+            let _ = wake.read(&mut b);
+        }
+        let n = if f[0].revents != 0 {
+            let n = std::io::stdin().read(&mut bytes)?;
+            if n == 0 {
+                return Ok(());
+            }
+            n
+        } else {
+            0
+        };
+        let limit = geo.1.saturating_sub(1).clamp(1, 64);
+        let last = (view.meta[8] as u32).saturating_sub(limit as u32);
+        if let Some((start, cut, _)) = &page {
+            if n > 0 {
+                let (s, t) = match bytes[0] {
+                    b'q' | 27 => {
+                        page = None;
+                        paint(&Default::default(), &view, &notice, geo, true)?;
+                        continue;
+                    }
+                    b'[' => (start.saturating_sub(limit as u32), *cut),
+                    b']' => ((start + limit as u32).min(last), *cut),
+                    b'R' => (last, u64::MAX),
+                    _ => continue,
+                };
+                page_request(w, s, limit, t)?;
+            }
+            continue;
+        }
+        if !keys.next(&bytes[..n], rc == 0, |op, b| {
+            if op == PAGE && !ended {
+                return page_request(w, last, limit, u64::MAX);
+            }
+            if !ended && (ctl || op == ACQUIRE || op == RELEASE) {
+                send(w, op, 0, b)
+            } else {
+                Ok(())
+            }
+        })? {
+            return Ok(());
+        }
+    }
+}
+fn page_request(w: &mut impl Write, start: u32, limit: u16, cut: u64) -> Result<()> {
+    let mut b = cut.to_le_bytes().to_vec();
+    b.extend(start.to_le_bytes());
+    b.extend(limit.to_le_bytes());
+    send(w, PAGE, 0, &b)
+}
+fn resize(w: &mut impl Write, (cols, rows): (u16, u16)) -> Result<()> {
+    let mut b = cols.clamp(10, 160).to_le_bytes().to_vec();
+    b.extend((rows - 1).clamp(2, 60).to_le_bytes());
+    send(w, SIZE, 0, &b)
+}
+mod signals {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    pub(super) static STOP: AtomicBool = AtomicBool::new(false);
+    extern "C" fn note(_: i32) {
+        STOP.store(true, Ordering::Relaxed);
+    }
+    pub(super) struct Guard(Vec<(i32, libc::sigaction)>);
+    impl Guard {
+        pub(super) fn install() -> std::io::Result<Self> {
+            let mut saved = Self(vec![]);
+            for sig in [libc::SIGTERM, libc::SIGHUP, libc::SIGINT] {
+                let mut a: libc::sigaction = unsafe { std::mem::zeroed() };
+                a.sa_sigaction = note as *const () as usize;
+                let mut old = unsafe { std::mem::zeroed() };
+                if unsafe { libc::sigaction(sig, &a, &mut old) } < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                saved.0.push((sig, old));
+            }
+            Ok(saved)
+        }
+    }
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            for (sig, old) in self.0.drain(..) {
+                unsafe {
+                    libc::sigaction(sig, &old, std::ptr::null_mut());
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,23 @@
+route=SSH host_os=Linux 6.8.0-151-generic aarch64 tmux=tmux 3.4 vim=VIM - Vi IMproved 9.1 (2024 Jan 02, compiled Aug 24 2026 22:13:04)
+owner_spawn_command_us=83492
+live_owner_absent_target_attach_rc=1 tmux_error=missing_session positive_inventory_before_and_after=$0:trial
+before=68735 $0 @0 %0 68736; oracle=unsaved-kajo-buffer,712983,68736,1
+abrupt_client_loss_attached=0
+after=68735 $0 @0 %0 68736 same_modified_buffer_variable_vim_pid=true
+requested_viewports=100x40,55x18 effective=55x18
+observer_flags=attached,focused,control-mode,ignore-size,read-only,UTF-8
+observer_write_response=Ok("")
+observer_resize_response=Ok("") effective=100x40
+two_writers_one_input_line=true
+before_idle_rss_kib_cpu_time=4264 00:00:00
+after_1s_idle_rss_kib_cpu_time=4264 00:00:00
+flood_done=true elapsed_with_samples_us=551356 control_rx_total=8255415 clients=attached,focused,control-mode,UTF-8;attached,focused,control-mode,pause-after=1,UTF-8
+after_flood_rss_kib_cpu_time=13672 00:00:00 marker_probe_queue_evictions=2835
+original_owner_pid_absent=true successful_ps_with_pid1_sentinel=true
+stopped_owner_attach_rc=1 exact_private_endpoint_no_server=true subsequent_noncreating_inventory=no_server positive_host_roundtrip=true
+replacement_endpoint=same
+owner_kill_disconnect=true missing_target_refused=true replacement=71050 $0 @0 %0 71051; old=68735 $0 @0 %0 68736
+owner_sessions=1 owner_rss_kib_cpu_time=4096 00:00:00
+owner_sessions=8 owner_rss_kib_cpu_time=4172 00:00:00
+owner_sessions=16 owner_rss_kib_cpu_time=4228 00:00:00
+result=PASS

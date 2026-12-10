@@ -1,0 +1,225 @@
+metric,path,flood,sample,us
+00:00:00.003 [ERROR] [xwayland/server.c:454] Cannot find Xwayland binary "/usr/bin/Xwayland"
+00:00:00.003 [ERROR] [../cage.c:508] Cannot create XWayland server
+00:00:00.019 [ERROR] [backend/x11/backend.c:711] X11 error: op 18:0, code 5, sequence 27, value 0
+00:00:00.019 [ERROR] [backend/x11/backend.c:711] X11 error: op 18:0, code 5, sequence 28, value 0
+00:00:00.019 [ERROR] [backend/x11/backend.c:711] X11 error: op 18:0, code 5, sequence 29, value 0
+libEGL warning: failed to get driver name for fd -1
+
+libEGL warning: MESA-LOADER: failed to retrieve device information
+
+libEGL warning: failed to get driver name for fd -1
+
+MESA: error: ZINK: vkCreateInstance failed (VK_ERROR_INCOMPATIBLE_DRIVER)
+libEGL warning: egl: failed to create dri2 screen
+startup,direct,false,0,235126
+00:00:00.322 [ERROR] [backend/x11/backend.c:711] X11 error: op 18:0, code 5, sequence 48, value 0
+key_to_wayland_composited_pixel,direct,false,0,21657
+key_to_wayland_composited_pixel,direct,false,1,17597
+key_to_wayland_composited_pixel,direct,false,2,17572
+key_to_wayland_composited_pixel,direct,false,3,33341
+key_to_wayland_composited_pixel,direct,false,4,31433
+key_to_wayland_composited_pixel,direct,false,5,30038
+key_to_wayland_composited_pixel,direct,false,6,24073
+key_to_wayland_composited_pixel,direct,false,7,20764
+key_to_wayland_composited_pixel,direct,false,8,21392
+key_to_wayland_composited_pixel,direct,false,9,19044
+key_to_wayland_composited_pixel,direct,false,10,18785
+key_to_wayland_composited_pixel,direct,false,11,32573
+key_to_wayland_composited_pixel,direct,false,12,19252
+key_to_wayland_composited_pixel,direct,false,13,31390
+key_to_wayland_composited_pixel,direct,false,14,29729
+key_to_wayland_composited_pixel,direct,false,15,22782
+key_to_wayland_composited_pixel,direct,false,16,22514
+key_to_wayland_composited_pixel,direct,false,17,20572
+key_to_wayland_composited_pixel,direct,false,18,19560
+key_to_wayland_composited_pixel,direct,false,19,34493
+key_to_wayland_composited_pixel,direct,false,20,33814
+key_to_wayland_composited_pixel,direct,false,21,33413
+key_to_wayland_composited_pixel,direct,false,22,30277
+key_to_wayland_composited_pixel,direct,false,23,30554
+key_to_wayland_composited_pixel,direct,false,24,22837
+key_to_wayland_composited_pixel,direct,false,25,21715
+key_to_wayland_composited_pixel,direct,false,26,21693
+key_to_wayland_composited_pixel,direct,false,27,18042
+key_to_wayland_composited_pixel,direct,false,28,18994
+key_to_wayland_composited_pixel,direct,false,29,16711
+key_to_wayland_composited_pixel,direct,false,30,15638
+key_to_wayland_composited_pixel,direct,false,31,31916
+key_to_wayland_composited_pixel,direct,false,32,32017
+key_to_wayland_composited_pixel,direct,false,33,24878
+key_to_wayland_composited_pixel,direct,false,34,21419
+key_to_wayland_composited_pixel,direct,false,35,21490
+key_to_wayland_composited_pixel,direct,false,36,19475
+key_to_wayland_composited_pixel,direct,false,37,18710
+key_to_wayland_composited_pixel,direct,false,38,33709
+key_to_wayland_composited_pixel,direct,false,39,31490
+key_to_wayland_composited_pixel,direct,false,40,32328
+key_to_wayland_composited_pixel,direct,false,41,28781
+key_to_wayland_composited_pixel,direct,false,42,22795
+key_to_wayland_composited_pixel,direct,false,43,22914
+key_to_wayland_composited_pixel,direct,false,44,20259
+key_to_wayland_composited_pixel,direct,false,45,18819
+key_to_wayland_composited_pixel,direct,false,46,19049
+key_to_wayland_composited_pixel,direct,false,47,34003
+key_to_wayland_composited_pixel,direct,false,48,34519
+key_to_wayland_composited_pixel,direct,false,49,31210
+Gdk-Message: 21:59:47.342: Error reading events from display: Broken pipe
+00:00:00.001 [ERROR] [xwayland/server.c:454] Cannot find Xwayland binary "/usr/bin/Xwayland"
+00:00:00.001 [ERROR] [../cage.c:508] Cannot create XWayland server
+00:00:00.024 [ERROR] [backend/x11/backend.c:711] X11 error: op 18:0, code 5, sequence 27, value 0
+00:00:00.024 [ERROR] [backend/x11/backend.c:711] X11 error: op 18:0, code 5, sequence 28, value 0
+00:00:00.024 [ERROR] [backend/x11/backend.c:711] X11 error: op 18:0, code 5, sequence 29, value 0
+libEGL warning: failed to get driver name for fd -1
+
+libEGL warning: MESA-LOADER: failed to retrieve device information
+
+libEGL warning: failed to get driver name for fd -1
+
+MESA: error: ZINK: vkCreateInstance failed (VK_ERROR_INCOMPATIBLE_DRIVER)
+libEGL warning: egl: failed to create dri2 screen
+startup,mux,false,0,136469
+00:00:00.164 [ERROR] [backend/x11/backend.c:711] X11 error: op 18:0, code 5, sequence 48, value 0
+key_to_wayland_composited_pixel,mux,false,0,19483
+key_to_wayland_composited_pixel,mux,false,1,18847
+key_to_wayland_composited_pixel,mux,false,2,32698
+key_to_wayland_composited_pixel,mux,false,3,34742
+key_to_wayland_composited_pixel,mux,false,4,30993
+key_to_wayland_composited_pixel,mux,false,5,29896
+key_to_wayland_composited_pixel,mux,false,6,23414
+key_to_wayland_composited_pixel,mux,false,7,21406
+key_to_wayland_composited_pixel,mux,false,8,22280
+key_to_wayland_composited_pixel,mux,false,9,19739
+key_to_wayland_composited_pixel,mux,false,10,19363
+key_to_wayland_composited_pixel,mux,false,11,33947
+key_to_wayland_composited_pixel,mux,false,12,33218
+key_to_wayland_composited_pixel,mux,false,13,30652
+key_to_wayland_composited_pixel,mux,false,14,29707
+key_to_wayland_composited_pixel,mux,false,15,23902
+key_to_wayland_composited_pixel,mux,false,16,21361
+key_to_wayland_composited_pixel,mux,false,17,37310
+key_to_wayland_composited_pixel,mux,false,18,21516
+key_to_wayland_composited_pixel,mux,false,19,34646
+key_to_wayland_composited_pixel,mux,false,20,34068
+key_to_wayland_composited_pixel,mux,false,21,33930
+key_to_wayland_composited_pixel,mux,false,22,30053
+key_to_wayland_composited_pixel,mux,false,23,29505
+key_to_wayland_composited_pixel,mux,false,24,25779
+key_to_wayland_composited_pixel,mux,false,25,20824
+key_to_wayland_composited_pixel,mux,false,26,21156
+key_to_wayland_composited_pixel,mux,false,27,19402
+key_to_wayland_composited_pixel,mux,false,28,19065
+key_to_wayland_composited_pixel,mux,false,29,33278
+key_to_wayland_composited_pixel,mux,false,30,32596
+key_to_wayland_composited_pixel,mux,false,31,31267
+key_to_wayland_composited_pixel,mux,false,32,29689
+key_to_wayland_composited_pixel,mux,false,33,22984
+key_to_wayland_composited_pixel,mux,false,34,22364
+key_to_wayland_composited_pixel,mux,false,35,20632
+key_to_wayland_composited_pixel,mux,false,36,19960
+key_to_wayland_composited_pixel,mux,false,37,18307
+key_to_wayland_composited_pixel,mux,false,38,33641
+key_to_wayland_composited_pixel,mux,false,39,31893
+key_to_wayland_composited_pixel,mux,false,40,32232
+key_to_wayland_composited_pixel,mux,false,41,29224
+key_to_wayland_composited_pixel,mux,false,42,23606
+key_to_wayland_composited_pixel,mux,false,43,21662
+key_to_wayland_composited_pixel,mux,false,44,21368
+key_to_wayland_composited_pixel,mux,false,45,19363
+key_to_wayland_composited_pixel,mux,false,46,35031
+key_to_wayland_composited_pixel,mux,false,47,32589
+key_to_wayland_composited_pixel,mux,false,48,34180
+key_to_wayland_composited_pixel,mux,false,49,31175
+Gdk-Message: 21:59:49.989: Error reading events from display: Broken pipe
+00:00:00.000 [ERROR] [xwayland/server.c:454] Cannot find Xwayland binary "/usr/bin/Xwayland"
+00:00:00.000 [ERROR] [../cage.c:508] Cannot create XWayland server
+00:00:00.020 [ERROR] [backend/x11/backend.c:711] X11 error: op 18:0, code 5, sequence 27, value 0
+00:00:00.020 [ERROR] [backend/x11/backend.c:711] X11 error: op 18:0, code 5, sequence 28, value 0
+00:00:00.020 [ERROR] [backend/x11/backend.c:711] X11 error: op 18:0, code 5, sequence 29, value 0
+libEGL warning: failed to get driver name for fd -1
+
+libEGL warning: MESA-LOADER: failed to retrieve device information
+
+libEGL warning: failed to get driver name for fd -1
+
+MESA: error: ZINK: vkCreateInstance failed (VK_ERROR_INCOMPATIBLE_DRIVER)
+libEGL warning: egl: failed to create dri2 screen
+startup,native,false,0,130977
+00:00:00.149 [ERROR] [backend/x11/backend.c:711] X11 error: op 18:0, code 5, sequence 48, value 0
+key_to_wayland_composited_pixel,native,false,0,35817
+key_to_wayland_composited_pixel,native,false,1,34835
+key_to_wayland_composited_pixel,native,false,2,33703
+key_to_wayland_composited_pixel,native,false,3,32571
+key_to_wayland_composited_pixel,native,false,4,31041
+key_to_wayland_composited_pixel,native,false,5,30219
+key_to_wayland_composited_pixel,native,false,6,39944
+key_to_wayland_composited_pixel,native,false,7,37396
+key_to_wayland_composited_pixel,native,false,8,38799
+key_to_wayland_composited_pixel,native,false,9,37339
+key_to_wayland_composited_pixel,native,false,10,37597
+key_to_wayland_composited_pixel,native,false,11,35879
+key_to_wayland_composited_pixel,native,false,12,32755
+key_to_wayland_composited_pixel,native,false,13,33295
+key_to_wayland_composited_pixel,native,false,14,30425
+key_to_wayland_composited_pixel,native,false,15,40652
+key_to_wayland_composited_pixel,native,false,16,38788
+key_to_wayland_composited_pixel,native,false,17,37224
+key_to_wayland_composited_pixel,native,false,18,36038
+key_to_wayland_composited_pixel,native,false,19,34734
+key_to_wayland_composited_pixel,native,false,20,33578
+key_to_wayland_composited_pixel,native,false,21,30334
+key_to_wayland_composited_pixel,native,false,22,33312
+key_to_wayland_composited_pixel,native,false,23,46378
+key_to_wayland_composited_pixel,native,false,24,41498
+key_to_wayland_composited_pixel,native,false,25,38570
+key_to_wayland_composited_pixel,native,false,26,38671
+key_to_wayland_composited_pixel,native,false,27,37294
+key_to_wayland_composited_pixel,native,false,28,34747
+key_to_wayland_composited_pixel,native,false,29,34524
+key_to_wayland_composited_pixel,native,false,30,31793
+key_to_wayland_composited_pixel,native,false,31,33630
+key_to_wayland_composited_pixel,native,false,32,30990
+key_to_wayland_composited_pixel,native,false,33,39711
+key_to_wayland_composited_pixel,native,false,34,38556
+key_to_wayland_composited_pixel,native,false,35,39169
+key_to_wayland_composited_pixel,native,false,36,35923
+key_to_wayland_composited_pixel,native,false,37,34342
+key_to_wayland_composited_pixel,native,false,38,33346
+key_to_wayland_composited_pixel,native,false,39,34126
+key_to_wayland_composited_pixel,native,false,40,34070
+key_to_wayland_composited_pixel,native,false,41,29745
+key_to_wayland_composited_pixel,native,false,42,41226
+key_to_wayland_composited_pixel,native,false,43,38474
+key_to_wayland_composited_pixel,native,false,44,37500
+key_to_wayland_composited_pixel,native,false,45,35020
+key_to_wayland_composited_pixel,native,false,46,35058
+key_to_wayland_composited_pixel,native,false,47,34871
+key_to_wayland_composited_pixel,native,false,48,31434
+key_to_wayland_composited_pixel,native,false,49,31063
+Gdk-Message: 21:59:53.109: Error reading events from display: Broken pipe
+stopped; direct child reaped
+00:00:00.000 [ERROR] [xwayland/server.c:454] Cannot find Xwayland binary "/usr/bin/Xwayland"
+00:00:00.000 [ERROR] [../cage.c:508] Cannot create XWayland server
+00:00:00.020 [ERROR] [backend/x11/backend.c:711] X11 error: op 18:0, code 5, sequence 27, value 0
+00:00:00.020 [ERROR] [backend/x11/backend.c:711] X11 error: op 18:0, code 5, sequence 28, value 0
+00:00:00.020 [ERROR] [backend/x11/backend.c:711] X11 error: op 18:0, code 5, sequence 29, value 0
+libEGL warning: failed to get driver name for fd -1
+
+libEGL warning: MESA-LOADER: failed to retrieve device information
+
+libEGL warning: failed to get driver name for fd -1
+
+MESA: error: ZINK: vkCreateInstance failed (VK_ERROR_INCOMPATIBLE_DRIVER)
+libEGL warning: egl: failed to create dri2 screen
+startup,native,true,0,121323
+00:00:00.145 [ERROR] [backend/x11/backend.c:711] X11 error: op 18:0, code 5, sequence 48, value 0
+key_to_wayland_composited_pixel,native,true,0,37911
+key_to_wayland_composited_pixel,native,true,1,37773
+key_to_wayland_composited_pixel,native,true,2,53359
+key_to_wayland_composited_pixel,native,true,3,51494
+key_to_wayland_composited_pixel,native,true,4,51630
+key_to_wayland_composited_pixel,native,true,5,49470
+key_to_wayland_composited_pixel,native,true,6,58898
+Gdk-Message: 21:59:54.189: Error reading events from display: Broken pipe
+stopped; direct child reaped
+Error: "unexpected off pixel"

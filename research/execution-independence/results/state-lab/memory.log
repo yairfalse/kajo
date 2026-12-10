@@ -1,0 +1,210 @@
+held_terminal_count=0 feed_bytes_per_session=0
+real 0.00
+user 0.00
+sys 0.00
+             7045120  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+                 722  page reclaims
+                   6  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                   0  voluntary context switches
+                  15  involuntary context switches
+            90993232  instructions retired
+            29612724  cycles elapsed
+             2130376  peak memory footprint
+held_terminal_count=0 feed_bytes_per_session=51268
+real 0.00
+user 0.00
+sys 0.00
+             7159808  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+                 733  page reclaims
+                   2  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                   1  voluntary context switches
+                  12  involuntary context switches
+            90843800  instructions retired
+            28744757  cycles elapsed
+             2163168  peak memory footprint
+held_terminal_count=1 feed_bytes_per_session=0
+real 0.00
+user 0.00
+sys 0.00
+             7438336  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+                 750  page reclaims
+                   2  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                   0  voluntary context switches
+                  43  involuntary context switches
+            91266365  instructions retired
+            31667253  cycles elapsed
+             2163168  peak memory footprint
+held_terminal_count=1 feed_bytes_per_session=51268
+real 0.00
+user 0.00
+sys 0.00
+             8421376  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+                 829  page reclaims
+                   2  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                   0  voluntary context switches
+                  13  involuntary context switches
+            95634076  instructions retired
+            28158549  cycles elapsed
+             2916808  peak memory footprint
+held_terminal_count=4 feed_bytes_per_session=0
+real 0.00
+user 0.00
+sys 0.00
+             7487488  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+                 756  page reclaims
+                   2  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                   0  voluntary context switches
+                  19  involuntary context switches
+            91095656  instructions retired
+            28965485  cycles elapsed
+             2130400  peak memory footprint
+held_terminal_count=4 feed_bytes_per_session=51268
+real 0.01
+user 0.00
+sys 0.00
+            10125312  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+                1013  page reclaims
+                   2  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                   0  voluntary context switches
+                  45  involuntary context switches
+           109425234  instructions retired
+            34772735  cycles elapsed
+             4637152  peak memory footprint
+held_terminal_count=16 feed_bytes_per_session=0
+real 0.00
+user 0.00
+sys 0.00
+             7847936  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+                 782  page reclaims
+                   2  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                   0  voluntary context switches
+                  12  involuntary context switches
+            91793693  instructions retired
+            29360585  cycles elapsed
+             2507232  peak memory footprint
+held_terminal_count=16 feed_bytes_per_session=51268
+real 0.01
+user 0.00
+sys 0.00
+            16777216  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+                1743  page reclaims
+                   2  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                   0  voluntary context switches
+                  39  involuntary context switches
+           165071180  instructions retired
+            51084037  cycles elapsed
+            11289056  peak memory footprint
+held_terminal_count=32 feed_bytes_per_session=0
+real 0.00
+user 0.00
+sys 0.00
+             8323072  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+                 811  page reclaims
+                   2  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                   0  voluntary context switches
+                  30  involuntary context switches
+            94591154  instructions retired
+            32233747  cycles elapsed
+             2998776  peak memory footprint
+held_terminal_count=32 feed_bytes_per_session=51268
+real 0.01
+user 0.01
+sys 0.00
+            25722880  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+                2722  page reclaims
+                   2  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                   0  voluntary context switches
+                  69  involuntary context switches
+           237936910  instructions retired
+            68562786  cycles elapsed
+            20267536  peak memory footprint

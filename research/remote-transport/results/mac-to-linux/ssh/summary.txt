@@ -1,0 +1,35 @@
+## ssh: connect-bench 20
+connect link=ssh n=20 min_us=6022 p50_us=6988 p95_us=12177 p99_us=25366 max_us=25366
+## ssh: attach-bench t1 B 200
+attach mode=B state_bytes=6746 link=ssh n=200 min_us=421 p50_us=489 p95_us=611 p99_us=680 max_us=1063
+## ssh: attach-bench t1 A 200
+attach mode=A state_bytes=3666 link=ssh n=200 min_us=425 p50_us=472 p95_us=564 p99_us=670 max_us=777
+## ssh: raw-bench raw1 200
+raw-echo link=ssh n=200 min_us=978 p50_us=1946 p95_us=3002 p99_us=5327 max_us=5858
+## ssh: input-bench t1 200 gap=20
+load bytes=0 mbit_s=0.0 viewer_evictions=0
+input-ack link=ssh n=200 min_us=411 p50_us=2232 p95_us=4326 p99_us=6836 max_us=7349
+input-echo link=ssh n=200 min_us=530 p50_us=2533 p95_us=5425 p99_us=7529 max_us=8433
+status [tcp, one ssh channel, multiplexed]
+## ssh: input-bench t1 200 gap=20 flood=t2
+flood ended_by_itself=true
+load bytes=899779 mbit_s=1.6 viewer_evictions=3
+input-ack link=ssh n=200 min_us=330 p50_us=578 p95_us=2542 p99_us=3542 max_us=4114
+input-echo link=ssh n=200 min_us=335 p50_us=692 p95_us=3373 p99_us=4114 max_us=6254
+status [tcp, one ssh channel, multiplexed]
+## ssh: input-bench t1 200 gap=20 flood=t2 floodmode=A
+flood ended_by_itself=true
+load bytes=21087668 mbit_s=36.0 viewer_evictions=420
+input-ack link=ssh n=200 min_us=244 p50_us=458 p95_us=2149 p99_us=4811 max_us=8116
+input-echo link=ssh n=200 min_us=341 p50_us=531 p95_us=2625 p99_us=6182 max_us=8273
+status [tcp, one ssh channel, multiplexed]
+## ssh: input-bench t1 200 gap=20 hist=t2
+load bytes=985137535 mbit_s=1851.8 viewer_evictions=0
+input-ack link=ssh n=200 min_us=417 p50_us=672 p95_us=1165 p99_us=1285 max_us=1371
+input-echo link=ssh n=200 min_us=513 p50_us=804 p95_us=1249 p99_us=1365 max_us=1548
+status [tcp, one ssh channel, multiplexed]
+## ssh: input-bench t1 200 gap=20 bulk=268435456
+load bytes=2211250176 mbit_s=2881.6 viewer_evictions=0
+input-ack link=ssh n=200 min_us=4119 p50_us=9915 p95_us=10508 p99_us=10743 max_us=12035
+input-echo link=ssh n=200 min_us=4120 p50_us=10014 p95_us=10523 p99_us=10817 max_us=12165
+status [tcp, one ssh channel, multiplexed]

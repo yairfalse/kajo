@@ -1,0 +1,3 @@
+[none] core processors platform devices freezer
+after kernel freezer test: pid=1762
+17

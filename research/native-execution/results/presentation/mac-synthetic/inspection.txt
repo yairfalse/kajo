@@ -1,0 +1,16 @@
+backend=CoreText/CoreGraphics RGB bitmap
+geometry=[24, 5, 2, 3, 0, 1, 0, 0, 0]
+input_bytes=459
+width_px=288 height_px=120 selection_changed_pixels=4257
+cold_draw_ns=24756917
+dirty_full_equal=true deselect_restores_exact_bytes=true
+text="A"	font=Menlo-Regular	missing=0
+text="a"	font=Menlo-Regular	missing=0
+text="c"	font=Menlo-Regular	missing=0
+text="e\u{301}"	font=Menlo-Regular	missing=0
+text="h"	font=Menlo-Regular	missing=0
+text="t"	font=Menlo-Regular	missing=0
+text="λ"	font=Menlo-Regular	missing=0
+text="界"	font=PingFangSC-Regular	missing=0
+text="👩\u{200d}💻"	font=AppleColorEmoji	missing=0
+text="🧪"	font=AppleColorEmoji	missing=0

@@ -1,0 +1,31 @@
+       0 inspect t3 -> pid=117158 seq=1 cols=80 rows=24 history=0 running=true eof=false clients=0 dropped=0 bytes=5 oldest=1 retained=22 reply_drops=0 paste=false overruns=0 controller_active=false exit=unknown
+     388 watch t3 -> started
+     432 watch t3 attached #1 seq=1 missed_seqs=1 outage_ms=- status=[direct udp remote=ADDR rtt_us=22551 connects=1]
+     791 say t3 KTM=m35056 -> admitted_at=1
+    1194 ping t3 10 -> rtt_p50_us=20805 max_us=21341
+    1598 status -> direct udp remote=ADDR rtt_us=21064 connects=1
+    2206 ping t3 10 -> rtt_p50_us=20933 max_us=21211
+    3709 stat t3 -> frames=1 attaches=1 last_seq=2
+    5218 status -> direct udp remote=ADDR rtt_us=20878 connects=1
+    6728 rebind ADDR -> rebound
+    8231 ping t3 10 -> rtt_p50_us=20838 max_us=21633
+    9735 stat t3 -> frames=1 attaches=1 last_seq=2
+   11238 status -> direct udp remote=ADDR rtt_us=20782 connects=1
+   16150 ping t3 5 -> rtt_p50_us=21263 max_us=22774
+   18153 stat t3 -> frames=1 attaches=1 last_seq=2
+   20158 status -> direct udp remote=ADDR rtt_us=21004 connects=1
+   22161 say t3 sleep 15; echo woke-$KTM -> admitted_at=2
+   57295 watch t3 stream lost at seq=3: connection lost
+   72351 watch t3 attached #2 seq=4 missed_seqs=1 outage_ms=15056 status=[direct udp remote=ADDR rtt_us=22416 connects=2]
+   73584 stat t3 -> frames=2 attaches=2 last_seq=4
+   75590 status -> direct udp remote=ADDR rtt_us=22021 connects=2
+   77594 has t3 woke-m35056 -> occurrences=1 oldest=1 newest=4 requested=1 partial=false
+   79597 inspect t3 -> pid=117158 seq=4 cols=80 rows=24 history=0 running=true eof=false clients=1 dropped=0 bytes=66 oldest=1 retained=134 reply_drops=0 paste=false overruns=0 controller_active=false exit=unknown
+  126606 watch t3 stream lost at seq=4: connection lost
+  126673 watch t3 attached #3 seq=4 missed_seqs=0 outage_ms=67 status=[direct udp remote=ADDR rtt_us=22224 connects=3]
+  131612 stat t3 -> frames=2 attaches=3 last_seq=4
+  133615 status -> direct udp remote=ADDR rtt_us=22014 connects=3
+  135623 say t3 echo again-$KTM -> admitted_at=4
+  137628 has t3 again-m35056 -> occurrences=1 oldest=1 newest=6 requested=1 partial=false
+  138632 inspect t3 -> pid=117158 seq=6 cols=80 rows=24 history=0 running=true eof=false clients=1 dropped=0 bytes=102 oldest=1 retained=204 reply_drops=0 paste=false overruns=0 controller_active=false exit=unknown
+  139636 early t3 -> early_data_accepted=false

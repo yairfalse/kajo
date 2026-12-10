@@ -1,0 +1,2 @@
+dbus-daemon[92163]: [session uid=501 pid=92163] Activating service name='org.freedesktop.systemd1' requested by ':1.2' (uid=501 pid=92226 comm="tmux -S /tmp/kpv.gBO8Sb/w1/d0-m1-f0/mux -f /dev/nu" label="unconfined")
+dbus-daemon[92163]: [session uid=501 pid=92163] Activated service 'org.freedesktop.systemd1' failed: Process org.freedesktop.systemd1 exited with status 1

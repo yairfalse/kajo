@@ -1,0 +1,2 @@
+dbus-daemon[59251]: [session uid=501 pid=59251] Activating service name='org.freedesktop.systemd1' requested by ':1.2' (uid=501 pid=59312 comm="tmux -S /tmp/kajo-owner-research.vfhJCQ/frame-01/d" label="unconfined")
+dbus-daemon[59251]: [session uid=501 pid=59251] Activated service 'org.freedesktop.systemd1' failed: Process org.freedesktop.systemd1 exited with status 1

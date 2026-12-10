@@ -1,0 +1,16 @@
+agent_pid=68369 start_ticks=2741532 pane=%0
+Uid:	0	0	0	0
+CapEff:	0000000000000000
+ipv4_route_rows=0
+bound_home_or_etc_mounts=0
+before clients=0 pane=%0 alt=1 width=80 height=24 dead=0
+nonblank_rows=9 auth_hint_rows=4
+client_one clients=1 pane=%0 alt=1 width=80 height=24 dead=0
+nonblank_rows=9 auth_hint_rows=4
+after_client_death clients=1 pane=%0 alt=1 width=80 height=24 dead=0
+nonblank_rows=9 auth_hint_rows=4
+fresh_client clients=2 pane=%0 alt=1 width=80 height=24 dead=0
+nonblank_rows=9 auth_hint_rows=4
+final_detached clients=2 pane=%0 alt=1 width=80 height=24 dead=0
+nonblank_rows=9 auth_hint_rows=4
+agent_present_after_stop=0

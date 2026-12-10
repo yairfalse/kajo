@@ -1,0 +1,41 @@
+history sensitivity: restore budget None, after returning to primary 10 rows
+history sensitivity: restore budget Some(524288), after returning to primary 10 rows
+history sensitivity: restore budget Some(8388608), after returning to primary 602 rows
+DIVERGED shell event 1: history 10 vs oracle 602
+DIVERGED shell event 2: history 10 vs oracle 602
+DIVERGED shell event 3: history 43 vs oracle 635
+DIVERGED shell event 4: history 93 vs oracle 685
+DIVERGED shell event 5: history 143 vs oracle 735
+DIVERGED shell event 6: history 193 vs oracle 785
+DIVERGED shell event 7: history 243 vs oracle 835
+DIVERGED shell event 8: history 293 vs oracle 885
+DIVERGED shell event 9: history 343 vs oracle 935
+DIVERGED shell event 10: history 393 vs oracle 985
+DIVERGED shell event 11: history 443 vs oracle 1035
+DIVERGED shell event 12: history 493 vs oracle 1085
+DIVERGED shell event 13: history 543 vs oracle 1135
+DIVERGED shell event 14: history 593 vs oracle 1185
+DIVERGED shell event 15: history 619 vs oracle 1211
+DIVERGED shell event 16: history 614 vs oracle 1206
+DIVERGED shell event 17: history 616 vs oracle 1208
+Completed 101 samples/workload. Structured projection matched independent oracle; rejected invalid frame sequence, version, incarnation, oversized length, truncated snapshot and partial row update. A oracle mismatch comparisons: 1717.
+real 0.68
+user 0.42
+sys 0.21
+            65699840  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+               78401  page reclaims
+                 417  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                6666  messages sent
+               16394  messages received
+                   0  signals received
+               10055  voluntary context switches
+                2444  involuntary context switches
+          9630139303  instructions retired
+          2275911036  cycles elapsed
+            13255352  peak memory footprint

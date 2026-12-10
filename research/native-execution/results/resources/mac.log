@@ -1,0 +1,8 @@
+empty local/remote host: no terminal yet
+created stable_id=656a258750b895639cab6955f8a8b73c attempt=1:f512fa7f2a63e00674250a91e1781d5d child_pid=1740
+both separately attached A and B clients confirmed application value=3 at original pid; app saved value=2
+rename and forget did not signal or detach job
+explicit attempt-fenced event history captured bytes=366 (header plus KNP frames; not screen snapshot)
+recovery same resource new_attempt=2:eb0150a55ade526eed39f39e26238e0d new_pid=1799 restored=2 (not unsaved value 3)
+shell cwd, stable pid and unexported state verified; unsupported automatic shell recovery refused
+PASS: no fixture resource still reports live

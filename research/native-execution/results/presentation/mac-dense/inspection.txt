@@ -1,0 +1,49 @@
+backend=CoreText/CoreGraphics RGB bitmap
+geometry=[120, 40, 119, 39, 0, 1, 0, 0, 0]
+input_bytes=27858
+width_px=1440 height_px=960 selection_changed_pixels=4336
+cold_draw_ns=9889500
+dirty_full_equal=true deselect_restores_exact_bytes=true
+text="-"	font=Menlo-Regular	missing=0
+text="/"	font=Menlo-Regular	missing=0
+text="0"	font=Menlo-Regular	missing=0
+text="1"	font=Menlo-Regular	missing=0
+text="2"	font=Menlo-Regular	missing=0
+text="3"	font=Menlo-Regular	missing=0
+text="4"	font=Menlo-Regular	missing=0
+text="5"	font=Menlo-Regular	missing=0
+text="6"	font=Menlo-Regular	missing=0
+text="7"	font=Menlo-Regular	missing=0
+text="8"	font=Menlo-Regular	missing=0
+text="9"	font=Menlo-Regular	missing=0
+text=":"	font=Menlo-Regular	missing=0
+text=";"	font=Menlo-Regular	missing=0
+text="="	font=Menlo-Regular	missing=0
+text="["	font=Menlo-Regular	missing=0
+text="]"	font=Menlo-Regular	missing=0
+text="a"	font=Menlo-Regular	missing=0
+text="b"	font=Menlo-Regular	missing=0
+text="c"	font=Menlo-Regular	missing=0
+text="d"	font=Menlo-Regular	missing=0
+text="e"	font=Menlo-Regular	missing=0
+text="f"	font=Menlo-Regular	missing=0
+text="g"	font=Menlo-Regular	missing=0
+text="h"	font=Menlo-Regular	missing=0
+text="i"	font=Menlo-Regular	missing=0
+text="j"	font=Menlo-Regular	missing=0
+text="k"	font=Menlo-Regular	missing=0
+text="l"	font=Menlo-Regular	missing=0
+text="m"	font=Menlo-Regular	missing=0
+text="n"	font=Menlo-Regular	missing=0
+text="o"	font=Menlo-Regular	missing=0
+text="p"	font=Menlo-Regular	missing=0
+text="q"	font=Menlo-Regular	missing=0
+text="r"	font=Menlo-Regular	missing=0
+text="s"	font=Menlo-Regular	missing=0
+text="t"	font=Menlo-Regular	missing=0
+text="u"	font=Menlo-Regular	missing=0
+text="v"	font=Menlo-Regular	missing=0
+text="w"	font=Menlo-Regular	missing=0
+text="x"	font=Menlo-Regular	missing=0
+text="y"	font=Menlo-Regular	missing=0
+text="z"	font=Menlo-Regular	missing=0

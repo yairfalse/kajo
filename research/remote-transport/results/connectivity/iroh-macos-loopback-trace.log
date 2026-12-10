@@ -1,0 +1,8 @@
+## macOS client, Iroh 1.7.0, dialing a forwarded port on 127.0.0.1 (addresses and ids shortened)
+2026-12-10T21:40:53.809222Z DEBUG connect{me=ID alpn=kajo-lab/knp1 remote=ID}: iroh::endpoint: connecting relay_url=None ip_addresses=[127.0.0.1:33026]
+2026-12-10T21:40:53.815012Z DEBUG iroh::_events::conn::connected: conn_id=ID48 side=Client remote_id=ID alpn=kajo-lab/knp1
+2026-12-10T21:40:53.816001Z DEBUG connect{me=ID alpn=kajo-lab/knp1 remote=ID}:drive{id=0}:poll_send{network_path=Ip { remote: 127.0.0.1:33026, local: Some(127.0.0.1) } len=56}: noq_udp: sendmsg error: Os { code: 49, kind: AddrNotAvailable, message: "Can't assign requested address" }, Transmit: { destination: 127.0.0.1:33026, src_ip: Some(127.0.0.1), ecn: None, len: 56, segment_size
+
+## macOS gateway, Iroh 1.7.0, answering a client that dialed 127.0.0.1
+2026-12-10T21:39:39.447956Z DEBUG iroh::_events::conn::incoming: remote_addr=Ip(127.0.0.1:55611)
+2026-12-10T21:39:39.449458Z DEBUG drive{id=0}:poll_send{network_path=Ip { remote: 127.0.0.1:55611, local: Some(127.0.0.1) } len=1200}: noq_udp: sendmsg error: Os { code: 49, kind: AddrNotAvailable, message: "Can't assign requested address" }, Transmit: { destination: 127.0.0.1:55611, src_ip: Some(127.0.0.1), ecn: Some(Ect0), len: 1200, segment_size: None }

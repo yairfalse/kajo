@@ -1,0 +1,35 @@
+## quic-one-stream: connect-bench 20
+connect link=one-stream n=20 min_us=3099 p50_us=3250 p95_us=3323 p99_us=4120 max_us=4120
+## quic-one-stream: attach-bench t1 B 200
+attach mode=B state_bytes=6695 link=one-stream n=200 min_us=302 p50_us=359 p95_us=417 p99_us=442 max_us=465
+## quic-one-stream: attach-bench t1 A 200
+attach mode=A state_bytes=7218 link=one-stream n=200 min_us=296 p50_us=360 p95_us=401 p99_us=446 max_us=546
+## quic-one-stream: raw-bench raw1 200
+raw-echo link=one-stream n=200 min_us=522 p50_us=1730 p95_us=2814 p99_us=3769 max_us=4695
+## quic-one-stream: input-bench t1 200 gap=20
+load bytes=0 mbit_s=0.0 viewer_evictions=0
+input-ack link=one-stream n=200 min_us=945 p50_us=2086 p95_us=3199 p99_us=3891 max_us=4322
+input-echo link=one-stream n=200 min_us=1042 p50_us=2209 p95_us=3409 p99_us=4144 max_us=4323
+status [direct udp remote=ADDR rtt_us=1008 connects=1]
+## quic-one-stream: input-bench t1 200 gap=20 flood=t2
+flood ended_by_itself=true
+load bytes=17296961 mbit_s=30.0 viewer_evictions=26
+input-ack link=one-stream n=200 min_us=241 p50_us=503 p95_us=2178 p99_us=3306 max_us=5095
+input-echo link=one-stream n=200 min_us=342 p50_us=607 p95_us=3143 p99_us=4331 max_us=6285
+status [direct udp remote=ADDR rtt_us=677 connects=1]
+## quic-one-stream: input-bench t1 200 gap=20 flood=t2 floodmode=A
+flood ended_by_itself=true
+load bytes=3414153 mbit_s=5.9 viewer_evictions=64
+input-ack link=one-stream n=200 min_us=319 p50_us=538 p95_us=3267 p99_us=5058 max_us=6280
+input-echo link=one-stream n=200 min_us=409 p50_us=713 p95_us=3368 p99_us=6098 max_us=9135
+status [direct udp remote=ADDR rtt_us=550 connects=1]
+## quic-one-stream: input-bench t1 200 gap=20 hist=t2
+load bytes=617226912 mbit_s=1126.4 viewer_evictions=0
+input-ack link=one-stream n=200 min_us=330 p50_us=798 p95_us=1831 p99_us=2038 max_us=29056
+input-echo link=one-stream n=200 min_us=450 p50_us=1106 p95_us=1955 p99_us=2167 max_us=29145
+status [direct udp remote=ADDR rtt_us=379 connects=1]
+## quic-one-stream: input-bench t1 200 gap=20 bulk=268435456
+load bytes=1038221312 mbit_s=1793.6 viewer_evictions=0
+input-ack link=one-stream n=200 min_us=1106 p50_us=2199 p95_us=2969 p99_us=3118 max_us=3403
+input-echo link=one-stream n=200 min_us=1320 p50_us=2320 p95_us=3069 p99_us=3208 max_us=3404
+status [direct udp remote=ADDR rtt_us=2141 connects=1]

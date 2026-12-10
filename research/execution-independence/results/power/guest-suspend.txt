@@ -1,0 +1,2 @@
+rtcwake: set rtc wake alarm failed: Invalid argument
+exit=1; observed stderr (guest command stdout was empty)

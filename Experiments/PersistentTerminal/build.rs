@@ -1,0 +1,53 @@
+use std::{env, path::PathBuf, process::Command};
+fn main() {
+    println!("cargo:rerun-if-env-changed=KAJO_VT_LIB_DIR");
+    if let Some(dir) = env::var_os("KAJO_VT_LIB_DIR") {
+        let dir = PathBuf::from(dir);
+        assert!(dir.is_absolute(), "KAJO_VT_LIB_DIR must be absolute");
+        let dir = dir.canonicalize().expect("pinned libghostty-vt directory");
+        let linux = env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux");
+        let (program, args, file, digest) = if linux {
+            (
+                "sha256sum",
+                &[][..],
+                "libghostty-vt.so",
+                "d9c188fdf630045fab83ce229e1cc62d11786d0062865ba45f2194a036bb6fdd",
+            )
+        } else {
+            (
+                "shasum",
+                &["-a", "256"][..],
+                "libghostty-vt.a",
+                "b676f94d2dbb88e998fe75f15306346d380d0e7297f0fe97970c5edafae2a592",
+            )
+        };
+        let lib = dir
+            .join(file)
+            .canonicalize()
+            .expect("provision the verified v0 test library");
+        println!("cargo:rerun-if-changed={}", dir.join(file).display());
+        println!("cargo:rerun-if-changed={}", lib.display());
+        let output = Command::new(program)
+            .args(args)
+            .arg(&lib)
+            .output()
+            .expect("verify libghostty-vt SHA-256");
+        assert!(
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout)
+                    .split_whitespace()
+                    .next()
+                    == Some(digest),
+            "unverified libghostty-vt; do not substitute a different ABI"
+        );
+        if !linux {
+            println!("cargo:rustc-link-lib=static=ghostty-vt");
+        } else {
+            println!("cargo:rustc-link-arg={}", lib.display());
+        }
+        println!("cargo:rustc-link-search=native={}", dir.display());
+        if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
+            println!("cargo:rustc-link-arg=-Wl,-rpath,{}", dir.display());
+        }
+    }
+}

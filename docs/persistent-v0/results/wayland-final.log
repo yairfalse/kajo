@@ -1,0 +1,8 @@
+dbus-daemon[93465]: [session uid=501 pid=93465] Activating service name='org.freedesktop.systemd1' requested by ':1.2' (uid=501 pid=93528 comm="tmux -S /tmp/kpv.gBO8Sb/w2/d0-m1-f0/mux -f /dev/nu" label="unconfined")
+dbus-daemon[93465]: [session uid=501 pid=93465] Activated service 'org.freedesktop.systemd1' failed: Process org.freedesktop.systemd1 exited with status 1
+dbus-daemon[93465]: [session uid=501 pid=93465] Activating service name='org.freedesktop.systemd1' requested by ':1.6' (uid=501 pid=93764 comm="tmux -S /tmp/kpv.gBO8Sb/w2/d0-m1-f1/mux -f /dev/nu" label="unconfined")
+dbus-daemon[93465]: [session uid=501 pid=93465] Activated service 'org.freedesktop.systemd1' failed: Process org.freedesktop.systemd1 exited with status 1
+dbus-daemon[93465]: [session uid=501 pid=93465] Activating service name='org.freedesktop.systemd1' requested by ':1.10' (uid=501 pid=93852 comm="tmux -S /tmp/kpv.gBO8Sb/w2/d1-m1-f1/mux -f /dev/nu" label="unconfined")
+dbus-daemon[93465]: [session uid=501 pid=93465] Activated service 'org.freedesktop.systemd1' failed: Process org.freedesktop.systemd1 exited with status 1
+dbus-daemon[93465]: [session uid=501 pid=93465] Activating service name='org.freedesktop.systemd1' requested by ':1.14' (uid=501 pid=94090 comm="tmux -S /tmp/kpv.gBO8Sb/w2/d1-m1-f0/mux -f /dev/nu" label="unconfined")
+dbus-daemon[93465]: [session uid=501 pid=93465] Activated service 'org.freedesktop.systemd1' failed: Process org.freedesktop.systemd1 exited with status 1

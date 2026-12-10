@@ -1,0 +1,23 @@
+Kernel shaping on the Linux guest's eth0: netem delay 40ms rate 5mbit limit 42 (egress).
+Only the ssh rows are shaped. Lima forwards UDP by another route, so the quic rows below
+ran unshaped and are kept only to show that; compare ssh with the QUIC figures in
+../shaped-40ms-5mbit/ instead.
+
+## quic-quiet: 
+load bytes=0 mbit_s=0.0 viewer_evictions=0
+input-echo n=30 p50_us=3120 p95_us=4199 p99_us=4689 max_us=4689
+## ssh-quiet: 
+load bytes=0 mbit_s=0.0 viewer_evictions=0
+input-echo n=30 p50_us=43885 p95_us=44873 p99_us=46368 max_us=46368
+## quic-bulk-1mib: bulk=1048576
+load bytes=356403228 mbit_s=1819.0 viewer_evictions=0
+input-echo n=30 p50_us=1705 p95_us=2238 p99_us=2361 max_us=2361
+## ssh-bulk-1mib: bulk=1048576
+load bytes=49348608 mbit_s=4.7 viewer_evictions=0
+input-echo n=30 p50_us=1748539 p95_us=1802967 p99_us=1805936 max_us=1805936
+## quic-bulk-256mib: bulk=268435456
+load bytes=395969974 mbit_s=1982.0 viewer_evictions=0
+input-echo n=30 p50_us=2126 p95_us=2926 p99_us=6538 max_us=6538
+## ssh-bulk-256mib: bulk=268435456
+kt: current controller lease required
+no keystroke completed: the first reply did not arrive before the 5 s lease expired

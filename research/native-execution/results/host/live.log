@@ -1,0 +1,13 @@
+ready: incarnation=d40fcff441e00e0db2b49565c84afd0c pid=2625 seq=2 cols=80 rows=24 history=0 running=true eof=false clients=0 dropped=0 bytes=13 oldest=1 retained=47 reply_drops=0 paste=false overruns=0 controller_active=false exit=unknown
+PASS zero-attached progress, observer denials, stale incarnation, simultaneous second controller rejected, expired lease rejected
+live A: mode=A first=68 last=70 frames=3 wire_bytes=1234 initial_state_us=371 total_us=20748 projection_bytes=4476
+live B: mode=B first=68 last=70 frames=3 wire_bytes=14883 initial_state_us=100 total_us=17509 projection_bytes=4476
+PASS same-fence simultaneous snapshots, two ordered resizes; new B full attach did not steal pending changes; final projections match
+live producer cut: mode=A first=71 last=72 frames=2 wire_bytes=1224 initial_state_us=139 total_us=404339 projection_bytes=4502
+PASS killed observer, same direct PTY child, no residual subscriber
+PASS authoritative parser answered DSR, foreground PTY read ESC [ 0 n
+flood: incarnation=d40fcff441e00e0db2b49565c84afd0c pid=2625 seq=46295 cols=72 rows=20 history=705 running=true eof=false clients=0 dropped=1 bytes=1144107 oldest=45784 retained=21755 reply_drops=0 paste=false overruns=1 controller_active=false exit=unknown
+history: oldest=45784 newest=46295 requested=1 partial=true
+recovery: mode=B first=46295 last=46295 frames=1 wire_bytes=4660 initial_state_us=73 total_us=3822 projection_bytes=4643
+stop: stopped; direct child reaped
+PASS owner reaped direct child before known-end marker and removed live socket

@@ -1,0 +1,8 @@
+dbus-daemon[59388]: [session uid=501 pid=59388] Activating service name='org.freedesktop.systemd1' requested by ':1.2' (uid=501 pid=59447 comm="tmux -S /tmp/kajo-owner-research.vfhJCQ/frame-02/d" label="unconfined")
+dbus-daemon[59388]: [session uid=501 pid=59388] Activated service 'org.freedesktop.systemd1' failed: Process org.freedesktop.systemd1 exited with status 1
+dbus-daemon[59388]: [session uid=501 pid=59388] Activating service name='org.freedesktop.systemd1' requested by ':1.4' (uid=501 pid=59479 comm="tmux -S /tmp/kajo-owner-research.vfhJCQ/frame-02/d" label="unconfined")
+dbus-daemon[59388]: [session uid=501 pid=59388] Activated service 'org.freedesktop.systemd1' failed: Process org.freedesktop.systemd1 exited with status 1
+dbus-daemon[59388]: [session uid=501 pid=59388] Activating service name='org.freedesktop.systemd1' requested by ':1.8' (uid=501 pid=59563 comm="tmux -S /tmp/kajo-owner-research.vfhJCQ/frame-02/d" label="unconfined")
+dbus-daemon[59388]: [session uid=501 pid=59388] Activated service 'org.freedesktop.systemd1' failed: Process org.freedesktop.systemd1 exited with status 1
+dbus-daemon[59388]: [session uid=501 pid=59388] Activating service name='org.freedesktop.systemd1' requested by ':1.10' (uid=501 pid=59596 comm="tmux -S /tmp/kajo-owner-research.vfhJCQ/frame-02/d" label="unconfined")
+dbus-daemon[59388]: [session uid=501 pid=59388] Activated service 'org.freedesktop.systemd1' failed: Process org.freedesktop.systemd1 exited with status 1

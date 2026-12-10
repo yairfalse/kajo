@@ -1,0 +1,21 @@
+   Compiling kajo-host v0.0.1 (/tmp/kpv.gBO8Sb/Experiments/PersistentTerminal)
+    Finished `release` profile [optimized] target(s) in 1.38s
+     Running unittests src/main.rs (build/release/deps/kajo_host-9a81d8a5745d9a5d)
+
+running 3 tests
+test display_contract::untrusted_cell_cannot_emit_local_escape ... ok
+test vt_check::constructs_pinned_headless_engine ... ok
+test display_contract::wide_cluster_and_continuation_are_host_fields ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/lifecycle.rs (build/release/deps/lifecycle-c26d7bbe0af616aa)
+
+running 4 tests
+test resource_metrics ... ignored, explicit timing workload; run with --ignored --nocapture
+test signed_out_agent_onboarding_when_requested ... ok
+test owner_crash_is_unknown_not_exit_and_stale_handle_cannot_remove_live_resource ... ok
+original shell 94329:137, original modified Vim 94393, same buffer and app variable, observer denied, controller handed over, history cut refused, stop/reap/remove confirmed
+test real_owner_reattaches_to_state_rejects_observer_and_stale_control ... ok
+
+test result: ok. 3 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 5.50s

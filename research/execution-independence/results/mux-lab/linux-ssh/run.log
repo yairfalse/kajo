@@ -1,0 +1,21 @@
+route=SSH host_os=Linux 6.8.0-151-generic aarch64 tmux=tmux 3.4 vim=VIM - Vi IMproved 9.1 (2024 Jan 02, compiled Aug 24 2026 22:13:04)
+owner_spawn_command_us=80818
+before=59909 $0 @0 %0 59910; oracle=unsaved-kajo-buffer,712983,59910,1
+abrupt_client_loss_attached=0
+after=59909 $0 @0 %0 59910 same_modified_buffer_variable_vim_pid=true
+requested_viewports=100x40,55x18 effective=55x18
+observer_flags=attached,focused,control-mode,ignore-size,read-only,UTF-8
+observer_write_response=Ok("")
+observer_resize_response=Ok("") effective=100x40
+two_writers_one_input_line=true
+before_idle_rss_kib_cpu_time=4272 00:00:00
+after_1s_idle_rss_kib_cpu_time=4272 00:00:00
+flood_done=true elapsed_with_samples_us=566912 control_rx_total=8256779 clients=attached,focused,control-mode,UTF-8;attached,focused,control-mode,pause-after=1,UTF-8
+after_flood_rss_kib_cpu_time=13884 00:00:00 marker_probe_queue_evictions=2894
+same_endpoint_replacement_error=server exited unexpectedly ; testing fresh owner directory instead
+replacement_endpoint=different
+owner_kill_disconnect=true missing_target_refused=true replacement=62017 $0 @0 %0 62018; old=59909 $0 @0 %0 59910
+owner_sessions=1 owner_rss_kib_cpu_time=4096 00:00:00
+owner_sessions=8 owner_rss_kib_cpu_time=4172 00:00:00
+owner_sessions=16 owner_rss_kib_cpu_time=4228 00:00:00
+result=PASS

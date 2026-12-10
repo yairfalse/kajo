@@ -1,0 +1,4 @@
+ascii	whole_and_1_byte_agree	alacritty=[65]	libvterm=[65]
+alternate_roundtrip	whole_and_1_byte_agree	alacritty=[65]	libvterm=[65]
+utf8	whole_and_1_byte_agree	alacritty=[233]	libvterm=[233]
+combining	whole_and_1_byte_agree	alacritty=[65, 769, 769, 769, 769, 769, 769, 769, 769, 769]	libvterm=[65, 769, 769, 769, 769, 769]

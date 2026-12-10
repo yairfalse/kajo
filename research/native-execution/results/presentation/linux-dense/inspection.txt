@@ -1,0 +1,49 @@
+backend=PangoCairo ARGB32 bitmap
+geometry=[120, 40, 119, 39, 0, 1, 0, 0, 0]
+input_bytes=27858
+width_px=1440 height_px=960 selection_changed_pixels=4569
+cold_draw_ns=7066858
+dirty_full_equal=true deselect_restores_exact_bytes=true
+text="-"	font=system monospace + Pango fallback	missing=0
+text="/"	font=system monospace + Pango fallback	missing=0
+text="0"	font=system monospace + Pango fallback	missing=0
+text="1"	font=system monospace + Pango fallback	missing=0
+text="2"	font=system monospace + Pango fallback	missing=0
+text="3"	font=system monospace + Pango fallback	missing=0
+text="4"	font=system monospace + Pango fallback	missing=0
+text="5"	font=system monospace + Pango fallback	missing=0
+text="6"	font=system monospace + Pango fallback	missing=0
+text="7"	font=system monospace + Pango fallback	missing=0
+text="8"	font=system monospace + Pango fallback	missing=0
+text="9"	font=system monospace + Pango fallback	missing=0
+text=":"	font=system monospace + Pango fallback	missing=0
+text=";"	font=system monospace + Pango fallback	missing=0
+text="="	font=system monospace + Pango fallback	missing=0
+text="["	font=system monospace + Pango fallback	missing=0
+text="]"	font=system monospace + Pango fallback	missing=0
+text="a"	font=system monospace + Pango fallback	missing=0
+text="b"	font=system monospace + Pango fallback	missing=0
+text="c"	font=system monospace + Pango fallback	missing=0
+text="d"	font=system monospace + Pango fallback	missing=0
+text="e"	font=system monospace + Pango fallback	missing=0
+text="f"	font=system monospace + Pango fallback	missing=0
+text="g"	font=system monospace + Pango fallback	missing=0
+text="h"	font=system monospace + Pango fallback	missing=0
+text="i"	font=system monospace + Pango fallback	missing=0
+text="j"	font=system monospace + Pango fallback	missing=0
+text="k"	font=system monospace + Pango fallback	missing=0
+text="l"	font=system monospace + Pango fallback	missing=0
+text="m"	font=system monospace + Pango fallback	missing=0
+text="n"	font=system monospace + Pango fallback	missing=0
+text="o"	font=system monospace + Pango fallback	missing=0
+text="p"	font=system monospace + Pango fallback	missing=0
+text="q"	font=system monospace + Pango fallback	missing=0
+text="r"	font=system monospace + Pango fallback	missing=0
+text="s"	font=system monospace + Pango fallback	missing=0
+text="t"	font=system monospace + Pango fallback	missing=0
+text="u"	font=system monospace + Pango fallback	missing=0
+text="v"	font=system monospace + Pango fallback	missing=0
+text="w"	font=system monospace + Pango fallback	missing=0
+text="x"	font=system monospace + Pango fallback	missing=0
+text="y"	font=system monospace + Pango fallback	missing=0
+text="z"	font=system monospace + Pango fallback	missing=0

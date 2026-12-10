@@ -1,0 +1,7 @@
+source,metric,n,p50_us,p95_us,p99_us,mean_control_rx_bytes
+teardown/mac/samples.csv,attach_existing_to_capture,100,8159,10167,26908,250.0
+teardown/mac/samples.csv,input_to_control_output,120,36,54,80,120.6
+teardown/mac/samples.csv,input_while_flood_scheduled,120,39,64,69,123.1
+teardown/linux-ssh/samples.csv,attach_existing_to_capture,24,76706,83492,NA,250.0
+teardown/linux-ssh/samples.csv,input_to_control_output,120,231,280,339,119.8
+teardown/linux-ssh/samples.csv,input_while_flood_scheduled,120,1415,1801,1957,11418.0

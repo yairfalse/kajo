@@ -1,0 +1,6 @@
+repo.bundle: OK
+dirty.patch: OK
+sketch.txt: OK
+result.txt: OK
+revision: OK
+context: OK

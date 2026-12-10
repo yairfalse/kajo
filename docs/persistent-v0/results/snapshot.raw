@@ -1,0 +1,75 @@
+metric,path,flood,sample,us
+startup,snapshot,false,0,2318
+libEGL warning: DRI3 error: Could not get DRI3 device
+libEGL warning: Ensure your X server supports DRI3 to get accelerated rendering
+
+(kajo-desktop:102174): Gtk-WARNING **: 22:15:32.996: Unable to acquire the address of the accessibility bus: GDBus.Error:org.freedesktop.DBus.Error.ServiceUnknown: The name org.a11y.Bus was not provided by any .service files. If you are attempting to run GTK without a11y support, GTK_A11Y should be set to 'none'.
+key_to_xpixel,snapshot,false,0,19875
+key_to_xpixel,snapshot,false,1,20982
+key_to_xpixel,snapshot,false,2,16674
+key_to_xpixel,snapshot,false,3,8833
+key_to_xpixel,snapshot,false,4,15510
+key_to_xpixel,snapshot,false,5,29114
+key_to_xpixel,snapshot,false,6,10094
+key_to_xpixel,snapshot,false,7,9493
+key_to_xpixel,snapshot,false,8,23263
+key_to_xpixel,snapshot,false,9,19463
+key_to_xpixel,snapshot,false,10,9190
+key_to_xpixel,snapshot,false,11,18029
+key_to_xpixel,snapshot,false,12,16169
+key_to_xpixel,snapshot,false,13,15541
+key_to_xpixel,snapshot,false,14,15445
+key_to_xpixel,snapshot,false,15,23310
+key_to_xpixel,snapshot,false,16,23390
+key_to_xpixel,snapshot,false,17,8219
+key_to_xpixel,snapshot,false,18,21654
+key_to_xpixel,snapshot,false,19,17259
+key_to_xpixel,snapshot,false,20,8550
+key_to_xpixel,snapshot,false,21,16982
+key_to_xpixel,snapshot,false,22,8203
+key_to_xpixel,snapshot,false,23,14270
+key_to_xpixel,snapshot,false,24,7498
+key_to_xpixel,snapshot,false,25,9405
+key_to_xpixel,snapshot,false,26,22924
+key_to_xpixel,snapshot,false,27,21365
+key_to_xpixel,snapshot,false,28,18104
+key_to_xpixel,snapshot,false,29,8490
+key_to_xpixel,snapshot,false,30,16511
+key_to_xpixel,snapshot,false,31,16288
+key_to_xpixel,snapshot,false,32,15391
+key_to_xpixel,snapshot,false,33,23275
+key_to_xpixel,snapshot,false,34,22724
+key_to_xpixel,snapshot,false,35,21780
+key_to_xpixel,snapshot,false,36,20436
+key_to_xpixel,snapshot,false,37,20995
+key_to_xpixel,snapshot,false,38,18534
+key_to_xpixel,snapshot,false,39,16300
+key_to_xpixel,snapshot,false,40,16581
+key_to_xpixel,snapshot,false,41,14374
+key_to_xpixel,snapshot,false,42,24743
+key_to_xpixel,snapshot,false,43,22594
+key_to_xpixel,snapshot,false,44,22747
+key_to_xpixel,snapshot,false,45,20158
+key_to_xpixel,snapshot,false,46,20134
+key_to_xpixel,snapshot,false,47,18888
+key_to_xpixel,snapshot,false,48,15887
+key_to_xpixel,snapshot,false,49,15165
+startup,snapshot,true,0,2211
+libEGL warning: DRI3 error: Could not get DRI3 device
+libEGL warning: Ensure your X server supports DRI3 to get accelerated rendering
+
+(kajo-desktop:102374): Gtk-WARNING **: 22:15:35.524: Unable to acquire the address of the accessibility bus: GDBus.Error:org.freedesktop.DBus.Error.ServiceUnknown: The name org.a11y.Bus was not provided by any .service files. If you are attempting to run GTK without a11y support, GTK_A11Y should be set to 'none'.
+key_to_xpixel,snapshot,true,0,20388
+key_to_xpixel,snapshot,true,1,20222
+key_to_xpixel,snapshot,true,2,20642
+key_to_xpixel,snapshot,true,3,20108
+key_to_xpixel,snapshot,true,4,16973
+key_to_xpixel,snapshot,true,5,18070
+key_to_xpixel,snapshot,true,6,25865
+key_to_xpixel,snapshot,true,7,23349
+key_to_xpixel,snapshot,true,8,22119
+key_to_xpixel,snapshot,true,9,23175
+key_to_xpixel,snapshot,true,10,20347
+key_to_xpixel,snapshot,true,11,20030
+key_to_xpixel,snapshot,true,12,19996
+Error: "no drawable transition snapshot true 17"

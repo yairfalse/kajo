@@ -1,0 +1,19 @@
+foreground_vim_process_table=78636:78636:78476:78636:pts/0:vim
+owner_start_pid=78474 vim_pid=78636 before=incarnation=06ee3aa926f8a9b54b0cc0565cbb5efb pid=78476 seq=16 cols=80 rows=24 history=0 running=true eof=false clients=0 dropped=0 bytes=3611 oldest=1 retained=3883 reply_drops=0 paste=true overruns=0 controller_active=false exit=unknown
+initial_mac_decoder_a_us=348392 mode=A first=16 last=16 frames=1 wire_bytes=8606 initial_state_us=3905 total_us=10557 projection_bytes=12990
+initial_mac_decoder_b_us=14235 mode=B first=16 last=16 frames=1 wire_bytes=13007 initial_state_us=1838 total_us=5845 projection_bytes=12990
+initial_a_b_artifacts_equal=true a_bytes=12990 b_bytes=12990
+same_cut_mac_live_projections_equal=true
+mac_snapshot_then_VT=mode=A first=16 last=17 frames=2 wire_bytes=8693 initial_state_us=1551 total_us=170914 projection_bytes=13002
+mac_full_then_delta=mode=B first=16 last=17 frames=2 wire_bytes=13574 initial_state_us=1169 total_us=166367 projection_bytes=13002
+simultaneous_observer_initial_cuts=A:17:8601 B:17:13002
+observer_op=5 server_error=current controller lease required
+observer_op=6 server_error=current controller lease required
+wrong_incarnation_error=stale execution incarnation
+independent_ssh_inspect_after_loss=incarnation=06ee3aa926f8a9b54b0cc0565cbb5efb pid=78476 seq=20 cols=80 rows=24 history=0 running=true eof=false clients=0 dropped=0 bytes=5875 oldest=1 retained=6215 reply_drops=0 paste=true overruns=0 controller_active=false exit=unknown
+fresh_ssh_transport_plus_mac_A_us=77403 mode=A first=20 last=20 frames=1 wire_bytes=8606 initial_state_us=16140 total_us=20050 projection_bytes=12990
+new_mac_B=mode=B first=20 last=20 frames=1 wire_bytes=13007 initial_state_us=537 total_us=4941 projection_bytes=12990
+same_owner_incarnation=true same_vim_pid_modified_buffer_private_variable=true vim_timer_progress=true same_shell_pid_nonexported_variable=true
+explicit_stop=stopped; direct child reaped
+previously_valid_incarnation_on_new_owner=refused positive_new_owner_inspect=incarnation=807957997f803f14b30690f1c85383e4 pid=81977 seq=1 cols=80 rows=24 history=0 running=true eof=false clients=0 dropped=0 bytes=5 oldest=1 retained=22 reply_drops=0 paste=false overruns=0 controller_active=false exit=unknown
+cleanup_ps_pid1_present_original_owner_shell_absent=true retired_inspect_did_not_revive=true remote_directory=/tmp/kajo-native-wire.SsBX7u1M replacement_dir=/tmp/kajo-native-wire.TGm8WWJ9 result=PASS

@@ -1,0 +1,10 @@
+empty local/remote host: no terminal yet
+created stable_id=c9d0b60b43f108f2f6845392c11e36b5 attempt=1:62a23cf3193dd91e9bf427eff8687acd child_pid=4347
+both separately attached A and B clients confirmed application value=3 at original pid; app saved value=2
+rename and forget did not signal or detach job
+explicit attempt-fenced event history captured bytes=366 (header plus KNP frames; not screen snapshot)
+Kajo Return: selected diagnostic saved and retrieved after stop, reference=F0EED13B-F512-4E48-B8EA-02EEDFF41FCA
+recovery same resource new_attempt=2:13f1319d0973ef35b4ad2810fc107bf8 new_pid=4402 restored=2 (not unsaved value 3)
+400000-byte output: evicted range returned partial status 4 at capture and subsequent read
+shell cwd, stable pid and unexported state verified; unsupported automatic shell recovery refused
+PASS: no fixture resource still reports live

@@ -1,0 +1,5 @@
+input,mode,n,p50_us,p95_us,p99_us,min_us,max_us
+attach.csv,A,40,7177,9909,NA,6810,10867
+attach.csv,B,40,7019,9177,NA,5908,11074
+fresh-attach.csv,A,20,77229,92925,NA,70496,101019
+fresh-attach.csv,B,20,76382,91189,NA,72152,96320

@@ -1,0 +1,35 @@
+## quic: connect-bench 20
+connect link=quic n=20 min_us=3089 p50_us=3345 p95_us=5680 p99_us=6631 max_us=6631
+## quic: attach-bench t1 B 200
+attach mode=B state_bytes=6107 link=quic n=200 min_us=206 p50_us=280 p95_us=390 p99_us=440 max_us=1624
+## quic: attach-bench t1 A 200
+attach mode=A state_bytes=1342 link=quic n=200 min_us=127 p50_us=194 p95_us=220 p99_us=246 max_us=1366
+## quic: raw-bench raw1 200
+raw-echo link=quic n=200 min_us=330 p50_us=1574 p95_us=2305 p99_us=2603 max_us=6148
+## quic: input-bench t1 200 gap=20
+load bytes=0 mbit_s=0.0 viewer_evictions=0
+input-ack link=quic n=200 min_us=874 p50_us=1818 p95_us=2775 p99_us=3239 max_us=3336
+input-echo link=quic n=200 min_us=975 p50_us=2009 p95_us=2986 p99_us=3340 max_us=3723
+status [direct udp remote=ADDR rtt_us=704 connects=1]
+## quic: input-bench t1 200 gap=20 flood=t2
+flood ended_by_itself=true
+load bytes=227137560 mbit_s=433.4 viewer_evictions=3501
+input-ack link=quic n=200 min_us=240 p50_us=514 p95_us=878 p99_us=991 max_us=1204
+input-echo link=quic n=200 min_us=322 p50_us=617 p95_us=921 p99_us=1099 max_us=1272
+status [direct udp remote=ADDR rtt_us=519 connects=1]
+## quic: input-bench t1 200 gap=20 flood=t2 floodmode=A
+flood ended_by_itself=true
+load bytes=190304729 mbit_s=367.7 viewer_evictions=4138
+input-ack link=quic n=200 min_us=237 p50_us=374 p95_us=666 p99_us=761 max_us=834
+input-echo link=quic n=200 min_us=363 p50_us=540 p95_us=831 p99_us=927 max_us=958
+status [direct udp remote=ADDR rtt_us=570 connects=1]
+## quic: input-bench t1 200 gap=20 hist=t2
+load bytes=332596490 mbit_s=634.0 viewer_evictions=0
+input-ack link=quic n=200 min_us=220 p50_us=713 p95_us=1047 p99_us=1250 max_us=1800
+input-echo link=quic n=200 min_us=328 p50_us=869 p95_us=1206 p99_us=1454 max_us=1803
+status [direct udp remote=ADDR rtt_us=146 connects=1]
+## quic: input-bench t1 200 gap=20 bulk=268435456
+load bytes=741333057 mbit_s=735.2 viewer_evictions=0
+input-ack link=quic n=200 min_us=6673 p50_us=17357 p95_us=27317 p99_us=29134 max_us=29693
+input-echo link=quic n=200 min_us=7047 p50_us=18001 p95_us=28634 p99_us=29482 max_us=30505
+status [direct udp remote=ADDR rtt_us=930 connects=1]

@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover"><meta name="color-scheme" content="light dark"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"><title>Kajo on iPhone · Check your build</title><style>
+:root{color-scheme:light;--paper:#f2e8d5;--ink:#191816;--type:#f5eddd;--detail:#c1baad;--muted:#5e584e;--rule:#4c4942;--sun:#f4c300;--signal:#e83b18;--mono:ui-monospace,"SFMono-Regular",Menlo,Consolas,monospace;font-family:-apple-system,BlinkMacSystemFont,"Helvetica Neue",sans-serif}
+*,*::before,*::after{box-sizing:border-box}
+body{margin:0;background:var(--paper);color:var(--ink)}
+h1,h2,h3,p,ol{margin:0}
+a{color:inherit;text-decoration:none}
+a:focus-visible,input:focus-visible{outline:3px solid currentColor;outline-offset:3px}
+.board{max-width:1080px;margin:0 auto;min-height:100svh;padding:28px 44px;display:flex;flex-direction:column}
+.mast,.folio{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.mast{padding-bottom:15px;border-bottom:2px solid var(--ink)}
+.wordmark{font-weight:760;letter-spacing:-.075em;font-size:28px;line-height:1}.cursor{display:inline-block;background:var(--signal);width:.36em;height:.62em;margin-left:.14em}
+.stamp,.eyebrow,.folio,.kicker,.order,.host,.stamp-in{font:600 12px/1.45 var(--mono);letter-spacing:.07em;text-transform:uppercase}
+.stage{flex:1;display:grid;grid-template-columns:minmax(0,1fr) minmax(320px,402px);gap:52px;align-items:center;padding:32px 0}
+.intro{max-width:420px}.eyebrow{margin-bottom:24px}.intro .headline{font-size:clamp(48px,7vw,88px);line-height:.97;letter-spacing:-.055em;font-weight:660}.lede{font-size:18px;line-height:1.5;max-width:34ch;margin-top:24px}
+.steps{list-style:none;padding:0;margin-top:40px;max-width:338px}.steps li{border-top:1px solid #bcb19d;display:flex;align-items:center;gap:16px;padding:12px 0;color:var(--muted)}.steps .order{font-size:11px}.steps strong{font-size:16px;font-weight:560}
+body:not(:has(:target)) .s1,body:has(#home:target) .s1,body:has(:is(#view,#sent-view,#busy,#offline):target) .s2,body:has(:is(#control,#sent-control):target) .s3{color:var(--ink);border-top:2px solid var(--ink)}
+.folio{border-top:1px solid #bcb19d;padding-top:12px;color:var(--muted);font-size:10px}
+.phone{color-scheme:dark;background:var(--ink);color:var(--type);border:1px solid #161513;border-radius:23px;padding:7px;box-shadow:0 9px 19px #302b2126;min-width:0}
+.scene{display:none;padding:16px 20px max(18px,env(safe-area-inset-bottom));min-height:612px;flex-direction:column;gap:0;outline:none}
+.phone:not(:has(:target)) #home,.scene:target,.scene:has(.state-target:target){display:flex}
+.appbar,.backrow,.host,.row,.state,.cmd,.powerlink,.actions,.readout{display:flex;align-items:center}
+.appbar,.backrow,.host,.state,.powerlink,.readout{justify-content:space-between;gap:8px}
+.appbar,.backrow{min-height:44px}.appmark{font-weight:660;font-size:20px;letter-spacing:-.055em}.stamp-in{color:var(--detail);font-size:10px}
+.back,.minor{min-height:44px;display:inline-flex;align-items:center;gap:8px}.back{font-size:15px;font-weight:560}.back::before{content:"‹";font-size:27px;line-height:1}.back:hover,.minor:hover{text-decoration:underline}
+h1{font-size:36px;line-height:1.1;letter-spacing:-.055em;font-weight:650}.title{margin:28px 0 24px}.context{color:var(--detail);font-size:15px;line-height:1.45;margin-top:8px}
+.host{padding:9px 0;border-bottom:1px solid var(--rule);font-size:11px}.host .light{font-weight:400;color:var(--detail);letter-spacing:0;text-transform:none}
+.group+.group{margin-top:28px}.row{min-height:74px;gap:12px;border-bottom:1px solid var(--rule);padding:10px 2px}.row strong{font-size:18px;font-weight:580;display:block}.row small,.path{color:var(--detail);font:13px/1.5 var(--mono)}.row small{display:block;margin-top:4px}.row::after{content:"›";color:var(--detail);font:24px/1 sans-serif;margin-left:auto}.row:hover,.powerlink:hover,.back:hover{color:white}.row:hover{background:#24231f}
+.promptmark{color:var(--sun);font:600 18px/1 var(--mono);width:22px}.offline .promptmark{color:var(--detail)}.row:active,.primary:active,.minor:active{opacity:.78}
+.note{padding-top:14px;border-top:1px solid var(--rule);margin-top:auto;color:var(--detail);line-height:1.45;font-size:14px}.note strong{color:var(--type)}.spacer{flex:1;min-height:22px}
+.termhead{margin:16px 0 18px}.termhead .path{display:block;margin-top:5px}
+.state{border-block:1px solid var(--rule);padding:10px 0;font:12px/1.4 var(--mono)}.state b{color:var(--sun);font-weight:600}.state span{color:var(--detail)}
+.shell{margin-top:18px;color:var(--type);font:clamp(14px,2vw,15px)/1.6 var(--mono);overflow:auto;white-space:pre;flex-shrink:0;tab-size:4}
+.shell .dim{color:var(--detail)}.result{color:var(--sun)}.caret{display:inline-block;width:.58em;height:1em;background:var(--signal);vertical-align:-.1em}.rocaret{color:var(--detail)}
+.primary,.secondary{display:flex;align-items:center;justify-content:center;min-height:48px;padding:10px 14px;font-size:16px;font-weight:650;text-align:center;border-radius:6px}
+.primary{background:var(--sun);color:var(--ink)}.primary:hover{background:#ffcf20}.secondary{border:1px solid #817b6e;color:var(--type)}.secondary:hover{background:#302e29}
+.after-sample{display:none}.phone:has(:is(#sent-view,#sent-control):target) .after-sample{display:inline}.phone:has(:is(#sent-view,#sent-control):target) .before-sample{display:none}
+.actions{align-items:stretch;gap:8px;flex-wrap:wrap}.actions>*{flex:1 1 100px}
+.hint{font-size:14px;line-height:1.45;color:var(--detail);margin:10px 0}.kicker{color:var(--detail);font-size:11px}
+.powerlink{min-height:44px;border-top:1px solid var(--rule);font-size:14px}.powerlink b{font-weight:520}.powerlink span{color:var(--detail)}.on{display:none}.phone:has(#wake:checked) .on{display:inline}.phone:has(#wake:checked) .off{display:none}
+.switch{display:flex;align-items:center;gap:12px;border-block:1px solid var(--rule);min-height:64px;padding:12px 0;font-weight:600;cursor:pointer}.switch input{width:22px;height:22px;accent-color:var(--sun)}
+.bigstatus{margin-top:30px;font-size:25px;letter-spacing:-.035em;line-height:1.2}.toolnote{color:var(--detail);font-size:13px;line-height:1.45;margin:12px 0}
+@media(max-width:740px){body{background:var(--ink)}.board,.stage{display:block;padding:0;min-height:0}.mast,.folio,.intro{display:none}.phone{border:0;border-radius:0;box-shadow:none;padding:0}.scene{padding:max(12px,env(safe-area-inset-top)) max(18px,env(safe-area-inset-right)) max(14px,env(safe-area-inset-bottom)) max(18px,env(safe-area-inset-left));min-height:100svh}.shell{font-size:14px}.title{margin-top:22px}}
+@media(max-height:620px) and (max-width:740px){.title,.termhead{margin:8px 0}.spacer{min-height:8px}.shell{margin-top:8px}}
+@media (forced-colors:active){.primary,.secondary,.phone{border:1px solid ButtonText}.caret{background:CanvasText}}
+.state-target{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}.scene:has(.state-target:focus-visible) .state{outline:2px solid var(--sun)}
+button.powerlink{background:none;color:inherit;border:0;border-top:1px solid var(--rule);padding:0;cursor:pointer;text-align:left;font-family:inherit;width:100%}
+button:focus-visible{outline:3px solid var(--sun);outline-offset:2px}.actions .after-sample{display:none}.phone:has(#sent-control:target) .actions .after-sample{display:flex}.phone:has(#sent-view:target) #view .after-action{display:flex}#view .after-action{display:none}
+#power{position:fixed;inset:0;margin:auto;width:min(372px,calc(100% - 24px));min-height:0;max-height:90svh;overflow:auto;padding:22px;background:var(--ink);color:var(--type);border:1px solid #817b6e;border-radius:10px}#power:popover-open{display:flex;flex-direction:column}#power::backdrop{background:#12100dbf}#power .primary{width:100%;border:0;font-family:inherit;cursor:pointer}
+</style></head>
+<body>
+<div class="board">
+<header class="mast"><span class="wordmark">kajo<span class="cursor" aria-hidden="true"></span></span><span class="stamp">Interaction study / 01</span></header>
+<main class="stage">
+<aside class="intro" aria-label="Design walkthrough">
+<p class="eyebrow">Terminal workbench · iPhone</p><p class="headline">Check your<br>build.</p>
+<p class="lede">Open <strong>Kajo build</strong> to see the result. Take control only when you need to type.</p>
+<ol class="steps">
+<li class="s1"><span class="order">01</span><strong>Find your terminal</strong></li>
+<li class="s2"><span class="order">02</span><strong>Look in</strong></li>
+<li class="s3"><span class="order">03</span><strong>Take control</strong></li></ol>
+</aside>
+<div class="phone" aria-label="Interactive iPhone design">
+<section class="scene" id="home" tabindex="-1" aria-labelledby="h-home">
+<div class="appbar"><span class="appmark">kajo<span class="cursor" aria-hidden="true"></span></span><span class="stamp-in">iPhone · offline demo</span></div>
+<div class="title">
+<h1 id="h-home">Terminals</h1>
+<p class="context">Choose a terminal to look in.</p></div>
+<div class="group">
+<h2 class="host">MacBook <span class="light">Available</span></h2><a class="row" href="#view"><span class="promptmark" aria-hidden="true">›_</span><span><strong>Kajo build</strong><small>~/work/kajo</small></span></a><a class="row" href="#busy"><span class="promptmark" aria-hidden="true">›_</span><span><strong>Dev server</strong><small>~/work/site</small></span></a></div>
+<div class="group">
+<h2 class="host">Linux mini <span class="light">Last seen 10:18</span></h2><a class="row offline" href="#offline"><span class="promptmark" aria-hidden="true">∕</span><span><strong>Release check</strong><small>Host unreachable</small></span></a></div>
+<div class="spacer"></div>
+<p class="note">Looking in never takes the keyboard.</p>
+</section>
+<section class="scene" id="view" tabindex="-1" aria-labelledby="h-view"><span class="state-target" id="sent-view" tabindex="-1">Read only. Sample command finished.</span>
+<div class="backrow"><a class="back" href="#home">Terminals</a><span class="stamp-in">Kajo · demo</span></div>
+<div class="termhead">
+<h1 id="h-view">Kajo build</h1><span class="path">MacBook · ~/work/kajo</span></div>
+<div class="state"><b>Read only</b><span>Keyboard available</span></div>
+<div class="shell" role="region" aria-label="Sample terminal output" tabindex="0"><span class="dim">~/work/kajo</span>
+$ cargo test
+<span class="dim">   Compiling kajo</span>
+   Finished in 2.4s
+
+running 48 tests
+<span class="result">ok. 48 passed; 0 failed</span>
+
+<span class="after-sample">$ pwd
+/Users/demo/work/kajo
+</span>$ <span class="rocaret">▏</span></div>
+<div class="spacer"></div>
+<button class="powerlink" popovertarget="power"><b>MacBook power</b><span><span class="off">Normal sleep</span><span class="on">Keep-awake until 11:12</span> ›</span></button>
+<p class="hint">Looking in doesn’t change the desktop.</p><a class="primary before-sample" href="#control">Take control</a><a class="primary after-action" href="#sent-control">Take control</a>
+</section>
+<section class="scene" id="control" tabindex="-1" aria-labelledby="h-control"><span class="state-target" id="sent-control" tabindex="-1">Sample command finished. Working directory: /Users/demo/work/kajo.</span>
+<div class="backrow"><a class="back" href="#home">Terminals</a><span class="stamp-in">Kajo · demo</span></div>
+<div class="termhead">
+<h1 id="h-control">Kajo build</h1><span class="path">MacBook · ~/work/kajo</span></div>
+<div class="state"><b>You have control</b><span>iPhone</span></div>
+<div class="shell" role="region" aria-label="Sample terminal output" tabindex="0"><span class="dim">~/work/kajo</span>
+$ cargo test
+<span class="dim">   Compiling kajo</span>
+   Finished in 2.4s
+
+running 48 tests
+<span class="result">ok. 48 passed; 0 failed</span>
+
+<span class="after-sample">$ pwd
+/Users/demo/work/kajo
+</span>$ <span class="caret"></span></div>
+<div class="spacer"></div><button class="powerlink" popovertarget="power"><b>MacBook power</b><span><span class="off">Normal sleep</span><span class="on">Keep-awake until 11:12</span> ›</span></button>
+<p class="hint"><span class="before-sample">Try pwd to see the working directory.</span><span class="after-sample">Command finished. The shell is still open.</span></p>
+<div class="actions"><a class="secondary before-sample" href="#view">Release control</a><a class="secondary after-sample" href="#sent-view">Release control</a><a class="primary before-sample" href="#sent-control">Run sample: pwd</a></div>
+</section>
+<section id="power" popover="auto" role="dialog" aria-labelledby="h-power"><div class="termhead">
+<h1 id="h-power">Host power</h1><span class="path">MacBook · sample time 10:42</span></div>
+<p class="context">Keep this Mac awake while you’re away. Its display can still turn off.</p>
+<div style="margin-top:24px"><label class="switch"><input type="checkbox" id="wake" aria-describedby="power-note">Keep awake for 30 minutes</label>
+<p class="hint" id="power-note"><span class="off">Off. The Mac follows its normal sleep settings.</span><span class="on">On until 11:12, MacBook time. Uncheck to cancel.</span></p></div>
+<div class="spacer"></div>
+<p class="toolnote">Prevents idle sleep only. Closing the lid or choosing Sleep can still pause work.</p><button class="primary" popovertarget="power" popovertargetaction="hide">Done</button>
+</section>
+<section class="scene" id="busy" tabindex="-1" aria-labelledby="h-busy">
+<div class="backrow"><a class="back" href="#home">Terminals</a><span class="stamp-in">Kajo · demo</span></div>
+<div class="termhead">
+<h1 id="h-busy">Dev server</h1><span class="path">MacBook · ~/work/site</span></div>
+<div class="state"><b>Read only</b><span>MacBook has control</span></div>
+<div class="shell" role="region" aria-label="Sample terminal output">$ make serve
+Serving on localhost:8000
+<span class="dim">GET /index.html   200</span></div>
+<div class="spacer"></div>
+<p class="note">You can keep watching. Typing becomes available when the MacBook releases control or its connection times out.</p>
+</section>
+<section class="scene" id="offline" tabindex="-1" aria-labelledby="h-offline">
+<div class="backrow"><a class="back" href="#home">Terminals</a><span class="stamp-in">Kajo · demo</span></div>
+<div class="termhead">
+<h1 id="h-offline">Release check</h1><span class="path">Linux mini · ~/work/release</span></div>
+<div class="state"><b>Host unreachable</b><span>Last seen 10:18</span></div>
+<p class="bigstatus">No live output.</p>
+<p class="context">The shell may still be running. Check that the Linux mini is awake and reachable.</p>
+<div class="spacer"></div><a class="secondary" href="#home">Back to terminals</a>
+</section></div>
+</main>
+<footer class="folio"><span>Kajo / Mobile</span><span>Sample data · No host connected</span></footer></div></body></html>

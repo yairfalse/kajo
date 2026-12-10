@@ -1,0 +1,35 @@
+## iroh-relay-only: connect-bench 20
+connect link=iroh n=20 min_us=3356 p50_us=4436 p95_us=5696 p99_us=6625 max_us=6625
+## iroh-relay-only: attach-bench t1 B 200
+attach mode=B state_bytes=6695 link=iroh n=200 min_us=1848 p50_us=3729 p95_us=4836 p99_us=7185 max_us=8902
+## iroh-relay-only: attach-bench t1 A 200
+attach mode=A state_bytes=4861 link=iroh n=200 min_us=2021 p50_us=3747 p95_us=4765 p99_us=7781 max_us=7985
+## iroh-relay-only: raw-bench raw1 200
+raw-echo link=iroh n=200 min_us=2503 p50_us=3837 p95_us=4374 p99_us=4493 max_us=4565
+## iroh-relay-only: input-bench t1 200 gap=20
+load bytes=0 mbit_s=0.0 viewer_evictions=0
+input-ack link=iroh n=200 min_us=1224 p50_us=4001 p95_us=4561 p99_us=6789 max_us=9091
+input-echo link=iroh n=200 min_us=1613 p50_us=4059 p95_us=4562 p99_us=6791 max_us=9092
+status [*relay:http://ADDR/ rtt_us=3309 connects=1]
+## iroh-relay-only: input-bench t1 200 gap=20 flood=t2
+flood ended_by_itself=true
+load bytes=94448124 mbit_s=164.4 viewer_evictions=344
+input-ack link=iroh n=200 min_us=350 p50_us=2460 p95_us=5145 p99_us=7993 max_us=9785
+input-echo link=iroh n=200 min_us=441 p50_us=2504 p95_us=5509 p99_us=8534 max_us=9815
+status [*relay:http://ADDR/ rtt_us=3561 connects=1]
+## iroh-relay-only: input-bench t1 200 gap=20 flood=t2 floodmode=A
+flood ended_by_itself=true
+load bytes=27920716 mbit_s=49.0 viewer_evictions=506
+input-ack link=iroh n=200 min_us=326 p50_us=2728 p95_us=4332 p99_us=5236 max_us=8260
+input-echo link=iroh n=200 min_us=431 p50_us=2766 p95_us=4353 p99_us=7324 max_us=8261
+status [*relay:http://ADDR/ rtt_us=3214 connects=1]
+## iroh-relay-only: input-bench t1 200 gap=20 hist=t2
+load bytes=159620695 mbit_s=287.9 viewer_evictions=0
+input-ack link=iroh n=200 min_us=291 p50_us=1540 p95_us=4502 p99_us=4968 max_us=5534
+input-echo link=iroh n=200 min_us=382 p50_us=1585 p95_us=4524 p99_us=5082 max_us=5579
+status [*relay:http://ADDR/ rtt_us=2396 connects=1]
+## iroh-relay-only: input-bench t1 200 gap=20 bulk=268435456
+load bytes=1035548621 mbit_s=1857.9 viewer_evictions=0
+input-ack link=iroh n=200 min_us=1079 p50_us=1913 p95_us=3004 p99_us=6760 max_us=7885
+input-echo link=iroh n=200 min_us=1084 p50_us=1975 p95_us=3086 p99_us=6763 max_us=7886
+status [*relay:http://ADDR/ rtt_us=2183 connects=1]

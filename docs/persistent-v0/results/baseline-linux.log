@@ -1,0 +1,115 @@
+mkdir -p .build
+cargo build --locked --release --bin kajo-git
+   Compiling kajo v0.2.0 (/tmp/kpv.gBO8Sb/source)
+    Finished `release` profile [optimized] target(s) in 0.32s
+install -m 755 "/tmp/kpv.gBO8Sb/app-target/release/kajo-git" .build/kajo-git
+mkdir -p .build
+cargo build --locked --release --bin kajo-workflow
+   Compiling kajo v0.2.0 (/tmp/kpv.gBO8Sb/source)
+    Finished `release` profile [optimized] target(s) in 0.31s
+install -m 755 "/tmp/kpv.gBO8Sb/app-target/release/kajo-workflow" .build/kajo-workflow
+cargo build --locked --release --features linux-desktop --bin kajo-desktop
+    Finished `release` profile [optimized] target(s) in 0.02s
+install -m 755 "/tmp/kpv.gBO8Sb/app-target/release/kajo-desktop" .build/kajo-desktop
+cargo test --locked --release --features linux-desktop --test desktop
+   Compiling kajo v0.2.0 (/tmp/kpv.gBO8Sb/source)
+    Finished `release` profile [optimized] target(s) in 0.79s
+     Running Tests/desktop.rs (/tmp/kpv.gBO8Sb/app-target/release/deps/desktop-64a907fd1d9afc79)
+
+running 1 test
+libEGL warning: DRI3 error: Could not get DRI3 device
+libEGL warning: Ensure your X server supports DRI3 to get accelerated rendering
+
+(kajo-desktop:100662): Gtk-WARNING **: 22:11:57.786: Unable to acquire the address of the accessibility bus: GDBus.Error:org.freedesktop.DBus.Error.ServiceUnknown: The name org.a11y.Bus was not provided by any .service files. If you are attempting to run GTK without a11y support, GTK_A11Y should be set to 'none'.
+libEGL warning: DRI3 error: Could not get DRI3 device
+libEGL warning: Ensure your X server supports DRI3 to get accelerated rendering
+
+(kajo-desktop:100742): Gtk-WARNING **: 22:11:58.128: Unable to acquire the address of the accessibility bus: GDBus.Error:org.freedesktop.DBus.Error.ServiceUnknown: The name org.a11y.Bus was not provided by any .service files. If you are attempting to run GTK without a11y support, GTK_A11Y should be set to 'none'.
+test desktop_accepts_publications_then_restores_workspace ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.54s
+
+cargo test --locked --release --features linux-desktop --bin kajo-desktop --test terminal
+   Compiling kajo v0.2.0 (/tmp/kpv.gBO8Sb/source)
+    Finished `release` profile [optimized] target(s) in 2.82s
+     Running unittests rust/desktop.rs (/tmp/kpv.gBO8Sb/app-target/release/deps/kajo_desktop-401e057800309851)
+
+running 16 tests
+test palette::tests::an_ordered_abbreviation_is_a_fallback_below_literal_matches ... ok
+test palette::tests::exact_and_title_matches_precede_description_matches ... ok
+libEGL warning: DRI3 error: Could not get DRI3 device
+libEGL warning: Ensure your X server supports DRI3 to get accelerated rendering
+
+(process:100882): Gtk-WARNING **: 22:12:01.130: Unable to acquire the address of the accessibility bus: GDBus.Error:org.freedesktop.DBus.Error.ServiceUnknown: The name org.a11y.Bus was not provided by any .service files. If you are attempting to run GTK without a11y support, GTK_A11Y should be set to 'none'.
+test chrome::tests::ink_and_paper_chrome_parse_cleanly_and_recolour_a_live_window ... ok
+test palette::tests::the_palette_returns_focus_to_the_shell_before_a_command_runs ... ok
+test terminal::tests::background_focus_requests_leave_an_open_palette_alone ... ok
+test terminal::tests::early_attention_routes_before_the_pty_pid_and_dismisses_only_the_matching_badge ... ok
+test terminal::tests::moved_dragged_and_promoted_tabs_keep_the_model_and_notebook_in_one_order ... ok
+test terminal_find::tests::native_search_is_literal_and_moves_both_ways ... ok
+test terminal_settings::tests::choosing_an_installed_font_updates_only_the_settings_draft ... ok
+test terminal_settings::tests::settings_change_cursor_spacing_and_scrollback_on_an_existing_terminal ... ok
+test terminal_settings::tests::settings_preview_on_open_panes_and_cancel_restores_the_saved_look ... ok
+test workshop::tests::linux_runs_every_registry_command_once_by_its_id ... ok
+test tests::every_command_runs_from_its_registry_keys_and_a_rebind_frees_the_old_one ... ok
+test tests::the_line_under_the_shell_keeps_one_height_shows_the_hint_once_and_yields_to_status ... ok
+test tests::the_repository_chooser_lists_a_live_repo_then_a_recent_one_and_opens_the_choice ... ok
+test workspace_navigation::tests::picker_marks_attention_and_can_open_with_status_unavailable ... ok
+
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.34s
+
+     Running Tests/terminal.rs (/tmp/kpv.gBO8Sb/app-target/release/deps/terminal-24d90bc3fc9c769f)
+
+running 5 tests
+libEGL warning: DRI3 error: Could not get DRI3 device
+libEGL warning: Ensure your X server supports DRI3 to get accelerated rendering
+
+(kajo-desktop:100949): Gtk-WARNING **: 22:12:01.490: Unable to acquire the address of the accessibility bus: GDBus.Error:org.freedesktop.DBus.Error.ServiceUnknown: The name org.a11y.Bus was not provided by any .service files. If you are attempting to run GTK without a11y support, GTK_A11Y should be set to 'none'.
+test a_corrupt_shortcuts_file_keeps_every_default_key_and_is_never_overwritten ... ok
+libEGL warning: DRI3 error: Could not get DRI3 device
+libEGL warning: Ensure your X server supports DRI3 to get accelerated rendering
+
+(kajo-desktop:101032): Gtk-WARNING **: 22:12:04.025: Unable to acquire the address of the accessibility bus: GDBus.Error:org.freedesktop.DBus.Error.ServiceUnknown: The name org.a11y.Bus was not provided by any .service files. If you are attempting to run GTK without a11y support, GTK_A11Y should be set to 'none'.
+test native_return_preserves_the_starting_workspace_after_cd_and_split ... ok
+libEGL warning: DRI3 error: Could not get DRI3 device
+libEGL warning: Ensure your X server supports DRI3 to get accelerated rendering
+
+(kajo-desktop:101168): Gtk-WARNING **: 22:12:07.526: Unable to acquire the address of the accessibility bus: GDBus.Error:org.freedesktop.DBus.Error.ServiceUnknown: The name org.a11y.Bus was not provided by any .service files. If you are attempting to run GTK without a11y support, GTK_A11Y should be set to 'none'.
+test git_graph_follows_cd_and_projects_opens_a_review_without_moving_the_shell ... ok
+libEGL warning: DRI3 error: Could not get DRI3 device
+libEGL warning: Ensure your X server supports DRI3 to get accelerated rendering
+
+(kajo-desktop:101436): Gtk-WARNING **: 22:12:14.553: Unable to acquire the address of the accessibility bus: GDBus.Error:org.freedesktop.DBus.Error.ServiceUnknown: The name org.a11y.Bus was not provided by any .service files. If you are attempting to run GTK without a11y support, GTK_A11Y should be set to 'none'.
+test native_workspaces_reuse_live_shells_restore_layout_and_forget_without_closing ... FAILED
+libEGL warning: DRI3 error: Could not get DRI3 device
+libEGL warning: Ensure your X server supports DRI3 to get accelerated rendering
+
+(kajo-desktop:101719): Gtk-WARNING **: 22:12:23.786: Unable to acquire the address of the accessibility bus: GDBus.Error:org.freedesktop.DBus.Error.ServiceUnknown: The name org.a11y.Bus was not provided by any .service files. If you are attempting to run GTK without a11y support, GTK_A11Y should be set to 'none'.
+test real_keyboard_pty_vim_resize_and_worktree_switch ... FAILED
+
+failures:
+
+---- native_workspaces_reuse_live_shells_restore_layout_and_forget_without_closing stdout ----
+
+thread 'native_workspaces_reuse_live_shells_restore_layout_and_forget_without_closing' (100948) panicked at Tests/terminal.rs:51:9:
+Timed out: Workspaces
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- real_keyboard_pty_vim_resize_and_worktree_switch stdout ----
+PASS the in-window palette took the keyboard at once and Escape returned it to the shell
+PASS live shell title and keyboard zoom propagated to the real PTY grid
+PASS the Find shortcut took keyboard focus and Escape returned it without resizing the PTY
+PASS real zsh PTY in Kajo; grid 22 87 -> 26 111
+
+thread 'real_keyboard_pty_vim_resize_and_worktree_switch' (101031) panicked at Tests/terminal.rs:51:9:
+Timed out: worktree-cwd
+
+
+failures:
+    native_workspaces_reuse_live_shells_restore_layout_and_forget_without_closing
+    real_keyboard_pty_vim_resize_and_worktree_switch
+
+test result: FAILED. 3 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 35.59s
+
+error: test failed, to rerun pass `--test terminal`
+make: *** [Makefile:82: test-terminal] Error 101

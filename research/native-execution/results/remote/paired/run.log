@@ -1,0 +1,17 @@
+owner_start_pid=76823 vim_pid=76985 before=incarnation=cd88ec61fc771c0dec0c94188cbc248a pid=76825 seq=13 cols=80 rows=24 history=0 running=true eof=false clients=0 dropped=0 bytes=3611 oldest=1 retained=3832 reply_drops=0 paste=true
+initial_mac_decoder_a_us=12397 mode=A first=13 last=13 frames=1 wire_bytes=8606 initial_state_us=1476 total_us=7011 projection_bytes=12990
+initial_mac_decoder_b_us=7839 mode=B first=13 last=13 frames=1 wire_bytes=13007 initial_state_us=519 total_us=4592 projection_bytes=12990
+initial_a_b_artifacts_equal=true a_bytes=12990 b_bytes=12990
+same_cut_mac_live_projections_equal=true
+mac_snapshot_then_VT=mode=A first=13 last=14 frames=2 wire_bytes=8657 initial_state_us=574 total_us=152308 projection_bytes=13010
+mac_full_then_delta=mode=B first=13 last=14 frames=2 wire_bytes=13582 initial_state_us=535 total_us=147066 projection_bytes=13010
+simultaneous_observer_initial_cuts=A:15:8601 B:15:13002
+observer_op=5 server_error=current controller lease required
+observer_op=6 server_error=current controller lease required
+wrong_incarnation_error=stale execution incarnation
+independent_ssh_inspect_after_loss=incarnation=cd88ec61fc771c0dec0c94188cbc248a pid=76825 seq=20 cols=80 rows=24 history=0 running=true eof=false clients=0 dropped=4 bytes=5875 oldest=1 retained=6215 reply_drops=0 paste=true
+fresh_ssh_transport_plus_mac_A_us=80942 mode=A first=20 last=20 frames=1 wire_bytes=8606 initial_state_us=18664 total_us=24053 projection_bytes=12990
+new_mac_B=mode=B first=20 last=20 frames=1 wire_bytes=13007 initial_state_us=563 total_us=4668 projection_bytes=12990
+same_owner_incarnation=true same_vim_pid_modified_buffer_private_variable=true vim_timer_progress=true same_shell_pid_nonexported_variable=true
+explicit_stop=stopped; direct child reaped
+cleanup_ps_pid1_present_original_owner_shell_absent=true retired_inspect_did_not_revive=true remote_directory=/tmp/kajo-native-wire.SnlwTIIA result=PASS

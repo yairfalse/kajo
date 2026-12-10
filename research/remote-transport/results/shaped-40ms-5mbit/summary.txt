@@ -1,0 +1,38 @@
+## streams-quiet: 
+load bytes=0 mbit_s=0.0 viewer_evictions=0
+input-ack n=100 p50_us=42153 p95_us=55303 p99_us=78065 max_us=89470
+input-echo n=100 p50_us=42601 p95_us=58789 p99_us=78068 max_us=89472
+## streams-bulk: bulk=268435456
+load bytes=12259034 mbit_s=5.0 viewer_evictions=0
+input-ack n=100 p50_us=126018 p95_us=144654 p99_us=150132 max_us=150580
+input-echo n=100 p50_us=126044 p95_us=144655 p99_us=150133 max_us=150582
+## streams-prio-bulk: bulk=268435456
+load bytes=12102973 mbit_s=5.0 viewer_evictions=0
+input-ack n=100 p50_us=123904 p95_us=142428 p99_us=143483 max_us=143710
+input-echo n=100 p50_us=123905 p95_us=142450 p99_us=143484 max_us=143711
+## one-stream-quiet: 
+load bytes=0 mbit_s=0.0 viewer_evictions=0
+input-ack n=100 p50_us=41171 p95_us=41323 p99_us=41497 max_us=41622
+input-echo n=100 p50_us=41730 p95_us=42111 p99_us=42248 max_us=42252
+## one-stream-bulk-same-terminal: bulk=268435456 bulkon=t1
+DID NOT COMPLETE: aborted after 8 minutes. The first keystroke reply was queued behind a 256 MiB transfer on the same stream at 5 Mbit/s.
+## one-stream-bulk-1mib-same-terminal: bulk=1048576 bulkon=t1
+load bytes=60882944 mbit_s=4.8 viewer_evictions=0
+input-ack n=30 p50_us=1709587 p95_us=1761608 p99_us=1774143 max_us=1774143
+input-echo n=30 p50_us=1709590 p95_us=1761609 p99_us=1774145 max_us=1774145
+## streams-bulk-1mib: bulk=1048576
+load bytes=3717346 mbit_s=5.1 viewer_evictions=0
+input-ack n=30 p50_us=126109 p95_us=146453 p99_us=147347 max_us=147347
+input-echo n=30 p50_us=126145 p95_us=147350 p99_us=292772 max_us=292772
+## one-stream-bulk-other-stream: bulk=268435456
+load bytes=3866624 mbit_s=5.3 viewer_evictions=0
+input-ack n=30 p50_us=127373 p95_us=145831 p99_us=146557 max_us=146557
+input-echo n=30 p50_us=127376 p95_us=145833 p99_us=146561 max_us=146561
+## streams-hist: hist=t2
+load bytes=2971008 mbit_s=4.8 viewer_evictions=0
+input-ack n=30 p50_us=106894 p95_us=144891 p99_us=145841 max_us=145841
+input-echo n=30 p50_us=109156 p95_us=144895 p99_us=145893 max_us=145893
+## one-stream-hist-same-terminal: hist=t1
+load bytes=572422 mbit_s=1.5 viewer_evictions=0
+input-ack n=30 p50_us=42624 p95_us=54779 p99_us=56720 max_us=56720
+input-echo n=30 p50_us=43161 p95_us=57332 p99_us=59081 max_us=59081

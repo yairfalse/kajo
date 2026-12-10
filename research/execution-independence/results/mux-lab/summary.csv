@@ -1,0 +1,7 @@
+source,metric,n,p50_us,p95_us,p99_us,mean_control_rx_bytes
+mac/samples.csv,attach_existing_to_capture,100,8263,9921,13908,250.0
+mac/samples.csv,input_to_control_output,120,34,48,56,119.8
+mac/samples.csv,input_while_flood_scheduled,120,37,59,83,123.0
+linux-ssh/samples.csv,attach_existing_to_capture,24,78523,82692,NA,250.0
+linux-ssh/samples.csv,input_to_control_output,120,224,280,332,119.6
+linux-ssh/samples.csv,input_while_flood_scheduled,120,1364,1578,1664,12656.5

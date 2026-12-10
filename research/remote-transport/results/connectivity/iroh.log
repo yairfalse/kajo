@@ -1,0 +1,37 @@
+         == baseline
+       0 inspect t1 -> pid=19297 seq=5340 cols=80 rows=24 history=154 running=true eof=false clients=0 dropped=4 bytes=6113 oldest=4829 retained=9275 reply_drops=0 paste=false overruns=4 controller_active=false exit=unknown
+     389 watch t1 -> started
+     390 watch t1 attached #1 seq=5340 missed_seqs=5340 outage_ms=- status=[relay:http://ADDR/ rtt_us=1930 | *ip:ADDR rtt_us=832 connects=1]
+     790 say t1 KTM=m156829 -> admitted_at=5340
+    1191 ping t1 10 -> rtt_p50_us=455 max_us=579
+    1591 status -> relay:http://ADDR/ rtt_us=1930 | *ip:ADDR rtt_us=272 connects=1
+         == the far end sees a new source port (NAT rebinding)
+         [path] rebind
+    2193 ping t1 10 -> rtt_p50_us=479 max_us=778
+    3695 stat t1 -> frames=3 attaches=1 last_seq=5343
+    4096 status -> relay:http://ADDR/ rtt_us=1930 | *ip:ADDR rtt_us=206 connects=1
+         == the client moves to a new local socket (network switch)
+    4497 rebind ADDR -> rebound
+    4898 ping t1 10 -> rtt_p50_us=527 max_us=857
+    6399 stat t1 -> frames=3 attaches=1 last_seq=5343
+    6799 status -> relay:http://ADDR/ rtt_us=1930 | *ip:ADDR rtt_us=179 connects=1
+         == 3 s blackout, shorter than the idle timeout
+         [path] drop on
+         [path] drop off
+   10603 ping t1 5 -> rtt_p50_us=471 max_us=610
+   12604 stat t1 -> frames=3 attaches=1 last_seq=5343
+   13005 status -> relay:http://ADDR/ rtt_us=1930 | *ip:ADDR rtt_us=165 connects=1
+         == 45 s blackout, longer than the idle timeout; the shell prints during it
+   13409 watch t1 stream lost at seq=5349: failed to fill whole buffer
+   13406 say t1 sleep 15; echo woke-$KTM -> admitted_at=5343
+   13411 watch t1 attached #2 seq=5351 missed_seqs=2 outage_ms=1 status=[relay:http://ADDR/ rtt_us=1930 | *ip:ADDR rtt_us=157 connects=1]
+         [path] drop on
+         [path] drop off
+   63211 stat t1 -> frames=11 attaches=2 last_seq=5353
+   63611 status -> *ip:ADDR rtt_us=158 connects=1
+   64012 has t1 woke-m156829 -> occurrences=1 oldest=4842 newest=5353 requested=1 partial=true
+   64413 inspect t1 -> pid=19297 seq=5353 cols=80 rows=24 history=157 running=true eof=false clients=1 dropped=5 bytes=6176 oldest=4842 retained=9324 reply_drops=0 paste=false overruns=5 controller_active=false exit=unknown
+         == client process frozen for 45 s (a stand-in for laptop suspension)
+  114819 stat t1 -> frames=11 attaches=2 last_seq=5353
+  115222 status -> *ip:ADDR rtt_us=242 connects=1
+         == early data offered on a resumed connection

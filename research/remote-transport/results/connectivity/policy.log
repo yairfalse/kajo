@@ -1,0 +1,23 @@
+## UDP blocked from the start (shaper drops everything)
+       0 id t3 -> ERROR timed out
+       0 id t3 -> ERROR timed out
+## same host over the SSH fallback
+       0 id t3 -> incarnation_sha=(same)
+      18 inspect t3 -> pid=117158 seq=6 cols=80 rows=24 history=0 running=true e
+## revocation of a connected device
+         == grant line removed on the host
+         == grant line restored
+       0 watch t3 -> started
+       9 watch t3 attached #1 seq=6 missed_seqs=6 outage_ms=- status=[direct udp remote=127.0.0.1:47200 rtt_us=2181 connects=1]
+    1999 stat t3 -> frames=0 attaches=1 last_seq=6
+    2295 watch t3 stream lost at seq=6: connection lost
+    5137 inspect t3 -> ERROR connection lost
+    5144 stat t3 -> frames=0 attaches=1 last_seq=6
+    6327 watch t3 attached #2 seq=6 missed_seqs=0 outage_ms=4032 status=[direct udp remote=127.0.0.1:47200 rtt_us=803 connects=39]
+    7255 inspect t3 -> pid=117158 seq=6 cols=80 rows=24 history=0 running=true eof=false clients=1 dropped=0 bytes=102 oldest=1 re
+## read-only device: observe without control
+       0 inspect t3 -> pid=117158 seq=6 cols=80 rows=24 history=0 running=true eof=false clients=1 dropped=0 b
+       4 say t3 echo should-not-run -> ERROR device grant does not allow this operation
+       5 stop t3 -> ERROR device grant does not allow this operation
+## wrong host identity pinned by the client
+       0 id t3 -> ERROR the cryptographic handshake failed: error 40: unexpected error: host identity mismatch

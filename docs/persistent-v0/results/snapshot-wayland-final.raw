@@ -1,0 +1,199 @@
+metric,path,flood,sample,us
+startup,snapshot,false,0,2323
+00:00:00.000 [ERROR] [xwayland/server.c:454] Cannot find Xwayland binary "/usr/bin/Xwayland"
+00:00:00.000 [ERROR] [../cage.c:508] Cannot create XWayland server
+00:00:00.013 [ERROR] [backend/x11/backend.c:711] X11 error: op 18:0, code 5, sequence 27, value 0
+00:00:00.013 [ERROR] [backend/x11/backend.c:711] X11 error: op 18:0, code 5, sequence 28, value 0
+00:00:00.013 [ERROR] [backend/x11/backend.c:711] X11 error: op 18:0, code 5, sequence 29, value 0
+
+(kajo-desktop:106598): Gtk-WARNING **: 22:18:13.484: Unable to acquire the address of the accessibility bus: GDBus.Error:org.freedesktop.DBus.Error.ServiceUnknown: The name org.a11y.Bus was not provided by any .service files. If you are attempting to run GTK without a11y support, GTK_A11Y should be set to 'none'.
+libEGL warning: failed to get driver name for fd -1
+
+libEGL warning: MESA-LOADER: failed to retrieve device information
+
+libEGL warning: failed to get driver name for fd -1
+
+MESA: error: ZINK: vkCreateInstance failed (VK_ERROR_INCOMPATIBLE_DRIVER)
+libEGL warning: egl: failed to create dri2 screen
+00:00:00.139 [ERROR] [backend/x11/backend.c:711] X11 error: op 18:0, code 5, sequence 48, value 0
+key_to_wayland_composited_pixel,snapshot,false,0,21412
+key_to_wayland_composited_pixel,snapshot,false,1,33694
+key_to_wayland_composited_pixel,snapshot,false,2,17625
+key_to_wayland_composited_pixel,snapshot,false,3,31782
+key_to_wayland_composited_pixel,snapshot,false,4,31666
+key_to_wayland_composited_pixel,snapshot,false,5,31131
+key_to_wayland_composited_pixel,snapshot,false,6,22273
+key_to_wayland_composited_pixel,snapshot,false,7,21313
+key_to_wayland_composited_pixel,snapshot,false,8,21451
+key_to_wayland_composited_pixel,snapshot,false,9,19254
+key_to_wayland_composited_pixel,snapshot,false,10,18100
+key_to_wayland_composited_pixel,snapshot,false,11,17684
+key_to_wayland_composited_pixel,snapshot,false,12,32463
+key_to_wayland_composited_pixel,snapshot,false,13,30851
+key_to_wayland_composited_pixel,snapshot,false,14,29350
+key_to_wayland_composited_pixel,snapshot,false,15,22752
+key_to_wayland_composited_pixel,snapshot,false,16,23251
+key_to_wayland_composited_pixel,snapshot,false,17,20573
+key_to_wayland_composited_pixel,snapshot,false,18,19740
+key_to_wayland_composited_pixel,snapshot,false,19,18964
+key_to_wayland_composited_pixel,snapshot,false,20,33716
+key_to_wayland_composited_pixel,snapshot,false,21,31304
+key_to_wayland_composited_pixel,snapshot,false,22,32055
+key_to_wayland_composited_pixel,snapshot,false,23,28419
+key_to_wayland_composited_pixel,snapshot,false,24,23924
+key_to_wayland_composited_pixel,snapshot,false,25,21671
+key_to_wayland_composited_pixel,snapshot,false,26,21207
+key_to_wayland_composited_pixel,snapshot,false,27,36355
+key_to_wayland_composited_pixel,snapshot,false,28,20118
+key_to_wayland_composited_pixel,snapshot,false,29,33756
+key_to_wayland_composited_pixel,snapshot,false,30,32221
+key_to_wayland_composited_pixel,snapshot,false,31,32741
+key_to_wayland_composited_pixel,snapshot,false,32,29049
+key_to_wayland_composited_pixel,snapshot,false,33,26559
+key_to_wayland_composited_pixel,snapshot,false,34,20466
+key_to_wayland_composited_pixel,snapshot,false,35,21435
+key_to_wayland_composited_pixel,snapshot,false,36,19311
+key_to_wayland_composited_pixel,snapshot,false,37,35319
+key_to_wayland_composited_pixel,snapshot,false,38,33664
+key_to_wayland_composited_pixel,snapshot,false,39,32228
+key_to_wayland_composited_pixel,snapshot,false,40,30744
+key_to_wayland_composited_pixel,snapshot,false,41,30084
+key_to_wayland_composited_pixel,snapshot,false,42,21844
+key_to_wayland_composited_pixel,snapshot,false,43,23230
+key_to_wayland_composited_pixel,snapshot,false,44,24248
+key_to_wayland_composited_pixel,snapshot,false,45,19455
+key_to_wayland_composited_pixel,snapshot,false,46,19703
+key_to_wayland_composited_pixel,snapshot,false,47,32932
+key_to_wayland_composited_pixel,snapshot,false,48,18717
+key_to_wayland_composited_pixel,snapshot,false,49,31312
+Gdk-Message: 22:18:15.914: Error reading events from display: Broken pipe
+startup,snapshot,true,0,2219
+00:00:00.000 [ERROR] [xwayland/server.c:454] Cannot find Xwayland binary "/usr/bin/Xwayland"
+00:00:00.000 [ERROR] [../cage.c:508] Cannot create XWayland server
+00:00:00.021 [ERROR] [backend/x11/backend.c:711] X11 error: op 18:0, code 5, sequence 27, value 0
+00:00:00.021 [ERROR] [backend/x11/backend.c:711] X11 error: op 18:0, code 5, sequence 28, value 0
+00:00:00.021 [ERROR] [backend/x11/backend.c:711] X11 error: op 18:0, code 5, sequence 29, value 0
+
+(kajo-desktop:106802): Gtk-WARNING **: 22:18:15.968: Unable to acquire the address of the accessibility bus: GDBus.Error:org.freedesktop.DBus.Error.ServiceUnknown: The name org.a11y.Bus was not provided by any .service files. If you are attempting to run GTK without a11y support, GTK_A11Y should be set to 'none'.
+libEGL warning: failed to get driver name for fd -1
+
+libEGL warning: MESA-LOADER: failed to retrieve device information
+
+libEGL warning: failed to get driver name for fd -1
+
+MESA: error: ZINK: vkCreateInstance failed (VK_ERROR_INCOMPATIBLE_DRIVER)
+libEGL warning: egl: failed to create dri2 screen
+00:00:00.144 [ERROR] [backend/x11/backend.c:711] X11 error: op 18:0, code 5, sequence 48, value 0
+key_to_wayland_composited_pixel,snapshot,true,0,38063
+key_to_wayland_composited_pixel,snapshot,true,1,35101
+key_to_wayland_composited_pixel,snapshot,true,2,35207
+key_to_wayland_composited_pixel,snapshot,true,3,35238
+key_to_wayland_composited_pixel,snapshot,true,4,18352
+key_to_wayland_composited_pixel,snapshot,true,5,18435
+key_to_wayland_composited_pixel,snapshot,true,6,41796
+key_to_wayland_composited_pixel,snapshot,true,7,39395
+key_to_wayland_composited_pixel,snapshot,true,8,39770
+key_to_wayland_composited_pixel,snapshot,true,9,22738
+key_to_wayland_composited_pixel,snapshot,true,10,36820
+key_to_wayland_composited_pixel,snapshot,true,11,37251
+key_to_wayland_composited_pixel,snapshot,true,12,34340
+key_to_wayland_composited_pixel,snapshot,true,13,51844
+key_to_wayland_composited_pixel,snapshot,true,14,50811
+key_to_wayland_composited_pixel,snapshot,true,15,26892
+Gdk-Message: 22:18:19.108: Error reading events from display: Broken pipe
+failed trial 0 flood=true: no drawable transition snapshot true 20
+startup,snapshot,true,1,2270
+00:00:00.001 [ERROR] [xwayland/server.c:454] Cannot find Xwayland binary "/usr/bin/Xwayland"
+00:00:00.001 [ERROR] [../cage.c:508] Cannot create XWayland server
+00:00:00.021 [ERROR] [backend/x11/backend.c:711] X11 error: op 18:0, code 5, sequence 27, value 0
+00:00:00.021 [ERROR] [backend/x11/backend.c:711] X11 error: op 18:0, code 5, sequence 28, value 0
+00:00:00.021 [ERROR] [backend/x11/backend.c:711] X11 error: op 18:0, code 5, sequence 29, value 0
+
+(kajo-desktop:106905): Gtk-WARNING **: 22:18:19.180: Unable to acquire the address of the accessibility bus: GDBus.Error:org.freedesktop.DBus.Error.ServiceUnknown: The name org.a11y.Bus was not provided by any .service files. If you are attempting to run GTK without a11y support, GTK_A11Y should be set to 'none'.
+libEGL warning: failed to get driver name for fd -1
+
+libEGL warning: MESA-LOADER: failed to retrieve device information
+
+libEGL warning: failed to get driver name for fd -1
+
+MESA: error: ZINK: vkCreateInstance failed (VK_ERROR_INCOMPATIBLE_DRIVER)
+libEGL warning: egl: failed to create dri2 screen
+00:00:00.145 [ERROR] [backend/x11/backend.c:711] X11 error: op 18:0, code 5, sequence 48, value 0
+key_to_wayland_composited_pixel,snapshot,true,50,37223
+key_to_wayland_composited_pixel,snapshot,true,51,37930
+key_to_wayland_composited_pixel,snapshot,true,52,36700
+key_to_wayland_composited_pixel,snapshot,true,53,34811
+key_to_wayland_composited_pixel,snapshot,true,54,35210
+key_to_wayland_composited_pixel,snapshot,true,55,33543
+key_to_wayland_composited_pixel,snapshot,true,56,41372
+Gdk-Message: 22:18:21.906: Error reading events from display: Broken pipe
+failed trial 1 flood=true: no drawable transition snapshot true 11
+startup,snapshot,false,1,2380
+00:00:00.000 [ERROR] [xwayland/server.c:454] Cannot find Xwayland binary "/usr/bin/Xwayland"
+00:00:00.000 [ERROR] [../cage.c:508] Cannot create XWayland server
+00:00:00.020 [ERROR] [backend/x11/backend.c:711] X11 error: op 18:0, code 5, sequence 27, value 0
+00:00:00.020 [ERROR] [backend/x11/backend.c:711] X11 error: op 18:0, code 5, sequence 28, value 0
+00:00:00.020 [ERROR] [backend/x11/backend.c:711] X11 error: op 18:0, code 5, sequence 29, value 0
+
+(kajo-desktop:106981): Gtk-WARNING **: 22:18:21.965: Unable to acquire the address of the accessibility bus: GDBus.Error:org.freedesktop.DBus.Error.ServiceUnknown: The name org.a11y.Bus was not provided by any .service files. If you are attempting to run GTK without a11y support, GTK_A11Y should be set to 'none'.
+libEGL warning: failed to get driver name for fd -1
+
+libEGL warning: MESA-LOADER: failed to retrieve device information
+
+libEGL warning: failed to get driver name for fd -1
+
+MESA: error: ZINK: vkCreateInstance failed (VK_ERROR_INCOMPATIBLE_DRIVER)
+libEGL warning: egl: failed to create dri2 screen
+00:00:00.142 [ERROR] [backend/x11/backend.c:711] X11 error: op 18:0, code 5, sequence 48, value 0
+key_to_wayland_composited_pixel,snapshot,false,50,18839
+key_to_wayland_composited_pixel,snapshot,false,51,18421
+key_to_wayland_composited_pixel,snapshot,false,52,20224
+key_to_wayland_composited_pixel,snapshot,false,53,15753
+key_to_wayland_composited_pixel,snapshot,false,54,30809
+key_to_wayland_composited_pixel,snapshot,false,55,31794
+key_to_wayland_composited_pixel,snapshot,false,56,23804
+key_to_wayland_composited_pixel,snapshot,false,57,21674
+key_to_wayland_composited_pixel,snapshot,false,58,20818
+key_to_wayland_composited_pixel,snapshot,false,59,18782
+key_to_wayland_composited_pixel,snapshot,false,60,18875
+key_to_wayland_composited_pixel,snapshot,false,61,34159
+key_to_wayland_composited_pixel,snapshot,false,62,31789
+key_to_wayland_composited_pixel,snapshot,false,63,30628
+key_to_wayland_composited_pixel,snapshot,false,64,29934
+key_to_wayland_composited_pixel,snapshot,false,65,22949
+key_to_wayland_composited_pixel,snapshot,false,66,22262
+key_to_wayland_composited_pixel,snapshot,false,67,19197
+key_to_wayland_composited_pixel,snapshot,false,68,22542
+key_to_wayland_composited_pixel,snapshot,false,69,18462
+key_to_wayland_composited_pixel,snapshot,false,70,32676
+key_to_wayland_composited_pixel,snapshot,false,71,33191
+key_to_wayland_composited_pixel,snapshot,false,72,30672
+key_to_wayland_composited_pixel,snapshot,false,73,31297
+key_to_wayland_composited_pixel,snapshot,false,74,22658
+key_to_wayland_composited_pixel,snapshot,false,75,35058
+key_to_wayland_composited_pixel,snapshot,false,76,36533
+key_to_wayland_composited_pixel,snapshot,false,77,34499
+key_to_wayland_composited_pixel,snapshot,false,78,17888
+key_to_wayland_composited_pixel,snapshot,false,79,34774
+key_to_wayland_composited_pixel,snapshot,false,80,17676
+key_to_wayland_composited_pixel,snapshot,false,81,32684
+key_to_wayland_composited_pixel,snapshot,false,82,30779
+key_to_wayland_composited_pixel,snapshot,false,83,23287
+key_to_wayland_composited_pixel,snapshot,false,84,22065
+key_to_wayland_composited_pixel,snapshot,false,85,20418
+key_to_wayland_composited_pixel,snapshot,false,86,20560
+key_to_wayland_composited_pixel,snapshot,false,87,20327
+key_to_wayland_composited_pixel,snapshot,false,88,16640
+key_to_wayland_composited_pixel,snapshot,false,89,17707
+key_to_wayland_composited_pixel,snapshot,false,90,16973
+key_to_wayland_composited_pixel,snapshot,false,91,17455
+key_to_wayland_composited_pixel,snapshot,false,92,26273
+key_to_wayland_composited_pixel,snapshot,false,93,23568
+key_to_wayland_composited_pixel,snapshot,false,94,22407
+key_to_wayland_composited_pixel,snapshot,false,95,20249
+key_to_wayland_composited_pixel,snapshot,false,96,21065
+key_to_wayland_composited_pixel,snapshot,false,97,20553
+key_to_wayland_composited_pixel,snapshot,false,98,18749
+key_to_wayland_composited_pixel,snapshot,false,99,17403
+Gdk-Message: 22:18:24.264: Error reading events from display: Broken pipe
+Error: "no drawable transition snapshot true 20; no drawable transition snapshot true 11"

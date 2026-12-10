@@ -1,0 +1,126 @@
+    Updating git repository `https://github.com/quininer/x11-clipboard.git`
+error: failed to load source for dependency `x11-clipboard`
+
+Caused by:
+  Unable to update https://github.com/quininer/x11-clipboard.git?rev=19ab2163cf0bd0db607e827a5214571990307866#19ab2163
+
+Caused by:
+  failed to create directory `~/.cargo/git/db/x11-clipboard-f068be9edebd1fe0`
+
+Caused by:
+  Operation not permitted (os error 1)
+    Updating git repository `https://github.com/quininer/x11-clipboard.git`
+    Updating crates.io index
+ Downloading crates ...
+  Downloaded cfg-if v1.0.3
+  Downloaded rustix-openpty v0.2.0
+  Downloaded itoa v1.0.15
+  Downloaded home v0.5.11
+  Downloaded cursor-icon v1.2.0
+  Downloaded arrayvec v0.7.6
+  Downloaded signal-hook-registry v1.4.6
+  Downloaded unicode-ident v1.0.19
+  Downloaded signal-hook v0.4.3
+  Downloaded bitflags v2.9.4
+  Downloaded quote v1.0.41
+  Downloaded vte v0.15.0
+  Downloaded ryu v1.0.20
+  Downloaded polling v3.11.0
+  Downloaded proc-macro2 v1.0.101
+  Downloaded memchr v2.7.6
+  Downloaded log v0.4.28
+  Downloaded aho-corasick v1.1.3
+  Downloaded serde_json v1.0.145
+  Downloaded syn v2.0.106
+  Downloaded regex-syntax v0.8.6
+  Downloaded rustix v1.1.2
+  Downloaded regex-automata v0.4.11
+  Downloaded libc v0.2.176
+   Compiling proc-macro2 v1.0.101
+   Compiling quote v1.0.41
+   Compiling unicode-ident v1.0.19
+   Compiling libc v0.2.176
+   Compiling serde_core v1.0.228
+   Compiling serde v1.0.228
+   Compiling memchr v2.7.6
+   Compiling rustix v1.1.2
+   Compiling cfg-if v1.0.3
+   Compiling parking_lot_core v0.9.12
+   Compiling smallvec v1.15.1
+   Compiling signal-hook v0.4.3
+   Compiling scopeguard v1.2.0
+   Compiling lock_api v0.4.14
+   Compiling cursor-icon v1.2.0
+   Compiling log v0.4.28
+   Compiling serde_json v1.0.145
+   Compiling aho-corasick v1.1.3
+   Compiling regex-syntax v0.8.6
+   Compiling unicode-width v0.2.2
+   Compiling base64 v0.22.1
+   Compiling itoa v1.0.15
+   Compiling home v0.5.11
+   Compiling ryu v1.0.20
+   Compiling errno v0.3.14
+   Compiling signal-hook-registry v1.4.6
+   Compiling syn v2.0.106
+   Compiling parking_lot v0.12.5
+   Compiling regex-automata v0.4.11
+   Compiling serde_derive v1.0.228
+   Compiling bitflags v2.9.4
+   Compiling arrayvec v0.7.6
+   Compiling vte v0.15.0
+   Compiling rustix-openpty v0.2.0
+   Compiling polling v3.11.0
+   Compiling alacritty_terminal v0.26.1-dev (/private/tmp/kajo-frontier.0ZRAoi/alacritty/alacritty_terminal)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 11.46s
+     Running tests/ref.rs (/private/tmp/kajo-frontier.0ZRAoi/alacritty-build/debug/deps/ref-346b7ef1087e86b7)
+
+running 45 tests
+test fish_cc ... ok
+test csi_rep ... ok
+test delete_chars_reset ... ok
+test decaln_reset ... ok
+test alt_reset ... ok
+test deccolm_reset ... ok
+test clear_underline ... ok
+test erase_chars_reset ... ok
+test erase_in_line ... ok
+test colored_reset ... ok
+test delete_lines ... ok
+test hyperlinks ... ok
+test colored_underline ... ok
+test insert_blank_reset ... ok
+test indexed_256_colors ... ok
+test issue_855 ... ok
+test ll ... ok
+test selective_erasure ... ok
+test newline_with_cursor_beyond_scroll_region ... ok
+test scroll_up_reset ... ok
+test saved_cursor_alt ... ok
+test saved_cursor ... ok
+test origin_goto ... ok
+test scroll_in_region_up_preserves_history ... ok
+test region_scroll_down ... ok
+test sgr ... ok
+test tmux_git_log ... ok
+test vttest_cursor_movement_1 ... ok
+test tmux_htop ... ok
+test grid_reset ... ok
+test vim_simple_edit ... ok
+test vttest_insert ... ok
+test tab_rendering ... ok
+test underline ... ok
+test vttest_scroll ... ok
+test zsh_tab_completion ... ok
+test vttest_origin_mode_1 ... ok
+test vttest_tab_clear_set ... ok
+test vttest_origin_mode_2 ... ok
+test wrapline_alt_toggle ... ok
+test zerowidth ... ok
+test vim_large_window_scroll ... ok
+test vim_24bitcolors_bce ... ok
+test history ... ok
+test row_reset ... ok
+
+test result: ok. 45 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.60s
+

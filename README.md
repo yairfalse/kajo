@@ -257,6 +257,10 @@ Kajo has no account, network listener, daemon, or terminal recording.
 It owns the local PTYs it opens. Closing the app does not detach those
 shells, and restoring a workspace does not restart commands.
 
+For an opt-in alternative, see [Persistent Terminal v0](docs/persistent-v0/README.md):
+a separate experimental host keeps a named shell alive while Kajo is closed.
+It is not part of a normal build or installation.
+
 ## Contributing
 
 Use the Rust toolchain pinned in [`rust-toolchain.toml`](rust-toolchain.toml).

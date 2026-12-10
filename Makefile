@@ -1,5 +1,36 @@
 .PHONY: build cli run install package source test test-core test-desktop test-terminal typecheck-swift ghostty-probe-typecheck ghostty-probe
 .DELETE_ON_ERROR:
+.DEFAULT_GOAL := build
+
+# The published experiments are independent crates, not desktop dependencies.
+.PHONY: research-test
+research-test:
+	$(CARGO) test --locked --all-targets --manifest-path research/execution-independence/experiments/owner-lab/Cargo.toml
+	$(CARGO) test --locked --all-targets --manifest-path research/native-execution/lab/resources/Cargo.toml
+	$(CARGO) test --locked --all-targets --manifest-path research/remote-transport/lab/Cargo.toml
+	mkdir -p .build/research
+	rustc --edition 2024 --test research/execution-independence/experiments/mux-lab/main.rs -o .build/research/mux-oracle
+	.build/research/mux-oracle
+	git ls-files -z -- 'research/**/*.rs' | xargs -0 rustfmt --edition 2024 --config skip_children=true --emit stdout > /dev/null
+
+# Opt-in only: do not install, release, or resolve an engine for ordinary shells.
+.PHONY: persistent persistent-test
+ifneq ($(wildcard $(CURDIR)/.build/persistent-vt/libghostty-vt.*),)
+KAJO_VT_LIB_DIR ?= $(CURDIR)/.build/persistent-vt
+export KAJO_VT_LIB_DIR
+endif
+persistent: cli
+	@test -n "$(KAJO_VT_LIB_DIR)" || { echo 'Set KAJO_VT_LIB_DIR to the pinned libghostty-vt directory (see docs/persistent-v0).' >&2; exit 2; }
+	$(CARGO) build --locked --release --manifest-path Experiments/PersistentTerminal/Cargo.toml
+	install -m 755 "$(CARGO_TARGET_DIR)/release/kajo-host" .build/kajo-host
+
+persistent-test:
+	@test -n "$(KAJO_VT_LIB_DIR)" || { echo 'Provision .build/persistent-vt with the verified engine before running the live gate.' >&2; exit 2; }
+	$(CARGO) fmt --check --manifest-path Experiments/PersistentTerminal/Cargo.toml
+	rustfmt --edition 2024 --check Experiments/PersistentTerminal/src/engine.rs Experiments/PersistentTerminal/validation/*.rs
+	$(CARGO) clippy --locked --all-targets --manifest-path Experiments/PersistentTerminal/Cargo.toml -- -D warnings
+	$(CARGO) build --locked --bin kajo
+	KPT_PROVE_PROJECT=1 $(CARGO) test --locked --manifest-path Experiments/PersistentTerminal/Cargo.toml
 
 APP = .build/Kajo.app
 APP_EXECUTABLE = $(APP)/Contents/MacOS/kajo

@@ -1,0 +1,18 @@
+ProductName:		macOS
+ProductVersion:		27.2.1
+BuildVersion:		26B131
+Darwin 27.2.0 arm64
+rustc 1.97.1 (8bab26f4f 2026-07-14)
+binary: rustc
+commit-hash: 8bab26f4f68e0e26f0bb7960be334d5b520ea452
+commit-date: 2026-07-14
+host: aarch64-apple-darwin
+release: 1.97.1
+LLVM version: 22.1.6
+VIM - Vi IMproved 9.1 (2024 Jan 02, compiled Oct  3 2026 17:07:02)
+macOS version - arm64
+cairo 1.18.6
+Processor: Apple M4 Pro
+Measure date: 2026-12-10
+Upstream: 2f1c682bc2443198540ddf5eca5e863b65489fb5
+Upstream macOS universal framework zip SHA-256: 8d2c07e67b16354f1af6a7c83501aa3c51d66dfe9564760b25e72119d67fe130

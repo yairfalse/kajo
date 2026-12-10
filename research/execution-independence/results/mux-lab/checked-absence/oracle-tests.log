@@ -1,0 +1,7 @@
+
+running 2 tests
+test oracle_tests::endpoint_absence_requires_the_exact_tmux_diagnostic_and_status ... ok
+test oracle_tests::process_absence_needs_success_and_a_positive_row_in_the_same_response ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

@@ -1,0 +1,40 @@
+.build/Kajo.app: replacing existing signature
+.build/kajo-tests --desktop .build/Kajo.app/Contents/MacOS/kajo .build/kajo
+PASS Kajo.app: Git Graph opened the branch in the focused shell after cd to a linked worktree.
+PASS Kajo.app: Escape closed the focused Git graph and Return reached the newly active zsh PTY.
+PASS Kajo.app: socket publication preserved typing focus and returned to its sending pane on dismissal.
+PASS Kajo.app: Escape dismissed Terminal Find and left Git History open.
+PASS Kajo.app: Git History and review retain their originating pane inside a live split.
+PASS Kajo.app: Git History opened; Review Changes replaced it without changing tabs.
+PASS Kajo.app: dismissing older attention preserved the newer badge; dismissing the current request cleared it.
+PASS Kajo.app: a real SwiftTerm exit was recorded as historical, non-attention evidence.
+PASS Kajo.app: Return includes Git counts and can focus another live pane without replacing its PTY.
+PASS Kajo.app: jumping from Return revealed the deferred untagged publication without moving terminal focus.
+PASS Kajo.app: Return uses the stable workspace, stores tagged publications and attention only, and leaves keyboard focus with the shell.
+PASS Kajo.app: a saved diagnostic waited for Git Graph and appeared without stealing shell focus.
+PASS Kajo.app: the Plugins picker refreshed added and removed commands without a restart.
+PASS built app acknowledged a saved reference without publishing it again
+PASS built app acknowledged JSON and Git and rejected malformed JSON and forged attention
+PASS corrupt Workshop state and an unavailable configured shell left real shell and IPC usable
+PASS kajo open returned only after the new instance accepted publications
+.build/Kajo.app/Contents/MacOS/kajo --terminal-probe
+PASS Kajo.app: both zsh and bash ran interactively on the live PTY.
+PASS Kajo.app: custom color, cursor and line spacing update the existing PTY and its zoom baseline.
+PASS Kajo.app: new tabs and splits inherit the focused shell's local directory and Return workspace.
+PASS Kajo.app: cancelling Close Pane keeps both panes; confirming preserves the original PTY.
+PASS Kajo.app: closing the first pane keeps its sibling in the original tab position.
+PASS Kajo.app: tab naming survives split and owner-pane close; clearing restores the shell title.
+PASS Kajo.app: Command Palette ranks titles first; a plain local folder opens its own workspace.
+PASS Kajo.app: literal scrollback find with keyboard focus and tab isolation; title, zoom, native controls and tab shortcuts; zsh PTY resized from 110 to 133 columns.
+.build/Kajo.app/Contents/MacOS/kajo --workspace-probe
+PASS Kajo.app: explicit folder opens record canonical recents; Previous and named reopen reuse the live workspace.
+PASS Kajo.app: tab reordering preserves the live PTY; fresh restore preserves the stacked split and skips missing directories. Forget preserves Return history.
+.build/Kajo.app/Contents/MacOS/kajo --repository-probe
+PASS Kajo.app: Projects found both repositories and opened Git Graph without a chooser.
+PASS Kajo.app: Projects opens cross-repo review; Graph follows cd, tab focus and git init without reclaiming the keyboard.
+PASS Kajo.app: the command palette and Workspaces overlay the terminal without a sheet and restore shell focus.
+PASS Kajo.app: window appearance, chrome and open panes follow the terminal theme.
+.build/Kajo.app/Contents/MacOS/kajo --shortcut-probe
+FAIL Kajo shortcut probe: Timed out waiting for ⌘J to run the plugin command. Plugin pane open: false, pages: [], running: false, plugin error: none, status: "Shortcuts: EOF while parsing a value at line 1 column 22", key bound: probe-echo.run, palette open: false, recording a shortcut: false, sheet: false, modal: false, active: false, key window: false.
+Unhandle selector noop:
+make: *** [test-terminal] Error 1

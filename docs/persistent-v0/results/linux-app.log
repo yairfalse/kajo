@@ -1,0 +1,78 @@
+   Compiling winnow v1.0.5
+   Compiling toml_datetime v1.1.3+spec-1.1.0
+   Compiling target-lexicon v0.13.5
+   Compiling heck v0.5.0
+   Compiling smallvec v1.16.6
+   Compiling serde_spanned v1.1.3
+   Compiling version-compare v0.2.1
+   Compiling pkg-config v0.3.34
+   Compiling libc v0.2.191
+   Compiling cfg-expr v0.20.11
+   Compiling proc-macro2 v1.0.107
+   Compiling toml_parser v1.1.7+spec-1.1.0
+   Compiling quote v1.0.47
+   Compiling unicode-ident v1.0.27
+   Compiling toml v1.2.3+spec-1.1.0
+   Compiling equivalent v1.0.3
+   Compiling hashbrown v0.17.2
+   Compiling futures-core v0.3.34
+   Compiling system-deps v7.0.8
+   Compiling indexmap v2.14.2
+   Compiling slab v0.4.12
+   Compiling syn v3.0.10
+   Compiling syn v2.0.119
+   Compiling toml_edit v0.25.21+spec-1.1.0
+   Compiling glib-sys v0.20.10
+   Compiling gobject-sys v0.20.10
+   Compiling gio-sys v0.20.10
+   Compiling proc-macro-crate v3.5.0
+   Compiling pin-project-lite v0.2.18
+   Compiling futures-task v0.3.34
+   Compiling gdk-pixbuf-sys v0.20.10
+   Compiling pango-sys v0.20.10
+   Compiling cairo-sys-rs v0.20.10
+   Compiling futures-macro v0.3.34
+   Compiling memchr v2.8.3
+   Compiling glib-macros v0.20.12
+   Compiling futures-channel v0.3.34
+   Compiling bitflags v2.13.2
+   Compiling futures-util v0.3.34
+   Compiling gdk4-sys v0.9.6
+   Compiling graphene-sys v0.20.10
+   Compiling gio v0.20.12
+   Compiling gsk4-sys v0.9.6
+   Compiling futures-io v0.3.34
+   Compiling gtk4-sys v0.9.6
+   Compiling semver v1.0.28
+   Compiling futures-executor v0.3.34
+   Compiling autocfg v1.5.1
+   Compiling rustc_version v0.4.1
+   Compiling field-offset v0.3.6
+   Compiling memoffset v0.9.1
+   Compiling serde_core v1.0.229
+   Compiling vte4-sys v0.8.0
+   Compiling zmij v1.0.23
+   Compiling io-lifetimes v2.0.4
+   Compiling glib v0.20.12
+   Compiling gtk4-macros v0.9.5
+   Compiling serde v1.0.229
+   Compiling serde_json v1.0.154
+   Compiling serde_derive v1.0.229
+   Compiling itoa v1.0.19
+   Compiling cairo-rs v0.20.12
+   Compiling graphene-rs v0.20.10
+   Compiling pango v0.20.12
+   Compiling gdk-pixbuf v0.20.10
+   Compiling gdk4 v0.9.6
+   Compiling gsk4 v0.9.6
+   Compiling gtk4 v0.9.7
+   Compiling vte4 v0.8.0
+   Compiling kajo v0.2.0 (/tmp/kpv.gBO8Sb/source)
+    Finished `release` profile [optimized] target(s) in 38.97s
+libEGL warning: DRI3 error: Could not get DRI3 device
+libEGL warning: Ensure your X server supports DRI3 to get accelerated rendering
+desktop 97825 terminated: zero clients, no writer, original shell 97818 still running
+libEGL warning: DRI3 error: Could not get DRI3 device
+libEGL warning: Ensure your X server supports DRI3 to get accelerated rendering
+desktop 97864 terminated: zero clients, no writer, original shell 97818 still running
+fresh desktop reattached, stopped; direct child reaped; removed

@@ -1,0 +1,7 @@
+# Source coverage
+
+Inspected the upstream snapshots `org-babel.source` and `acme.source` in Kajo's existing `.build/research-source-cache/kajo-terminal-2026-11-28/`, along with their `.meta` files recording HTTP 200 and origin. The Org project page describes multi-language code blocks, table↔block inputs and results, and executable documents. Pike's paper describes external programs interacting with Acme through a file-server interface. Neither document establishes relative performance, popularity, or that one design caused the other. Also read Kajo's current `docs/protocol.md` and planned features.
+
+Historical leads not reopened: Stallman's 1981 Emacs paper (a designer's account of the original editor); Greenberg's Multics account (another designer's account, not a contemporary MIT source); Stallman's GNU announcement (a contemporary statement of intent); and his retrospective Lisp and GNU essays. Modern leads not reopened: GNU Emacs and Emacs Lisp manuals, Magit manual, XEmacs project. The corresponding links appear inline in the report. Details about who proposed individual early conventions were deliberately not adjudicated.
+
+Source retrieval limits: shell DNS failed for GNU and GitHub; requesting an unrestricted fetch was unavailable under this session's approval policy. No browser connection was available. The independent Toimija-wrapped research launches also failed to initialize under this session's sandbox. No claims of independent review or live retrieval are made.

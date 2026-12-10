@@ -1,0 +1,2 @@
+empty local/remote host: no terminal yet
+Error: "create: Error: Custom { kind: Other, error: \"owner exited before readiness: exit status: 2\" }\nError: Custom { kind: Other, error: \"remote command/transport not confirmed: exit status: 1\" }\n (exit status: 1)"

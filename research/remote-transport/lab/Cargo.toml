@@ -1,0 +1,45 @@
+[package]
+name = "kajo-transport-lab"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Research only: one application protocol over Unix, SSH, QUIC (Quinn) and Iroh."
+
+[workspace]
+
+# The default build is the local path: std only, no async runtime, no network stack.
+[features]
+default = []
+net = ["dep:tokio"]
+quic = ["net", "dep:quinn", "dep:rustls", "dep:rcgen", "dep:ring"]
+iroh = ["net", "dep:iroh", "dep:tracing-subscriber"]
+
+[dependencies]
+tokio = { version = "1", optional = true, features = ["rt-multi-thread", "net", "io-util", "time", "macros", "sync", "fs", "io-std"] }
+quinn = { version = "0.11.12", optional = true }
+rustls = { version = "0.23", optional = true, default-features = false, features = ["ring", "std"] }
+rcgen = { version = "0.14", optional = true }
+iroh = { version = "1.7", optional = true }
+ring = { version = "0.17", optional = true }
+# Diagnostics only: prints Iroh's own trace when KT_TRACE is set.
+tracing-subscriber = { version = "0.3", optional = true, features = ["env-filter"] }
+
+[[bin]]
+name = "kt"
+path = "src/bin/kt.rs"
+
+[[bin]]
+name = "kt-gateway"
+path = "src/bin/gateway.rs"
+required-features = ["net"]
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "raw-host"
+path = "src/bin/raw-host.rs"
+
+[[bin]]
+name = "netlab"
+path = "src/bin/netlab.rs"

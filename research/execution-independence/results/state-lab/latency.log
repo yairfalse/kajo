@@ -1,0 +1,2 @@
+pty_setup_to_ready_bitmap_us burst=0 us=20085
+pty_setup_to_ready_bitmap_us burst=131072 us=13661

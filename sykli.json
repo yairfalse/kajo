@@ -5,6 +5,7 @@
       "name": "fmt",
       "run": "cargo fmt --check",
       "inputs": [
+        "CLAUDE.md",
         "Cargo.lock",
         "Cargo.toml",
         "Tests/contract.rs",
@@ -71,6 +72,7 @@
         "fmt"
       ],
       "inputs": [
+        "CLAUDE.md",
         "Cargo.lock",
         "Cargo.toml",
         "Tests/contract.rs",
@@ -139,6 +141,7 @@
         "fmt"
       ],
       "inputs": [
+        "CLAUDE.md",
         "Cargo.lock",
         "Cargo.toml",
         "Info.plist",
@@ -289,6 +292,7 @@
         "fmt"
       ],
       "inputs": [
+        "CLAUDE.md",
         "Cargo.lock",
         "Cargo.toml",
         "Makefile",
@@ -380,6 +384,94 @@
       "env": {
         "CARGO_BUILD_BUILD_DIR": "${worktree_cache}/cargo-build",
         "CARGO_TARGET_DIR": "${worktree_cache}/cargo-target"
+      }
+    },
+    {
+      "name": "persistent-static",
+      "run": "cargo fmt --check --manifest-path Experiments/PersistentTerminal/Cargo.toml && rustfmt --edition 2024 --check Experiments/PersistentTerminal/src/engine.rs Experiments/PersistentTerminal/validation/*.rs && cargo clippy --locked --all-targets --manifest-path Experiments/PersistentTerminal/Cargo.toml -- -D warnings",
+      "inputs": [
+        "Experiments/PersistentTerminal/Cargo.lock",
+        "Experiments/PersistentTerminal/Cargo.toml",
+        "Experiments/PersistentTerminal/build.rs",
+        "Experiments/PersistentTerminal/src/client.rs",
+        "Experiments/PersistentTerminal/src/engine.rs",
+        "Experiments/PersistentTerminal/src/io.rs",
+        "Experiments/PersistentTerminal/src/main.rs",
+        "Experiments/PersistentTerminal/src/protocol.rs",
+        "Experiments/PersistentTerminal/src/registry.rs",
+        "Experiments/PersistentTerminal/src/wire.rs",
+        "Experiments/PersistentTerminal/tests/lifecycle.rs",
+        "Experiments/PersistentTerminal/validation/desktop.rs",
+        "Experiments/PersistentTerminal/validation/quantiles.rs",
+        "Experiments/PersistentTerminal/validation/remote-fixture.rs",
+        "Experiments/PersistentTerminal/validation/remote.rs",
+        "Experiments/PersistentTerminal/validation/snapshot-frame.rs",
+        "Experiments/PersistentTerminal/validation/snapshot_reference/engine.rs",
+        "Experiments/PersistentTerminal/validation/snapshot_reference/protocol.rs",
+        "Experiments/PersistentTerminal/validation/xframe.rs",
+        "Makefile",
+        "rust-toolchain.toml"
+      ]
+    },
+    {
+      "name": "research-check",
+      "run": "make research-test",
+      "inputs": [
+        "Makefile",
+        "research/execution-independence/experiments/frame-lab/main.rs",
+        "research/execution-independence/experiments/mux-lab/main.rs",
+        "research/execution-independence/experiments/mux-lab/summary.rs",
+        "research/execution-independence/experiments/mux-lab/viewer.rs",
+        "research/execution-independence/experiments/owner-lab/Cargo.lock",
+        "research/execution-independence/experiments/owner-lab/Cargo.toml",
+        "research/execution-independence/experiments/owner-lab/src/main.rs",
+        "research/execution-independence/experiments/owner-lab/src/trial.rs",
+        "research/execution-independence/experiments/state-lab/engine.rs",
+        "research/execution-independence/experiments/state-lab/latency.rs",
+        "research/execution-independence/experiments/state-lab/main.rs",
+        "research/execution-independence/experiments/state-lab/raster.rs",
+        "research/execution-independence/experiments/state-lab/summarize.rs",
+        "research/execution-independence/experiments/state-lab/wire.rs",
+        "research/execution-independence/experiments/summarize.rs",
+        "research/execution-independence/sources/frontier-corpus.rs",
+        "research/native-execution/lab/host/io.rs",
+        "research/native-execution/lab/host/main.rs",
+        "research/native-execution/lab/host/memory.rs",
+        "research/native-execution/lab/host/probe.rs",
+        "research/native-execution/lab/host/protocol.rs",
+        "research/native-execution/lab/presentation/gtk_probe.rs",
+        "research/native-execution/lab/presentation/linux.rs",
+        "research/native-execution/lab/presentation/mac.rs",
+        "research/native-execution/lab/presentation/main.rs",
+        "research/native-execution/lab/presentation/pixel_check.rs",
+        "research/native-execution/lab/presentation/summarize.rs",
+        "research/native-execution/lab/remote/drive.rs",
+        "research/native-execution/lab/remote/summary.rs",
+        "research/native-execution/lab/resources/Cargo.lock",
+        "research/native-execution/lab/resources/Cargo.toml",
+        "research/native-execution/lab/resources/src/bin/kajo-fixture-counter.rs",
+        "research/native-execution/lab/resources/src/bin/prove-resources.rs",
+        "research/native-execution/lab/resources/src/main.rs",
+        "research/remote-transport/lab/Cargo.lock",
+        "research/remote-transport/lab/Cargo.toml",
+        "research/remote-transport/lab/src/bin/gateway.rs",
+        "research/remote-transport/lab/src/bin/kt.rs",
+        "research/remote-transport/lab/src/bin/netlab.rs",
+        "research/remote-transport/lab/src/bin/raw-host.rs",
+        "research/remote-transport/lab/src/client.rs",
+        "research/remote-transport/lab/src/iroh_link.rs",
+        "research/remote-transport/lab/src/knp.rs",
+        "research/remote-transport/lab/src/lib.rs",
+        "research/remote-transport/lab/src/link.rs",
+        "research/remote-transport/lab/src/mux.rs",
+        "research/remote-transport/lab/src/net.rs",
+        "research/remote-transport/lab/src/quic.rs",
+        "research/remote-transport/lab/src/ssh.rs",
+        "rust-toolchain.toml"
+      ],
+      "env": {
+        "CARGO_TARGET_DIR": "${worktree_cache}/cargo-target",
+        "CARGO_BUILD_BUILD_DIR": "${worktree_cache}/cargo-build"
       }
     }
   ]

@@ -1,0 +1,5 @@
+controlmaster false
+forwardx11 no
+gatewayports no
+stricthostkeychecking true
+forwardagent no

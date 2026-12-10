@@ -1,0 +1,18 @@
+Post-run observation; 2026-12-10. Primary Linux SSH run, not the later acknowledged-detach control.
+"kill-server" was acknowledged, attached client process exited, the target was absent
+from has-session, and the original Vim PID no longer existed. Attempted immediate
+same-endpoint fresh new-session failed: server exited unexpectedly.
+
+Subsequent ps -p (recorded PIDs only): Mac 94695,94696,94894,94895 all absent.
+Linux: of 59909,59910,62017,62018 only 59909 remained:
+59909  1  S  tmux: server
+For this and the earlier failed trials, verifying creation times + matching socket
+inode (/proc/PID/fd symlinks against /proc/net/unix) found:
+47061  private /tmp/kajo-mux.HJ36CIXO/s
+49931  private /tmp/kajo-mux.6iYLiodM/s
+53899  private /tmp/kajo-mux.4LNmOTRe/s
+59909  private /tmp/kajo-mux.xjjfzpCo/s
+SIGKILL only to these four verified research PIDs; subsequent ps returned no rows
+and /proc/net/unix contained zero matching research sockets. No user sessions targeted.
+Causal origin of this shutdown behavior is not proven. This is evidence against
+treating successful command exit or missing session as proof of owner cleanup.

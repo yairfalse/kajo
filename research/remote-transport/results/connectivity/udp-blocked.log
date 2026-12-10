@@ -1,0 +1,30 @@
+## UDP blocked before connecting
+         [firewall] all outgoing UDP except DNS dropped
+       0 id t1 -> ERROR timed out
+         quinn gave up after 10.01 s (idle timeout set to 10 s)
+       0 id t1 -> incarnation_sha=aee7d7
+       8 status -> *relay:http://ADDR/ rtt_us=2711 connects=1
+       8 ping t1 20 -> rtt_p50_us=4073 max_us=21424
+     112 status -> *relay:http://ADDR/ rtt_us=3717 connects=1
+input-echo link=iroh n=100 min_us=2520 p50_us=3937 p95_us=4544 p99_us=4712 max_us=4773
+status [*relay:http://ADDR/ rtt_us=3267 connects=1]
+         [firewall] packets 69 dropped; block removed
+## UDP blocked in the middle of a live Iroh connection
+       0 watch t1 -> started
+      33 watch t1 attached #1 seq=113 missed_seqs=113 outage_ms=- status=[*ip:ADDR rtt_us=1230 connects=1]
+     488 say t1 KTM=m165707 -> admitted_at=113
+     990 ping t1 10 -> rtt_p50_us=490 max_us=666
+    3991 status -> *ip:ADDR rtt_us=323 | relay:http://ADDR/ rtt_us=288 connects=1
+         [firewall] all outgoing UDP except DNS dropped
+    4529 ping t1 10 -> ERROR timed out
+   14531 status -> *ip:ADDR rtt_us=323 | relay:http://ADDR/ rtt_us=288 connects=1
+   14531 stat t1 -> frames=7 attaches=1 last_seq=120
+   14531 say t1 echo during-$KTM -> admitted_at=120
+   49060 ping t1 10 -> rtt_p50_us=4110 max_us=4376
+   51061 status -> *relay:http://ADDR/ rtt_us=21762 connects=1
+   51562 stat t1 -> frames=13 attaches=1 last_seq=126
+   52063 has t1 during-m165707 -> occurrences=1 oldest=1 newest=126 requested=1 partial=false
+         [firewall] packets 433 dropped; block removed
+  147658 ping t1 10 -> rtt_p50_us=3823 max_us=4402
+  149659 status -> *relay:http://ADDR/ rtt_us=5460 connects=1
+  150164 stat t1 -> frames=13 attaches=1 last_seq=126

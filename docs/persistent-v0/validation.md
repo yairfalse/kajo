@@ -1,0 +1,92 @@
+# Evidence and release gates
+
+**Measured** means the linked fixture ran. **Verified** refers to source or a test assertion. **Inferred** is a consequence of the ownership model, not a device test. **Unknown** is not a pass. The base app is Kajo 0.2.0, commit 5d926a7; the native research baseline is e6e0202. Tested 2026-12-10, Apple M4 Pro, macOS 27.2.1 arm64, rustc 1.97.1. Linux: Ubuntu 24.04.5 aarch64, kernel 6.8.0-151-generic, four Lima vCPUs, VTE GTK4 0.76.0, tmux 3.4. These are not independent power domains.
+
+| Assertion | Evidence | What it does not establish |
+|---|---|---|
+| Measured: close/kill and reopen a real Kajo app; same shell with no attached client in between | [rebuilt macOS app](results/mac-app-final.log), [installed macOS app](results/mac-desktop.log), [Linux desktop](results/linux-app.log) | App-process tests, not physical keyboard-to-photon or cross-device tests. |
+| Measured: kill the SSH transport, wait at zero attachments, reconnect to the same Linux shell; its private variable and background progress survived | [final SSH run](results/ssh-final.log), [driver](../../Experiments/PersistentTerminal/validation/remote.rs) | Not laptop power loss, VM restart, or a second independently authorized machine. |
+| Measured: two attachments, controller conflict/release/acquire, observer cannot write/resize, real PTY sizes, original modified Vim buffer and private application variable, explicit stop/reap/remove; lost owner stays unknown, stale request rejected | [Mac](results/mac-test.log), [Linux](results/linux-integrated-last.log), [assertions](../../Experiments/PersistentTerminal/tests/lifecycle.rs) | No checkpoint, arbitrary process recovery, authenticated multi-tenant isolation, or guarantee about disowned descendants. |
+| Measured: signed-out Codex kept its PID and start time | [macOS smoke](results/mac-test.log) | No real account, prompt, old transcript, API call or real agent task. Conditional test is a no-op when the signed-out binary is not supplied. |
+| Measured: composed é and application-mode Up arrive as c3 a9 1b 4f 41 inside the real hosted job | [GTK input fixture](results/ime.raw); [driver](../../Experiments/PersistentTerminal/validation/xframe.rs) | GTK simple composition, not Japanese/Chinese candidate windows, VoiceOver, AT-SPI or a physical keyboard. |
+| Verified: wide graphemes have explicit continuations; history excludes those continuations; control text and duplicate/partial screen rows are rejected; real project/Return bridge works | [host unit tests](../../Experiments/PersistentTerminal/src/main.rs), [live contract](../../sykli-persistent.json) | Not proof of glyph fallback/emoji/ligature fidelity for all fonts. |
+| Measured: Linux existing graphical probes | [first run](results/baseline-linux.log), [repeat](results/linux-wm-gate.log) | Initial Xvfb run timed out in two focus-dependent tests; repeat passed all five. A display setup warning prevents attributing the pass to the attempted window manager. |
+| Measured: macOS existing desktop, terminal, workspace and repository probes passed; existing shortcut probe failed | [probe extract](results/mac-graphical.log) | ⌘J timed out with the probe reporting no active key window, including a Launch Services retry. The app and shortcut implementation were not changed. This gate remains **open**. |
+
+## Latency and resource measurements
+
+Explicit Stop has an additional regression on [macOS](results/mac-stop-final.log) and [Linux](results/linux-stop-final.log): the job ignores SIGHUP. Stop first obtains a kernel-confirmed pause of the direct shell, sends SIGKILL to the observed foreground and shell groups, and reaps the shell. The caller immediately removes the resource and checks that the shell never ran its queued successor command. The test then checks that the observed job disappears or becomes a zombie, not that every descendant has already been reaped at acknowledgement. The same test holds the catalogue creation lock while inspecting an existing running job.
+
+**Key injection to first observed changed pixel in the actual Kajo drawable/compositor**, milliseconds, nearest-rank **p50 / p95 / p99**, 100 samples per complete cell. Red and green sentinels must alternate exactly. Builds were release-optimized. Each of two trials used four discarded warmups and 50 recorded keys, reversing path/load order. The synthetic PTY app repaints 18 rows per key; the heavy case also writes a repeated compiler-like line burst every 3 ms. Input pauses are jittered and sampling waits 250 µs between pixel reads. This measures scheduling, PTY, processing and presentation to a virtual display; not scanout on physical hardware. X11 sampled the Kajo window; Wayland sampled the software compositor's X11 output window, with the Kajo GTK client running in Wayland mode.
+
+| Path | X11 quiet | X11 heavy | Nested Wayland quiet | Nested Wayland heavy |
+|---|---:|---:|---:|---:|
+| Direct Kajo | 18.9 / 25.4 / 26.5 | 22.5 / 47.2 / 63.6 | 23.0 / 34.3 / 35.8 | 36.6 / 50.3 / 50.5 |
+| tmux baseline inside Kajo | 18.3 / 23.9 / 25.2 | 22.4 / 42.8 / 75.6 | 23.8 / 34.8 / 36.1 | 35.3 / 40.6 / 43.0 |
+| Native v0 structured rows | 19.9 / 27.3 / 31.3 | 22.2 / 38.6 / 40.3 | 32.2 / 37.2 / 38.6 | 37.3 / 50.2 / 53.6 |
+| Research snapshot + VT (A) | 18.2 / 23.8 / 24.9 | 18.7 / 23.6 / 24.3 | 22.7 / 34.5 / 36.4 | **Failed**, 23/100; both trials stalled, no quantiles |
+
+[Raw X11](results/x11-final.raw) · [raw Wayland](results/wayland-final.raw) · [A X11](results/snapshot-x11-final.raw) · [A Wayland including timeouts](results/snapshot-wayland-final.raw). The native path's [first Wayland pass failed](results/wayland-first.raw) on an incorrect intermediate pixel; the final trial used synchronized paint, cell diffs, owner coalescing and readiness wakeups. The A comparison uses the pinned research owner, restores a real Ghostty snapshot, consumes ordered VT and projects its *own* dirty rows to the same widget. Its validation-only ASCII/RGB painter, input lease path, coalescing and launch order differ; the experiment compares working paths, not intrinsic wire-format speed. A ran after the main trials, not in a randomized interleaving. Do not dismiss A on an unresolved failure or promote B on speed alone. Report partial data rather than replacing failures with fast observations.
+
+Startup entries in the raw files are time to synthetic PTY readiness, two per path/load, not percentiles or cold user-shell prompt latency. In particular, the A fixture starts its owner before launching the view. Earlier e6e0202 local decoded-attachment p50/p95/p99 was 114/151/179 µs for A vs 82/118/135 µs for B; this was a different field set and **not** presented-frame latency.
+
+| Local fixture, native B | macOS arm64 | Linux arm64 |
+|---|---:|---:|
+| Fresh helper subscription → receipt of full frame, µs p50/p95/p99 (101) | 1,665 / 2,146 / 5,286 | 696 / 820 / 864 |
+| History CLI invocation → JSON, µs p50/p95/p99 (101) | 3,389 / 4,109 / 6,518 | 884 / 1,099 / 1,130 |
+| Initial frame bytes; 16-row history response bytes | 14,043; 511 | 14,037; 438 |
+| Owner RSS, idle → after workload (KiB) | 3,216 → 3,952 | 4,124 → 4,700 |
+| One 500-line build burst, observer bytes including END; frames | 73,527; 6 | 14,762; 2 |
+
+[Mac samples](results/mac-metrics.raw) · [Linux samples](results/linux-metrics.raw). No observable change in cumulative owner CPU at the resolution of ps over approximately 3 seconds; **not zero CPU, idle wakeups or a battery measurement**. RSS excludes UI, shell, workload and transient relays; not memory unique to the process. Bandwidth is protocol bytes, not encrypted network traffic, and depends heavily on how writes coalesce. No general network capacity or 12-client scaling claim.
+
+## Reproduce
+
+### Engine
+
+Use [Ghostty revision 2f1c682bc2443198540ddf5eca5e863b65489fb5](https://github.com/ghostty-org/ghostty/tree/2f1c682bc2443198540ddf5eca5e863b65489fb5), **not current tip**. The live contract forbids reuse: a cached pass cannot substitute for testing the provisioned engine. The FFI uses that C ABI, not GhosttyKit. Research source/build instructions: [native lab build notes](../../research/native-execution/lab/remote/README.md). macOS upstream asset ID 858711838, zip SHA-256 `8d2c07e67b16354f1af6a7c83501aa3c51d66dfe9564760b25e72119d67fe130`; use the universal macOS slice. Linux source archive SHA-256 `0bd41903000c1bb53e34fcb776880b65a4be1df8f70c5f4c6ebce4a33b3c42ef`; Zig aarch64 Linux 0.17.0 archive `9e8d11661d4ae3bd57702a3832781e23ad151dde5798e16a5ccd503f65234ff8`. Build the extracted source with `zig build -j3 -Demit-lib-vt=true -Doptimize=ReleaseFast --prefix "$scratch/prefix"`. Check [actual linked artifact digests](../../Experiments/PersistentTerminal/build.rs); a different build, even from the same revision, is unqualified. Missing/wrong engine is not a reason to bypass that check. Linux loads the shared object at run time: keep that directory trusted and stable. Additional CPU architectures need separately qualified artifacts.
+
+```sh
+# In each target checkout, with the verified artifact installed outside the repository:
+mkdir -p .build
+ln -s "$KAJO_VT_LIB_DIR" .build/persistent-vt   # clean checkout; also visible to Sykli's isolated environment
+make persistent
+make persistent-test
+mkdir -p .sykli
+sykli run sykli.json --json > .sykli/receipt.json && sykli verify .sykli/receipt.json --contract sykli.json
+sykli run sykli-persistent.json --json > .sykli/persistent-receipt.json && sykli verify .sykli/persistent-receipt.json --contract sykli-persistent.json
+CARGO_TARGET_DIR="$PWD/.build/cargo" cargo test --release --locked --manifest-path Experiments/PersistentTerminal/Cargo.toml resource_metrics -- --ignored --nocapture
+```
+
+`KPT_PROVE_PROJECT=1` is set by the live gate, which builds the real CLI beside the helper. For the separate signed-out smoke set `KPT_SIGNED_OUT_CODEX` to the absolute standalone agent executable; the fixture isolates HOME and PATH. Do not use credentials. To repeat the desktop crash test:
+
+```sh
+lab=Experiments/PersistentTerminal/validation
+out=$(mktemp -d)
+rustc --edition 2024 -O "$lab/desktop.rs" -o "$out/desktop"
+# APP = built Kajo.app/Contents/MacOS/kajo or kajo-desktop. Linux: run in private xvfb-run.
+"$out/desktop" "$APP" "$PWD/.build/kajo" "$out/new-profile"
+```
+
+For SSH, compile `remote-fixture.rs` **on the guest**, using only an empty private scratch directory containing guest kajo-host, kajo and the fixture executable; use a separate existing scratch worktree for JOBDIR. Build `remote.rs` on the client with the same rustc flags; invoke `remote LOCAL_KAJO SSH_CONFIG ALIAS ABS_REMOTE_FIXTURE JOBDIR`. The fixture never enrolls a key or loosens host-key checking. Reproduce client-power loss separately on an independently powered host, not via this VM.
+
+```sh
+# On Linux, with GTK/VTE, X11 development libraries, libXtst, Xvfb, xdotool and tmux:
+rustc --edition 2024 -O "$lab/xframe.rs" -o "$out/xframe"
+export FRAME_PRIVATE_XVFB=1 KPT_BINARY="$PWD/.build/kajo-host"
+dbus-run-session -- xvfb-run -a "$out/xframe" "$PWD/.build/kajo-desktop" "$out/x11" > "$out/x11.raw"
+KPT_INPUT_ONLY=1 dbus-run-session -- xvfb-run -a "$out/xframe" "$PWD/.build/kajo-desktop" "$out/input"
+# Repeat with KPT_TEST_CAGE=/absolute/path/to/cage for nested Wayland. Use a private
+# XDG_RUNTIME_DIR (0700); fixture selects wlroots X11/pixman and GDK_BACKEND=wayland.
+rustc --edition 2024 "$lab/quantiles.rs" -o "$out/quantiles"
+"$out/quantiles" x11 "$out/x11.raw"
+```
+
+For A, build `native-host` at e6e0202 using the research instructions above. The viewer’s two reference modules are byte-for-byte copies from that commit and are explicit gate inputs. Build `rustc --edition 2024 -O "$lab/snapshot-frame.rs" -L "$KAJO_VT_LIB_DIR" -C "link-arg=-Wl,-rpath,$KAJO_VT_LIB_DIR" -o "$out/a-view"`. Repeat the xframe invocation with `KPT_SNAPSHOT_ONLY=1 KPT_RESEARCH_HOST=/absolute/native-host KPT_RESEARCH_VIEW="$out/a-view"` and a new output directory. This binary is **not** a production attachment option. Earlier exploratory comparator trials are retained separately, not pooled. Select the expected run profile (x11, wayland, snapshot-x11, snapshot-wayland or resources); even a wholly missing series must be reported. The quantile tool exits **4** on an incomplete series.
+
+## Before a product release
+
+1. **Prove interaction fidelity.** Hardware macOS/Wayland keystroke-to-frame, fonts and fallback, bidi/emoji/ligatures, IME candidate positioning, HiDPI, selection/clipboard under mouse capture, screen reader navigation, richer key protocols, and accessibility of history. Graphics intentionally disabled: design a bounded inline image capability without enabling host/client file access. Native widgets do not make these claims true automatically.
+2. **Prove failure and performance limits.** Independent machine shutdown/sleep and reattach from another authorized device deferred; OS logout policies, physical GPU/power, sustained high-latency SSH, disk-full creation, full concurrent-client and multi-session stress, long-idle retention and slow observer memory need further qualification. Raw shell environment is deliberately not copied wholesale. No files or artifacts move with a handle.
+3. **Harden the owner/package.** Replace hand-maintained FFI with a qualified binding pipeline or an explicitly reviewed ABI change process. Qualify deterministic release builds and library loading/security on both OSes. Add operational policy for abandoned owners, bounded catalogue cleanup and disk budgets; never silently stop live terminals to make space.
+4. **Improve discovery and the view.** Native menu to create/find/reattach and show unknown vs stopped; retain direct local shell as default. Evaluate a dedicated native grid surface if this widget adapter cannot meet measured accessibility or latency targets. Persist only user-selected workspace references, not control tokens or automatic restart instructions.

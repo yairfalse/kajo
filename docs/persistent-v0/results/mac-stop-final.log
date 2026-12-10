@@ -1,0 +1,45 @@
+cargo fmt --check --manifest-path Experiments/PersistentTerminal/Cargo.toml
+rustfmt --edition 2024 --check Experiments/PersistentTerminal/src/engine.rs Experiments/PersistentTerminal/validation/*.rs
+cargo clippy --locked --all-targets --manifest-path Experiments/PersistentTerminal/Cargo.toml -- -D warnings
+    Checking kajo-host v0.0.1 (/private/tmp/kajo-persistent-v0/Experiments/PersistentTerminal)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.41s
+cargo build --locked --bin kajo
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.06s
+KPT_PROVE_PROJECT=1 cargo test --locked --manifest-path Experiments/PersistentTerminal/Cargo.toml
+   Compiling kajo-host v0.0.1 (/private/tmp/kajo-persistent-v0/Experiments/PersistentTerminal)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.40s
+     Running unittests src/main.rs (/private/tmp/kpt-target/debug/deps/kajo_host-b77048c1f1c2fd0c)
+
+running 6 tests
+test display_contract::untrusted_cell_cannot_emit_local_escape ... ok
+test vt_check::constructs_pinned_headless_engine ... ok
+test display_contract::printed_management_json_preserves_escaped_control_and_partial_status ... ok
+test display_contract::retained_text_has_no_phantom_space_after_a_wide_grapheme ... ok
+test display_contract::wide_cluster_and_continuation_are_host_fields ... ok
+test display_contract::incomplete_or_duplicate_rows_do_not_mutate_the_last_good_grid ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running validation/quantiles.rs (/private/tmp/kpt-target/debug/deps/benchmark_evidence-681d4dca665e8ac1)
+
+running 1 test
+test an_entirely_absent_series_is_partial_even_when_another_series_completed ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/lifecycle.rs (/private/tmp/kpt-target/debug/deps/lifecycle-8aa9fb39a5936039)
+
+running 6 tests
+test resource_metrics ... ignored, explicit timing workload; run with --ignored --nocapture
+test signed_out_agent_onboarding_when_requested ... ok
+test stop_terminates_hangup_resistant_foreground_job_before_confirming ... ok
+test existing_project_and_selected_return_result_when_integrated ... ok
+test owner_crash_is_unknown_not_exit_and_stale_handle_cannot_remove_live_resource ... ok
+test real_owner_reattaches_to_state_rejects_observer_and_stale_control ... ok
+
+test result: ok. 5 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 5.94s
+
+cargo build --locked --release --manifest-path Experiments/PersistentTerminal/Cargo.toml
+   Compiling kajo-host v0.0.1 (/private/tmp/kajo-persistent-v0/Experiments/PersistentTerminal)
+    Finished `release` profile [optimized] target(s) in 1.02s
+install -m 755 "/private/tmp/kpt-target/release/kajo-host" .build/kajo-host

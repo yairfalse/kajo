@@ -1,0 +1,4 @@
+recorded boot: 926f1022-a1ff-40f3-858b-a901a9516e63
+current boot: a3b11791-60d1-4896-8d82-b17c82e33dc2
+attach_only=gone
+ram=unset checkpoint=9

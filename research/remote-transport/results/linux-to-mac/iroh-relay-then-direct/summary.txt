@@ -1,0 +1,35 @@
+## iroh-relay-then-direct: connect-bench 20
+connect link=iroh n=20 min_us=5456 p50_us=18859 p95_us=32751 p99_us=33464 max_us=33464
+## iroh-relay-then-direct: attach-bench t1 B 200
+attach mode=B state_bytes=6695 link=iroh n=200 min_us=342 p50_us=534 p95_us=929 p99_us=1733 max_us=6026
+## iroh-relay-then-direct: attach-bench t1 A 200
+attach mode=A state_bytes=6045 link=iroh n=200 min_us=338 p50_us=1524 p95_us=5173 p99_us=10817 max_us=12349
+## iroh-relay-then-direct: raw-bench raw1 200
+raw-echo link=iroh n=200 min_us=238 p50_us=389 p95_us=762 p99_us=1150 max_us=1826
+## iroh-relay-then-direct: input-bench t1 200 gap=20
+load bytes=0 mbit_s=0.0 viewer_evictions=0
+input-ack link=iroh n=200 min_us=383 p50_us=586 p95_us=1002 p99_us=1159 max_us=3343
+input-echo link=iroh n=200 min_us=453 p50_us=682 p95_us=1068 p99_us=1226 max_us=3352
+status [relay:http://ADDR/ rtt_us=1411 | *ip:ADDR rtt_us=155 connects=1]
+## iroh-relay-then-direct: input-bench t1 200 gap=20 flood=t2
+flood ended_by_itself=true
+load bytes=114523595 mbit_s=217.1 viewer_evictions=2154
+input-ack link=iroh n=200 min_us=423 p50_us=812 p95_us=1329 p99_us=1777 max_us=4355
+input-echo link=iroh n=200 min_us=453 p50_us=904 p95_us=1449 p99_us=1874 max_us=5100
+status [relay:http://ADDR/ rtt_us=1457 | *ip:ADDR rtt_us=162 connects=1]
+## iroh-relay-then-direct: input-bench t1 200 gap=20 flood=t2 floodmode=A
+flood ended_by_itself=true
+load bytes=110936779 mbit_s=211.1 viewer_evictions=2435
+input-ack link=iroh n=200 min_us=378 p50_us=742 p95_us=1200 p99_us=1440 max_us=1688
+input-echo link=iroh n=200 min_us=399 p50_us=833 p95_us=1361 p99_us=1461 max_us=1861
+status [relay:http://ADDR/ rtt_us=1735 | *ip:ADDR rtt_us=208 connects=1]
+## iroh-relay-then-direct: input-bench t1 200 gap=20 hist=t2
+load bytes=252796404 mbit_s=475.2 viewer_evictions=0
+input-ack link=iroh n=200 min_us=384 p50_us=979 p95_us=1802 p99_us=2253 max_us=3590
+input-echo link=iroh n=200 min_us=477 p50_us=1048 p95_us=1869 p99_us=2525 max_us=3995
+status [relay:http://ADDR/ rtt_us=1611 | *ip:ADDR rtt_us=155 connects=1]
+## iroh-relay-then-direct: input-bench t1 200 gap=20 bulk=268435456
+load bytes=503111197 mbit_s=877.8 viewer_evictions=0
+input-ack link=iroh n=200 min_us=1273 p50_us=2051 p95_us=6183 p99_us=14070 max_us=15057
+input-echo link=iroh n=200 min_us=1274 p50_us=2066 p95_us=6185 p99_us=14072 max_us=15115
+status [relay:http://ADDR/ rtt_us=1785 | *ip:ADDR rtt_us=206 connects=1]

@@ -97,6 +97,34 @@ fn publish(args: &[String]) -> Result<()> {
     let (mut request, name) = match args {
         [] => return open_desktop(),
         [open] if open == "open" => return open_desktop(),
+        [terminal, operation, path] if terminal == "terminal" && operation == "context" => {
+            let root = kajo::resolve_worktree(&PathBuf::from(path))?;
+            let root = std::fs::canonicalize(root)?;
+            let workspace = kajo::Workspace::load(&Locations::resolve()?.workspace())?;
+            let projects: Vec<_> = workspace
+                .projects
+                .iter()
+                .filter(|p| {
+                    p.repositories
+                        .iter()
+                        .any(|repo| std::fs::canonicalize(repo).is_ok_and(|r| r == root))
+                })
+                .map(|p| p.id.as_str())
+                .collect();
+            println!(
+                "{}",
+                serde_json::json!({"worktree":root,"projects":projects})
+            );
+            return Ok(());
+        }
+        [terminal, args @ ..] if terminal == "terminal" => {
+            use std::os::unix::process::CommandExt;
+            let host = env::current_exe()?.with_file_name("kajo-host");
+            if !host.is_file() {
+                return Err(Error::new("Persistent terminals are experimental. Build kajo-host next to this CLI; ordinary shells do not need it."));
+            }
+            return Err(Command::new(host).args(args).exec().into());
+        }
         [plugin, action, rest @ ..] if plugin == "plugin" => return manage_plugin(action, rest),
         [result, action, rest @ ..] if result == "result" => return manage_result(action, rest),
         [preferences, action, rest @ ..] if preferences == "preferences" => {
@@ -108,6 +136,9 @@ fn publish(args: &[String]) -> Result<()> {
         }
         [help] if help == "help" || help == "--help" => {
             println!("{USAGE}");
+            println!(
+                "Experimental persistent terminals: kajo terminal --help (optional kajo-host)."
+            );
             println!("From a Kajo terminal: kajo attention REASON");
             println!("Save and share a diagnostic: kajo result save PATH:LINE[:COLUMN] MESSAGE [DIRECTORY]\n       kajo result show REFERENCE\n       kajo result open REFERENCE");
             return Ok(());

@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1260" height="862" viewBox="0 0 1260 862" role="img" aria-labelledby="title desc">
+<title id="title">Kajo on the walk home</title><desc id="desc">Three proposed mobile screens with fictional data. Return shows a saved build result; Terminal shows live, read-only shell output; Draft previews an unsent follow-up addressed to the same execution. Annotations name the behavior shared across platforms.</desc>
+<style>
+text{font-family:-apple-system,BlinkMacSystemFont,Helvetica,Arial,sans-serif;fill:#191816}
+.m{font-family:Menlo,Consolas,monospace}.tag{font-size:13px;font-weight:600;letter-spacing:1.4px}.step{font-size:23px;font-weight:bold}.heading{font-size:37px;font-weight:bold;letter-spacing:-1.5px}.body{font-size:19px}.tiny{font-size:15px}.detail{fill:#c6bfb1}.light{fill:#f2e8d5}.sun{fill:#f4c300}.line{stroke:#59554c;stroke-width:1}.caption{font-size:16px}
+</style>
+<rect width="1260" height="862" fill="#f2e8d5"/>
+<text x="42" y="42" class="m tag">KAJO  /  SALOMONIKO</text><text x="1218" y="42" text-anchor="end" class="m tag">MOBILE COMPANION  /  DESIGN STUDY 01</text>
+<path d="M42 58H1218" stroke="#191816" stroke-width="2"/>
+<text x="40" y="121" font-size="62" font-weight="bold" letter-spacing="-3">Pick up the thread.</text>
+<text x="44" y="155" font-size="21">One worktree, one running session. Three ways to look at it while you’re away.</text>
+<g transform="translate(42,0)">
+<text y="204" class="m tag">01  /  RETURN</text><rect y="219" width="378" height="494" rx="12" fill="#191816"/>
+<text x="21" y="259" class="tiny detail">Workspaces  /  Kajo</text><text x="21" y="318" class="light heading">Return</text>
+<text x="21" y="348" class="m tiny detail">linux-mini  ·  fix/reconnect</text><path d="M21 371H357" class="line"/>
+<text x="21" y="409" class="m tag sun">SELECTED RESULT  /  14:08</text><text x="21" y="453" class="light" font-size="33" font-weight="bold">48 tests passed.</text>
+<text x="21" y="484" class="light body">Saved by the test runner.</text><text x="21" y="511" class="detail tiny">A result from 14:08, not a live status.</text>
+<path d="M21 543H357" class="line"/><text x="21" y="579" class="detail tiny">Source terminal</text><text x="21" y="608" class="light body">Reconnect work</text>
+<rect x="21" y="645" width="336" height="47" rx="5" fill="#f4c300"/><text x="189" y="675" text-anchor="middle" class="body" font-weight="bold">Open terminal</text>
+<text y="755" class="step">See the result first.</text><text y="783" class="caption">Return shows evidence, not a guessed</text><text y="806" class="caption">summary of the terminal transcript.</text>
+</g>
+<g transform="translate(441,0)">
+<text y="204" class="m tag">02  /  TERMINAL</text><rect y="219" width="378" height="494" rx="12" fill="#191816"/>
+<text x="21" y="259" class="tiny detail">‹  Return</text><text x="21" y="318" class="light heading">Reconnect work</text>
+<text x="21" y="348" class="m tiny detail">linux-mini  ·  fix/reconnect</text><path d="M21 371H357" class="line"/>
+<text x="21" y="409" class="m tag sun">LIVE  /  READ ONLY</text>
+<g class="m body light"><text x="21" y="457" class="light">$ cargo test</text><text x="21" y="491" class="detail">running 48 tests</text><text x="21" y="523" class="light">48 passed; 0 failed</text><text x="21" y="574" class="light">agent&gt;</text></g>
+<text x="21" y="627" class="tiny detail">Looking does not take the keyboard.</text><rect x="21" y="645" width="336" height="47" rx="5" fill="#f4c300"/>
+<text x="189" y="675" text-anchor="middle" class="body" font-weight="bold">Write a follow-up</text>
+<text y="755" class="step">Look without interrupting.</text><text y="783" class="caption">Opening the shell, panning, and reading</text><text y="806" class="caption">do not resize the PTY or acquire control.</text>
+</g>
+<g transform="translate(840,0)">
+<text y="204" class="m tag">03  /  DRAFT</text><rect y="219" width="378" height="494" rx="12" fill="#191816"/>
+<text x="21" y="259" class="tiny detail">‹  Terminal</text><text x="21" y="318" class="light heading">Follow-up</text>
+<text x="21" y="348" class="m tiny detail">To: agent · Reconnect work</text><path d="M21 371H357" class="line"/>
+<text x="21" y="409" class="m tag sun">UNSENT  /  NOT SENT TO TERMINAL</text><text x="21" y="466" class="light" font-size="24">Also test what happens</text><text x="21" y="499" class="light" font-size="24">when the connection drops.</text>
+<rect x="312" y="482" width="3" height="22" fill="#f4c300"/>
+<text x="21" y="565" class="tiny detail">Target: agent on linux-mini.</text><text x="21" y="590" class="tiny detail">Review the text before sending.</text>
+<rect x="21" y="645" width="336" height="47" rx="5" fill="#f4c300"/><text x="189" y="675" text-anchor="middle" class="body" font-weight="bold">Send to agent</text>
+<text y="755" class="step">Speak, review, then send.</text><text y="783" class="caption">Ending dictation never submits. Losing a</text><text y="806" class="caption">receipt never triggers another send.</text>
+</g>
+<path d="M42 827H1218" stroke="#a49e91"/><text x="42" y="850" class="m" font-size="12">FICTIONAL HOST, OUTPUT AND RESULT  /  NOT A DEVICE SCREENSHOT</text>
+</svg>

@@ -1,0 +1,28 @@
+## guest-unix: connect-bench 20
+connect link=unix n=20 min_us=27 p50_us=43 p95_us=116 p99_us=347 max_us=347
+## guest-unix: attach-bench t1 B 200
+attach mode=B state_bytes=6155 link=unix n=200 min_us=45 p50_us=124 p95_us=267 p99_us=839 max_us=1712
+## guest-unix: attach-bench t1 A 200
+attach mode=A state_bytes=1390 link=unix n=200 min_us=27 p50_us=85 p95_us=976 p99_us=2213 max_us=2748
+## guest-unix: raw-bench raw1 200
+raw-echo link=unix n=200 min_us=12 p50_us=35 p95_us=148 p99_us=1291 max_us=2485
+## guest-unix: input-bench t1 200 gap=20
+load bytes=0 mbit_s=0.0 viewer_evictions=0
+input-ack link=unix n=200 min_us=39 p50_us=146 p95_us=375 p99_us=2486 max_us=2978
+input-echo link=unix n=200 min_us=54 p50_us=233 p95_us=2537 p99_us=3015 max_us=3245
+status []
+## guest-unix: input-bench t1 200 gap=20 flood=t2
+load bytes=140618949 mbit_s=270.9 viewer_evictions=13
+input-ack link=unix n=200 min_us=58 p50_us=175 p95_us=578 p99_us=2646 max_us=2939
+input-echo link=unix n=200 min_us=123 p50_us=265 p95_us=2710 p99_us=3063 max_us=5639
+status []
+## guest-unix: input-bench t1 200 gap=20 flood=t2 floodmode=A
+load bytes=133638 mbit_s=0.3 viewer_evictions=2
+input-ack link=unix n=200 min_us=32 p50_us=115 p95_us=372 p99_us=2603 max_us=3107
+input-echo link=unix n=200 min_us=53 p50_us=172 p95_us=2478 p99_us=3100 max_us=3136
+status []
+## guest-unix: input-bench t1 200 gap=20 hist=t2
+load bytes=2868593 mbit_s=5.5 viewer_evictions=0
+input-ack link=unix n=200 min_us=39 p50_us=161 p95_us=319 p99_us=579 max_us=2372
+input-echo link=unix n=200 min_us=73 p50_us=223 p95_us=2480 p99_us=3007 max_us=5720
+status []

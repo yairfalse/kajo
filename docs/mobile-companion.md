@@ -1,0 +1,45 @@
+# Kajo in your pocket
+
+**Proposed companion design.** Keep the Kajo workspace, Return, and independently owned terminal. Give the phone one useful trick: move between **what happened**, **the live terminal it happened in**, and **what you want to say next**, without losing the worktree or taking someone else's keyboard.
+
+[View the three screens](mobile-companion.png) · [scalable version](mobile-companion.svg). The storyboard uses fictional data. It extends the [execution and attachment design](salomoniko.md), not the shipping app or its wire contract.
+
+## One walk, three screens
+
+1. **Return.** Open a previously authorized workspace. Outstanding explicit attention comes first when present; otherwise show selected results with source and time. The example shows “48 tests passed” because a test runner *published that result*. A newer run might already be under way. Tap **Open terminal** to inspect its source. With no publications, show “No saved results” and the named terminals; never require an agent. With no trusted host yet, show **Add host** instead of a fabricated workspace. Verify host identity before showing live data.
+2. **Terminal.** Show the host's current screen immediately after synchronization, labeled **Live · Read only**. The first phone walkthrough exposed a specific problem: the user felt they had to tap *Take control* to find the test result. In this design, reading has no prerequisite, and the only prominent action is **Write a follow-up**. It opens a *local draft*, not a lease. Unchanged host columns stay intact; pan horizontally or open accessible text instead of resizing on rotation. Full interactive typing (Esc, Tab, Ctrl, arrows) is a separate, explicitly acquired mode.
+3. **Draft.** Show the destination above the native text field, not buried in a confirmation. Dictation is an ordinary keyboard feature; Kajo needs neither an audio recorder nor a transcription service. Stopping dictation, pressing Return in the editor, navigating back, or unlocking the device never sends. **Send to agent** is shown only for a program that explicitly offers an independently framed follow-up operation. Bind that operation to the execution incarnation and the current program input target; refuse on target change. The storyboard assumes that capability, which v0 does not supply. An exclusive writer lease does not clear a half-written shell command. On an ordinary shell offer **Open terminal to type** instead: show the live line and leave editing and Return to the user. Never implement one-tap Send by pasting the draft plus Return into a PTY. Default to one line; if a draft contains line breaks, explain and ask the user to edit rather than silently splitting it into commands. Check the host grant and any required writer lease at submission; release a lease acquired for that operation afterwards. Do not guess whether an agent is ready.
+
+The desktop command palette, a touch action and a hardware keyboard can invoke the same named actions. No swipe, long press, microphone or haptic is required. A person returning to the desktop finds the original worktree and execution; their **unsent phone draft is not silently synced**.
+
+## Portable behavior, native interaction
+
+The reusable unit is a **session with explicit actions and outcomes**, not a screen class. Do not put iOS types in the client API or choose a cross-platform renderer just for visual parity.
+
+| Owner | Share once | Platform-specific edge |
+|---|---|---|
+| Host | Fenced execution identity, PTY state and widths, bounded history, grants and exclusive lease. Return records remain with their publisher/store. | An authenticated adapter must actually expose permitted Return records and their source association. v0 does not automatically sync Return to a phone. Without that capability, show terminals; no invented results. |
+| Portable client | Accept intents to observe, compose, send, release and reconnect. Emit named connection, authority, draft and delivery states. Keep secrets out of display state. Keep presentation independent of SSH/QUIC selection. | Give the platform a cancellation boundary and owned view data, not file descriptors, raw owner capabilities, or callbacks into a destroyed screen. Ignore results from a superseded attachment generation. |
+| Native shell | Same information hierarchy, command names, keyboard-free read path and semantics for Back, lock and Send. | iPhone: navigation stack, native editor, keyboard dictation, VoiceOver, Keychain. Android: system Back, native editor/IME, TalkBack and Keystore-backed credentials. System dictation availability/privacy follows the keyboard; typing always works. |
+| Local persistence | Bind drafts to authenticated host, workspace and execution incarnation. Isolate an uncertain submission from an editable unsent draft. Do not place text or credentials in telemetry, notifications or URLs. | Use protected app storage, an explicit discard action and the platform lifecycle. If secure draft storage is unavailable, keep it in memory and say it won't survive closing the app. No silent clipboard or cloud fallback. |
+
+**A concrete port test:** on iPhone the composer may push onto the navigation stack; on a wide Android tablet, Return can stay in a left pane while the composer opens at right. Both must emit the identical sequence: open source → observe → edit locally → explicit send. Back closes the composer without stopping the process; rotating, switching panes or showing the keyboard neither writes input nor changes the host's geometry. This is the boundary worth sharing—not a pixel-perfect copy.
+
+## States users can trust
+
+| Situation | Visible response and permitted action |
+|---|---|
+| No network before Send | “Offline · Draft not sent.” Keep editing; do not queue it for automatic delivery. |
+| Desktop holds the writer | “Another device has control. Your draft was not sent.” Keep the draft; never steal or retry on release. |
+| Target accepts framed follow-up | “Submitted to agent.” Not “Agent acted on it.” For ordinary live typing, a PTY acknowledgement means only that the terminal accepted bytes. If the connection drops after submission but before confirmation, show “May have been sent”; reconnect to observe, never replay. |
+| Terminal ended, was replaced, or source link is absent | Keep the retained result readable. Disable sending to the old execution; choosing another target is deliberate. An unreachable host is not an exited shell. |
+| App locks mid-edit | Release authority where possible; the host lease expires otherwise. Foreground starts observing with a fresh snapshot. Keep unsent text distinct from anything possibly delivered. |
+
+## Design acceptance, before a framework decision
+
+- Give someone a phone and ask whether the latest *saved run* passed. They must find the result and its source without taking control. Repeat with an ordinary shell and no published result: they should find output, not a guessed completion badge.
+- Start a draft on an iPhone, interrupt dictation, lock/unlock, then send deliberately. Repeat the same script on Android with dictation disabled and a physical keyboard. Compare target identity, visible outcome and host input count, not screenshots.
+- On a narrow phone with large text, keep the destination, editable words and Send reachable above the keyboard. Keep at least 44 pt targets on iOS and 48 dp on Android. VoiceOver/TalkBack should announce source, connection and submission outcome, not read every terminal redraw.
+- Test reconnect on cellular with an independently powered host; rotate and change text size while the desktop watches. No PTY resize, lost draft, duplicate submission or unexpected control transfer. Physical results are **not yet measured**.
+
+Keep the first build small: Return when available, a read-only terminal, a local composer and truthful send receipts. No new cloud account, phone-side shell, mandatory relay, automatic restart or custom voice pipeline.

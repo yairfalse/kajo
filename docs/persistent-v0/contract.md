@@ -1,0 +1,68 @@
+# Resource and attachment contract — KPT1 / kajo.cells/1
+
+**Status:** experimental protocol; both ends must match. Authority lives at the execution location. The following decisions describe code, not obligations on the shipping direct shell.
+
+| Decision | Owner and rationale | Rejected for v0 |
+|---|---|---|
+| ADR-01: one independent owner per hosted terminal | A detached process holds its lifetime file lock, sole PTY master, child handle, emulator, replies and bounded scrollback. A short-lived command manages the catalogue. A fault in one job need not take out every other terminal. A running zero-client resource is normal. | A permanently running per-user broker adds a shared failure domain; per-window PTYs cannot survive app exit. One owner per terminal costs memory; see measurements. |
+| ADR-02: replicate rows, not program output | The host resolves widths, cursor, attributes and terminal mode transitions. Each client maintains a disposable grid. Reattach starts at a new full cut; no raw byte replay or historical re-triggering of terminal side effects. | Snapshot-plus-VT remains a research comparison at e6e0202, not a silently negotiated downgrade. Would require compatible hidden parser state and a single responder even during replay. |
+| ADR-03: separate persistence domains | Private file record: host/resource/incarnation, label, initial host directory, optional project label and creation-time Kajo reference. Git owns live worktree membership; Kajo owns Projects and retained Return records. The owner owns live memory, not workspace backup. | A launch description cannot checkpoint a shell, Vim buffer or agent. No remote filesystem replication, transcript scraping or automatic restart. |
+| ADR-04: use the existing local/native interfaces | Native widget displays sanitized paint; host/relay runs only for a requested resource. The remote relay is a fixed command over existing system SSH, not a service listening on the network. | No tmux production dependency, mandatory daemon, GPU rewrite, cross-host discovery service, identity provider or mandatory an external backend. |
+| ADR-05: explicit ownership transfer | A single short renewable lease controls writes and PTY dimensions. Other clients may clip the view at their own dimensions. A stalled or disconnected controller cannot keep a lease indefinitely. | Merging input or negotiating the minimum of observer sizes can change an interactive program behind the writer's back. |
+
+## Resource operations
+
+The handle is three 128-bit random identifiers in hexadecimal separated by colons: host, terminal, incarnation. Creation persists the fence before launch. Never retry a failed create as though it were the same execution. Names need not be unique. The handle identifies; it does not grant write permission.
+
+| Operation | Semantics |
+|---|---|
+| create / new | Validate name, host-local directory, profile and limit; create a private record; launch a new owner and PTY. `new` additionally attaches. Shell runs on the host, not the originating device. |
+| list / inspect | Enumerate that host only. Distinguish running, child-exited, stopped, unknown; live observations include PID, screen size, attachment/lease state and drop counters. A partial list carries warnings and CLI status 4. An unreachable host is not an empty host. |
+| attach / detach | Check handle and capability profile, send a complete grid at one sequence, then deltas. Dropping the view only releases that connection, not execution. No automatic new incarnation. |
+| acquire / release / resize | Input+resize are one lease. Observer-only relays reject acquisition. Owner verifies lease on every mutation. Heartbeat originates in the front end, expiry at most five seconds. Acquisition is not a steal. |
+| history / search | Host-local scrollback budget 512 KiB; page up to 64 rows at the cut, text only, excluding wide-character continuation cells. An exact sequence mismatch requires refresh. Limited search results explicitly say partial. No screen reader should interpret these rows as application commands. |
+| result | Deliberately publish a selected file/line and human description to the existing host-side Kajo Return mechanism. Not a transcript or history subscription. |
+| stop | Pause the direct shell and await kernel confirmation so it cannot launch its next queued command. Force-stop the live PTY foreground group and shell group, reap the direct child, and await the owner lifetime lock before reporting CLI success; for a graceful shutdown use the program’s own exit command; persist the stop fence. Cannot promise to reap arbitrary disowned descendants. Ends live memory/history. |
+| remove | Forget only confirmed stopped metadata; never stop implicitly. Explicit `remove HANDLE --lost` can forget an unconfirmed resource only if its owner lifetime lock is free. Does not signal a saved PID. |
+
+Sources: [catalogue and operations](../../Experiments/PersistentTerminal/src/registry.rs), [PTY and local authentication](../../Experiments/PersistentTerminal/src/io.rs), [state actor and lifecycle](../../Experiments/PersistentTerminal/src/main.rs), [Kajo CLI lookup](../../rust/cli.rs).
+
+## Wire and rendering
+
+[Framing / opcodes](../../Experiments/PersistentTerminal/src/protocol.rs), [cell codec](../../Experiments/PersistentTerminal/src/wire.rs), [pinned engine adapter](../../Experiments/PersistentTerminal/src/engine.rs), [SSH, presenter and key decoding](../../Experiments/PersistentTerminal/src/client.rs) are the normative experimental encoding. Two distinct boundaries: the local owner accepts 55-byte request headers (magic, opcode, 16-byte incarnation, 32-byte capability, LE u16 length, at most 8192 payload bytes); the attachment/SSH stream uses a 17-byte header (KPT1, kind, LE u64 sequence, LE u32 length, at most 4 MiB). Capability keys never go in handles. The RPC envelope carries management arguments as data, not shell source.
+
+Negotiate exact `kajo.cells/1:rows,rgb,style,width,grapheme,history,key-v1,mouse-v1`. Ten LE u16 projection fields precede replacement rows: dimensions, cursor position, active screen, visibility, pending wrap, keyboard flags, history depth, mouse mode. Every row carries its index and byte length; each column has a host width tag, style flags, UTF-8 grapheme and optional RGB foreground/background. Full state on new geometry; incremental rows thereafter. Reject duplicate row indices, incomplete geometry changes, control text and missing/out-of-order sequences. Attributes are inline: no dynamic dictionary, generic compression, accumulated unbounded deltas, or persistent resumption cursor. These are choices to revisit against bandwidth and actual rich workloads.
+
+The owner coalesces adjacent PTY reads within a bounded 2 ms/256 KiB batch, never across a command fence. Observer queues are bounded; disconnect a slow observer rather than stalling the PTY. Reattach starts a fresh full cut. Only the host emulator answers terminal queries. The client interprets local gestures, translates supported keys/pointer events into typed requests; the host encodes mode-dependent keys, mouse and bracketed paste. Plain typed text travels as terminal input. A PTY write acknowledgment is not delivery to a foreground application. No client automatically retries uncertain input.
+
+```mermaid
+sequenceDiagram
+  participant A as Kajo A
+  participant O as Host owner
+  participant S as PTY shell
+  participant B as Kajo B
+  A->>O: exact profile + handle, acquire
+  O-->>A: full grid at n, controller lease
+  A->>O: key under lease
+  O->>S: encode once and write
+  S-->>O: output, host alone parses and replies
+  O-->>A: changed rows, n+1
+  Note over A,O: Disconnect, release or lease expires. No retry of key.
+  B->>O: same handle, new observer attachment
+  O-->>B: new full cut, then ordered updates
+  B->>O: explicitly acquire after release
+  Note over B,O: Missing owner is unknown, never a restarted shell.
+```
+
+## Trust and failure boundaries
+
+Same Unix account is the local security principal: owned 0700 catalogue, private socket and 0600 files, same-UID peer checks, owner capability, lifetime file lock. SSH uses authenticated host key, existing account, no PTY, agent/X11/port forwarding or multiplexed SSH connection. SSH config and engine installation must be trusted; a fully authorized remote shell user can run management commands separately. An observation-only view is not a sandbox for a malicious process under the owner UID. No application OSC clipboard, file-mediated graphics or remote command strings are forwarded to the local terminal. Paste/clipboard initiated by the user is different. Resource and transport bounds are not OS CPU/disk quotas.
+
+| Event | Outcome |
+|---|---|
+| Close pane/tab/window, kill UI, cut SSH | Attachment dies. Other observers and host job continue. Reattach to existing identity. |
+| Lose SSH or a relay mid-command | Outcome unknown unless independently inspected. Never replay input. No inference that the shell exited. |
+| PTY output reaches EOF | Final accepted grid remains visible in an attached view. The direct child can exit earlier: a descendant holding the slave can still write. If the shell was already reaped but PTY closure is unconfirmed, Stop reports uncertainty instead of signalling a saved PID. After EOF, stop the owner to release retained state. |
+| Kill owner / host reboot / logout policy kills owner | Cannot restore live PTY or memory. Catalogue may remain; report unknown, not an invented exit. The stopped marker requires explicit successful stop. |
+| Client laptop sleeps | Local workload cannot make progress during system sleep. Independent remote host may continue; VM on that laptop is not independent power. |
+| Permanent host loss, disk full, incomplete metadata | No backup guarantee. Incomplete catalogue means partial/unknown. A Git remote backs up only what was pushed. No automatic execution from metadata or application output. |

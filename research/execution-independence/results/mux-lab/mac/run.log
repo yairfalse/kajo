@@ -1,0 +1,20 @@
+route=local host_os=Darwin 27.2.0 arm64 tmux=tmux 3.8 vim=VIM - Vi IMproved 9.1 (2024 Jan 02, compiled Oct  3 2026 17:07:02)
+owner_spawn_command_us=27405
+before=94695 $0 @0 %0 94696; oracle=unsaved-kajo-buffer,712983,94696,1
+abrupt_client_loss_attached=0
+after=94695 $0 @0 %0 94696 same_modified_buffer_variable_vim_pid=true
+requested_viewports=100x40,55x18 effective=55x18
+observer_flags=attached,focused,control-mode,ignore-size,read-only,UTF-8
+observer_write_response=Err("client is read-only")
+observer_resize_response=Ok("") effective=100x40
+two_writers_one_input_line=true
+before_idle_rss_kib_cpu_time=4176   0:00.05
+after_1s_idle_rss_kib_cpu_time=4176   0:00.05
+flood_done=true elapsed_with_samples_us=216276 control_rx_total=8329430 clients=attached,focused,control-mode,UTF-8;attached,focused,control-mode,pause-after=1,UTF-8
+after_flood_rss_kib_cpu_time=21648   0:00.25 marker_probe_queue_evictions=11518
+replacement_endpoint=same
+owner_kill_disconnect=true missing_target_refused=true replacement=94894 $0 @0 %0 94895; old=94695 $0 @0 %0 94696
+owner_sessions=1 owner_rss_kib_cpu_time=4000   0:00.01
+owner_sessions=8 owner_rss_kib_cpu_time=4032   0:00.01
+owner_sessions=16 owner_rss_kib_cpu_time=4080   0:00.02
+result=PASS

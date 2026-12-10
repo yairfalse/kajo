@@ -1,0 +1,5 @@
+## Iroh 1.7.0, Mac client to Mac gateway, tickets with different address sets (macOS, VPN is the default route)
+wifi address only: 15 of 15 connected within 5 s
+vpn tunnel address and wifi address: 6 of 15 connected within 5 s
+vpn tunnel address only: 0 of 15 connected within 5 s
+loopback only: 15 of 15 connected within 5 s

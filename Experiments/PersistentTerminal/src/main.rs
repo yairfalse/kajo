@@ -1,0 +1,727 @@
+//! Experimental native Kajo execution owner.
+mod client;
+mod io;
+mod protocol;
+mod registry;
+#[allow(dead_code)]
+mod engine {
+    include!("engine.rs");
+    pub struct Replies {
+        pub buf: Vec<u8>,
+        pub omitted: u64,
+    }
+    unsafe extern "C" fn response(_: H, user: H, p: *const u8, n: usize) {
+        if user.is_null() || p.is_null() {
+            return;
+        }
+        let slot = unsafe { &mut *user.cast::<Replies>() };
+        if n > 8192 - slot.buf.len() {
+            slot.omitted = slot.omitted.saturating_add(1);
+            return;
+        }
+        slot.buf
+            .extend_from_slice(unsafe { std::slice::from_raw_parts(p, n) })
+    }
+    pub fn bind_replies(t: &mut Term, r: &mut Replies) {
+        unsafe {
+            ok(ghostty_terminal_set(t.0, 1, out(r)));
+            ok(ghostty_terminal_set(t.0, 2, response as *const c_void))
+        }
+    }
+}
+#[allow(dead_code)]
+mod wire;
+use engine::{Render, Term};
+use io::{bad, hex};
+use protocol::*;
+use std::{
+    fs::{self, File},
+    io::{Read, Result, Write},
+    os::unix::{
+        fs::PermissionsExt,
+        net::{UnixListener, UnixStream},
+    },
+    path::Path,
+    process::Child,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc::{self, Receiver, SyncSender},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+type Packet = Arc<Vec<u8>>;
+#[derive(Clone)]
+struct Tx {
+    queue: SyncSender<Packet>,
+    signal: Arc<UnixStream>,
+}
+impl Tx {
+    fn try_send(&self, p: Packet) -> std::result::Result<(), mpsc::TrySendError<Packet>> {
+        self.queue.try_send(p)?;
+        let _ = (&*self.signal).write(&[1]);
+        Ok(())
+    }
+}
+enum E {
+    Bytes(Vec<u8>),
+    Eof,
+    ReadFailure,
+    Call(Req, Tx, Receiver<()>, Arc<AtomicBool>),
+}
+fn try_send(tx: &Tx, b: Vec<u8>) {
+    let _ = tx.try_send(Arc::new(b));
+}
+fn listen(sock: UnixListener, q: SyncSender<E>) {
+    let live = Arc::new(AtomicUsize::new(0));
+    thread::spawn(move || {
+        for s in sock.incoming().flatten() {
+            if live.fetch_add(1, Ordering::AcqRel) >= 16 {
+                live.fetch_sub(1, Ordering::AcqRel);
+                continue;
+            }
+            let live = live.clone();
+            let q = q.clone();
+            thread::spawn(move || {
+                struct Guard(Arc<AtomicUsize>);
+                impl Drop for Guard {
+                    fn drop(&mut self) {
+                        self.0.fetch_sub(1, Ordering::AcqRel);
+                    }
+                }
+                let _guard = Guard(live);
+                let _ = connection(s, q);
+            });
+        }
+    });
+}
+fn connection(mut s: UnixStream, q: SyncSender<E>) -> Result<()> {
+    io::peer(&s)?;
+    s.set_read_timeout(Some(Duration::from_secs(2)))?;
+    s.set_write_timeout(Some(Duration::from_millis(500)))?;
+    let req = Req::read(&mut s)?;
+    let (queue, rx) = mpsc::sync_channel(4);
+    let (signal, mut wake) = UnixStream::pair()?;
+    signal.set_nonblocking(true)?;
+    wake.set_nonblocking(true)?;
+    let tx = Tx {
+        queue,
+        signal: Arc::new(signal),
+    };
+    let (done, seen) = mpsc::sync_channel(1);
+    struct Alive(Arc<AtomicBool>);
+    impl Drop for Alive {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release)
+        }
+    }
+    let alive = Alive(Arc::new(AtomicBool::new(true)));
+    q.try_send(E::Call(req, tx, seen, alive.0.clone()))
+        .map_err(|_| bad("busy"))?;
+    use std::os::fd::AsRawFd;
+    loop {
+        match rx.try_recv() {
+            Ok(b) => {
+                s.write_all(&b)?;
+                let _ = done.try_send(());
+                continue;
+            }
+            Err(mpsc::TryRecvError::Disconnected) => break,
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+        let mut f = [
+            libc::pollfd {
+                fd: s.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: wake.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        if unsafe { libc::poll(f.as_mut_ptr(), 2, -1) } < 0 {
+            let e = std::io::Error::last_os_error();
+            if e.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(e);
+        }
+        if f[0].revents != 0 {
+            break;
+        }
+        if f[1].revents != 0 {
+            let mut b = [0; 64];
+            let _ = wake.read(&mut b);
+        }
+    }
+    Ok(())
+}
+struct Owner {
+    term: Term,
+    render: Render,
+    master: File,
+    child: Child,
+    status: Option<std::process::ExitStatus>,
+    eof: bool,
+    seq: u64,
+    views: Vec<(u8, Tx, u32, Arc<AtomicBool>)>,
+    inc: [u8; 16],
+    key: [u8; 32],
+    lease: Option<([u8; 32], Instant)>,
+
+    replies: Box<engine::Replies>,
+    dropped: u64,
+    overruns: u64,
+    reply_miss: u64,
+    pty_bytes: u64,
+}
+impl Owner {
+    fn render(&mut self, all: bool) -> Result<Vec<u8>> {
+        let rows = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.render.rows(&self.term, all)
+        }))
+        .map_err(|_| bad("cell outside supported projection limits"))?;
+        let b = wire::delta(self.term.meta(), &rows);
+        if b.len() > MAX {
+            return Err(bad("projection exceeds frame limit"));
+        }
+        Ok(b)
+    }
+    fn event(&mut self, k: u8, p: &[u8]) {
+        self.seq += 1;
+        let b = if k == END {
+            Some(Arc::new(frame(k, self.seq, p)))
+        } else if self
+            .views
+            .iter()
+            .any(|(op, _, _, alive)| *op == B && alive.load(Ordering::Acquire))
+        {
+            match self.render(k == RESIZE) {
+                Ok(v) => Some(Arc::new(frame(ROWS, self.seq, &v))),
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+        self.views.retain_mut(|(_, tx, remaining, alive)| {
+            if !alive.load(Ordering::Acquire) {
+                return false;
+            }
+            let x = b.as_ref();
+            let keep = x.is_some_and(|p| match tx.try_send(p.clone()) {
+                Ok(()) => true,
+                Err(mpsc::TrySendError::Full(_)) => {
+                    self.overruns += 1;
+                    false
+                }
+                Err(_) => false,
+            });
+            if !keep {
+                self.dropped += 1
+            }
+            if *remaining != u32::MAX {
+                *remaining -= 1;
+            }
+            keep && *remaining > 0 && k != END
+        });
+    }
+    fn reap(&mut self) -> Result<()> {
+        if self.status.is_none() {
+            self.status = self.child.try_wait()?
+        }
+        Ok(())
+    }
+    fn stop(&mut self) -> Result<()> {
+        self.reap()?;
+        if self.status.is_some() && !self.eof {
+            return Err(bad(
+                "shell exited but PTY closure is unconfirmed; no stored PID was signalled",
+            ));
+        }
+        if self.status.is_none() {
+            io::stop_groups(&self.master, &self.child)?;
+            self.status = Some(self.child.wait()?)
+        }
+        Ok(())
+    }
+    fn call(&mut self, r: Req, tx: &Tx, dir: &Path, alive: Arc<AtomicBool>) -> Result<bool> {
+        self.views.retain(|v| v.3.load(Ordering::Acquire));
+        if r.op == ID {
+            try_send(tx, frame(ACK, self.seq, hex(&self.inc).as_bytes()));
+            return Ok(false);
+        }
+        if r.inc != self.inc {
+            return Err(bad("stale execution incarnation"));
+        }
+        let now = Instant::now();
+        if self.lease.is_some_and(|(_, expiry)| expiry <= now) {
+            self.lease = None;
+        }
+        if matches!(r.op, ACQUIRE | STOP) && r.key != self.key {
+            return Err(bad("owner capability required"));
+        }
+        if matches!(
+            r.op,
+            INPUT | SIZE | INTERRUPT | RELEASE | RENEW | KEY | MOUSE
+        ) && self.lease.as_ref().map(|x| x.0) != Some(r.key)
+        {
+            return Err(bad("current controller lease required"));
+        }
+        self.reap()?;
+        if self.status.is_some() && matches!(r.op, INPUT | KEY | MOUSE | SIZE | INTERRUPT) {
+            return Err(bad("child ended"));
+        }
+        match r.op {
+            ACQUIRE => {
+                if self.lease.is_some() {
+                    return Err(bad("controller busy"));
+                }
+                if self.status.is_some() {
+                    return Err(bad("child ended"));
+                }
+                let ttl = u32::from_le_bytes(r.data.try_into().map_err(|_| bad("lease duration"))?);
+                if !(100..=5000).contains(&ttl) {
+                    return Err(bad("lease duration out of bounds"));
+                }
+                let token = io::random()?;
+                self.lease = Some((token, now + Duration::from_millis(ttl.into())));
+                try_send(tx, frame(ACK, self.seq, &token));
+            }
+            RENEW => {
+                self.lease = Some((r.key, now + Duration::from_secs(5)));
+                try_send(tx, frame(ACK, self.seq, b"renewed"))
+            }
+            CAPS => try_send(tx, frame(ACK, self.seq, PROFILE)),
+            PAGE => {
+                if r.data.len() != 14 {
+                    return Err(bad("history page arguments"));
+                }
+                let cut = u64::from_le_bytes(r.data[..8].try_into().unwrap());
+                if cut != u64::MAX && cut != self.seq {
+                    return Err(bad("history changed; request a fresh cut"));
+                }
+                let start = u32::from_le_bytes(r.data[8..12].try_into().unwrap());
+                let limit = u16::from_le_bytes(r.data[12..].try_into().unwrap());
+                let lines = self.term.history(start, limit)?;
+                let b = serde_json::to_vec(
+                    &serde_json::json!({"sequence":self.seq,"start":start,"total":self.term.meta()[8],"lines":lines}),
+                )?;
+                try_send(tx, frame(ACK, self.seq, &b))
+            }
+            MOUSE => {
+                if r.data.len() != 6 {
+                    return Err(bad("invalid pointer"));
+                }
+                let [button, end, x0, x1, y0, y1]: [u8; 6] = r.data.try_into().unwrap();
+                let x = u16::from_le_bytes([x0, x1]);
+                let y = u16::from_le_bytes([y0, y1]);
+                let meta = self.term.meta();
+                if button > 127
+                    || end > 1
+                    || x == 0
+                    || y == 0
+                    || x > meta[0]
+                    || y > meta[1]
+                    || meta[9] == 0
+                {
+                    return Err(bad("pointer outside enabled terminal"));
+                }
+                let bytes = if self.term.mode(1006) {
+                    format!("\x1b[<{button};{x};{y}{}", if end == 1 { 'm' } else { 'M' })
+                        .into_bytes()
+                } else {
+                    if x > 223 || y > 223 {
+                        return Err(bad("pointer outside classic mouse range"));
+                    }
+                    vec![
+                        27,
+                        b'[',
+                        b'M',
+                        32 + if end == 1 { (button & 28) | 3 } else { button },
+                        32 + x as u8,
+                        32 + y as u8,
+                    ]
+                };
+                self.master
+                    .write_all(&bytes)
+                    .map_err(|_| bad("pointer delivery uncertain"))?;
+                try_send(tx, frame(ACK, self.seq, b"written"))
+            }
+            KEY => {
+                let app = self.term.mode(1);
+                let bytes = match r.data.as_slice() {
+                    [k @ (b'A' | b'B' | b'C' | b'D' | b'H' | b'F')] => {
+                        vec![27, if app { b'O' } else { b'[' }, *k]
+                    }
+                    b"paste-start" if self.term.paste() => b"\x1b[200~".to_vec(),
+                    b"paste-end" if self.term.paste() => b"\x1b[201~".to_vec(),
+                    b"paste-start" | b"paste-end" => vec![],
+                    _ => return Err(bad("unknown key")),
+                };
+                self.master
+                    .write_all(&bytes)
+                    .map_err(|_| bad("key delivery uncertain"))?;
+                try_send(tx, frame(ACK, self.seq, b"written"))
+            }
+            RELEASE => {
+                self.lease = None;
+                try_send(tx, frame(ACK, self.seq, b"released"))
+            }
+            INSPECT => {
+                let m = self.term.meta();
+                let msg = format!(
+                    "incarnation={} pid={} seq={} cols={} rows={} history={} running={} eof={} clients={} owner_pid={} dropped={} bytes={} reply_drops={} paste={} overruns={} controller_active={} exit={}",
+                    hex(&self.inc),
+                    self.child.id(),
+                    self.seq,
+                    m[0],
+                    m[1],
+                    m[8],
+                    self.status.is_none(),
+                    self.eof,
+                    self.views.len(),
+                    std::process::id(),
+                    self.dropped,
+                    self.pty_bytes,
+                    self.reply_miss + self.replies.omitted,
+                    self.term.paste(),
+                    self.overruns,
+                    self.lease.is_some(),
+                    self.status
+                        .map(|s| s.to_string().replace(' ', "_"))
+                        .unwrap_or_else(|| "unknown".into())
+                );
+                try_send(tx, frame(ACK, self.seq, msg.as_bytes()));
+            }
+            B => {
+                let frames = u32::from_le_bytes(
+                    r.data
+                        .as_slice()
+                        .try_into()
+                        .map_err(|_| bad("invalid attach frame count"))?,
+                );
+                if frames != u32::MAX && !(1..=65536).contains(&frames) {
+                    return Err(bad("invalid attach frame count"));
+                }
+                if self.views.len() >= 12 {
+                    return Err(bad("subscriber limit"));
+                }
+                let (k, data) = (ROWS, self.render(true)?);
+                try_send(tx, frame(k, self.seq, &data));
+                if frames > 1 && self.eof {
+                    try_send(tx, frame(END, self.seq, b"PTY ended"));
+                } else if frames > 1 {
+                    self.views.push((r.op, tx.clone(), frames - 1, alive));
+                }
+            }
+            INPUT => {
+                if r.data.is_empty() {
+                    return Err(bad("empty input"));
+                }
+                self.master
+                    .write_all(&r.data)
+                    .map_err(|_| bad("input delivery uncertain; do not retry"))?;
+                try_send(
+                    tx,
+                    frame(ACK, self.seq, b"accepted by PTY; app delivery unconfirmed"),
+                )
+            }
+            SIZE => {
+                if r.data.len() != 4 {
+                    return Err(bad("invalid size"));
+                }
+                let c = u16::from_le_bytes(r.data[..2].try_into().unwrap());
+                let rows = u16::from_le_bytes(r.data[2..].try_into().unwrap());
+                if !(10..=160).contains(&c) || !(2..=60).contains(&rows) {
+                    return Err(bad("size outside limits"));
+                }
+                io::size(&self.master, c, rows)?;
+                self.term.resize(c, rows);
+                self.event(RESIZE, &r.data);
+                try_send(tx, frame(ACK, self.seq, b"resized"))
+            }
+            STOP => {
+                self.stop()?;
+                io::create(&dir.join("ended"), hex(&self.inc).as_bytes())?;
+                try_send(tx, frame(ACK, self.seq, b"stopped; direct child reaped"));
+                return Ok(true);
+            }
+            INTERRUPT => {
+                self.master.write_all(&[3])?;
+                try_send(
+                    tx,
+                    frame(
+                        ACK,
+                        self.seq,
+                        b"interrupt character queued, interpreted by termios",
+                    ),
+                )
+            }
+            _ => return Err(bad("unsupported operation")),
+        }
+        Ok(false)
+    }
+}
+fn serve(dir: &Path) -> Result<()> {
+    io::validate_dir(dir)?;
+    let dir = dir.canonicalize()?;
+    let _lifetime = registry::lock(&dir)?;
+    let inc = io::unhex(
+        std::str::from_utf8(&io::private_read(&dir.join("incarnation"), 32)?)
+            .map_err(|_| bad("invalid launch fence"))?,
+    )?;
+    let key = io::random()?;
+    // No stale socket replacement. Catalogue allocates a fresh private directory per attempt.
+    if dir.join("writer").exists() {
+        return Err(bad("refusing to reuse an attempt directory"));
+    }
+    let listener = UnixListener::bind(dir.join("socket"))?;
+    fs::set_permissions(dir.join("socket"), fs::Permissions::from_mode(0o600))?;
+    io::create(&dir.join("writer"), hex(&key).as_bytes())?;
+    // Verify the engine and policy before launching any process.
+    let term = Term::new();
+    let render = Render::new();
+    let (mut child, master) = io::spawn(&dir)?;
+    let mut read = match master.try_clone() {
+        Ok(p) => p,
+        Err(e) => {
+            child.kill().ok();
+            child.wait().ok();
+            return Err(e);
+        }
+    };
+    use std::os::fd::AsRawFd;
+    let fd = master.as_raw_fd();
+    if unsafe {
+        libc::fcntl(
+            fd,
+            libc::F_SETFL,
+            libc::fcntl(fd, libc::F_GETFL) | libc::O_NONBLOCK,
+        )
+    } < 0
+    {
+        let e = std::io::Error::last_os_error();
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(e);
+    }
+    let (q, rx) = mpsc::sync_channel(32);
+    listen(listener, q.clone());
+    thread::spawn(move || {
+        let mut b = [0; 8192];
+        loop {
+            match read.read(&mut b) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if q.send(E::Bytes(b[..n].to_vec())).is_err() {
+                        return;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    let mut p = libc::pollfd {
+                        fd: read.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    if unsafe { libc::poll(&mut p, 1, -1) } < 0
+                        && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
+                    {
+                        let _ = q.send(E::ReadFailure);
+                        return;
+                    }
+                }
+                Err(e) if cfg!(target_os = "linux") && e.raw_os_error() == Some(libc::EIO) => break,
+                Err(_) => {
+                    let _ = q.send(E::ReadFailure);
+                    return;
+                }
+            }
+        }
+        let _ = q.send(E::Eof);
+    });
+    let mut owner = Owner {
+        term,
+        render,
+        master,
+        child,
+        status: None,
+        eof: false,
+        seq: 0,
+        views: vec![],
+        inc,
+        key,
+        lease: None,
+        replies: Box::new(engine::Replies {
+            buf: Vec::new(),
+            omitted: 0,
+        }),
+        dropped: 0,
+        overruns: 0,
+        reply_miss: 0,
+        pty_bytes: 0,
+    };
+    engine::bind_replies(&mut owner.term, &mut owner.replies);
+
+    let mut pending = None;
+    loop {
+        match pending
+            .take()
+            .map_or_else(|| rx.recv_timeout(Duration::from_secs(10)), Ok)
+        {
+            Ok(E::Bytes(mut v)) => {
+                let deadline = Instant::now() + Duration::from_millis(2);
+                while v.len() < 256 * 1024 && Instant::now() < deadline {
+                    match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                        Ok(E::Bytes(b)) => v.extend(b),
+                        Ok(other) => {
+                            pending = Some(other);
+                            break;
+                        }
+                        Err(_) => break,
+                    }
+                }
+                owner.term.feed(&v);
+                owner.pty_bytes += v.len() as u64;
+                if !owner.replies.buf.is_empty()
+                    && owner
+                        .master
+                        .write_all(&std::mem::take(&mut owner.replies.buf))
+                        .is_err()
+                {
+                    owner.reply_miss += 1
+                }
+                owner.event(VT, &v)
+            }
+            Ok(E::ReadFailure) => return Err(bad("PTY read failure; outcome unknown")),
+            Ok(E::Eof) => {
+                owner.eof = true;
+                owner.event(END, b"PTY stream ended, not an observed exit code");
+                owner.reap()?;
+            }
+            Ok(E::Call(r, tx, seen, alive)) => match owner.call(r, &tx, &dir, alive) {
+                Ok(true) => {
+                    drop(tx);
+                    let _ = seen.recv_timeout(Duration::from_millis(900));
+                    break;
+                }
+                Ok(false) => {}
+                Err(e) => try_send(&tx, frame(ERR, owner.seq, e.to_string().as_bytes())),
+            },
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                owner.reap()?;
+            }
+            Err(_) => break,
+        }
+    }
+    fs::remove_file(dir.join("socket"))?;
+    Ok(())
+}
+fn rpc(dir: &Path, r: Req) -> Result<Vec<u8>> {
+    let mut s = UnixStream::connect(dir.join("socket"))?;
+    io::peer(&s)?;
+    s.set_read_timeout(Some(Duration::from_secs(3)))?;
+    s.set_write_timeout(Some(Duration::from_secs(2)))?;
+    r.write(&mut s)?;
+    let (k, _, p) = protocol::read(&mut s)?;
+    match k {
+        ACK => Ok(p),
+        ERR => Err(bad(&String::from_utf8_lossy(&p))),
+        _ => Err(bad("unexpected response")),
+    }
+}
+fn lease(dir: &Path, inc: [u8; 16], key: [u8; 32], ms: u32) -> Result<[u8; 32]> {
+    rpc(
+        dir,
+        Req {
+            inc,
+            key,
+            op: ACQUIRE,
+            data: ms.to_le_bytes().to_vec(),
+        },
+    )?
+    .try_into()
+    .map_err(|_| bad("lease response"))
+}
+
+fn main() {
+    if let Err(e) = registry::entry() {
+        eprintln!("kajo terminal: {e}");
+        std::process::exit(1)
+    }
+}
+#[cfg(test)]
+mod vt_check {
+    #[test]
+    fn constructs_pinned_headless_engine() {
+        let t = super::Term::new();
+        assert_eq!(t.meta()[0], 80);
+    }
+}
+#[cfg(test)]
+mod display_contract {
+    use super::*;
+    #[test]
+    fn printed_management_json_preserves_escaped_control_and_partial_status() {
+        let escaped = r#"{"name":"\u009b","partial":true}"#;
+        assert_eq!(
+            client::management_output("list", escaped.as_bytes()).unwrap(),
+            (escaped, true)
+        );
+        assert!(client::management_output("list", "{\"name\":\"\u{9b}\"}".as_bytes()).is_err());
+    }
+    #[test]
+    fn wide_cluster_and_continuation_are_host_fields() {
+        let mut t = Term::new();
+        t.feed("界e\u{301}".as_bytes());
+        let mut render = Render::new();
+        let rows = render.rows(&t, true);
+        let mut cells = vec![];
+        wire::read_cells(&rows[0].1, 80, |x, w, _, s, _, _| {
+            if x < 3 {
+                cells.push((w, s.to_owned()))
+            }
+        })
+        .unwrap();
+        assert_eq!(cells[0], (1, "界".into()));
+        assert_eq!(cells[1].0, 2);
+        assert_eq!(cells[2], (0, "e\u{301}".into()));
+    }
+    #[test]
+    fn retained_text_has_no_phantom_space_after_a_wide_grapheme() {
+        let mut t = Term::new();
+        t.feed("界e\u{301}\r\n".as_bytes());
+        for _ in 0..40 {
+            t.feed(b"row\r\n");
+        }
+        assert_eq!(t.history(0, 1).unwrap(), ["界e\u{301}"]);
+    }
+    #[test]
+    fn incomplete_or_duplicate_rows_do_not_mutate_the_last_good_grid() {
+        let mut term = Term::new();
+        term.feed(b"stable");
+        let mut r = Render::new();
+        let rows = r.rows(&term, true);
+        let mut v = wire::View::default();
+        v.apply(&wire::delta(term.meta(), &rows)).unwrap();
+        let intact = v.clone();
+        let mut invalid = wire::delta(term.meta(), &rows[..1]);
+        invalid.extend_from_within(20..);
+        assert!(v.apply(&invalid).is_err());
+        assert_eq!(v, intact);
+        for end in [0, 1, 19, 22, invalid.len() - 1] {
+            assert!(v.apply(&invalid[..end]).is_err());
+            assert_eq!(v, intact);
+        }
+    }
+    #[test]
+    fn untrusted_cell_cannot_emit_local_escape() {
+        let mut text = vec![0, 0, 0, 1, 0, 27, 0, 0];
+        assert!(wire::read_cells(&text, 1, |_, _, _, _, _, _| {}).is_err());
+        text[5] = b'a';
+        assert!(wire::read_cells(&text, 1, |_, _, _, _, _, _| {}).is_ok());
+    }
+}
