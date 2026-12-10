@@ -1,0 +1,30 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "331d4cd245b244b3642e4e8caa76daefc343127e",
+  "head": "803bdd4b047760c7c67e8e9fb2287a0b7e6d8d73",
+  "base": "5d926a74fb9ed87b497c785eb27ce121b491a312",
+  "level": "look",
+  "findings": [
+    {
+      "level": "look",
+      "text": "Experiments/PersistentTerminal/tests/lifecycle.rs:181 — The successor assertion can still pass with the old signal order if the shell is killed before it gets a chance to run the queued command."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [],
+  "independent": "unknown",
+  "at": 1796939572,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v3",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0,
+  "reviewer_program": {
+    "path": "/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js",
+    "sha256": "2df5872e22d0da48d1a4bcc4791ce30ae7e00f9b9214b2dd261ba6d9baae590b",
+    "interpreter": {
+      "path": "/opt/homebrew/Cellar/node/26.14.0_1/bin/node",
+      "sha256": "168019caf1512c841006ba95f2b88e08363719b7f296c9e7a00e6554f7436d9a"
+    }
+  },
+  "follows": "75dd7d47c553a1b4a106fda93c10defd45a4caef"
+}
