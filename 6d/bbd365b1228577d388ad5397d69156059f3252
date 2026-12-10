@@ -1,0 +1,41 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "6dbbd365b1228577d388ad5397d69156059f3252",
+  "head": "10e914a354e238f5777717cc5f2182ce6643fb04",
+  "base": "5d926a74fb9ed87b497c785eb27ce121b491a312",
+  "level": "blocking",
+  "findings": [
+    {
+      "level": "blocking",
+      "text": "`Experiments/PersistentTerminal/src/client.rs:597` — The client renews its lease before reading queued frames, so a shell that exits on a heartbeat tick can make the client hit a broken pipe and discard the final viewport and END frame."
+    },
+    {
+      "level": "blocking",
+      "text": "`Experiments/PersistentTerminal/src/main.rs:448` — Stop kills and reaps the shell before writing the stop marker, so a failed marker write that leaves the file behind makes subsequent Stop attempts fail with `AlreadyExists` and leaves ordinary removal unavailable."
+    },
+    {
+      "level": "blocking",
+      "text": "`research/remote-transport/lab/scripts/path-scenarios.sh:19` — The new shell script implements fixture orchestration and process control, which the repository’s contributor instructions require to be written in Rust."
+    },
+    {
+      "level": "look",
+      "text": "`Experiments/PersistentTerminal/src/registry.rs:92` — Creation can save and return a handle for a record larger than the 8 KiB read limit because the record can contain both a long working directory and up to 4 KiB of project context."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [],
+  "independent": "unknown",
+  "at": 1796946326,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v3",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0,
+  "reviewer_program": {
+    "path": "/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js",
+    "sha256": "2df5872e22d0da48d1a4bcc4791ce30ae7e00f9b9214b2dd261ba6d9baae590b",
+    "interpreter": {
+      "path": "/opt/homebrew/Cellar/node/26.14.0_1/bin/node",
+      "sha256": "168019caf1512c841006ba95f2b88e08363719b7f296c9e7a00e6554f7436d9a"
+    }
+  }
+}
