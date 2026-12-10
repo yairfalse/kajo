@@ -1,0 +1,41 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "832dbfdb44c0214fe2559e911c7f0c72eb206fb6",
+  "head": "4db7880844d3dcbb8f593654d88759f9c9d65355",
+  "base": "5d926a74fb9ed87b497c785eb27ce121b491a312",
+  "level": "blocking",
+  "findings": [
+    {
+      "level": "blocking",
+      "text": "Experiments/PersistentTerminal/src/main.rs:249 — Stop skips SIGKILL as soon as the shell exits, so a foreground job that ignores SIGHUP can keep running after Kajo confirms the terminal is stopped and allows its record to be removed."
+    },
+    {
+      "level": "blocking",
+      "text": "Experiments/PersistentTerminal/validation/quantiles.rs:24 — The summarizer checks only series with at least one sample, so a run that fails before collecting any samples for a later trial can produce a successful summary with no partial-data warning."
+    },
+    {
+      "level": "look",
+      "text": "sykli-persistent.json:7 — The live gate reads the external Ghostty library, but its declared inputs omit that artifact, so a cached pass can hide a missing or changed library."
+    },
+    {
+      "level": "look",
+      "text": "Experiments/PersistentTerminal/src/registry.rs:61 — Every command takes the catalogue lock to read the host ID, so an in-progress creation temporarily blocks even `list` and `inspect`, the commands users need to check its outcome."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [],
+  "independent": "unknown",
+  "at": 1796937732,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v3",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0,
+  "reviewer_program": {
+    "path": "/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js",
+    "sha256": "2df5872e22d0da48d1a4bcc4791ce30ae7e00f9b9214b2dd261ba6d9baae590b",
+    "interpreter": {
+      "path": "/opt/homebrew/Cellar/node/26.14.0_1/bin/node",
+      "sha256": "168019caf1512c841006ba95f2b88e08363719b7f296c9e7a00e6554f7436d9a"
+    }
+  }
+}
