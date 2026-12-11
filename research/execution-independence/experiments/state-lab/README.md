@@ -11,7 +11,8 @@ Needs the recorded [environment](../../results/state-lab/environment.txt) or equ
 ```sh
 labdir=$(pwd)
 scratch=$(mktemp -d)
-gh api -H 'Accept: application/octet-stream' repos/ghostty-org/ghostty/releases/assets/858711838 > "$scratch/ghostty-vt.zip"
+# The release asset 858711838 is gone (the tip release moved); the same bytes are kept per commit:
+curl -fsSL -o "$scratch/ghostty-vt.zip" https://tip.files.ghostty.org/2f1c682bc2443198540ddf5eca5e863b65489fb5/ghostty-vt.xcframework.zip
 (cd "$scratch" && printf '%s\n' '8d2c07e67b16354f1af6a7c83501aa3c51d66dfe9564760b25e72119d67fe130  ghostty-vt.zip' | shasum -a 256 -c - && unzip -q ghostty-vt.zip)
 rustc --edition=2024 -O -Dwarnings main.rs \
   -L "$scratch/ghostty-vt.xcframework/macos-arm64_x86_64" \
