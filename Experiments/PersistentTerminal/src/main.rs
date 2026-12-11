@@ -3,6 +3,7 @@ mod client;
 mod io;
 mod protocol;
 mod registry;
+mod view;
 #[allow(dead_code)]
 mod engine {
     include!("engine.rs");
