@@ -388,7 +388,8 @@ fn watch_command(alias: Option<&str>, args: &[String]) -> Result<()> {
 /// Follows one attachment until `timeout`, which covers the handshake too. Returns
 /// the replica and whether the target was reached: a live screen at the target, or a
 /// stream the host ended at or before a first cut or quiet target. A stream that ended
-/// before `--until SEQUENCE` was not reached.
+/// before `--until SEQUENCE`, or whose first screen is already past it, did not reach
+/// it.
 ///
 /// The relay sends its profile, the first screen, then any end the owner had already
 /// decided, and only then acknowledges the attachment (`bridge`). So the first screen
@@ -441,10 +442,9 @@ pub(super) fn watch(
             }
             // Past the target: live there if this replica passed through it. If it
             // started past it, the answer is "not reached", given once it is known
-            // whether this screen is live or the stream's end.
-            (view::Status::Live { seq }, Target::Sequence(u))
-                if seq > u && (at_target.is_some() || confirmed(seq)) =>
-            {
+            // whether this screen is live or the stream's end. (A kept target is the
+            // first screen, so any later one is already known live.)
+            (view::Status::Live { seq }, Target::Sequence(u)) if seq > u && confirmed(seq) => {
                 return match at_target.take() {
                     Some(at) => (at, true),
                     None => (replica, false),
@@ -1273,6 +1273,23 @@ mod watching {
         // An earlier one has passed, and the screen is still reported as ended.
         let (s, ok) = run(Target::Sequence(5), 2000, ended);
         assert!(!ok && s == view::Status::Ended { seq: 7 }, "{s:?}");
+    }
+    #[test]
+    fn a_live_stream_that_started_past_the_target_is_not_reached_at_once() {
+        // Answered as soon as the acknowledgement says the screen is live, not at the
+        // deadline.
+        let started = Instant::now();
+        let (s, ok) = run(Target::Sequence(5), 3000, |w| {
+            hello(w);
+            send(w, ROWS, 9, &screen(b'a')).unwrap();
+            send(w, ACK, 0, b"observer").unwrap();
+            thread::sleep(Duration::from_secs(4))
+        });
+        assert!(!ok && s == view::Status::Live { seq: 9 }, "{s:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "waited for the deadline"
+        );
     }
     #[test]
     fn quiet_is_reached_only_after_a_whole_quiet_period() {

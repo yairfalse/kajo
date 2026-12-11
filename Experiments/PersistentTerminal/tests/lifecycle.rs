@@ -1084,7 +1084,13 @@ fn two_clients_show_the_same_expected_grid_at_the_same_host_sequence() -> R<()> 
     // output discarded: the fixture writes to the terminal itself.
     let dir = l.d.display().to_string();
     let exe = std::env::current_exe()?.display().to_string();
-    assert!(!format!("{dir}{exe}").contains(['\'', '\n']), "{dir} {exe}");
+    // Typed into an interactive shell: no quote or control character may break it.
+    assert!(
+        !format!("{dir}{exe}")
+            .chars()
+            .any(|c| c == '\'' || c.is_control()),
+        "{dir} {exe}"
+    );
     let fixture = format!(
         "{FIXTURE}='{dir}' '{exe}' --ignored --exact fixture_program_for_the_two_client_proof --nocapture > /dev/null 2>&1\n"
     );
