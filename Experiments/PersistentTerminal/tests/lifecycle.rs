@@ -130,7 +130,7 @@ impl Drop for Cleanup<'_> {
     }
 }
 #[test]
-fn stop_retries_the_marker_without_resignalling_the_child() -> R<()> {
+fn stop_can_be_repeated_until_its_marker_is_recorded() -> R<()> {
     let d = PathBuf::from("/tmp").join(format!("ksm{}", std::process::id()));
     fs::DirBuilder::new().mode(0o700).create(&d)?;
     let l = Lab {
@@ -144,7 +144,12 @@ fn stop_retries_the_marker_without_resignalling_the_child() -> R<()> {
             .join(id.split(':').nth(1).unwrap())
             .join("ended");
     fs::create_dir(&marker)?;
-    assert!(l.cli(&["stop", &id]).is_err());
+    // The child is stopped but the record of it cannot be written: not a confirmed stop.
+    let unrecorded = l.cli(&["stop", &id]).unwrap_err().to_string();
+    assert!(
+        !unrecorded.contains("stale") && !unrecorded.contains("capability"),
+        "{unrecorded}"
+    );
     assert!(!l.cli(&["inspect", &id])?.contains("\"state\":\"stopped\""));
     fs::remove_dir(&marker)?;
     // Simulate a short marker left by an interrupted non-atomic write.
@@ -227,7 +232,8 @@ fn real_owner_reattaches_to_state_rejects_observer_and_stale_control() -> R<()> 
     let _cleanup = Cleanup(&l, &id);
     let before = l.cli(&["inspect", &id])?;
     assert!(before.contains("running=true"));
-    assert!(l.cli(&["remove", &id]).is_err());
+    let live = l.cli(&["remove", &id]).unwrap_err().to_string();
+    assert!(live.contains("still active"), "{live}");
     let mut p = l.attach(&id, "control")?;
     let mut observer = l.attach(&id, "observe")?;
     observer.send(5, b"touch unexpected\n")?;
@@ -293,7 +299,11 @@ fn real_owner_reattaches_to_state_rejects_observer_and_stale_control() -> R<()> 
     p.send(5, b"echo advance; echo yes > advanced\n")?;
     l.file("advanced")?;
     thread::sleep(Duration::from_millis(50));
-    assert!(l.cli(&["history", &id, "0", "2", &cut]).is_err());
+    let moved = l
+        .cli(&["history", &id, "0", "2", &cut])
+        .unwrap_err()
+        .to_string();
+    assert!(moved.contains("history changed"), "{moved}");
     drop(p);
     let stop = l.cli(&["stop", &id])?;
     assert!(stop.contains("reaped"));
@@ -318,13 +328,19 @@ fn owner_crash_is_unknown_not_exit_and_stale_handle_cannot_remove_live_resource(
     };
     let id = l.cli(&["create", "crash", l.d.to_str().unwrap()])?;
     let mut p = l.attach(&id, "control")?;
-    p.send(5, b"printf '%s' \"$PPID\" > owner\n")?;
+    p.send(
+        5,
+        b"printf '%s' \"$$\" > shell; printf '%s' \"$PPID\" > owner\n",
+    )?;
     let owner = l.file("owner")?.trim().parse::<i32>()?;
+    let one_shell = l.file("shell")?;
     assert!(owner > 1);
     let mut stale = id.clone();
     stale.replace_range(66..98, "00000000000000000000000000000000");
-    assert!(l.cli(&["stop", &stale]).is_err());
-    assert!(l.cli(&["remove", &id, "--lost"]).is_err());
+    let refused = l.cli(&["stop", &stale]).unwrap_err().to_string();
+    assert!(refused.contains("stale execution incarnation"), "{refused}");
+    let live = l.cli(&["remove", &id, "--lost"]).unwrap_err().to_string();
+    assert!(live.contains("still active"), "{live}");
     assert_eq!(unsafe { libc::kill(owner, libc::SIGKILL) }, 0);
     drop(p);
     for _ in 0..100 {
@@ -335,7 +351,16 @@ fn owner_crash_is_unknown_not_exit_and_stale_handle_cannot_remove_live_resource(
     }
     assert!(l.cli(&["inspect", &id])?.contains("\"state\":\"unknown\""));
     assert!(l.cli(&["stop", &id]).is_err());
-    assert!(l.cli(&["remove", &id]).is_err());
+    let unconfirmed = l.cli(&["remove", &id]).unwrap_err().to_string();
+    assert!(
+        unconfirmed.contains("requires confirmed stop"),
+        "{unconfirmed}"
+    );
+    // Losing the owner closes the terminal, and the kernel hangs up its shell. The
+    // catalogue still says "unknown": nothing observed that exit, so nothing claims it.
+    let orphan = one_shell.trim().parse::<i32>()?;
+    wait_for("the hung-up shell to end", || gone(orphan))?;
+    assert!(l.cli(&["inspect", &id])?.contains("\"state\":\"unknown\""));
     let resource = l.d.join("store").join(id.split(':').nth(1).unwrap());
     fs::write(
         resource.join("pending-00000000000000000000000000000000"),
@@ -350,10 +375,10 @@ fn owner_crash_is_unknown_not_exit_and_stale_handle_cannot_remove_live_resource(
     Ok(())
 }
 #[test]
+#[ignore = "needs a signed-out agent binary: set KPT_SIGNED_OUT_CODEX and run with --ignored"]
 fn signed_out_agent_onboarding_when_requested() -> R<()> {
-    let Some(bin) = std::env::var_os("KPT_SIGNED_OUT_CODEX") else {
-        return Ok(());
-    };
+    let bin = std::env::var_os("KPT_SIGNED_OUT_CODEX")
+        .ok_or("KPT_SIGNED_OUT_CODEX is not set; this test proves nothing without it")?;
     let bin = bin.to_str().ok_or("agent path")?;
     assert!(
         bin.starts_with('/')
@@ -558,4 +583,322 @@ fn existing_project_and_selected_return_result_when_integrated() -> R<()> {
     let _ = cmd(&["terminal", "stop", &id]);
     let _ = cmd(&["terminal", "remove", &id]);
     check
+}
+
+// ---- Review of pull request 46: each test below failed before its fix. ----
+
+fn lab(tag: &str) -> R<Lab> {
+    let d = PathBuf::from("/tmp")
+        .canonicalize()?
+        .join(format!("k{tag}{}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&d)?;
+    Ok(Lab {
+        d,
+        bin: env!("CARGO_BIN_EXE_kajo-host").into(),
+    })
+}
+impl Drop for Lab {
+    fn drop(&mut self) {
+        // Only this test's own directory, and only once nothing in it is running.
+        let _ = fs::remove_dir_all(&self.d);
+    }
+}
+fn resource(l: &Lab, id: &str) -> PathBuf {
+    l.d.join("store").join(id.split(':').nth(1).unwrap())
+}
+fn wait_for(what: &str, mut done: impl FnMut() -> bool) -> R<()> {
+    let t = Instant::now();
+    while !done() {
+        if t.elapsed() > Duration::from_secs(8) {
+            return Err(format!("timed out waiting for {what}").into());
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    Ok(())
+}
+fn gone(pid: i32) -> bool {
+    if unsafe { libc::kill(pid, 0) } < 0 {
+        return true;
+    }
+    Command::new("ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()
+        .is_ok_and(|o| {
+            let s = String::from_utf8_lossy(&o.stdout);
+            s.trim().is_empty() || s.trim().starts_with('Z')
+        })
+}
+/// One request straight to the owner's socket: what a same-user process can send.
+fn raw(l: &Lab, id: &str, op: u8, inc: &str, key: &[u8; 32], data: &[u8]) -> R<(u8, String)> {
+    use std::os::unix::net::UnixStream;
+    let mut s = UnixStream::connect(resource(l, id).join("socket"))?;
+    s.set_read_timeout(Some(Duration::from_secs(5)))?;
+    let mut h = b"KPT1".to_vec();
+    h.push(op);
+    for i in 0..16 {
+        h.push(u8::from_str_radix(&inc[i * 2..i * 2 + 2], 16)?);
+    }
+    h.extend(key);
+    h.extend((data.len() as u16).to_le_bytes());
+    h.extend(data);
+    s.write_all(&h)?;
+    let mut head = [0; 17];
+    s.read_exact(&mut head)?;
+    let mut b = vec![0; u32::from_le_bytes(head[13..].try_into()?) as usize];
+    s.read_exact(&mut b)?;
+    Ok((head[4], String::from_utf8_lossy(&b).into_owned()))
+}
+fn owner_key(l: &Lab, id: &str) -> R<[u8; 32]> {
+    let s = fs::read_to_string(resource(l, id).join("writer"))?;
+    let mut k = [0; 32];
+    for (i, b) in k.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16)?;
+    }
+    Ok(k)
+}
+fn refused(reply: (u8, String), why: &str) {
+    assert_eq!(reply.0, 0, "expected a refusal, got {reply:?}");
+    assert!(
+        reply.1.contains(why),
+        "refused for another reason: {}",
+        reply.1
+    );
+}
+
+#[test]
+fn the_owner_itself_refuses_a_wrong_key_a_wrong_or_expired_lease_and_a_stale_incarnation() -> R<()>
+{
+    let l = lab("au")?;
+    let id = l.cli(&["create", "authority", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    let inc = id.split(':').nth(2).unwrap();
+    let key = owner_key(&l, &id)?;
+    let none = [0; 32];
+    let (acquire, release, input, size, stop, interrupt, renew) = (16, 17, 5, 6, 7, 9, 18);
+    // No capability: cannot take control, stop, type, resize or interrupt.
+    refused(
+        raw(&l, &id, acquire, inc, &none, &1000u32.to_le_bytes())?,
+        "owner capability",
+    );
+    refused(raw(&l, &id, stop, inc, &none, &[])?, "owner capability");
+    refused(
+        raw(&l, &id, input, inc, &none, b"touch denied\n")?,
+        "lease required",
+    );
+    refused(
+        raw(&l, &id, size, inc, &none, &[90, 0, 30, 0])?,
+        "lease required",
+    );
+    refused(raw(&l, &id, interrupt, inc, &none, &[])?, "lease required");
+    // The owner capability is not a lease.
+    refused(
+        raw(&l, &id, input, inc, &key, b"touch denied\n")?,
+        "lease required",
+    );
+    let (kind, _) = raw(&l, &id, acquire, inc, &key, &300u32.to_le_bytes())?;
+    assert_eq!(kind, 10);
+    // The reply carried the token as bytes; fetch it again in binary form.
+    refused(
+        raw(&l, &id, acquire, inc, &key, &300u32.to_le_bytes())?,
+        "controller busy",
+    );
+    let mut wrong = key;
+    wrong[0] ^= 1;
+    refused(
+        raw(&l, &id, input, inc, &wrong, b"touch denied\n")?,
+        "lease required",
+    );
+    refused(raw(&l, &id, renew, inc, &wrong, &[])?, "lease required");
+    refused(raw(&l, &id, release, inc, &wrong, &[])?, "lease required");
+    // Expiry alone, with no release, frees control for the next holder.
+    thread::sleep(Duration::from_millis(400));
+    let token = raw_token(&l, &id, inc, &key, 150)?;
+    let (kind, _) = raw(&l, &id, input, inc, &token, b"echo held > held\n")?;
+    assert_eq!(kind, 10);
+    l.file("held")?;
+    thread::sleep(Duration::from_millis(250));
+    refused(
+        raw(&l, &id, input, inc, &token, b"touch denied\n")?,
+        "lease required",
+    );
+    refused(raw(&l, &id, renew, inc, &token, &[])?, "lease required");
+    // A different incarnation is refused whatever it presents.
+    let stale = "00000000000000000000000000000000";
+    refused(
+        raw(&l, &id, stop, stale, &key, &[])?,
+        "stale execution incarnation",
+    );
+    refused(
+        raw(&l, &id, 2, stale, &none, &[])?,
+        "stale execution incarnation",
+    );
+    assert!(!l.d.join("denied").exists());
+    assert!(l.cli(&["inspect", &id])?.contains("running=true"));
+    Ok(())
+}
+fn raw_token(l: &Lab, id: &str, inc: &str, key: &[u8; 32], ms: u32) -> R<[u8; 32]> {
+    use std::os::unix::net::UnixStream;
+    let mut s = UnixStream::connect(resource(l, id).join("socket"))?;
+    s.set_read_timeout(Some(Duration::from_secs(5)))?;
+    let mut h = b"KPT1".to_vec();
+    h.push(16);
+    for i in 0..16 {
+        h.push(u8::from_str_radix(&inc[i * 2..i * 2 + 2], 16)?);
+    }
+    h.extend(key);
+    h.extend(4u16.to_le_bytes());
+    h.extend(ms.to_le_bytes());
+    s.write_all(&h)?;
+    let mut head = [0; 17];
+    s.read_exact(&mut head)?;
+    assert_eq!(head[4], 10, "lease refused");
+    let mut t = [0; 32];
+    s.read_exact(&mut t)?;
+    Ok(t)
+}
+
+#[test]
+fn control_calls_are_answered_while_output_floods() -> R<()> {
+    let l = lab("fl")?;
+    let id = l.cli(&["create", "flood", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    let inc = id.split(':').nth(2).unwrap();
+    let key = owner_key(&l, &id)?;
+    let token = raw_token(&l, &id, inc, &key, 5000)?;
+    raw(
+        &l,
+        &id,
+        5,
+        inc,
+        &token,
+        b"echo $$ > shell; yes flood-flood-flood-flood-flood-flood\n",
+    )?;
+    l.file("shell")?;
+    thread::sleep(Duration::from_millis(300));
+    // Every call gets a reply: an answer, or an explicit refusal that says nothing ran.
+    // Four callers at once, as several windows and a CLI would be.
+    let busy = std::sync::atomic::AtomicUsize::new(0);
+    thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                for _ in 0..400 {
+                    let (kind, text) = raw(&l, &id, 2, inc, &[0; 32], &[])
+                        .expect("a call was dropped without any reply");
+                    if kind == 0 {
+                        assert!(text.contains("busy"), "{text}");
+                        busy.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    } else {
+                        assert!(text.contains("running=true"), "{text}");
+                    }
+                }
+            });
+        }
+    });
+    let busy = busy.into_inner();
+    assert!(
+        busy < 160,
+        "{busy} of 1600 inspections were refused as busy"
+    );
+    // The interrupt reaches the flooding program.
+    let (kind, _) = raw(&l, &id, 9, inc, &token, &[])?;
+    assert_eq!(kind, 10);
+    let (kind, _) = raw(&l, &id, 5, inc, &token, b"echo quiet > quiet\n")?;
+    assert_eq!(kind, 10);
+    l.file("quiet")?;
+    assert!(l.cli(&["stop", &id])?.contains("reaped"));
+    Ok(())
+}
+
+#[test]
+fn stop_ends_background_jobs_of_the_session_and_tells_viewers_it_ended() -> R<()> {
+    let l = lab("bg")?;
+    let id = l.cli(&["create", "background", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    let mut p = l.attach(&id, "control")?;
+    p.send(5, b"/bin/sleep 300 & echo $! > bg\n")?;
+    let bg = l.file("bg")?.trim().parse::<i32>()?;
+    assert!(!gone(bg));
+    let mut viewer = l.attach(&id, "observe")?;
+    assert!(l.cli(&["stop", &id])?.contains("reaped"));
+    // An explicit end, not a silent close the viewer must guess about.
+    viewer.until(15)?;
+    wait_for("the background job to end", || gone(bg))?;
+    l.cli(&["remove", &id])?;
+    Ok(())
+}
+
+#[test]
+fn a_shell_that_exited_while_a_job_holds_the_terminal_can_still_be_stopped_and_removed() -> R<()> {
+    let l = lab("ex")?;
+    let id = l.cli(&["create", "exited", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    let mut p = l.attach(&id, "control")?;
+    p.send(
+        5,
+        b"trap '' HUP; (trap '' HUP; exec /bin/sleep 300) & echo $! > holder; exit\n",
+    )?;
+    let holder = l.file("holder")?.trim().parse::<i32>()?;
+    wait_for("the shell to be seen as exited", || {
+        l.cli(&["inspect", &id])
+            .is_ok_and(|s| s.contains("running=false"))
+    })?;
+    assert!(
+        !gone(holder),
+        "the fixture's holder did not outlive its shell"
+    );
+    // Where the terminal stays open (Linux) the reply says the holder was left alone;
+    // where it already closed (macOS) this is an ordinary confirmed stop.
+    let stopped = l.cli(&["stop", &id])?;
+    assert!(
+        stopped.contains("not signalled") || stopped.contains("reaped"),
+        "{stopped}"
+    );
+    println!("stop after the shell exited with a holder alive: {stopped}");
+    assert!(l.cli(&["inspect", &id])?.contains("\"state\":\"stopped\""));
+    l.cli(&["remove", &id])?;
+    unsafe { libc::kill(holder, libc::SIGKILL) };
+    Ok(())
+}
+
+#[test]
+fn leftovers_of_an_interrupted_create_or_remove_do_not_stay_in_the_catalogue() -> R<()> {
+    let l = lab("lo")?;
+    let first = l.cli(&["create", "one", l.d.to_str().unwrap()])?;
+    let store = l.d.join("store");
+    // A create that died after making its directory and before publishing a record.
+    let orphan = store.join("0123456789abcdef0123456789abcdef");
+    fs::DirBuilder::new().mode(0o700).create(&orphan)?;
+    // A remove that died after hiding the entry.
+    let retired = store.join("removed-fedcba9876543210fedcba9876543210");
+    fs::DirBuilder::new().mode(0o700).create(&retired)?;
+    fs::write(retired.join("record"), b"{}")?;
+    // A partial list is reported as such and exits 4, never as a complete one.
+    let partial = l.cmd().arg("list").output()?;
+    assert_eq!(partial.status.code(), Some(4));
+    assert!(String::from_utf8(partial.stdout)?.contains("\"partial\":true"));
+    let second = l.cli(&["create", "two", l.d.to_str().unwrap()])?;
+    let listed = l.cli(&["list"])?;
+    assert!(listed.contains("\"partial\":false"), "{listed}");
+    assert!(!orphan.exists() && !retired.exists());
+    for id in [&first, &second] {
+        assert!(listed.contains(id.as_str()));
+        l.cli(&["stop", id])?;
+        l.cli(&["remove", id])?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_result_position_cannot_be_an_option_or_carry_control_characters() -> R<()> {
+    let l = lab("rp")?;
+    let id = l.cli(&["create", "position", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    for pos in ["--help", "-x:1", "a\u{1b}[2J:1"] {
+        let e = l
+            .cli(&["result", &id, pos, "message"])
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("invalid result position"), "{pos:?}: {e}");
+    }
+    Ok(())
 }

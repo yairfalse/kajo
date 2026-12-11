@@ -87,9 +87,11 @@ fn main() -> R<()> {
             let end = Instant::now() + Duration::from_secs(9);
             loop {
                 let s = cmd(&["inspect", &id])?;
+                // The PID alone is printed whether or not the shell is alive.
                 if s.contains("clients=0")
                     && s.contains("controller_active=false")
                     && s.contains(&format!("pid={pid} "))
+                    && s.contains("running=true")
                 {
                     break;
                 }

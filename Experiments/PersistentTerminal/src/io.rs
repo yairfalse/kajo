@@ -227,6 +227,39 @@ pub fn size(master: &File, c: u16, r: u16) -> io::Result<()> {
         Ok(())
     }
 }
+/// Process groups whose session is `sid`, read from the kernel now.
+fn session_groups(sid: i32) -> io::Result<Vec<i32>> {
+    #[cfg(target_os = "linux")]
+    let pids: Vec<i32> = fs::read_dir("/proc")?
+        .filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok())
+        .collect();
+    #[cfg(target_os = "macos")]
+    let pids: Vec<i32> = {
+        let n = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+        if n <= 0 {
+            return Err(bad("cannot list processes; Stop not confirmed"));
+        }
+        let mut buf = vec![0i32; n as usize + 256];
+        let n = unsafe {
+            libc::proc_listallpids(buf.as_mut_ptr().cast(), (buf.len() * 4) as libc::c_int)
+        };
+        if n <= 0 {
+            return Err(bad("cannot list processes; Stop not confirmed"));
+        }
+        buf.truncate(n as usize);
+        buf
+    };
+    let mut groups = Vec::new();
+    for pid in pids {
+        if pid > 1 && unsafe { libc::getsid(pid) } == sid {
+            let group = unsafe { libc::getpgid(pid) };
+            if group > 1 && !groups.contains(&group) {
+                groups.push(group);
+            }
+        }
+    }
+    Ok(groups)
+}
 pub fn stop_groups(master: &File, child: &Child) -> io::Result<()> {
     let signal = |pgid: i32, sig: i32| -> io::Result<()> {
         if pgid <= 1 {
@@ -285,6 +318,13 @@ pub fn stop_groups(master: &File, child: &Child) -> io::Result<()> {
         if fg > 1 && fg != pid {
             signal(fg, libc::SIGKILL)?;
         }
+        // Background jobs are in the shell's session too. The shell is stopped and
+        // unreaped, so its PID still names exactly this session.
+        for group in session_groups(pid)? {
+            if group != pid && group != fg {
+                signal(group, libc::SIGKILL)?;
+            }
+        }
         signal(pid, libc::SIGKILL)
     })();
     // Child has not been reaped: its numeric PID cannot have been reused.
@@ -294,4 +334,102 @@ pub fn stop_groups(master: &File, child: &Child) -> io::Result<()> {
         }
     }
     result
+}
+
+/// Compares secrets without stopping at the first different byte.
+pub fn same(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    a.iter().zip(b).fold(0, |d, (x, y)| d | (x ^ y)) == 0
+}
+/// Writes all of `b` to a non-blocking terminal, waiting up to `patience` in total for
+/// the program to read. The error says how much went in: the caller must not resend.
+pub fn write_within(mut f: &File, b: &[u8], patience: std::time::Duration) -> io::Result<()> {
+    let deadline = std::time::Instant::now() + patience;
+    let mut done = 0;
+    while done < b.len() {
+        match f.write(&b[done..]) {
+            Ok(0) => break,
+            Ok(n) => done += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                let mut p = libc::pollfd {
+                    fd: f.as_raw_fd(),
+                    events: libc::POLLOUT,
+                    revents: 0,
+                };
+                unsafe { libc::poll(&mut p, 1, left.as_millis() as i32) };
+            }
+            Err(e) => {
+                return Err(io::Error::new(
+                    e.kind(),
+                    format!(
+                        "{done} of {} bytes reached the terminal, then: {e}; do not retry",
+                        b.len()
+                    ),
+                ));
+            }
+        }
+    }
+    if done == b.len() {
+        Ok(())
+    } else {
+        Err(bad(&format!(
+            "the program is not reading: {done} of {} bytes reached the terminal; do not retry",
+            b.len()
+        )))
+    }
+}
+#[cfg(test)]
+mod writes {
+    use super::*;
+    use std::os::fd::{FromRawFd, OwnedFd};
+    fn pipe() -> (File, File) {
+        let mut fds = [0; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        unsafe {
+            libc::fcntl(fds[1], libc::F_SETFL, libc::O_NONBLOCK);
+            (
+                File::from(OwnedFd::from_raw_fd(fds[0])),
+                File::from(OwnedFd::from_raw_fd(fds[1])),
+            )
+        }
+    }
+    #[test]
+    fn a_write_larger_than_the_buffer_completes_once_the_reader_catches_up() {
+        let (mut r, w) = pipe();
+        let data = vec![7u8; 1 << 20];
+        let reader = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            let mut got = Vec::new();
+            r.read_to_end(&mut got).unwrap();
+            got.len()
+        });
+        write_within(&w, &data, std::time::Duration::from_secs(5)).unwrap();
+        drop(w);
+        assert_eq!(reader.join().unwrap(), data.len());
+    }
+    #[test]
+    fn a_write_nobody_reads_reports_how_much_went_in() {
+        let (_r, w) = pipe();
+        let e = write_within(
+            &w,
+            &vec![7u8; 1 << 20],
+            std::time::Duration::from_millis(30),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("of 1048576 bytes reached the terminal"), "{e}");
+        assert!(!e.starts_with("0 of"), "{e}");
+    }
+    #[test]
+    fn secrets_compare_equal_only_when_every_byte_matches() {
+        let a = [9u8; 32];
+        let mut b = a;
+        assert!(same(&a, &b));
+        b[31] ^= 1;
+        assert!(!same(&a, &b));
+    }
 }
