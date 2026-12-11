@@ -39,6 +39,8 @@ private struct CoreCall: Encodable {
     var context_source: ContextSource? = nil
     var reason: String? = nil
     var record_id: UInt64? = nil
+    var context_review: ReviewHandoff? = nil
+    var context_review_action: ReviewAction? = nil
     var exit_code: UInt8? = nil
     var preferences: TerminalPreferences? = nil
     var navigation_tabs: [NavigationTab]? = nil
@@ -458,7 +460,7 @@ enum WorkspaceNavigation {
     }
 }
 
-enum Selection: String, Codable { case commit, path, json, attention, saved }
+enum Selection: String, Codable { case commit, path, json, attention, review, saved }
 
 struct AgentContext: Codable, Equatable {
     let worktree: String
@@ -476,12 +478,20 @@ struct AgentContext: Codable, Equatable {
 struct AttentionSignal: Decodable {
     let token: String
     let reason: String
+    let review: ReviewHandoff?
 
     static func issue() throws -> String { try call(CoreCall(operation: "attention_token")) }
     static func read(_ request: Request) throws -> Self {
         try call(CoreCall(operation: "attention_signal", request: request))
     }
 }
+
+struct ReviewHandoff: Codable, Sendable {
+    let worktree: String
+    let diagnostic: String?
+}
+
+enum ReviewAction: String, Encodable { case diff, diagnostic }
 
 /// The tab and pane model in the core, which both desktops draw. Every
 /// reply carries the whole view to draw afterwards.
@@ -788,9 +798,10 @@ struct ContextSnapshot: Decodable, Sendable {
         let outstanding: Bool
         let hasEvidence: Bool
         let source: ContextSource?
+        let review: ReviewHandoff?
 
         private enum CodingKeys: String, CodingKey {
-            case id, timestamp, kind, text, outstanding, source, hasEvidence = "has_evidence"
+            case id, timestamp, kind, text, outstanding, source, review, hasEvidence = "has_evidence"
         }
     }
 
@@ -802,10 +813,12 @@ struct ContextSnapshot: Decodable, Sendable {
     let records: [Record]
     let groups: [Group]
     let historyTrimmed: Bool
+    let reviewDiagnostics: [UInt64]?
 
     private enum CodingKeys: String, CodingKey {
         case through, checkpoint, revision, changes, records, groups
         case revisionStatus = "revision_status", historyTrimmed = "history_trimmed"
+        case reviewDiagnostics = "review_diagnostics"
     }
 
     var markReviewed: ContextAction { .checkpoint(through: through, revision: revision, changes: changes) }
@@ -819,14 +832,19 @@ struct ContextSnapshot: Decodable, Sendable {
     static func recordPublication(workspace: String, view: ViewData, source: ContextSource? = nil) throws {
         let _: Bool = try call(CoreCall(operation: "context_publication", root: workspace, context_view: view, context_source: source))
     }
-    static func recordAttention(workspace: String, reason: String, source: ContextSource? = nil) throws {
-        let _: Bool = try call(CoreCall(operation: "context_attention", root: workspace, context_source: source, reason: reason))
+    static func recordAttention(workspace: String, reason: String, source: ContextSource? = nil,
+                                review: ReviewHandoff? = nil) throws {
+        let _: Bool = try call(CoreCall(operation: "context_attention", root: workspace, context_source: source,
+                                       reason: reason, context_review: review))
     }
     static func recordTerminalExit(workspace: String, code: UInt8?) throws {
         let _: Bool = try call(CoreCall(operation: "context_terminal_exit", root: workspace, exit_code: code))
     }
     static func evidence(workspace: String, id: UInt64) throws -> ViewData {
         try call(CoreCall(operation: "context_evidence", root: workspace, record_id: id))
+    }
+    static func reviewView(workspace: String, id: UInt64, action: ReviewAction) throws -> ViewData {
+        try call(CoreCall(operation: "context_review_view", root: workspace, record_id: id, context_review_action: action))
     }
 }
 

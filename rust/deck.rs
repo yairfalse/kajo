@@ -680,6 +680,27 @@ impl Deck {
         ))
     }
 
+    /// Resolve a live origin without replacing its pending attention. Review
+    /// requests use this first and set the mark only after Return saves them.
+    pub fn attention_route(
+        &self,
+        signal: &AttentionSignal,
+        receipt: &str,
+    ) -> Result<(String, Source)> {
+        let pane = self
+            .panes
+            .iter()
+            .find(|pane| signal.matches(&pane.attention_token) && !pane.finished)
+            .ok_or_else(|| Error::new("No open Kajo terminal matches this attention token."))?;
+        Ok((
+            pane.workspace.clone(),
+            Source {
+                terminal: pane.source_id.clone(),
+                receipt: Some(receipt.into()),
+            },
+        ))
+    }
+
     /// Return reviewed the request `source` names; clear its mark if still current.
     pub fn dismiss_attention(&mut self, workspace: &str, source: &Source) {
         let Some(receipt) = source.receipt.as_deref() else {

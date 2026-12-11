@@ -337,6 +337,7 @@ pub enum Selection {
     Path,
     Json,
     Attention,
+    Review,
     Saved,
 }
 
@@ -488,7 +489,9 @@ pub fn inspect(request: &Request) -> Result<ViewData> {
         }),
         Selection::Commit => inspect_commit(request),
         Selection::Path => inspect_path(request),
-        Selection::Attention => Err(Error::new("Attention is separate from inspection.")),
+        Selection::Attention | Selection::Review => {
+            Err(Error::new("Attention is separate from inspection."))
+        }
         Selection::Saved => {
             if request.directory.is_some() || request.pane.is_some() {
                 return Err(Error::new("A saved result needs only its reference."));

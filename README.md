@@ -211,6 +211,10 @@ from terminal output.
 A tool in a Kajo shell can call `kajo attention 'Review ready'` without
 stealing focus. **Next Attention** jumps to the tab when you ask.
 
+For a review, `kajo review 'Two tests passed'` puts the tool's summary,
+the live worktree diff, and the originating terminal in one Return entry.
+You can [attach a saved diagnostic](docs/return.md#leave-a-review-in-one-place).
+
 The bundled **Workflow** plugin adds a command for each of these tools it
 finds. **Toimija: Work**, pinned beside **Git Graph**, shows where the work
 is: every branch in progress against the remote's default branch, drawn as

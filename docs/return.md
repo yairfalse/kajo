@@ -118,3 +118,25 @@ reference is issued. Saved results share Return's 16 snapshots per
 worktree with ordinary publications. A reference stops working when its
 snapshot is trimmed or the worktree's history is cleared. Nothing is sent
 to another machine.
+
+## Leave a review in one place
+
+From a live Kajo terminal in the checkout to review, publish what the tool
+actually checked. If the run had a useful saved diagnostic, pass its
+reference as the second argument:
+
+```sh
+kajo review 'Two tests passed; the slug fix is ready' "$ref"
+```
+
+Omit the reference if there is no saved diagnostic. It must come from the
+same Git worktree. In **Return → Needs Attention**, the entry keeps the
+tool's summary, exact worktree and originating shell together, even if the
+shell used `cd`. Return still belongs to the shell's starting workspace.
+
+**Open Live Diff** reads the worktree's current staged and unstaged changes;
+it does not compare committed branches. **Open Saved Diagnostic** shows the
+retained excerpt, not today's file. If Return trims or clears that saved
+excerpt, the review says it is no longer available. **Go to Terminal** is available while
+the originating shell lives. None of these actions dismisses the request
+or independently verifies a claim made by the tool.

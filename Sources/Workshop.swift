@@ -122,14 +122,25 @@ final class Workshop: ObservableObject {
             DispatchQueue.main.sync {
                 showPublication(view, from: terminals.active)
             }
-        } else if request.kind == .attention {
+        } else if request.kind == .attention || request.kind == .review {
             let signal = try AttentionSignal.read(request)
             let receipt = UUID().uuidString.replacingOccurrences(of: "-", with: "")
-            let (workspace, source) = try DispatchQueue.main.sync {
-                try terminals.note(request, signal: signal, receipt: receipt)
-            }
-            recordContext {
-                try ContextSnapshot.recordAttention(workspace: workspace, reason: signal.reason, source: source)
+            if let review = signal.review {
+                let (workspace, source) = try DispatchQueue.main.sync {
+                    try terminals.attentionRoute(signal, receipt: receipt)
+                }
+                try ContextSnapshot.recordAttention(workspace: workspace, reason: signal.reason, source: source, review: review)
+                DispatchQueue.main.sync {
+                    // The review is already saved if its terminal closed in the meantime.
+                    _ = try? terminals.note(request, signal: signal, receipt: receipt)
+                }
+            } else {
+                let (workspace, source) = try DispatchQueue.main.sync {
+                    try terminals.note(request, signal: signal, receipt: receipt)
+                }
+                recordContext {
+                    try ContextSnapshot.recordAttention(workspace: workspace, reason: signal.reason, source: source)
+                }
             }
         } else {
             let view = try Inspector.inspect(request)

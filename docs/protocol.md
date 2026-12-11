@@ -45,4 +45,11 @@ On macOS it waits behind an open view, as an ordinary publication does.
 An invalid or unavailable reference fails without changing the open view.
 The reference identifies local data; it is not a credential.
 
+`kajo review SUMMARY [SAVED_DIAGNOSTIC]` uses a separate `review` kind with
+the attention token and reason plus a `review` object in `value`: the canonical `worktree` root
+and, if supplied, `diagnostic`, a saved result reference from that worktree
+in the same profile. A review payload is at most 8 KiB. Kajo validates the
+target and reference before marking the terminal. The review stays in the
+originating shell's Return; the worktree is a separate, explicit target.
+
 On macOS and Linux, a separate `attention` request may mark one open tab. Its `value` is a JSON string containing `token` and `reason`, with no `directory`. Each Kajo-launched shell or agent receives a random, ephemeral `KAJO_ATTENTION_TOKEN`; a tool or hook can pass it via `kajo attention REASON`. Peer UID alone does not authorize marking a tab. The token routes the request; it does not isolate processes that run as the same user or prove the identity of a tool. A reason is nonempty and single-line (up to 256 UTF-8 bytes). The token stops working when the originating pane closes. A request cannot move focus, run a command, or update the inspector. The user decides when to jump to the next live request or dismiss a retained request in Return.

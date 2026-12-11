@@ -99,11 +99,25 @@ fn desktop_accepts_publications_then_restores_workspace() {
     workspace.add_worktree(&id, &repo).unwrap();
     let workspace_file = fixture.0.join("workspace.json");
     workspace.save(&workspace_file).unwrap();
+    let saved = publish(
+        &fixture.0,
+        &[
+            "result",
+            "save",
+            "local.txt:1",
+            "Test diagnostic",
+            repo.to_str().unwrap(),
+        ],
+        b"",
+    );
+    assert!(saved.status.success(), "{saved:?}");
+    let reference = String::from_utf8(saved.stdout).unwrap();
+    fs::write(repo.join("local.txt"), "Updated after saving\n").unwrap();
     fs::write(
         fixture.0.join(".zshrc"),
         r#"if [[ -t 0 && -t 1 ]]; then
     print -r -- '{"source":"real-pty"}' | "$KAJO_TEST_CLI" view json &&
-        "$KAJO_TEST_CLI" attention 'Review from zsh' &&
+        (cd -- "$KAJO_TEST_REVIEW_TARGET" && "$KAJO_TEST_CLI" review 'Two checks passed' "$KAJO_TEST_REVIEW_REF") &&
         print -r -- "$PWD" > "$KAJO_DATA_DIR/return-ready"
 fi
 "#,
@@ -120,6 +134,8 @@ fi
             .env("SHELL", "/usr/bin/zsh")
             .env("ZDOTDIR", &fixture.0)
             .env("KAJO_TEST_CLI", env!("CARGO_BIN_EXE_kajo"))
+            .env("KAJO_TEST_REVIEW_TARGET", &repo)
+            .env("KAJO_TEST_REVIEW_REF", reference.trim())
             .spawn()
             .unwrap());
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -176,22 +192,6 @@ fi
             "path",
         );
         // Save once; reopen the same reference even after the app restarts.
-        if run == 1 {
-            let saved = publish(
-                &fixture.0,
-                &[
-                    "result",
-                    "save",
-                    "local.txt:1",
-                    "Test diagnostic",
-                    repo.to_str().unwrap(),
-                ],
-                b"",
-            );
-            assert!(saved.status.success(), "{saved:?}");
-            fs::write(fixture.0.join("result-ref"), saved.stdout).unwrap();
-        }
-        let reference = fs::read_to_string(fixture.0.join("result-ref")).unwrap();
         require_success(
             publish(&fixture.0, &["result", "open", reference.trim()], b""),
             "saved result",
@@ -231,6 +231,31 @@ fi
             run,
             "Requests from the previous launch must remain outstanding"
         );
+        let review = returned
+            .records
+            .iter()
+            .find(|record| record.review.is_some())
+            .unwrap();
+        assert_eq!(review.text, "Two checks passed");
+        assert!(review.source.is_some());
+        let handoff = review.review.as_ref().unwrap();
+        assert_eq!(Path::new(&handoff.worktree), repo.canonicalize().unwrap());
+        let saved = context::review_view(
+            &fixture.0,
+            &directory,
+            review.id,
+            context::ReviewAction::Diagnostic,
+        )
+        .unwrap();
+        assert!(saved.text.contains("Evidence") && !saved.text.contains("Updated after saving"));
+        let diff = context::review_view(
+            &fixture.0,
+            &directory,
+            review.id,
+            context::ReviewAction::Diff,
+        )
+        .unwrap();
+        assert!(diff.text.contains("+Updated after saving") && diff.text.contains("-Evidence"));
         let item = returned
             .records
             .iter()

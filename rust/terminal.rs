@@ -1077,6 +1077,10 @@ impl Deck {
         Ok(route)
     }
 
+    pub fn attention_route(&self, signal: &AttentionSignal, receipt: &str) -> Result<SourceRoute> {
+        self.model.borrow().attention_route(signal, receipt)
+    }
+
     pub fn dismiss_attention(&self, workspace: &str, source: &Source) {
         self.model.borrow_mut().dismiss_attention(workspace, source);
         self.render();

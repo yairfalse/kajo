@@ -170,12 +170,25 @@ struct ReturnPane: View {
     private func row(_ item: ContextSnapshot.Record) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack {
-                Text(item.kind == .attention && !item.outstanding ? "Dismissed attention request" : label(item.kind))
+                Text(recordLabel(item))
                 Spacer()
                 Text(Date(timeIntervalSince1970: TimeInterval(item.timestamp)),
                      format: .dateTime.month().day().hour().minute())
             }.font(.caption).foregroundStyle(.secondary)
             Text(item.text).textSelection(.enabled)
+            if let review = item.review {
+                Text(review.worktree).font(.caption.monospaced()).foregroundStyle(.secondary)
+                    .lineLimit(2).truncationMode(.middle).help(review.worktree).textSelection(.enabled)
+                HStack {
+                    Button("Open Live Diff") { openReview(item.id, .diff) }
+                    if state.snapshot?.reviewDiagnostics?.contains(item.id) == true {
+                        Button("Open Saved Diagnostic") { openReview(item.id, .diagnostic) }
+                    }
+                }.controlSize(.small).disabled(state.working)
+                if review.diagnostic != nil && state.snapshot?.reviewDiagnostics?.contains(item.id) != true {
+                    Text("Saved diagnostic no longer available.").font(.caption).foregroundStyle(.secondary)
+                }
+            }
             HStack {
                 switch item.kind {
                 case .attention:
@@ -207,6 +220,13 @@ struct ReturnPane: View {
         }.frame(maxWidth: .infinity, alignment: .leading)
     }
 
+    private func recordLabel(_ item: ContextSnapshot.Record) -> String {
+        if item.review != nil {
+            return item.outstanding ? "Review requested · tool report" : "Dismissed review · tool report"
+        }
+        return item.kind == .attention && !item.outstanding ? "Dismissed attention request" : label(item.kind)
+    }
+
     private func label(_ kind: ContextKind) -> String {
         switch kind {
         case .publication: "Tool publication"
@@ -236,6 +256,10 @@ struct ReturnPane: View {
 
     private func openEvidence(_ id: UInt64) {
         perform { try ContextSnapshot.evidence(workspace: target.workspace, id: id) } receive: { showEvidence($0) }
+    }
+
+    private func openReview(_ id: UInt64, _ action: ReviewAction) {
+        perform { try ContextSnapshot.reviewView(workspace: target.workspace, id: id, action: action) } receive: { showEvidence($0) }
     }
 
     private func perform<Value>(_ operation: @escaping () throws -> Value, receive: @escaping (Value) -> Void) {
