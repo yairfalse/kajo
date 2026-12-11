@@ -37,8 +37,8 @@ another. Pair accent and neutral marks with words or shapes; never make hue
 the only indicator. These editorial tokens do not replace terminal ANSI
 colours or the platform's focus and accessibility behaviours.
 
-Use Space Grotesk for display, IBM Plex Mono for technical labels, and IBM
-Plex Sans for prose where those fonts are controlled. Prefer portable system
+Use Geist for display and prose and Geist Mono for technical labels, as
+the False Systems site does, where those fonts are controlled. Prefer portable system
 fallbacks for hosted media and native app controls. Do not ship a font just
 to make a panel look like the README. Use a real heading hierarchy and allow
 room for longer labels.
@@ -119,11 +119,17 @@ window with them. **Neutral Dark** keeps the same roles without the warmth.
   hicolor sizes under the application ID. There is no Windows target.
 - `assets/branding/github/`: README masthead and the independent 2:1
   social composition. Both carry their own background and use a supplied
-  derivative; linked SVG images are self-contained. Do not add a stock
-  illustration or a second master. To regenerate the social PNG, render
-  `social-source.svg` at its native 1280 × 640 size with the relative icon
-  path resolved. For a renderer that blocks file references, embed the
-  unmodified 512 px PNG as a data URI in a temporary copy before export.
+  derivative. Do not add a stock illustration or a second master. The
+  social card follows the False Systems site's cards: paper `#f1ebdc`, ink
+  `#171715`, oxide `#c75b36`, Geist and Geist Mono, the unchanged False
+  Systems logo, and the supplied 512 px icon on an ink panel. To
+  regenerate `social-preview.png`, render `social-source.html` at
+  1280 × 640 with headless Chrome; it loads the fonts from Google Fonts
+  and the icon by relative path: `"/Applications/Google
+  Chrome.app/Contents/MacOS/Google Chrome" --headless --hide-scrollbars
+  --window-size=1280,640 --force-device-scale-factor=1
+  --virtual-time-budget=4000 --screenshot=social-preview.png
+  social-source.html`.
 - `assets/branding/diagrams/`: diagrams of running behaviour; update them
   if the depicted contracts change.
 - `assets/branding/screenshots/`: real app captures. Keep the workflow,
@@ -131,8 +137,7 @@ window with them. **Neutral Dark** keeps the same roles without the warmth.
 
 The [1280 × 640 social preview](assets/branding/github/social-preview.png)
 is the share image. [GitHub's social preview rules](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/customizing-your-repositorys-social-media-preview)
-allow uploads only for public repositories or private repositories that
-previously had a social image. Previews can only be shared from a public
-repository. Kajo is private and has no previous image, so keep the asset
-in Git and leave visibility and the False Systems avatar unchanged. The
+allow uploads for public repositories. Kajo is public, so upload it under
+Settings → General → Social preview; GitHub has no API for this. Leave
+visibility and the False Systems avatar unchanged. The
 README masthead does not depend on this setting.
