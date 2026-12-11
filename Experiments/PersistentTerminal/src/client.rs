@@ -158,9 +158,14 @@ fn pty_ended(status: Result<Vec<u8>>) -> Result<bool> {
             clean(e.to_string().as_bytes())
         ))
     })?;
-    Ok(String::from_utf8_lossy(&status)
+    match String::from_utf8_lossy(&status)
         .split(' ')
-        .any(|w| w == "eof=true"))
+        .find_map(|w| w.strip_prefix("eof="))
+    {
+        Some("true") => Ok(true),
+        Some("false") => Ok(false),
+        _ => Err(bad("terminal state unknown: no end-of-stream field")),
+    }
 }
 /// Passes the owner's view frames on until its end (true) or until the view breaks.
 fn relay_view(view: &mut UnixStream, out: &Sink) -> bool {
@@ -1216,6 +1221,9 @@ mod relay_status {
         // Not knowing is not "still running": an end it hid could reach a client
         // after the attachment was acknowledged, and be shown as live.
         assert!(pty_ended(Err(bad("owner busy; nothing was done; retry"))).is_err());
+        // Nor is a reply that does not say: a status without `eof=` is not "running".
+        assert!(pty_ended(Ok(b"incarnation=00 pid=7 seq=4".to_vec())).is_err());
+        assert!(pty_ended(Ok(b"eof=maybe".to_vec())).is_err());
     }
 }
 #[cfg(test)]
