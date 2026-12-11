@@ -1324,6 +1324,21 @@ fn comment_lines(bytes: usize) -> Vec<u8> {
     let line = [&b"#".repeat(63)[..], b"\n"].concat();
     line.repeat(bytes / 64)
 }
+/// Submits comment lines until one is not written in full: the terminal's input
+/// queue is then full. Returns that receipt and the bytes written in all. Terminal
+/// input queues differ (about 1 KiB on macOS, tens of KiB on Linux), so this does
+/// not assume a size.
+fn fill_until_short(mut submit: impl FnMut(u64, &[u8]) -> R<Receipt>) -> R<(Receipt, u64)> {
+    let mut written = 0u64;
+    for id in 1000..1032 {
+        let r = submit(id, &comment_lines(8128))?;
+        written += r.written as u64;
+        if r.outcome != WRITTEN {
+            return Ok((r, written));
+        }
+    }
+    Err("32 submissions all written: the program is reading".into())
+}
 /// A program that never reads its terminal, in the foreground: started from a
 /// script so the shell's own echo is done before the test goes on.
 fn hold_the_terminal(l: &Lab, p: &mut Peer, name: &str) -> R<()> {
@@ -1400,17 +1415,16 @@ fn a_program_that_stops_reading_gets_a_partly_written_receipt() -> R<()> {
     assert_eq!(kind, 10, "{why}");
     l.file("holding")?;
     thread::sleep(Duration::from_millis(300));
-    let text = comment_lines(8128);
-    let r = raw_receipt(&l, &id, &inc, &token, &submission(21, &text))?;
-    assert_eq!(r.total as usize, text.len());
+    let (r, written) =
+        fill_until_short(|n, text| raw_receipt(&l, &id, &inc, &token, &submission(n, text)))?;
     assert!(
         r.outcome == PARTLY && r.written > 0 && r.written < r.total,
         "{r:?}"
     );
     assert!(r.why.contains("not reading"), "{r:?}");
-    assert_eq!(submitted(&l, &id)?, r.written as u64);
+    assert_eq!(submitted(&l, &id)?, written);
     println!(
-        "partly written: {} of {} bytes reached the terminal",
+        "partly written: {} of {} bytes reached the terminal, {written} bytes in all",
         r.written, r.total
     );
     Ok(())
@@ -1464,8 +1478,11 @@ fn a_second_submission_while_one_is_outstanding_is_busy_not_queued() -> R<()> {
     hold_the_terminal(&l, &mut p, "holding")?;
     p.send(FEATURES, &[])?;
     assert_eq!(p.until(FEATURES)?, b"receipt-v1");
-    // The first one waits up to 250 ms on a terminal nobody reads; the second
-    // arrives meanwhile.
+    let (_, before) = fill_until_short(|n, text| {
+        p.send(SUBMIT, &submission(n, text))?;
+        next_receipt(&mut p)
+    })?;
+    // The queue is full, so the first waits its 250 ms; the second arrives meanwhile.
     p.send(SUBMIT, &submission(41, &comment_lines(8128)))?;
     p.send(SUBMIT, &submission(42, b"#second\n"))?;
     let a = next_receipt(&mut p)?;
@@ -1482,7 +1499,7 @@ fn a_second_submission_while_one_is_outstanding_is_busy_not_queued() -> R<()> {
     );
     assert_eq!(
         submitted(&l, &id)?,
-        first.written as u64,
+        before + first.written as u64,
         "the second was not queued"
     );
     Ok(())
@@ -1521,21 +1538,22 @@ fn an_answer_lost_after_the_write_leaves_one_copy_and_a_resend_is_not_written() 
 
 #[test]
 fn a_receipt_still_comes_promptly_while_output_floods() -> R<()> {
+    // Straight to the owner: an attached view a test does not read would fall
+    // behind and be dropped, as the owner drops any slow viewer.
     let l = lab("rf")?;
     let id = l.cli(&["create", "flood", l.d.to_str().unwrap()])?;
     let _cleanup = Cleanup(&l, &id);
-    let mut p = l.attach(&id, "control")?;
-    p.send(5, b"echo on > flooding; exec yes\n")?;
+    let inc = id.split(':').nth(2).unwrap().to_owned();
+    let token = raw_token(&l, &id, &inc, &owner_key(&l, &id)?, 5000)?;
+    let (kind, why) = raw(&l, &id, 5, &inc, &token, b"echo on > flooding; exec yes\n")?;
+    assert_eq!(kind, 10, "{why}");
     l.file("flooding")?;
     // A real flood: over a megabyte of output before anything is submitted.
     wait_for("output to flood", || {
         observed(&l, &id, "bytes").is_ok_and(|b| b.parse::<u64>().unwrap_or(0) > 1 << 20)
     })?;
-    p.send(FEATURES, &[])?;
-    p.until(FEATURES)?;
     let t = Instant::now();
-    p.send(SUBMIT, &submission(61, b"#flood\n"))?;
-    let r = next_receipt(&mut p)?;
+    let r = raw_receipt(&l, &id, &inc, &token, &submission(61, b"#flood\n"))?;
     let took = t.elapsed();
     assert_eq!((r.id, r.outcome, r.written), (61, WRITTEN, 7), "{r:?}");
     assert!(took < Duration::from_secs(2), "{took:?}");
