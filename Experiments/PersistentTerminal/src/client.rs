@@ -167,8 +167,11 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str) -> Result<()> {
                                                 },
                                             );
                                             let (seq, receipt) = receipt_from(id, total, answer);
-                                            let _ = emit(&out, RECEIPT, seq, &receipt);
+                                            // Clear the outstanding mark before the client
+                                            // can see the receipt: the queue is in order,
+                                            // so its next submission comes after it.
                                             let _ = done.send(Msg::Submitted);
+                                            let _ = emit(&out, RECEIPT, seq, &receipt);
                                         });
                                     }
                                 }

@@ -1560,3 +1560,26 @@ fn a_receipt_still_comes_promptly_while_output_floods() -> R<()> {
     println!("receipt under output flood after {} ms", took.as_millis());
     Ok(())
 }
+
+#[test]
+fn submissions_sent_one_after_another_are_never_busy() -> R<()> {
+    // A client that waits for each receipt before the next submission follows the
+    // rule, and must never be told another one is outstanding.
+    let l = lab("rq")?;
+    let id = l.cli(&["create", "sequence", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    let mut p = l.attach(&id, "control")?;
+    p.send(FEATURES, &[])?;
+    assert_eq!(p.until(FEATURES)?, b"receipt-v1");
+    for n in 0..60u64 {
+        let text = format!("#{n}\n");
+        p.send(SUBMIT, &submission(100 + n, text.as_bytes()))?;
+        let r = next_receipt(&mut p)?;
+        assert_eq!(
+            (r.id, r.outcome),
+            (100 + n, WRITTEN),
+            "submission {n}: {r:?}"
+        );
+    }
+    Ok(())
+}
