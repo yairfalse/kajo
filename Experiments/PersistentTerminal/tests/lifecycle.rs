@@ -1031,25 +1031,62 @@ fn the_same_execution_survives_zero_clients_and_a_replacement_is_not_it() -> R<(
     Ok(())
 }
 
+const FIXTURE: &str = "KAJO_TEST_FIXTURE";
+/// The program the two-client proof runs inside its terminal: this test binary, started
+/// by the terminal's shell with `FIXTURE` naming a directory. Wide and combining text,
+/// a visit to the alternate screen, then a stable screen, one step at a time so each
+/// reaches the clients as its own update, with a pause on the alternate screen until
+/// the test, having looked at it, types a line. Does nothing in an ordinary test run.
+#[test]
+fn fixture_program_for_the_two_client_proof() {
+    let Some(dir) = std::env::var_os(FIXTURE).map(PathBuf::from) else {
+        return;
+    };
+    let mut tty = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")
+        .unwrap();
+    fn step(tty: &mut fs::File, bytes: &[u8], pause: bool) {
+        tty.write_all(bytes).unwrap();
+        tty.flush().unwrap();
+        if pause {
+            thread::sleep(Duration::from_millis(300));
+        }
+    }
+    step(&mut tty, b"\x1b[2J\x1b[H", true);
+    step(
+        &mut tty,
+        "wide:\u{754c}|combining:e\u{301}|end\r\n".as_bytes(),
+        true,
+    );
+    step(
+        &mut tty,
+        b"\x1b[?1049h\x1b[2J\x1b[Halternate screen text",
+        false,
+    );
+    fs::write(dir.join("on-alt"), "on").unwrap();
+    let mut b = [0u8; 1];
+    while tty.read(&mut b).unwrap() == 1 && b[0] != b'\n' {}
+    step(&mut tty, b"\x1b[?1049l", true);
+    step(&mut tty, b"after-alt\r\n", false);
+    fs::write(dir.join("fixture-done"), "done").unwrap();
+    thread::sleep(Duration::from_secs(60));
+}
+
 #[test]
 fn two_clients_show_the_same_expected_grid_at_the_same_host_sequence() -> R<()> {
     let l = lab("sv")?;
     let id = l.cli(&["create", "view", l.d.to_str().unwrap()])?;
     let _cleanup = Cleanup(&l, &id);
-    // Wide and combining text, a visit to the alternate screen, then a stable screen.
-    // One step at a time, so each reaches the clients as its own update, and a pause on
-    // the alternate screen until the test, having looked at it, types a line.
-    fs::write(
-        l.d.join("fixture.sh"),
-        "printf '\\033[2J\\033[H'; sleep 0.3\n\
-         printf 'wide:\\347\\225\\214|combining:e\\314\\201|end\\r\\n'; sleep 0.3\n\
-         printf '\\033[?1049h\\033[2J\\033[Halternate screen text'; echo on > on-alt\n\
-         read line\n\
-         printf '\\033[?1049l'; sleep 0.3\n\
-         printf 'after-alt\\r\\n'\n\
-         echo done > fixture-done\n\
-         exec sleep 60\n",
-    )?;
+    // The terminal's shell starts this test binary as the fixture program, its own
+    // output discarded: the fixture writes to the terminal itself.
+    let dir = l.d.display().to_string();
+    let exe = std::env::current_exe()?.display().to_string();
+    assert!(!format!("{dir}{exe}").contains(['\'', '\n']), "{dir} {exe}");
+    let fixture = format!(
+        "{FIXTURE}='{dir}' '{exe}' --exact fixture_program_for_the_two_client_proof --nocapture > /dev/null 2>&1\n"
+    );
     let mut p = l.attach(&id, "control")?;
     // Both headless clients attach before anything happens: they must follow updates.
     let a = spawn_watch(&l, &id, &["--quiet", "2500"])?;
@@ -1059,7 +1096,7 @@ fn two_clients_show_the_same_expected_grid_at_the_same_host_sequence() -> R<()> 
         observed(&l, &id, "clients").is_ok_and(|c| c == "3")
     })?;
     let start: u64 = observed(&l, &id, "seq")?.parse()?;
-    p.send(5, b"sh fixture.sh\n")?;
+    p.send(5, fixture.as_bytes())?;
     l.file("on-alt")?;
     thread::sleep(Duration::from_millis(100));
     // While the program is on the alternate screen, a client sees exactly that.
