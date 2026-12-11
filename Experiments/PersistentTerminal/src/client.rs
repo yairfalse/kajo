@@ -60,8 +60,8 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str) -> Result<()> {
     // Once the owner has seen its PTY end, this view gets an end too (right behind the
     // first screen, or the one sent to every viewer) unless the owner dropped the view.
     // Wait for that outcome before acknowledging the attachment: a client then knows a
-    // stream ended before it attached without a timer, and is never told "attached"
-    // about a view already lost.
+    // stream ended before it attached without a timer, and in that case is never told
+    // "attached" about a view already lost.
     let ended = query(INSPECT, [0; 32], vec![]).is_ok_and(|s| {
         String::from_utf8_lossy(&s)
             .split(' ')
@@ -439,8 +439,12 @@ pub(super) fn watch(
                 }
                 at_target = Some(replica.clone());
             }
-            (view::Status::Live { seq }, Target::Sequence(u)) if seq > u => {
-                // Past the target: live there if this replica passed through it.
+            // Past the target: live there if this replica passed through it. If it
+            // started past it, the answer is "not reached", given once it is known
+            // whether this screen is live or the stream's end.
+            (view::Status::Live { seq }, Target::Sequence(u))
+                if seq > u && (at_target.is_some() || confirmed(seq)) =>
+            {
                 return match at_target.take() {
                     Some(at) => (at, true),
                     None => (replica, false),
@@ -460,8 +464,7 @@ pub(super) fn watch(
             continue;
         }
         // A quiet period counts only once the screen is known to be live.
-        let live = matches!(replica.status(), view::Status::Live { seq }
-            if attached || replica.first_sequence().is_some_and(|f| seq > f));
+        let live = matches!(replica.status(), view::Status::Live { seq } if confirmed(seq));
         let wait = match target {
             Target::Quiet(q) if live => left.min(q),
             _ => left,
@@ -1266,6 +1269,9 @@ mod watching {
         assert!(ok && s == view::Status::Ended { seq: 7 }, "{s:?}");
         // A later sequence will never come.
         let (s, ok) = run(Target::Sequence(8), 2000, ended);
+        assert!(!ok && s == view::Status::Ended { seq: 7 }, "{s:?}");
+        // An earlier one has passed, and the screen is still reported as ended.
+        let (s, ok) = run(Target::Sequence(5), 2000, ended);
         assert!(!ok && s == view::Status::Ended { seq: 7 }, "{s:?}");
     }
     #[test]
