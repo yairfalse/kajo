@@ -1,0 +1,30 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "f0c366ea56ec6587859a1c182c146e52de73955e",
+  "head": "60c4b3092674547ad894bc7af1e8cbe050d55a7e",
+  "base": "d38530c889dc84c7bab61c7ff7bb665e0ef62cb8",
+  "level": "look",
+  "findings": [
+    {
+      "level": "look",
+      "text": "docs/execution-backbone.md:86 The handoff test omits the newly specified lost-grant case, so it would miss a client that enables writing without a grant reply or keeps the orphaned lease alive by renewing it."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [],
+  "independent": "unknown",
+  "at": 1796980141,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v3",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0,
+  "reviewer_program": {
+    "path": "/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js",
+    "sha256": "2df5872e22d0da48d1a4bcc4791ce30ae7e00f9b9214b2dd261ba6d9baae590b",
+    "interpreter": {
+      "path": "/opt/homebrew/Cellar/node/26.14.0_1/bin/node",
+      "sha256": "168019caf1512c841006ba95f2b88e08363719b7f296c9e7a00e6554f7436d9a"
+    }
+  },
+  "follows": "3ecc2747bb4323e6421b6df7a8a69a8fd6af71c7"
+}
