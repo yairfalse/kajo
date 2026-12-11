@@ -429,8 +429,9 @@ mod stopping {
     /// Run by the test below in its own process, as the leader of a PTY session: a
     /// stand-in shell that gives the terminal to a job, lets the job exit and never
     /// reaps it, as a real shell paused by Stop at that moment cannot. Writes the job's
-    /// PID to the file `STAND_IN` names. Does nothing in an ordinary test run.
+    /// PID to the file `STAND_IN` names.
     #[test]
+    #[ignore = "a helper process, started by the Stop test below"]
     fn stand_in_shell_for_the_stop_test() {
         let Some(ready) = std::env::var_os(STAND_IN) else {
             return;
@@ -466,6 +467,7 @@ mod stopping {
         let _ = fs::remove_file(&ready);
         let mut cmd = Command::new(std::env::current_exe().unwrap());
         cmd.args([
+            "--ignored",
             "--exact",
             "io::stopping::stand_in_shell_for_the_stop_test",
             "--nocapture",

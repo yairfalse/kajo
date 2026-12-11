@@ -1036,8 +1036,9 @@ const FIXTURE: &str = "KAJO_TEST_FIXTURE";
 /// by the terminal's shell with `FIXTURE` naming a directory. Wide and combining text,
 /// a visit to the alternate screen, then a stable screen, one step at a time so each
 /// reaches the clients as its own update, with a pause on the alternate screen until
-/// the test, having looked at it, types a line. Does nothing in an ordinary test run.
+/// the test, having looked at it, types a line.
 #[test]
+#[ignore = "a helper program, started inside a terminal by the two-client proof"]
 fn fixture_program_for_the_two_client_proof() {
     let Some(dir) = std::env::var_os(FIXTURE).map(PathBuf::from) else {
         return;
@@ -1085,7 +1086,7 @@ fn two_clients_show_the_same_expected_grid_at_the_same_host_sequence() -> R<()> 
     let exe = std::env::current_exe()?.display().to_string();
     assert!(!format!("{dir}{exe}").contains(['\'', '\n']), "{dir} {exe}");
     let fixture = format!(
-        "{FIXTURE}='{dir}' '{exe}' --exact fixture_program_for_the_two_client_proof --nocapture > /dev/null 2>&1\n"
+        "{FIXTURE}='{dir}' '{exe}' --ignored --exact fixture_program_for_the_two_client_proof --nocapture > /dev/null 2>&1\n"
     );
     let mut p = l.attach(&id, "control")?;
     // Both headless clients attach before anything happens: they must follow updates.
