@@ -2,7 +2,7 @@
 use alacritty_terminal::{
     event::VoidListener,
     index::{Column, Line},
-    term::{test::TermSize, Config, Term},
+    term::{Config, Term, test::TermSize},
     vte::ansi::Processor,
 };
 use std::ffi::{c_char, c_int, c_void};

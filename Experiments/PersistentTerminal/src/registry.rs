@@ -56,6 +56,57 @@ pub(super) fn lock(p: &Path) -> Result<File> {
         .map_err(|_| bad("catalogue busy; inspect before retry"))?;
     Ok(f)
 }
+/// The catalogue lock is held briefly; wait for it instead of failing a reader.
+fn catalogue(p: &Path) -> Result<File> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match lock(p) {
+            Ok(f) => return Ok(f),
+            // Only "someone holds it" is worth waiting for.
+            Err(e)
+                if e.to_string().contains("catalogue busy")
+                    && std::time::Instant::now() < deadline =>
+            {
+                thread::sleep(Duration::from_millis(5))
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+/// Finishes what an interrupted create or remove left behind. Caller holds the
+/// catalogue lock, so nothing else is publishing.
+fn sweep(root: &Path) -> Result<()> {
+    for e in fs::read_dir(root)? {
+        let d = e?.path();
+        let Some(name) = d.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let retired = name
+            .strip_prefix("removed-")
+            .is_some_and(|s| io::unhex::<16>(s).is_ok());
+        // Never launched: a directory with no record, no socket and no owner key.
+        let unborn = io::unhex::<16>(name).is_ok()
+            && !["record", "socket", "writer"]
+                .iter()
+                .any(|f| d.join(f).symlink_metadata().is_ok());
+        if !(retired || unborn) || io::validate_dir(&d).is_err() {
+            continue;
+        }
+        // Best effort: one stubborn leftover must not fail every later create. It
+        // stays visible as a partial list.
+        let Ok(files) = fs::read_dir(&d) else {
+            continue;
+        };
+        for f in files.flatten() {
+            if f.file_type().is_ok_and(|t| !t.is_dir()) {
+                let _ = fs::remove_file(f.path());
+            }
+        }
+        // A directory holding anything unexpected is left for a person to look at.
+        let _ = fs::remove_dir(&d);
+    }
+    Ok(())
+}
 fn host_id(p: &Path) -> Result<String> {
     let path = p.join("host");
     let read_id = || -> Result<String> {
@@ -67,7 +118,7 @@ fn host_id(p: &Path) -> Result<String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         r => return r,
     }
-    let _l = lock(p)?;
+    let _l = catalogue(p)?;
     match read_id() {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         r => return r,
@@ -153,8 +204,18 @@ fn manage(a: &[String], root: &Path, h: &str) -> Result<Vec<u8>> {
                 .ok()
                 .filter(|o| o.status.success() && o.stdout.len() <= 4096)
                 .and_then(|o| serde_json::from_slice(&o.stdout).ok());
-            let _l = lock(root)?;
-            if fs::read_dir(root)?.take(260).count() >= 258 {
+            let catalogue_lock = catalogue(root)?;
+            sweep(root)?;
+            let entries = fs::read_dir(root)?
+                .filter_map(|e| e.ok())
+                .filter(|e| {
+                    e.file_name()
+                        .to_str()
+                        .is_some_and(|s| io::unhex::<16>(s).is_ok())
+                })
+                .take(257)
+                .count();
+            if entries >= 256 {
                 return Err(bad("host catalogue full"));
             }
             let id = hex(&io::random::<16>()?);
@@ -176,10 +237,29 @@ fn manage(a: &[String], root: &Path, h: &str) -> Result<Vec<u8>> {
                 return Err(bad("terminal record exceeds catalogue limit"));
             }
             mkdir(&d)?;
-            io::publish(&d, "record", &encoded)?;
-            io::create(&d.join("incarnation"), fence.as_bytes())?;
-            File::open(root)?.sync_all()?;
-            io::create(&d.join("cwd"), r.cwd.as_os_str().as_encoded_bytes())?;
+            let published = (|| -> Result<()> {
+                io::publish(&d, "record", &encoded)?;
+                io::create(&d.join("incarnation"), fence.as_bytes())?;
+                File::open(root)?.sync_all()?;
+                io::create(&d.join("cwd"), r.cwd.as_os_str().as_encoded_bytes())
+            })();
+            if let Err(e) = published {
+                // Nothing was launched: leave no entry that no command could remove.
+                for f in ["record", "incarnation", "cwd"] {
+                    let _ = fs::remove_file(d.join(f));
+                }
+                if let Ok(left) = fs::read_dir(&d) {
+                    for f in left.flatten() {
+                        let _ = fs::remove_file(f.path());
+                    }
+                }
+                let _ = fs::remove_dir(&d);
+                return Err(e);
+            }
+            // Held until the owner answers: a half-started entry must not be removable
+            // as "lost". Other creates and removes wait for it; list, inspect and
+            // attach never take this lock.
+            let _catalogue_lock = catalogue_lock;
             let mut c = Command::new(env::current_exe()?);
             c.arg("serve")
                 .arg(&d)
@@ -270,7 +350,7 @@ fn manage(a: &[String], root: &Path, h: &str) -> Result<Vec<u8>> {
                     }
                 }
                 ("remove", opt) if opt.is_empty() || opt == ["--lost"] => {
-                    let _l = lock(root)?;
+                    let _l = catalogue(root)?;
                     let _life = lock(&d).map_err(|_| bad("execution owner is still active"))?;
                     if opt.is_empty()
                         && !io::private_read(&d.join("ended"), 32)
@@ -375,7 +455,15 @@ fn manage(a: &[String], root: &Path, h: &str) -> Result<Vec<u8>> {
                         &serde_json::json!({"sequence":cut,"partial":false,"matches":found}),
                     )?)
                 }
-                ("result", [pos, msg]) if label(msg) && pos.len() < 512 => {
+                ("result", [pos, _])
+                    if pos.is_empty()
+                        || pos.len() >= 512
+                        || pos.starts_with('-')
+                        || pos.chars().any(char::is_control) =>
+                {
+                    Err(bad("invalid result position"))
+                }
+                ("result", [pos, msg]) if label(msg) => {
                     let k = env::current_exe()?.with_file_name("kajo");
                     let out = Command::new(k)
                         .current_dir(&r.cwd)
@@ -417,8 +505,8 @@ pub(super) fn send(w: &mut impl Write, k: u8, n: u64, b: &[u8]) -> Result<()> {
     w.flush()
 }
 fn endpoint() -> Result<()> {
-    let (k, _, b) = crate::protocol::read(&mut std::io::stdin().lock())?;
-    if k != CAPS || b.len() > 8192 {
+    let (k, _, b) = crate::protocol::read_max(&mut std::io::stdin().lock(), 8192)?;
+    if k != CAPS {
         return Err(bad("expected v1 hello"));
     }
     let a: Vec<String> = serde_json::from_slice(&b)?;

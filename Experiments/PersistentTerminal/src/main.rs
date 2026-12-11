@@ -52,6 +52,11 @@ use std::{
     time::{Duration, Instant},
 };
 type Packet = Arc<Vec<u8>>;
+/// How long one write may wait for a program that is not reading its terminal.
+const PTY_WRITE: Duration = Duration::from_millis(250);
+/// The emulator's own answers to terminal queries are best effort and must never hold
+/// the owner: one attempt, counted as missed if the program is not reading.
+const PTY_REPLY: Duration = Duration::ZERO;
 #[derive(Clone)]
 struct Tx {
     queue: SyncSender<Packet>,
@@ -68,21 +73,38 @@ enum E {
     Bytes(Vec<u8>),
     Eof,
     ReadFailure,
-    Call(Req, Tx, Receiver<()>, Arc<AtomicBool>),
+    /// A call is waiting in the control queue.
+    Wake,
 }
+/// Control travels on its own queue: terminal output can fill the event queue without
+/// delaying or losing an interrupt, a stop or an inspection.
+struct Call(Req, Tx, Receiver<()>, Arc<AtomicBool>);
+const CALLS: usize = 64;
+const BUSY: &[u8] = b"owner busy; nothing was done; retry";
 fn try_send(tx: &Tx, b: Vec<u8>) {
     let _ = tx.try_send(Arc::new(b));
 }
-fn listen(sock: UnixListener, q: SyncSender<E>) {
+fn listen(sock: UnixListener, calls: SyncSender<Call>, q: SyncSender<E>) {
     let live = Arc::new(AtomicUsize::new(0));
     thread::spawn(move || {
-        for s in sock.incoming().flatten() {
+        for s in sock.incoming() {
+            let mut s = match s {
+                Ok(s) => s,
+                Err(_) => {
+                    // Out of descriptors or similar: wait for some to free, do not spin.
+                    thread::sleep(Duration::from_millis(50));
+                    continue;
+                }
+            };
             if live.fetch_add(1, Ordering::AcqRel) >= 16 {
                 live.fetch_sub(1, Ordering::AcqRel);
+                let _ = s.set_write_timeout(Some(Duration::from_millis(100)));
+                let _ = s.write_all(&frame(ERR, 0, BUSY));
                 continue;
             }
             let live = live.clone();
             let q = q.clone();
+            let calls = calls.clone();
             thread::spawn(move || {
                 struct Guard(Arc<AtomicUsize>);
                 impl Drop for Guard {
@@ -91,12 +113,12 @@ fn listen(sock: UnixListener, q: SyncSender<E>) {
                     }
                 }
                 let _guard = Guard(live);
-                let _ = connection(s, q);
+                let _ = connection(s, calls, q);
             });
         }
     });
 }
-fn connection(mut s: UnixStream, q: SyncSender<E>) -> Result<()> {
+fn connection(mut s: UnixStream, calls: SyncSender<Call>, q: SyncSender<E>) -> Result<()> {
     io::peer(&s)?;
     s.set_read_timeout(Some(Duration::from_secs(2)))?;
     s.set_write_timeout(Some(Duration::from_millis(500)))?;
@@ -117,8 +139,16 @@ fn connection(mut s: UnixStream, q: SyncSender<E>) -> Result<()> {
         }
     }
     let alive = Alive(Arc::new(AtomicBool::new(true)));
-    q.try_send(E::Call(req, tx, seen, alive.0.clone()))
-        .map_err(|_| bad("busy"))?;
+    if calls
+        .try_send(Call(req, tx, seen, alive.0.clone()))
+        .is_err()
+    {
+        // Say so. A silent close is indistinguishable from a lost host.
+        s.write_all(&frame(ERR, 0, BUSY))?;
+        return Ok(());
+    }
+    // If the event queue is full the owner is working and checks calls after each batch.
+    let _ = q.try_send(E::Wake);
     use std::os::fd::AsRawFd;
     loop {
         match rx.try_recv() {
@@ -166,7 +196,7 @@ struct Owner {
     child: Child,
     status: Option<std::process::ExitStatus>,
     eof: bool,
-    stop_completed: bool,
+    stop_outcome: Option<&'static [u8]>,
     seq: u64,
     views: Vec<(u8, Tx, u32, Arc<AtomicBool>)>,
     inc: [u8; 16],
@@ -202,7 +232,14 @@ impl Owner {
         {
             match self.render(k == RESIZE) {
                 Ok(v) => Some(Arc::new(frame(ROWS, self.seq, &v))),
-                Err(_) => None,
+                // Tell viewers why their view ends; they may attach again later.
+                Err(e) => {
+                    let why = Arc::new(frame(ERR, self.seq, e.to_string().as_bytes()));
+                    for (_, tx, _, _) in &self.views {
+                        let _ = tx.try_send(why.clone());
+                    }
+                    None
+                }
             }
         } else {
             None
@@ -235,18 +272,23 @@ impl Owner {
         }
         Ok(())
     }
-    fn stop(&mut self) -> Result<()> {
+    /// Returns what was confirmed, for the reply.
+    fn stop(&mut self) -> Result<&'static [u8]> {
         self.reap()?;
         if self.status.is_some() && !self.eof {
-            return Err(bad(
-                "shell exited but PTY closure is unconfirmed; no stored PID was signalled",
-            ));
+            // The shell is gone and reaped, so its numeric PID proves nothing any more.
+            // Something else still holds the terminal. Do not guess at it: retire the
+            // terminal, which closes it, and say exactly that.
+            return Ok(b"stopped; shell had exited; processes still holding the terminal were not signalled");
         }
         if self.status.is_none() {
-            io::stop_groups(&self.master, &self.child)?;
-            self.status = Some(self.child.wait()?)
+            let foreign = io::stop_groups(&self.master, &self.child)?;
+            self.status = Some(self.child.wait()?);
+            if foreign > 0 {
+                return Ok(b"stopped; direct child reaped; background jobs owned by another user were not signalled");
+            }
         }
-        Ok(())
+        Ok(b"stopped; direct child reaped")
     }
     fn call(&mut self, r: Req, tx: &Tx, dir: &Path, alive: Arc<AtomicBool>) -> Result<bool> {
         self.views.retain(|v| v.3.load(Ordering::Acquire));
@@ -261,13 +303,13 @@ impl Owner {
         if self.lease.is_some_and(|(_, expiry)| expiry <= now) {
             self.lease = None;
         }
-        if matches!(r.op, ACQUIRE | STOP) && r.key != self.key {
+        if matches!(r.op, ACQUIRE | STOP) && !io::same(&r.key, &self.key) {
             return Err(bad("owner capability required"));
         }
         if matches!(
             r.op,
             INPUT | SIZE | INTERRUPT | RELEASE | RENEW | KEY | MOUSE
-        ) && self.lease.as_ref().map(|x| x.0) != Some(r.key)
+        ) && !self.lease.as_ref().is_some_and(|x| io::same(&x.0, &r.key))
         {
             return Err(bad("current controller lease required"));
         }
@@ -346,9 +388,7 @@ impl Owner {
                         32 + y as u8,
                     ]
                 };
-                self.master
-                    .write_all(&bytes)
-                    .map_err(|_| bad("pointer delivery uncertain"))?;
+                io::write_within(&self.master, &bytes, PTY_WRITE)?;
                 try_send(tx, frame(ACK, self.seq, b"written"))
             }
             KEY => {
@@ -362,9 +402,7 @@ impl Owner {
                     b"paste-start" | b"paste-end" => vec![],
                     _ => return Err(bad("unknown key")),
                 };
-                self.master
-                    .write_all(&bytes)
-                    .map_err(|_| bad("key delivery uncertain"))?;
+                io::write_within(&self.master, &bytes, PTY_WRITE)?;
                 try_send(tx, frame(ACK, self.seq, b"written"))
             }
             RELEASE => {
@@ -422,9 +460,7 @@ impl Owner {
                 if r.data.is_empty() {
                     return Err(bad("empty input"));
                 }
-                self.master
-                    .write_all(&r.data)
-                    .map_err(|_| bad("input delivery uncertain; do not retry"))?;
+                io::write_within(&self.master, &r.data, PTY_WRITE)?;
                 try_send(
                     tx,
                     frame(ACK, self.seq, b"accepted by PTY; app delivery unconfirmed"),
@@ -445,16 +481,19 @@ impl Owner {
                 try_send(tx, frame(ACK, self.seq, b"resized"))
             }
             STOP => {
-                if !self.stop_completed {
-                    self.stop()?;
-                    self.stop_completed = true;
+                if self.stop_outcome.is_none() {
+                    self.stop_outcome = Some(self.stop()?);
+                    if !self.eof {
+                        // Viewers get an explicit end, not a close they must interpret.
+                        self.event(END, b"stopped");
+                    }
                 }
                 io::publish(dir, "ended", hex(&self.inc).as_bytes())?;
-                try_send(tx, frame(ACK, self.seq, b"stopped; direct child reaped"));
+                try_send(tx, frame(ACK, self.seq, self.stop_outcome.unwrap()));
                 return Ok(true);
             }
             INTERRUPT => {
-                self.master.write_all(&[3])?;
+                io::write_within(&self.master, &[3], PTY_WRITE)?;
                 try_send(
                     tx,
                     frame(
@@ -513,7 +552,8 @@ fn serve(dir: &Path) -> Result<()> {
         return Err(e);
     }
     let (q, rx) = mpsc::sync_channel(32);
-    listen(listener, q.clone());
+    let (calls, called) = mpsc::sync_channel(CALLS);
+    listen(listener, calls, q.clone());
     thread::spawn(move || {
         let mut b = [0; 8192];
         loop {
@@ -554,7 +594,7 @@ fn serve(dir: &Path) -> Result<()> {
         child,
         status: None,
         eof: false,
-        stop_completed: false,
+        stop_outcome: None,
         seq: 0,
         views: vec![],
         inc,
@@ -571,8 +611,68 @@ fn serve(dir: &Path) -> Result<()> {
     };
     engine::bind_replies(&mut owner.term, &mut owner.replies);
 
-    let mut pending = None;
-    loop {
+    // One event from the terminal. Returns false when the owner should exit.
+    fn absorb(owner: &mut Owner, e: E) -> Result<()> {
+        match e {
+            E::Bytes(v) => {
+                owner.term.feed(&v);
+                owner.pty_bytes += v.len() as u64;
+                if !owner.replies.buf.is_empty()
+                    && io::write_within(
+                        &owner.master,
+                        &std::mem::take(&mut owner.replies.buf),
+                        PTY_REPLY,
+                    )
+                    .is_err()
+                {
+                    owner.reply_miss += 1
+                }
+                owner.event(VT, &v)
+            }
+            E::ReadFailure => return Err(bad("PTY read failure; outcome unknown")),
+            E::Eof => {
+                owner.eof = true;
+                owner.event(END, b"PTY stream ended, not an observed exit code");
+                owner.reap()?;
+            }
+            E::Wake => {}
+        }
+        Ok(())
+    }
+    let mut pending: Option<E> = None;
+    'serve: loop {
+        // Calls first, every turn, at most a queue's worth so they cannot starve output
+        // either: output is handled in bounded batches between them.
+        for _ in 0..CALLS {
+            let Ok(Call(r, tx, seen, alive)) = called.try_recv() else {
+                break;
+            };
+            if r.op == STOP {
+                // Stop decides from what the terminal has already told us. Take in
+                // everything queued first, an end of stream above all.
+                if let Some(e) = pending.take() {
+                    absorb(&mut owner, e)?;
+                }
+                while let Ok(e) = rx.try_recv() {
+                    absorb(&mut owner, e)?;
+                }
+            }
+            match owner.call(r, &tx, &dir, alive) {
+                Ok(true) => {
+                    drop(tx);
+                    let _ = seen.recv_timeout(Duration::from_millis(900));
+                    // Whoever queued behind the stop is told, not just disconnected.
+                    while let Ok(Call(_, tx, seen, _)) = called.try_recv() {
+                        try_send(&tx, frame(ERR, owner.seq, b"terminal stopped"));
+                        drop(tx);
+                        let _ = seen.recv_timeout(Duration::from_millis(100));
+                    }
+                    break 'serve;
+                }
+                Ok(false) => {}
+                Err(e) => try_send(&tx, frame(ERR, owner.seq, e.to_string().as_bytes())),
+            }
+        }
         match pending
             .take()
             .map_or_else(|| rx.recv_timeout(Duration::from_secs(10)), Ok)
@@ -582,6 +682,8 @@ fn serve(dir: &Path) -> Result<()> {
                 while v.len() < 256 * 1024 && Instant::now() < deadline {
                     match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                         Ok(E::Bytes(b)) => v.extend(b),
+                        // A call arrived: finish this batch now and serve it.
+                        Ok(E::Wake) => break,
                         Ok(other) => {
                             pending = Some(other);
                             break;
@@ -589,33 +691,9 @@ fn serve(dir: &Path) -> Result<()> {
                         Err(_) => break,
                     }
                 }
-                owner.term.feed(&v);
-                owner.pty_bytes += v.len() as u64;
-                if !owner.replies.buf.is_empty()
-                    && owner
-                        .master
-                        .write_all(&std::mem::take(&mut owner.replies.buf))
-                        .is_err()
-                {
-                    owner.reply_miss += 1
-                }
-                owner.event(VT, &v)
+                absorb(&mut owner, E::Bytes(v))?
             }
-            Ok(E::ReadFailure) => return Err(bad("PTY read failure; outcome unknown")),
-            Ok(E::Eof) => {
-                owner.eof = true;
-                owner.event(END, b"PTY stream ended, not an observed exit code");
-                owner.reap()?;
-            }
-            Ok(E::Call(r, tx, seen, alive)) => match owner.call(r, &tx, &dir, alive) {
-                Ok(true) => {
-                    drop(tx);
-                    let _ = seen.recv_timeout(Duration::from_millis(900));
-                    break;
-                }
-                Ok(false) => {}
-                Err(e) => try_send(&tx, frame(ERR, owner.seq, e.to_string().as_bytes())),
-            },
+            Ok(e) => absorb(&mut owner, e)?,
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 owner.reap()?;
             }
@@ -656,6 +734,27 @@ fn main() {
     if let Err(e) = registry::entry() {
         eprintln!("kajo terminal: {e}");
         std::process::exit(1)
+    }
+}
+#[cfg(test)]
+mod control_queue {
+    use super::*;
+    #[test]
+    fn a_full_control_queue_refuses_in_words_instead_of_closing_silently() {
+        let (calls, _held) = mpsc::sync_channel::<Call>(0);
+        let (q, _events) = mpsc::sync_channel(1);
+        let (mut client, server) = UnixStream::pair().unwrap();
+        Req {
+            op: INSPECT,
+            inc: [0; 16],
+            key: [0; 32],
+            data: vec![],
+        }
+        .write(&mut client)
+        .unwrap();
+        connection(server, calls, q).unwrap();
+        let (kind, _, text) = protocol::read(&mut client).unwrap();
+        assert_eq!((kind, text.as_slice()), (ERR, BUSY));
     }
 }
 #[cfg(test)]

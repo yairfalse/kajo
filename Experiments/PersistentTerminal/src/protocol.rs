@@ -67,13 +67,17 @@ pub fn frame(kind: u8, seq: u64, p: &[u8]) -> Vec<u8> {
     b
 }
 pub fn read(r: &mut impl Read) -> io::Result<(u8, u64, Vec<u8>)> {
+    read_max(r, MAX)
+}
+/// Refuses a frame longer than `max` before allocating for it.
+pub fn read_max(r: &mut impl Read, max: usize) -> io::Result<(u8, u64, Vec<u8>)> {
     let mut h = [0; 17];
     r.read_exact(&mut h)?;
     if &h[..4] != b"KPT1" {
         return Err(bad("version mismatch"));
     }
     let n = u32::from_le_bytes(h[13..17].try_into().unwrap()) as usize;
-    if n > MAX {
+    if n > max {
         return Err(bad("oversized response"));
     }
     let mut p = vec![0; n];

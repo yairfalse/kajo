@@ -1,7 +1,7 @@
 //! Synthetic two-pane native-presentation fixture; not a terminal emulator.
-use super::{thread, Client, Duration, Host, Server};
+use super::{Client, Duration, Host, Server, thread};
 use std::{
-    ffi::{c_char, c_int, c_void, CString},
+    ffi::{CString, c_char, c_int, c_void},
     ptr,
 };
 type Obj = *mut c_void;
@@ -116,6 +116,8 @@ pub fn run(png: &str) {
             gdk_texture_save_to_png(tex, CString::new(png).unwrap().as_ptr()),
             0
         );
-        println!("GTK4 native widget snapshot {w}x{h}; live marker observed separately on both pane IDs, no terminal rendering fidelity claim");
+        println!(
+            "GTK4 native widget snapshot {w}x{h}; live marker observed separately on both pane IDs, no terminal rendering fidelity claim"
+        );
     }
 }

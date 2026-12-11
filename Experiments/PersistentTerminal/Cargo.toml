@@ -8,6 +8,21 @@ publish = false
 name = "benchmark_evidence"
 path = "validation/quantiles.rs"
 
+# Compiled and linted with the crate so they cannot rot; run by hand (see
+# docs/persistent-v0). xframe.rs needs X11 and snapshot-frame.rs the research engine,
+# so those two are only format-checked.
+[[example]]
+name = "desktop"
+path = "validation/desktop.rs"
+
+[[example]]
+name = "remote"
+path = "validation/remote.rs"
+
+[[example]]
+name = "remote-fixture"
+path = "validation/remote-fixture.rs"
+
 [workspace]
 
 [dependencies]

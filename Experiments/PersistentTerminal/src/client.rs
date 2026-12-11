@@ -51,6 +51,12 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str) -> Result<()> {
         thread::spawn(move || {
             let ended = loop {
                 match super::protocol::read(&mut view) {
+                    // The owner says why a view ends (content it cannot project);
+                    // pass that on before reporting the view as lost.
+                    Ok((ERR, n, p)) => {
+                        let _ = emit(&out, ERR, n, &p);
+                        break false;
+                    }
                     Ok((k, n, p)) if k == ROWS || k == END => {
                         if emit(&out, k, n, &p).is_err() {
                             break false;
@@ -67,8 +73,8 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str) -> Result<()> {
     }
     thread::spawn(move || {
         let mut r = std::io::stdin().lock();
-        while let Ok((op, _, b)) = super::protocol::read(&mut r) {
-            if b.len() > 8192 || tx.send(Msg::Command(op, b)).is_err() {
+        while let Ok((op, _, b)) = super::protocol::read_max(&mut r, 8192) {
+            if tx.send(Msg::Command(op, b)).is_err() {
                 break;
             }
         }
@@ -95,8 +101,13 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str) -> Result<()> {
                             }
                             RENEW => {
                                 if let Some(t) = token
-                                    && query(RENEW, t, vec![]).is_err()
+                                    && let Err(e) = query(RENEW, t, vec![])
                                 {
+                                    if !lease_is_gone(&e.to_string()) {
+                                        // Busy or unreachable for a moment: the owner may
+                                        // still hold this lease. Keep it and say so.
+                                        return Err(bad("control not renewed yet; still held"));
+                                    }
                                     token = None;
                                     emit(&out, ACK, 0, b"observer")?;
                                     return Err(bad("control expired; take control again"));
@@ -784,7 +795,7 @@ fn interactive(w: &mut impl Write, mut reader: impl Read + Send + 'static) -> Re
                         continue;
                     }
                     b'[' => (start.saturating_sub(limit as u32), *cut),
-                    b']' => ((start + limit as u32).min(last), *cut),
+                    b']' => (start.saturating_add(limit as u32).min(last), *cut),
                     b'R' => (last, u64::MAX),
                     _ => continue,
                 };
@@ -914,5 +925,23 @@ mod signals {
                 }
             }
         }
+    }
+}
+
+/// Only the owner saying the lease is no longer current ends control. A busy owner or
+/// a failed connection does not: dropping the token then would leave the owner holding
+/// a lease nobody can use or release.
+fn lease_is_gone(error: &str) -> bool {
+    error.contains("current controller lease required") || error.contains("child ended")
+}
+#[cfg(test)]
+mod renewal {
+    #[test]
+    fn only_the_owners_refusal_ends_control() {
+        assert!(super::lease_is_gone("current controller lease required"));
+        assert!(super::lease_is_gone("child ended"));
+        assert!(!super::lease_is_gone("owner busy; nothing was done; retry"));
+        assert!(!super::lease_is_gone("failed to fill whole buffer"));
+        assert!(!super::lease_is_gone("Connection refused (os error 61)"));
     }
 }

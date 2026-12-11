@@ -132,3 +132,59 @@ pub fn parse_kind(b: u8) -> io::Result<Kind> {
 pub fn write_all(w: &mut impl Write, b: &[u8]) -> io::Result<()> {
     w.write_all(b)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_request_survives_encoding_and_an_oversized_one_is_refused() {
+        let r = Req {
+            op: INPUT,
+            inc: [7; 16],
+            key: [9; 32],
+            data: b"ls\n".to_vec(),
+        };
+        let bytes = r.encode().unwrap();
+        let (head, n) = Req::head(bytes[..REQ_HEAD].try_into().unwrap()).unwrap();
+        assert_eq!(
+            (head.op, head.inc, head.key, n),
+            (INPUT, [7; 16], [9; 32], 3)
+        );
+        assert_eq!(&bytes[REQ_HEAD..], b"ls\n");
+        let mut long = bytes[..REQ_HEAD].to_vec();
+        long[53..55].copy_from_slice(&8193u16.to_le_bytes());
+        assert!(Req::head(long[..].try_into().unwrap()).is_err());
+        assert!(
+            Req {
+                data: vec![0; REQ_MAX + 1],
+                ..r
+            }
+            .encode()
+            .is_err()
+        );
+    }
+    #[test]
+    fn a_frame_is_read_back_whole_and_a_wrong_version_or_size_is_refused() {
+        let f = frame(ROWS, 42, b"state");
+        assert_eq!(
+            read_frame(&mut &f[..]).unwrap(),
+            (ROWS, 42, b"state".to_vec())
+        );
+        let mut other = f.clone();
+        other[3] = b'2';
+        assert!(read_frame(&mut &other[..]).is_err());
+        let mut huge = f.clone();
+        huge[13..17].copy_from_slice(&(MAX as u32 + 1).to_le_bytes());
+        assert!(read_frame(&mut &huge[..]).is_err());
+        assert!(read_frame(&mut &f[..f.len() - 1]).is_err());
+    }
+    #[test]
+    fn a_terminal_name_cannot_carry_a_path_and_an_operation_needs_one() {
+        assert!(preamble(Kind::Op, "t1").is_ok());
+        for bad in ["../t1", "t/1", "T1", "", "a.b"] {
+            assert!(preamble(Kind::Op, bad).is_err(), "{bad}");
+        }
+        assert!(preamble(Kind::Mux, "").is_ok());
+        assert!(parse_kind(4).is_err());
+    }
+}

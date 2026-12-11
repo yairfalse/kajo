@@ -11,7 +11,10 @@ research-test:
 	mkdir -p .build/research
 	rustc --edition 2024 --test research/execution-independence/experiments/mux-lab/main.rs -o .build/research/mux-oracle
 	.build/research/mux-oracle
-	git ls-files -z -- 'research/**/*.rs' | xargs -0 rustfmt --edition 2024 --config skip_children=true --emit stdout > /dev/null
+	# drive.rs is pinned byte for byte by a recorded digest (results/remote/final/mac-sha256.txt):
+	# reformatting it would detach that evidence, so it is parsed but not format-checked.
+	git ls-files -z -- 'research/**/*.rs' ':!research/native-execution/lab/remote/drive.rs' | xargs -0 rustfmt --edition 2024 --config skip_children=true --check
+	rustfmt --edition 2024 --config skip_children=true --emit stdout research/native-execution/lab/remote/drive.rs > /dev/null
 
 # Opt-in only: do not install, release, or resolve an engine for ordinary shells.
 .PHONY: persistent persistent-test

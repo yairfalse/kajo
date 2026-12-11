@@ -230,3 +230,47 @@ impl Link for PerTerminal {
         self.inner.sever()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::net::UnixStream;
+    #[test]
+    fn a_frame_head_round_trips_and_an_oversized_frame_is_refused() {
+        let f = encode(7, DATA, b"abc");
+        assert_eq!(head(f[..9].try_into().unwrap()).unwrap(), (7, DATA, 3));
+        let mut big = f.clone();
+        big[5..9].copy_from_slice(&(CHUNK as u32 + 1).to_le_bytes());
+        assert!(head(big[..9].try_into().unwrap()).is_err());
+    }
+    #[test]
+    fn two_channels_on_one_stream_each_get_only_their_own_bytes() {
+        let (near, far) = UnixStream::pair().unwrap();
+        let link = MuxLink::over(
+            Stream {
+                rx: Box::new(near.try_clone().unwrap()),
+                tx: Box::new(near),
+            },
+            "test",
+        );
+        let mut a = link.open("t1", Kind::Op).unwrap();
+        let mut b = link.open("t2", Kind::Op).unwrap();
+        // The far end answers channel 2 first, then channel 1, then ends both.
+        use std::io::Write;
+        let mut far = far;
+        for (chan, text) in [(2u32, &b"second"[..]), (1, b"first")] {
+            far.write_all(&encode(chan, DATA, text)).unwrap();
+            far.write_all(&encode(chan, FIN, &[])).unwrap();
+        }
+        let mut got = String::new();
+        a.read_to_string(&mut got).unwrap();
+        assert_eq!(got, "first");
+        got.clear();
+        b.read_to_string(&mut got).unwrap();
+        assert_eq!(got, "second");
+        // Once the carrier is gone, opening fails instead of hanging.
+        drop(far);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(link.open("t1", Kind::Op).is_err());
+    }
+}
