@@ -184,6 +184,11 @@ pub fn spawn(dir: &Path) -> io::Result<(Child, File)> {
             cmd.env(k, v);
         }
     }
+    in_pty(cmd)
+}
+/// Starts `cmd` as the leader of a new session whose controlling terminal is a new
+/// PTY, and returns it with the PTY's master side.
+fn in_pty(mut cmd: Command) -> io::Result<(Child, File)> {
     let (mut m, mut s) = (-1, -1);
     let w = Win {
         row: 24,
@@ -227,8 +232,8 @@ pub fn size(master: &File, c: u16, r: u16) -> io::Result<()> {
         Ok(())
     }
 }
-/// Process groups whose session is `sid`, read from the kernel now.
-fn session_groups(sid: i32) -> io::Result<Vec<i32>> {
+/// Every process the kernel lists now; on macOS this includes exited, unreaped ones.
+fn all_pids() -> io::Result<Vec<i32>> {
     #[cfg(target_os = "linux")]
     let pids: Vec<i32> = fs::read_dir("/proc")?
         .filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok())
@@ -249,6 +254,20 @@ fn session_groups(sid: i32) -> io::Result<Vec<i32>> {
         buf.truncate(n as usize);
         buf
     };
+    Ok(pids)
+}
+/// Whether a process that has not exited is in group `pgid`. macOS answers `getpgid`
+/// for an exited, unreaped process with "no such process", so those do not count.
+/// (Linux answers for them, but it also signals such a group without error, so Stop
+/// never asks there.)
+fn group_has_live_member(pgid: i32) -> io::Result<bool> {
+    Ok(all_pids()?
+        .into_iter()
+        .any(|p| p > 1 && unsafe { libc::getpgid(p) } == pgid))
+}
+/// Process groups whose session is `sid`, read from the kernel now.
+fn session_groups(sid: i32) -> io::Result<Vec<i32>> {
+    let pids = all_pids()?;
     let mut groups = Vec::new();
     for pid in pids {
         if pid > 1 && unsafe { libc::getsid(pid) } == sid {
@@ -274,10 +293,13 @@ pub fn stop_groups(master: &File, child: &Child) -> io::Result<usize> {
             return Ok(());
         }
         let e = io::Error::last_os_error();
-        if e.raw_os_error() == Some(libc::ESRCH) {
-            Ok(())
-        } else {
-            Err(e)
+        match e.raw_os_error() {
+            Some(libc::ESRCH) => Ok(()),
+            // macOS refuses a signal to a group whose members have all exited but are
+            // not reaped, as when the paused shell has not collected its last job.
+            // Nothing in such a group is left to end.
+            Some(libc::EPERM) if !group_has_live_member(pgid)? => Ok(()),
+            _ => Err(e),
         }
     };
     let pid = child.id() as i32;
@@ -398,6 +420,88 @@ pub fn write_within(mut f: &File, b: &[u8], patience: std::time::Duration) -> io
             "the program is not reading: {done} of {} bytes reached the terminal; do not retry",
             b.len()
         )))
+    }
+}
+#[cfg(test)]
+mod stopping {
+    use super::*;
+    const STAND_IN: &str = "KAJO_TEST_STAND_IN_SHELL";
+    /// Run by the test below in its own process, as the leader of a PTY session: a
+    /// stand-in shell that gives the terminal to a job, lets the job exit and never
+    /// reaps it, as a real shell paused by Stop at that moment cannot. Writes the job's
+    /// PID to the file `STAND_IN` names.
+    #[test]
+    #[ignore = "a helper process, started by the Stop test below"]
+    fn stand_in_shell_for_the_stop_test() {
+        let Some(ready) = std::env::var_os(STAND_IN) else {
+            return;
+        };
+        let job = unsafe {
+            let mut go = [0; 2];
+            assert_eq!(libc::pipe(go.as_mut_ptr()), 0);
+            let job = libc::fork();
+            if job == 0 {
+                // Only async-signal-safe calls between fork and exit: this process
+                // has other threads.
+                libc::close(go[1]);
+                libc::setpgid(0, 0);
+                let mut b = 0u8;
+                libc::read(go[0], (&raw mut b).cast(), 1);
+                libc::_exit(0);
+            }
+            assert!(job > 0);
+            libc::close(go[0]);
+            libc::setpgid(job, job);
+            assert_eq!(libc::tcsetpgrp(0, job), 0, "{}", io::Error::last_os_error());
+            libc::write(go[1], b"x".as_ptr().cast(), 1);
+            libc::close(go[1]);
+            job
+        };
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        fs::write(ready, format!("{job}\n")).unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(30));
+    }
+    #[test]
+    fn stop_ends_a_shell_whose_foreground_job_exited_but_is_not_yet_reaped() {
+        let ready = std::env::temp_dir().join(format!("kajo-zombie-fg-{}", std::process::id()));
+        let _ = fs::remove_file(&ready);
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "--ignored",
+            "--exact",
+            "io::stopping::stand_in_shell_for_the_stop_test",
+            "--nocapture",
+        ])
+        .env(STAND_IN, &ready);
+        /// Ends the stand-in shell and removes its file even when an assertion fails.
+        struct Cleanup(Child, std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+                let _ = fs::remove_file(&self.1);
+            }
+        }
+        let (shell, master) = in_pty(cmd).unwrap();
+        let shell = Cleanup(shell, ready.clone());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let job: i32 = loop {
+            if let Ok(s) = fs::read_to_string(&ready)
+                && let Ok(job) = s.trim().parse()
+            {
+                break job;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "stand-in shell not ready"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        // The terminal's foreground group is the exited, unreaped job.
+        assert_eq!(unsafe { tcgetpgrp(master.as_raw_fd()) }, job);
+        let stopped = stop_groups(&master, &shell.0);
+        drop(shell);
+        assert_eq!(stopped.unwrap(), 0, "nothing in that group was left to end");
     }
 }
 #[cfg(test)]

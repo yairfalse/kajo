@@ -2,7 +2,7 @@ use crate::{
     bad, io, lease,
     protocol::*,
     registry::{secret, send},
-    rpc, wire,
+    rpc, view, wire,
 };
 use std::{
     env,
@@ -33,6 +33,9 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str) -> Result<()> {
     }
     .write(&mut view)?;
     let (k, seq, p) = super::protocol::read(&mut view)?;
+    if k == ERR {
+        return Err(bad(&clean(&p)));
+    }
     if k != ROWS {
         return Err(bad("initial state unavailable"));
     }
@@ -45,31 +48,31 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str) -> Result<()> {
         Lost,
     }
     let (tx, rx) = mpsc::sync_channel(8);
+    // Read the view from now on, so the owner never waits on it.
     {
         let tx = tx.clone();
         let out = out.clone();
         thread::spawn(move || {
-            let ended = loop {
-                match super::protocol::read(&mut view) {
-                    // The owner says why a view ends (content it cannot project);
-                    // pass that on before reporting the view as lost.
-                    Ok((ERR, n, p)) => {
-                        let _ = emit(&out, ERR, n, &p);
-                        break false;
-                    }
-                    Ok((k, n, p)) if k == ROWS || k == END => {
-                        if emit(&out, k, n, &p).is_err() {
-                            break false;
-                        }
-                        if k == END {
-                            break true;
-                        }
-                    }
-                    _ => break false,
-                }
-            };
-            let _ = tx.send(if ended { Msg::Done } else { Msg::Lost });
+            let done = relay_view(&mut view, &out);
+            let _ = tx.send(if done { Msg::Done } else { Msg::Lost });
         });
+    }
+    // Once the owner has seen its PTY end, this view gets an end too (right behind the
+    // first screen, or the one sent to every viewer) unless the owner dropped the view.
+    // Wait for that outcome before acknowledging the attachment: a client then knows a
+    // stream ended before it attached without a timer, and in that case is never told
+    // "attached" about a view already lost.
+    let ended = query(INSPECT, [0; 32], vec![]).is_ok_and(|s| {
+        String::from_utf8_lossy(&s)
+            .split(' ')
+            .any(|w| w == "eof=true")
+    });
+    if ended {
+        match rx.recv() {
+            // Hand the end on to the loop below, which finishes after acknowledging.
+            Ok(Msg::Done) => tx.send(Msg::Done).map_err(|_| bad("relay closed"))?,
+            _ => return Err(bad("host unavailable, terminal outcome unknown")),
+        }
     }
     thread::spawn(move || {
         let mut r = std::io::stdin().lock();
@@ -149,6 +152,28 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str) -> Result<()> {
     }
     result
 }
+/// Passes the owner's view frames on until its end (true) or until the view breaks.
+fn relay_view(view: &mut UnixStream, out: &Sink) -> bool {
+    loop {
+        match super::protocol::read(view) {
+            // The owner says why a view ends (content it cannot project); pass that
+            // on before reporting the view as lost.
+            Ok((ERR, n, p)) => {
+                let _ = emit(out, ERR, n, &p);
+                return false;
+            }
+            Ok((k, n, p)) if k == ROWS || k == END => {
+                if emit(out, k, n, &p).is_err() {
+                    return false;
+                }
+                if k == END {
+                    return true;
+                }
+            }
+            _ => return false,
+        }
+    }
+}
 fn inert(s: &str) -> bool {
     s.starts_with('/')
         && s.len() < 512
@@ -211,7 +236,7 @@ fn start(alias: Option<&str>) -> Result<Child> {
         .stdout(Stdio::piped())
         .spawn()
 }
-const HELP: &str = "kajo terminal [--ssh ALIAS] new NAME [HOST_DIRECTORY [PROJECT]] | create NAME [HOST_DIRECTORY [PROJECT]] | list | inspect HANDLE | attach HANDLE [--control|--observe] | history HANDLE [START [LIMIT [SEQUENCE]]] | search HANDLE TEXT | result HANDLE FILE:LINE MESSAGE | stop HANDLE | remove HANDLE [--lost]\nAttached view: Ctrl-] d detach, Ctrl-] a take control, Ctrl-] r release, Ctrl-] h history. An observer never changes the PTY.";
+const HELP: &str = "kajo terminal [--ssh ALIAS] new NAME [HOST_DIRECTORY [PROJECT]] | create NAME [HOST_DIRECTORY [PROJECT]] | list | inspect HANDLE | attach HANDLE [--control|--observe] | watch HANDLE [--until SEQUENCE | --quiet MS] [--timeout MS] | history HANDLE [START [LIMIT [SEQUENCE]]] | search HANDLE TEXT | result HANDLE FILE:LINE MESSAGE | stop HANDLE | remove HANDLE [--lost]\nAttached view: Ctrl-] d detach, Ctrl-] a take control, Ctrl-] r release, Ctrl-] h history. An observer never changes the PTY.";
 pub(super) fn front(mut a: Vec<String>) -> Result<()> {
     if a.is_empty() || a == ["--help"] {
         println!("{HELP}");
@@ -249,6 +274,9 @@ pub(super) fn front(mut a: Vec<String>) -> Result<()> {
         eprintln!("Created {id}");
         a = vec!["attach".into(), id.clone(), "--control".into()];
         created = Some(id);
+    }
+    if a.first().is_some_and(|x| x == "watch") {
+        return watch_command(alias.as_deref(), &a[1..]);
     }
     let attach = a.first().is_some_and(|x| x == "attach");
     if attach {
@@ -299,6 +327,206 @@ pub(super) fn front(mut a: Vec<String>) -> Result<()> {
         return Err(bad("connection ended without confirmation"));
     }
     Ok(())
+}
+/// When a headless watcher prints.
+#[derive(Clone, Copy)]
+pub(super) enum Target {
+    /// At the first verified cut.
+    Now,
+    /// When the replica is live at exactly this host sequence.
+    Sequence(u64),
+    /// When the replica is live and no frame has arrived for this long.
+    Quiet(Duration),
+}
+/// `watch HANDLE [--until SEQUENCE | --quiet MS] [--timeout MS]`: a headless,
+/// read-only client. Attaches as an observer, follows the stream with the portable
+/// core and prints the verified grid as JSON at its target, when the stream ends, or
+/// when it is lost or refused. Exit 0 only when the target was reached (see `watch`);
+/// the printed status says live, ended, last-seen or unavailable.
+fn watch_command(alias: Option<&str>, args: &[String]) -> Result<()> {
+    let (handle, rest) = args.split_first().ok_or_else(|| bad(HELP))?;
+    let mut target = Target::Now;
+    let mut timeout = Duration::from_secs(10);
+    let mut it = rest.iter();
+    while let Some(flag) = it.next() {
+        let value = it.next().ok_or_else(|| bad(HELP))?;
+        match flag.as_str() {
+            "--until" => {
+                target = Target::Sequence(value.parse().map_err(|_| bad("invalid sequence"))?)
+            }
+            "--quiet" => {
+                target = Target::Quiet(Duration::from_millis(
+                    value.parse().map_err(|_| bad("invalid quiet time"))?,
+                ))
+            }
+            "--timeout" => {
+                timeout = Duration::from_millis(value.parse().map_err(|_| bad("invalid timeout"))?)
+            }
+            _ => return Err(bad(HELP)),
+        }
+    }
+    let mut c = start(alias)?;
+    let mut w = c.stdin.take().unwrap();
+    let r = c.stdout.take().unwrap();
+    send(
+        &mut w,
+        CAPS,
+        0,
+        &serde_json::to_vec(&["attach", handle.as_str(), "observe"])?,
+    )?;
+    let (replica, reached) = watch(r, target, timeout);
+    drop(w);
+    let _ = c.kill();
+    let _ = c.wait();
+    println!("{}", watch_json(&replica));
+    if reached {
+        Ok(())
+    } else {
+        Err(bad("target not reached; see status"))
+    }
+}
+/// Follows one attachment until `timeout`, which covers the handshake too. Returns
+/// the replica and whether the target was reached: a live screen at the target, or a
+/// stream the host ended at or before a first cut or quiet target. A stream that ended
+/// before `--until SEQUENCE`, or whose first screen is already past it, did not reach
+/// it.
+///
+/// The relay sends its profile, the first screen, then any end the owner had already
+/// decided, and only then acknowledges the attachment (`bridge`). So the first screen
+/// is answered as live only once that acknowledgement or a later update shows the
+/// stream had not ended there, and no timer guesses about an end. A target reached
+/// before that is kept, so the screen printed is the one at the target.
+pub(super) fn watch(
+    mut reader: impl Read + Send + 'static,
+    target: Target,
+    timeout: Duration,
+) -> (view::Replica, bool) {
+    let deadline = Instant::now() + timeout;
+    let mut replica = view::Replica::default();
+    let attachment = replica.attach();
+    let (tx, rx) = mpsc::sync_channel::<Incoming>(64);
+    thread::spawn(move || {
+        loop {
+            let r = super::protocol::read(&mut reader);
+            let done = r.is_err();
+            if tx.send(r).is_err() || done {
+                break;
+            }
+        }
+    });
+    let (mut profile, mut attached) = (false, false);
+    // The replica as it was live at `--until SEQUENCE`, before it was known whether
+    // the stream had already ended at that screen.
+    let mut at_target: Option<view::Replica> = None;
+    loop {
+        // Acknowledged after any decided end, or updated past the first screen: an
+        // ended stream sends nothing after its end, so it had not ended here.
+        let confirmed = |seq: u64| attached || replica.first_sequence().is_some_and(|f| seq > f);
+        match (replica.status(), target) {
+            (view::Status::Ended { seq }, Target::Sequence(u)) => {
+                return match at_target.take() {
+                    Some(at) if seq != u => (at, true),
+                    _ => (replica, seq == u),
+                };
+            }
+            (view::Status::Ended { .. }, _) => return (replica, true),
+            (view::Status::Live { seq }, Target::Now) if confirmed(seq) => {
+                return (replica, true);
+            }
+            // Sequences rise by one per event, so a live replica cannot skip its target.
+            (view::Status::Live { seq }, Target::Sequence(u)) if seq == u => {
+                if confirmed(seq) {
+                    return (replica, true);
+                }
+                at_target = Some(replica.clone());
+            }
+            // Past the target: live there if this replica passed through it. If it
+            // started past it, the answer is "not reached", given once it is known
+            // whether this screen is live or the stream's end. (A kept target is the
+            // first screen, so any later one is already known live.)
+            (view::Status::Live { seq }, Target::Sequence(u)) if seq > u && confirmed(seq) => {
+                return match at_target.take() {
+                    Some(at) => (at, true),
+                    None => (replica, false),
+                };
+            }
+            (
+                view::Status::LastSeen { .. }
+                | view::Status::Unavailable { .. }
+                | view::Status::Disconnected,
+                _,
+            ) => return (replica, false),
+            _ => {}
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            replica.lost(attachment, "timed out before the target");
+            continue;
+        }
+        // A quiet period counts only once the screen is known to be live.
+        let live = matches!(replica.status(), view::Status::Live { seq } if confirmed(seq));
+        let wait = match target {
+            Target::Quiet(q) if live => left.min(q),
+            _ => left,
+        };
+        let m = match rx.recv_timeout(wait) {
+            Ok(m) => m,
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(bad("closed")),
+            // Quiet means a whole quiet period passed, not a deadline that cut it short.
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if live && matches!(target, Target::Quiet(q) if q == wait) {
+                    return (replica, true);
+                }
+                continue;
+            }
+        };
+        match m {
+            Ok((CAPS, _, p)) if !profile && p == PROFILE => profile = true,
+            Ok((kind, _, p)) if !profile => replica.lost(
+                attachment,
+                &if kind == ERR {
+                    clean(&p)
+                } else {
+                    "incompatible or missing attachment profile".into()
+                },
+            ),
+            Ok((ACK, _, _)) => attached = true,
+            // A reply to a history request is not part of the view.
+            Ok((PAGE, _, _)) => {}
+            Ok((kind, seq, p)) => {
+                let _ = replica.frame(attachment, kind, seq, &p);
+            }
+            Err(_) => replica.lost(attachment, "connection lost; execution outcome unknown"),
+        }
+    }
+}
+pub(super) fn watch_json(replica: &view::Replica) -> String {
+    let g = replica.grid();
+    let (status, seq, why) = match replica.status() {
+        view::Status::Disconnected => ("disconnected", None, None),
+        view::Status::Synchronizing => ("synchronizing", None, None),
+        view::Status::Live { seq } => ("live", Some(seq), None),
+        view::Status::Ended { seq } => ("ended", Some(seq), None),
+        view::Status::LastSeen { seq, why } => ("last-seen", Some(seq), Some(why)),
+        view::Status::Unavailable { why } => ("unavailable", None, Some(why)),
+    };
+    serde_json::json!({
+        "status": status,
+        "sequence": seq,
+        "why": why,
+        "first_sequence": replica.first_sequence(),
+        "updates": replica.updates(),
+        "columns": g.meta[0],
+        "rows": g.meta[1],
+        "cursor": [g.meta[2], g.meta[3]],
+        "alternate_screen": g.meta[4] == 1,
+        "cursor_visible": g.meta[5] == 1,
+        "history_rows": g.meta[8],
+        "mouse": g.meta[9],
+        "text": view::text(g),
+        "widths": view::widths(g),
+    })
+    .to_string()
 }
 pub(super) fn management_output<'a>(operation: &str, b: &'a [u8]) -> Result<(&'a str, bool)> {
     let out = std::str::from_utf8(b)
@@ -565,13 +793,15 @@ fn interactive(w: &mut impl Write, mut reader: impl Read + Send + 'static) -> Re
             bad("incompatible attachment profile")
         });
     }
-    let (k, mut seq, p) = super::protocol::read(&mut reader)?;
-    let bootstrap = seq;
+    let (k, seq, p) = super::protocol::read(&mut reader)?;
     if k != ROWS {
         return Err(bad("missing initial viewport"));
     }
-    let mut view = wire::View::default();
-    view.apply(&p).map_err(bad)?;
+    let mut replica = view::Replica::default();
+    let attachment = replica.attach();
+    replica
+        .frame(attachment, k, seq, &p)
+        .map_err(|e| refused(&e))?;
     let _signals = signals::Guard::install()?;
     let _tty = Tty::new()?;
     {
@@ -601,7 +831,7 @@ fn interactive(w: &mut impl Write, mut reader: impl Read + Send + 'static) -> Re
     let mut ended = false;
     let mut write_failed = false;
     let mut mouse_mode = 0u16;
-    paint(&Default::default(), &view, &notice, geo, true)?;
+    paint(&Default::default(), replica.grid(), &notice, geo, true)?;
     loop {
         if signals::STOP.load(std::sync::atomic::Ordering::Relaxed) {
             return Ok(());
@@ -617,12 +847,10 @@ fn interactive(w: &mut impl Write, mut reader: impl Read + Send + 'static) -> Re
             let (k, n, p) = msg.map_err(|_| bad("disconnected; execution outcome unknown"))?;
             match k {
                 ROWS => {
-                    if n != seq.checked_add(1).ok_or_else(|| bad("sequence overflow"))? {
-                        return Err(bad("update gap; detach and reattach"));
-                    }
-                    seq = n;
-                    old.get_or_insert_with(|| view.clone());
-                    view.apply(&p).map_err(bad)?;
+                    old.get_or_insert_with(|| replica.grid().clone());
+                    replica
+                        .frame(attachment, ROWS, n, &p)
+                        .map_err(|e| refused(&e))?;
                     redraw = true
                 }
                 ACK => {
@@ -650,13 +878,20 @@ fn interactive(w: &mut impl Write, mut reader: impl Read + Send + 'static) -> Re
                     redraw = true;
                 }
                 ERR => {
+                    // The core decides: an error from the relay (sequence 0) is a
+                    // notice; one from the owner ends this view with its reason.
+                    replica
+                        .frame(attachment, ERR, n, &p)
+                        .map_err(|e| refused(&e))?;
                     notice = clean(&p);
                     page = None;
                     old = Some(Default::default());
                     redraw = true
                 }
                 END => {
-                    end_sequence(bootstrap, seq, n)?;
+                    replica
+                        .frame(attachment, END, n, &[])
+                        .map_err(|e| refused(&e))?;
                     ended = true;
                     page = None;
                     old = Some(Default::default());
@@ -680,7 +915,7 @@ fn interactive(w: &mut impl Write, mut reader: impl Read + Send + 'static) -> Re
         if write_failed && !ended {
             // The relay's read half can close before its last rows reach our reader.
             // No further writes or retries: finish only on an actual host END.
-            drain_end(&rx, bootstrap, &mut seq, &mut view)?;
+            drain_end(&rx, &mut replica, attachment)?;
             ended = true;
             ctl = false;
             page = None;
@@ -689,7 +924,7 @@ fn interactive(w: &mut impl Write, mut reader: impl Read + Send + 'static) -> Re
             redraw = true;
         }
         let desired = if ctl && !ended && page.is_none() {
-            view.meta[9]
+            replica.grid().meta[9]
         } else {
             0
         };
@@ -742,7 +977,13 @@ fn interactive(w: &mut impl Write, mut reader: impl Read + Send + 'static) -> Re
                 )?;
                 out.flush()?
             } else {
-                paint(old.as_ref().unwrap_or(&view), &view, &notice, geo, changed)?;
+                paint(
+                    old.as_ref().unwrap_or(replica.grid()),
+                    replica.grid(),
+                    &notice,
+                    geo,
+                    changed,
+                )?;
             }
         }
         let mut f = [
@@ -785,13 +1026,13 @@ fn interactive(w: &mut impl Write, mut reader: impl Read + Send + 'static) -> Re
             0
         };
         let limit = geo.1.saturating_sub(1).clamp(1, 64);
-        let last = (view.meta[8] as u32).saturating_sub(limit as u32);
+        let last = (replica.grid().meta[8] as u32).saturating_sub(limit as u32);
         if let Some((start, cut, _)) = &page {
             if n > 0 {
                 let (s, t) = match bytes[0] {
                     b'q' | 27 => {
                         page = None;
-                        paint(&Default::default(), &view, &notice, geo, true)?;
+                        paint(&Default::default(), replica.grid(), &notice, geo, true)?;
                         continue;
                     }
                     b'[' => (start.saturating_sub(limit as u32), *cut),
@@ -823,18 +1064,19 @@ fn interactive(w: &mut impl Write, mut reader: impl Read + Send + 'static) -> Re
     }
 }
 type Incoming = Result<(u8, u64, Vec<u8>)>;
-fn end_sequence(bootstrap: u64, seq: u64, end: u64) -> Result<()> {
-    if seq.checked_add(1) == Some(end) || (seq == bootstrap && end == bootstrap) {
-        Ok(())
-    } else {
-        Err(bad("final update gap; reattach"))
+fn refused(e: &view::Refused) -> std::io::Error {
+    match e {
+        view::Refused::Retired => bad("frame from a retired attachment"),
+        // The reason can be the host's own text: no control characters reach the terminal.
+        view::Refused::Lost(why) => bad(&format!("{}; reattach", clean(why.as_bytes()))),
     }
 }
+/// After our write side failed: keep applying what the host already sent, and finish
+/// only on an actual end from it.
 fn drain_end(
     rx: &mpsc::Receiver<Incoming>,
-    bootstrap: u64,
-    seq: &mut u64,
-    view: &mut wire::View,
+    replica: &mut view::Replica,
+    attachment: u64,
 ) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(2);
     let unknown = || bad("connection lost; last input delivery and execution outcome unknown");
@@ -847,15 +1089,15 @@ fn drain_end(
             .map_err(|_| unknown())?
             .map_err(|_| unknown())?;
         match kind {
-            ROWS => {
-                if Some(n) != seq.checked_add(1) {
-                    return Err(bad("update gap; reattach"));
+            ROWS | END | ERR => {
+                replica
+                    .frame(attachment, kind, n, &payload)
+                    .map_err(|e| refused(&e))?;
+                if kind == END {
+                    return Ok(());
                 }
-                view.apply(&payload).map_err(bad)?;
-                *seq = n;
             }
-            END => return end_sequence(bootstrap, *seq, n),
-            ACK | ERR | PAGE => {}
+            ACK | PAGE => {}
             _ => return Err(bad("invalid final update")),
         }
     }
@@ -863,25 +1105,252 @@ fn drain_end(
 #[cfg(test)]
 mod final_frames {
     use super::*;
+    fn row(c: u8) -> Vec<u8> {
+        vec![0, 0, 0, 1, 0, c, 0, 0]
+    }
+    fn live_at(seq: u64) -> (view::Replica, u64) {
+        let mut r = view::Replica::default();
+        let g = r.attach();
+        let first = wire::delta([1, 1, 0, 0, 0, 0, 0, 0, 0, 0], &[(0, row(b'A'))]);
+        r.frame(g, ROWS, seq, &first).unwrap();
+        (r, g)
+    }
+    #[test]
+    fn a_reason_from_the_host_reaches_the_terminal_without_control_characters() {
+        let e = refused(&view::Refused::Lost(
+            "\x1b]0;owned\x07\x1b[2Jgone\u{9b}31m".into(),
+        ));
+        assert!(!e.to_string().chars().any(char::is_control), "{e:?}");
+        assert!(e.to_string().contains("gone"), "{e}");
+    }
     #[test]
     fn closed_input_keeps_final_rows_and_requires_explicit_end() {
         let (tx, rx) = mpsc::channel();
-        let row = vec![0, 0, 0, 1, 0, b'X', 0, 0];
-        let update = wire::delta([1, 1, 0, 0, 0, 0, 0, 0, 0, 0], &[(0, row.clone())]);
+        let update = wire::delta([1, 1, 0, 0, 0, 0, 0, 0, 0, 0], &[(0, row(b'X'))]);
         tx.send(Ok((ROWS, 8, update))).unwrap();
         tx.send(Ok((END, 9, vec![]))).unwrap();
         drop(tx);
-        let mut view = wire::View::default();
-        let mut seq = 7;
-        drain_end(&rx, 7, &mut seq, &mut view).unwrap();
-        assert_eq!(view.rows, vec![row]);
-        assert_eq!(seq, 8);
-        assert!(drain_end(&rx, 7, &mut seq, &mut view).is_err());
+        let (mut r, g) = live_at(7);
+        drain_end(&rx, &mut r, g).unwrap();
+        assert_eq!(r.grid().rows, vec![row(b'X')]);
+        assert_eq!(r.status(), view::Status::Ended { seq: 9 });
+        // No end at all: the outcome stays unknown.
+        let (_tx, rx) = mpsc::channel::<Incoming>();
+        let (mut r, g) = live_at(7);
+        drop(_tx);
+        assert!(drain_end(&rx, &mut r, g).is_err());
+        // An end that skips a sequence is a gap, not a final screen.
         let (tx, rx) = mpsc::channel();
         tx.send(Ok((END, 10, vec![]))).unwrap();
-        assert!(drain_end(&rx, 7, &mut seq, &mut view).is_err());
-        assert!(end_sequence(7, 8, 8).is_err());
-        assert!(end_sequence(7, 7, 7).is_ok());
+        let (mut r, g) = live_at(7);
+        assert!(drain_end(&rx, &mut r, g).is_err());
+    }
+    #[test]
+    fn while_draining_a_refused_command_is_ignored_and_an_error_from_the_owner_is_not() {
+        let (tx, rx) = mpsc::channel();
+        tx.send(Ok((ERR, 0, b"read-only: take control first".to_vec())))
+            .unwrap();
+        tx.send(Ok((END, 8, vec![]))).unwrap();
+        let (mut r, g) = live_at(7);
+        drain_end(&rx, &mut r, g).unwrap();
+        assert_eq!(r.status(), view::Status::Ended { seq: 8 });
+        let (tx, rx) = mpsc::channel();
+        tx.send(Ok((
+            ERR,
+            8,
+            b"cell outside supported projection limits".to_vec(),
+        )))
+        .unwrap();
+        tx.send(Ok((END, 9, vec![]))).unwrap();
+        let (mut r, g) = live_at(7);
+        let e = drain_end(&rx, &mut r, g).unwrap_err();
+        assert!(e.to_string().contains("projection"), "{e}");
+        assert!(matches!(r.status(), view::Status::LastSeen { seq: 7, .. }));
+    }
+}
+#[cfg(test)]
+mod watching {
+    use super::*;
+    fn screen(c: u8) -> Vec<u8> {
+        wire::delta(
+            [1, 1, 0, 0, 0, 0, 0, 0, 0, 0],
+            &[(0, vec![0, 0, 0, 1, 0, c, 0, 0])],
+        )
+    }
+    /// Runs `watch` against frames the relay side writes, and fails instead of hanging.
+    fn run_replica(
+        target: Target,
+        timeout_ms: u64,
+        relay: impl FnOnce(&mut UnixStream) + Send + 'static,
+    ) -> (view::Replica, bool) {
+        let (mut host, client) = UnixStream::pair().unwrap();
+        thread::spawn(move || relay(&mut host));
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = tx.send(watch(client, target, Duration::from_millis(timeout_ms)));
+        });
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("watch did not end")
+    }
+    fn run(
+        target: Target,
+        timeout_ms: u64,
+        relay: impl FnOnce(&mut UnixStream) + Send + 'static,
+    ) -> (view::Status, bool) {
+        let (r, reached) = run_replica(target, timeout_ms, relay);
+        (r.status(), reached)
+    }
+    fn hello(w: &mut UnixStream) {
+        send(w, CAPS, 0, PROFILE).unwrap();
+    }
+    #[test]
+    fn a_watch_ends_when_its_first_screen_never_comes() {
+        // Nothing at all, not even the profile.
+        let (s, ok) = run(Target::Now, 100, |_| thread::sleep(Duration::from_secs(2)));
+        assert!(
+            !ok && matches!(s, view::Status::Unavailable { .. }),
+            "{s:?}"
+        );
+        // The profile, then silence, with and without time to wait.
+        for timeout in [0, 100] {
+            let (s, ok) = run(Target::Now, timeout, |w| {
+                hello(w);
+                thread::sleep(Duration::from_secs(2))
+            });
+            assert!(
+                !ok && matches!(s, view::Status::Unavailable { .. }),
+                "{s:?}"
+            );
+        }
+        // The profile, then the connection closes.
+        let (s, ok) = run(Target::Now, 2000, hello);
+        assert!(
+            !ok && matches!(s, view::Status::Unavailable { .. }),
+            "{s:?}"
+        );
+        // A refusal instead of the profile keeps its reason.
+        let (s, ok) = run(Target::Now, 2000, |w| {
+            send(w, ERR, 0, b"no such running terminal").unwrap()
+        });
+        assert!(!ok, "{s:?}");
+        assert_eq!(
+            s,
+            view::Status::Unavailable {
+                why: "no such running terminal".into()
+            }
+        );
+    }
+    #[test]
+    fn a_live_screen_is_answered_once_the_relay_has_attached() {
+        let (s, ok) = run(Target::Now, 2000, |w| {
+            hello(w);
+            send(w, ROWS, 7, &screen(b'a')).unwrap();
+            send(w, ACK, 0, b"observer").unwrap();
+            thread::sleep(Duration::from_secs(2))
+        });
+        assert!(ok, "{s:?}");
+        assert_eq!(s, view::Status::Live { seq: 7 });
+    }
+    #[test]
+    fn a_stream_that_ended_before_the_attach_is_reported_as_ended() {
+        // The relay delivers an end it knows of before its acknowledgement, however
+        // late; the watcher waits for that order, not for a timer.
+        let ended = |w: &mut UnixStream| {
+            hello(w);
+            send(w, ROWS, 7, &screen(b'a')).unwrap();
+            thread::sleep(Duration::from_millis(150));
+            send(w, END, 7, b"PTY ended").unwrap();
+            send(w, ACK, 0, b"observer").unwrap();
+        };
+        let (s, ok) = run(Target::Now, 2000, ended);
+        assert!(ok, "{s:?}");
+        assert_eq!(s, view::Status::Ended { seq: 7 });
+        let (s, ok) = run(Target::Sequence(7), 2000, ended);
+        assert!(ok && s == view::Status::Ended { seq: 7 }, "{s:?}");
+        // A later sequence will never come.
+        let (s, ok) = run(Target::Sequence(8), 2000, ended);
+        assert!(!ok && s == view::Status::Ended { seq: 7 }, "{s:?}");
+        // An earlier one has passed, and the screen is still reported as ended.
+        let (s, ok) = run(Target::Sequence(5), 2000, ended);
+        assert!(!ok && s == view::Status::Ended { seq: 7 }, "{s:?}");
+    }
+    #[test]
+    fn a_live_stream_that_started_past_the_target_is_not_reached_at_once() {
+        // Answered as soon as the acknowledgement says the screen is live, not at the
+        // deadline.
+        let started = Instant::now();
+        let (s, ok) = run(Target::Sequence(5), 3000, |w| {
+            hello(w);
+            send(w, ROWS, 9, &screen(b'a')).unwrap();
+            send(w, ACK, 0, b"observer").unwrap();
+            thread::sleep(Duration::from_secs(4))
+        });
+        assert!(!ok && s == view::Status::Live { seq: 9 }, "{s:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "waited for the deadline"
+        );
+    }
+    #[test]
+    fn quiet_is_reached_only_after_a_whole_quiet_period() {
+        // Updates every 30 ms until well past the deadline: never quiet.
+        let (s, ok) = run(Target::Quiet(Duration::from_millis(200)), 500, |w| {
+            hello(w);
+            send(w, ROWS, 7, &screen(b'a')).unwrap();
+            send(w, ACK, 0, b"observer").unwrap();
+            for seq in 8..60 {
+                thread::sleep(Duration::from_millis(30));
+                if send(w, ROWS, seq, &screen(b'b')).is_err() {
+                    return;
+                }
+            }
+        });
+        assert!(!ok, "{s:?}");
+        assert!(matches!(s, view::Status::LastSeen { .. }), "{s:?}");
+        // One screen, then silence.
+        let (s, ok) = run(Target::Quiet(Duration::from_millis(100)), 2000, |w| {
+            hello(w);
+            send(w, ROWS, 7, &screen(b'a')).unwrap();
+            send(w, ACK, 0, b"observer").unwrap();
+            thread::sleep(Duration::from_secs(2))
+        });
+        assert!(ok && s == view::Status::Live { seq: 7 }, "{s:?}");
+    }
+    #[test]
+    fn updates_that_arrive_before_the_acknowledgement_still_reach_their_target() {
+        // The relay can pass on updates before it acknowledges the attachment.
+        let racing = |w: &mut UnixStream| {
+            hello(w);
+            send(w, ROWS, 7, &screen(b'a')).unwrap();
+            send(w, ROWS, 8, &screen(b'b')).unwrap();
+            send(w, ROWS, 9, &screen(b'c')).unwrap();
+            send(w, ACK, 0, b"observer").unwrap();
+            thread::sleep(Duration::from_secs(2))
+        };
+        for (u, cell) in [(7, "a"), (8, "b"), (9, "c")] {
+            let (r, ok) = run_replica(Target::Sequence(u), 2000, racing);
+            assert!(ok, "{u}: {:?}", r.status());
+            assert_eq!(r.status(), view::Status::Live { seq: u });
+            // The screen printed is the one at the target, not a later one.
+            assert_eq!(view::text(r.grid()), [cell], "{u}");
+        }
+        let (s, ok) = run(Target::Now, 2000, racing);
+        assert!(ok && matches!(s, view::Status::Live { .. }), "{s:?}");
+    }
+    #[test]
+    fn a_stream_that_ends_while_watched_reports_the_end_at_its_own_sequence() {
+        let ends = |w: &mut UnixStream| {
+            hello(w);
+            send(w, ROWS, 7, &screen(b'a')).unwrap();
+            send(w, ACK, 0, b"observer").unwrap();
+            send(w, ROWS, 8, &screen(b'b')).unwrap();
+            send(w, END, 9, b"PTY ended").unwrap();
+        };
+        // A later attachment to the ended stream reports this end at 9 too.
+        let (s, ok) = run(Target::Sequence(9), 2000, ends);
+        assert!(ok && s == view::Status::Ended { seq: 9 }, "{s:?}");
+        let (s, ok) = run(Target::Sequence(8), 2000, ends);
+        assert!(ok && s == view::Status::Live { seq: 8 }, "{s:?}");
     }
 }
 fn page_request(w: &mut impl Write, start: u32, limit: u16, cut: u64) -> Result<()> {
