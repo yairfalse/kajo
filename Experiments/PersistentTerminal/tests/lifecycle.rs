@@ -1038,13 +1038,13 @@ fn two_clients_show_the_same_expected_grid_at_the_same_host_sequence() -> R<()> 
     let _cleanup = Cleanup(&l, &id);
     // Wide and combining text, a visit to the alternate screen, then a stable screen.
     // One step at a time, so each reaches the clients as its own update, and a pause on
-    // the alternate screen until the test has looked at it.
+    // the alternate screen until the test, having looked at it, types a line.
     fs::write(
         l.d.join("fixture.sh"),
         "printf '\\033[2J\\033[H'; sleep 0.3\n\
          printf 'wide:\\347\\225\\214|combining:e\\314\\201|end\\r\\n'; sleep 0.3\n\
          printf '\\033[?1049h\\033[2J\\033[Halternate screen text'; echo on > on-alt\n\
-         while [ ! -e go ]; do sleep 0.05; done\n\
+         read line\n\
          printf '\\033[?1049l'; sleep 0.3\n\
          printf 'after-alt\\r\\n'\n\
          echo done > fixture-done\n\
@@ -1071,7 +1071,7 @@ fn two_clients_show_the_same_expected_grid_at_the_same_host_sequence() -> R<()> 
         .ok_or("no alternate-screen sequence")?;
     let alt_text: Vec<String> = serde_json::from_value(alt["text"].clone())?;
     assert_eq!(alt_text[0], "alternate screen text", "{alt}");
-    fs::write(l.d.join("go"), "")?;
+    p.send(5, b"\n")?;
     l.file("fixture-done")?;
     // The writer resizes while both are watching.
     p.send(6, &[90, 0, 28, 0])?;
@@ -1087,6 +1087,10 @@ fn two_clients_show_the_same_expected_grid_at_the_same_host_sequence() -> R<()> 
         "after-alt".to_owned(),
     ];
     expected_text.resize(28, String::new());
+    // Every cell's width: "wide:" narrow, the wide character and its spacer, then
+    // "|combining:", e with its accent in one cell, "|end" and the empty rest narrow.
+    let mut expected_widths = vec!["0".repeat(90); 28];
+    expected_widths[0] = format!("0000012{}", "0".repeat(83));
     // a and b started before the fixture and are live at the host's final sequence.
     // The core shows live only after every update in between, so they applied each
     // one, including the alternate screen at `on_alt`, and the count says so.
@@ -1108,10 +1112,7 @@ fn two_clients_show_the_same_expected_grid_at_the_same_host_sequence() -> R<()> 
     for (who, v) in [("a", &a), ("b", &b), ("late", &c)] {
         assert_eq!(v["status"], "live", "{who}: {v}");
         let widths: Vec<String> = serde_json::from_value(v["widths"].clone())?;
-        assert_eq!(widths.len(), 28, "{who}");
-        // "wide:" narrow, the wide character and its spacer, then narrow cells.
-        assert!(widths[0].starts_with("0000012000"), "{who}: {}", widths[0]);
-        assert_eq!(widths[0].len(), 90, "{who}");
+        assert_eq!(widths, expected_widths, "{who}");
         assert_eq!(
             v["sequence"].as_u64(),
             Some(host_seq),

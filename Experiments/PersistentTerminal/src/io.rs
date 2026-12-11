@@ -258,6 +258,8 @@ fn all_pids() -> io::Result<Vec<i32>> {
 }
 /// Whether a process that has not exited is in group `pgid`. macOS answers `getpgid`
 /// for an exited, unreaped process with "no such process", so those do not count.
+/// (Linux answers for them, but it also signals such a group without error, so Stop
+/// never asks there.)
 fn group_has_live_member(pgid: i32) -> io::Result<bool> {
     Ok(all_pids()?
         .into_iter()
@@ -423,23 +425,63 @@ pub fn write_within(mut f: &File, b: &[u8], patience: std::time::Duration) -> io
 #[cfg(test)]
 mod stopping {
     use super::*;
+    const STAND_IN: &str = "KAJO_TEST_STAND_IN_SHELL";
+    /// Run by the test below in its own process, as the leader of a PTY session: a
+    /// stand-in shell that gives the terminal to a job, lets the job exit and never
+    /// reaps it, as a real shell paused by Stop at that moment cannot. Writes the job's
+    /// PID to the file `STAND_IN` names. Does nothing in an ordinary test run.
+    #[test]
+    fn stand_in_shell_for_the_stop_test() {
+        let Some(ready) = std::env::var_os(STAND_IN) else {
+            return;
+        };
+        let job = unsafe {
+            let mut go = [0; 2];
+            assert_eq!(libc::pipe(go.as_mut_ptr()), 0);
+            let job = libc::fork();
+            if job == 0 {
+                // Only async-signal-safe calls between fork and exit: this process
+                // has other threads.
+                libc::close(go[1]);
+                libc::setpgid(0, 0);
+                let mut b = 0u8;
+                libc::read(go[0], (&raw mut b).cast(), 1);
+                libc::_exit(0);
+            }
+            assert!(job > 0);
+            libc::close(go[0]);
+            libc::setpgid(job, job);
+            assert_eq!(libc::tcsetpgrp(0, job), 0, "{}", io::Error::last_os_error());
+            libc::write(go[1], b"x".as_ptr().cast(), 1);
+            libc::close(go[1]);
+            job
+        };
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        fs::write(ready, format!("{job}\n")).unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(30));
+    }
     #[test]
     fn stop_ends_a_shell_whose_foreground_job_exited_but_is_not_yet_reaped() {
-        // A stand-in shell gives the terminal to a job, lets the job exit and never
-        // reaps it, as a real shell paused by Stop at that moment cannot.
         let ready = std::env::temp_dir().join(format!("kajo-zombie-fg-{}", std::process::id()));
         let _ = fs::remove_file(&ready);
-        let mut cmd = Command::new("/usr/bin/perl");
-        cmd.arg("-MPOSIX").arg("-e").arg(
-            r#"pipe(my $r, my $w); my $job = fork();
-               if ($job == 0) { close $w; setpgid(0, 0); sysread($r, my $b, 1); POSIX::_exit(0) }
-               close $r; setpgid($job, $job);
-               POSIX::tcsetpgrp(0, $job) or die "tcsetpgrp: $!";
-               syswrite($w, "x"); close $w; sleep 1;
-               open(my $f, ">", $ARGV[0]) or die; print $f "$job\n"; close $f; sleep 30"#,
-        );
-        cmd.arg(&ready);
-        let (mut shell, master) = in_pty(cmd).unwrap();
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "--exact",
+            "io::stopping::stand_in_shell_for_the_stop_test",
+            "--nocapture",
+        ])
+        .env(STAND_IN, &ready);
+        /// Ends the stand-in shell and removes its file even when an assertion fails.
+        struct Cleanup(Child, std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+                let _ = fs::remove_file(&self.1);
+            }
+        }
+        let (shell, master) = in_pty(cmd).unwrap();
+        let shell = Cleanup(shell, ready.clone());
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         let job: i32 = loop {
             if let Ok(s) = fs::read_to_string(&ready)
@@ -453,12 +495,10 @@ mod stopping {
             );
             std::thread::sleep(std::time::Duration::from_millis(20));
         };
-        let _ = fs::remove_file(&ready);
         // The terminal's foreground group is the exited, unreaped job.
         assert_eq!(unsafe { tcgetpgrp(master.as_raw_fd()) }, job);
-        let stopped = stop_groups(&master, &shell);
-        let _ = shell.kill();
-        let _ = shell.wait();
+        let stopped = stop_groups(&master, &shell.0);
+        drop(shell);
         assert_eq!(stopped.unwrap(), 0, "nothing in that group was left to end");
     }
 }
