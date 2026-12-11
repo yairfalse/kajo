@@ -184,6 +184,11 @@ pub fn spawn(dir: &Path) -> io::Result<(Child, File)> {
             cmd.env(k, v);
         }
     }
+    in_pty(cmd)
+}
+/// Starts `cmd` as the leader of a new session whose controlling terminal is a new
+/// PTY, and returns it with the PTY's master side.
+fn in_pty(mut cmd: Command) -> io::Result<(Child, File)> {
     let (mut m, mut s) = (-1, -1);
     let w = Win {
         row: 24,
@@ -227,8 +232,8 @@ pub fn size(master: &File, c: u16, r: u16) -> io::Result<()> {
         Ok(())
     }
 }
-/// Process groups whose session is `sid`, read from the kernel now.
-fn session_groups(sid: i32) -> io::Result<Vec<i32>> {
+/// Every process the kernel lists now; on macOS this includes exited, unreaped ones.
+fn all_pids() -> io::Result<Vec<i32>> {
     #[cfg(target_os = "linux")]
     let pids: Vec<i32> = fs::read_dir("/proc")?
         .filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok())
@@ -249,6 +254,18 @@ fn session_groups(sid: i32) -> io::Result<Vec<i32>> {
         buf.truncate(n as usize);
         buf
     };
+    Ok(pids)
+}
+/// Whether a process that has not exited is in group `pgid`. macOS answers `getpgid`
+/// for an exited, unreaped process with "no such process", so those do not count.
+fn group_has_live_member(pgid: i32) -> io::Result<bool> {
+    Ok(all_pids()?
+        .into_iter()
+        .any(|p| p > 1 && unsafe { libc::getpgid(p) } == pgid))
+}
+/// Process groups whose session is `sid`, read from the kernel now.
+fn session_groups(sid: i32) -> io::Result<Vec<i32>> {
+    let pids = all_pids()?;
     let mut groups = Vec::new();
     for pid in pids {
         if pid > 1 && unsafe { libc::getsid(pid) } == sid {
@@ -274,10 +291,13 @@ pub fn stop_groups(master: &File, child: &Child) -> io::Result<usize> {
             return Ok(());
         }
         let e = io::Error::last_os_error();
-        if e.raw_os_error() == Some(libc::ESRCH) {
-            Ok(())
-        } else {
-            Err(e)
+        match e.raw_os_error() {
+            Some(libc::ESRCH) => Ok(()),
+            // macOS refuses a signal to a group whose members have all exited but are
+            // not reaped, as when the paused shell has not collected its last job.
+            // Nothing in such a group is left to end.
+            Some(libc::EPERM) if !group_has_live_member(pgid)? => Ok(()),
+            _ => Err(e),
         }
     };
     let pid = child.id() as i32;
@@ -398,6 +418,48 @@ pub fn write_within(mut f: &File, b: &[u8], patience: std::time::Duration) -> io
             "the program is not reading: {done} of {} bytes reached the terminal; do not retry",
             b.len()
         )))
+    }
+}
+#[cfg(test)]
+mod stopping {
+    use super::*;
+    #[test]
+    fn stop_ends_a_shell_whose_foreground_job_exited_but_is_not_yet_reaped() {
+        // A stand-in shell gives the terminal to a job, lets the job exit and never
+        // reaps it, as a real shell paused by Stop at that moment cannot.
+        let ready = std::env::temp_dir().join(format!("kajo-zombie-fg-{}", std::process::id()));
+        let _ = fs::remove_file(&ready);
+        let mut cmd = Command::new("/usr/bin/perl");
+        cmd.arg("-MPOSIX").arg("-e").arg(
+            r#"pipe(my $r, my $w); my $job = fork();
+               if ($job == 0) { close $w; setpgid(0, 0); sysread($r, my $b, 1); POSIX::_exit(0) }
+               close $r; setpgid($job, $job);
+               POSIX::tcsetpgrp(0, $job) or die "tcsetpgrp: $!";
+               syswrite($w, "x"); close $w; sleep 1;
+               open(my $f, ">", $ARGV[0]) or die; print $f "$job\n"; close $f; sleep 30"#,
+        );
+        cmd.arg(&ready);
+        let (mut shell, master) = in_pty(cmd).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let job: i32 = loop {
+            if let Ok(s) = fs::read_to_string(&ready)
+                && let Ok(job) = s.trim().parse()
+            {
+                break job;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "stand-in shell not ready"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        let _ = fs::remove_file(&ready);
+        // The terminal's foreground group is the exited, unreaped job.
+        assert_eq!(unsafe { tcgetpgrp(master.as_raw_fd()) }, job);
+        let stopped = stop_groups(&master, &shell);
+        let _ = shell.kill();
+        let _ = shell.wait();
+        assert_eq!(stopped.unwrap(), 0, "nothing in that group was left to end");
     }
 }
 #[cfg(test)]
