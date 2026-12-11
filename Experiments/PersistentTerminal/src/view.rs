@@ -34,7 +34,7 @@ pub enum Refused {
     Lost(String),
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Replica {
     generation: u64,
     /// The current attachment has not yet delivered its whole viewport.
@@ -141,12 +141,14 @@ impl Replica {
                 if !fits {
                     return self.fail(format!("final update gap: had {}, got {seq}", self.seq));
                 }
-                self.status = Some(Status::Ended { seq: self.seq });
+                // The end keeps its own sequence, as an attachment made after it reports it.
+                self.status = Some(Status::Ended { seq });
                 Ok(())
             }
-            // The relay answers a refused command with an error at sequence 0, and the
-            // owner numbers every view event from 1: such an error is not about the
-            // view. Any other error is the owner saying why this view ends.
+            // The owner numbers every view event from 1, so an error at sequence 0 is
+            // the relay's: a refused or partly written command, or its own failure. It
+            // is not about the view, which ends only when the owner says so (any other
+            // error) or when the transport closes, as it does after a relay failure.
             ERR if seq == 0 => Ok(()),
             ERR => self.fail(String::from_utf8_lossy(payload).into_owned()),
             _ => self.fail(format!("unexpected frame kind {kind}")),
@@ -290,7 +292,8 @@ mod tests {
         let (mut r, g) = live(9);
         r.frame(g, ROWS, 10, &frame(&[(0, "xy")])).unwrap();
         r.frame(g, END, 11, &[]).unwrap();
-        assert_eq!(r.status(), Status::Ended { seq: 10 });
+        // The end keeps its own sequence, the one a later attachment reports.
+        assert_eq!(r.status(), Status::Ended { seq: 11 });
         // After an update, an end at the old sequence is not valid.
         let (mut r, g) = live(9);
         r.frame(g, ROWS, 10, &frame(&[(0, "xy")])).unwrap();
