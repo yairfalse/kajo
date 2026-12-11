@@ -62,11 +62,7 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str) -> Result<()> {
     // Wait for that outcome before acknowledging the attachment: a client then knows a
     // stream ended before it attached without a timer, and in that case is never told
     // "attached" about a view already lost.
-    let ended = query(INSPECT, [0; 32], vec![]).is_ok_and(|s| {
-        String::from_utf8_lossy(&s)
-            .split(' ')
-            .any(|w| w == "eof=true")
-    });
+    let ended = pty_ended(query(INSPECT, [0; 32], vec![]))?;
     if ended {
         match rx.recv() {
             // Hand the end on to the loop below, which finishes after acknowledging.
@@ -151,6 +147,20 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str) -> Result<()> {
         let _ = query(RELEASE, t, vec![]);
     }
     result
+}
+/// Whether the owner's status (its INSPECT reply) says its PTY has ended. A status
+/// the relay could not read is an error, not "still running": the relay would then
+/// acknowledge at once, an end could follow, and a client would show it as live.
+fn pty_ended(status: Result<Vec<u8>>) -> Result<bool> {
+    let status = status.map_err(|e| {
+        bad(&format!(
+            "terminal state unknown: {}",
+            clean(e.to_string().as_bytes())
+        ))
+    })?;
+    Ok(String::from_utf8_lossy(&status)
+        .split(' ')
+        .any(|w| w == "eof=true"))
 }
 /// Passes the owner's view frames on until its end (true) or until the view breaks.
 fn relay_view(view: &mut UnixStream, out: &Sink) -> bool {
@@ -1192,6 +1202,20 @@ mod final_frames {
         let e = drain_end(&rx, &mut r, g).unwrap_err();
         assert!(e.to_string().contains("projection"), "{e}");
         assert!(matches!(r.status(), view::Status::LastSeen { seq: 7, .. }));
+    }
+}
+#[cfg(test)]
+mod relay_status {
+    use super::*;
+    #[test]
+    fn the_relay_fails_closed_when_it_cannot_read_the_terminal_state() {
+        let ended = b"incarnation=00 pid=7 seq=4 running=false eof=true clients=1".to_vec();
+        let running = b"incarnation=00 pid=7 seq=4 running=true eof=false clients=1".to_vec();
+        assert!(pty_ended(Ok(ended)).unwrap());
+        assert!(!pty_ended(Ok(running)).unwrap());
+        // Not knowing is not "still running": an end it hid could reach a client
+        // after the attachment was acknowledged, and be shown as live.
+        assert!(pty_ended(Err(bad("owner busy; nothing was done; retry"))).is_err());
     }
 }
 #[cfg(test)]
