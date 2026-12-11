@@ -1,6 +1,6 @@
 # When is it the same terminal?
 
-**Kajo 2 / Salomoniko · proposed backbone contract.** This document defines what Kajo may tell a person who leaves work on one device and returns on another. It does not change the shipping shell, select a mobile toolkit, or introduce a wire protocol. [Salomoniko](salomoniko.md) sets the architectural direction; [KPT1](persistent-v0/contract.md) describes the existing experimental implementation. **Today** below means evidenced at `d38530c`; **required** means a condition for the proposed shared client, not a claim that it ships.
+**Kajo 0.3.0 / Salomoniko · proposed backbone contract.** This document defines what Kajo may tell a person who leaves work on one device and returns on another. It does not change the shipping shell, select a mobile toolkit, or introduce a wire protocol. [Salomoniko](salomoniko.md) sets the architectural direction; [KPT1](persistent-v0/contract.md) describes the existing experimental implementation. **Today** below means evidenced at `d38530c`; **required** means a condition for the proposed shared client, not a claim that it ships.
 
 Start a build at the desk. Close the window. Open Kajo on the phone. If the host is reachable, read the build without touching its keyboard. If the host is not reachable, see where the build was running and when it was last observed. If the machine restarted, find the project again without being told that a replacement shell is the original. An ordinary, temporary local shell needs none of this infrastructure.
 

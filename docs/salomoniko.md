@@ -1,4 +1,4 @@
-# Kajo 2 / Salomoniko: one running terminal, several clients
+# Kajo 0.3.0 / Salomoniko: one running terminal, several clients
 
 **Decision proposal, not a release or a selected network stack.** The acceptance story is simple: leave a task running on an independently powered host; check it on an iPhone without taking the keyboard; dictate and deliberately submit a follow-up; reopen the same execution at the desk. Nothing keeps running on a sleeping execution host. Direct desktop shells remain the default and need none of the remote components.
 
