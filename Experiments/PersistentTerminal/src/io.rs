@@ -258,8 +258,10 @@ fn all_pids() -> io::Result<Vec<i32>> {
 }
 /// Whether a process that has not exited is in group `pgid`. macOS answers `getpgid`
 /// for an exited, unreaped process with "no such process", so those do not count.
-/// (Linux answers for them, but it also signals such a group without error, so Stop
-/// never asks there.)
+/// macOS only: Linux signals such a group without error, and there a refused group
+/// can be another user's job hidden from `/proc` (hidepid), which must not count as
+/// gone.
+#[cfg(target_os = "macos")]
 fn group_has_live_member(pgid: i32) -> io::Result<bool> {
     Ok(all_pids()?
         .into_iter()
@@ -298,6 +300,7 @@ pub fn stop_groups(master: &File, child: &Child) -> io::Result<usize> {
             // macOS refuses a signal to a group whose members have all exited but are
             // not reaped, as when the paused shell has not collected its last job.
             // Nothing in such a group is left to end.
+            #[cfg(target_os = "macos")]
             Some(libc::EPERM) if !group_has_live_member(pgid)? => Ok(()),
             _ => Err(e),
         }
