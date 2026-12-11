@@ -1,17 +1,17 @@
-# Linux aarch64, Ubuntu 24.04.5, kernel 6.8.0-155, 2026-12-12, code at commit e6721d8; engine libghostty-vt.so SHA-256 549e7781… as pinned.
-# Command, run six times in a row (all passed): KPT_PROVE_PROJECT=1 cargo test --locked --manifest-path Experiments/PersistentTerminal/Cargo.toml -- --nocapture
+# Linux aarch64, Ubuntu 24.04.5, kernel 6.8.0-155, 2026-12-12, code at commit 69534a6; engine libghostty-vt.so SHA-256 549e7781… as pinned.
+# Command, run six times in a row: KPT_PROVE_PROJECT=1 cargo test --locked --manifest-path Experiments/PersistentTerminal/Cargo.toml -- --nocapture
 # Run 1 in full except cargo's build and binary lines; PIDs and random values as printed. Runs 2 to 6: their result lines.
 ## run 1
 
-running 50 tests
+running 51 tests
 test client::final_frames::a_reason_from_the_host_reaches_the_terminal_without_control_characters ... ok
 test client::final_frames::while_draining_a_refused_command_is_ignored_and_an_error_from_the_owner_is_not ... ok
 test client::final_frames::closed_input_keeps_final_rows_and_requires_explicit_end ... ok
-test client::final_frames::watch_prints_a_reason_from_the_host_without_control_characters_and_bounded ... ok
-test client::relay_status::the_relay_fails_closed_when_it_cannot_read_the_terminal_state ... ok
-test client::renewal::only_the_owners_refusal_ends_control ... ok
 test client::relay_receipts::the_owners_receipt_passes_unchanged_and_everything_else_is_said_plainly ... ok
+test client::renewal::only_the_owners_refusal_ends_control ... ok
+test client::relay_status::the_relay_fails_closed_when_it_cannot_read_the_terminal_state ... ok
 test client::send_exit::a_missing_receipt_is_never_called_not_written ... ok
+test client::final_frames::watch_prints_a_reason_from_the_host_without_control_characters_and_bounded ... ok
 test client::watching::a_live_stream_that_started_past_the_target_is_not_reached_at_once ... ok
 test client::watching::a_stream_that_ends_while_watched_reports_the_end_at_its_own_sequence ... ok
 test client::watching::a_watch_ends_when_its_first_screen_never_comes ... ok
@@ -24,6 +24,7 @@ test display_contract::untrusted_cell_cannot_emit_local_escape ... ok
 test display_contract::wide_cluster_and_continuation_are_host_fields ... ok
 test io::stopping::stand_in_shell_for_the_stop_test ... ignored, a helper process, started by the Stop test below
 test client::watching::a_live_screen_is_answered_once_the_relay_has_attached ... ok
+test io::writes::a_closed_peer_is_seen_at_once_and_an_open_one_is_not ... ok
 test io::writes::a_counted_write_says_exactly_how_many_bytes_went_in ... ok
 test io::writes::a_write_larger_than_the_buffer_completes_once_the_reader_catches_up ... ok
 test io::writes::a_write_nobody_reads_reports_how_much_went_in ... ok
@@ -55,7 +56,7 @@ test client::watching::a_stream_that_ended_before_the_attach_is_reported_as_ende
 test io::stopping::stop_ends_a_shell_whose_foreground_job_exited_but_is_not_yet_reaped ... ok
 test client::watching::quiet_is_reached_only_after_a_whole_quiet_period ... ok
 
-test result: ok. 49 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 1.31s
+test result: ok. 50 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 1.31s
 
 running 1 test
 test an_entirely_absent_series_is_partial_even_when_another_series_completed ... ok
@@ -64,7 +65,7 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
 running 29 tests
 test a_result_position_cannot_be_an_option_or_carry_control_characters ... ok
-receipt under output flood after 2 ms
+receipt under output flood after 0 ms
 stop after the shell exited with a holder alive: stopped; shell had exited; processes still holding the terminal were not signalled
 test a_receipt_still_comes_promptly_while_output_floods ... ok
 test a_shell_that_exited_while_a_job_holds_the_terminal_can_still_be_stopped_and_removed ... ok
@@ -72,15 +73,15 @@ partly written: 5632 of 8128 bytes reached the terminal, 13760 bytes in all
 test a_program_that_stops_reading_gets_a_partly_written_receipt ... ok
 test a_second_submission_while_one_is_outstanding_is_busy_not_queued ... ok
 test a_submission_whose_caller_left_before_it_was_handled_is_not_written ... ok
-test a_submission_held_up_on_one_terminal_does_not_make_another_busy ... ok
 test an_expired_lease_and_an_ended_terminal_write_nothing ... ok
+test a_submission_held_up_on_one_terminal_does_not_make_another_busy ... ok
 test attaching_to_an_ended_stream_shows_its_final_screen_as_ended ... ok
 test fixture_program_for_the_two_client_proof ... ignored, a helper program, started inside a terminal by the two-client proof
 test existing_project_and_selected_return_result_when_integrated ... ok
-test control_calls_are_answered_while_output_floods ... ok
 test leftovers_of_an_interrupted_create_or_remove_do_not_stay_in_the_catalogue ... ok
-test resource_metrics ... ignored, explicit timing workload; run with --ignored --nocapture
 test owner_crash_is_unknown_not_exit_and_stale_handle_cannot_remove_live_resource ... ok
+test resource_metrics ... ignored, explicit timing workload; run with --ignored --nocapture
+test control_calls_are_answered_while_output_floods ... ok
 test signed_out_agent_onboarding_when_requested ... ignored, needs a signed-out agent binary: set KPT_SIGNED_OUT_CODEX and run with --ignored
 test send_says_what_happened_and_the_relay_refuses_what_it_must ... ok
 test stop_can_be_repeated_until_its_marker_is_recorded ... ok
@@ -93,31 +94,31 @@ test the_owner_answers_each_submission_once_and_never_writes_an_id_twice ... ok
 test the_owner_itself_refuses_a_wrong_key_a_wrong_or_expired_lease_and_a_stale_incarnation ... ok
 test an_answer_lost_after_the_write_leaves_one_copy_and_a_resend_is_not_written ... ok
 test typing_cannot_overtake_an_outstanding_submission ... ok
-original shell 235141:137, original modified Vim 235188, same buffer and app variable, observer denied, controller handed over, history cut refused, stop/reap/remove confirmed
+original shell 294731:137, original modified Vim 295279, same buffer and app variable, observer denied, controller handed over, history cut refused, stop/reap/remove confirmed
 test real_owner_reattaches_to_state_rejects_observer_and_stale_control ... ok
-same shell 236276:656c8ffe3d8a3d0d after zero clients; the old handle was refused
+same shell 296794:da3808a20aaf466f after zero clients; the old handle was refused
 test the_same_execution_survives_zero_clients_and_a_replacement_is_not_it ... ok
 three clients, one grid at host sequence 7; a from 1 and b from 1 applied every update, the alternate screen at 4 included
 test two_clients_show_the_same_expected_grid_at_the_same_host_sequence ... ok
 
-test result: ok. 26 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 10.12s
+test result: ok. 26 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 11.16s
 ## run 2
-test result: ok. 49 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 1.30s
+test result: ok. 50 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 1.30s
 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
-test result: ok. 26 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 8.87s
+test result: ok. 26 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 9.00s
 ## run 3
-test result: ok. 49 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 1.30s
+test result: ok. 50 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 1.31s
 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
-test result: ok. 26 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 8.04s
+test result: ok. 26 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 8.54s
 ## run 4
-test result: ok. 49 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 1.30s
+test result: ok. 50 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 1.31s
 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
-test result: ok. 26 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 9.08s
+test result: ok. 26 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 8.83s
 ## run 5
-test result: ok. 49 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 1.30s
+test result: ok. 50 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 1.30s
 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
-test result: ok. 26 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 8.56s
+test result: ok. 26 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 8.32s
 ## run 6
-test result: ok. 49 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 1.30s
+test result: ok. 50 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 1.31s
 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
-test result: ok. 26 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 8.31s
+test result: ok. 26 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 8.16s
