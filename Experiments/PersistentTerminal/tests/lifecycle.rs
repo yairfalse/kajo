@@ -1109,6 +1109,10 @@ fn two_clients_show_the_same_expected_grid_at_the_same_host_sequence() -> R<()> 
         observed(&l, &id, "clients").is_ok_and(|c| c == "3")
     })?;
     let start: u64 = observed(&l, &id, "seq")?.parse()?;
+    // The writer's control lease lasts 5 s and is renewed only while it holds: renew
+    // it before each step, so only a single step slower than 5 s can lose it, and
+    // then the resize is refused and the test fails rather than passes.
+    p.send(18, &[])?;
     p.send(5, fixture.as_bytes())?;
     l.file("on-alt")?;
     thread::sleep(Duration::from_millis(100));
@@ -1121,8 +1125,6 @@ fn two_clients_show_the_same_expected_grid_at_the_same_host_sequence() -> R<()> 
         .ok_or("no alternate-screen sequence")?;
     let alt_text: Vec<String> = serde_json::from_value(alt["text"].clone())?;
     assert_eq!(alt_text[0], "alternate screen text", "{alt}");
-    // The writer's control lease lasts 5 s; renew it at each step, so a slow machine
-    // cannot lose control before the resize.
     p.send(18, &[])?;
     p.send(5, b"\n")?;
     l.file("fixture-done")?;
