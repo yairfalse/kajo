@@ -1,0 +1,34 @@
+# macOS arm64, cargo test --locked -- --nocapture with KPT_PROVE_PROJECT=1, after the review fixes
+running 12 tests
+test io::writes::secrets_compare_equal_only_when_every_byte_matches ... ok
+test display_contract::untrusted_cell_cannot_emit_local_escape ... ok
+test client::renewal::only_the_owners_refusal_ends_control ... ok
+test client::final_frames::closed_input_keeps_final_rows_and_requires_explicit_end ... ok
+test display_contract::printed_management_json_preserves_escaped_control_and_partial_status ... ok
+test vt_check::constructs_pinned_headless_engine ... ok
+test control_queue::a_full_control_queue_refuses_in_words_instead_of_closing_silently ... ok
+test display_contract::retained_text_has_no_phantom_space_after_a_wide_grapheme ... ok
+test display_contract::wide_cluster_and_continuation_are_host_fields ... ok
+test display_contract::incomplete_or_duplicate_rows_do_not_mutate_the_last_good_grid ... ok
+test io::writes::a_write_nobody_reads_reports_how_much_went_in ... ok
+test io::writes::a_write_larger_than_the_buffer_completes_once_the_reader_catches_up ... ok
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished
+test an_entirely_absent_series_is_partial_even_when_another_series_completed ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished
+running 13 tests
+test resource_metrics ... ignored, explicit timing workload; run with --ignored --nocapture
+test signed_out_agent_onboarding_when_requested ... ignored, needs a signed-out agent binary: set KPT_SIGNED_OUT_CODEX and run with --ignored
+stop after the shell exited with a holder alive: stopped; direct child reaped
+test a_result_position_cannot_be_an_option_or_carry_control_characters ... ok
+test stop_ends_background_jobs_of_the_session_and_tells_viewers_it_ended ... ok
+test a_shell_that_exited_while_a_job_holds_the_terminal_can_still_be_stopped_and_removed ... ok
+test stop_can_be_repeated_until_its_marker_is_recorded ... ok
+test stop_terminates_hangup_resistant_foreground_job_before_confirming ... ok
+test existing_project_and_selected_return_result_when_integrated ... ok
+test leftovers_of_an_interrupted_create_or_remove_do_not_stay_in_the_catalogue ... ok
+test owner_crash_is_unknown_not_exit_and_stale_handle_cannot_remove_live_resource ... ok
+test control_calls_are_answered_while_output_floods ... ok
+test the_owner_itself_refuses_a_wrong_key_a_wrong_or_expired_lease_and_a_stale_incarnation ... ok
+original shell PID:137, original modified Vim PID, same buffer and app variable, observer denied, controller handed over, history cut refused, stop/reap/remove confirmed
+test real_owner_reattaches_to_state_rejects_observer_and_stale_control ... ok
+test result: ok. 11 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished

@@ -6,12 +6,30 @@
 |---|---|---|
 | Measured: close/kill and reopen a real Kajo app; same shell with no attached client in between | [rebuilt macOS app](results/mac-app-final.log), [installed macOS app](results/mac-desktop.log), [Linux desktop](results/linux-app.log) | App-process tests, not physical keyboard-to-photon or cross-device tests. |
 | Measured: kill the SSH transport, wait at zero attachments, reconnect to the same Linux shell; its private variable and background progress survived | [final SSH run](results/ssh-final.log), [driver](../../Experiments/PersistentTerminal/validation/remote.rs) | Not laptop power loss, VM restart, or a second independently authorized machine. |
-| Measured: two attachments, controller conflict/release/acquire, observer cannot write/resize, real PTY sizes, original modified Vim buffer and private application variable, explicit stop/reap/remove; lost owner stays unknown, stale request rejected | [Mac](results/mac-test.log), [Linux](results/linux-integrated-last.log), [assertions](../../Experiments/PersistentTerminal/tests/lifecycle.rs) | No checkpoint, arbitrary process recovery, authenticated multi-tenant isolation, or guarantee about disowned descendants. |
-| Measured: signed-out Codex kept its PID and start time | [macOS smoke](results/mac-test.log) | No real account, prompt, old transcript, API call or real agent task. Conditional test is a no-op when the signed-out binary is not supplied. |
+| Measured: two attachments, controller conflict/release/acquire, observer cannot write/resize, real PTY sizes, original modified Vim buffer and private application variable, explicit stop/reap/remove; lost owner stays unknown, stale request rejected | [Mac](results/mac-review-fixes.log), [Linux](results/linux-review-fixes.log) (12 unit and 11 lifecycle tests each, on the code as it is now), [assertions](../../Experiments/PersistentTerminal/tests/lifecycle.rs) | No checkpoint, arbitrary process recovery, authenticated multi-tenant isolation, or guarantee about disowned descendants. |
+| Measured: signed-out Codex kept its PID and start time | [macOS smoke](results/mac-test.log) | No real account, prompt, old transcript, API call or real agent task. The log is from an earlier revision. The test is now ignored unless `KPT_SIGNED_OUT_CODEX` is set and it is run with `--ignored`, and it fails if the binary is missing; the current logs show it as ignored, not passed. |
 | Measured: composed é and application-mode Up arrive as c3 a9 1b 4f 41 inside the real hosted job | [GTK input fixture](results/ime.raw); [driver](../../Experiments/PersistentTerminal/validation/xframe.rs) | GTK simple composition, not Japanese/Chinese candidate windows, VoiceOver, AT-SPI or a physical keyboard. |
 | Verified: wide graphemes have explicit continuations; history excludes those continuations; control text and duplicate/partial screen rows are rejected; real project/Return bridge works | [host unit tests](../../Experiments/PersistentTerminal/src/main.rs), [live contract](../../sykli-persistent.json) | Not proof of glyph fallback/emoji/ligature fidelity for all fonts. |
 | Measured: Linux existing graphical probes | [first run](results/baseline-linux.log), [repeat](results/linux-wm-gate.log) | Initial Xvfb run timed out in two focus-dependent tests; repeat passed all five. A display setup warning prevents attributing the pass to the attempted window manager. |
 | Measured: macOS existing desktop, terminal, workspace and repository probes passed; existing shortcut probe failed | [probe extract](results/mac-graphical.log) | ⌘J timed out with the probe reporting no active key window, including a Launch Services retry. The app and shortcut implementation were not changed. This gate remains **open**. |
+
+## Fixes after the review of pull request 46
+
+Each row is a test that failed before its fix, and fails again when the fix is taken out (checked once for the rows marked *). Logs: [macOS](results/mac-review-fixes.log), [Linux](results/linux-review-fixes.log).
+
+| Assertion | Test | What it does not establish |
+|---|---|---|
+| Verified*: the owner itself refuses a missing or wrong owner key, a wrong lease token, an expired lease and a stale incarnation; expiry alone frees control | `the_owner_itself_refuses_…` talks to the owner's socket directly, past the bridge and the catalogue | Same-user processes can still read the owner key file; that boundary is by design. |
+| Verified*: a full control queue answers "owner busy; nothing was done; retry" | unit test `control_queue::…` | How often the queue fills on a given machine. |
+| Measured: 1,600 inspections from four callers during `yes` all got a reply, an interrupt reached the program, and stop succeeded | `control_calls_are_answered_while_output_floods` | The unfixed owner also passed this on macOS: its output batching hid the dropped call. The unit test above is the proof of the fix. |
+| Verified: a write larger than the terminal's buffer completes when the program reads; one nobody reads fails with the byte count delivered | unit tests `io::writes::…` on a pipe | Behaviour of a real PTY under a paste is inferred from these, not measured. |
+| Measured*: Stop ends a background job of the session and attached viewers receive an explicit end | `stop_ends_background_jobs_…` | A process that left the session (setsid, daemonised) is still not ended. |
+| Measured: a shell that exited while a job holds the terminal can be stopped and removed. On Linux the reply says the holder was not signalled; on macOS the terminal had already closed | `a_shell_that_exited_…`, see the "stop after the shell exited" line in each log | The holder stays alive on Linux; it loses its terminal. |
+| Measured: directories left by an interrupted create or remove are swept on the next create; a partial list exits 4 until then | `leftovers_of_an_interrupted_…` | A leftover holding anything unexpected is not deleted. |
+| Verified: a result position that is an option or carries control characters is refused before the CLI runs | `a_result_position_cannot_…` | |
+| Measured: after its owner is killed, the shell is hung up by the kernel and the catalogue reports unknown | `owner_crash_is_unknown_…` | |
+
+Still open from that review: the `kajo terminal` commands stay in the shipped CLI (a product decision, not changed here); `xframe.rs` and `snapshot-frame.rs` are format-checked but not compiled by the gate; four waits in the older lifecycle tests are still fixed sleeps.
 
 ## Latency and resource measurements
 
