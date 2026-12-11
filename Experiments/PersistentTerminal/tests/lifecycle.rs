@@ -88,6 +88,14 @@ impl Lab {
         Ok(String::from_utf8(o.stdout)?.trim().to_owned())
     }
     fn attach(&self, id: &str, mode: &str) -> R<Peer> {
+        let mut p = self.open(id, mode)?;
+        p.until(19)?;
+        p.initial_bytes = p.until(12)?.len() + 17;
+        p.until(10)?;
+        Ok(p)
+    }
+    /// Asks the relay for an attachment and reads nothing yet.
+    fn open(&self, id: &str, mode: &str) -> R<Peer> {
         let mut c = self
             .cmd()
             .arg("rpc")
@@ -102,9 +110,6 @@ impl Lab {
             c,
         };
         p.send(19, &serde_json::to_vec(&["attach", id, mode])?)?;
-        p.until(19)?;
-        p.initial_bytes = p.until(12)?.len() + 17;
-        p.until(10)?;
         Ok(p)
     }
     fn file(&self, name: &str) -> R<String> {
@@ -1005,11 +1010,20 @@ fn the_same_execution_survives_zero_clients_and_a_replacement_is_not_it() -> R<(
     let replacement = l.cli(&["create", "same", l.d.to_str().unwrap()])?;
     let _cleanup = Cleanup(&l, &replacement);
     assert_ne!(replacement, id);
-    let bytes = observed(&l, &replacement, "bytes")?;
+    // Let the new shell finish printing its prompt before counting its output.
+    let mut bytes = observed(&l, &replacement, "bytes")?;
+    wait_for("the replacement to go quiet", || {
+        thread::sleep(Duration::from_millis(300));
+        let now = observed(&l, &replacement, "bytes").unwrap_or_default();
+        std::mem::replace(&mut bytes, now) == bytes
+    })?;
     assert!(l.attach(&id, "observe").is_err(), "old handle attached");
     let (old, ok) = watch(&l, &id, &[])?;
-    assert!(!ok && old["status"] != "live", "old handle watched: {old}");
-    // The replacement saw no attachment and no input from those attempts.
+    assert!(!ok, "old handle watched: {old}");
+    assert_eq!(old["status"], "unavailable", "{old}");
+    assert!(!old["why"].as_str().unwrap_or("").is_empty(), "{old}");
+    // The replacement saw no attachment or controller from those attempts, and its
+    // output did not grow: input reaching its shell would have been echoed.
     assert_eq!(observed(&l, &replacement, "clients")?, "0");
     assert_eq!(observed(&l, &replacement, "controller_active")?, "false");
     assert_eq!(observed(&l, &replacement, "bytes")?, bytes);
@@ -1023,22 +1037,41 @@ fn two_clients_show_the_same_expected_grid_at_the_same_host_sequence() -> R<()> 
     let id = l.cli(&["create", "view", l.d.to_str().unwrap()])?;
     let _cleanup = Cleanup(&l, &id);
     // Wide and combining text, a visit to the alternate screen, then a stable screen.
+    // One step at a time, so each reaches the clients as its own update, and a pause on
+    // the alternate screen until the test has looked at it.
     fs::write(
         l.d.join("fixture.sh"),
-        "printf '\\033[2J\\033[H'\n\
-         printf 'wide:\\347\\225\\214|combining:e\\314\\201|end\\r\\n'\n\
-         printf '\\033[?1049h\\033[2J\\033[Halternate screen text'\n\
-         printf '\\033[?1049l'\n\
+        "printf '\\033[2J\\033[H'; sleep 0.3\n\
+         printf 'wide:\\347\\225\\214|combining:e\\314\\201|end\\r\\n'; sleep 0.3\n\
+         printf '\\033[?1049h\\033[2J\\033[Halternate screen text'; echo on > on-alt\n\
+         while [ ! -e go ]; do sleep 0.05; done\n\
+         printf '\\033[?1049l'; sleep 0.3\n\
          printf 'after-alt\\r\\n'\n\
          echo done > fixture-done\n\
          exec sleep 60\n",
     )?;
     let mut p = l.attach(&id, "control")?;
     // Both headless clients attach before anything happens: they must follow updates.
-    let a = spawn_watch(&l, &id, &["--quiet", "1500"])?;
-    let b = spawn_watch(&l, &id, &["--quiet", "1500"])?;
-    thread::sleep(Duration::from_millis(400));
+    let a = spawn_watch(&l, &id, &["--quiet", "2500"])?;
+    let b = spawn_watch(&l, &id, &["--quiet", "2500"])?;
+    // The writer and both watchers are attached views before anything runs.
+    wait_for("three attachments", || {
+        observed(&l, &id, "clients").is_ok_and(|c| c == "3")
+    })?;
+    let start: u64 = observed(&l, &id, "seq")?.parse()?;
     p.send(5, b"sh fixture.sh\n")?;
+    l.file("on-alt")?;
+    thread::sleep(Duration::from_millis(100));
+    // While the program is on the alternate screen, a client sees exactly that.
+    let (alt, ok) = watch(&l, &id, &[])?;
+    assert!(ok, "{alt}");
+    assert_eq!(alt["alternate_screen"], true, "{alt}");
+    let on_alt = alt["sequence"]
+        .as_u64()
+        .ok_or("no alternate-screen sequence")?;
+    let alt_text: Vec<String> = serde_json::from_value(alt["text"].clone())?;
+    assert_eq!(alt_text[0], "alternate screen text", "{alt}");
+    fs::write(l.d.join("go"), "")?;
     l.file("fixture-done")?;
     // The writer resizes while both are watching.
     p.send(6, &[90, 0, 28, 0])?;
@@ -1054,8 +1087,31 @@ fn two_clients_show_the_same_expected_grid_at_the_same_host_sequence() -> R<()> 
         "after-alt".to_owned(),
     ];
     expected_text.resize(28, String::new());
+    // a and b started before the fixture and are live at the host's final sequence.
+    // The core shows live only after every update in between, so they applied each
+    // one, including the alternate screen at `on_alt`, and the count says so.
+    assert!(
+        start < on_alt && on_alt < host_seq,
+        "{start} {on_alt} {host_seq}"
+    );
+    for (who, v) in [("a", &a), ("b", &b)] {
+        let first = v["first_sequence"].as_u64().ok_or("no first sequence")?;
+        assert!(first <= start, "{who} started after the fixture: {v}");
+        assert_eq!(
+            v["updates"].as_u64(),
+            Some(host_seq - first),
+            "{who} skipped or repeated updates: {v}"
+        );
+    }
+    assert_eq!(c["first_sequence"].as_u64(), Some(host_seq), "{c}");
+    assert_eq!(c["updates"], 0, "{c}");
     for (who, v) in [("a", &a), ("b", &b), ("late", &c)] {
         assert_eq!(v["status"], "live", "{who}: {v}");
+        let widths: Vec<String> = serde_json::from_value(v["widths"].clone())?;
+        assert_eq!(widths.len(), 28, "{who}");
+        // "wide:" narrow, the wide character and its spacer, then narrow cells.
+        assert!(widths[0].starts_with("0000012000"), "{who}: {}", widths[0]);
+        assert_eq!(widths[0].len(), 90, "{who}");
         assert_eq!(
             v["sequence"].as_u64(),
             Some(host_seq),
@@ -1071,15 +1127,26 @@ fn two_clients_show_the_same_expected_grid_at_the_same_host_sequence() -> R<()> 
         let text: Vec<String> = serde_json::from_value(v["text"].clone())?;
         assert_eq!(text, expected_text, "{who}");
     }
-    assert_eq!(a, b);
-    assert_eq!(a, c);
+    // Same screen; they differ only in where they started and how many updates they
+    // applied.
+    let screen = |v: &serde_json::Value| {
+        let mut v = v.clone();
+        v["first_sequence"] = serde_json::Value::Null;
+        v["updates"] = serde_json::Value::Null;
+        v
+    };
+    assert_eq!(screen(&a), screen(&b));
+    assert_eq!(screen(&a), screen(&c));
     // An observer's attempt to resize does not change the program's terminal.
     let mut observer = l.attach(&id, "observe")?;
     observer.send(6, &[100, 0, 30, 0])?;
     observer.until(0)?;
     assert_eq!(observed(&l, &id, "cols")?, "90");
     assert_eq!(observed(&l, &id, "rows")?, "28");
-    println!("three clients, one grid at host sequence {host_seq}");
+    println!(
+        "three clients, one grid at host sequence {host_seq}; a from {} and b from {} applied every update, the alternate screen at {on_alt} included",
+        a["first_sequence"], b["first_sequence"]
+    );
     Ok(())
 }
 
@@ -1094,10 +1161,32 @@ fn attaching_to_an_ended_stream_shows_its_final_screen_as_ended() -> R<()> {
         observed(&l, &id, "eof").is_ok_and(|e| e == "true")
     })?;
     drop(p);
-    let (v, ok) = watch(&l, &id, &["--until", "999999"])?;
+    // The relay delivers the end before it acknowledges the attachment: a client
+    // knows without a timer.
+    let mut raw = l.open(&id, "observe")?;
+    let kinds = (0..4)
+        .map(|_| raw.get().map(|(k, _)| k))
+        .collect::<R<Vec<u8>>>()?;
+    assert_eq!(
+        kinds,
+        [19, 12, 15, 10],
+        "profile, screen, end, acknowledgement"
+    );
+    drop(raw);
+    let (v, ok) = watch(&l, &id, &[])?;
     assert!(ok, "{v}");
     assert_eq!(v["status"], "ended", "{v}");
     let text: Vec<String> = serde_json::from_value(v["text"].clone())?;
     assert!(text.iter().any(|t| t.contains("last-words")), "{text:?}");
+    // Its final sequence is reached; a later one will never come.
+    let last = v["sequence"]
+        .as_u64()
+        .ok_or("no final sequence")?
+        .to_string();
+    let (at, ok) = watch(&l, &id, &["--until", &last])?;
+    assert!(ok && at["status"] == "ended", "{at}");
+    let (later, ok) = watch(&l, &id, &["--until", "999999"])?;
+    assert!(!ok, "{later}");
+    assert_eq!(later["status"], "ended", "{later}");
     Ok(())
 }

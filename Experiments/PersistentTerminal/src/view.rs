@@ -21,6 +21,8 @@ pub enum Status {
     Ended { seq: u64 },
     /// The attachment was lost or refused at `seq`; the grid is evidence of the past.
     LastSeen { seq: u64, why: String },
+    /// The attachment was lost or refused before any screen arrived.
+    Unavailable { why: String },
 }
 
 /// Why a frame was not applied. The grid is unchanged in every case.
@@ -40,6 +42,7 @@ pub struct Replica {
     status: Option<Status>,
     bootstrap: u64,
     seq: u64,
+    updates: u64,
     grid: wire::View,
 }
 
@@ -49,6 +52,14 @@ impl Replica {
     }
     pub fn grid(&self) -> &wire::View {
         &self.grid
+    }
+    /// The host sequence of the whole viewport this attachment started from.
+    pub fn first_sequence(&self) -> Option<u64> {
+        (!self.grid.rows.is_empty()).then_some(self.bootstrap)
+    }
+    /// Updates applied on top of that viewport.
+    pub fn updates(&self) -> u64 {
+        self.updates
     }
     /// Begins a new attachment. Frames from any earlier one are refused from now on.
     /// The previous grid stays visible, labelled last seen, until a whole viewport
@@ -64,13 +75,14 @@ impl Replica {
         self.awaiting = true;
         self.generation
     }
-    /// The transport for `generation` failed or closed without an end from the host.
+    /// The transport for `generation` failed, closed or was refused without an end
+    /// from the host. Before the first screen this makes the terminal unavailable.
     pub fn lost(&mut self, generation: u64, why: &str) {
-        if generation == self.generation && matches!(self.status, Some(Status::Live { .. })) {
-            self.retire(why.into());
-        }
-        if generation == self.generation {
+        if generation == self.generation
+            && (self.awaiting || matches!(self.status, Some(Status::Live { .. })))
+        {
             self.awaiting = false;
+            self.retire(why.into());
         }
     }
     /// One frame as read from attachment `generation`.
@@ -85,7 +97,10 @@ impl Replica {
             return Err(Refused::Retired);
         }
         if self.awaiting {
-            // Only a whole viewport can start an attachment.
+            // Only a whole viewport can start an attachment. A refusal says why.
+            if kind == ERR {
+                return self.fail(String::from_utf8_lossy(payload).into_owned());
+            }
             if kind != ROWS {
                 return self.fail(format!("expected a whole viewport, got frame kind {kind}"));
             }
@@ -96,6 +111,7 @@ impl Replica {
             self.grid = fresh;
             self.bootstrap = seq;
             self.seq = seq;
+            self.updates = 0;
             self.awaiting = false;
             self.status = Some(Status::Live { seq });
             return Ok(());
@@ -113,6 +129,7 @@ impl Replica {
                     return self.fail(format!("invalid update: {e}"));
                 }
                 self.seq = seq;
+                self.updates += 1;
                 self.status = Some(Status::Live { seq });
                 Ok(())
             }
@@ -137,8 +154,12 @@ impl Replica {
         Err(Refused::Lost(why))
     }
     fn retire(&mut self, why: String) {
+        // An end from the host stays true: the grid is still that stream's final state.
+        if matches!(self.status, Some(Status::Ended { .. })) {
+            return;
+        }
         self.status = Some(if self.grid.rows.is_empty() {
-            Status::Disconnected
+            Status::Unavailable { why }
         } else {
             Status::LastSeen { seq: self.seq, why }
         });
@@ -159,6 +180,20 @@ pub fn text(grid: &wire::View) -> Vec<String> {
                 }
             });
             line.trim_end().to_owned()
+        })
+        .collect()
+}
+
+/// Each row's cell widths as digits (0 narrow, 1 wide, 2 spacer tail, 3 spacer head).
+pub fn widths(grid: &wire::View) -> Vec<String> {
+    grid.rows
+        .iter()
+        .map(|row| {
+            let mut w = String::new();
+            let _ = wire::read_cells(row, grid.meta[0], |_, width, _, _, _, _| {
+                w.push(char::from(b'0' + width.min(9)))
+            });
+            w
         })
         .collect()
 }
@@ -203,7 +238,11 @@ mod tests {
         assert_eq!(r.status(), Status::Synchronizing);
         // A row update is not a starting state.
         assert!(r.frame(g, ROWS, 5, &frame(&[(0, "ab")])).is_err());
-        assert_eq!(r.status(), Status::Disconnected);
+        assert!(matches!(r.status(), Status::Unavailable { .. }));
+        // Nor is any other kind of frame, even one whose payload would be a whole grid.
+        let g = r.attach();
+        assert!(r.frame(g, END, 5, &frame(&[(0, "ab"), (1, "cd")])).is_err());
+        assert!(matches!(r.status(), Status::Unavailable { .. }));
         let g = r.attach();
         r.frame(g, ROWS, 5, &frame(&[(0, "ab"), (1, "cd")]))
             .unwrap();
@@ -301,14 +340,73 @@ mod tests {
     #[test]
     fn an_error_from_the_host_ends_the_view_with_its_reason() {
         let (mut r, g) = live(5);
+        // The owner numbers the event it could not project, so the error comes as 6.
         assert!(
-            r.frame(g, ERR, 5, b"cell outside supported projection limits")
+            r.frame(g, ERR, 6, b"cell outside supported projection limits")
                 .is_err()
         );
         match r.status() {
             Status::LastSeen { seq: 5, why } => assert!(why.contains("projection")),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn a_reattach_starts_only_from_a_whole_viewport_even_at_the_same_size() {
+        let (mut r, _) = live(5);
+        let g = r.attach();
+        // The same 2x2 geometry but only row 0: laid over the old grid, it would show
+        // the old row 1 in a screen the host never had.
+        assert!(r.frame(g, ROWS, 40, &frame(&[(0, "nn")])).is_err());
+        assert_eq!(text(r.grid()), ["ab", "cd"]);
+        assert!(matches!(r.status(), Status::LastSeen { seq: 5, .. }));
+    }
+
+    #[test]
+    fn an_ended_stream_stays_ended_when_a_later_reattach_fails() {
+        let (mut r, g) = live(9);
+        r.frame(g, END, 9, &[]).unwrap();
+        let g = r.attach();
+        r.lost(g, "connection lost; execution outcome unknown");
+        assert_eq!(r.status(), Status::Ended { seq: 9 });
+        let g = r.attach();
+        assert!(r.frame(g, ERR, 0, b"no such running terminal").is_err());
+        assert_eq!(r.status(), Status::Ended { seq: 9 });
+    }
+
+    #[test]
+    fn losing_or_refusing_an_attachment_before_its_first_screen_says_why() {
+        let mut r = Replica::default();
+        let g = r.attach();
+        r.lost(g, "no such running terminal");
+        assert_eq!(
+            r.status(),
+            Status::Unavailable {
+                why: "no such running terminal".into()
+            }
+        );
+        let g = r.attach();
+        assert_eq!(r.status(), Status::Synchronizing);
+        assert!(r.frame(g, ERR, 0, b"stale execution incarnation").is_err());
+        assert_eq!(
+            r.status(),
+            Status::Unavailable {
+                why: "stale execution incarnation".into()
+            }
+        );
+    }
+
+    #[test]
+    fn the_core_reports_where_an_attachment_started_and_how_many_updates_it_applied() {
+        let (mut r, g) = live(5);
+        assert_eq!((r.first_sequence(), r.updates()), (Some(5), 0));
+        r.frame(g, ROWS, 6, &frame(&[(0, "xy")])).unwrap();
+        r.frame(g, ROWS, 7, &frame(&[(1, "zz")])).unwrap();
+        assert_eq!((r.first_sequence(), r.updates()), (Some(5), 2));
+        let g = r.attach();
+        r.frame(g, ROWS, 30, &frame(&[(0, "ab"), (1, "cd")]))
+            .unwrap();
+        assert_eq!((r.first_sequence(), r.updates()), (Some(30), 0));
     }
 
     #[test]
@@ -325,5 +423,6 @@ mod tests {
         v.apply(&wire::delta([3, 1, 0, 0, 0, 0, 0, 0, 0, 0], &[(0, row)]))
             .unwrap();
         assert_eq!(text(&v), ["界e\u{301}"]);
+        assert_eq!(widths(&v), ["120"]);
     }
 }
