@@ -4,6 +4,8 @@
 
 ## Start with what exists
 
+Start the backbone work with [When is it the same terminal?](execution-backbone.md): ownership, operation contracts, failure traces, and the first two-client acceptance test.
+
 Companion interaction design: [Kajo in your pocket](mobile-companion.md) · [three-screen storyboard](mobile-companion.svg).
 
 | Evidence | What to keep | What not to assume |
