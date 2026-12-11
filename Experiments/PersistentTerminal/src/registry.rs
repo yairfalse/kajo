@@ -62,8 +62,14 @@ fn catalogue(p: &Path) -> Result<File> {
     loop {
         match lock(p) {
             Ok(f) => return Ok(f),
-            Err(e) if std::time::Instant::now() >= deadline => return Err(e),
-            Err(_) => thread::sleep(Duration::from_millis(5)),
+            // Only "someone holds it" is worth waiting for.
+            Err(e)
+                if e.to_string().contains("catalogue busy")
+                    && std::time::Instant::now() < deadline =>
+            {
+                thread::sleep(Duration::from_millis(5))
+            }
+            Err(e) => return Err(e),
         }
     }
 }
@@ -86,12 +92,15 @@ fn sweep(root: &Path) -> Result<()> {
         if !(retired || unborn) || io::validate_dir(&d).is_err() {
             continue;
         }
-        for f in fs::read_dir(&d)? {
-            let f = f?;
-            if f.file_type()?.is_dir() {
-                continue;
+        // Best effort: one stubborn leftover must not fail every later create. It
+        // stays visible as a partial list.
+        let Ok(files) = fs::read_dir(&d) else {
+            continue;
+        };
+        for f in files.flatten() {
+            if f.file_type().is_ok_and(|t| !t.is_dir()) {
+                let _ = fs::remove_file(f.path());
             }
-            fs::remove_file(f.path())?;
         }
         // A directory holding anything unexpected is left for a person to look at.
         let _ = fs::remove_dir(&d);
@@ -247,9 +256,10 @@ fn manage(a: &[String], root: &Path, h: &str) -> Result<Vec<u8>> {
                 let _ = fs::remove_dir(&d);
                 return Err(e);
             }
-            // The entry is published. Starting its owner needs no catalogue lock, and
-            // holding one here made every other command fail for up to three seconds.
-            drop(catalogue_lock);
+            // Held until the owner answers: a half-started entry must not be removable
+            // as "lost". Other creates and removes wait for it; list, inspect and
+            // attach never take this lock.
+            let _catalogue_lock = catalogue_lock;
             let mut c = Command::new(env::current_exe()?);
             c.arg("serve")
                 .arg(&d)

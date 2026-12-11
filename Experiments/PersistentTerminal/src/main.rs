@@ -54,6 +54,9 @@ use std::{
 type Packet = Arc<Vec<u8>>;
 /// How long one write may wait for a program that is not reading its terminal.
 const PTY_WRITE: Duration = Duration::from_millis(250);
+/// The emulator's own answers to terminal queries are best effort and must never hold
+/// the owner: one attempt, counted as missed if the program is not reading.
+const PTY_REPLY: Duration = Duration::ZERO;
 #[derive(Clone)]
 struct Tx {
     queue: SyncSender<Packet>,
@@ -279,8 +282,11 @@ impl Owner {
             return Ok(b"stopped; shell had exited; processes still holding the terminal were not signalled");
         }
         if self.status.is_none() {
-            io::stop_groups(&self.master, &self.child)?;
-            self.status = Some(self.child.wait()?)
+            let foreign = io::stop_groups(&self.master, &self.child)?;
+            self.status = Some(self.child.wait()?);
+            if foreign > 0 {
+                return Ok(b"stopped; direct child reaped; background jobs owned by another user were not signalled");
+            }
         }
         Ok(b"stopped; direct child reaped")
     }
@@ -605,14 +611,62 @@ fn serve(dir: &Path) -> Result<()> {
     };
     engine::bind_replies(&mut owner.term, &mut owner.replies);
 
-    let mut pending = None;
+    // One event from the terminal. Returns false when the owner should exit.
+    fn absorb(owner: &mut Owner, e: E) -> Result<()> {
+        match e {
+            E::Bytes(v) => {
+                owner.term.feed(&v);
+                owner.pty_bytes += v.len() as u64;
+                if !owner.replies.buf.is_empty()
+                    && io::write_within(
+                        &owner.master,
+                        &std::mem::take(&mut owner.replies.buf),
+                        PTY_REPLY,
+                    )
+                    .is_err()
+                {
+                    owner.reply_miss += 1
+                }
+                owner.event(VT, &v)
+            }
+            E::ReadFailure => return Err(bad("PTY read failure; outcome unknown")),
+            E::Eof => {
+                owner.eof = true;
+                owner.event(END, b"PTY stream ended, not an observed exit code");
+                owner.reap()?;
+            }
+            E::Wake => {}
+        }
+        Ok(())
+    }
+    let mut pending: Option<E> = None;
     'serve: loop {
-        // Calls first, every turn: output is handled in bounded batches between them.
-        while let Ok(Call(r, tx, seen, alive)) = called.try_recv() {
+        // Calls first, every turn, at most a queue's worth so they cannot starve output
+        // either: output is handled in bounded batches between them.
+        for _ in 0..CALLS {
+            let Ok(Call(r, tx, seen, alive)) = called.try_recv() else {
+                break;
+            };
+            if r.op == STOP {
+                // Stop decides from what the terminal has already told us. Take in
+                // everything queued first, an end of stream above all.
+                if let Some(e) = pending.take() {
+                    absorb(&mut owner, e)?;
+                }
+                while let Ok(e) = rx.try_recv() {
+                    absorb(&mut owner, e)?;
+                }
+            }
             match owner.call(r, &tx, &dir, alive) {
                 Ok(true) => {
                     drop(tx);
                     let _ = seen.recv_timeout(Duration::from_millis(900));
+                    // Whoever queued behind the stop is told, not just disconnected.
+                    while let Ok(Call(_, tx, seen, _)) = called.try_recv() {
+                        try_send(&tx, frame(ERR, owner.seq, b"terminal stopped"));
+                        drop(tx);
+                        let _ = seen.recv_timeout(Duration::from_millis(100));
+                    }
                     break 'serve;
                 }
                 Ok(false) => {}
@@ -637,27 +691,9 @@ fn serve(dir: &Path) -> Result<()> {
                         Err(_) => break,
                     }
                 }
-                owner.term.feed(&v);
-                owner.pty_bytes += v.len() as u64;
-                if !owner.replies.buf.is_empty()
-                    && io::write_within(
-                        &owner.master,
-                        &std::mem::take(&mut owner.replies.buf),
-                        PTY_WRITE,
-                    )
-                    .is_err()
-                {
-                    owner.reply_miss += 1
-                }
-                owner.event(VT, &v)
+                absorb(&mut owner, E::Bytes(v))?
             }
-            Ok(E::ReadFailure) => return Err(bad("PTY read failure; outcome unknown")),
-            Ok(E::Eof) => {
-                owner.eof = true;
-                owner.event(END, b"PTY stream ended, not an observed exit code");
-                owner.reap()?;
-            }
-            Ok(E::Wake) => {}
+            Ok(e) => absorb(&mut owner, e)?,
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 owner.reap()?;
             }

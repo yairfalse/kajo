@@ -146,10 +146,7 @@ fn stop_can_be_repeated_until_its_marker_is_recorded() -> R<()> {
     fs::create_dir(&marker)?;
     // The child is stopped but the record of it cannot be written: not a confirmed stop.
     let unrecorded = l.cli(&["stop", &id]).unwrap_err().to_string();
-    assert!(
-        !unrecorded.contains("stale") && !unrecorded.contains("capability"),
-        "{unrecorded}"
-    );
+    assert!(unrecorded.contains("directory"), "{unrecorded}");
     assert!(!l.cli(&["inspect", &id])?.contains("\"state\":\"stopped\""));
     fs::remove_dir(&marker)?;
     // Simulate a short marker left by an interrupted non-atomic write.
@@ -849,10 +846,14 @@ fn a_shell_that_exited_while_a_job_holds_the_terminal_can_still_be_stopped_and_r
     // Where the terminal stays open (Linux) the reply says the holder was left alone;
     // where it already closed (macOS) this is an ordinary confirmed stop.
     let stopped = l.cli(&["stop", &id])?;
-    assert!(
-        stopped.contains("not signalled") || stopped.contains("reaped"),
-        "{stopped}"
-    );
+    if cfg!(target_os = "linux") {
+        assert!(stopped.contains("not signalled"), "{stopped}");
+    } else {
+        assert!(
+            stopped.contains("not signalled") || stopped.contains("reaped"),
+            "{stopped}"
+        );
+    }
     println!("stop after the shell exited with a holder alive: {stopped}");
     assert!(l.cli(&["inspect", &id])?.contains("\"state\":\"stopped\""));
     l.cli(&["remove", &id])?;
@@ -899,6 +900,28 @@ fn a_result_position_cannot_be_an_option_or_carry_control_characters() -> R<()> 
             .unwrap_err()
             .to_string();
         assert!(e.contains("invalid result position"), "{pos:?}: {e}");
+    }
+    Ok(())
+}
+
+#[test]
+fn stop_right_after_a_normal_exit_never_claims_something_holds_the_terminal() -> R<()> {
+    let l = lab("ne")?;
+    for round in 0..5 {
+        let id = l.cli(&["create", "normal", l.d.to_str().unwrap()])?;
+        let _cleanup = Cleanup(&l, &id);
+        let mut p = l.attach(&id, "control")?;
+        p.send(5, b"exit\n")?;
+        wait_for("the shell to be seen as exited", || {
+            l.cli(&["inspect", &id])
+                .is_ok_and(|s| s.contains("running=false"))
+        })?;
+        let stopped = l.cli(&["stop", &id])?;
+        assert!(
+            stopped.contains("reaped") && !stopped.contains("not signalled"),
+            "round {round}: {stopped}"
+        );
+        l.cli(&["remove", &id])?;
     }
     Ok(())
 }

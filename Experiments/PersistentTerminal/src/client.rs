@@ -51,6 +51,12 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str) -> Result<()> {
         thread::spawn(move || {
             let ended = loop {
                 match super::protocol::read(&mut view) {
+                    // The owner says why a view ends (content it cannot project);
+                    // pass that on before reporting the view as lost.
+                    Ok((ERR, n, p)) => {
+                        let _ = emit(&out, ERR, n, &p);
+                        break false;
+                    }
                     Ok((k, n, p)) if k == ROWS || k == END => {
                         if emit(&out, k, n, &p).is_err() {
                             break false;

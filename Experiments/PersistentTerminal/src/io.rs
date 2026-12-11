@@ -253,14 +253,19 @@ fn session_groups(sid: i32) -> io::Result<Vec<i32>> {
     for pid in pids {
         if pid > 1 && unsafe { libc::getsid(pid) } == sid {
             let group = unsafe { libc::getpgid(pid) };
-            if group > 1 && !groups.contains(&group) {
+            // Asked again after reading the group: a PID that exited and was reused
+            // in between no longer answers with this session.
+            if group > 1 && unsafe { libc::getsid(pid) } == sid && !groups.contains(&group) {
                 groups.push(group);
             }
         }
     }
     Ok(groups)
 }
-pub fn stop_groups(master: &File, child: &Child) -> io::Result<()> {
+/// Returns how many background groups of the session could not be signalled because
+/// they belong to someone else (a job started with sudo, say). They are reported, not
+/// treated as a failed Stop: the shell and everything this user owns is ended.
+pub fn stop_groups(master: &File, child: &Child) -> io::Result<usize> {
     let signal = |pgid: i32, sig: i32| -> io::Result<()> {
         if pgid <= 1 {
             return Err(bad("invalid process group"));
@@ -272,10 +277,7 @@ pub fn stop_groups(master: &File, child: &Child) -> io::Result<()> {
         if e.raw_os_error() == Some(libc::ESRCH) {
             Ok(())
         } else {
-            Err(io::Error::new(
-                e.kind(),
-                format!("cannot signal group {pgid} with {sig}: {e}"),
-            ))
+            Err(e)
         }
     };
     let pid = child.id() as i32;
@@ -319,13 +321,29 @@ pub fn stop_groups(master: &File, child: &Child) -> io::Result<()> {
             signal(fg, libc::SIGKILL)?;
         }
         // Background jobs are in the shell's session too. The shell is stopped and
-        // unreaped, so its PID still names exactly this session.
-        for group in session_groups(pid)? {
-            if group != pid && group != fg {
-                signal(group, libc::SIGKILL)?;
+        // unreaped, so its PID still names exactly this session. Jobs can fork while
+        // we work, so look again until a pass finds nothing new.
+        let mut seen = vec![pid, fg];
+        let mut foreign = 0;
+        for _ in 0..5 {
+            let fresh: Vec<i32> = session_groups(pid)?
+                .into_iter()
+                .filter(|g| !seen.contains(g))
+                .collect();
+            if fresh.is_empty() {
+                break;
+            }
+            for group in fresh {
+                seen.push(group);
+                match signal(group, libc::SIGKILL) {
+                    Ok(()) => {}
+                    Err(e) if e.raw_os_error() == Some(libc::EPERM) => foreign += 1,
+                    Err(e) => return Err(e),
+                }
             }
         }
-        signal(pid, libc::SIGKILL)
+        signal(pid, libc::SIGKILL)?;
+        Ok(foreign)
     })();
     // Child has not been reaped: its numeric PID cannot have been reused.
     if result.is_err() {
@@ -421,8 +439,15 @@ mod writes {
         )
         .unwrap_err()
         .to_string();
-        assert!(e.contains("of 1048576 bytes reached the terminal"), "{e}");
-        assert!(!e.starts_with("0 of"), "{e}");
+        // "…: N of 1048576 bytes reached the terminal…": some went in, not all.
+        let n: usize = e
+            .split(": ")
+            .nth(1)
+            .and_then(|s| s.split(' ').next())
+            .and_then(|n| n.parse().ok())
+            .unwrap_or_else(|| panic!("no byte count in: {e}"));
+        assert!(e.contains(" of 1048576 bytes reached the terminal"), "{e}");
+        assert!(n > 0 && n < 1 << 20, "{e}");
     }
     #[test]
     fn secrets_compare_equal_only_when_every_byte_matches() {
