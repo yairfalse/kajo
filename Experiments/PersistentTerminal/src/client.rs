@@ -513,7 +513,10 @@ pub(super) fn watch_json(replica: &view::Replica) -> String {
     serde_json::json!({
         "status": status,
         "sequence": seq,
-        "why": why,
+        // The reason can be the host's own text. JSON escapes only C0 controls, so
+        // DEL and C1 are removed here, and the text is bounded, like every other
+        // reason that reaches the terminal (`refused`, the presenter's notices).
+        "why": why.map(|w| clean(w.as_bytes())),
         "first_sequence": replica.first_sequence(),
         "updates": replica.updates(),
         "columns": g.meta[0],
@@ -1122,6 +1125,29 @@ mod final_frames {
         ));
         assert!(!e.to_string().chars().any(char::is_control), "{e:?}");
         assert!(e.to_string().contains("gone"), "{e}");
+    }
+    #[test]
+    fn watch_prints_a_reason_from_the_host_without_control_characters_and_bounded() {
+        let mut hostile = "\u{9b}2J\x7f\x1b]0;owned\x07gone ".to_owned();
+        hostile.push_str(&"x".repeat(10_000));
+        // After the first screen: the owner ends the view with this reason.
+        let (mut after, g) = live_at(5);
+        let _ = after.frame(g, ERR, 6, hostile.as_bytes());
+        // Before any screen: the attachment is refused with it.
+        let mut before = view::Replica::default();
+        let g = before.attach();
+        let _ = before.frame(g, ERR, 0, hostile.as_bytes());
+        for (status, r) in [("last-seen", &after), ("unavailable", &before)] {
+            let out = watch_json(r);
+            assert!(!out.chars().any(char::is_control), "{out:?}");
+            let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(v["status"], status);
+            let why = v["why"].as_str().unwrap();
+            assert!(
+                why.contains("gone") && why.chars().count() <= 256,
+                "{why:?}"
+            );
+        }
     }
     #[test]
     fn closed_input_keeps_final_rows_and_requires_explicit_end() {
