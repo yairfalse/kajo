@@ -1,0 +1,33 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "b8ce7dd549ff9ac369d858e8dee5cf31eb424252",
+  "head": "3ecc2747bb4323e6421b6df7a8a69a8fd6af71c7",
+  "base": "d38530c889dc84c7bab61c7ff7bb665e0ef62cb8",
+  "level": "look",
+  "findings": [
+    {
+      "level": "look",
+      "text": "docs/execution-backbone.md:50 A lost acquire reply can leave the owner holding a lease the client cannot prove it has, so the contract should require the client to stay read-only until it receives a valid grant and specify how the orphaned lease expires."
+    },
+    {
+      "level": "look",
+      "text": "docs/execution-backbone.md:83 Creating a same-name terminal while the original remains live does not exercise stale-handle rejection, so the test should also retire the original and verify that attaching with its old handle fails while the replacement is available."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [],
+  "independent": "unknown",
+  "at": 1796980088,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v3",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0,
+  "reviewer_program": {
+    "path": "/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js",
+    "sha256": "2df5872e22d0da48d1a4bcc4791ce30ae7e00f9b9214b2dd261ba6d9baae590b",
+    "interpreter": {
+      "path": "/opt/homebrew/Cellar/node/26.14.0_1/bin/node",
+      "sha256": "168019caf1512c841006ba95f2b88e08363719b7f296c9e7a00e6554f7436d9a"
+    }
+  }
+}
