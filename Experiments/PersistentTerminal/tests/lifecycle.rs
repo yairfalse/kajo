@@ -1381,8 +1381,19 @@ fn the_owner_answers_each_submission_once_and_never_writes_an_id_twice() -> R<()
     thread::sleep(Duration::from_millis(300));
     assert_eq!(l.file("appended")?, "x", "the shell ran it twice");
     assert_eq!(submitted(&l, &id)?, n as u64);
-    // Refusals write nothing and say why.
     let stale = "00000000000000000000000000000000";
+    // The ledger belongs to this incarnation: a stale one is refused first.
+    let r = raw_receipt(&l, &id, stale, &token, &submission(11, text))?;
+    assert_eq!((r.outcome, r.repeat), (REFUSED, false), "{r:?}");
+    // Without the lease a repeat still gets its original receipt: "refused" would say
+    // nothing was written, which is false, and nothing is written either way.
+    let r = raw_receipt(&l, &id, inc, &[0; 32], &submission(11, text))?;
+    assert_eq!(
+        (r.outcome, r.repeat, r.written),
+        (WRITTEN, true, n),
+        "{r:?}"
+    );
+    // Refusals write nothing and say why.
     for (who, inc, key, data, why) in [
         ("stale", stale, token, submission(12, text), "stale"),
         ("no lease", inc, [0; 32], submission(13, text), "lease"),
@@ -1581,5 +1592,39 @@ fn submissions_sent_one_after_another_are_never_busy() -> R<()> {
             "submission {n}: {r:?}"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn typing_cannot_overtake_an_outstanding_submission() -> R<()> {
+    // Enter typed right after a submission must not reach the terminal first and
+    // run the line before the submitted text: while it is outstanding, typing is
+    // refused, not queued.
+    let l = lab("ro")?;
+    let id = l.cli(&["create", "order", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    let mut p = l.attach(&id, "control")?;
+    hold_the_terminal(&l, &mut p, "holding")?;
+    p.send(FEATURES, &[])?;
+    p.until(FEATURES)?;
+    fill_until_short(|n, text| {
+        p.send(SUBMIT, &submission(n, text))?;
+        next_receipt(&mut p)
+    })?;
+    // This one waits its 250 ms on the full queue; Enter comes right behind it.
+    p.send(SUBMIT, &submission(71, &comment_lines(8128)))?;
+    p.send(5, b"\n")?;
+    let (mut refused, mut receipt) = (None, None);
+    while refused.is_none() || receipt.is_none() {
+        let (k, b) = p.get()?;
+        match k {
+            0 => refused = Some(String::from_utf8_lossy(&b).into_owned()),
+            RECEIPT => receipt = Some(self::receipt(&b)?),
+            _ => {}
+        }
+    }
+    let refused = refused.unwrap();
+    assert!(refused.contains("outstanding"), "{refused}");
+    assert_eq!(receipt.unwrap().id, 71);
     Ok(())
 }

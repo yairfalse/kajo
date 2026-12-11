@@ -56,17 +56,17 @@ use std::{
 type Packet = Arc<Vec<u8>>;
 /// How long one write may wait for a program that is not reading its terminal.
 const PTY_WRITE: Duration = Duration::from_millis(250);
-/// Recent submissions of this terminal session, so that a repeated request id is
-/// never written again: it gets its original receipt, or a duplicate answer once
-/// only the id is remembered.
+/// Every request id this terminal session has answered, so that a repeat is never
+/// written again: it gets its original receipt while one of the last 64 is kept, and
+/// a duplicate answer after that. Ids are never forgotten (eight bytes each); the
+/// session, and so the ledger, ends with its owner.
 #[derive(Default)]
 struct Ledger {
     receipts: std::collections::VecDeque<Receipt>,
-    ids: std::collections::VecDeque<u64>,
+    ids: std::collections::HashSet<u64>,
 }
 impl Ledger {
     const RECEIPTS: usize = 64;
-    const IDS: usize = 1024;
     /// `None`: never seen. `Some(None)`: seen, receipt no longer kept.
     fn seen(&self, id: u64) -> Option<Option<&Receipt>> {
         if let Some(r) = self.receipts.iter().find(|r| r.id == id) {
@@ -75,10 +75,7 @@ impl Ledger {
         self.ids.contains(&id).then_some(None)
     }
     fn record(&mut self, r: Receipt) {
-        if self.ids.len() == Self::IDS {
-            self.ids.pop_front();
-        }
-        self.ids.push_back(r.id);
+        self.ids.insert(r.id);
         if self.receipts.len() == Self::RECEIPTS {
             self.receipts.pop_front();
         }
@@ -341,6 +338,13 @@ impl Owner {
             total,
             why: why.into(),
         };
+        // The ledger belongs to this incarnation.
+        if r.inc != self.inc {
+            return Ok(answer(Outcome::Refused, 0, "stale execution incarnation"));
+        }
+        // A repeat gets its original receipt even without the current lease: nothing
+        // is written either way, and "refused" would say the text was not written
+        // when it may have been, inviting the duplicate this ledger exists to prevent.
         match self.ledger.seen(id) {
             Some(Some(earlier)) => {
                 return Ok(Receipt {
@@ -366,9 +370,7 @@ impl Owner {
         {
             self.lease = None;
         }
-        let receipt = if r.inc != self.inc {
-            answer(Outcome::Refused, 0, "stale execution incarnation")
-        } else if !self.lease.as_ref().is_some_and(|x| io::same(&x.0, &r.key)) {
+        let receipt = if !self.lease.as_ref().is_some_and(|x| io::same(&x.0, &r.key)) {
             answer(Outcome::Refused, 0, "current controller lease required")
         } else if self.reap().is_err() || self.status.is_some() || self.eof {
             answer(Outcome::Refused, 0, "the terminal has ended")
@@ -883,7 +885,7 @@ mod ledger {
         }
     }
     #[test]
-    fn a_repeated_id_finds_its_receipt_then_only_its_id_then_nothing() {
+    fn a_repeated_id_finds_its_receipt_then_only_its_id_and_never_nothing() {
         let mut l = Ledger::default();
         assert_eq!(l.seen(1), None);
         l.record(written(1));
@@ -894,12 +896,14 @@ mod ledger {
         }
         assert_eq!(l.seen(1), Some(None));
         assert_eq!(l.seen(65), Some(Some(&written(65))));
-        // 1,024 ids in all: then even the id is gone.
-        for id in 66..=1025 {
+        // However many follow, the id itself is never forgotten: a repeat of it can
+        // never be written again in this terminal session.
+        for id in 66..=5000 {
             l.record(written(id));
         }
-        assert_eq!(l.seen(1), None);
+        assert_eq!(l.seen(1), Some(None));
         assert_eq!(l.seen(2), Some(None));
+        assert_eq!(l.seen(5001), None);
     }
 }
 #[cfg(test)]

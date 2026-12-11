@@ -43,9 +43,9 @@ Three additions. `kajo.cells/1` and the meaning of `INPUT` and its ACK stay as t
 | Duplicate | 4 | Owner: the id was used before and its receipt is no longer kept. Nothing was written. |
 | Unknown | 5 | Relay: the request reached the owner's socket but its answer was lost. The client shows "may have been sent". |
 
-**Repeats (decision 2).** The owner keeps the last 64 receipts and the last 1,024 ids of the terminal session. A repeated id is never written again: it gets its original receipt, flagged as a repeat, or **duplicate** once only the id is remembered.
+**Repeats (decision 2).** The owner remembers every id its terminal session has answered (eight bytes each; the session ends with the owner) and keeps the last 64 receipts. A repeated id is never written again: it gets its original receipt, flagged as a repeat, or **duplicate** once that receipt is no longer kept. A stale incarnation is refused first. A repeat gets its original receipt even without the current lease: nothing is written either way, and "refused" would say the text was not written when it may have been.
 
-**One in flight (decision 3).** Only the current lease holder can submit, the owner serves calls one at a time, and the relay holds at most one submission per attachment: a second is answered **busy** at once, not queued. Together that is one outstanding submission per terminal session; other terminals are unaffected. The relay makes the owner call on its own thread, so lease renewals and other control keep flowing meanwhile.
+**One in flight (decision 3).** Only the current lease holder can submit, the owner serves calls one at a time, and the relay holds at most one submission per attachment: a second is answered **busy** at once, not queued. Together that is one outstanding submission per terminal session; other terminals are unaffected. The relay makes the owner call on its own thread, so lease renewals keep flowing meanwhile; typing (`INPUT`, `KEY`, `MOUSE`) is refused until the receipt, so Enter cannot overtake the submission and run the line before it. Resizing is not refused.
 
 The owner reports the total it has written for submissions as `submitted=` in `inspect`: the host-side count the proofs compare with what clients say.
 

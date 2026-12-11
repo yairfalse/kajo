@@ -176,6 +176,14 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str) -> Result<()> {
                                     }
                                 }
                             }
+                            // Typing could overtake the submission on its way and,
+                            // with Enter, run the line before the submitted text
+                            // arrives: refuse it until the receipt, without queueing.
+                            INPUT | KEY | MOUSE if outstanding => {
+                                return Err(bad(
+                                    "a submission is outstanding; nothing was typed; wait for its receipt",
+                                ));
+                            }
                             INPUT | KEY | SIZE | MOUSE => {
                                 query(
                                     op,
@@ -500,11 +508,18 @@ fn send_command(alias: Option<&str>, args: &[String]) -> Result<()> {
     }
     let _ = c.wait();
     println!("{}", submit_json(&composer, sequence, problem.as_deref()));
-    if matches!(composer.shown(), submit::Shown::Written { .. }) {
-        Ok(())
-    } else {
-        Err(bad("not written in full; see state"))
-    }
+    send_verdict(composer.shown())
+}
+/// The exit of `send`, in words that never contradict the state it printed.
+fn send_verdict(shown: &submit::Shown) -> Result<()> {
+    use submit::Shown::*;
+    Err(bad(match shown {
+        Written { .. } => return Ok(()),
+        MayHaveBeenSent { .. } => "no receipt: it may have been sent; do not resend it",
+        Partly { .. } => "partly written; do not resend the rest",
+        Draft | Sending => "nothing was submitted; see state",
+        Refused { .. } | Busy { .. } | Duplicate { .. } => "nothing was written; see state",
+    }))
 }
 /// Attaches, learns whether the peer carries receipts, submits once and waits for the
 /// receipt or the end. Returns the composer, the receipt's host sequence, and why
@@ -1518,6 +1533,30 @@ mod relay_receipts {
         // Whatever the relay says carries this submission's id and length.
         let r = outcome(Err(Rpc::Lost(io_error())));
         assert_eq!((r.id, r.total), (7, 5));
+    }
+}
+#[cfg(test)]
+mod send_exit {
+    use super::*;
+    #[test]
+    fn a_missing_receipt_is_never_called_not_written() {
+        use submit::Shown::*;
+        assert!(send_verdict(&Written { bytes: 3 }).is_ok());
+        let said = |s| send_verdict(&s).unwrap_err().to_string();
+        let lost = said(MayHaveBeenSent { why: "x".into() });
+        assert!(
+            lost.contains("may have been sent") && !lost.contains("not written"),
+            "{lost}"
+        );
+        assert!(
+            said(Partly {
+                written: 1,
+                of: 3,
+                why: "x".into()
+            })
+            .contains("partly written")
+        );
+        assert!(said(Refused { why: "x".into() }).contains("nothing was written"));
     }
 }
 #[cfg(test)]
