@@ -1,0 +1,85 @@
+# Linux aarch64, Ubuntu 24.04.5, kernel 6.8.0-155, 2026-12-11, code at commit 728fe62; engine Ghostty 2f1c682 built with Zig 0.17.0, libghostty-vt.so SHA-256 549e7781f81375a07ba811a78b472a82bd7f339464aead165da13077017e286e.
+# Command, run three times in a row: KPT_PROVE_PROJECT=1 cargo test --locked --manifest-path Experiments/PersistentTerminal/Cargo.toml -- --nocapture
+# Run 1 in full except cargo's build and binary lines; PIDs and the random shell value as printed. Runs 2 and 3: their result lines.
+## run 1
+
+running 38 tests
+test client::final_frames::a_reason_from_the_host_reaches_the_terminal_without_control_characters ... ok
+test client::final_frames::closed_input_keeps_final_rows_and_requires_explicit_end ... ok
+test client::relay_status::the_relay_fails_closed_when_it_cannot_read_the_terminal_state ... ok
+test client::renewal::only_the_owners_refusal_ends_control ... ok
+test client::final_frames::while_draining_a_refused_command_is_ignored_and_an_error_from_the_owner_is_not ... ok
+test client::final_frames::watch_prints_a_reason_from_the_host_without_control_characters_and_bounded ... ok
+test client::watching::a_live_stream_that_started_past_the_target_is_not_reached_at_once ... ok
+test client::watching::a_stream_that_ends_while_watched_reports_the_end_at_its_own_sequence ... ok
+test client::watching::a_watch_ends_when_its_first_screen_never_comes ... ok
+test client::watching::updates_that_arrive_before_the_acknowledgement_still_reach_their_target ... ok
+test control_queue::a_full_control_queue_refuses_in_words_instead_of_closing_silently ... ok
+test display_contract::incomplete_or_duplicate_rows_do_not_mutate_the_last_good_grid ... ok
+test display_contract::printed_management_json_preserves_escaped_control_and_partial_status ... ok
+test display_contract::retained_text_has_no_phantom_space_after_a_wide_grapheme ... ok
+test display_contract::untrusted_cell_cannot_emit_local_escape ... ok
+test display_contract::wide_cluster_and_continuation_are_host_fields ... ok
+test io::stopping::stand_in_shell_for_the_stop_test ... ignored, a helper process, started by the Stop test below
+test client::watching::a_live_screen_is_answered_once_the_relay_has_attached ... ok
+test io::writes::a_write_larger_than_the_buffer_completes_once_the_reader_catches_up ... ok
+test io::writes::a_write_nobody_reads_reports_how_much_went_in ... ok
+test io::writes::secrets_compare_equal_only_when_every_byte_matches ... ok
+test view::tests::a_dropped_update_before_the_end_is_not_shown_as_a_final_screen ... ok
+test view::tests::a_malformed_replacement_row_changes_nothing ... ok
+test view::tests::a_reattach_starts_only_from_a_whole_viewport_even_at_the_same_size ... ok
+test view::tests::an_end_must_follow_the_last_update_or_sit_at_the_bootstrap_cut ... ok
+test view::tests::an_ended_stream_stays_ended_when_a_later_reattach_fails ... ok
+test view::tests::an_error_at_sequence_zero_answers_a_command_and_leaves_the_view_live ... ok
+test view::tests::an_error_from_the_host_ends_the_view_with_its_reason ... ok
+test view::tests::consecutive_updates_are_applied_and_a_gap_keeps_the_last_good_grid ... ok
+test view::tests::frames_from_a_retired_attachment_never_reach_the_new_one ... ok
+test view::tests::losing_or_refusing_an_attachment_before_its_first_screen_says_why ... ok
+test view::tests::only_a_whole_viewport_starts_an_attachment ... ok
+test view::tests::the_core_reports_where_an_attachment_started_and_how_many_updates_it_applied ... ok
+test view::tests::wide_characters_appear_once_in_the_text ... ok
+test vt_check::constructs_pinned_headless_engine ... ok
+test client::watching::a_stream_that_ended_before_the_attach_is_reported_as_ended ... ok
+test io::stopping::stop_ends_a_shell_whose_foreground_job_exited_but_is_not_yet_reaped ... ok
+test client::watching::quiet_is_reached_only_after_a_whole_quiet_period ... ok
+
+test result: ok. 37 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 1.31s
+
+running 1 test
+test an_entirely_absent_series_is_partial_even_when_another_series_completed ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+running 18 tests
+test a_result_position_cannot_be_an_option_or_carry_control_characters ... ok
+stop after the shell exited with a holder alive: stopped; shell had exited; processes still holding the terminal were not signalled
+test attaching_to_an_ended_stream_shows_its_final_screen_as_ended ... ok
+test fixture_program_for_the_two_client_proof ... ignored, a helper program, started inside a terminal by the two-client proof
+test a_shell_that_exited_while_a_job_holds_the_terminal_can_still_be_stopped_and_removed ... ok
+test existing_project_and_selected_return_result_when_integrated ... ok
+test owner_crash_is_unknown_not_exit_and_stale_handle_cannot_remove_live_resource ... ok
+test resource_metrics ... ignored, explicit timing workload; run with --ignored --nocapture
+test signed_out_agent_onboarding_when_requested ... ignored, needs a signed-out agent binary: set KPT_SIGNED_OUT_CODEX and run with --ignored
+test leftovers_of_an_interrupted_create_or_remove_do_not_stay_in_the_catalogue ... ok
+test control_calls_are_answered_while_output_floods ... ok
+test stop_can_be_repeated_until_its_marker_is_recorded ... ok
+test stop_ends_background_jobs_of_the_session_and_tells_viewers_it_ended ... ok
+test stop_terminates_hangup_resistant_foreground_job_before_confirming ... ok
+test stop_right_after_a_normal_exit_never_claims_something_holds_the_terminal ... ok
+test the_owner_itself_refuses_a_wrong_key_a_wrong_or_expired_lease_and_a_stale_incarnation ... ok
+original shell 76936:137, original modified Vim 77372, same buffer and app variable, observer denied, controller handed over, history cut refused, stop/reap/remove confirmed
+test real_owner_reattaches_to_state_rejects_observer_and_stale_control ... ok
+three clients, one grid at host sequence 7; a from 1 and b from 1 applied every update, the alternate screen at 4 included
+test two_clients_show_the_same_expected_grid_at_the_same_host_sequence ... ok
+same shell 78463:aa13ad0460b174b1 after zero clients; the old handle was refused
+test the_same_execution_survives_zero_clients_and_a_replacement_is_not_it ... ok
+
+test result: ok. 15 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 6.09s
+## run 2
+test result: ok. 37 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 1.32s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 15 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 7.10s
+## run 3
+test result: ok. 37 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 1.31s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 15 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 5.97s
