@@ -33,6 +33,19 @@ Each row is a test that failed before its fix, and fails again when the fix is t
 
 Still open from that review: the `kajo terminal` commands stay in the shipped CLI (a product decision, not changed here); `xframe.rs` and `snapshot-frame.rs` are format-checked but not compiled by the gate; four waits in the older lifecycle tests are still fixed sleeps; the listener's refusal past 16 connections has no test; a process that changes group after the last session scan survives Stop.
 
+## Two clients, one host
+
+The first proof cases of [When is it the same terminal?](../execution-backbone.md#first-proof-before-a-new-interface), run against a real owner on macOS arm64 with the pinned engine. Log: [mac-two-clients.log](results/mac-two-clients.log). Each check below was also broken once on purpose and its test failed.
+
+| Case | Test | What it does not establish |
+|---|---|---|
+| Measured: same execution with zero clients. A writer sets a random unexported variable; it and a headless client close; after zero attachments both reattach; the same shell PID answers with the same value, and the variable was never exported. After stop and remove, a replacement with the same name gets a new handle; the old handle cannot attach or watch, and the replacement sees no attachment, controller or input bytes from those attempts. | `the_same_execution_survives_zero_clients_…` | No restart, sleep or second machine. |
+| Measured: same view at the same host sequence. Two headless clients attached before the fixture follow its updates (wide and combining text, a visit to the alternate screen, a resize by the writer) and stop when the stream is quiet; a third attaches afterwards. All three report the host's sequence and match a grid written by hand in the test: text, 90×28, cursor, primary screen. An observer's resize leaves the program's terminal at 90×28. | `two_clients_show_the_same_expected_grid_…` | The host batches output, so the run covered only a few sequences. The TTY presenter shares the core but its painting is not checked here. Input modes at a controlled reader are not checked. |
+| Verified: incomplete or late state. A gap, a dropped update before the end, a malformed or escape-carrying row, an error from the host and any frame from a retired attachment leave the last good grid unchanged and labelled last seen; an end is accepted only as the next sequence or at the bootstrap cut. | unit tests in [view.rs](../../Experiments/PersistentTerminal/src/view.rs) and `final_frames` | Fed by the test, not by a misbehaving host. |
+| Measured: attaching to a stream that already ended shows its final screen as ended. | `attaching_to_an_ended_stream_…` | |
+
+Not run on Linux. The pinned Linux library was a local build, and two fresh builds of the same verified source with the same pinned Zig gave two different digests, neither the pinned one; `build.rs` rightly refuses them. Running Linux again needs a decision to qualify a new build.
+
 ## Latency and resource measurements
 
 Explicit Stop has an additional regression on [macOS](results/mac-stop-final.log) and [Linux](results/linux-stop-final.log): the job ignores SIGHUP. Stop first obtains a kernel-confirmed pause of the direct shell, sends SIGKILL to the observed foreground and shell groups, and reaps the shell. The caller immediately removes the resource and checks that the shell never ran its queued successor command. The test then checks that the observed job disappears or becomes a zombie, not that every descendant has already been reaped at acknowledgement. The same test holds the catalogue creation lock while inspecting an existing running job.

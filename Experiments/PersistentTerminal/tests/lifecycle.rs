@@ -925,3 +925,179 @@ fn stop_right_after_a_normal_exit_never_claims_something_holds_the_terminal() ->
     }
     Ok(())
 }
+
+// ---- Two clients, one host: the first proof of docs/execution-backbone.md ----
+
+/// A headless client in its own process: `kajo-host watch`. Returns its JSON report
+/// and whether it exited successfully.
+fn watch(l: &Lab, id: &str, target: &[&str]) -> R<(serde_json::Value, bool)> {
+    let o = l
+        .cmd()
+        .args(["watch", id])
+        .args(target)
+        .args(["--timeout", "8000"])
+        .output()?;
+    let out = String::from_utf8(o.stdout)?;
+    let line = out.lines().last().unwrap_or("");
+    let v = serde_json::from_str(line).map_err(|e| format!("watch printed {out:?}: {e}"))?;
+    Ok((v, o.status.success()))
+}
+fn spawn_watch(l: &Lab, id: &str, target: &[&str]) -> R<Child> {
+    Ok(l.cmd()
+        .args(["watch", id])
+        .args(target)
+        .args(["--timeout", "15000"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?)
+}
+fn finish_watch(c: Child) -> R<(serde_json::Value, bool)> {
+    let o = c.wait_with_output()?;
+    let out = String::from_utf8(o.stdout)?;
+    let v = serde_json::from_str(out.lines().last().unwrap_or(""))
+        .map_err(|e| format!("watch printed {out:?}: {e}"))?;
+    Ok((v, o.status.success()))
+}
+fn observed(l: &Lab, id: &str, key: &str) -> R<String> {
+    let s = l.cli(&["inspect", id])?;
+    let v: serde_json::Value = serde_json::from_str(&s)?;
+    let obs = v["observed"].as_str().unwrap_or("").to_owned();
+    Ok(obs
+        .split(' ')
+        .find_map(|w| w.strip_prefix(&format!("{key}=")))
+        .unwrap_or("")
+        .to_owned())
+}
+
+#[test]
+fn the_same_execution_survives_zero_clients_and_a_replacement_is_not_it() -> R<()> {
+    let l = lab("se")?;
+    let id = l.cli(&["create", "same", l.d.to_str().unwrap()])?;
+    let mut p = l.attach(&id, "control")?;
+    // A random, unexported shell variable: only the original shell process knows it.
+    p.send(
+        5,
+        b"kajo_secret=$(od -An -N8 -tx8 /dev/urandom | tr -d ' \\n'); printf '%s:%s' \"$$\" \"$kajo_secret\" > before\n",
+    )?;
+    let before = l.file("before")?;
+    let (first, ok) = watch(&l, &id, &[])?;
+    assert!(ok && first["status"] == "live", "{first}");
+    // Both clients go away.
+    drop(p);
+    wait_for("zero attachments", || {
+        observed(&l, &id, "clients").is_ok_and(|c| c == "0")
+            && observed(&l, &id, "controller_active").is_ok_and(|c| c == "false")
+    })?;
+    // Reattach both: the headless one first, then a writer.
+    let (again, ok) = watch(&l, &id, &[])?;
+    assert!(ok && again["status"] == "live", "{again}");
+    let mut p = l.attach(&id, "control")?;
+    p.send(
+        5,
+        b"printf '%s:%s' \"$$\" \"$kajo_secret\" > after; env | grep -c '^kajo_secret=' > exported\n",
+    )?;
+    assert_eq!(l.file("after")?, before, "a different shell answered");
+    assert_eq!(l.file("exported")?.trim(), "0", "the variable was exported");
+    drop(p);
+    assert!(l.cli(&["stop", &id])?.contains("reaped"));
+    l.cli(&["remove", &id])?;
+    // A replacement with the same name is a different execution.
+    let replacement = l.cli(&["create", "same", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &replacement);
+    assert_ne!(replacement, id);
+    let bytes = observed(&l, &replacement, "bytes")?;
+    assert!(l.attach(&id, "observe").is_err(), "old handle attached");
+    let (old, ok) = watch(&l, &id, &[])?;
+    assert!(!ok && old["status"] != "live", "old handle watched: {old}");
+    // The replacement saw no attachment and no input from those attempts.
+    assert_eq!(observed(&l, &replacement, "clients")?, "0");
+    assert_eq!(observed(&l, &replacement, "controller_active")?, "false");
+    assert_eq!(observed(&l, &replacement, "bytes")?, bytes);
+    println!("same shell {before} after zero clients; replacement refused the old handle");
+    Ok(())
+}
+
+#[test]
+fn two_clients_show_the_same_expected_grid_at_the_same_host_sequence() -> R<()> {
+    let l = lab("sv")?;
+    let id = l.cli(&["create", "view", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    // Wide and combining text, a visit to the alternate screen, then a stable screen.
+    fs::write(
+        l.d.join("fixture.sh"),
+        "printf '\\033[2J\\033[H'\n\
+         printf 'wide:\\347\\225\\214|combining:e\\314\\201|end\\r\\n'\n\
+         printf '\\033[?1049h\\033[2J\\033[Halternate screen text'\n\
+         printf '\\033[?1049l'\n\
+         printf 'after-alt\\r\\n'\n\
+         echo done > fixture-done\n\
+         exec sleep 60\n",
+    )?;
+    let mut p = l.attach(&id, "control")?;
+    // Both headless clients attach before anything happens: they must follow updates.
+    let a = spawn_watch(&l, &id, &["--quiet", "1500"])?;
+    let b = spawn_watch(&l, &id, &["--quiet", "1500"])?;
+    thread::sleep(Duration::from_millis(400));
+    p.send(5, b"sh fixture.sh\n")?;
+    l.file("fixture-done")?;
+    // The writer resizes while both are watching.
+    p.send(6, &[90, 0, 28, 0])?;
+    let (a, a_ok) = finish_watch(a)?;
+    let (b, b_ok) = finish_watch(b)?;
+    let host_seq: u64 = observed(&l, &id, "seq")?.parse()?;
+    // A third client attaches afterwards: it gets the same state as a snapshot.
+    let (c, c_ok) = watch(&l, &id, &[])?;
+    assert!(a_ok && b_ok && c_ok, "{a}\n{b}\n{c}");
+    // Independently specified expectation, not just agreement between clients.
+    let mut expected_text = vec![
+        "wide:界|combining:e\u{301}|end".to_owned(),
+        "after-alt".to_owned(),
+    ];
+    expected_text.resize(28, String::new());
+    for (who, v) in [("a", &a), ("b", &b), ("late", &c)] {
+        assert_eq!(v["status"], "live", "{who}: {v}");
+        assert_eq!(
+            v["sequence"].as_u64(),
+            Some(host_seq),
+            "{who} at another cut: {v}"
+        );
+        assert_eq!(
+            (v["columns"].as_u64(), v["rows"].as_u64()),
+            (Some(90), Some(28)),
+            "{who}"
+        );
+        assert_eq!(v["alternate_screen"], false, "{who}");
+        assert_eq!(v["cursor"], serde_json::json!([0, 2]), "{who}");
+        let text: Vec<String> = serde_json::from_value(v["text"].clone())?;
+        assert_eq!(text, expected_text, "{who}");
+    }
+    assert_eq!(a, b);
+    assert_eq!(a, c);
+    // An observer's attempt to resize does not change the program's terminal.
+    let mut observer = l.attach(&id, "observe")?;
+    observer.send(6, &[100, 0, 30, 0])?;
+    observer.until(0)?;
+    assert_eq!(observed(&l, &id, "cols")?, "90");
+    assert_eq!(observed(&l, &id, "rows")?, "28");
+    println!("three clients, one grid at host sequence {host_seq}");
+    Ok(())
+}
+
+#[test]
+fn attaching_to_an_ended_stream_shows_its_final_screen_as_ended() -> R<()> {
+    let l = lab("en")?;
+    let id = l.cli(&["create", "ended", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    let mut p = l.attach(&id, "control")?;
+    p.send(5, b"echo last-words; exit\n")?;
+    wait_for("the terminal to end", || {
+        observed(&l, &id, "eof").is_ok_and(|e| e == "true")
+    })?;
+    drop(p);
+    let (v, ok) = watch(&l, &id, &["--until", "999999"])?;
+    assert!(ok, "{v}");
+    assert_eq!(v["status"], "ended", "{v}");
+    let text: Vec<String> = serde_json::from_value(v["text"].clone())?;
+    assert!(text.iter().any(|t| t.contains("last-words")), "{text:?}");
+    Ok(())
+}

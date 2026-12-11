@@ -17,7 +17,7 @@ make persistent
 .build/kajo terminal new build "$PWD"
 ```
 
-Press **Ctrl-]**, then **d** to detach. You can also simply close the app. In another Kajo shell run `.build/kajo terminal list`, copy the full handle and run `.build/kajo terminal attach HANDLE --control`. The name is a human label, **not** a mutable identifier. Two attachments can watch; only one can write or resize. Use Ctrl-] then **r** to release and **a** on the other interactive attachment to acquire. An explicit `--observe` attachment cannot take control. Ctrl-] then **h** opens retained history; **[** and **]** page, **R** refreshes and **q** returns to live output. On a changing history cut, request a new page. Inspect before ending work:
+Press **Ctrl-]**, then **d** to detach. You can also simply close the app. In another Kajo shell run `.build/kajo terminal list`, copy the full handle and run `.build/kajo terminal attach HANDLE --control`. The name is a human label, **not** a mutable identifier. Two attachments can watch; only one can write or resize. For a script, `.build/kajo terminal watch HANDLE` attaches read-only without a terminal and prints the verified screen as JSON: at once, at `--until SEQUENCE`, or once the stream is `--quiet MS`; its `status` says whether that screen is live, ended or only last seen. Use Ctrl-] then **r** to release and **a** on the other interactive attachment to acquire. An explicit `--observe` attachment cannot take control. Ctrl-] then **h** opens retained history; **[** and **]** page, **R** refreshes and **q** returns to live output. On a changing history cut, request a new page. Inspect before ending work:
 
 ```sh
 .build/kajo terminal inspect HANDLE
