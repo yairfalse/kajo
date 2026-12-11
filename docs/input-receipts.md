@@ -36,7 +36,7 @@ Three additions. `kajo.cells/1` and the meaning of `INPUT` and its ACK stay as t
 
 | Outcome | Code | Who says so, and when |
 |---|---|---|
-| Refused | 0 | Owner: stale incarnation, no current lease, terminal ended, empty text, the caller gone before the owner reached it, or not one byte accepted. Relay: read-only attachment, owner unreachable before the request was sent, owner queue full. Nothing was written. |
+| Refused | 0 | Owner: stale incarnation, no current lease, terminal ended, empty text, the caller gone before the owner reached it (its socket, asked at that moment), or not one byte accepted. Relay: read-only attachment, owner unreachable before the request was sent, owner queue full. Nothing was written. |
 | Written | 1 | Owner: all *n* bytes entered the terminal driver. |
 | Partly written | 2 | Owner: *k* of *n* bytes entered, then the program stopped reading or the write failed. |
 | Busy | 3 | Relay: this attachment already has a submission outstanding. Nothing was written; nothing is queued. |

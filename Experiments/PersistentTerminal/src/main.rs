@@ -106,7 +106,8 @@ enum E {
 }
 /// Control travels on its own queue: terminal output can fill the event queue without
 /// delaying or losing an interrupt, a stop or an inspection.
-struct Call(Req, Tx, Receiver<()>, Arc<AtomicBool>);
+/// A request, where to answer it, and how to tell whether its caller is still there.
+struct Call(Req, Tx, Receiver<()>, Arc<AtomicBool>, Option<UnixStream>);
 const CALLS: usize = 64;
 const BUSY: &[u8] = b"owner busy; nothing was done; retry";
 fn try_send(tx: &Tx, b: Vec<u8>) {
@@ -168,7 +169,7 @@ fn connection(mut s: UnixStream, calls: SyncSender<Call>, q: SyncSender<E>) -> R
     }
     let alive = Alive(Arc::new(AtomicBool::new(true)));
     if calls
-        .try_send(Call(req, tx, seen, alive.0.clone()))
+        .try_send(Call(req, tx, seen, alive.0.clone(), s.try_clone().ok()))
         .is_err()
     {
         // Say so. A silent close is indistinguishable from a lost host.
@@ -323,7 +324,12 @@ impl Owner {
     }
     /// Answers one submission. After its id is read, every path gives exactly one
     /// receipt; only a request too short to carry an id is an error.
-    fn submit(&mut self, r: &Req, caller: &AtomicBool) -> Result<Receipt> {
+    fn submit(
+        &mut self,
+        r: &Req,
+        caller: &AtomicBool,
+        peer: Option<&UnixStream>,
+    ) -> Result<Receipt> {
         if r.data.len() < 8 {
             return Err(bad("malformed submission"));
         }
@@ -376,10 +382,11 @@ impl Owner {
             answer(Outcome::Refused, 0, "the terminal has ended")
         } else if text.is_empty() {
             answer(Outcome::Refused, 0, "empty submission")
-        } else if !caller.load(Ordering::Acquire) {
+        } else if !caller.load(Ordering::Acquire) || peer.is_some_and(io::peer_closed) {
             // The caller gave up waiting (a relay says "may have been sent" after its
             // patience) and may already be submitting the next one: never write this
-            // one behind its back.
+            // one behind its back. Its socket is asked directly, right now: the flag
+            // is set only once the connection's own thread notices.
             answer(
                 Outcome::Refused,
                 0,
@@ -406,14 +413,21 @@ impl Owner {
         self.ledger.record(receipt.clone());
         Ok(receipt)
     }
-    fn call(&mut self, r: Req, tx: &Tx, dir: &Path, alive: Arc<AtomicBool>) -> Result<bool> {
+    fn call(
+        &mut self,
+        r: Req,
+        tx: &Tx,
+        dir: &Path,
+        alive: Arc<AtomicBool>,
+        peer: Option<&UnixStream>,
+    ) -> Result<bool> {
         self.views.retain(|v| v.3.load(Ordering::Acquire));
         if r.op == ID {
             try_send(tx, frame(ACK, self.seq, hex(&self.inc).as_bytes()));
             return Ok(false);
         }
         if r.op == SUBMIT {
-            let receipt = self.submit(&r, &alive)?;
+            let receipt = self.submit(&r, &alive, peer)?;
             try_send(tx, frame(RECEIPT, self.seq, &receipt.encode()));
             return Ok(false);
         }
@@ -769,7 +783,7 @@ fn serve(dir: &Path) -> Result<()> {
         // Calls first, every turn, at most a queue's worth so they cannot starve output
         // either: output is handled in bounded batches between them.
         for _ in 0..CALLS {
-            let Ok(Call(r, tx, seen, alive)) = called.try_recv() else {
+            let Ok(Call(r, tx, seen, alive, peer)) = called.try_recv() else {
                 break;
             };
             if r.op == STOP {
@@ -782,12 +796,12 @@ fn serve(dir: &Path) -> Result<()> {
                     absorb(&mut owner, e)?;
                 }
             }
-            match owner.call(r, &tx, &dir, alive) {
+            match owner.call(r, &tx, &dir, alive, peer.as_ref()) {
                 Ok(true) => {
                     drop(tx);
                     let _ = seen.recv_timeout(Duration::from_millis(900));
                     // Whoever queued behind the stop is told, not just disconnected.
-                    while let Ok(Call(_, tx, seen, _)) = called.try_recv() {
+                    while let Ok(Call(_, tx, seen, _, _)) = called.try_recv() {
                         try_send(&tx, frame(ERR, owner.seq, b"terminal stopped"));
                         drop(tx);
                         let _ = seen.recv_timeout(Duration::from_millis(100));

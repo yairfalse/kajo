@@ -383,6 +383,25 @@ pub fn stop_groups(master: &File, child: &Child) -> io::Result<usize> {
 pub fn same(a: &[u8; 32], b: &[u8; 32]) -> bool {
     a.iter().zip(b).fold(0, |d, (x, y)| d | (x ^ y)) == 0
 }
+/// Whether the other end of `s` has closed, asked without blocking or consuming
+/// anything: a peek that finds the end of the stream.
+pub fn peer_closed(s: &UnixStream) -> bool {
+    let mut b = [0u8; 1];
+    let n = unsafe {
+        libc::recv(
+            s.as_raw_fd(),
+            b.as_mut_ptr().cast(),
+            1,
+            libc::MSG_PEEK | libc::MSG_DONTWAIT,
+        )
+    };
+    n == 0
+        || (n < 0
+            && !matches!(
+                io::Error::last_os_error().kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+            ))
+}
 /// Writes as much of `b` as the terminal accepts within `patience`, and says how much
 /// that was. The count is exact: these bytes entered the terminal driver. Any error
 /// comes with the count before it.
@@ -588,6 +607,18 @@ mod writes {
         // Everything fits: the whole count.
         let (n, e) = write_counted(&w, b"abc", std::time::Duration::from_millis(30));
         assert_eq!((n, e.is_none()), (3, true));
+    }
+    #[test]
+    fn a_closed_peer_is_seen_at_once_and_an_open_one_is_not() {
+        let (a, b) = UnixStream::pair().unwrap();
+        assert!(!peer_closed(&a), "open, nothing sent");
+        (&b).write_all(b"x").unwrap();
+        assert!(!peer_closed(&a), "open, data waiting");
+        // A caller's request is read whole before this question is asked.
+        let mut x = [0u8; 1];
+        (&a).read_exact(&mut x).unwrap();
+        drop(b);
+        assert!(peer_closed(&a), "closed");
     }
     #[test]
     fn secrets_compare_equal_only_when_every_byte_matches() {
