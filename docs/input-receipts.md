@@ -1,6 +1,6 @@
 # Input receipts: what happened to my input?
 
-**Kajo 0.3.0 / Salomoniko step 2 · design decided 11 December 2026; being built.** This page proposes the wire and client rules for step 2 of [Salomoniko](salomoniko.md#implementation-order-and-proof): "Make input truth observable." It applies the [operation contract](execution-backbone.md#operation-contract) for **Send terminal input** to the experimental [KPT1 owner and relay](persistent-v0/contract.md). Yair decided the four questions at the end on 11 December 2026.
+**Kajo 0.3.0 / Salomoniko step 2 · decided 11 December 2026 and built; evidence and limits in [validation](persistent-v0/validation.md#input-receipts).** This page proposes the wire and client rules for step 2 of [Salomoniko](salomoniko.md#implementation-order-and-proof): "Make input truth observable." It applies the [operation contract](execution-backbone.md#operation-contract) for **Send terminal input** to the experimental [KPT1 owner and relay](persistent-v0/contract.md). Yair decided the four questions at the end on 11 December 2026.
 
 ## Today
 
