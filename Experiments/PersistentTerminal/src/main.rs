@@ -323,7 +323,7 @@ impl Owner {
     }
     /// Answers one submission. After its id is read, every path gives exactly one
     /// receipt; only a request too short to carry an id is an error.
-    fn submit(&mut self, r: &Req) -> Result<Receipt> {
+    fn submit(&mut self, r: &Req, caller: &AtomicBool) -> Result<Receipt> {
         if r.data.len() < 8 {
             return Err(bad("malformed submission"));
         }
@@ -376,6 +376,15 @@ impl Owner {
             answer(Outcome::Refused, 0, "the terminal has ended")
         } else if text.is_empty() {
             answer(Outcome::Refused, 0, "empty submission")
+        } else if !caller.load(Ordering::Acquire) {
+            // The caller gave up waiting (a relay says "may have been sent" after its
+            // patience) and may already be submitting the next one: never write this
+            // one behind its back.
+            answer(
+                Outcome::Refused,
+                0,
+                "the caller is gone; nothing was written",
+            )
         } else {
             let (done, error) = io::write_counted(&self.master, text, PTY_WRITE);
             self.submitted += done as u64;
@@ -404,7 +413,7 @@ impl Owner {
             return Ok(false);
         }
         if r.op == SUBMIT {
-            let receipt = self.submit(&r)?;
+            let receipt = self.submit(&r, &alive)?;
             try_send(tx, frame(RECEIPT, self.seq, &receipt.encode()));
             return Ok(false);
         }

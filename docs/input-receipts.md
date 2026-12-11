@@ -31,12 +31,12 @@ For each submission, a client shows exactly one of these, and changes it only on
 Three additions. `kajo.cells/1` and the meaning of `INPUT` and its ACK stay as they are, so the desktop presenter's live typing and old clients are unchanged.
 
 - **`FEATURES` (op 23)**, client → relay and relay → owner, sent once after attaching. The owner answers with its capabilities, `receipt-v1`; the relay replies with a `FEATURES` frame listing those it can carry. An old relay answers "operation denied for attachment" and an old owner "unsupported operation", both before any effect, and the relay then replies with an empty list. Either way the client knows Send is unavailable: a draft can be composed but not submitted.
-- **`SUBMIT` (op 24)**, client → relay → owner. Data: a request id (u64, chosen by the client, random), then the text (at most 8,184 bytes). The owner answers every `SUBMIT` whose id it could read with exactly one receipt, never with an error.
+- **`SUBMIT` (op 24)**, client → relay → owner. Data: a request id (u64, chosen by the client, random), then the text (at most 8,184 bytes). The owner answers every `SUBMIT` whose id it could read with exactly one receipt. A request it never took (its call queue full, the terminal stopped) gets an error instead, which the relay turns into "refused"; nothing was written.
 - **`RECEIPT` (frame kind 25)**, owner → relay → client. Its sequence is the owner's after the write, so the client knows which screen cut the input preceded. Payload: request id u64; outcome u8; flags u8 (bit 0: a repeat of an earlier receipt); bytes written u32; bytes submitted u32; reason text, which the client shows only after `clean`.
 
 | Outcome | Code | Who says so, and when |
 |---|---|---|
-| Refused | 0 | Owner: stale incarnation, no current lease, terminal ended, empty text, or not one byte accepted. Relay: read-only attachment, owner unreachable before the request was sent, owner queue full. Nothing was written. |
+| Refused | 0 | Owner: stale incarnation, no current lease, terminal ended, empty text, the caller gone before the owner reached it, or not one byte accepted. Relay: read-only attachment, owner unreachable before the request was sent, owner queue full. Nothing was written. |
 | Written | 1 | Owner: all *n* bytes entered the terminal driver. |
 | Partly written | 2 | Owner: *k* of *n* bytes entered, then the program stopped reading or the write failed. |
 | Busy | 3 | Relay: this attachment already has a submission outstanding. Nothing was written; nothing is queued. |

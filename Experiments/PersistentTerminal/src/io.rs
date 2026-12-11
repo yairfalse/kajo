@@ -383,10 +383,9 @@ pub fn stop_groups(master: &File, child: &Child) -> io::Result<usize> {
 pub fn same(a: &[u8; 32], b: &[u8; 32]) -> bool {
     a.iter().zip(b).fold(0, |d, (x, y)| d | (x ^ y)) == 0
 }
-/// Writes all of `b` to a non-blocking terminal, waiting up to `patience` in total for
-/// the program to read. The error says how much went in: the caller must not resend.
 /// Writes as much of `b` as the terminal accepts within `patience`, and says how much
-/// that was. The count is exact: these bytes entered the terminal driver.
+/// that was. The count is exact: these bytes entered the terminal driver. Any error
+/// comes with the count before it.
 pub fn write_counted(
     mut f: &File,
     b: &[u8],
@@ -416,6 +415,8 @@ pub fn write_counted(
     }
     (done, None)
 }
+/// Writes all of `b` to a non-blocking terminal, waiting up to `patience` in total for
+/// the program to read. The error says how much went in: the caller must not resend.
 pub fn write_within(f: &File, b: &[u8], patience: std::time::Duration) -> io::Result<()> {
     match write_counted(f, b, patience) {
         (done, None) if done == b.len() => Ok(()),

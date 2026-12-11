@@ -1326,7 +1326,7 @@ fn comment_lines(bytes: usize) -> Vec<u8> {
 }
 /// Submits comment lines until one is not written in full: the terminal's input
 /// queue is then full. Returns that receipt and the bytes written in all. Terminal
-/// input queues differ (about 1 KiB on macOS, tens of KiB on Linux), so this does
+/// input queues differ (about 1 KiB on macOS, about 15 KiB on the Linux guest), so this does
 /// not assume a size.
 fn fill_until_short(mut submit: impl FnMut(u64, &[u8]) -> R<Receipt>) -> R<(Receipt, u64)> {
     let mut written = 0u64;
@@ -1508,10 +1508,14 @@ fn a_second_submission_while_one_is_outstanding_is_busy_not_queued() -> R<()> {
         first.id == 41 && matches!(first.outcome, PARTLY | REFUSED),
         "{first:?}"
     );
+    assert_eq!(submitted(&l, &id)?, before + first.written as u64);
+    // The owner never saw 42: sent again now, it is new to it, not a repeat.
+    p.send(SUBMIT, &submission(42, b"#second\n"))?;
+    let again = next_receipt(&mut p)?;
     assert_eq!(
-        submitted(&l, &id)?,
-        before + first.written as u64,
-        "the second was not queued"
+        (again.id, again.repeat),
+        (42, false),
+        "the second was queued: {again:?}"
     );
     Ok(())
 }
@@ -1582,7 +1586,7 @@ fn submissions_sent_one_after_another_are_never_busy() -> R<()> {
     let mut p = l.attach(&id, "control")?;
     p.send(FEATURES, &[])?;
     assert_eq!(p.until(FEATURES)?, b"receipt-v1");
-    for n in 0..60u64 {
+    for n in 0..70u64 {
         let text = format!("#{n}\n");
         p.send(SUBMIT, &submission(100 + n, text.as_bytes()))?;
         let r = next_receipt(&mut p)?;
@@ -1592,6 +1596,16 @@ fn submissions_sent_one_after_another_are_never_busy() -> R<()> {
             "submission {n}: {r:?}"
         );
     }
+    // 70 later receipts: the first one's is no longer kept, its id still is.
+    let written = submitted(&l, &id)?;
+    p.send(SUBMIT, &submission(100, b"#0\n"))?;
+    let r = next_receipt(&mut p)?;
+    assert_eq!(
+        (r.id, r.outcome, r.repeat, r.written),
+        (100, 4, true, 0),
+        "{r:?}"
+    );
+    assert_eq!(submitted(&l, &id)?, written, "a duplicate was written");
     Ok(())
 }
 
@@ -1626,5 +1640,127 @@ fn typing_cannot_overtake_an_outstanding_submission() -> R<()> {
     let refused = refused.unwrap();
     assert!(refused.contains("outstanding"), "{refused}");
     assert_eq!(receipt.unwrap().id, 71);
+    Ok(())
+}
+
+#[test]
+fn an_expired_lease_and_an_ended_terminal_write_nothing() -> R<()> {
+    let l = lab("re")?;
+    let id = l.cli(&["create", "expiry", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    let inc = id.split(':').nth(2).unwrap().to_owned();
+    let key = owner_key(&l, &id)?;
+    // A lease held for 100 ms has expired 200 ms later.
+    let token = raw_token(&l, &id, &inc, &key, 100)?;
+    thread::sleep(Duration::from_millis(200));
+    let r = raw_receipt(&l, &id, &inc, &token, &submission(81, b"touch late\n"))?;
+    assert_eq!((r.outcome, r.written), (REFUSED, 0), "{r:?}");
+    assert!(r.why.contains("lease"), "{r:?}");
+    // The shell exits; submitting to the ended terminal writes nothing.
+    let token = raw_token(&l, &id, &inc, &key, 5000)?;
+    let (kind, why) = raw(&l, &id, 5, &inc, &token, b"exit\n")?;
+    assert_eq!(kind, 10, "{why}");
+    wait_for("the terminal to end", || {
+        observed(&l, &id, "eof").is_ok_and(|e| e == "true")
+    })?;
+    let r = raw_receipt(&l, &id, &inc, &token, &submission(82, b"touch after\n"))?;
+    assert_eq!((r.outcome, r.written), (REFUSED, 0), "{r:?}");
+    assert!(r.why.contains("ended"), "{r:?}");
+    assert_eq!(submitted(&l, &id)?, 0);
+    Ok(())
+}
+
+#[test]
+fn a_submission_whose_caller_left_before_it_was_handled_is_not_written() -> R<()> {
+    // If the owner is backed up past the relay's patience, the relay says "may have
+    // been sent" and goes; its request must not be written later, behind the
+    // client's back, while the client may already be submitting the next one.
+    let l = lab("rg")?;
+    let id = l.cli(&["create", "gone", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    let inc = id.split(':').nth(2).unwrap().to_owned();
+    let token = raw_token(&l, &id, &inc, &owner_key(&l, &id)?, 5000)?;
+    let (kind, why) = raw(
+        &l,
+        &id,
+        5,
+        &inc,
+        &token,
+        b"echo on > holding; exec sleep 30\n",
+    )?;
+    assert_eq!(kind, 10, "{why}");
+    l.file("holding")?;
+    thread::sleep(Duration::from_millis(300));
+    fill_until_short(|n, text| raw_receipt(&l, &id, &inc, &token, &submission(n, text)))?;
+    // The owner spends 250 ms on this one; meanwhile 91 arrives and its caller leaves.
+    let busy = {
+        let (l, id, inc) = (
+            Lab {
+                d: l.d.clone(),
+                bin: l.bin.clone(),
+            },
+            id.clone(),
+            inc.clone(),
+        );
+        thread::spawn(move || {
+            let r = raw_receipt(&l, &id, &inc, &token, &submission(90, &comment_lines(8128)));
+            std::mem::forget(l);
+            r.map_err(|e| e.to_string())
+        })
+    };
+    thread::sleep(Duration::from_millis(60));
+    {
+        use std::os::unix::net::UnixStream;
+        let mut s = UnixStream::connect(resource(&l, &id).join("socket"))?;
+        let mut h = b"KPT1".to_vec();
+        h.push(SUBMIT);
+        for i in 0..16 {
+            h.push(u8::from_str_radix(&inc[i * 2..i * 2 + 2], 16)?);
+        }
+        h.extend(token);
+        let data = submission(91, b"#left\n");
+        h.extend((data.len() as u16).to_le_bytes());
+        h.extend(&data);
+        s.write_all(&h)?;
+        // Long enough for the owner to queue it, well inside its 250 ms on 90.
+        thread::sleep(Duration::from_millis(50));
+    }
+    busy.join().map_err(|_| "busy submission")??;
+    // Asked again, 91 is a repeat: its original receipt says why nothing was written.
+    let r = raw_receipt(&l, &id, &inc, &token, &submission(91, b"#left\n"))?;
+    assert_eq!(
+        (r.outcome, r.repeat, r.written),
+        (REFUSED, true, 0),
+        "{r:?}"
+    );
+    assert!(r.why.contains("caller"), "{r:?}");
+    Ok(())
+}
+
+#[test]
+fn a_submission_held_up_on_one_terminal_does_not_make_another_busy() -> R<()> {
+    let l = lab("ri")?;
+    let one = l.cli(&["create", "one", l.d.to_str().unwrap()])?;
+    let _one = Cleanup(&l, &one);
+    let two = l.cli(&["create", "two", l.d.to_str().unwrap()])?;
+    let _two = Cleanup(&l, &two);
+    let mut p = l.attach(&one, "control")?;
+    hold_the_terminal(&l, &mut p, "holding")?;
+    p.send(FEATURES, &[])?;
+    p.until(FEATURES)?;
+    fill_until_short(|n, text| {
+        p.send(SUBMIT, &submission(n, text))?;
+        next_receipt(&mut p)
+    })?;
+    // One is held up for 250 ms; the other terminal takes its submission meanwhile.
+    p.send(SUBMIT, &submission(95, &comment_lines(8128)))?;
+    let o = l
+        .cmd()
+        .args(["send", &two, "printf w > other\n"])
+        .output()?;
+    let v: serde_json::Value = serde_json::from_slice(o.stdout.trim_ascii())?;
+    assert_eq!(v["state"], "written", "{v}");
+    assert_eq!(l.file("other")?, "w");
+    assert_eq!(next_receipt(&mut p)?.id, 95);
     Ok(())
 }
