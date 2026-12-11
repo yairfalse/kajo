@@ -3,6 +3,7 @@ mod client;
 mod io;
 mod protocol;
 mod registry;
+mod submit;
 mod view;
 #[allow(dead_code)]
 mod engine {
@@ -55,6 +56,35 @@ use std::{
 type Packet = Arc<Vec<u8>>;
 /// How long one write may wait for a program that is not reading its terminal.
 const PTY_WRITE: Duration = Duration::from_millis(250);
+/// Recent submissions of this terminal session, so that a repeated request id is
+/// never written again: it gets its original receipt, or a duplicate answer once
+/// only the id is remembered.
+#[derive(Default)]
+struct Ledger {
+    receipts: std::collections::VecDeque<Receipt>,
+    ids: std::collections::VecDeque<u64>,
+}
+impl Ledger {
+    const RECEIPTS: usize = 64;
+    const IDS: usize = 1024;
+    /// `None`: never seen. `Some(None)`: seen, receipt no longer kept.
+    fn seen(&self, id: u64) -> Option<Option<&Receipt>> {
+        if let Some(r) = self.receipts.iter().find(|r| r.id == id) {
+            return Some(Some(r));
+        }
+        self.ids.contains(&id).then_some(None)
+    }
+    fn record(&mut self, r: Receipt) {
+        if self.ids.len() == Self::IDS {
+            self.ids.pop_front();
+        }
+        self.ids.push_back(r.id);
+        if self.receipts.len() == Self::RECEIPTS {
+            self.receipts.pop_front();
+        }
+        self.receipts.push_back(r);
+    }
+}
 /// The emulator's own answers to terminal queries are best effort and must never hold
 /// the owner: one attempt, counted as missed if the program is not reading.
 const PTY_REPLY: Duration = Duration::ZERO;
@@ -209,6 +239,9 @@ struct Owner {
     overruns: u64,
     reply_miss: u64,
     pty_bytes: u64,
+    ledger: Ledger,
+    /// Bytes written to the terminal for submissions, for `inspect`.
+    submitted: u64,
 }
 impl Owner {
     fn render(&mut self, all: bool) -> Result<Vec<u8>> {
@@ -291,10 +324,86 @@ impl Owner {
         }
         Ok(b"stopped; direct child reaped")
     }
+    /// Answers one submission. After its id is read, every path gives exactly one
+    /// receipt; only a request too short to carry an id is an error.
+    fn submit(&mut self, r: &Req) -> Result<Receipt> {
+        if r.data.len() < 8 {
+            return Err(bad("malformed submission"));
+        }
+        let id = u64::from_le_bytes(r.data[..8].try_into().unwrap());
+        let text = &r.data[8..];
+        let total = text.len() as u32;
+        let answer = |outcome, written, why: &str| Receipt {
+            id,
+            outcome,
+            repeat: false,
+            written,
+            total,
+            why: why.into(),
+        };
+        match self.ledger.seen(id) {
+            Some(Some(earlier)) => {
+                return Ok(Receipt {
+                    repeat: true,
+                    ..earlier.clone()
+                });
+            }
+            Some(None) => {
+                return Ok(Receipt {
+                    repeat: true,
+                    ..answer(
+                        Outcome::Duplicate,
+                        0,
+                        "this request id was used before; its outcome is no longer kept",
+                    )
+                });
+            }
+            None => {}
+        }
+        if self
+            .lease
+            .is_some_and(|(_, expiry)| expiry <= Instant::now())
+        {
+            self.lease = None;
+        }
+        let receipt = if r.inc != self.inc {
+            answer(Outcome::Refused, 0, "stale execution incarnation")
+        } else if !self.lease.as_ref().is_some_and(|x| io::same(&x.0, &r.key)) {
+            answer(Outcome::Refused, 0, "current controller lease required")
+        } else if self.reap().is_err() || self.status.is_some() || self.eof {
+            answer(Outcome::Refused, 0, "the terminal has ended")
+        } else if text.is_empty() {
+            answer(Outcome::Refused, 0, "empty submission")
+        } else {
+            let (done, error) = io::write_counted(&self.master, text, PTY_WRITE);
+            self.submitted += done as u64;
+            let why = match &error {
+                Some(e) => format!("{done} of {total} bytes reached the terminal, then: {e}"),
+                None if done < text.len() => {
+                    format!(
+                        "the program is not reading: {done} of {total} bytes reached the terminal"
+                    )
+                }
+                None => String::new(),
+            };
+            match done {
+                0 => answer(Outcome::Refused, 0, &why),
+                n if n == text.len() => answer(Outcome::Written, total, ""),
+                n => answer(Outcome::Partly, n as u32, &why),
+            }
+        };
+        self.ledger.record(receipt.clone());
+        Ok(receipt)
+    }
     fn call(&mut self, r: Req, tx: &Tx, dir: &Path, alive: Arc<AtomicBool>) -> Result<bool> {
         self.views.retain(|v| v.3.load(Ordering::Acquire));
         if r.op == ID {
             try_send(tx, frame(ACK, self.seq, hex(&self.inc).as_bytes()));
+            return Ok(false);
+        }
+        if r.op == SUBMIT {
+            let receipt = self.submit(&r)?;
+            try_send(tx, frame(RECEIPT, self.seq, &receipt.encode()));
             return Ok(false);
         }
         if r.inc != self.inc {
@@ -339,6 +448,7 @@ impl Owner {
                 try_send(tx, frame(ACK, self.seq, b"renewed"))
             }
             CAPS => try_send(tx, frame(ACK, self.seq, PROFILE)),
+            FEATURES => try_send(tx, frame(ACK, self.seq, RECEIPT_V1)),
             PAGE => {
                 if r.data.len() != 14 {
                     return Err(bad("history page arguments"));
@@ -413,7 +523,7 @@ impl Owner {
             INSPECT => {
                 let m = self.term.meta();
                 let msg = format!(
-                    "incarnation={} pid={} seq={} cols={} rows={} history={} running={} eof={} clients={} owner_pid={} dropped={} bytes={} reply_drops={} paste={} overruns={} controller_active={} exit={}",
+                    "incarnation={} pid={} seq={} cols={} rows={} history={} running={} eof={} clients={} owner_pid={} dropped={} bytes={} reply_drops={} paste={} overruns={} controller_active={} exit={} submitted={}",
                     hex(&self.inc),
                     self.child.id(),
                     self.seq,
@@ -432,7 +542,8 @@ impl Owner {
                     self.lease.is_some(),
                     self.status
                         .map(|s| s.to_string().replace(' ', "_"))
-                        .unwrap_or_else(|| "unknown".into())
+                        .unwrap_or_else(|| "unknown".into()),
+                    self.submitted
                 );
                 try_send(tx, frame(ACK, self.seq, msg.as_bytes()));
             }
@@ -609,6 +720,8 @@ fn serve(dir: &Path) -> Result<()> {
         overruns: 0,
         reply_miss: 0,
         pty_bytes: 0,
+        ledger: Ledger::default(),
+        submitted: 0,
     };
     engine::bind_replies(&mut owner.term, &mut owner.replies);
 
@@ -704,6 +817,25 @@ fn serve(dir: &Path) -> Result<()> {
     fs::remove_file(dir.join("socket"))?;
     Ok(())
 }
+/// Why a call to the owner has no answer: the request never left (nothing can have
+/// happened), or it left and its answer was lost (anything may have happened).
+#[derive(Debug)]
+pub(crate) enum Rpc {
+    NotSent(std::io::Error),
+    Lost(std::io::Error),
+}
+/// One call to the owner, returning its raw answer frame. A request that fails to
+/// leave whole is never read as one by the owner, so it counts as not sent.
+fn rpc_frame(dir: &Path, r: Req) -> std::result::Result<(u8, u64, Vec<u8>), Rpc> {
+    let mut s = UnixStream::connect(dir.join("socket")).map_err(Rpc::NotSent)?;
+    io::peer(&s).map_err(Rpc::NotSent)?;
+    s.set_read_timeout(Some(Duration::from_secs(3)))
+        .map_err(Rpc::NotSent)?;
+    s.set_write_timeout(Some(Duration::from_secs(2)))
+        .map_err(Rpc::NotSent)?;
+    r.write(&mut s).map_err(Rpc::NotSent)?;
+    protocol::read(&mut s).map_err(Rpc::Lost)
+}
 fn rpc(dir: &Path, r: Req) -> Result<Vec<u8>> {
     let mut s = UnixStream::connect(dir.join("socket"))?;
     io::peer(&s)?;
@@ -735,6 +867,39 @@ fn main() {
     if let Err(e) = registry::entry() {
         eprintln!("kajo terminal: {e}");
         std::process::exit(1)
+    }
+}
+#[cfg(test)]
+mod ledger {
+    use super::*;
+    fn written(id: u64) -> Receipt {
+        Receipt {
+            id,
+            outcome: Outcome::Written,
+            repeat: false,
+            written: 3,
+            total: 3,
+            why: String::new(),
+        }
+    }
+    #[test]
+    fn a_repeated_id_finds_its_receipt_then_only_its_id_then_nothing() {
+        let mut l = Ledger::default();
+        assert_eq!(l.seen(1), None);
+        l.record(written(1));
+        assert_eq!(l.seen(1), Some(Some(&written(1))));
+        // 64 later receipts push it out; its id is still remembered.
+        for id in 2..=65 {
+            l.record(written(id));
+        }
+        assert_eq!(l.seen(1), Some(None));
+        assert_eq!(l.seen(65), Some(Some(&written(65))));
+        // 1,024 ids in all: then even the id is gone.
+        for id in 66..=1025 {
+            l.record(written(id));
+        }
+        assert_eq!(l.seen(1), None);
+        assert_eq!(l.seen(2), Some(None));
     }
 }
 #[cfg(test)]

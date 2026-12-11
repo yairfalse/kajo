@@ -90,3 +90,143 @@ pub const PAGE: u8 = 20;
 pub const KEY: u8 = 21;
 pub const MOUSE: u8 = 22;
 pub const PROFILE: &[u8] = b"kajo.cells/1:rows,rgb,style,width,grapheme,history,key-v1,mouse-v1";
+/// Asks which capabilities the peer carries (op), and answers with them (frame kind).
+pub const FEATURES: u8 = 23;
+/// Submits drafted text under a request id; answered by exactly one `RECEIPT`.
+pub const SUBMIT: u8 = 24;
+/// What happened to one submission (frame kind).
+pub const RECEIPT: u8 = 25;
+/// The capability that `SUBMIT` and `RECEIPT` are carried end to end.
+pub const RECEIPT_V1: &[u8] = b"receipt-v1";
+/// The most text one submission carries: a request's 8 KiB less the request id.
+pub const SUBMIT_MAX: usize = 8192 - 8;
+
+/// What happened to one submission. Only `Written` and `Partly` wrote anything.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    /// Nothing was written: the owner or relay refused it first.
+    Refused = 0,
+    /// Every byte entered the terminal driver.
+    Written = 1,
+    /// Some bytes entered, then it stopped; never resend the rest.
+    Partly = 2,
+    /// Another submission to this attachment is outstanding; nothing was written.
+    Busy = 3,
+    /// The id was used before and its receipt is no longer kept; nothing was written.
+    Duplicate = 4,
+    /// The request reached the owner but its answer was lost: it may have been sent.
+    Unknown = 5,
+}
+
+/// A receipt for one request id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Receipt {
+    pub id: u64,
+    pub outcome: Outcome,
+    /// A repeat of the receipt for an earlier submission with this id.
+    pub repeat: bool,
+    pub written: u32,
+    pub total: u32,
+    /// Untrusted text from the peer: filter it before showing it.
+    pub why: String,
+}
+
+impl Receipt {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut b = self.id.to_le_bytes().to_vec();
+        b.push(self.outcome as u8);
+        b.push(u8::from(self.repeat));
+        b.extend(self.written.to_le_bytes());
+        b.extend(self.total.to_le_bytes());
+        b.extend(self.why.as_bytes().iter().take(1024));
+        b
+    }
+    /// Refuses anything that is not a well-formed receipt: a malformed one says
+    /// nothing about what happened.
+    pub fn decode(b: &[u8]) -> Option<Self> {
+        if b.len() < 18 || b.len() > 18 + 1024 || b[9] > 1 {
+            return None;
+        }
+        let outcome = match b[8] {
+            0 => Outcome::Refused,
+            1 => Outcome::Written,
+            2 => Outcome::Partly,
+            3 => Outcome::Busy,
+            4 => Outcome::Duplicate,
+            5 => Outcome::Unknown,
+            _ => return None,
+        };
+        let written = u32::from_le_bytes(b[10..14].try_into().ok()?);
+        let total = u32::from_le_bytes(b[14..18].try_into().ok()?);
+        let wrote = match outcome {
+            Outcome::Written => written == total && total > 0,
+            Outcome::Partly => written > 0 && written < total,
+            _ => written == 0,
+        };
+        if !wrote || total as usize > SUBMIT_MAX {
+            return None;
+        }
+        Some(Self {
+            id: u64::from_le_bytes(b[..8].try_into().ok()?),
+            outcome,
+            repeat: b[9] == 1,
+            written,
+            total,
+            why: String::from_utf8_lossy(&b[18..]).into_owned(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod receipts {
+    use super::*;
+    fn receipt(outcome: Outcome, written: u32, total: u32) -> Receipt {
+        Receipt {
+            id: 0x0102_0304_0506_0708,
+            outcome,
+            repeat: false,
+            written,
+            total,
+            why: "the program is not reading".into(),
+        }
+    }
+    #[test]
+    fn every_outcome_survives_the_wire() {
+        for r in [
+            receipt(Outcome::Refused, 0, 9),
+            receipt(Outcome::Written, 9, 9),
+            receipt(Outcome::Partly, 4, 9),
+            receipt(Outcome::Busy, 0, 9),
+            receipt(Outcome::Duplicate, 0, 9),
+            receipt(Outcome::Unknown, 0, 9),
+            Receipt {
+                repeat: true,
+                ..receipt(Outcome::Written, 9, 9)
+            },
+        ] {
+            assert_eq!(Receipt::decode(&r.encode()), Some(r));
+        }
+    }
+    #[test]
+    fn a_receipt_whose_counts_contradict_its_outcome_is_refused() {
+        let bad = [
+            receipt(Outcome::Written, 4, 9),
+            receipt(Outcome::Written, 0, 0),
+            receipt(Outcome::Partly, 0, 9),
+            receipt(Outcome::Partly, 9, 9),
+            receipt(Outcome::Refused, 1, 9),
+            receipt(Outcome::Busy, 2, 9),
+            receipt(Outcome::Unknown, 9, 9),
+        ];
+        for r in bad {
+            assert_eq!(Receipt::decode(&r.encode()), None, "{r:?}");
+        }
+        let mut b = receipt(Outcome::Written, 9, 9).encode();
+        b[8] = 6;
+        assert_eq!(Receipt::decode(&b), None, "unknown outcome");
+        let mut b = receipt(Outcome::Written, 9, 9).encode();
+        b[9] = 2;
+        assert_eq!(Receipt::decode(&b), None, "unknown flag");
+        assert_eq!(Receipt::decode(&[0; 17]), None, "short");
+    }
+}
