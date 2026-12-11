@@ -62,11 +62,7 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str) -> Result<()> {
     // Wait for that outcome before acknowledging the attachment: a client then knows a
     // stream ended before it attached without a timer, and in that case is never told
     // "attached" about a view already lost.
-    let ended = query(INSPECT, [0; 32], vec![]).is_ok_and(|s| {
-        String::from_utf8_lossy(&s)
-            .split(' ')
-            .any(|w| w == "eof=true")
-    });
+    let ended = pty_ended(query(INSPECT, [0; 32], vec![]))?;
     if ended {
         match rx.recv() {
             // Hand the end on to the loop below, which finishes after acknowledging.
@@ -151,6 +147,25 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str) -> Result<()> {
         let _ = query(RELEASE, t, vec![]);
     }
     result
+}
+/// Whether the owner's status (its INSPECT reply) says its PTY has ended. A status
+/// the relay could not read is an error, not "still running": the relay would then
+/// acknowledge at once, an end could follow, and a client would show it as live.
+fn pty_ended(status: Result<Vec<u8>>) -> Result<bool> {
+    let status = status.map_err(|e| {
+        bad(&format!(
+            "terminal state unknown: {}",
+            clean(e.to_string().as_bytes())
+        ))
+    })?;
+    match String::from_utf8_lossy(&status)
+        .split(' ')
+        .find_map(|w| w.strip_prefix("eof="))
+    {
+        Some("true") => Ok(true),
+        Some("false") => Ok(false),
+        _ => Err(bad("terminal state unknown: no end-of-stream field")),
+    }
 }
 /// Passes the owner's view frames on until its end (true) or until the view breaks.
 fn relay_view(view: &mut UnixStream, out: &Sink) -> bool {
@@ -513,7 +528,10 @@ pub(super) fn watch_json(replica: &view::Replica) -> String {
     serde_json::json!({
         "status": status,
         "sequence": seq,
-        "why": why,
+        // The reason can be the host's own text. JSON escapes only C0 controls, so
+        // DEL and C1 are removed here, and the text is bounded, like every other
+        // reason that reaches the terminal (`refused`, the presenter's notices).
+        "why": why.map(|w| clean(w.as_bytes())),
         "first_sequence": replica.first_sequence(),
         "updates": replica.updates(),
         "columns": g.meta[0],
@@ -1124,6 +1142,29 @@ mod final_frames {
         assert!(e.to_string().contains("gone"), "{e}");
     }
     #[test]
+    fn watch_prints_a_reason_from_the_host_without_control_characters_and_bounded() {
+        let mut hostile = "\u{9b}2J\x7f\x1b]0;owned\x07gone ".to_owned();
+        hostile.push_str(&"x".repeat(10_000));
+        // After the first screen: the owner ends the view with this reason.
+        let (mut after, g) = live_at(5);
+        let _ = after.frame(g, ERR, 6, hostile.as_bytes());
+        // Before any screen: the attachment is refused with it.
+        let mut before = view::Replica::default();
+        let g = before.attach();
+        let _ = before.frame(g, ERR, 0, hostile.as_bytes());
+        for (status, r) in [("last-seen", &after), ("unavailable", &before)] {
+            let out = watch_json(r);
+            assert!(!out.chars().any(char::is_control), "{out:?}");
+            let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(v["status"], status);
+            let why = v["why"].as_str().unwrap();
+            assert!(
+                why.contains("gone") && why.chars().count() <= 256,
+                "{why:?}"
+            );
+        }
+    }
+    #[test]
     fn closed_input_keeps_final_rows_and_requires_explicit_end() {
         let (tx, rx) = mpsc::channel();
         let update = wire::delta([1, 1, 0, 0, 0, 0, 0, 0, 0, 0], &[(0, row(b'X'))]);
@@ -1166,6 +1207,23 @@ mod final_frames {
         let e = drain_end(&rx, &mut r, g).unwrap_err();
         assert!(e.to_string().contains("projection"), "{e}");
         assert!(matches!(r.status(), view::Status::LastSeen { seq: 7, .. }));
+    }
+}
+#[cfg(test)]
+mod relay_status {
+    use super::*;
+    #[test]
+    fn the_relay_fails_closed_when_it_cannot_read_the_terminal_state() {
+        let ended = b"incarnation=00 pid=7 seq=4 running=false eof=true clients=1".to_vec();
+        let running = b"incarnation=00 pid=7 seq=4 running=true eof=false clients=1".to_vec();
+        assert!(pty_ended(Ok(ended)).unwrap());
+        assert!(!pty_ended(Ok(running)).unwrap());
+        // Not knowing is not "still running": an end it hid could reach a client
+        // after the attachment was acknowledged, and be shown as live.
+        assert!(pty_ended(Err(bad("owner busy; nothing was done; retry"))).is_err());
+        // Nor is a reply that does not say: a status without `eof=` is not "running".
+        assert!(pty_ended(Ok(b"incarnation=00 pid=7 seq=4".to_vec())).is_err());
+        assert!(pty_ended(Ok(b"eof=maybe".to_vec())).is_err());
     }
 }
 #[cfg(test)]
@@ -1242,14 +1300,22 @@ mod watching {
     }
     #[test]
     fn a_live_screen_is_answered_once_the_relay_has_attached() {
+        // The acknowledgement comes 300 ms after the screen: an answer sooner would
+        // not have waited for it. A slow machine can only make this later.
+        let started = Instant::now();
         let (s, ok) = run(Target::Now, 2000, |w| {
             hello(w);
             send(w, ROWS, 7, &screen(b'a')).unwrap();
+            thread::sleep(Duration::from_millis(300));
             send(w, ACK, 0, b"observer").unwrap();
             thread::sleep(Duration::from_secs(2))
         });
         assert!(ok, "{s:?}");
         assert_eq!(s, view::Status::Live { seq: 7 });
+        assert!(
+            started.elapsed() >= Duration::from_millis(300),
+            "answered early"
+        );
     }
     #[test]
     fn a_stream_that_ended_before_the_attach_is_reported_as_ended() {
@@ -1293,8 +1359,9 @@ mod watching {
     }
     #[test]
     fn quiet_is_reached_only_after_a_whole_quiet_period() {
-        // Updates every 30 ms until well past the deadline: never quiet.
-        let (s, ok) = run(Target::Quiet(Duration::from_millis(200)), 500, |w| {
+        // Updates every 30 ms until well past the deadline: never quiet, unless a
+        // thread stalls for the whole half second.
+        let (s, ok) = run(Target::Quiet(Duration::from_millis(500)), 1200, |w| {
             hello(w);
             send(w, ROWS, 7, &screen(b'a')).unwrap();
             send(w, ACK, 0, b"observer").unwrap();
