@@ -144,6 +144,10 @@ impl Replica {
                 self.status = Some(Status::Ended { seq: self.seq });
                 Ok(())
             }
+            // The relay answers a refused command with an error at sequence 0, and the
+            // owner numbers every view event from 1: such an error is not about the
+            // view. Any other error is the owner saying why this view ends.
+            ERR if seq == 0 => Ok(()),
             ERR => self.fail(String::from_utf8_lossy(payload).into_owned()),
             _ => self.fail(format!("unexpected frame kind {kind}")),
         }
@@ -349,6 +353,22 @@ mod tests {
             Status::LastSeen { seq: 5, why } => assert!(why.contains("projection")),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn an_error_at_sequence_zero_answers_a_command_and_leaves_the_view_live() {
+        // The relay refuses a command with an error at sequence 0. The owner numbers
+        // view events from 1, so after the first screen such an error is not about it.
+        let (mut r, g) = live(5);
+        assert_eq!(r.frame(g, ERR, 0, b"read-only: take control first"), Ok(()));
+        assert_eq!(r.status(), Status::Live { seq: 5 });
+        r.frame(g, ROWS, 6, &frame(&[(0, "xy")])).unwrap();
+        assert_eq!(text(r.grid()), ["xy", "cd"]);
+        // Before the first screen the same error refuses the attachment.
+        let mut r = Replica::default();
+        let g = r.attach();
+        assert!(r.frame(g, ERR, 0, b"no such running terminal").is_err());
+        assert!(matches!(r.status(), Status::Unavailable { .. }));
     }
 
     #[test]

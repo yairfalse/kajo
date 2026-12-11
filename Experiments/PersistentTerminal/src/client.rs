@@ -847,6 +847,11 @@ fn interactive(w: &mut impl Write, mut reader: impl Read + Send + 'static) -> Re
                     redraw = true;
                 }
                 ERR => {
+                    // The core decides: a refused command is a notice; any other error
+                    // ends this view with the owner's reason.
+                    replica
+                        .frame(attachment, ERR, n, &p)
+                        .map_err(|e| refused(&e))?;
                     notice = clean(&p);
                     page = None;
                     old = Some(Default::default());
@@ -1052,7 +1057,7 @@ fn drain_end(
             .map_err(|_| unknown())?
             .map_err(|_| unknown())?;
         match kind {
-            ROWS | END => {
+            ROWS | END | ERR => {
                 replica
                     .frame(attachment, kind, n, &payload)
                     .map_err(|e| refused(&e))?;
@@ -1060,7 +1065,7 @@ fn drain_end(
                     return Ok(());
                 }
             }
-            ACK | ERR | PAGE => {}
+            ACK | PAGE => {}
             _ => return Err(bad("invalid final update")),
         }
     }
@@ -1099,6 +1104,28 @@ mod final_frames {
         tx.send(Ok((END, 10, vec![]))).unwrap();
         let (mut r, g) = live_at(7);
         assert!(drain_end(&rx, &mut r, g).is_err());
+    }
+    #[test]
+    fn while_draining_a_refused_command_is_ignored_and_an_error_from_the_owner_is_not() {
+        let (tx, rx) = mpsc::channel();
+        tx.send(Ok((ERR, 0, b"read-only: take control first".to_vec())))
+            .unwrap();
+        tx.send(Ok((END, 8, vec![]))).unwrap();
+        let (mut r, g) = live_at(7);
+        drain_end(&rx, &mut r, g).unwrap();
+        assert_eq!(r.status(), view::Status::Ended { seq: 7 });
+        let (tx, rx) = mpsc::channel();
+        tx.send(Ok((
+            ERR,
+            8,
+            b"cell outside supported projection limits".to_vec(),
+        )))
+        .unwrap();
+        tx.send(Ok((END, 9, vec![]))).unwrap();
+        let (mut r, g) = live_at(7);
+        let e = drain_end(&rx, &mut r, g).unwrap_err();
+        assert!(e.to_string().contains("projection"), "{e}");
+        assert!(matches!(r.status(), view::Status::LastSeen { seq: 7, .. }));
     }
 }
 #[cfg(test)]
