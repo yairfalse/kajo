@@ -978,6 +978,9 @@ fn observed(l: &Lab, id: &str, key: &str) -> R<String> {
 fn the_same_execution_survives_zero_clients_and_a_replacement_is_not_it() -> R<()> {
     let l = lab("se")?;
     let id = l.cli(&["create", "same", l.d.to_str().unwrap()])?;
+    // Stops this terminal even if the test fails before it does so itself: dropping
+    // the lab deletes its folder, after which nothing could.
+    let _first = Cleanup(&l, &id);
     let mut p = l.attach(&id, "control")?;
     // A random, unexported shell variable: only the original shell process knows it.
     p.send(
@@ -1022,12 +1025,14 @@ fn the_same_execution_survives_zero_clients_and_a_replacement_is_not_it() -> R<(
     assert!(!ok, "old handle watched: {old}");
     assert_eq!(old["status"], "unavailable", "{old}");
     assert!(!old["why"].as_str().unwrap_or("").is_empty(), "{old}");
-    // The replacement saw no attachment or controller from those attempts, and its
-    // output did not grow: input reaching its shell would have been echoed.
+    // The old handle names a removed resource, so the catalogue refuses it before any
+    // owner is reached. These checks confirm the replacement saw none of it (no
+    // attachment, no controller, no output growth from echoed input); the owner's own
+    // incarnation fence is tested in `the_owner_itself_refuses_…`.
     assert_eq!(observed(&l, &replacement, "clients")?, "0");
     assert_eq!(observed(&l, &replacement, "controller_active")?, "false");
     assert_eq!(observed(&l, &replacement, "bytes")?, bytes);
-    println!("same shell {before} after zero clients; replacement refused the old handle");
+    println!("same shell {before} after zero clients; the old handle was refused");
     Ok(())
 }
 
@@ -1096,8 +1101,9 @@ fn two_clients_show_the_same_expected_grid_at_the_same_host_sequence() -> R<()> 
     );
     let mut p = l.attach(&id, "control")?;
     // Both headless clients attach before anything happens: they must follow updates.
-    let a = spawn_watch(&l, &id, &["--quiet", "2500"])?;
-    let b = spawn_watch(&l, &id, &["--quiet", "2500"])?;
+    // Quiet for 4 s: long enough that a slow test step cannot end them early.
+    let a = spawn_watch(&l, &id, &["--quiet", "4000"])?;
+    let b = spawn_watch(&l, &id, &["--quiet", "4000"])?;
     // The writer and both watchers are attached views before anything runs.
     wait_for("three attachments", || {
         observed(&l, &id, "clients").is_ok_and(|c| c == "3")
@@ -1115,9 +1121,13 @@ fn two_clients_show_the_same_expected_grid_at_the_same_host_sequence() -> R<()> 
         .ok_or("no alternate-screen sequence")?;
     let alt_text: Vec<String> = serde_json::from_value(alt["text"].clone())?;
     assert_eq!(alt_text[0], "alternate screen text", "{alt}");
+    // The writer's control lease lasts 5 s; renew it at each step, so a slow machine
+    // cannot lose control before the resize.
+    p.send(18, &[])?;
     p.send(5, b"\n")?;
     l.file("fixture-done")?;
     // The writer resizes while both are watching.
+    p.send(18, &[])?;
     p.send(6, &[90, 0, 28, 0])?;
     let (a, a_ok) = finish_watch(a)?;
     let (b, b_ok) = finish_watch(b)?;

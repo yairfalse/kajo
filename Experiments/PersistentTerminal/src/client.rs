@@ -1292,14 +1292,22 @@ mod watching {
     }
     #[test]
     fn a_live_screen_is_answered_once_the_relay_has_attached() {
+        // The acknowledgement comes 300 ms after the screen: an answer sooner would
+        // not have waited for it. A slow machine can only make this later.
+        let started = Instant::now();
         let (s, ok) = run(Target::Now, 2000, |w| {
             hello(w);
             send(w, ROWS, 7, &screen(b'a')).unwrap();
+            thread::sleep(Duration::from_millis(300));
             send(w, ACK, 0, b"observer").unwrap();
             thread::sleep(Duration::from_secs(2))
         });
         assert!(ok, "{s:?}");
         assert_eq!(s, view::Status::Live { seq: 7 });
+        assert!(
+            started.elapsed() >= Duration::from_millis(300),
+            "answered early"
+        );
     }
     #[test]
     fn a_stream_that_ended_before_the_attach_is_reported_as_ended() {
@@ -1343,8 +1351,9 @@ mod watching {
     }
     #[test]
     fn quiet_is_reached_only_after_a_whole_quiet_period() {
-        // Updates every 30 ms until well past the deadline: never quiet.
-        let (s, ok) = run(Target::Quiet(Duration::from_millis(200)), 500, |w| {
+        // Updates every 30 ms until well past the deadline: never quiet, unless a
+        // thread stalls for the whole half second.
+        let (s, ok) = run(Target::Quiet(Duration::from_millis(500)), 1200, |w| {
             hello(w);
             send(w, ROWS, 7, &screen(b'a')).unwrap();
             send(w, ACK, 0, b"observer").unwrap();
