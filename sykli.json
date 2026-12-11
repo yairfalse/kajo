@@ -411,7 +411,11 @@
         "Experiments/PersistentTerminal/validation/xframe.rs",
         "Makefile",
         "rust-toolchain.toml"
-      ]
+      ],
+      "env": {
+        "CARGO_BUILD_BUILD_DIR": "${worktree_cache}/cargo-build",
+        "CARGO_TARGET_DIR": "${worktree_cache}/cargo-target"
+      }
     },
     {
       "name": "research-check",

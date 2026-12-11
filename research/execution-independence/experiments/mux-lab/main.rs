@@ -7,7 +7,7 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     path::PathBuf,
     process::{Child, ChildStdin, Command, Stdio},
-    sync::mpsc::{sync_channel, Receiver},
+    sync::mpsc::{Receiver, sync_channel},
     thread,
     time::{Duration, Instant},
 };
@@ -439,7 +439,9 @@ fn main() {
         s.run(&["list-sessions", "-F", "#{session_id}:#{session_name}"]),
         inventory
     );
-    println!("live_owner_absent_target_attach_rc=1 tmux_error=missing_session positive_inventory_before_and_after={inventory}");
+    println!(
+        "live_owner_absent_target_attach_rc=1 tmux_error=missing_session positive_inventory_before_and_after={inventory}"
+    );
     let v1 = check(&s, &mut c, "check1");
     assert!(v1.starts_with("unsaved-kajo-buffer\n712983\n"));
     assert!(v1.ends_with("\n1"));
@@ -519,9 +521,11 @@ fn main() {
     c.ok(&format!("send-keys -t {p} Enter"));
     thread::sleep(Duration::from_millis(30));
     let combined = c.ok(&format!("capture-pane -p -t {p}"));
-    assert!(combined
-        .lines()
-        .any(|l| l == "firstsecond" || l == "secondfirst"));
+    assert!(
+        combined
+            .lines()
+            .any(|l| l == "firstsecond" || l == "secondfirst")
+    );
     println!("two_writers_one_input_line=true");
     peer.detach();
     sample(&mut c, &p, "input_to_control_output", 120, &mut csv);
@@ -600,7 +604,10 @@ fn main() {
         }
         thread::sleep(Duration::from_millis(100));
     }
-    assert!(gone,"private tmux owner PID {old_pid} remains after shutdown; retain this exact identity and private directory for diagnosis");
+    assert!(
+        gone,
+        "private tmux owner PID {old_pid} remains after shutdown; retain this exact identity and private directory for diagnosis"
+    );
     println!("original_owner_pid_absent=true successful_ps_with_pid1_sentinel=true");
     for args in [
         &["-N", "-C", "attach-session", "-t", "=trial"][..],
@@ -618,7 +625,9 @@ fn main() {
         s.host.output("/bin/echo", &["checked-host-roundtrip"]),
         "checked-host-roundtrip"
     );
-    println!("stopped_owner_attach_rc=1 exact_private_endpoint_no_server=true subsequent_noncreating_inventory=no_server positive_host_roundtrip=true");
+    println!(
+        "stopped_owner_attach_rc=1 exact_private_endpoint_no_server=true subsequent_noncreating_inventory=no_server positive_host_roundtrip=true"
+    );
     // Replacement is deliberately distinct from reattachment.
     thread::sleep(Duration::from_millis(300));
     let replace = s
