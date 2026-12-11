@@ -1247,3 +1247,298 @@ fn attaching_to_an_ended_stream_shows_its_final_screen_as_ended() -> R<()> {
     assert_eq!(later["status"], "ended", "{later}");
     Ok(())
 }
+
+// Input receipts (docs/input-receipts.md): owner, relay and `send`.
+const FEATURES: u8 = 23;
+const SUBMIT: u8 = 24;
+const RECEIPT: u8 = 25;
+#[derive(Debug, PartialEq)]
+struct Receipt {
+    id: u64,
+    outcome: u8,
+    repeat: bool,
+    written: u32,
+    total: u32,
+    why: String,
+}
+const REFUSED: u8 = 0;
+const WRITTEN: u8 = 1;
+const PARTLY: u8 = 2;
+const BUSY: u8 = 3;
+fn receipt(b: &[u8]) -> R<Receipt> {
+    if b.len() < 18 {
+        return Err(format!("not a receipt: {b:?}").into());
+    }
+    Ok(Receipt {
+        id: u64::from_le_bytes(b[..8].try_into()?),
+        outcome: b[8],
+        repeat: b[9] == 1,
+        written: u32::from_le_bytes(b[10..14].try_into()?),
+        total: u32::from_le_bytes(b[14..18].try_into()?),
+        why: String::from_utf8_lossy(&b[18..]).into_owned(),
+    })
+}
+fn submission(id: u64, text: &[u8]) -> Vec<u8> {
+    let mut d = id.to_le_bytes().to_vec();
+    d.extend(text);
+    d
+}
+/// One request straight to the owner, answered with a receipt.
+fn raw_receipt(l: &Lab, id: &str, inc: &str, key: &[u8; 32], data: &[u8]) -> R<Receipt> {
+    use std::os::unix::net::UnixStream;
+    let mut s = UnixStream::connect(resource(l, id).join("socket"))?;
+    s.set_read_timeout(Some(Duration::from_secs(5)))?;
+    let mut h = b"KPT1".to_vec();
+    h.push(SUBMIT);
+    for i in 0..16 {
+        h.push(u8::from_str_radix(&inc[i * 2..i * 2 + 2], 16)?);
+    }
+    h.extend(key);
+    h.extend((data.len() as u16).to_le_bytes());
+    h.extend(data);
+    s.write_all(&h)?;
+    let mut head = [0; 17];
+    s.read_exact(&mut head)?;
+    let mut b = vec![0; u32::from_le_bytes(head[13..].try_into()?) as usize];
+    s.read_exact(&mut b)?;
+    assert_eq!(head[4], RECEIPT, "{}", String::from_utf8_lossy(&b));
+    receipt(&b)
+}
+fn submitted(l: &Lab, id: &str) -> R<u64> {
+    Ok(observed(l, id, "submitted")?.parse()?)
+}
+/// The next receipt on an attachment, skipping the view and acknowledgements.
+fn next_receipt(p: &mut Peer) -> R<Receipt> {
+    loop {
+        let (k, b) = p.get()?;
+        match k {
+            RECEIPT => return receipt(&b),
+            0 => return Err(String::from_utf8_lossy(&b).into_owned().into()),
+            _ => {}
+        }
+    }
+}
+/// About `bytes` of shell comment lines: whole lines fill a terminal's input queue,
+/// and anything that reaches a shell later does nothing.
+fn comment_lines(bytes: usize) -> Vec<u8> {
+    let line = [&b"#".repeat(63)[..], b"\n"].concat();
+    line.repeat(bytes / 64)
+}
+/// A program that never reads its terminal, in the foreground: started from a
+/// script so the shell's own echo is done before the test goes on.
+fn hold_the_terminal(l: &Lab, p: &mut Peer, name: &str) -> R<()> {
+    p.send(5, format!("echo on > {name}; exec sleep 30\n").as_bytes())?;
+    l.file(name)?;
+    thread::sleep(Duration::from_millis(300));
+    Ok(())
+}
+
+#[test]
+fn the_owner_answers_each_submission_once_and_never_writes_an_id_twice() -> R<()> {
+    let l = lab("rc")?;
+    let id = l.cli(&["create", "receipts", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    let inc = id.split(':').nth(2).unwrap();
+    let token = raw_token(&l, &id, inc, &owner_key(&l, &id)?, 5000)?;
+    let text = b"printf x >> appended\n";
+    let n = text.len() as u32;
+    let first = raw_receipt(&l, &id, inc, &token, &submission(11, text))?;
+    assert_eq!(
+        (
+            first.id,
+            first.outcome,
+            first.repeat,
+            first.written,
+            first.total
+        ),
+        (11, WRITTEN, false, n, n),
+        "{first:?}"
+    );
+    assert_eq!(l.file("appended")?, "x");
+    assert_eq!(submitted(&l, &id)?, n as u64);
+    // The same id again: its original receipt, flagged, and nothing written.
+    let again = raw_receipt(&l, &id, inc, &token, &submission(11, text))?;
+    assert_eq!(
+        (again.outcome, again.repeat, again.written),
+        (WRITTEN, true, n),
+        "{again:?}"
+    );
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(l.file("appended")?, "x", "the shell ran it twice");
+    assert_eq!(submitted(&l, &id)?, n as u64);
+    // Refusals write nothing and say why.
+    let stale = "00000000000000000000000000000000";
+    for (who, inc, key, data, why) in [
+        ("stale", stale, token, submission(12, text), "stale"),
+        ("no lease", inc, [0; 32], submission(13, text), "lease"),
+        ("empty", inc, token, submission(14, b""), "empty"),
+    ] {
+        let r = raw_receipt(&l, &id, inc, &key, &data)?;
+        assert_eq!((r.outcome, r.written), (REFUSED, 0), "{who}: {r:?}");
+        assert!(r.why.contains(why), "{who}: {r:?}");
+    }
+    assert_eq!(submitted(&l, &id)?, n as u64);
+    println!("owner receipts: written {n}, repeat not rewritten, three refusals");
+    Ok(())
+}
+
+#[test]
+fn a_program_that_stops_reading_gets_a_partly_written_receipt() -> R<()> {
+    let l = lab("rw")?;
+    let id = l.cli(&["create", "partial", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    let inc = id.split(':').nth(2).unwrap().to_owned();
+    let token = raw_token(&l, &id, &inc, &owner_key(&l, &id)?, 5000)?;
+    let (kind, why) = raw(
+        &l,
+        &id,
+        5,
+        &inc,
+        &token,
+        b"echo on > holding; exec sleep 30\n",
+    )?;
+    assert_eq!(kind, 10, "{why}");
+    l.file("holding")?;
+    thread::sleep(Duration::from_millis(300));
+    let text = comment_lines(8128);
+    let r = raw_receipt(&l, &id, &inc, &token, &submission(21, &text))?;
+    assert_eq!(r.total as usize, text.len());
+    assert!(
+        r.outcome == PARTLY && r.written > 0 && r.written < r.total,
+        "{r:?}"
+    );
+    assert!(r.why.contains("not reading"), "{r:?}");
+    assert_eq!(submitted(&l, &id)?, r.written as u64);
+    println!(
+        "partly written: {} of {} bytes reached the terminal",
+        r.written, r.total
+    );
+    Ok(())
+}
+
+#[test]
+fn send_says_what_happened_and_the_relay_refuses_what_it_must() -> R<()> {
+    let l = lab("rs")?;
+    let id = l.cli(&["create", "send", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    let text = "printf y > sent\n";
+    let o = l.cmd().args(["send", &id, text]).output()?;
+    let v: serde_json::Value = serde_json::from_slice(o.stdout.trim_ascii())?;
+    assert!(o.status.success(), "{v}");
+    assert_eq!(v["state"], "written", "{v}");
+    assert_eq!(
+        (v["written"].as_u64(), v["of"].as_u64()),
+        (Some(16), Some(16))
+    );
+    assert!(v["sequence"].as_u64().is_some(), "{v}");
+    assert_eq!(l.file("sent")?, "y");
+    assert_eq!(submitted(&l, &id)?, 16);
+    // An observer may ask, and is told it cannot submit.
+    let mut viewer = l.attach(&id, "observe")?;
+    viewer.send(FEATURES, &[])?;
+    assert_eq!(viewer.until(FEATURES)?, b"receipt-v1");
+    viewer.send(SUBMIT, &submission(31, b"touch observer-wrote\n"))?;
+    let r = next_receipt(&mut viewer)?;
+    assert_eq!((r.id, r.outcome), (31, REFUSED), "{r:?}");
+    assert!(r.why.contains("read-only"), "{r:?}");
+    drop(viewer);
+    // Someone else holds control: send cannot take it, and says so.
+    let holder = l.attach(&id, "control")?;
+    let o = l.cmd().args(["send", &id, "touch held\n"]).output()?;
+    let v: serde_json::Value = serde_json::from_slice(o.stdout.trim_ascii())?;
+    assert!(!o.status.success(), "{v}");
+    assert_eq!(v["state"], "unavailable", "{v}");
+    assert!(!v["why"].as_str().unwrap_or("").is_empty(), "{v}");
+    drop(holder);
+    assert_eq!(submitted(&l, &id)?, 16, "nothing else was written");
+    assert!(!l.d.join("observer-wrote").exists() && !l.d.join("held").exists());
+    Ok(())
+}
+
+#[test]
+fn a_second_submission_while_one_is_outstanding_is_busy_not_queued() -> R<()> {
+    let l = lab("rb")?;
+    let id = l.cli(&["create", "busy", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    let mut p = l.attach(&id, "control")?;
+    hold_the_terminal(&l, &mut p, "holding")?;
+    p.send(FEATURES, &[])?;
+    assert_eq!(p.until(FEATURES)?, b"receipt-v1");
+    // The first one waits up to 250 ms on a terminal nobody reads; the second
+    // arrives meanwhile.
+    p.send(SUBMIT, &submission(41, &comment_lines(8128)))?;
+    p.send(SUBMIT, &submission(42, b"#second\n"))?;
+    let a = next_receipt(&mut p)?;
+    let b = next_receipt(&mut p)?;
+    let (first, second) = if a.id == 41 { (a, b) } else { (b, a) };
+    assert_eq!(
+        (second.id, second.outcome, second.written),
+        (42, BUSY, 0),
+        "{second:?}"
+    );
+    assert!(
+        first.id == 41 && matches!(first.outcome, PARTLY | REFUSED),
+        "{first:?}"
+    );
+    assert_eq!(
+        submitted(&l, &id)?,
+        first.written as u64,
+        "the second was not queued"
+    );
+    Ok(())
+}
+
+#[test]
+fn an_answer_lost_after_the_write_leaves_one_copy_and_a_resend_is_not_written() -> R<()> {
+    let l = lab("rl")?;
+    let id = l.cli(&["create", "lost", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    let text = b"printf z >> cut\n";
+    let n = text.len() as u64;
+    let mut p = l.attach(&id, "control")?;
+    p.send(FEATURES, &[])?;
+    p.until(FEATURES)?;
+    p.send(SUBMIT, &submission(51, text))?;
+    // The host wrote it; the client goes away before reading the receipt.
+    wait_for("the write", || submitted(&l, &id).is_ok_and(|s| s == n))?;
+    drop(p);
+    assert_eq!(l.file("cut")?, "z");
+    // The lost client's control lapses on the owner's clock, as it would after a
+    // dropped connection.
+    wait_for("control to lapse", || {
+        observed(&l, &id, "controller_active").is_ok_and(|c| c == "false")
+    })?;
+    // A new attachment resends the same request: it is not written again.
+    let mut p = l.attach(&id, "control")?;
+    p.send(SUBMIT, &submission(51, text))?;
+    let r = next_receipt(&mut p)?;
+    assert_eq!((r.id, r.outcome, r.repeat), (51, WRITTEN, true), "{r:?}");
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(l.file("cut")?, "z", "written twice");
+    assert_eq!(submitted(&l, &id)?, n);
+    Ok(())
+}
+
+#[test]
+fn a_receipt_still_comes_promptly_while_output_floods() -> R<()> {
+    let l = lab("rf")?;
+    let id = l.cli(&["create", "flood", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    let mut p = l.attach(&id, "control")?;
+    p.send(5, b"echo on > flooding; exec yes\n")?;
+    l.file("flooding")?;
+    // A real flood: over a megabyte of output before anything is submitted.
+    wait_for("output to flood", || {
+        observed(&l, &id, "bytes").is_ok_and(|b| b.parse::<u64>().unwrap_or(0) > 1 << 20)
+    })?;
+    p.send(FEATURES, &[])?;
+    p.until(FEATURES)?;
+    let t = Instant::now();
+    p.send(SUBMIT, &submission(61, b"#flood\n"))?;
+    let r = next_receipt(&mut p)?;
+    let took = t.elapsed();
+    assert_eq!((r.id, r.outcome, r.written), (61, WRITTEN, 7), "{r:?}");
+    assert!(took < Duration::from_secs(2), "{took:?}");
+    println!("receipt under output flood after {} ms", took.as_millis());
+    Ok(())
+}

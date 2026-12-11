@@ -484,8 +484,17 @@ fn send_command(alias: Option<&str>, args: &[String]) -> Result<()> {
     )?;
     let id = u64::from_le_bytes(io::random::<8>()?);
     let (composer, sequence, problem) = submit_once(r, &mut w, id, text.as_bytes(), timeout);
+    // Closing the request side ends the relay, which releases control. Kill it only
+    // if it does not end: a killed relay leaves its lease to expire.
     drop(w);
-    let _ = c.kill();
+    let end = Instant::now() + Duration::from_secs(3);
+    while c.try_wait()?.is_none() {
+        if Instant::now() > end {
+            let _ = c.kill();
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
     let _ = c.wait();
     println!("{}", submit_json(&composer, sequence, problem.as_deref()));
     if matches!(composer.shown(), submit::Shown::Written { .. }) {
