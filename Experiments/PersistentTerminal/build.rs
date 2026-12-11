@@ -11,7 +11,7 @@ fn main() {
                 "sha256sum",
                 &[][..],
                 "libghostty-vt.so",
-                "d9c188fdf630045fab83ce229e1cc62d11786d0062865ba45f2194a036bb6fdd",
+                "549e7781f81375a07ba811a78b472a82bd7f339464aead165da13077017e286e",
             )
         } else {
             (
