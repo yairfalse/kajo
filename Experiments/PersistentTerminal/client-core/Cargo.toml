@@ -1,0 +1,10 @@
+[package]
+name = "kajo-client-core"
+version = "0.0.1"
+edition = "2024"
+publish = false
+
+# No dependencies, by design: see docs/platform-boundary.md. `make client-core-check`
+# refuses any, and anything that starts processes or touches the network, files,
+# threads, the environment or OS handles.
+[dependencies]

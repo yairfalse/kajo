@@ -388,20 +388,22 @@
     },
     {
       "name": "persistent-static",
-      "run": "cargo fmt --check --manifest-path Experiments/PersistentTerminal/Cargo.toml && rustfmt --edition 2024 --check Experiments/PersistentTerminal/src/engine.rs Experiments/PersistentTerminal/validation/*.rs && cargo clippy --locked --all-targets --manifest-path Experiments/PersistentTerminal/Cargo.toml -- -D warnings",
+      "run": "cargo fmt --check --all --manifest-path Experiments/PersistentTerminal/Cargo.toml && rustfmt --edition 2024 --check Experiments/PersistentTerminal/src/engine.rs Experiments/PersistentTerminal/validation/*.rs && cargo clippy --locked --workspace --all-targets --manifest-path Experiments/PersistentTerminal/Cargo.toml -- -D warnings",
       "inputs": [
         "Experiments/PersistentTerminal/Cargo.lock",
         "Experiments/PersistentTerminal/Cargo.toml",
         "Experiments/PersistentTerminal/build.rs",
+        "Experiments/PersistentTerminal/client-core/Cargo.toml",
+        "Experiments/PersistentTerminal/client-core/src/lib.rs",
+        "Experiments/PersistentTerminal/client-core/src/protocol.rs",
+        "Experiments/PersistentTerminal/client-core/src/submit.rs",
+        "Experiments/PersistentTerminal/client-core/src/view.rs",
+        "Experiments/PersistentTerminal/client-core/src/wire.rs",
         "Experiments/PersistentTerminal/src/client.rs",
         "Experiments/PersistentTerminal/src/engine.rs",
         "Experiments/PersistentTerminal/src/io.rs",
         "Experiments/PersistentTerminal/src/main.rs",
-        "Experiments/PersistentTerminal/src/protocol.rs",
         "Experiments/PersistentTerminal/src/registry.rs",
-        "Experiments/PersistentTerminal/src/submit.rs",
-        "Experiments/PersistentTerminal/src/view.rs",
-        "Experiments/PersistentTerminal/src/wire.rs",
         "Experiments/PersistentTerminal/tests/lifecycle.rs",
         "Experiments/PersistentTerminal/validation/desktop.rs",
         "Experiments/PersistentTerminal/validation/quantiles.rs",
@@ -411,6 +413,26 @@
         "Experiments/PersistentTerminal/validation/snapshot_reference/engine.rs",
         "Experiments/PersistentTerminal/validation/snapshot_reference/protocol.rs",
         "Experiments/PersistentTerminal/validation/xframe.rs",
+        "Makefile",
+        "rust-toolchain.toml"
+      ],
+      "env": {
+        "CARGO_BUILD_BUILD_DIR": "${worktree_cache}/cargo-build",
+        "CARGO_TARGET_DIR": "${worktree_cache}/cargo-target"
+      }
+    },
+    {
+      "name": "client-core",
+      "run": "make client-core-check",
+      "inputs": [
+        "Experiments/PersistentTerminal/Cargo.lock",
+        "Experiments/PersistentTerminal/Cargo.toml",
+        "Experiments/PersistentTerminal/client-core/Cargo.toml",
+        "Experiments/PersistentTerminal/client-core/src/lib.rs",
+        "Experiments/PersistentTerminal/client-core/src/protocol.rs",
+        "Experiments/PersistentTerminal/client-core/src/submit.rs",
+        "Experiments/PersistentTerminal/client-core/src/view.rs",
+        "Experiments/PersistentTerminal/client-core/src/wire.rs",
         "Makefile",
         "rust-toolchain.toml"
       ],

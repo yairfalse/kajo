@@ -17,7 +17,7 @@ research-test:
 	rustfmt --edition 2024 --config skip_children=true --emit stdout research/native-execution/lab/remote/drive.rs > /dev/null
 
 # Opt-in only: do not install, release, or resolve an engine for ordinary shells.
-.PHONY: persistent persistent-test
+.PHONY: persistent persistent-test client-core-check
 ifneq ($(wildcard $(CURDIR)/.build/persistent-vt/libghostty-vt.*),)
 KAJO_VT_LIB_DIR ?= $(CURDIR)/.build/persistent-vt
 export KAJO_VT_LIB_DIR
@@ -29,11 +29,22 @@ persistent: cli
 
 persistent-test:
 	@test -n "$(KAJO_VT_LIB_DIR)" || { echo 'Provision .build/persistent-vt with the verified engine before running the live gate.' >&2; exit 2; }
-	$(CARGO) fmt --check --manifest-path Experiments/PersistentTerminal/Cargo.toml
+	$(CARGO) fmt --check --all --manifest-path Experiments/PersistentTerminal/Cargo.toml
 	rustfmt --edition 2024 --check Experiments/PersistentTerminal/src/engine.rs Experiments/PersistentTerminal/validation/*.rs
-	$(CARGO) clippy --locked --all-targets --manifest-path Experiments/PersistentTerminal/Cargo.toml -- -D warnings
+	$(CARGO) clippy --locked --workspace --all-targets --manifest-path Experiments/PersistentTerminal/Cargo.toml -- -D warnings
 	$(CARGO) build --locked --bin kajo
-	KPT_PROVE_PROJECT=1 $(CARGO) test --locked --manifest-path Experiments/PersistentTerminal/Cargo.toml
+	KPT_PROVE_PROJECT=1 $(CARGO) test --locked --workspace --manifest-path Experiments/PersistentTerminal/Cargo.toml
+
+# The client core must build for iOS and stay free of dependencies and of anything that
+# starts processes or touches the network, files, threads, the environment or OS handles
+# (docs/platform-boundary.md). Needs: rustup target add aarch64-apple-ios.
+CORE = Experiments/PersistentTerminal/client-core
+client-core-check:
+	$(CARGO) check --locked --manifest-path $(CORE)/Cargo.toml --target aarch64-apple-ios
+	@n=$$($(CARGO) tree --locked --manifest-path $(CORE)/Cargo.toml -e normal,build --prefix none | wc -l | tr -d ' '); \
+	  test "$$n" = 1 || { echo "client core: it has dependencies; see docs/platform-boundary.md" >&2; exit 1; }
+	@! grep -rn -E '\b(process|net|os|fs|thread|env)\b' $(CORE)/src | grep -v -E ':[0-9]+:[[:space:]]*//' || \
+	  { echo "client core: no processes, network, OS handles, files, threads or environment; see docs/platform-boundary.md" >&2; exit 1; }
 
 APP = .build/Kajo.app
 APP_EXECUTABLE = $(APP)/Contents/MacOS/kajo

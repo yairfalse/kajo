@@ -1,6 +1,6 @@
 # The platform boundary: one client core, any screen
 
-**Kajo 0.3.0 / Salomoniko step 3 · decided 12 December 2026, not built yet.** Step 3 of [Salomoniko](salomoniko.md#implementation-order-and-proof) is "Prove the platform boundary before building a whole app": build the shared core without desktop or host dependencies, drive one native view through a narrow binding, and reach a provisioned host over authenticated SSH. This page proposes how; Yair decided the three questions at the end on 12 December 2026.
+**Kajo 0.3.0 / Salomoniko step 3 · decided 12 December 2026. Built so far: the client core is a crate of its own ([evidence](persistent-v0/validation.md#client-core)); the binding, the Mac app and the SSH connection are not built yet.** Step 3 of [Salomoniko](salomoniko.md#implementation-order-and-proof) is "Prove the platform boundary before building a whole app": build the shared core without desktop or host dependencies, drive one native view through a narrow binding, and reach a provisioned host over authenticated SSH. This page proposes how; Yair decided the three questions at the end on 12 December 2026.
 
 ## Today
 

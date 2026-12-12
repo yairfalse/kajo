@@ -1,10 +1,7 @@
 //! Experimental native Kajo execution owner.
 mod client;
 mod io;
-mod protocol;
 mod registry;
-mod submit;
-mod view;
 #[allow(dead_code)]
 mod engine {
     include!("engine.rs");
@@ -31,10 +28,9 @@ mod engine {
         }
     }
 }
-#[allow(dead_code)]
-mod wire;
 use engine::{Render, Term};
 use io::{bad, hex};
+use kajo_client_core::{protocol, submit, view, wire};
 use protocol::*;
 use std::{
     fs::{self, File},
