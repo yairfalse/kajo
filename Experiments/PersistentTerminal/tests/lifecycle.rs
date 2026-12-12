@@ -1811,17 +1811,8 @@ fn raw_frame(
     key: &[u8; 32],
     data: &[u8],
 ) -> R<(u8, Vec<u8>)> {
-    raw_frame_at(&resource(l, id).join("socket"), op, inc, key, data)
-}
-fn raw_frame_at(
-    socket: &std::path::Path,
-    op: u8,
-    inc: &str,
-    key: &[u8; 32],
-    data: &[u8],
-) -> R<(u8, Vec<u8>)> {
     use std::os::unix::net::UnixStream;
-    let mut s = UnixStream::connect(socket)?;
+    let mut s = UnixStream::connect(resource(l, id).join("socket"))?;
     s.set_read_timeout(Some(Duration::from_secs(5)))?;
     let mut h = b"KPT1".to_vec();
     h.push(op);
@@ -1848,14 +1839,12 @@ fn settles_to(l: &Lab, name: &str, want: &str) -> R<()> {
 }
 /// Takes control for `ms`, or says why not.
 fn try_token(l: &Lab, id: &str, inc: &str, key: &[u8; 32], ms: u32) -> R<[u8; 32]> {
-    try_token_at(&resource(l, id).join("socket"), inc, key, ms)
-}
-fn try_token_at(socket: &std::path::Path, inc: &str, key: &[u8; 32], ms: u32) -> R<[u8; 32]> {
-    let (kind, b) = raw_frame_at(socket, 16, inc, key, &ms.to_le_bytes())?;
-    if kind == 10 && b.len() == 32 {
-        return Ok(b.try_into().unwrap());
+    match raw_frame(l, id, 16, inc, key, &ms.to_le_bytes())? {
+        (10, b) => Ok(b
+            .try_into()
+            .map_err(|b: Vec<u8>| format!("a token of {} bytes", b.len()))?),
+        (_, why) => Err(String::from_utf8_lossy(&why).into_owned().into()),
     }
-    Err(String::from_utf8_lossy(&b).into_owned().into())
 }
 
 #[test]
@@ -1868,24 +1857,27 @@ fn after_control_passes_the_old_writer_can_neither_write_resize_nor_release() ->
     let lease_required = |(kind, b): (u8, Vec<u8>), what: &str| {
         let why = String::from_utf8_lossy(&b).into_owned();
         assert_eq!(kind, 0, "{what} was accepted: {why}");
-        assert!(why.contains("lease"), "{what}: {why}");
+        assert!(why.contains("lease required"), "{what}: {why}");
     };
-    // Two clients reach for control at once, each for 600 ms: exactly one gets it.
-    let racers: Vec<_> = (0..2)
-        .map(|_| {
-            let (socket, inc) = (resource(&l, &id).join("socket"), inc.clone());
-            thread::spawn(move || try_token_at(&socket, &inc, &key, 600).map_err(|e| e.to_string()))
-        })
-        .collect();
-    let mut results = Vec::new();
-    for racer in racers {
-        results.push(racer.join().map_err(|_| "a racer panicked")?);
-    }
+    // Two clients ask for control together, each for 600 ms. The owner takes them in
+    // turn: exactly one gets it and the other is told control is held.
+    let start = std::sync::Barrier::new(2);
+    let results: Vec<Result<[u8; 32], String>> = thread::scope(|scope| {
+        let racers: Vec<_> = (0..2)
+            .map(|_| {
+                scope.spawn(|| {
+                    start.wait();
+                    try_token(&l, &id, &inc, &key, 600).map_err(|e| e.to_string())
+                })
+            })
+            .collect();
+        racers.into_iter().map(|t| t.join().unwrap()).collect()
+    });
     let winners: Vec<_> = results.iter().filter_map(|r| r.as_ref().ok()).collect();
     assert_eq!(winners.len(), 1, "{results:?}");
     let old = *winners[0];
     let lost = results.iter().find_map(|r| r.as_ref().err()).unwrap();
-    assert!(lost.contains("busy"), "{lost}");
+    assert!(lost.contains("controller busy"), "{lost}");
     // The winner submits once.
     let a = b"printf a >> handoff\n";
     let r = raw_receipt(&l, &id, &inc, &old, &submission(1, a))?;
@@ -1894,6 +1886,7 @@ fn after_control_passes_the_old_writer_can_neither_write_resize_nor_release() ->
     // takes control.
     thread::sleep(Duration::from_millis(750));
     let new = try_token(&l, &id, &inc, &key, 5000)?;
+    let cols = observed(&l, &id, "cols")?;
     // What the old writer still had on its way arrives now, and does nothing.
     let r = raw_receipt(
         &l,
@@ -1903,7 +1896,7 @@ fn after_control_passes_the_old_writer_can_neither_write_resize_nor_release() ->
         &submission(2, b"printf X >> handoff\n"),
     )?;
     assert_eq!((r.outcome, r.written), (REFUSED, 0), "{r:?}");
-    assert!(r.why.contains("lease"), "{r:?}");
+    assert!(r.why.contains("lease required"), "{r:?}");
     lease_required(
         raw_frame(&l, &id, 5, &inc, &old, b"printf Y >> handoff\n")?,
         "typing",
@@ -1912,9 +1905,11 @@ fn after_control_passes_the_old_writer_can_neither_write_resize_nor_release() ->
         raw_frame(&l, &id, 6, &inc, &old, &[90, 0, 30, 0])?,
         "resize",
     );
+    // A sleeping desk renews on a timer; accepted, that would take control back.
+    lease_required(raw_frame(&l, &id, 18, &inc, &old, &[])?, "renewal");
     lease_required(raw_frame(&l, &id, 17, &inc, &old, &[])?, "release");
-    assert_eq!(observed(&l, &id, "cols")?, "80", "the old writer resized");
-    // The old release did not cancel the new writer's control.
+    assert_eq!(observed(&l, &id, "cols")?, cols, "the old writer resized");
+    // None of it cancelled or took over the new writer's control.
     assert_eq!(observed(&l, &id, "controller_active")?, "true");
     let b = b"printf b >> handoff\n";
     let r = raw_receipt(&l, &id, &inc, &new, &submission(3, b))?;
@@ -1926,7 +1921,7 @@ fn after_control_passes_the_old_writer_can_neither_write_resize_nor_release() ->
 }
 
 #[test]
-fn a_desk_client_whose_control_lapsed_gets_refused_receipts_after_a_phone_takes_over() -> R<()> {
+fn a_desk_client_whose_control_lapsed_gets_a_refused_receipt_after_a_phone_takes_over() -> R<()> {
     let l = lab("rd")?;
     let id = l.cli(&["create", "desk", l.d.to_str().unwrap()])?;
     let _cleanup = Cleanup(&l, &id);
@@ -1947,7 +1942,7 @@ fn a_desk_client_whose_control_lapsed_gets_refused_receipts_after_a_phone_takes_
     desk.send(SUBMIT, &submission(2, b"printf X >> desk\n"))?;
     let r = next_receipt(&mut desk)?;
     assert_eq!((r.outcome, r.written), (REFUSED, 0), "{r:?}");
-    assert!(r.why.contains("lease"), "{r:?}");
+    assert!(r.why.contains("lease required"), "{r:?}");
     let b = b"printf b >> desk\n";
     phone.send(SUBMIT, &submission(3, b))?;
     assert_eq!(next_receipt(&mut phone)?.outcome, WRITTEN);
