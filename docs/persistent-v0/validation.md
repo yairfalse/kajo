@@ -174,7 +174,7 @@ Three live tests, the view running inside a second terminal, 80 columns wide:
   - The connection is cut. That draft's note turns to "last: may have been sent".
   - After control is taken again, the host has written only the first line, once.
 
-The view drawing test also checks that Ctrl-] s in an `--observe` view opens no draft.
+The view drawing test also checks that Ctrl-] s in an `--observe` view opens no draft, and that once the terminal has ended it leaves "Terminal stream ended" on the status line instead of a role. Every place the view sets its status line names a role only while live.
 
 Three runs in a row of the three live tests passed on macOS arm64 and Ubuntu 24.04 aarch64 ([log](results/view-sends.log)).
 
@@ -196,6 +196,7 @@ These were broken on purpose, one at a time, on macOS, and each break failed a t
 - **Keeping an older note across a loss.**
 - **Notes beside the draft at full length.** The draft had no room.
 - **An `--observe` view opening drafts.**
+- **An `--observe` view's Ctrl-] s drawing the role after the end.**
 
 Not checked:
 - **A partly written, busy or duplicate receipt in the view.** Only their wording is unit-tested; the owner's receipts themselves are tested in [Input receipts](#input-receipts).
