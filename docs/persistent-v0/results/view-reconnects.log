@@ -1,7 +1,7 @@
 # The attached view reconnects: five live tests, three runs in a row on each system, one test at a time
-# (test output only; build lines left out). Tree: feat/view-reconnects at b338a88, whose five tests are unchanged since.
+# (test output only; build lines left out). Tree: feat/view-reconnects at eafc8e8.
 
-## macOS 27.2.1 arm64, 2026-12-12T14:59Z, OpenSSH 10.5p1
+## macOS 27.2.1 arm64, 2026-12-12T15:10Z, OpenSSH 10.5p1
 ### run 1
 
 running 5 tests
@@ -9,29 +9,29 @@ test after_its_relay_dies_the_view_reattaches_observing_and_drops_what_was_typed
 ok
 test ssh_route::over_ssh_a_view_whose_terminal_was_removed_says_why_and_keeps_trying ... over SSH a view whose terminal was removed said "Reattaching refused, retrying: No such file or di", kept trying, and on detach said the outcome is unknown
 ok
-test ssh_route::over_ssh_detaching_from_a_busy_terminal_ends_while_the_way_out_is_held ... over SSH detaching from a busy terminal ended while the way out was held
-ok
-test ssh_route::over_ssh_the_view_reattaches_after_a_cut_and_follows_the_terminal ... over SSH the view reattached after a cut and follows the terminal again
-ok
-test ssh_route::over_ssh_the_view_reattaches_after_the_network_goes_silent ... over SSH the view noticed a silent network after 39.2 s and reattached
-ok
-
-test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 49 filtered out; finished in 62.17s
-### run 2
-
-running 5 tests
-test after_its_relay_dies_the_view_reattaches_observing_and_drops_what_was_typed ... after its relay died the view reattached observing, sent nothing typed meanwhile, and took control again on request
-ok
-test ssh_route::over_ssh_a_view_whose_terminal_was_removed_says_why_and_keeps_trying ... over SSH a view whose terminal was removed said "Reattaching refused, retrying: No such file or di", kept trying, and on detach said the outcome is unknown
-ok
-test ssh_route::over_ssh_detaching_from_a_busy_terminal_ends_while_the_way_out_is_held ... over SSH detaching from a busy terminal ended while the way out was held
+test ssh_route::over_ssh_detaching_from_a_busy_terminal_ends_while_the_way_out_is_held ... over SSH detaching from a busy terminal gave the terminal back at once and ended at the relay's limit, the way out held
 ok
 test ssh_route::over_ssh_the_view_reattaches_after_a_cut_and_follows_the_terminal ... over SSH the view reattached after a cut and follows the terminal again
 ok
 test ssh_route::over_ssh_the_view_reattaches_after_the_network_goes_silent ... over SSH the view noticed a silent network after 40.0 s and reattached
 ok
 
-test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 49 filtered out; finished in 61.37s
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 49 filtered out; finished in 62.64s
+### run 2
+
+running 5 tests
+test after_its_relay_dies_the_view_reattaches_observing_and_drops_what_was_typed ... after its relay died the view reattached observing, sent nothing typed meanwhile, and took control again on request
+ok
+test ssh_route::over_ssh_a_view_whose_terminal_was_removed_says_why_and_keeps_trying ... over SSH a view whose terminal was removed said "Reattaching refused, retrying: No such file or di", kept trying, and on detach said the outcome is unknown
+ok
+test ssh_route::over_ssh_detaching_from_a_busy_terminal_ends_while_the_way_out_is_held ... over SSH detaching from a busy terminal gave the terminal back at once and ended at the relay's limit, the way out held
+ok
+test ssh_route::over_ssh_the_view_reattaches_after_a_cut_and_follows_the_terminal ... over SSH the view reattached after a cut and follows the terminal again
+ok
+test ssh_route::over_ssh_the_view_reattaches_after_the_network_goes_silent ... over SSH the view noticed a silent network after 39.3 s and reattached
+ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 49 filtered out; finished in 61.70s
 ### run 3
 
 running 5 tests
@@ -39,52 +39,52 @@ test after_its_relay_dies_the_view_reattaches_observing_and_drops_what_was_typed
 ok
 test ssh_route::over_ssh_a_view_whose_terminal_was_removed_says_why_and_keeps_trying ... over SSH a view whose terminal was removed said "Reattaching refused, retrying: No such file or di", kept trying, and on detach said the outcome is unknown
 ok
-test ssh_route::over_ssh_detaching_from_a_busy_terminal_ends_while_the_way_out_is_held ... over SSH detaching from a busy terminal ended while the way out was held
+test ssh_route::over_ssh_detaching_from_a_busy_terminal_ends_while_the_way_out_is_held ... over SSH detaching from a busy terminal gave the terminal back at once and ended at the relay's limit, the way out held
 ok
 test ssh_route::over_ssh_the_view_reattaches_after_a_cut_and_follows_the_terminal ... over SSH the view reattached after a cut and follows the terminal again
 ok
-test ssh_route::over_ssh_the_view_reattaches_after_the_network_goes_silent ... over SSH the view noticed a silent network after 39.8 s and reattached
+test ssh_route::over_ssh_the_view_reattaches_after_the_network_goes_silent ... over SSH the view noticed a silent network after 39.4 s and reattached
 ok
 
-test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 49 filtered out; finished in 60.02s
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 49 filtered out; finished in 62.82s
 
-## Ubuntu 24.04 aarch64, 2026-12-12T14:59Z, OpenSSH 9.6p1 Ubuntu-3ubuntu13.20
+## Ubuntu 24.04 aarch64, 2026-12-12T15:10Z, OpenSSH 9.6p1 Ubuntu-3ubuntu13.20
 ### run 1
 running 5 tests
 test after_its_relay_dies_the_view_reattaches_observing_and_drops_what_was_typed ... after its relay died the view reattached observing, sent nothing typed meanwhile, and took control again on request
 ok
 test ssh_route::over_ssh_a_view_whose_terminal_was_removed_says_why_and_keeps_trying ... over SSH a view whose terminal was removed said "Reattaching refused, retrying: No such file or di", kept trying, and on detach said the outcome is unknown
 ok
-test ssh_route::over_ssh_detaching_from_a_busy_terminal_ends_while_the_way_out_is_held ... over SSH detaching from a busy terminal ended while the way out was held
+test ssh_route::over_ssh_detaching_from_a_busy_terminal_ends_while_the_way_out_is_held ... over SSH detaching from a busy terminal gave the terminal back at once and ended at the relay's limit, the way out held
 ok
 test ssh_route::over_ssh_the_view_reattaches_after_a_cut_and_follows_the_terminal ... over SSH the view reattached after a cut and follows the terminal again
 ok
-test ssh_route::over_ssh_the_view_reattaches_after_the_network_goes_silent ... over SSH the view noticed a silent network after 39.6 s and reattached
+test ssh_route::over_ssh_the_view_reattaches_after_the_network_goes_silent ... over SSH the view noticed a silent network after 39.5 s and reattached
 ok
-test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 44 filtered out; finished in 61.60s
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 44 filtered out; finished in 60.10s
 ### run 2
 running 5 tests
 test after_its_relay_dies_the_view_reattaches_observing_and_drops_what_was_typed ... after its relay died the view reattached observing, sent nothing typed meanwhile, and took control again on request
 ok
 test ssh_route::over_ssh_a_view_whose_terminal_was_removed_says_why_and_keeps_trying ... over SSH a view whose terminal was removed said "Reattaching refused, retrying: No such file or di", kept trying, and on detach said the outcome is unknown
 ok
-test ssh_route::over_ssh_detaching_from_a_busy_terminal_ends_while_the_way_out_is_held ... over SSH detaching from a busy terminal ended while the way out was held
+test ssh_route::over_ssh_detaching_from_a_busy_terminal_ends_while_the_way_out_is_held ... over SSH detaching from a busy terminal gave the terminal back at once and ended at the relay's limit, the way out held
 ok
 test ssh_route::over_ssh_the_view_reattaches_after_a_cut_and_follows_the_terminal ... over SSH the view reattached after a cut and follows the terminal again
 ok
-test ssh_route::over_ssh_the_view_reattaches_after_the_network_goes_silent ... over SSH the view noticed a silent network after 39.3 s and reattached
+test ssh_route::over_ssh_the_view_reattaches_after_the_network_goes_silent ... over SSH the view noticed a silent network after 39.8 s and reattached
 ok
-test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 44 filtered out; finished in 59.04s
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 44 filtered out; finished in 60.59s
 ### run 3
 running 5 tests
 test after_its_relay_dies_the_view_reattaches_observing_and_drops_what_was_typed ... after its relay died the view reattached observing, sent nothing typed meanwhile, and took control again on request
 ok
 test ssh_route::over_ssh_a_view_whose_terminal_was_removed_says_why_and_keeps_trying ... over SSH a view whose terminal was removed said "Reattaching refused, retrying: No such file or di", kept trying, and on detach said the outcome is unknown
 ok
-test ssh_route::over_ssh_detaching_from_a_busy_terminal_ends_while_the_way_out_is_held ... over SSH detaching from a busy terminal ended while the way out was held
+test ssh_route::over_ssh_detaching_from_a_busy_terminal_ends_while_the_way_out_is_held ... over SSH detaching from a busy terminal gave the terminal back at once and ended at the relay's limit, the way out held
 ok
 test ssh_route::over_ssh_the_view_reattaches_after_a_cut_and_follows_the_terminal ... over SSH the view reattached after a cut and follows the terminal again
 ok
-test ssh_route::over_ssh_the_view_reattaches_after_the_network_goes_silent ... over SSH the view noticed a silent network after 39.1 s and reattached
+test ssh_route::over_ssh_the_view_reattaches_after_the_network_goes_silent ... over SSH the view noticed a silent network after 40.0 s and reattached
 ok
-test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 44 filtered out; finished in 58.89s
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 44 filtered out; finished in 62.89s
