@@ -103,7 +103,7 @@ When its connection is lost, `kajo terminal attach` does not exit:
 
 An end from the host, or a detach, stops it. Detaching while cut off says the outcome is unknown and exits non-zero, as losing the connection did before. An error from the owner that carries a sequence still ends the view with its reason, as before.
 
-On detach, the live relay is finished only after the view has given the terminal back and stopped reading its frames.
+On detach, the live relay is finished only after the view has given the terminal back and stopped reading its frames. The view then waits for it at most 3 s, and stops it after that, saying the connection ended without confirmation, as `send` already did.
 
 Five live tests run the view inside a second terminal, as above:
 
@@ -116,9 +116,11 @@ Five live tests run the view inside a second terminal, as above:
 - **`over_ssh_the_view_reattaches_after_a_cut_and_follows_the_terminal`.** The view runs over the system `ssh` through the test proxy. The connection is cut; the view reattaches and shows a new line written in the terminal afterwards.
 - **`over_ssh_the_view_reattaches_after_the_network_goes_silent`.** The proxy holds every byte both ways and closes nothing. Only SSH's keepalive (`ServerAliveInterval=10`, `ServerAliveCountMax=3`) can notice, and it did after 39.1 to 39.9 s in every logged run. The view then reattaches.
 - **`over_ssh_a_view_whose_terminal_was_removed_says_why_and_keeps_trying`.** The terminal is stopped and removed while the view is cut off. The reattachment is refused and the view says so. Two more attempts follow, which happens only if the one before was handled. A detach then says the outcome is unknown.
-- **`over_ssh_detaching_from_a_busy_terminal_ends_while_the_way_out_is_held`.** The terminal streams output, the proxy holds the way to the host, and the view detaches. The viewer's shell must come back.
+- **`over_ssh_detaching_from_a_busy_terminal_ends_while_the_way_out_is_held`.** The terminal streams output, the proxy holds the way to the host, and the view detaches. The viewer's terminal must be back within 1.5 s, while the way out is still held, and its shell must answer afterwards.
 
   The first version of this change waited for the relay while the relay's frames went unread, and hung there with the viewer's terminal raw. The review found it hanging for over 15 s; with that order put back, this test fails.
+
+  This test first failed on Linux, but because of the test: there the prompt shares its row with the shell's answer ("$ free-9"). Its match now allows that.
 
 These were broken on purpose, one at a time, on macOS, and each break failed a test:
 - **Exiting when the connection is lost** (the behaviour before this change).
@@ -138,6 +140,7 @@ Limits and what was not run:
 - **Over SSH, the view was tested only attached with `--observe`.** Coming back as an observer after holding control, and the warning about keys, were tested locally only.
 - **Only local cuts were run.** The cuts were a local proxy and a killed process. No real network change (Wi-Fi to cellular), sleep or second machine.
 - **A reattachment while the history pages are open is not tested.**
+- **The 3 s limit on the relay at detach is only a bound.** No test made a relay take that long to end, so stopping it at the limit is not exercised.
 
 ## Input receipts
 
