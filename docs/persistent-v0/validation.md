@@ -103,7 +103,7 @@ When its connection is lost, `kajo terminal attach` does not exit:
 
 An end from the host, or a detach, stops it. Detaching while cut off says the outcome is unknown and exits non-zero, as losing the connection did before. An error from the owner that carries a sequence still ends the view with its reason, as before.
 
-On detach, the live relay is finished only after the view has given the terminal back and stopped reading its frames. The view then waits for it at most 3 s, and stops it after that, saying the connection ended without confirmation, as `send` already did.
+On detach, the live relay is finished only after the view has given the terminal back and stopped reading its frames. The view then waits for it at most 3 s, and stops it after that, saying so, as `send` already stopped a relay that did not end.
 
 Five live tests run the view inside a second terminal, as above:
 
@@ -116,7 +116,7 @@ Five live tests run the view inside a second terminal, as above:
 - **`over_ssh_the_view_reattaches_after_a_cut_and_follows_the_terminal`.** The view runs over the system `ssh` through the test proxy. The connection is cut; the view reattaches and shows a new line written in the terminal afterwards.
 - **`over_ssh_the_view_reattaches_after_the_network_goes_silent`.** The proxy holds every byte both ways and closes nothing. Only SSH's keepalive (`ServerAliveInterval=10`, `ServerAliveCountMax=3`) can notice, and it did after 39.3 to 40.0 s in every logged run. The view then reattaches.
 - **`over_ssh_a_view_whose_terminal_was_removed_says_why_and_keeps_trying`.** The terminal is stopped and removed while the view is cut off. The reattachment is refused and the view says so. Two more attempts follow, which happens only if the one before was handled. A detach then says the outcome is unknown.
-- **`over_ssh_detaching_from_a_busy_terminal_ends_while_the_way_out_is_held`.** The terminal streams output, the proxy holds the way to the host, and the view detaches. The way out stays held until the shell has answered. The viewer's terminal must be back within 1.5 s. The relay cannot end while its end never reaches the host, so the view must stop it, say "connection ended without confirmation", and hand the shell back within 6 s, all while held. The view stops a relay only once its 3 s are up, so that message shows the limit was reached; the test does not measure the 3 s themselves.
+- **`over_ssh_detaching_from_a_busy_terminal_ends_while_the_way_out_is_held`.** The terminal streams output, the proxy holds the way to the host, and the view detaches. The way out stays held until the shell has answered. The viewer's terminal must be back within 1.5 s. The relay cannot end while its end never reaches the host, so the view must stop it, say "the connection did not end within 3 s", and hand the shell back within 6 s, all while held. Only a relay stopped at the limit gets that message; one that ends by itself with an error says "connection ended without confirmation". The test does not measure the 3 s themselves.
 
   The first version of this change waited for the relay while the relay's frames went unread, and hung there with the viewer's terminal raw. The review found it hanging for over 15 s; with that order put back, this test fails.
 

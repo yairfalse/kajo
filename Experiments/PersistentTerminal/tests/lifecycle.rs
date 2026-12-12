@@ -3569,11 +3569,15 @@ mod ssh_route {
         )
         .map_err(|e| format!("{e}; the viewer shows {:#?}", host_text(&l, &viewer)))?;
         let ended = detached.elapsed();
-        let text = host_text(&l, &viewer)?.concat();
-        assert!(
-            text.contains("connection ended without confirmation"),
-            "{text}"
-        );
+        // Only a relay stopped at the limit says this; one that ends by itself with an
+        // error says "connection ended without confirmation". Wrapped across rows, so
+        // compared without spaces.
+        let text: String = host_text(&l, &viewer)?
+            .concat()
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        assert!(text.contains("didnotendwithin3s"), "{text}");
         assert!(ended < Duration::from_secs(8), "{ended:?}");
         proxy.up.store(false, Ordering::SeqCst);
         hold(&mut w)?;
