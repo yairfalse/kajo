@@ -93,26 +93,32 @@ The comparison reads a blank cell as a space, because the view draws an empty ce
 ## The attached view reconnects
 
 When its connection is lost, `kajo terminal attach` does not exit:
-- It keeps the last screen and says on its status line that it is reconnecting. If it held control, it adds that its last keys may not have arrived.
+- It keeps the last screen and says on its status line that it is reconnecting.
+- If it held control, it warns that its last keys may not have arrived. The warning stays, through failed attempts and after reattaching, until the view holds control again.
 - It tries again after 1 s, backing off to 10 s. An attempt that shows no screen within 15 s counts as lost.
 - It reattaches as an observer, whatever it first asked for.
 - It follows again only after a whole new screen.
-- It drops what is typed in the meantime.
+- It drops what is typed in the meantime. A Ctrl-] typed then does not wait for its command key across the reattachment.
 - It shows a refusal from the host while it keeps trying: a busy owner refuses for a moment, and the fenced handle never reaches another terminal.
 
-An end from the host, or a detach, stops it.
+An end from the host, or a detach, stops it. Detaching while cut off says the outcome is unknown and exits non-zero, as losing the connection did before. An error from the owner that carries a sequence still ends the view with its reason, as before.
 
-Four live tests run the view inside a second terminal, as above:
+On detach, the live relay is finished only after the view has given the terminal back and stopped reading its frames.
+
+Five live tests run the view inside a second terminal, as above:
 
 - **`after_its_relay_dies_the_view_reattaches_observing_and_drops_what_was_typed`** (local). The view attaches with `--control` and types through to the terminal; then its relay is killed. The test sees:
   - the lost notice with the warning about keys;
-  - the view back as an observer, showing the host's cells;
-  - nothing typed while it was lost, or while it was observing, reaching the terminal.
+  - the view back as an observer, still warning about the keys, showing the host's cells;
+  - nothing typed while lost or while observing reaching the terminal. The view drops it itself: the host never answers "read-only", which it would if the view sent anything.
 
-  Ctrl-] a then takes control again and typing works. Until the dead relay's 5 s lease lapses, the host answers "controller busy".
+  Ctrl-] a, repeated until the dead relay's lease lapses, then takes control again, and typing works.
 - **`over_ssh_the_view_reattaches_after_a_cut_and_follows_the_terminal`.** The view runs over the system `ssh` through the test proxy. The connection is cut; the view reattaches and shows a new line written in the terminal afterwards.
 - **`over_ssh_the_view_reattaches_after_the_network_goes_silent`.** The proxy holds every byte both ways and closes nothing. Only SSH's keepalive (`ServerAliveInterval=10`, `ServerAliveCountMax=3`) can notice, and it did after 39.1 to 39.9 s in every logged run. The view then reattaches.
-- **`over_ssh_a_view_whose_terminal_was_removed_says_why_and_keeps_trying`.** The terminal is stopped and removed while the view is cut off. The reattachment is refused and the view says so. It tries again, is refused again, and still detaches.
+- **`over_ssh_a_view_whose_terminal_was_removed_says_why_and_keeps_trying`.** The terminal is stopped and removed while the view is cut off. The reattachment is refused and the view says so. Two more attempts follow, which happens only if the one before was handled. A detach then says the outcome is unknown.
+- **`over_ssh_detaching_from_a_busy_terminal_ends_while_the_way_out_is_held`.** The terminal streams output, the proxy holds the way to the host, and the view detaches. The viewer's shell must come back.
+
+  The first version of this change waited for the relay while the relay's frames went unread, and hung there with the viewer's terminal raw. The review found it hanging for over 15 s; with that order put back, this test fails.
 
 These were broken on purpose, one at a time, on macOS, and each break failed a test:
 - **Exiting when the connection is lost** (the behaviour before this change).
@@ -120,14 +126,16 @@ These were broken on purpose, one at a time, on macOS, and each break failed a t
 - **Leaving out the warning about keys.**
 - **Exiting at a refusal.**
 - **Turning off SSH's keepalive.** The silent test then saw no loss within 60 s.
+- **Waiting for the relay before letting go of its frames.**
 
-Unit tests cover the write-failure path: an end from the host, a lost connection without one, and frames from a superseded connection. Three runs in a row of the four tests passed on macOS arm64 (OpenSSH 10.5) and on Ubuntu 24.04 aarch64 (OpenSSH 9.6), each about 54 s, nearly all of it the silent test ([log](results/view-reconnects.log)).
+Unit tests cover the write-failure path: an end from the host, a lost connection without one, and frames from a superseded connection. For three runs in a row of the five tests on macOS arm64 (OpenSSH 10.5) and Ubuntu 24.04 aarch64 (OpenSSH 9.6), see the [log](results/view-reconnects.log).
 
 Limits and what was not run:
 - **A silent drop over SSH takes about 40 s to notice.** Until then the view shows the old screen as if live.
 - **The reason shown for a removed terminal is raw.** It is the host's own "No such file or directory".
-- **Taking control again right after a cut is refused as busy** for up to 5 s.
+- **Taking control again right after a cut can be refused as busy** while the lost connection's lease lasts, up to 5 s. The test retries; it does not assert the refusal.
 - **Keys typed while cut off are dropped without a count.**
+- **Over SSH, the view was tested only attached with `--observe`.** Coming back as an observer after holding control, and the warning about keys, were tested locally only.
 - **Only local cuts were run.** The cuts were a local proxy and a killed process. No real network change (Wi-Fi to cellular), sleep or second machine.
 - **A reattachment while the history pages are open is not tested.**
 

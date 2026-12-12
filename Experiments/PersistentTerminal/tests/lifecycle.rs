@@ -1564,18 +1564,19 @@ fn after_its_relay_dies_the_view_reattaches_observing_and_drops_what_was_typed()
     // Typed while lost: dropped, never sent once it is back.
     hold(&mut v)?;
     v.send(5, b"echo lost-$((3+3))\n")?;
-    // Back as an observer although it first attached taking control.
-    status_reads(
-        &l,
-        &viewer,
-        "observer (reconnected)  |",
-        Duration::from_secs(8),
-    )?;
+    // Back as an observer although it first attached taking control, still warning
+    // about the keys.
+    let back = "observer (reconnected, last keys unconfirmed)  |";
+    status_reads(&l, &viewer, back, Duration::from_secs(8))?;
     assert_ne!(view_relay(&watched)?, relay);
     view_shows(&l, &watched, &viewer, "before-4")?;
-    // Typed while observing: not sent either.
+    // Typed while observing: not sent either. The view drops it itself: had it sent
+    // anything, held or new, the host would have answered "read-only" on this line.
     hold(&mut v)?;
     v.send(5, b"echo watching-$((4+4))\n")?;
+    thread::sleep(Duration::from_millis(500));
+    let status = host_text(&l, &viewer)?[10].clone();
+    assert!(status.starts_with(back), "{status:?}");
     view_takes_control(&l, &viewer, &mut v)?;
     hold(&mut v)?;
     v.send(5, b"echo after-$((5+5))\n")?;
@@ -3592,10 +3593,13 @@ mod ssh_route {
             "Reattaching refused, retrying:",
             Duration::from_secs(20),
         )?;
-        // The next attempt is refused too, and the view stays where it was.
+        // The next attempt is refused and handled too: only a handled refusal leads to
+        // the attempt after it (1 s, then 2 s and 4 s apart).
         let attempts = || proxy.connections.lock().map(|c| c.len()).unwrap_or(0);
         let before = attempts();
-        wait_for("another attempt", || attempts() > before)?;
+        wait_up_to("two more attempts", Duration::from_secs(15), || {
+            attempts() >= before + 2
+        })?;
         status_reads(
             &l,
             &viewer,
@@ -3605,12 +3609,60 @@ mod ssh_route {
         let said = host_text(&l, &viewer)?[10].clone();
         hold(&mut v)?;
         v.send(5, &[29, b'd'])?;
+        // Leaving while cut off says the outcome is unknown, on the restored screen.
+        wait_for(
+            "the viewer's own screen, saying the outcome is unknown",
+            || {
+                cells_of(&l, &viewer).is_ok_and(|s| {
+                    s.meta[4] == 0
+                        && kajo_client_core::view::text(&s)
+                            .iter()
+                            .any(|r| r.contains("detached while disconnected"))
+                })
+            },
+        )?;
+        println!(
+            "over SSH a view whose terminal was removed said {said:?}, kept trying, and on detach said the outcome is unknown"
+        );
+        Ok(())
+    }
+
+    /// Detaching from a terminal that keeps writing, while the way to the host is held:
+    /// the view must let go of the relay's frames before waiting for it, or ssh, still
+    /// writing them, never ends and the viewer's terminal stays raw. The review found
+    /// it hanging over 15 s.
+    #[test]
+    fn over_ssh_detaching_from_a_busy_terminal_ends_while_the_way_out_is_held() -> R<()> {
+        let l = lab("vb")?;
+        let dir = l.d.display().to_string();
+        let watched = l.cli(&["create", "watched", &dir])?;
+        let _watched = Cleanup(&l, &watched);
+        let viewer = l.cli(&["create", "viewer", &dir])?;
+        let _viewer = Cleanup(&l, &viewer);
+        let s = sshd(&l)?;
+        let proxy = Proxy::to(s.port)?;
+        let (mut w, mut v) = watched_over_ssh(&l, &s, &proxy, &watched, &viewer)?;
+        hold(&mut w)?;
+        w.send(5, b"yes kajo-stream-$((2+3))\n")?;
+        wait_for("the stream", || {
+            host_text(&l, &viewer).is_ok_and(|t| t.iter().any(|r| r == "kajo-stream-5"))
+        })?;
+        proxy.up.store(true, Ordering::SeqCst);
+        hold(&mut v)?;
+        v.send(5, &[29, b'd'])?;
+        thread::sleep(Duration::from_secs(2));
+        proxy.up.store(false, Ordering::SeqCst);
         wait_for("the viewer's own screen", || {
             cells_of(&l, &viewer).is_ok_and(|s| s.meta[4] == 0)
         })?;
-        println!(
-            "over SSH a view whose terminal was removed said {said:?}, kept trying and detached"
-        );
+        hold(&mut v)?;
+        v.send(5, b"echo free-$((8+1))\n")?;
+        wait_for("the viewer's shell", || {
+            host_text(&l, &viewer).is_ok_and(|t| t.iter().any(|r| r == "free-9"))
+        })?;
+        hold(&mut w)?;
+        w.send(5, &[3])?;
+        println!("over SSH detaching from a busy terminal ended while the way out was held");
         Ok(())
     }
 
