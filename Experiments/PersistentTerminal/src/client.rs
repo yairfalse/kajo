@@ -1237,7 +1237,8 @@ fn send_short(shown: &submit::Shown) -> String {
     }
 }
 /// Submits a draft once, followed by a carriage return, on `link`: `Ok(())` once sent,
-/// or why the core would not, for a note beside the draft.
+/// or why the core would not, for a note beside the draft. An empty draft is nothing to
+/// send.
 fn submit_draft(
     composer: &mut submit::Composer,
     link: &mut Link,
@@ -1245,7 +1246,13 @@ fn submit_draft(
     write_failed: &mut bool,
 ) -> Result<std::result::Result<(), &'static str>> {
     let id = u64::from_le_bytes(io::random::<8>()?);
-    let text = [draft, b"\r"].concat();
+    // An empty draft sends nothing, not a bare carriage return. The core still answers
+    // in its order: a host that has not said about receipts first, then "nothing".
+    let text = if draft.is_empty() {
+        Vec::new()
+    } else {
+        [draft, b"\r"].concat()
+    };
     Ok(match composer.submit(id, &text) {
         Ok(data) => {
             *write_failed = send(link.writer(), SUBMIT, 0, &data).is_err();
@@ -1567,7 +1574,9 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
                     composer = submit::Composer::default();
                     features_asked = None;
                     features_known = false;
-                    send_when_known = false;
+                    if std::mem::take(&mut send_when_known) {
+                        draft_note = Some("not sent; Enter again");
+                    }
                     // Nothing typed while cut off carries over: not a half-typed escape
                     // sequence, not a Ctrl-] waiting for its command key.
                     keys = Keys::default();
@@ -1666,7 +1675,9 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
                         .frame(attachment, END, n, &[])
                         .map_err(|e| refused(&e))?;
                     ended = true;
-                    send_when_known = false;
+                    if std::mem::take(&mut send_when_known) {
+                        draft_note = Some("not sent; Enter again");
+                    }
                     page = None;
                     old = Some(Default::default());
                     ctl = false;
@@ -1690,7 +1701,9 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
                 FEATURES => {
                     composer.features(&p);
                     features_known = true;
-                    send_now = std::mem::take(&mut send_when_known);
+                    // Within the limit only: past it the Enter has been withdrawn.
+                    send_now = std::mem::take(&mut send_when_known)
+                        && features_asked.is_some_and(|t| t.elapsed() <= FEATURES_LIMIT);
                 }
                 // Only a receipt for the outstanding submission counts.
                 RECEIPT => {
@@ -1754,7 +1767,9 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
             // apply what it already sent, and end only on an actual host END.
             if drain_end(&rx, number, &mut replica, attachment)? {
                 ended = true;
-                send_when_known = false;
+                if std::mem::take(&mut send_when_known) {
+                    draft_note = Some("not sent; Enter again");
+                }
                 ctl = false;
                 page = None;
                 old = Some(Default::default());
@@ -1780,7 +1795,9 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
             // Never resend: keys typed while in control may or may not have arrived. The
             // warning outlives failed attempts, until this view holds control again.
             keys_unconfirmed |= ctl || write_failed;
-            send_when_known = false;
+            if std::mem::take(&mut send_when_known) {
+                draft_note = Some("not sent; Enter again");
+            }
             // A submission without its receipt may have been sent: say so, never resend.
             let sending = composer.shown() == &submit::Shown::Sending;
             composer.lost("the connection was lost before its receipt");
@@ -2000,6 +2017,9 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
                 && !matches!(op, ACQUIRE | RELEASE | PAGE)
             {
                 status_changed = true;
+                // Any key, a paste marker too, withdraws an Enter waiting for the host;
+                // only Enter itself holds it again.
+                send_when_known = false;
                 match (op, b) {
                     (KEY, b"paste-start") => {
                         paste = Paste {
@@ -2009,12 +2029,8 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
                     }
                     (KEY, b"paste-end") => paste = Paste::default(),
                     (INPUT, _) => match edit_draft(d, b, &mut paste) {
-                        Edit::Keep => {
-                            draft_note = None;
-                            send_when_known = false;
-                        }
+                        Edit::Keep => draft_note = None,
                         Edit::Cancel => {
-                            send_when_known = false;
                             draft = None;
                             paste = Paste::default();
                             // An outcome already shown in the draft gives way to the

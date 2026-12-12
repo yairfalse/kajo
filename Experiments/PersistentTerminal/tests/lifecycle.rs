@@ -1657,6 +1657,16 @@ fn type_in_view(v: &mut Peer, bytes: &[u8]) -> R<()> {
     hold(v)?;
     v.send(5, bytes)
 }
+/// Opens a draft and waits until the view knows whether its host confirms sends:
+/// Enter on the empty draft then says there is nothing to send. Before holding the
+/// way back, a test needs that answer in. Leaves the draft open and empty.
+fn view_knows_about_receipts(l: &Lab, viewer: &str, v: &mut Peer) -> R<()> {
+    type_in_view(v, &[29, b's'])?;
+    type_in_view(v, b"\r")?;
+    wait_for("the host's answer about receipts", || {
+        host_text(l, viewer).is_ok_and(|t| t[10].contains("(nothing to send)"))
+    })
+}
 
 #[test]
 fn in_the_view_a_line_is_sent_once_with_its_receipt_and_only_with_control() -> R<()> {
@@ -3817,7 +3827,7 @@ mod ssh_route {
         let (mut w, mut v) = view_terminals_wide(&l, &watched, &viewer, 80)?;
         watched_and_free(&l, &watched, &mut w)?;
         view_over_ssh(&l, &s, proxy.port, &watched, &viewer, &mut v, "--control")?;
-        type_in_view(&mut v, &[29, b's'])?;
+        view_knows_about_receipts(&l, &viewer, &mut v)?;
         type_in_view(&mut v, b"echo once-$((5+6))")?;
         status_reads(
             &l,
@@ -3873,7 +3883,7 @@ mod ssh_route {
         let (mut w, mut v) = view_terminals_wide(&l, &watched, &viewer, 80)?;
         watched_and_free(&l, &watched, &mut w)?;
         view_over_ssh(&l, &s, proxy.port, &watched, &viewer, &mut v, "--control")?;
-        type_in_view(&mut v, &[29, b's'])?;
+        view_knows_about_receipts(&l, &viewer, &mut v)?;
         type_in_view(&mut v, b"echo first-$((1+1))")?;
         status_reads(
             &l,
