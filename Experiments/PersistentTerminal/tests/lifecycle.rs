@@ -1410,6 +1410,15 @@ fn the_attached_view_draws_the_cells_and_cursor_the_host_holds() -> R<()> {
         w.send(5, b"\n")?;
         view_shows(&l, &watched, &viewer, step)?;
     }
+    // Attached with --observe, the view offers no sending: Ctrl-] s opens no draft.
+    hold(&mut v)?;
+    v.send(5, &[29, b's'])?;
+    status_reads(
+        &l,
+        &viewer,
+        "observer  |  this view only observes",
+        Duration::from_secs(8),
+    )?;
     // Detaching gives the viewer's terminal back: its own screen, and the cursor the
     // view hid for step 5 shown again, then its shell running commands again.
     hold(&mut v)?;
