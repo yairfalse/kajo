@@ -3708,6 +3708,136 @@ mod ssh_route {
         Ok(())
     }
 
+    /// A booted iPhone simulator's id: `KAJO_SIMULATOR` if set, else the first booted
+    /// iPhone, else the first available iPhone, booted here (and left running).
+    #[cfg(target_os = "macos")]
+    fn simulator() -> R<String> {
+        if let Ok(id) = std::env::var("KAJO_SIMULATOR") {
+            return Ok(id);
+        }
+        let out = Command::new("xcrun")
+            .args(["simctl", "list", "devices", "available", "-j"])
+            .output()?;
+        if !out.status.success() {
+            return Err(format!("simctl: {}", String::from_utf8_lossy(&out.stderr)).into());
+        }
+        let list: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+        let phones: Vec<&serde_json::Value> = list["devices"]
+            .as_object()
+            .ok_or("simctl listed no devices")?
+            .iter()
+            .filter(|(runtime, _)| runtime.contains("iOS"))
+            .flat_map(|(_, devices)| devices.as_array().into_iter().flatten())
+            .filter(|d| d["name"].as_str().unwrap_or("").starts_with("iPhone"))
+            .collect();
+        if let Some(d) = phones.iter().find(|d| d["state"] == "Booted") {
+            return Ok(d["udid"].as_str().unwrap_or("").to_owned());
+        }
+        let id = phones
+            .first()
+            .and_then(|d| d["udid"].as_str())
+            .ok_or("no iPhone simulator: install the iOS platform in Xcode")?
+            .to_owned();
+        Command::new("xcrun")
+            .args(["simctl", "boot", &id])
+            .status()?;
+        let booted = Command::new("xcrun")
+            .args(["simctl", "bootstatus", &id, "-b"])
+            .stdout(Stdio::null())
+            .status()?;
+        if !booted.success() {
+            return Err(format!("simulator {id} did not boot").into());
+        }
+        Ok(id)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "needs an iPhone simulator; run with `make phone-test`"]
+    fn the_phone_app_in_the_simulator_over_ssh_takes_control_submits_and_paints() -> R<()> {
+        let app = repository_root()?.join(".build/KajoPhone.app");
+        if !app.is_dir() {
+            return Err(format!("{} is missing: run `make phone-app`", app.display()).into());
+        }
+        let phone = simulator()?;
+        let installed = Command::new("xcrun")
+            .args(["simctl", "install", &phone])
+            .arg(&app)
+            .status()?;
+        assert!(installed.success(), "simctl could not install the app");
+        let l = lab("xp")?;
+        let id = l.cli(&["create", "phone-ssh", l.d.to_str().unwrap()])?;
+        let _cleanup = Cleanup(&l, &id);
+        let s = sshd(&l)?;
+        let host_key_file = l.d.join("ssh/host.pub");
+        let text = "printf phone > over-phone\n";
+        // The simulator shares this Mac's network: the app reaches the test's sshd itself.
+        let out = Command::new("xcrun")
+            .args([
+                "simctl",
+                "launch",
+                "--console",
+                "--terminate-running-process",
+                &phone,
+            ])
+            .args(["app.kajo.phone", "--self-test", &id, text, "--ssh"])
+            .arg(format!("127.0.0.1:{}", s.port))
+            .args([&s.user, &s.key_file])
+            .arg(&host_key_file)
+            .arg(relay_command(&l))
+            .stdin(Stdio::null())
+            .output()?;
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let report: serde_json::Value = said
+            .lines()
+            .rev()
+            .find_map(|line| serde_json::from_str(line.trim()).ok())
+            .filter(|r: &serde_json::Value| r.get("receipt").is_some())
+            .ok_or(format!("no report from the phone app: {said:?}"))?;
+        assert!(report["error"].is_null(), "{report}");
+        assert_eq!(
+            report["roles"],
+            serde_json::json!(["observer", "controller", "observer"]),
+            "{report}"
+        );
+        assert_eq!(
+            (&report["receipt"]["state"], &report["receipt"]["written"]),
+            (
+                &serde_json::json!("written"),
+                &serde_json::json!(text.len())
+            ),
+            "{report}"
+        );
+        assert_eq!(l.file("over-phone")?, "phone");
+        assert_eq!(submitted(&l, &id)?, text.len() as u64);
+        assert!(
+            l.d.join("ssh-ran").exists(),
+            "the relay did not come through sshd"
+        );
+        // It painted in its UIView: nothing on the empty view, the host's screen after.
+        let drawn = &report["drawn"];
+        assert_eq!(drawn["blank_ink"], 0, "{report}");
+        assert!(drawn["ink"].as_i64().unwrap_or(0) > 0, "{report}");
+        let (watched, ok) = watch(&l, &id, &["--quiet", "1500"])?;
+        assert!(ok, "{watched}");
+        assert_eq!(drawn["sequence"], watched["sequence"], "{report} {watched}");
+        assert_eq!(drawn["rows"], watched["text"], "{report} {watched}");
+        println!(
+            "the phone app in the simulator: whole screen p50 {} ms, dense p50 {} ms, one row p50 {} ms, \
+             submission to screen {} ms, warm-up {} ms",
+            report["paint"]["full_ms"]["p50"],
+            report["paint"]["dense_ms"]["p50"],
+            report["paint"]["one_row_ms"]["p50"],
+            report["submit_to_screen_ms"],
+            report["warm_ms"]
+        );
+        Ok(())
+    }
+
     /// A running app, its standard error read line by line as it comes; stopped if a
     /// test ends before reading its report.
     #[cfg(target_os = "macos")]
