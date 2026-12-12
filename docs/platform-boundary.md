@@ -40,7 +40,7 @@ The CLI's `watch` and `send` and the terminal presenter move onto the core crate
 **On a real host:**
 3. Through the binding alone, driven from a test: the same text and widths as `watch` at the same sequence; a submission and its receipt; a result from a superseded attachment ignored.
 4. The native app, in a self-test mode like Kajo's `--*-probe` runs (no person needed): observe, take control, submit, see the receipt, release. Locally, then over SSH to the Linux VM.
-5. Cut the SSH connection after the submission is sent but before its receipt: the app shows "may have been sent"; after reconnecting it observes, and the host's `submitted=` count shows one copy.
+5. Cut the SSH connection at two points the test controls: before the host takes the submission, and after the host has written it but before the receipt reaches the app. Both times the app shows "may have been sent", reconnects observing and sends nothing again; the host's `submitted=` count grew by 0 and by *n* respectively.
 6. The app's binary imports no process-starting functions (`posix_spawn`, `fork`, `exec*`), checked with `nm`.
 
 ## Out of scope for step 3
