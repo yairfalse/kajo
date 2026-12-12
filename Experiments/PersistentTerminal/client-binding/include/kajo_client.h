@@ -27,8 +27,10 @@ char *kajo_client_open(const char *request);
 
 // {"act": "control"} | {"act": "release"} | {"act": "submit", "id": N, "text": "..."}.
 // Answers {"ok": true} or {"error": "..."}; the outcome arrives later as an event.
-// Give each new submission a fresh random id. The same id again writes nothing and
-// returns the earlier outcome with "repeat": true.
+// Give each new submission a fresh random id. The same id again writes nothing: it
+// returns the earlier outcome with "repeat": true while the host still keeps it (its
+// last 64 receipts), and "duplicate" after that.
+// A new submission is refused until the previous one's receipt has been read.
 // A submission answered with an error was not sent. Once answered ok, its receipt event
 // is its only outcome, "may-have-been-sent" included: never resend it on your own.
 // A request the connection cannot take ends the session (disconnected).

@@ -169,6 +169,11 @@ impl Session {
             if let Some(why) = &st.gone {
                 return Err(why.clone());
             }
+            // Receipts are never dropped, so they are bounded here instead: one unread
+            // at most. The app sees each outcome before it sends again.
+            if st.pending.iter().any(|e| e["event"] == "receipt") {
+                return Err("read the earlier submission's receipt first".into());
+            }
             if st.features || Instant::now() >= deadline {
                 return st.composer.submit(id, text).map_err(String::from);
             }
@@ -328,7 +333,8 @@ impl State {
 
     fn push(&mut self, e: Value) {
         // A receipt is the only outcome of an accepted submission, so it is never
-        // dropped; there is at most one per submission, so receipts cannot flood.
+        // dropped; a new submission waits until it is read (`compose`), so at most one
+        // is ever unread.
         if e["event"] != "receipt" && self.pending.len() >= PENDING_MAX {
             self.broken("the app fell behind; events went unread");
             return;

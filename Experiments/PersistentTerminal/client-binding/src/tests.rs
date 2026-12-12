@@ -552,3 +552,23 @@ fn a_renewal_that_cannot_be_sent_ends_the_session() {
     );
     s.close();
 }
+
+#[test]
+fn a_new_submission_waits_until_the_last_receipt_is_read() {
+    let (s, mut relay) = session();
+    attached(s, &mut relay, b"controller", Some(b"receipt-v1"));
+    act(s, json!({"act": "submit", "id": 1, "text": "ls\n"}));
+    expect(&mut relay, SUBMIT);
+    say(&mut relay, RECEIPT, 9, &written(1, 3, false));
+    std::thread::sleep(Duration::from_millis(300));
+    // Its receipt is unread: nothing more is sent, so unread receipts never pile up.
+    let r = act(s, json!({"act": "submit", "id": 2, "text": "pwd\n"}));
+    assert_eq!(r["error"], "read the earlier submission's receipt first");
+    assert_eq!(next(s)["state"], "written");
+    assert_eq!(
+        act(s, json!({"act": "submit", "id": 2, "text": "pwd\n"})),
+        json!({"ok": true})
+    );
+    assert_eq!(&expect(&mut relay, SUBMIT)[8..], b"pwd\n");
+    kajo_client_close(s);
+}
