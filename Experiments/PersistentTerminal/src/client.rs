@@ -1200,9 +1200,7 @@ fn draft_line(draft: &[u8], live: bool, note: Option<&str>, cols: u16) -> String
     let tail = format!("_  ({})", note.unwrap_or("Enter sends, Esc cancels"));
     // The note must show whole: the draft gives way, keeping its end.
     let width = |s: &str| s.chars().map(columns).sum::<usize>();
-    let room = usize::from(cols)
-        .saturating_sub(1 + width(head) + width(&tail))
-        .max(1);
+    let room = usize::from(cols).saturating_sub(1 + width(head) + width(&tail));
     let mut shown = Vec::new();
     let mut used = 0;
     for &c in text.iter().rev() {
@@ -1220,8 +1218,13 @@ fn draft_line(draft: &[u8], live: bool, note: Option<&str>, cols: u16) -> String
 /// enough for a status line; the screen itself takes widths from the host.
 fn columns(c: char) -> usize {
     match c as u32 {
-        0x0300..=0x036f | 0x1ab0..=0x1aff | 0x1dc0..=0x1dff | 0x200b..=0x200f
-        | 0x20d0..=0x20ff | 0xfe00..=0xfe0f | 0xfe20..=0xfe2f => 0,
+        0x0300..=0x036f
+        | 0x1ab0..=0x1aff
+        | 0x1dc0..=0x1dff
+        | 0x200b..=0x200f
+        | 0x20d0..=0x20ff
+        | 0xfe00..=0xfe0f
+        | 0xfe20..=0xfe2f => 0,
         0x1100..=0x115f
         | 0x2e80..=0x303e
         | 0x3041..=0x33ff
@@ -1759,7 +1762,9 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
                 out.flush()?
             } else {
                 let status = match &draft {
-                    Some(d) => draft_line(d, matches!(phase, Phase::Live) && !ended, draft_note, geo.0),
+                    Some(d) => {
+                        draft_line(d, matches!(phase, Phase::Live) && !ended, draft_note, geo.0)
+                    }
                     None => notice.clone(),
                 };
                 paint(
@@ -1818,9 +1823,12 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
                     b'q' | 27 => {
                         page = None;
                         let status = match &draft {
-                            Some(d) => {
-                                draft_line(d, matches!(phase, Phase::Live) && !ended, draft_note, geo.0)
-                            }
+                            Some(d) => draft_line(
+                                d,
+                                matches!(phase, Phase::Live) && !ended,
+                                draft_note,
+                                geo.0,
+                            ),
                             None => notice.clone(),
                         };
                         paint(&Default::default(), replica.grid(), &status, geo, true)?;
@@ -2430,7 +2438,10 @@ mod drafts {
         // Other control characters do nothing; an escape sequence typed as part of a
         // line (Delete, Alt with a key) is skipped, with what came before it kept.
         assert_eq!(edit_draft(&mut d, b"a\x01\x07", false), Edit::Keep);
-        assert_eq!(edit_draft(&mut d, b"b\x1b[3~c\x1bOPd\x1bxe", false), Edit::Keep);
+        assert_eq!(
+            edit_draft(&mut d, b"b\x1b[3~c\x1bOPd\x1bxe", false),
+            Edit::Keep
+        );
         assert_eq!(d, b"echo abcde");
         // Inside a paste: a line break stays (a CR LF is one), and Esc, Ctrl-C and Enter
         // neither cancel nor send.
@@ -2454,10 +2465,13 @@ mod drafts {
         // A long draft gives way to the note; both fit the status line, at 50 columns.
         let long = format!("{}END", "x".repeat(100));
         let note = "take control first: Ctrl-] a";
-        let line = draft_line(long.as_bytes(), false, Some(note), 50);
+        let line = draft_line(long.as_bytes(), true, Some(note), 50);
+        assert!(line.ends_with(&format!("END_  ({note})")), "{line:?}");
+        assert_eq!(width(&line), 49, "{line:?}");
+        let line = draft_line(long.as_bytes(), false, Some(note), 80);
         assert!(line.starts_with("Send (offline): "), "{line:?}");
         assert!(line.ends_with(&format!("END_  ({note})")), "{line:?}");
-        assert!(width(&line) <= 49, "{line:?}");
+        assert_eq!(width(&line), 79, "{line:?}");
         // Wide text counts two columns a character.
         let wide = "界".repeat(40);
         let line = draft_line(wide.as_bytes(), true, None, 50);

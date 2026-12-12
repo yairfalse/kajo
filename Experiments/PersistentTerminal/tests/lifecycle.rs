@@ -1716,7 +1716,9 @@ fn in_the_view_a_line_is_sent_once_with_its_receipt_and_only_with_control() -> R
     thread::sleep(Duration::from_millis(500));
     let text = host_text(&l, &watched)?;
     assert!(
-        !text.iter().any(|r| r.contains("pasted") || r.contains("second")),
+        !text
+            .iter()
+            .any(|r| r.contains("pasted") || r.contains("second")),
         "{text:#?}"
     );
     assert_eq!(submitted(&l, &watched)?, line.len() as u64);
