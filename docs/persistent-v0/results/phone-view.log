@@ -1,5 +1,5 @@
 # Painting the screen: the live paint test, five runs in a row, one test at a time
-# (its summary line only; build lines left out). Tree: feat/phone-terminal-view at 125b495.
+# (its summary line only; build lines left out). Tree: feat/phone-terminal-view at 7bb7b05, with the host on Kajo Ink's palette (#74).
 # macOS 27.2.1 arm64, Apple M4 Pro, 2026-12-12; the app's painter at 2x, SF Mono 13 pt,
 # an 80 x 24 screen; the relay on the same Mac. Times in milliseconds, p50 and p99:
 # - this screen: the test's own screen (five rows of content), painted from
@@ -8,14 +8,15 @@
 #   painted from nothing, 50 times;
 # - one changed row: a letter added in process to the last screen's first row, then
 #   taken away, 200 repaints;
-# - screens as they came from the host, read and painted; the warm-up before connecting;
+# - screens as they came from the host, from their JSON (decoded, read, painted); the
+#   warm-up before connecting;
 #   and the time from the submission to the first newer screen, painted.
 
-painted in Kajo Ink: this screen p50 0.761 ms (p99 1.436), a dense screen p50 1.697 ms (p99 3.775), one changed row p50 0.166 ms (p99 0.573), screens as they came p50 1.301 ms (max 1.505, 3 screens), warm-up 3.706 ms, submission to screen 3.8 ms
-painted in Kajo Ink: this screen p50 0.746 ms (p99 1.123), a dense screen p50 1.537 ms (p99 2.917), one changed row p50 0.167 ms (p99 0.224), screens as they came p50 1.584 ms (max 2.626, 4 screens), warm-up 8.827 ms, submission to screen 4.598 ms
-painted in Kajo Ink: this screen p50 0.742 ms (p99 1.102), a dense screen p50 1.555 ms (p99 2.955), one changed row p50 0.167 ms (p99 0.274), screens as they came p50 1.179 ms (max 1.404, 3 screens), warm-up 3.614 ms, submission to screen 3.512 ms
-painted in Kajo Ink: this screen p50 0.728 ms (p99 1.057), a dense screen p50 1.549 ms (p99 2.699), one changed row p50 0.165 ms (p99 0.273), screens as they came p50 0.728 ms (max 1.335, 4 screens), warm-up 3.791 ms, submission to screen 3.057 ms
-painted in Kajo Ink: this screen p50 0.779 ms (p99 4.662), a dense screen p50 1.675 ms (p99 7.163), one changed row p50 0.172 ms (p99 0.522), screens as they came p50 0.713 ms (max 1.364, 3 screens), warm-up 4.083 ms, submission to screen 3.405 ms
+painted in Kajo Ink: this screen p50 0.779 ms (p99 1.145), a dense screen p50 1.576 ms (p99 3.013), one changed row p50 0.167 ms (p99 0.234), screens as they came p50 0.764 ms (max 1.268, 3 screens), warm-up 3.61 ms, submission to screen 3.264 ms
+painted in Kajo Ink: this screen p50 0.759 ms (p99 1.684), a dense screen p50 1.554 ms (p99 2.955), one changed row p50 0.164 ms (p99 0.225), screens as they came p50 0.732 ms (max 1.494, 4 screens), warm-up 3.361 ms, submission to screen 2.751 ms
+painted in Kajo Ink: this screen p50 0.754 ms (p99 1.126), a dense screen p50 1.555 ms (p99 2.9), one changed row p50 0.165 ms (p99 0.283), screens as they came p50 0.789 ms (max 1.361, 3 screens), warm-up 3.348 ms, submission to screen 3.253 ms
+painted in Kajo Ink: this screen p50 0.754 ms (p99 1.135), a dense screen p50 1.551 ms (p99 2.768), one changed row p50 0.165 ms (p99 0.299), screens as they came p50 0.738 ms (max 1.263, 3 screens), warm-up 4.024 ms, submission to screen 3.136 ms
+painted in Kajo Ink: this screen p50 0.781 ms (p99 1.331), a dense screen p50 1.551 ms (p99 2.755), one changed row p50 0.168 ms (p99 0.237), screens as they came p50 0.708 ms (max 1.243, 3 screens), warm-up 3.388 ms, submission to screen 3.081 ms
 
 # By hand, before and after the warm-up (one run each, demo screens of box lines,
 # blocks, bold, italic and wide characters, a fresh app process):
