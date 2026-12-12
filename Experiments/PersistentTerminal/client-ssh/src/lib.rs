@@ -157,8 +157,10 @@ pub struct Connection {
     pub hang_up: HangUp,
 }
 
-/// Closing the input, or this, gives the command `CLOSE_GRACE` to end; then the
-/// connection is given up, whatever input is still waiting to be sent.
+/// Gives the command `CLOSE_GRACE` to end; then the connection is given up, whatever
+/// input is still waiting to be sent. Closing the input does the same once the input
+/// queued before it has been taken, which a host that stops reading can prevent: to be
+/// sure, hang up (the binding always does when a session closes).
 #[derive(Clone)]
 pub struct HangUp(Arc<tokio::sync::Notify>);
 impl HangUp {
