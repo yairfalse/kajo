@@ -427,7 +427,7 @@ func runSelfTest(
     _ arguments: [String], name: String, font: CTFont, display: () -> TerminalDisplay
 ) -> Int32 {
     let usage =
-        "usage: \(name) --self-test HANDLE TEXT [--ssh ADDRESS USER KEY_FILE HOST_KEY_FILE COMMAND] [--wait-before-submit MS] [--images DIR]"
+        "usage: \(name) --self-test HANDLE TEXT [--ssh ADDRESS USER KEY_FILE HOST_KEY_FILE COMMAND] [--wait-before-submit MS] [--images DIR] [--hold MS]"
     guard arguments.count >= 4, arguments[1] == "--self-test" else {
         report(["error": usage])
         return 2
@@ -435,6 +435,7 @@ func runSelfTest(
     var route: [String: Any] = ["read_fd": 0, "write_fd": 1]
     var waitBeforeSubmit: UInt32 = 0
     var images: String?
+    var hold: UInt32 = 0
     var rest = Array(arguments.dropFirst(4))
     var seen: Set<String> = []
     /// A test's window, at most a minute, in plain digits.
@@ -468,6 +469,11 @@ func runSelfTest(
         } else if option == "--images", rest.count >= 2, !rest[1].hasPrefix("--") {
             images = rest[1]
             rest.removeFirst(2)
+        } else if option == "--hold", rest.count >= 2, let ms = milliseconds(rest[1]) {
+            // How long to stay after the report, so a person or a screenshot can see the
+            // view; the report is already written.
+            hold = ms
+            rest.removeFirst(2)
         } else {
             report(["error": usage])
             return 2
@@ -477,6 +483,7 @@ func runSelfTest(
         handle: arguments[2], text: arguments[3], route: route, waitBeforeSubmit: waitBeforeSubmit,
         images: images, font: font, display: display)
     report(result)
+    Thread.sleep(forTimeInterval: Double(hold) / 1000)
     let state = (result["receipt"] as? [String: Any])?["state"] as? String
     return result["error"] == nil && state == "written" ? 0 : 1
 }

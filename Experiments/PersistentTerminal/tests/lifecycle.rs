@@ -3708,6 +3708,41 @@ mod ssh_route {
         Ok(())
     }
 
+    /// Width, height and RGB pixels (top row first) of an uncompressed 24- or 32-bit BMP,
+    /// as `simctl io screenshot --type=bmp` writes.
+    #[cfg(target_os = "macos")]
+    fn bmp(b: &[u8]) -> R<(usize, usize, Vec<[u8; 3]>)> {
+        let u32_at = |i: usize| -> R<u32> {
+            Ok(u32::from_le_bytes(
+                b.get(i..i + 4).ok_or("short BMP")?.try_into()?,
+            ))
+        };
+        if b.get(..2) != Some(b"BM".as_slice()) {
+            return Err("not a BMP".into());
+        }
+        let offset = u32_at(10)? as usize;
+        let w = u32_at(18)? as i32;
+        let h = u32_at(22)? as i32;
+        let bpp = u16::from_le_bytes(b.get(28..30).ok_or("short BMP")?.try_into()?) as usize;
+        let compression = u32_at(30)?;
+        if !(bpp == 24 || bpp == 32) || !(compression == 0 || compression == 3) || w <= 0 {
+            return Err(format!("unexpected BMP: {bpp} bits, compression {compression}").into());
+        }
+        let (w, rows) = (w as usize, h.unsigned_abs() as usize);
+        let stride = (w * bpp / 8).div_ceil(4) * 4;
+        let mut pixels = Vec::with_capacity(w * rows);
+        for r in 0..rows {
+            // Positive height: bottom row first.
+            let row = if h > 0 { rows - 1 - r } else { r };
+            for x in 0..w {
+                let i = offset + row * stride + x * bpp / 8;
+                let p = b.get(i..i + 3).ok_or("short BMP")?;
+                pixels.push([p[2], p[1], p[0]]);
+            }
+        }
+        Ok((w, rows, pixels))
+    }
+
     /// A booted iPhone simulator's id: `KAJO_SIMULATOR` if set, else a booted iPhone on the
     /// newest iOS runtime, else the newest runtime's first iPhone; booted here if need be
     /// (and left running). Runtimes before iOS 17, the app's minimum, are not used.
@@ -3796,7 +3831,15 @@ mod ssh_route {
                 "--terminate-running-process",
                 &phone,
             ])
-            .args(["app.kajo.phone", "--self-test", &id, text, "--ssh"])
+            .args([
+                "app.kajo.phone",
+                "--self-test",
+                &id,
+                text,
+                "--hold",
+                "4000",
+                "--ssh",
+            ])
             .arg(format!("127.0.0.1:{}", s.port))
             .args([&s.user, &s.key_file])
             .arg(&host_key_file)
@@ -3805,7 +3848,34 @@ mod ssh_route {
             .stdout(fs::File::create(&said_out)?)
             .stderr(fs::File::create(&said_err)?)
             .spawn()?;
+        // Once the report is out the app holds its window for 4 s: a screenshot of the
+        // simulator's screen then shows what the app put there.
+        let shot = l.d.join("phone.bmp");
+        let reported = || {
+            fs::read_to_string(&said_err)
+                .unwrap_or_default()
+                .lines()
+                .chain(fs::read_to_string(&said_out).unwrap_or_default().lines())
+                .any(|line| line.contains("\"receipt\""))
+        };
+        let mut took = false;
         let finished = wait_up_to("the phone app", Duration::from_secs(60), || {
+            if !took && reported() {
+                took = true;
+                let _ = Command::new("xcrun")
+                    .args(["simctl", "io", &phone, "screenshot", "--type=bmp"])
+                    .arg(&shot)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+                if let Ok(path) = std::env::var("KAJO_PHONE_SCREENSHOT") {
+                    let _ = Command::new("xcrun")
+                        .args(["simctl", "io", &phone, "screenshot", &path])
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                }
+            }
             matches!(launch.try_wait(), Ok(Some(_)))
         });
         if finished.is_err() {
@@ -3862,6 +3932,28 @@ mod ssh_route {
                 .iter()
                 .any(|r| r.as_str().unwrap().contains("printf phone > over-phone")),
             "{watched}"
+        );
+        // The iPhone's screen showed the app's view: mostly Kajo Ink, and below the header
+        // line Paper text and Signal (the observer's cursor outline). Screenshots may be
+        // colour-managed, so colours are matched within a margin.
+        let (sw, sh, pixels) = bmp(&fs::read(&shot)?)?;
+        let near = |p: [u8; 3], q: [u8; 3]| p.iter().zip(q).all(|(&a, b)| a.abs_diff(b) <= 12);
+        // The header line ends about a tenth of the way down; the terminal starts below.
+        let below = &pixels[sw * (sh * 12 / 100)..];
+        let count = |c: [u8; 3]| below.iter().filter(|&&p| near(p, c)).count();
+        let (ink, paper, signal) = (
+            count([0x19, 0x18, 0x16]),
+            count([0xF2, 0xE8, 0xD5]),
+            count([0xE8, 0x3B, 0x18]),
+        );
+        assert!(
+            ink * 2 > below.len(),
+            "the screen is not mostly Kajo Ink: {ink} of {}",
+            below.len()
+        );
+        assert!(
+            paper > 100 && signal > 10,
+            "no text or cursor on screen: {paper} Paper, {signal} Signal"
         );
         println!(
             "the phone app in the simulator: whole screen p50 {} ms, dense p50 {} ms, one row p50 {} ms, \

@@ -49,6 +49,60 @@ final class TerminalView: UIView, TerminalDisplay {
     }
 }
 
+/// The window's root: a header line, and under it the screen the self-test paints, in a
+/// scroll view, since a host's 80 columns are wider than a phone: unchanged host columns,
+/// panned, not resized (docs/mobile-companion.md).
+@MainActor
+final class Root: UIViewController {
+    static var shared: Root?
+    /// A view the self-test made before the window was ready; shown when it is.
+    static var waiting: TerminalView?
+    let scroll = UIScrollView()
+
+    /// Shows `terminal` now, or as soon as the window has loaded.
+    static func present(_ terminal: TerminalView) {
+        if let root = shared {
+            root.show(terminal)
+        } else {
+            waiting = terminal
+        }
+    }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        Root.shared = self
+        view.backgroundColor = UIColor(cgColor: Theme().ground.cg)
+        let label = UILabel()
+        label.text = "Kajo · phone view · self-test"
+        label.font = UIFont.monospacedSystemFont(ofSize: 13, weight: .regular)
+        label.textColor = UIColor(cgColor: Theme().text.cg)
+        label.translatesAutoresizingMaskIntoConstraints = false
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        scroll.indicatorStyle = .white
+        view.addSubview(label)
+        view.addSubview(scroll)
+        NSLayoutConstraint.activate([
+            label.leadingAnchor.constraint(equalTo: view.layoutMarginsGuide.leadingAnchor),
+            label.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 12),
+            scroll.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            scroll.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            scroll.topAnchor.constraint(equalTo: label.bottomAnchor, constant: 12),
+            scroll.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor),
+        ])
+        if let terminal = Root.waiting {
+            Root.waiting = nil
+            show(terminal)
+        }
+    }
+
+    /// Shows a view of the self-test in the scroll view.
+    func show(_ terminal: TerminalView) {
+        scroll.subviews.forEach { $0.removeFromSuperview() }
+        scroll.addSubview(terminal)
+        scroll.contentSize = terminal.frame.size
+    }
+}
+
 @objc(KajoSceneDelegate)
 final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     var window: UIWindow?
@@ -57,22 +111,8 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         _ scene: UIScene, willConnectTo session: UISceneSession, options: UIScene.ConnectionOptions
     ) {
         guard let scene = scene as? UIWindowScene else { return }
-        let ground = Theme().ground
-        let root = UIViewController()
-        root.view.backgroundColor = UIColor(cgColor: ground.cg)
-        let label = UILabel()
-        label.text = "Kajo · phone view\nself-test only: launch with --self-test"
-        label.numberOfLines = 0
-        label.font = UIFont.monospacedSystemFont(ofSize: 13, weight: .regular)
-        label.textColor = UIColor(cgColor: Theme().text.cg)
-        label.translatesAutoresizingMaskIntoConstraints = false
-        root.view.addSubview(label)
-        NSLayoutConstraint.activate([
-            label.leadingAnchor.constraint(equalTo: root.view.layoutMarginsGuide.leadingAnchor),
-            label.topAnchor.constraint(equalTo: root.view.safeAreaLayoutGuide.topAnchor, constant: 12),
-        ])
         let window = UIWindow(windowScene: scene)
-        window.rootViewController = root
+        window.rootViewController = Root()
         window.makeKeyAndVisible()
         self.window = window
     }
@@ -97,6 +137,7 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
                             let view = TerminalView(
                                 frame: CGRect(x: 0, y: 0, width: 800, height: 420), font: font, scale: 2)
                             self.views.append(view)
+                            Root.present(view)
                             return view
                         }
                     }
