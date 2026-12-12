@@ -1,4 +1,4 @@
-![Kajo — an open terminal workbench. The Speaking Machine above a red cursor block. Computing as a craft.](assets/branding/github/readme-header.svg)
+![Kajo by False Systems. Your shell. Your instruments. A native terminal for macOS and Linux.](assets/branding/github/social-preview.png)
 
 # Kajo
 
