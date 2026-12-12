@@ -148,9 +148,13 @@ func selfTest(handle: String, text: String) -> [String: Any] {
         try until("the receipt") { _ in receipt != nil }
         // Quiet for 1.5 s, as `kajo terminal watch --quiet 1500` waits.
         try until("a quiet screen", wait: 1500) { event in event["event"] as? String == "none" }
+        let ink = view.render()
         result["drawn"] = [
-            "sequence": view.sequence, "rows": view.rows, "ink": view.render(), "blank_ink": blank,
+            "sequence": view.sequence, "rows": view.rows, "ink": ink, "blank_ink": blank,
         ]
+        if ink < 0 || blank < 0 {
+            throw Failure(why: "the view could not draw")
+        }
         try session.act(["act": "release"])
         try until("release") { _ in roles.last == "observer" }
     } catch let failure as Failure {
