@@ -374,7 +374,7 @@ fn start(alias: Option<&str>) -> Result<Child> {
         .stdout(Stdio::piped())
         .spawn()
 }
-const HELP: &str = "kajo terminal [--ssh ALIAS] new NAME [HOST_DIRECTORY [PROJECT]] | create NAME [HOST_DIRECTORY [PROJECT]] | list | inspect HANDLE | attach HANDLE [--control|--observe] | watch HANDLE [--until SEQUENCE | --quiet MS] [--timeout MS] | send HANDLE TEXT [--timeout MS] | history HANDLE [START [LIMIT [SEQUENCE]]] | search HANDLE TEXT | result HANDLE FILE:LINE MESSAGE | stop HANDLE | remove HANDLE [--lost]\nAttached view: Ctrl-] d detach, Ctrl-] a take control, Ctrl-] r release, Ctrl-] h history. An observer never changes the PTY.";
+const HELP: &str = "kajo terminal [--ssh ALIAS] new NAME [HOST_DIRECTORY [PROJECT]] | create NAME [HOST_DIRECTORY [PROJECT]] | list | inspect HANDLE | attach HANDLE [--control|--observe] | watch HANDLE [--until SEQUENCE | --quiet MS] [--timeout MS] | send HANDLE TEXT [--timeout MS] | history HANDLE [START [LIMIT [SEQUENCE]]] | search HANDLE TEXT | result HANDLE FILE:LINE MESSAGE | stop HANDLE | remove HANDLE [--lost]\nAttached view: Ctrl-] d detach, Ctrl-] a take control, Ctrl-] r release, Ctrl-] h history, Ctrl-] s send a line with a receipt (Enter sends it once, Esc cancels; needs control). An observer never changes the PTY.";
 pub(super) fn front(mut a: Vec<String>) -> Result<()> {
     if a.is_empty() || a == ["--help"] {
         println!("{HELP}");
@@ -947,10 +947,7 @@ fn paint(
         out,
         "\x1b[{};1H\x1b[0m\x1b[2K{}",
         rows,
-        notice
-            .chars()
-            .take(cols.saturating_sub(1) as usize)
-            .collect::<String>()
+        fit(notice, usize::from(cols.saturating_sub(1)))
     )?;
     if v.meta[5] == 1 && v.meta[2] < cols && v.meta[3] < rows - 1 {
         write!(out, "\x1b[{};{}H\x1b[?25h", v.meta[3] + 1, v.meta[2] + 1)?
@@ -987,6 +984,8 @@ impl Keys {
                     b'a' => op(ACQUIRE, &[])?,
                     b'r' => op(RELEASE, &[])?,
                     b'h' => op(PAGE, &[])?,
+                    // Opens a draft in the view; never sent as it is.
+                    b's' => op(SUBMIT, &[])?,
                     29 => raw.push(29),
                     _ => {}
                 }
@@ -1173,6 +1172,8 @@ enum Phase {
     },
 }
 const FIRST_RETRY: Duration = Duration::from_secs(1);
+/// A host that has not said within this whether it confirms sends is said not to have.
+const FEATURES_LIMIT: Duration = Duration::from_secs(5);
 const LAST_RETRY: Duration = Duration::from_secs(10);
 /// A reattachment that has not shown a screen by then counts as lost.
 const REATTACH_LIMIT: Duration = Duration::from_secs(15);
@@ -1188,12 +1189,167 @@ fn done(link: Option<Link>, phase: Phase) -> Result<Option<Link>> {
         )),
     }
 }
+/// The status line while a draft is open: its end stays visible, control characters
+/// show as `·`, and it says whether Enter can send it now.
+fn draft_line(draft: &[u8], live: bool, note: Option<&str>, cols: u16) -> String {
+    let text: Vec<char> = String::from_utf8_lossy(draft)
+        .chars()
+        .map(|c| if c.is_control() { '·' } else { c })
+        .collect();
+    let head = if live { "Send: " } else { "Send (offline): " };
+    let tail = format!("_  ({})", note.unwrap_or("Enter sends, Esc cancels"));
+    // The note must show whole: the draft gives way, keeping its end.
+    let width = |s: &str| s.chars().map(columns).sum::<usize>();
+    let room = usize::from(cols).saturating_sub(1 + width(head) + width(&tail));
+    let mut shown = Vec::new();
+    let mut used = 0;
+    for &c in text.iter().rev() {
+        used += columns(c);
+        if used > room {
+            break;
+        }
+        shown.push(c);
+    }
+    let shown: String = shown.into_iter().rev().collect();
+    format!("{head}{shown}{tail}")
+}
+/// How many terminal columns a character takes: two for wide East Asian text and
+/// emoji, none for combining marks and zero-width characters, one otherwise. Close
+/// enough for a status line; the screen itself takes widths from the host.
+fn columns(c: char) -> usize {
+    match c as u32 {
+        0x0300..=0x036f
+        | 0x1ab0..=0x1aff
+        | 0x1dc0..=0x1dff
+        | 0x200b..=0x200f
+        | 0x20d0..=0x20ff
+        | 0xfe00..=0xfe0f
+        | 0xfe20..=0xfe2f => 0,
+        0x1100..=0x115f
+        | 0x2e80..=0x303e
+        | 0x3041..=0x33ff
+        | 0x3400..=0x4dbf
+        | 0x4e00..=0x9fff
+        | 0xa000..=0xa4cf
+        | 0xac00..=0xd7a3
+        | 0xf900..=0xfaff
+        | 0xfe30..=0xfe4f
+        | 0xff00..=0xff60
+        | 0xffe0..=0xffe6
+        | 0x1f300..=0x1f64f
+        | 0x1f900..=0x1f9ff
+        | 0x20000..=0x3fffd => 2,
+        _ => 1,
+    }
+}
+/// `s` cut to at most `cols` terminal columns.
+fn fit(s: &str, cols: usize) -> String {
+    let mut used = 0;
+    s.chars()
+        .take_while(|&c| {
+            used += columns(c);
+            used <= cols
+        })
+        .collect()
+}
+/// What the status line says about the last submission, in words that never claim
+/// more than its receipt. The host's reasons arrive without control characters.
+fn send_said(shown: &submit::Shown) -> String {
+    use submit::Shown::*;
+    let why = |w: &str| clean(w.as_bytes());
+    match shown {
+        Draft => "Nothing sent".into(),
+        Sending => "Sending".into(),
+        Written { bytes } => format!("Sent: written, {bytes} bytes"),
+        Partly {
+            written,
+            of,
+            why: w,
+        } => {
+            format!(
+                "Partly written, {written} of {of} bytes; not resent: {}",
+                why(w)
+            )
+        }
+        Refused { why: w } => format!("Not sent, refused: {}", why(w)),
+        Busy { why: w } => format!("Not sent, busy: {}", why(w)),
+        Duplicate { why: w } => format!("Not sent, duplicate: {}", why(w)),
+        MayHaveBeenSent { why: w } => format!("May have been sent; not resent: {}", why(w)),
+    }
+}
+/// The status line outside a draft: the role, then the last send's outcome or the keys.
+fn status_of(role: &str, last_send: Option<&str>) -> String {
+    format!(
+        "{role}  |  {}",
+        last_send.unwrap_or("Ctrl-] d detach, a control, r release, s send, h history")
+    )
+}
+/// One key typed into an open draft: what it does to the draft.
+#[derive(Debug, PartialEq)]
+enum Edit {
+    Keep,
+    Send,
+    Cancel,
+}
+/// Applies typed bytes to a draft. Inside a paste, a line break stays in the draft
+/// (a CR LF is one) and every other control character is dropped: a paste never sends
+/// or cancels. Outside one, Enter sends; Esc alone or Ctrl-C cancels; an escape
+/// sequence typed as part of a line (Delete, a function key, Alt with a key) is
+/// skipped; Backspace removes a character; Ctrl-U clears; other control characters are
+/// ignored.
+fn edit_draft(draft: &mut Vec<u8>, bytes: &[u8], pasting: bool) -> Edit {
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        i += 1;
+        match b {
+            b'\r' if pasting => draft.push(b'\n'),
+            b'\n' if pasting => {
+                if i < 2 || bytes[i - 2] != b'\r' {
+                    draft.push(b'\n')
+                }
+            }
+            b'\t' => draft.push(b),
+            b if pasting && b < 0x20 => {}
+            0x1b => match bytes.get(i) {
+                Some(b'[' | b'O') => {
+                    // Parameters and intermediates, up to and including the final byte.
+                    i += 1;
+                    while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+                Some(_) => i += 1,
+                None => return Edit::Cancel,
+            },
+            0x03 => return Edit::Cancel,
+            b'\r' | b'\n' => return Edit::Send,
+            0x7f | 0x08 => {
+                // Remove one character: its continuation bytes, then its first byte.
+                while draft.last().is_some_and(|c| c & 0xc0 == 0x80) {
+                    draft.pop();
+                }
+                draft.pop();
+            }
+            0x15 => draft.clear(),
+            b if b < 0x20 => {}
+            b => draft.push(b),
+        }
+    }
+    Edit::Keep
+}
 /// The attached view. After a lost connection it reattaches on its own, always as an
 /// observer, keeping the last screen until a whole new one arrives; what was typed
 /// meanwhile is dropped, never sent later. A refusal is shown and retried, since a
 /// busy owner refuses for a moment; the fenced handle never reaches another terminal.
 /// An end from the host or a detach stops it. Returns the live relay, if any, for the
 /// caller to finish.
+///
+/// Ctrl-] s opens a draft on the status line, edited here and never sent as typed.
+/// Enter submits it once with a receipt, if this view holds control; the receipt, or
+/// "may have been sent" when the connection goes first, is what the view then says.
+/// Nothing is resent, after a reconnect either.
 fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option<Link>> {
     let again = if policy == "observe" {
         "observe"
@@ -1248,13 +1404,27 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
     let mut ended = false;
     let mut write_failed = false;
     let mut mouse_mode = 0u16;
+    // Sending from the view: the open draft, whether a paste is arriving, what this
+    // attachment's host says about receipts, and the last send's outcome in words.
+    let mut draft: Option<Vec<u8>> = None;
+    let mut pasting = false;
+    let mut composer = submit::Composer::default();
+    // When this connection was asked about receipts, and whether it has answered.
+    let mut features_asked: Option<Instant> = None;
+    let mut features_known = false;
+    let mut last_send: Option<String> = None;
+    let mut role = String::new();
+    // Why Enter did not send the open draft, shown in place of its key hints.
+    let mut draft_note: Option<&str> = None;
+    let mut status_changed = false;
     paint(&Default::default(), replica.grid(), &notice, geo, true)?;
     loop {
         if signals::STOP.load(std::sync::atomic::Ordering::Relaxed) {
             return done(link, phase);
         }
         let mut old = None;
-        let mut redraw = false;
+        // A draft or a send's outcome changed with the last keys: draw the status line.
+        let mut redraw = std::mem::take(&mut status_changed);
         if let Phase::Waiting { at, delay } = phase
             && Instant::now() >= at
         {
@@ -1315,6 +1485,10 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
                         .map_err(|e| refused(&e))?;
                     phase = Phase::Live;
                     reconnected = true;
+                    // A new connection: ask its host about receipts again before a send.
+                    composer = submit::Composer::default();
+                    features_asked = None;
+                    features_known = false;
                     // Nothing typed while cut off carries over: not a half-typed escape
                     // sequence, not a Ctrl-] waiting for its command key.
                     keys = Keys::default();
@@ -1349,8 +1523,8 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
                     if ctl {
                         keys_unconfirmed = false;
                     }
-                    notice = format!(
-                        "{}{}  |  Ctrl-] d detach, a control, r release, h history",
+                    role = format!(
+                        "{}{}",
                         clean(&p),
                         match (std::mem::take(&mut reconnected), keys_unconfirmed) {
                             (true, true) => " (reconnected, last keys unconfirmed)",
@@ -1359,6 +1533,7 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
                             (false, false) => "",
                         }
                     );
+                    notice = status_of(&role, last_send.as_deref());
                     if ctl
                         && !write_failed
                         && let Some(l) = link.as_mut()
@@ -1380,6 +1555,16 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
                     ));
                     redraw = true;
                 }
+                // A relay older than receipts refuses the question about them as an
+                // unknown operation: Send stays off, and that is no news to show.
+                ERR if n == 0
+                    && features_asked.is_some()
+                    && !features_known
+                    && p == b"operation denied for attachment" =>
+                {
+                    composer.legacy();
+                    features_known = true;
+                }
                 ERR => {
                     // The core decides: an error from the relay (sequence 0) is a
                     // notice; one from the owner ends this view with its reason.
@@ -1399,7 +1584,14 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
                     page = None;
                     old = Some(Default::default());
                     ctl = false;
-                    notice = if write_failed {
+                    let sending = composer.shown() == &submit::Shown::Sending;
+                    composer.lost("the terminal ended before its receipt");
+                    if sending {
+                        last_send = Some(send_said(composer.shown()));
+                    }
+                    notice = if sending {
+                        "Terminal stream ended; your send may have been sent | Ctrl-] d detach"
+                    } else if write_failed {
                         "Terminal stream ended; last delivery unconfirmed | Ctrl-] d detach"
                     } else {
                         "Terminal stream ended | Ctrl-] d detach"
@@ -1408,8 +1600,18 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
                     redraw = true;
                     break;
                 }
-                // Not the view: replies to requests this presenter does not make.
-                FEATURES | RECEIPT => {}
+                FEATURES => {
+                    composer.features(&p);
+                    features_known = true;
+                }
+                // Only a receipt for the outstanding submission counts.
+                RECEIPT => {
+                    if composer.receipt(&p) {
+                        last_send = Some(send_said(composer.shown()));
+                        notice = status_of(&role, last_send.as_deref());
+                        redraw = true;
+                    }
+                }
                 _ => return Err(bad("invalid update")),
             }
         }
@@ -1422,6 +1624,17 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
             write_failed = send(l.writer(), RENEW, 0, &[]).is_err();
             heartbeat = Instant::now();
         }
+        // Each connection, once live: learn whether its host confirms sends, so Enter in a
+        // draft can send at once.
+        if features_asked.is_none()
+            && !ended
+            && !write_failed
+            && matches!(phase, Phase::Live)
+            && let Some(l) = link.as_mut()
+        {
+            features_asked = Some(Instant::now());
+            write_failed = send(l.writer(), FEATURES, 0, &[]).is_err();
+        }
         if write_failed && !ended && !lost {
             // The relay's read half can close before its last rows reach our reader:
             // apply what it already sent, and end only on an actual host END.
@@ -1430,8 +1643,18 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
                 ctl = false;
                 page = None;
                 old = Some(Default::default());
-                notice =
-                    "Terminal stream ended; last delivery unconfirmed | Ctrl-] d detach".into();
+                // A receipt read while draining is not applied: the send stays unknown.
+                let sending = composer.shown() == &submit::Shown::Sending;
+                composer.lost("the terminal ended before its receipt");
+                if sending {
+                    last_send = Some(send_said(composer.shown()));
+                }
+                notice = if sending {
+                    "Terminal stream ended; your send may have been sent | Ctrl-] d detach"
+                } else {
+                    "Terminal stream ended; last delivery unconfirmed | Ctrl-] d detach"
+                }
+                .into();
                 redraw = true;
             } else {
                 lost = true;
@@ -1441,6 +1664,12 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
             // Never resend: keys typed while in control may or may not have arrived. The
             // warning outlives failed attempts, until this view holds control again.
             keys_unconfirmed |= ctl || write_failed;
+            // A submission without its receipt may have been sent: say so, never resend.
+            let sending = composer.shown() == &submit::Shown::Sending;
+            composer.lost("the connection was lost before its receipt");
+            if sending {
+                last_send = Some(send_said(composer.shown()));
+            }
             let delay = match phase {
                 Phase::Reattaching { delay, .. } => (delay * 2).min(LAST_RETRY),
                 _ => FIRST_RETRY,
@@ -1463,6 +1692,9 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
                         ""
                     }
                 )
+            } else if sending {
+                "Connection lost, reconnecting; your send may have been sent, not resent | Ctrl-] d detach"
+                    .into()
             } else if keys_unconfirmed {
                 "Connection lost, reconnecting; last keys may not have arrived | Ctrl-] d detach"
                     .into()
@@ -1529,10 +1761,16 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
                 )?;
                 out.flush()?
             } else {
+                let status = match &draft {
+                    Some(d) => {
+                        draft_line(d, matches!(phase, Phase::Live) && !ended, draft_note, geo.0)
+                    }
+                    None => notice.clone(),
+                };
                 paint(
                     old.as_ref().unwrap_or(replica.grid()),
                     replica.grid(),
-                    &notice,
+                    &status,
                     geo,
                     changed,
                 )?;
@@ -1584,7 +1822,16 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
                 let (s, t) = match bytes[0] {
                     b'q' | 27 => {
                         page = None;
-                        paint(&Default::default(), replica.grid(), &notice, geo, true)?;
+                        let status = match &draft {
+                            Some(d) => draft_line(
+                                d,
+                                matches!(phase, Phase::Live) && !ended,
+                                draft_note,
+                                geo.0,
+                            ),
+                            None => notice.clone(),
+                        };
+                        paint(&Default::default(), replica.grid(), &status, geo, true)?;
                         continue;
                     }
                     b'[' => (start.saturating_sub(limit as u32), *cut),
@@ -1600,6 +1847,72 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
         }
         let live = matches!(phase, Phase::Live);
         if !keys.next(&bytes[..n], rc == 0, |op, b| {
+            if op == SUBMIT {
+                if draft.is_none() {
+                    draft = Some(Vec::new());
+                    draft_note = None;
+                    // A new draft: the last send's outcome has been seen; the keys
+                    // come back once this one is sent or cancelled.
+                    last_send = None;
+                    notice = status_of(&role, None);
+                    status_changed = true;
+                }
+                return Ok(());
+            }
+            // An open draft takes every key but the Ctrl-] commands; nothing typed into
+            // it reaches the terminal as typed.
+            if let Some(d) = draft.as_mut()
+                && !matches!(op, ACQUIRE | RELEASE | PAGE)
+            {
+                status_changed = true;
+                match (op, b) {
+                    (KEY, b"paste-start") => pasting = true,
+                    (KEY, b"paste-end") => pasting = false,
+                    (INPUT, _) => match edit_draft(d, b, pasting) {
+                        Edit::Keep => draft_note = None,
+                        Edit::Cancel => {
+                            draft = None;
+                            pasting = false;
+                            notice = status_of(&role, last_send.as_deref());
+                        }
+                        Edit::Send => {
+                            let connected = live && !write_failed && !ended;
+                            draft_note = if !connected {
+                                Some("not connected; the draft is kept")
+                            } else if !ctl {
+                                Some("take control first: Ctrl-] a")
+                            } else {
+                                let id = u64::from_le_bytes(io::random::<8>()?);
+                                let text = [d.as_slice(), b"\r"].concat();
+                                match composer.submit(id, &text) {
+                                    Ok(data) => {
+                                        if let Some(l) = link.as_mut() {
+                                            write_failed =
+                                                send(l.writer(), SUBMIT, 0, &data).is_err();
+                                        }
+                                        draft = None;
+                                        last_send = Some(send_said(composer.shown()));
+                                        notice = status_of(&role, last_send.as_deref());
+                                        None
+                                    }
+                                    Err(why) if why.starts_with("not yet known") => {
+                                        if features_asked
+                                            .is_some_and(|t| t.elapsed() > FEATURES_LIMIT)
+                                        {
+                                            Some("the host did not say whether it confirms sends")
+                                        } else {
+                                            Some("asking the host about receipts; Enter again")
+                                        }
+                                    }
+                                    Err(why) => Some(why),
+                                }
+                            };
+                        }
+                    },
+                    _ => {}
+                }
+                return Ok(());
+            }
             // Not connected: dropped here, never kept to send later.
             let Some(l) = link.as_mut().filter(|_| live && !write_failed) else {
                 return Ok(());
@@ -2110,5 +2423,96 @@ mod renewal {
         assert!(!super::lease_is_gone("owner busy; nothing was done; retry"));
         assert!(!super::lease_is_gone("failed to fill whole buffer"));
         assert!(!super::lease_is_gone("Connection refused (os error 61)"));
+    }
+}
+#[cfg(test)]
+mod drafts {
+    use super::*;
+    #[test]
+    fn typing_edits_the_draft_and_enter_sends_it_except_inside_a_paste() {
+        let mut d = Vec::new();
+        assert_eq!(edit_draft(&mut d, "echo é".as_bytes(), false), Edit::Keep);
+        // Backspace removes the whole character, both bytes of it.
+        assert_eq!(edit_draft(&mut d, &[0x7f], false), Edit::Keep);
+        assert_eq!(d, b"echo ");
+        // Other control characters do nothing; an escape sequence typed as part of a
+        // line (Delete, Alt with a key) is skipped, with what came before it kept.
+        assert_eq!(edit_draft(&mut d, b"a\x01\x07", false), Edit::Keep);
+        assert_eq!(
+            edit_draft(&mut d, b"b\x1b[3~c\x1bOPd\x1bxe", false),
+            Edit::Keep
+        );
+        assert_eq!(d, b"echo abcde");
+        // Inside a paste: a line break stays (a CR LF is one), and Esc, Ctrl-C and Enter
+        // neither cancel nor send.
+        assert_eq!(edit_draft(&mut d, b"x\r\ny\x1b\x03\rz", true), Edit::Keep);
+        assert_eq!(d, b"echo abcdex\ny\nz");
+        // Outside one, Enter sends.
+        assert_eq!(edit_draft(&mut d, b"\r", false), Edit::Send);
+        // Ctrl-U clears it; Esc alone or Ctrl-C cancels it.
+        assert_eq!(edit_draft(&mut d, &[0x15], false), Edit::Keep);
+        assert!(d.is_empty());
+        assert_eq!(edit_draft(&mut d, &[0x1b], false), Edit::Cancel);
+        assert_eq!(edit_draft(&mut d, &[0x03], false), Edit::Cancel);
+    }
+    #[test]
+    fn the_draft_line_shows_its_note_whole_keeps_the_end_and_draws_no_control_characters() {
+        let width = |s: &str| s.chars().map(columns).sum::<usize>();
+        let line = draft_line(b"ab\ncd\x1b]0;x\x07", true, None, 50);
+        assert!(!line.chars().any(char::is_control), "{line:?}");
+        assert!(line.starts_with("Send: ab·cd·"), "{line:?}");
+        assert!(line.ends_with("(Enter sends, Esc cancels)"), "{line:?}");
+        // A long draft gives way to the note; both fit the status line, at 50 columns.
+        let long = format!("{}END", "x".repeat(100));
+        let note = "take control first: Ctrl-] a";
+        let line = draft_line(long.as_bytes(), true, Some(note), 50);
+        assert!(line.ends_with(&format!("END_  ({note})")), "{line:?}");
+        assert_eq!(width(&line), 49, "{line:?}");
+        let line = draft_line(long.as_bytes(), false, Some(note), 80);
+        assert!(line.starts_with("Send (offline): "), "{line:?}");
+        assert!(line.ends_with(&format!("END_  ({note})")), "{line:?}");
+        assert_eq!(width(&line), 79, "{line:?}");
+        // Wide text counts two columns a character.
+        let wide = "界".repeat(40);
+        let line = draft_line(wide.as_bytes(), true, None, 50);
+        assert!(width(&line) <= 49, "{} {line:?}", width(&line));
+        assert!(line.contains("界_"), "{line:?}");
+        // The status line itself is cut by columns, not characters.
+        assert_eq!(fit("ab界cd", 3), "ab");
+        assert_eq!(fit("ab界cd", 4), "ab界");
+        assert_eq!(fit("e\u{301}x", 1), "e\u{301}");
+    }
+    #[test]
+    fn a_send_is_described_by_its_receipt_and_never_as_more() {
+        use submit::Shown::*;
+        assert_eq!(send_said(&Written { bytes: 5 }), "Sent: written, 5 bytes");
+        let lost = send_said(&MayHaveBeenSent {
+            why: "the connection was lost before its receipt".into(),
+        });
+        assert!(lost.starts_with("May have been sent; not resent"), "{lost}");
+        let partly = send_said(&Partly {
+            written: 2,
+            of: 5,
+            why: "stopped".into(),
+        });
+        assert!(
+            partly.contains("2 of 5") && partly.contains("not resent"),
+            "{partly}"
+        );
+        for shown in [
+            Refused {
+                why: "x\x1b[2J".into(),
+            },
+            Busy {
+                why: "y\x07".into(),
+            },
+            Duplicate {
+                why: "z\u{9b}".into(),
+            },
+        ] {
+            let said = send_said(&shown);
+            assert!(said.starts_with("Not sent"), "{said}");
+            assert!(!said.chars().any(char::is_control), "{said:?}");
+        }
     }
 }
