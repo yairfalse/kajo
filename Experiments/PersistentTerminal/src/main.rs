@@ -382,6 +382,8 @@ impl Owner {
             answer(Outcome::Refused, 0, "the terminal has ended")
         } else if text.is_empty() {
             answer(Outcome::Refused, 0, "empty submission")
+        } else if let Err(why) = submittable(text) {
+            answer(Outcome::Refused, 0, why)
         } else if peer.is_none() {
             // Its socket could not be kept to ask (out of descriptors): do not write
             // for a caller whose presence cannot be checked.
