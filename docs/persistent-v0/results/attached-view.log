@@ -1,0 +1,37 @@
+# the_attached_view_draws_the_cells_and_cursor_the_host_holds: three runs in a row on each system
+# (test output only; build lines left out). Tree: test/attached-view-draws at 53dfb0c.
+
+## macOS 27.2.1 arm64, 2026-12-12T14:09Z
+### run 1
+running 1 test
+the view drew the host's cells and cursor at all five steps, and detaching handed the terminal back
+test the_attached_view_draws_the_cells_and_cursor_the_host_holds ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 48 filtered out; finished in 0.94s
+### run 2
+running 1 test
+the view drew the host's cells and cursor at all five steps, and detaching handed the terminal back
+test the_attached_view_draws_the_cells_and_cursor_the_host_holds ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 48 filtered out; finished in 0.81s
+### run 3
+running 1 test
+the view drew the host's cells and cursor at all five steps, and detaching handed the terminal back
+test the_attached_view_draws_the_cells_and_cursor_the_host_holds ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 48 filtered out; finished in 0.70s
+
+53dfb0c test(persistent): wait for the status line, retry a busy owner, prove detach shows the cursor
+## Ubuntu 24.04 aarch64, 2026-12-12T14:09Z
+### run 1
+running 1 test
+the view drew the host's cells and cursor at all five steps, and detaching handed the terminal back
+test the_attached_view_draws_the_cells_and_cursor_the_host_holds ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 43 filtered out; finished in 0.17s
+### run 2
+running 1 test
+the view drew the host's cells and cursor at all five steps, and detaching handed the terminal back
+test the_attached_view_draws_the_cells_and_cursor_the_host_holds ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 43 filtered out; finished in 0.27s
+### run 3
+running 1 test
+the view drew the host's cells and cursor at all five steps, and detaching handed the terminal back
+test the_attached_view_draws_the_cells_and_cursor_the_host_holds ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 43 filtered out; finished in 0.22s
