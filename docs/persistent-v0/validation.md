@@ -147,13 +147,13 @@ Limits and what was not run:
 Ctrl-] s opens a draft on the view's status line:
 - **Typing stays in the draft.** Keys edit it in the view and never reach the terminal as typed. Esc alone or Ctrl-C cancels; Ctrl-U clears. An escape sequence typed as part of a line, such as Delete, a function key or Alt with a key, is skipped.
 - **A paste stays in the draft whole.** Its line breaks stay (a CR LF is one, even split across reads), and its other control characters, DEL included, are dropped. Nothing in a paste cancels, deletes or sends.
-- **Enter submits it once** through the receipt-bearing `SUBMIT`, followed by a carriage return. It does so only while the view holds control. Without control, or offline, Enter says why and keeps the draft.
+- **Enter submits it once** through the receipt-bearing `SUBMIT`, followed by a carriage return. An empty draft is nothing to send: before the review it went out as a bare carriage return. It does so only while the view holds control. Without control, or offline, Enter says why and keeps the draft.
 - **The status line says what the receipt says:** written with its byte count, partly written, refused, busy or duplicate.
 - **A new draft shows the last outcome as its note,** and any new outcome (a receipt, a loss, an end) replaces the draft's older note, so no outcome goes unseen. Cancelling a draft brings the key hints back once that outcome is final. The role is drawn again only while live; after a loss or an end, the status line keeps saying so.
 - **An attachment asked for with `--observe` is offered only the keys it can use:** detach and history. Ctrl-] s there opens no draft; it says the view only observes.
 - **"May have been sent; not resent"** when the connection is lost, or the stream ends, before the receipt. That includes a stream that ends after a failed write, where a receipt read while draining is not applied.
 - **Nothing is resent,** after a reconnect either.
-- **The view asks each new connection's host whether it confirms sends.** A relay older than receipts refuses that question as an unknown operation; then Send is off, Enter says so, and the refusal is not shown as news. A host that has not answered within 5 s is said not to have. An Enter pressed before the answer is held and the draft sent once the host says yes. Editing or cancelling the draft, a loss, an end, a refusal, or no answer within 5 s withdraws it, and then nothing is sent.
+- **The view asks each new connection's host whether it confirms sends.** A relay older than receipts refuses that question as an unknown operation; then Send is off, Enter says so, and the refusal is not shown as news. A host that has not answered within 5 s is said not to have. An Enter pressed before the answer is held and the draft sent once the host says yes, within the 5 s. Any key into the draft (a paste marker included), a cancel, a loss, an end, a refusal, or no answer in time withdraws it; then nothing is sent and the note says "not sent; Enter again".
 - **Notes beside a draft are short labels,** such as "last: may have been sent" or "take control first: Ctrl-] a". The status line, outside a draft, gives the outcome in full. A note is cut before the draft gets fewer than 8 columns, so what is typed always shows, keeping its end. The status line is measured in screen columns, wide text counting two.
 
 Three live tests, the view running inside a second terminal, 80 columns wide:
@@ -197,12 +197,13 @@ These were broken on purpose, one at a time, on macOS, and each break failed a t
 - **Notes beside the draft at full length.** The draft had no room.
 - **An `--observe` view opening drafts.**
 - **An `--observe` view's Ctrl-] s drawing the role after the end.**
+- **An empty draft sent as a bare carriage return.** The SSH tests first press Enter on an empty draft to see that the host's receipts answer is in; with the carriage return they never see "nothing to send".
 
 Not checked:
 - **A partly written, busy or duplicate receipt in the view.** Only their wording is unit-tested; the owner's receipts themselves are tested in [Input receipts](#input-receipts).
 - **A host without receipts, or one that never answers.** No live test.
 - **The draft at widths below 50 columns.** The width rule for characters is a short list of ranges, not full Unicode widths.
-- **The held Enter itself.** The answer arrives milliseconds after attaching, so no test forces Enter before it. The new SSH test met that race once in the full Linux suite, before the Enter was held: the view asked for Enter again and sent nothing. The suite then passed twice with the fix.
+- **The held Enter itself, and what withdraws it.** The answer arrives milliseconds after attaching, so no test forces Enter before it; the withdrawal rules rest on the code and its review. The new SSH test met that race once in the full Linux suite, before the Enter was held: the view asked for Enter again and sent nothing. The suite then passed twice with the fix.
 - **Sending while the history pages are open.**
 - **Bytes typed after Enter in the same read.** They are dropped.
 
