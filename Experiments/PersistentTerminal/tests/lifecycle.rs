@@ -3708,12 +3708,28 @@ mod ssh_route {
         Ok(())
     }
 
-    /// A booted iPhone simulator's id: `KAJO_SIMULATOR` if set, else the first booted
-    /// iPhone, else the first available iPhone, booted here (and left running).
+    /// A booted iPhone simulator's id: `KAJO_SIMULATOR` if set, else a booted iPhone on the
+    /// newest iOS runtime, else the newest runtime's first iPhone; booted here if need be
+    /// (and left running). Runtimes before iOS 17, the app's minimum, are not used.
     #[cfg(target_os = "macos")]
     fn simulator() -> R<String> {
+        let boot = |id: &str| -> R<String> {
+            // Booting a booted device fails harmlessly; bootstatus waits until it is up.
+            let _ = Command::new("xcrun")
+                .args(["simctl", "boot", id])
+                .stderr(Stdio::null())
+                .status()?;
+            let booted = Command::new("xcrun")
+                .args(["simctl", "bootstatus", id, "-b"])
+                .stdout(Stdio::null())
+                .status()?;
+            if !booted.success() {
+                return Err(format!("simulator {id} did not boot").into());
+            }
+            Ok(id.to_owned())
+        };
         if let Ok(id) = std::env::var("KAJO_SIMULATOR") {
-            return Ok(id);
+            return boot(&id);
         }
         let out = Command::new("xcrun")
             .args(["simctl", "list", "devices", "available", "-j"])
@@ -3722,33 +3738,31 @@ mod ssh_route {
             return Err(format!("simctl: {}", String::from_utf8_lossy(&out.stderr)).into());
         }
         let list: serde_json::Value = serde_json::from_slice(&out.stdout)?;
-        let phones: Vec<&serde_json::Value> = list["devices"]
+        // Runtime keys end in the version: com.apple.CoreSimulator.SimRuntime.iOS-27-2.
+        let version = |runtime: &str| -> Option<Vec<u32>> {
+            let v = runtime.rsplit_once(".iOS-")?.1;
+            v.split('-').map(|n| n.parse().ok()).collect()
+        };
+        let mut runtimes: Vec<(Vec<u32>, &serde_json::Value)> = list["devices"]
             .as_object()
             .ok_or("simctl listed no devices")?
             .iter()
-            .filter(|(runtime, _)| runtime.contains("iOS"))
+            .filter_map(|(runtime, devices)| Some((version(runtime)?, devices)))
+            .filter(|(v, _)| v.first().is_some_and(|&major| major >= 17))
+            .collect();
+        runtimes.sort_by(|a, b| b.0.cmp(&a.0));
+        let phones: Vec<&serde_json::Value> = runtimes
+            .iter()
             .flat_map(|(_, devices)| devices.as_array().into_iter().flatten())
             .filter(|d| d["name"].as_str().unwrap_or("").starts_with("iPhone"))
             .collect();
-        if let Some(d) = phones.iter().find(|d| d["state"] == "Booted") {
-            return Ok(d["udid"].as_str().unwrap_or("").to_owned());
-        }
-        let id = phones
-            .first()
+        let phone = phones
+            .iter()
+            .find(|d| d["state"] == "Booted")
+            .or(phones.first())
             .and_then(|d| d["udid"].as_str())
-            .ok_or("no iPhone simulator: install the iOS platform in Xcode")?
-            .to_owned();
-        Command::new("xcrun")
-            .args(["simctl", "boot", &id])
-            .status()?;
-        let booted = Command::new("xcrun")
-            .args(["simctl", "bootstatus", &id, "-b"])
-            .stdout(Stdio::null())
-            .status()?;
-        if !booted.success() {
-            return Err(format!("simulator {id} did not boot").into());
-        }
-        Ok(id)
+            .ok_or("no iPhone simulator on iOS 17 or later: install the iOS platform in Xcode")?;
+        boot(phone)
     }
 
     #[cfg(target_os = "macos")]
@@ -3772,7 +3786,9 @@ mod ssh_route {
         let host_key_file = l.d.join("ssh/host.pub");
         let text = "printf phone > over-phone\n";
         // The simulator shares this Mac's network: the app reaches the test's sshd itself.
-        let out = Command::new("xcrun")
+        // simctl waits for the app to exit; if it has not within a minute, it is stopped.
+        let (said_out, said_err) = (l.d.join("phone.out"), l.d.join("phone.err"));
+        let mut launch = Command::new("xcrun")
             .args([
                 "simctl",
                 "launch",
@@ -3786,17 +3802,30 @@ mod ssh_route {
             .arg(&host_key_file)
             .arg(relay_command(&l))
             .stdin(Stdio::null())
-            .output()?;
+            .stdout(fs::File::create(&said_out)?)
+            .stderr(fs::File::create(&said_err)?)
+            .spawn()?;
+        let finished = wait_up_to("the phone app", Duration::from_secs(60), || {
+            matches!(launch.try_wait(), Ok(Some(_)))
+        });
+        if finished.is_err() {
+            let _ = Command::new("xcrun")
+                .args(["simctl", "terminate", &phone, "app.kajo.phone"])
+                .status();
+            let _ = launch.kill();
+            let _ = launch.wait();
+        }
         let said = format!(
             "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
+            fs::read_to_string(&said_out).unwrap_or_default(),
+            fs::read_to_string(&said_err).unwrap_or_default()
         );
+        finished.map_err(|e| format!("{e}: {said:?}"))?;
         let report: serde_json::Value = said
             .lines()
             .rev()
-            .find_map(|line| serde_json::from_str(line.trim()).ok())
-            .filter(|r: &serde_json::Value| r.get("receipt").is_some())
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line.trim()).ok())
+            .find(|r| r.get("receipt").is_some())
             .ok_or(format!("no report from the phone app: {said:?}"))?;
         assert!(report["error"].is_null(), "{report}");
         assert_eq!(
@@ -3826,6 +3855,14 @@ mod ssh_route {
         assert!(ok, "{watched}");
         assert_eq!(drawn["sequence"], watched["sequence"], "{report} {watched}");
         assert_eq!(drawn["rows"], watched["text"], "{report} {watched}");
+        assert!(
+            watched["text"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r.as_str().unwrap().contains("printf phone > over-phone")),
+            "{watched}"
+        );
         println!(
             "the phone app in the simulator: whole screen p50 {} ms, dense p50 {} ms, one row p50 {} ms, \
              submission to screen {} ms, warm-up {} ms",

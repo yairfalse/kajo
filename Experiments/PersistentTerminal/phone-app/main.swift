@@ -6,7 +6,8 @@
 // --console … app.kajo.phone --self-test HANDLE TEXT --ssh …`), it runs the self-test on
 // a thread of its own, prints its report to standard error and exits with its code.
 // Launched without them, it shows an empty Kajo Ink screen saying so. It reaches a host
-// only over SSH in its own process: an iPhone app can start no program.
+// over SSH in its own process (`--ssh`): an iPhone app can start no program, and without
+// `--ssh` the self-test's other route, standard input and output, leads nowhere here.
 import KajoClient
 import UIKit
 
@@ -79,6 +80,9 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
 
 @objc(KajoAppDelegate)
 final class AppDelegate: UIResponder, UIApplicationDelegate {
+    /// Every view the self-test made, kept here so none is freed off the main thread.
+    var views: [TerminalView] = []
+
     func application(
         _ application: UIApplication,
         didFinishLaunchingWithOptions options: [UIApplication.LaunchOptionsKey: Any]? = nil
@@ -90,7 +94,10 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
                 let code = runSelfTest(arguments, name: "KajoPhone", font: font) {
                     DispatchQueue.main.sync {
                         MainActor.assumeIsolated {
-                            TerminalView(frame: CGRect(x: 0, y: 0, width: 800, height: 420), font: font, scale: 2)
+                            let view = TerminalView(
+                                frame: CGRect(x: 0, y: 0, width: 800, height: 420), font: font, scale: 2)
+                            self.views.append(view)
+                            return view
                         }
                     }
                 }

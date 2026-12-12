@@ -1,6 +1,7 @@
 // The self-test both small apps run, the Mac app (main.swift) and the phone app
-// (../phone-app/main.swift): Foundation, Core Graphics and the binding only, so the same
-// file builds for macOS and iOS. The apps add a native view and start it.
+// (../phone-app/main.swift): Foundation, Core Graphics, Core Text, ImageIO and the binding,
+// no AppKit or UIKit, so the same file builds for macOS and iOS. The apps add a native
+// view and start it.
 //
 // It observes, takes control, submits TEXT, waits for the receipt and for the screen to
 // settle, draws the screen in the native view off screen, releases, and prints one JSON
@@ -152,7 +153,9 @@ final class ScreenModel {
     }
 }
 
-/// A native view of a ScreenModel: an NSView on the Mac, a UIView on the phone.
+/// A native view of a ScreenModel: an NSView on the Mac, a UIView on the phone. The
+/// self-test calls it from its own thread; the phone's view hops to the main thread for
+/// UIKit with `DispatchQueue.main.sync`, so it must never be called from the main thread.
 protocol TerminalDisplay: AnyObject {
     var model: ScreenModel { get }
     /// Draws the view off screen and counts the pixels that differ from the background
