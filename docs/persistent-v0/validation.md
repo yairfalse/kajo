@@ -166,6 +166,8 @@ Two live tests, the view running inside a second terminal, 80 columns wide:
   - The view says the send may have been sent, and keeps saying so after it reattaches as an observer.
   - The view then takes control again: an observer could not have resent anything, so this is what shows nothing was kept to resend. The host's count stays at one line, and its output appears once.
 
+Three runs in a row of the two live tests passed on macOS arm64 and Ubuntu 24.04 aarch64 ([log](results/view-sends.log)).
+
 Unit tests cover:
 - editing the draft, including pastes and escape sequences;
 - the draft line: its note whole, its end kept, wide text, no control characters;
