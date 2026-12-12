@@ -25,6 +25,8 @@
         "Experiments/PersistentTerminal/client-core/src/submit.rs",
         "Experiments/PersistentTerminal/client-core/src/view.rs",
         "Experiments/PersistentTerminal/client-core/src/wire.rs",
+        "Experiments/PersistentTerminal/client-ssh/Cargo.toml",
+        "Experiments/PersistentTerminal/client-ssh/src/lib.rs",
         "Experiments/PersistentTerminal/src/client.rs",
         "Experiments/PersistentTerminal/src/engine.rs",
         "Experiments/PersistentTerminal/src/io.rs",

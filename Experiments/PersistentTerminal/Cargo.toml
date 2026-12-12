@@ -24,7 +24,7 @@ name = "remote-fixture"
 path = "validation/remote-fixture.rs"
 
 [workspace]
-members = ["client-core", "client-binding"]
+members = ["client-core", "client-binding", "client-ssh"]
 
 [dependencies]
 kajo-client-core = { path = "client-core" }
@@ -33,4 +33,4 @@ serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "=1.0.154"
 
 [dev-dependencies]
-kajo-client-binding = { path = "client-binding" }
+kajo-client-binding = { path = "client-binding", features = ["ssh"] }

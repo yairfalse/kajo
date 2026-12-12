@@ -21,6 +21,13 @@ extern "C" {
 // error and both stay the caller's. Otherwise both are handed over whatever the answer:
 // on an error they are already closed; on success the session closes them.
 //
+// Or, in a build with the ssh feature, {"handle": "...", "ssh": {"address": "host:port",
+// "user", "key_file", "host_key", "command"}}: the library reaches the host itself
+// over SSH, in this process. It accepts only `host_key` (pinned, as in a .pub file),
+// authenticates only with the unencrypted key in `key_file`, forwards nothing, and runs
+// `command` there: the relay, such as "kajo-host rpc". A cut connection is the end of
+// the session, as with descriptors.
+//
 // Ignores SIGPIPE for the process, so a vanished relay is an error, not a crash.
 // Answers {"session": N} or {"error": "..."}.
 char *kajo_client_open(const char *request);

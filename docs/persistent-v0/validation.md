@@ -122,6 +122,22 @@ Each was broken once on macOS and failed: linking without dead-code stripping, t
 
 Found by the read-only review: the first version reported the view as drawn whenever a bitmap existed, so a view that drew nothing passed, and it reported rows taken after drawing; the import list missed `forkpty`, `NSUserUnixTask`, `exec` variants and suffixed names; a refused binary stayed in place; the quiet wait was 0.5 s, shorter than `watch`'s; and the repository gate never built the app. All are fixed as above. `sykli review` then found that a connection ending after the receipt made the self-test report only its error, dropping the receipt, and that an error from `grep` itself would have passed the import check; both are fixed and tested.
 
+## SSH route
+
+Step 3, part 4: [`client-ssh`](../../Experiments/PersistentTerminal/client-ssh/src/lib.rs), an SSH client in the app's own process, with russh 0.66.1 and only its ring backend (approved by Yair on 12 December 2026: 74 crates, permissive licences, no advisory in `cargo audit` that day, about 1.3 MB). The binding uses it when built with its `ssh` feature: `open` takes an `ssh` route instead of descriptors. It accepts only the pinned host key, authenticates only with one unencrypted key file, forwards nothing, and runs one command on the host, the relay; the relay's output and input reach the binding as a pair of pipes.
+
+The tests run a real `sshd` (OpenSSH 10.5 on macOS, 9.6 on Linux) as this user on a local port, with host and client keys made for the test, and put a proxy between the client and `sshd` that can hold either direction or cut the connection.
+
+| Case | Test | What it does not establish |
+|---|---|---|
+| Measured: a host whose key is not the pinned one is refused before anything runs ("not the pinned one"); a host that refuses the client's key is reported as such. | `the_ssh_route_refuses_…`, `the_ssh_route_says_so_…` | A host-key change mid-connection; RSA or NIST-curve keys, which this build does not support. |
+| Measured: over SSH the binding observes, takes control, submits with a written receipt matching the host's count, and releases; its screen is what `watch` sees at the same sequence. | `over_ssh_an_app_sees_the_screen_…` | Another machine or a real network: `sshd` and the host are on this machine. |
+| Measured: the design's two cuts. Held on its way to the host and then cut, a submission is "may have been sent", the host counted nothing, and the command never ran. Held on its way back after the host wrote it, then cut: "may have been sent", the host counted it once, and the file holds one copy. Both times a new session, observing, sends nothing more. | `over_ssh_a_cut_before_…`, `over_ssh_a_cut_after_…` | A cut detected only by keepalives (here the proxy closes the connection); a phone switching networks. |
+
+Each of these was broken once on macOS and a test failed: accepting any host key; a cut connection that never ends the output (both cut tests); and the test's own proxy holding nothing (both cut tests: the held submission then ran, or its receipt arrived).
+
+The tests need `/usr/sbin/sshd` and `ssh-keygen`, which both machines have. The Mac app does not use this route yet.
+
 ## Latency and resource measurements
 
 Explicit Stop has an additional regression on [macOS](results/mac-stop-final.log) and [Linux](results/linux-stop-final.log): the job ignores SIGHUP. Stop first obtains a kernel-confirmed pause of the direct shell, sends SIGKILL to the observed foreground and shell groups, and reaps the shell. The caller immediately removes the resource and checks that the shell never ran its queued successor command. The test then checks that the observed job disappears or becomes a zombie, not that every descendant has already been reaped at acknowledgement. The same test holds the catalogue creation lock while inspecting an existing running job.
