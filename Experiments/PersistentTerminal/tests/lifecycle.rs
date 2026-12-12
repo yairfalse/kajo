@@ -3555,11 +3555,13 @@ mod ssh_route {
         )?;
         thread::sleep(Duration::from_secs(2).saturating_sub(detached.elapsed()));
         proxy.up.store(false, Ordering::SeqCst);
-        // Then the view ends: the relay finishes, or is stopped at the limit.
+        // Then the view ends: the relay finishes, or is stopped at the limit. The line is
+        // typed while the view may still be ending, so the shell's prompt can share the
+        // row with the answer ("$ free-9"); the typed line itself reads "free-$((8+1))".
         hold(&mut v)?;
         v.send(5, b"echo free-$((8+1))\n")?;
         wait_for("the viewer's shell", || {
-            host_text(&l, &viewer).is_ok_and(|t| t.iter().any(|r| r == "free-9"))
+            host_text(&l, &viewer).is_ok_and(|t| t.iter().any(|r| r.ends_with("free-9")))
         })
         .map_err(|e| format!("{e}; the viewer shows {:#?}", host_text(&l, &viewer)))?;
         hold(&mut w)?;
