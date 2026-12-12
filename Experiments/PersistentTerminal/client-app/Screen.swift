@@ -65,12 +65,18 @@ struct Run: Equatable {
         (self.x, self.text, self.span, self.flags, self.fg, self.bg) = (x, text, span, flags, fg, bg)
     }
 
+    /// A run as the binding sends it; nil for one it never would (a unit wider than two
+    /// cells, a column outside a screen's 4,096), so a broken binding cannot crash a paint.
     init?(_ o: [String: Any]) {
-        guard let x = (o["x"] as? NSNumber)?.intValue, let text = o["text"] as? String else {
+        guard let x = (o["x"] as? NSNumber)?.intValue, (0..<4096).contains(x),
+            let text = o["text"] as? String, !text.isEmpty
+        else { return nil }
+        let span = (o["span"] as? NSNumber)?.intValue
+        guard span.map({ (1...2).contains($0) }) ?? (text.unicodeScalars.count <= 4096) else {
             return nil
         }
         self.init(
-            x: x, text: text, span: (o["span"] as? NSNumber)?.intValue,
+            x: x, text: text, span: span,
             flags: (o["flags"] as? NSNumber)?.intValue ?? 0,
             fg: (o["fg"] as? String).flatMap(RGB.init(hex:)),
             bg: (o["bg"] as? String).flatMap(RGB.init(hex:)))
@@ -102,8 +108,9 @@ struct Screen: Equatable {
     init() {}
 
     init(event: [String: Any]) {
-        columns = (event["columns"] as? NSNumber)?.intValue ?? 0
-        rows = (event["rows"] as? NSNumber)?.intValue ?? 0
+        // The binding sends at most 160 by 60; anything past 4,096 is no screen.
+        columns = min(max((event["columns"] as? NSNumber)?.intValue ?? 0, 0), 4096)
+        rows = min(max((event["rows"] as? NSNumber)?.intValue ?? 0, 0), 4096)
         lines = (event["lines"] as? [[[String: Any]]] ?? []).map { $0.compactMap(Run.init) }
         let cursor = event["cursor"] as? [NSNumber] ?? []
         cursorX = cursor.first?.intValue ?? 0
@@ -209,7 +216,8 @@ final class Painter {
                     text = String(scalars[screen.cursorX - under.x])
                 }
                 block = Run(
-                    x: 0, text: text, span: under.span, flags: under.flags & 0x0703,
+                    // Bold, italic, invisible and the underline; its own colours.
+                    x: 0, text: text, span: under.span, flags: under.flags & 0x0723,
                     fg: theme.ground, bg: theme.cursor)
             }
             place(draw([block], columns: span), at: rect, in: ctx)
@@ -247,17 +255,19 @@ final class Painter {
 
     // MARK: Rows
 
-    private func row(_ y: Int, _ runs: [Run], _ columns: Int) -> CGImage {
+    private func row(_ y: Int, _ runs: [Run], _ columns: Int) -> CGImage? {
         if let kept = cache[y], kept.columns == columns, kept.runs == runs {
             return kept.image
         }
-        let image = draw(runs, columns: columns)
+        guard let image = draw(runs, columns: columns) else { return nil }
         cache[y] = (runs, columns, image)
         painted += 1
         return image
     }
 
-    private func place(_ image: CGImage, at rect: CGRect, in ctx: CGContext) {
+    /// Draws `image` into `rect`; nothing if there is no image (no memory for a bitmap).
+    private func place(_ image: CGImage?, at rect: CGRect, in ctx: CGContext) {
+        guard let image else { return }
         ctx.saveGState()
         ctx.translateBy(x: rect.minX, y: rect.maxY)
         ctx.scaleBy(x: 1, y: -1)
@@ -290,9 +300,9 @@ final class Painter {
     }
 
     /// One row, y axis up, as Core Graphics draws.
-    private func draw(_ runs: [Run], columns: Int) -> CGImage {
+    private func draw(_ runs: [Run], columns: Int) -> CGImage? {
         let size = CGSize(width: CGFloat(columns) * cell.width, height: cell.height)
-        let ctx = bitmap(size)!
+        guard let ctx = bitmap(size) else { return nil }
         ctx.setFillColor(theme.ground.cg)
         ctx.fill(CGRect(origin: .zero, size: size))
         ctx.setShouldSmoothFonts(false)
@@ -316,12 +326,14 @@ final class Painter {
             }
             decorate(run, fg: fg, in: ctx)
         }
-        return ctx.makeImage()!
+        return ctx.makeImage()
     }
 
     /// One cell per scalar: shapes where Kajo draws them, glyphs batched by font.
     private func text(_ run: Run, style: Int, fg: RGB, in ctx: CGContext) {
+        // Shapes fill (lines, blocks) or stroke (rounded corners, outlined wedges).
         ctx.setFillColor(fg.cg)
+        ctx.setStrokeColor(fg.cg)
         var batch: (font: CTFont, glyphs: [CGGlyph], at: [CGPoint])?
         func flush() {
             if let b = batch, !b.glyphs.isEmpty {

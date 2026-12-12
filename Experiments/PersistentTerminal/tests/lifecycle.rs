@@ -2878,10 +2878,15 @@ fn the_mac_app_paints_the_hosts_colours_joined_lines_and_its_cursor_in_kajo_ink(
     let id = l.cli(&["create", "paint", l.d.to_str().unwrap()])?;
     let _cleanup = Cleanup(&l, &id);
     // Red text, two cells on a blue ground, a light line, a full block, a wide character
-    // with a letter after it; then a vertical line on two rows.
+    // with a letter after it; a vertical line on two rows; a rounded corner starting a
+    // row, an inverse letter, two underlined spaces and a green outlined wedge; and last
+    // the cursor left on a hidden letter while the shell sleeps.
     fs::write(
         l.d.join("paint.sh"),
-        "printf '\\033[31mRED\\033[0m \\033[44m  \\033[0m ─── █ 界x\\n│ B\\n│ C\\n'\n",
+        "printf '\\033[31mRED\\033[0m \\033[44m  \\033[0m ─── █ 界x\\n│ B\\n│ C\\n'\n\
+         printf '╭─╮ \\033[7mI\\033[0m \\033[4m  \\033[0m \\033[32m\\356\\202\\261\\033[0m\\n'\n\
+         printf 'hid \\033[8mX\\033[0m\\033[D'\n\
+         sleep 3\n",
     )?;
     let images = l.d.join("images");
     fs::create_dir(&images)?;
@@ -2925,6 +2930,7 @@ fn the_mac_app_paints_the_hosts_colours_joined_lines_and_its_cursor_in_kajo_ink(
         .ok_or(format!("no output row in {report}"))?;
     assert_eq!(rows[y], "RED    ─── █ 界x", "{report}");
     assert!(rows[y + 1] == "│ B" && rows[y + 2] == "│ C", "{report}");
+    assert!(rows[y + 3].starts_with("╭─╮ I") && rows[y + 4] == "hid X", "{report}");
     let at = |image: &[u8], col: usize, row: usize, dx: usize, dy: usize| {
         pixel(image, w, col * cw + dx, row * ch + dy)
     };
@@ -2958,30 +2964,64 @@ fn the_mac_app_paints_the_hosts_colours_joined_lines_and_its_cursor_in_kajo_ink(
     // A full block fills its cell, and the letter after a wide character has its own.
     assert!(cell(11, y).iter().all(|&p| p == PAPER));
     assert!(cell(15, y).iter().any(|&p| near(p, PAPER)), "x is missing");
+    assert!(
+        cell(13, y).iter().chain(&cell(14, y)).any(|&p| near(p, PAPER)),
+        "界 is missing"
+    );
+    // A rounded corner at the start of a row is drawn in the text colour, and an
+    // outlined wedge in its own colour.
+    assert!(cell(0, y + 3).iter().any(|&p| p == PAPER), "╭ is not Paper");
+    let green = rgb(drawn["lines"][y + 3]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["x"] == 9)
+        .ok_or(format!("no wedge run: {report}"))?["fg"]
+        .as_str()
+        .unwrap_or(""));
+    assert!(
+        cell(9, y + 3).iter().any(|&p| near(p, green)),
+        "the wedge is not {green:?}"
+    );
+    // Inverse: mostly Paper. Underline: a whole pixel row of Paper across both cells.
+    let inverse = cell(4, y + 3);
+    assert!(inverse.iter().filter(|&&p| p == PAPER).count() * 2 > inverse.len());
+    assert!(
+        (0..ch).any(|dy| (0..2 * cw).all(|dx| at(&controller, 6, y + 3, dx, dy) == PAPER)),
+        "no underline"
+    );
     // The vertical line runs through both rows with no gap between them.
     let line = (0..cw)
         .find(|&dx| at(&controller, 0, y + 1, dx, ch / 2) == PAPER)
         .ok_or("no vertical line in the first column")?;
     assert!((0..2 * ch).all(|dy| at(&controller, 0, y + 1, line, dy) == PAPER));
     // The cursor: a solid Signal block for the controller, an outline for an observer.
+    // It sits on the hidden letter, which neither shows.
     let (cx, cy) = (n(&drawn["cursor"][0]), n(&drawn["cursor"][1]));
-    assert_eq!(at(&controller, cx, cy, cw / 2, ch / 2), SIGNAL);
+    assert_eq!((cx, cy), (4, y + 4), "{report}");
+    let block = cell(cx, cy);
+    assert!(block.iter().all(|&p| p == SIGNAL), "the hidden X shows on the block");
     assert_eq!(at(&observer, cx, cy, cw / 2, ch / 2), GROUND);
     assert_eq!(at(&observer, cx, cy, 0, ch / 2), SIGNAL);
-    // Snappy: a typed key repaints one row, and a whole screen paints within a frame.
+    // Snappy: one changed row repaints one row, and a whole screen, this one or a dense
+    // one, paints within a 60 Hz frame.
     let paint = &report["paint"];
     assert_eq!(paint["one_row_painted"], serde_json::json!([1]), "{report}");
-    assert!(
-        paint["full_ms"]["p50"].as_f64().unwrap_or(f64::MAX) < 16.7,
-        "{report}"
-    );
+    for screen in ["full_ms", "dense_ms"] {
+        assert!(
+            paint[screen]["p50"].as_f64().unwrap_or(f64::MAX) < 16.7,
+            "{report}"
+        );
+    }
     assert!(report["submit_to_screen_ms"].as_f64().is_some(), "{report}");
     println!(
-        "painted in Kajo Ink: whole screen p50 {} ms (p99 {}), one typed row p50 {} ms (p99 {}), \
-         screens as they came p50 {} ms (max {}, {} screens), warm-up {} ms, \
-         submission to screen {} ms",
+        "painted in Kajo Ink: this screen p50 {} ms (p99 {}), a dense screen p50 {} ms (p99 {}), \
+         one changed row p50 {} ms (p99 {}), screens as they came p50 {} ms (max {}, {} screens), \
+         warm-up {} ms, submission to screen {} ms",
         paint["full_ms"]["p50"],
         paint["full_ms"]["p99"],
+        paint["dense_ms"]["p50"],
+        paint["dense_ms"]["p99"],
         paint["one_row_ms"]["p50"],
         paint["one_row_ms"]["p99"],
         paint["update_ms"]["p50"],
