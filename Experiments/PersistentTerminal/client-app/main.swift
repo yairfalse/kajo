@@ -3,7 +3,7 @@
 //
 // It starts no program. Either whoever launches it hands over a relay's output as its
 // standard input and the relay's input as its standard output, or it reaches the host
-// itself over SSH, in its own process (step 3 part 4), and the host starts the relay.
+// itself over SSH, in its own process (step 3 part 4b), and the host starts the relay.
 // Its report goes to standard error.
 //
 //   kajo-client-app --self-test HANDLE TEXT

@@ -2766,6 +2766,10 @@ mod ssh_route {
         );
         assert_eq!(l.file("over-app")?, "mac");
         assert_eq!(submitted(&l, &id)?, text.len() as u64);
+        assert!(
+            l.d.join("ssh-ran").exists(),
+            "the relay did not come through sshd"
+        );
         let drawn = &report["drawn"];
         assert_eq!(drawn["blank_ink"], 0, "{report}");
         assert!(drawn["ink"].as_i64().unwrap_or(0) > 0, "{report}");
@@ -2773,6 +2777,14 @@ mod ssh_route {
         assert!(ok, "{watched}");
         assert_eq!(drawn["sequence"], watched["sequence"], "{report} {watched}");
         assert_eq!(drawn["rows"], watched["text"], "{report} {watched}");
+        assert!(
+            watched["text"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r.as_str().unwrap().contains("printf mac > over-app")),
+            "{watched}"
+        );
         Ok(())
     }
 }
