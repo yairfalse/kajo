@@ -75,6 +75,7 @@ impl Composer {
         if text.len() > SUBMIT_MAX {
             return Err("a submission carries at most 8,184 bytes");
         }
+        submittable(text)?;
         self.pending = Some((id, text.len() as u32));
         self.shown = Shown::Sending;
         let mut data = id.to_le_bytes().to_vec();
@@ -247,6 +248,13 @@ mod tests {
         assert!(c.submit(2, b"ls\n").is_ok());
     }
 
+    #[test]
+    fn control_characters_are_not_submitted() {
+        let mut c = ready();
+        assert!(c.submit(1, b"ls\x03").is_err());
+        assert_eq!(c.shown(), &Shown::Draft, "nothing is outstanding");
+        assert!(c.submit(1, b"ls\n").is_ok());
+    }
     #[test]
     fn empty_and_oversized_text_is_not_submitted() {
         let mut c = ready();

@@ -101,6 +101,23 @@ pub const RECEIPT_V1: &[u8] = b"receipt-v1";
 /// The most text one submission carries: a request's 8 KiB less the request id.
 pub const SUBMIT_MAX: usize = 8192 - 8;
 
+/// Whether `text` may be submitted: UTF-8 text, whose only control characters are
+/// newline, carriage return and tab. Anything else (Ctrl-C, escape sequences, a
+/// bracketed-paste end marker, DEL, C1) would act as keys rather than text; keys keep
+/// their own path (docs/input-receipts.md, decision 4).
+pub fn submittable(text: &[u8]) -> Result<(), &'static str> {
+    let text = std::str::from_utf8(text).map_err(|_| "a submission must be UTF-8 text")?;
+    if text
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+    {
+        return Err(
+            "a submission is text: no control characters but newline, return and tab; send keys separately",
+        );
+    }
+    Ok(())
+}
+
 /// What happened to one submission. Only `Written` and `Partly` wrote anything.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
@@ -177,6 +194,31 @@ impl Receipt {
     }
 }
 
+#[cfg(test)]
+mod text_only {
+    use super::*;
+    #[test]
+    fn only_text_is_submittable_with_newline_return_and_tab() {
+        for ok in [
+            &b"ls -la\n"[..],
+            b"a\tb\r\n",
+            "\u{754c}e\u{301}\n".as_bytes(),
+        ] {
+            assert_eq!(submittable(ok), Ok(()), "{ok:?}");
+        }
+        for (bad, what) in [
+            (&b"rm -r build\x03"[..], "Ctrl-C"),
+            (b"\x04", "Ctrl-D"),
+            (b"\x1b[201~echo out of the paste\n", "bracketed-paste end"),
+            (b":q!\x1b", "escape"),
+            (b"x\x7f", "DEL"),
+            ("\u{9b}31m".as_bytes(), "C1 CSI"),
+            (b"\xff\xfe", "not UTF-8"),
+        ] {
+            assert!(submittable(bad).is_err(), "{what}");
+        }
+    }
+}
 #[cfg(test)]
 mod receipts {
     use super::*;

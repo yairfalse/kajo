@@ -1764,3 +1764,38 @@ fn a_submission_held_up_on_one_terminal_does_not_make_another_busy() -> R<()> {
     assert_eq!(next_receipt(&mut p)?.id, 95);
     Ok(())
 }
+
+#[test]
+fn the_owner_refuses_submissions_that_are_not_text() -> R<()> {
+    let l = lab("rt")?;
+    let id = l.cli(&["create", "text", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    let inc = id.split(':').nth(2).unwrap();
+    let token = raw_token(&l, &id, inc, &owner_key(&l, &id)?, 5000)?;
+    // Escapes, interrupts and a paste break-out would act as keys, not text.
+    for (n, bad) in [
+        &b"touch broke-out\x1b[201~\n"[..],
+        b"sleep 30\x03",
+        b"\xff\xfe\n",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let r = raw_receipt(&l, &id, inc, &token, &submission(200 + n as u64, bad))?;
+        assert_eq!((r.outcome, r.written), (REFUSED, 0), "{bad:?}: {r:?}");
+        assert!(r.why.contains("text"), "{r:?}");
+    }
+    assert_eq!(submitted(&l, &id)?, 0);
+    assert!(!l.d.join("broke-out").exists());
+    // Newline, return and tab are text.
+    let r = raw_receipt(
+        &l,
+        &id,
+        inc,
+        &token,
+        &submission(210, b"printf 'a\\tb' > tabbed\r"),
+    )?;
+    assert_eq!(r.outcome, WRITTEN, "{r:?}");
+    assert_eq!(l.file("tabbed")?, "a\tb");
+    Ok(())
+}
