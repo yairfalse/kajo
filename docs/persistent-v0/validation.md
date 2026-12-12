@@ -135,7 +135,7 @@ The binding uses it when built with its `ssh` feature: `open` takes an `ssh` rou
 - requests no forwarding, and refuses every channel the host opens;
 - runs one command through the host's login shell: the relay.
 
-The relay's output and input reach the binding as a pair of pipes. When the app ends the input or hangs up, a command that does not end within 2 s is given up anyway.
+The relay's output and input reach the binding as a pair of pipes. When the app hangs up (the binding does whenever a session is closed), a command that has not ended after a 2 s grace is given up anyway; ending the input does the same, once the input queued before it has been sent.
 
 The tests run a real `sshd` as this user on a local port: OpenSSH 10.5 on macOS, 9.6 on Linux. It reads none of the machine's `sshd_config` and no `~/.ssh/rc`, and uses host and client keys made for the test. A proxy between the client and `sshd` can hold either direction or cut the connection. The relay command first leaves a marker file, so a test can tell whether the host ran anything.
 
