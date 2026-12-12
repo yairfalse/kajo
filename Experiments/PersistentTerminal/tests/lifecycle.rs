@@ -1695,9 +1695,15 @@ fn in_the_view_a_line_is_sent_once_with_its_receipt_and_only_with_control() -> R
         "{text:#?}"
     );
     // A paste into a draft, while holding control, stays in it whole: its Esc, Ctrl-C
-    // and line breaks neither cancel, send nor reach the terminal. Esc then cancels.
+    // and line breaks neither cancel, send nor reach the terminal. Esc then cancels. The
+    // new draft shows the last send's outcome as its note.
     type_in_view(&mut v, &[29, b's'])?;
-    status_reads(&l, &viewer, "Send: _", Duration::from_secs(8))?;
+    status_reads(
+        &l,
+        &viewer,
+        &format!("Send: _  (Sent: written, {} bytes)", line.len()),
+        Duration::from_secs(8),
+    )?;
     type_in_view(
         &mut v,
         b"\x1b[200~echo pasted-$((2+2))\x1b[31m\x03\r\nsecond-$((3*3))\x1b[201~",
@@ -1738,8 +1744,16 @@ fn in_the_view_a_line_is_sent_once_with_its_receipt_and_only_with_control() -> R
     thread::sleep(Duration::from_millis(500));
     assert_eq!(submitted(&l, &watched)?, line.len() as u64);
     assert_eq!(rows_reading(&l, &watched, "no-3")?, 0);
+    // A draft open when the terminal ends goes offline, and cancelling it leaves the
+    // end on the status line, not a role the view no longer has.
+    type_in_view(&mut v, &[29, b's'])?;
+    status_reads(&l, &viewer, "Send: _", Duration::from_secs(8))?;
+    l.cli(&["stop", &watched])?;
+    status_reads(&l, &viewer, "Send (offline): _", Duration::from_secs(8))?;
+    type_in_view(&mut v, &[0x1b])?;
+    status_reads(&l, &viewer, "Terminal stream ended", Duration::from_secs(8))?;
     println!(
-        "a line sent from the view was written once with its receipt; without control nothing was"
+        "a line sent from the view was written once with its receipt; without control nothing was; a draft outlived the terminal's end without claiming a role"
     );
     Ok(())
 }

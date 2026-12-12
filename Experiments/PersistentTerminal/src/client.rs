@@ -1277,12 +1277,16 @@ fn send_said(shown: &submit::Shown) -> String {
         MayHaveBeenSent { why: w } => format!("May have been sent; not resent: {}", why(w)),
     }
 }
-/// The status line outside a draft: the role, then the last send's outcome or the keys.
-fn status_of(role: &str, last_send: Option<&str>) -> String {
-    format!(
-        "{role}  |  {}",
-        last_send.unwrap_or("Ctrl-] d detach, a control, r release, s send, h history")
-    )
+/// The status line outside a draft: the role, then the last send's outcome or the keys
+/// this attachment can use. One attached with `--observe` can never take control, so
+/// it is offered neither control nor sending.
+fn status_of(role: &str, last_send: Option<&str>, can_control: bool) -> String {
+    let keys = if can_control {
+        "Ctrl-] d detach, a control, r release, s send, h history"
+    } else {
+        "Ctrl-] d detach, h history"
+    };
+    format!("{role}  |  {}", last_send.unwrap_or(keys))
 }
 /// One key typed into an open draft: what it does to the draft.
 #[derive(Debug, PartialEq)]
@@ -1291,26 +1295,37 @@ enum Edit {
     Send,
     Cancel,
 }
+/// A paste arriving in a draft: whether one is under way, and whether its last byte
+/// was a CR, so that a CR LF split across two reads is still one line break.
+#[derive(Debug, Default)]
+struct Paste {
+    on: bool,
+    after_cr: bool,
+}
 /// Applies typed bytes to a draft. Inside a paste, a line break stays in the draft
-/// (a CR LF is one) and every other control character is dropped: a paste never sends
-/// or cancels. Outside one, Enter sends; Esc alone or Ctrl-C cancels; an escape
-/// sequence typed as part of a line (Delete, a function key, Alt with a key) is
-/// skipped; Backspace removes a character; Ctrl-U clears; other control characters are
-/// ignored.
-fn edit_draft(draft: &mut Vec<u8>, bytes: &[u8], pasting: bool) -> Edit {
+/// (a CR LF is one) and every other control character, DEL included, is dropped: a
+/// paste never sends, cancels or deletes. Outside one, Enter sends; Esc alone or
+/// Ctrl-C cancels; an escape sequence typed as part of a line (Delete, a function key,
+/// Alt with a key) is skipped; Backspace removes a character; Ctrl-U clears; other
+/// control characters are ignored.
+fn edit_draft(draft: &mut Vec<u8>, bytes: &[u8], paste: &mut Paste) -> Edit {
     let mut i = 0;
     while i < bytes.len() {
         let b = bytes[i];
         i += 1;
-        match b {
-            b'\r' if pasting => draft.push(b'\n'),
-            b'\n' if pasting => {
-                if i < 2 || bytes[i - 2] != b'\r' {
-                    draft.push(b'\n')
-                }
+        if paste.on {
+            let after_cr = std::mem::replace(&mut paste.after_cr, b == b'\r');
+            match b {
+                b'\r' => draft.push(b'\n'),
+                b'\n' if after_cr => {}
+                b'\n' | b'\t' => draft.push(b),
+                b if b < 0x20 || b == 0x7f => {}
+                b => draft.push(b),
             }
+            continue;
+        }
+        match b {
             b'\t' => draft.push(b),
-            b if pasting && b < 0x20 => {}
             0x1b => match bytes.get(i) {
                 Some(b'[' | b'O') => {
                     // Parameters and intermediates, up to and including the final byte.
@@ -1351,6 +1366,8 @@ fn edit_draft(draft: &mut Vec<u8>, bytes: &[u8], pasting: bool) -> Edit {
 /// "may have been sent" when the connection goes first, is what the view then says.
 /// Nothing is resent, after a reconnect either.
 fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option<Link>> {
+    // An attachment asked for with `--observe` can never take control.
+    let can_control = policy != "observe";
     let again = if policy == "observe" {
         "observe"
     } else {
@@ -1407,7 +1424,7 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
     // Sending from the view: the open draft, whether a paste is arriving, what this
     // attachment's host says about receipts, and the last send's outcome in words.
     let mut draft: Option<Vec<u8>> = None;
-    let mut pasting = false;
+    let mut paste = Paste::default();
     let mut composer = submit::Composer::default();
     // When this connection was asked about receipts, and whether it has answered.
     let mut features_asked: Option<Instant> = None;
@@ -1533,7 +1550,7 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
                             (false, false) => "",
                         }
                     );
-                    notice = status_of(&role, last_send.as_deref());
+                    notice = status_of(&role, last_send.as_deref(), can_control);
                     if ctl
                         && !write_failed
                         && let Some(l) = link.as_mut()
@@ -1608,7 +1625,9 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
                 RECEIPT => {
                     if composer.receipt(&p) {
                         last_send = Some(send_said(composer.shown()));
-                        notice = status_of(&role, last_send.as_deref());
+                        // An open draft shows it in place of an older note.
+                        draft_note = None;
+                        notice = status_of(&role, last_send.as_deref(), can_control);
                         redraw = true;
                     }
                 }
@@ -1762,9 +1781,12 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
                 out.flush()?
             } else {
                 let status = match &draft {
-                    Some(d) => {
-                        draft_line(d, matches!(phase, Phase::Live) && !ended, draft_note, geo.0)
-                    }
+                    Some(d) => draft_line(
+                        d,
+                        matches!(phase, Phase::Live) && !ended,
+                        draft_note.or(last_send.as_deref()),
+                        geo.0,
+                    ),
                     None => notice.clone(),
                 };
                 paint(
@@ -1826,7 +1848,7 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
                             Some(d) => draft_line(
                                 d,
                                 matches!(phase, Phase::Live) && !ended,
-                                draft_note,
+                                draft_note.or(last_send.as_deref()),
                                 geo.0,
                             ),
                             None => notice.clone(),
@@ -1848,13 +1870,11 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
         let live = matches!(phase, Phase::Live);
         if !keys.next(&bytes[..n], rc == 0, |op, b| {
             if op == SUBMIT {
+                // A draft keeps showing the last send's outcome as its note, so a
+                // receipt that arrives while typing is seen before the next send.
                 if draft.is_none() {
                     draft = Some(Vec::new());
                     draft_note = None;
-                    // A new draft: the last send's outcome has been seen; the keys
-                    // come back once this one is sent or cancelled.
-                    last_send = None;
-                    notice = status_of(&role, None);
                     status_changed = true;
                 }
                 return Ok(());
@@ -1866,14 +1886,27 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
             {
                 status_changed = true;
                 match (op, b) {
-                    (KEY, b"paste-start") => pasting = true,
-                    (KEY, b"paste-end") => pasting = false,
-                    (INPUT, _) => match edit_draft(d, b, pasting) {
+                    (KEY, b"paste-start") => {
+                        paste = Paste {
+                            on: true,
+                            after_cr: false,
+                        }
+                    }
+                    (KEY, b"paste-end") => paste = Paste::default(),
+                    (INPUT, _) => match edit_draft(d, b, &mut paste) {
                         Edit::Keep => draft_note = None,
                         Edit::Cancel => {
                             draft = None;
-                            pasting = false;
-                            notice = status_of(&role, last_send.as_deref());
+                            paste = Paste::default();
+                            // An outcome already shown in the draft gives way to the
+                            // keys; one still awaited stays. The role is drawn again only
+                            // while live: after a loss or an end, the notice says so.
+                            if composer.shown() != &submit::Shown::Sending {
+                                last_send = None;
+                            }
+                            if live && !ended {
+                                notice = status_of(&role, last_send.as_deref(), can_control);
+                            }
                         }
                         Edit::Send => {
                             let connected = live && !write_failed && !ended;
@@ -1892,7 +1925,8 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
                                         }
                                         draft = None;
                                         last_send = Some(send_said(composer.shown()));
-                                        notice = status_of(&role, last_send.as_deref());
+                                        notice =
+                                            status_of(&role, last_send.as_deref(), can_control);
                                         None
                                     }
                                     Err(why) if why.starts_with("not yet known") => {
@@ -2431,29 +2465,41 @@ mod drafts {
     #[test]
     fn typing_edits_the_draft_and_enter_sends_it_except_inside_a_paste() {
         let mut d = Vec::new();
-        assert_eq!(edit_draft(&mut d, "echo é".as_bytes(), false), Edit::Keep);
+        let mut typed = Paste::default();
+        assert_eq!(
+            edit_draft(&mut d, "echo é".as_bytes(), &mut typed),
+            Edit::Keep
+        );
         // Backspace removes the whole character, both bytes of it.
-        assert_eq!(edit_draft(&mut d, &[0x7f], false), Edit::Keep);
+        assert_eq!(edit_draft(&mut d, &[0x7f], &mut typed), Edit::Keep);
         assert_eq!(d, b"echo ");
         // Other control characters do nothing; an escape sequence typed as part of a
         // line (Delete, Alt with a key) is skipped, with what came before it kept.
-        assert_eq!(edit_draft(&mut d, b"a\x01\x07", false), Edit::Keep);
+        assert_eq!(edit_draft(&mut d, b"a\x01\x07", &mut typed), Edit::Keep);
         assert_eq!(
-            edit_draft(&mut d, b"b\x1b[3~c\x1bOPd\x1bxe", false),
+            edit_draft(&mut d, b"b\x1b[3~c\x1bOPd\x1bxe", &mut typed),
             Edit::Keep
         );
         assert_eq!(d, b"echo abcde");
-        // Inside a paste: a line break stays (a CR LF is one), and Esc, Ctrl-C and Enter
-        // neither cancel nor send.
-        assert_eq!(edit_draft(&mut d, b"x\r\ny\x1b\x03\rz", true), Edit::Keep);
-        assert_eq!(d, b"echo abcdex\ny\nz");
+        // Inside a paste: a line break stays, a CR LF is one even split across reads,
+        // and Esc, Ctrl-C, DEL and Enter neither cancel, delete nor send.
+        let mut paste = Paste {
+            on: true,
+            after_cr: false,
+        };
+        assert_eq!(
+            edit_draft(&mut d, b"x\r\ny\x1b\x03\x7f\rz\r", &mut paste),
+            Edit::Keep
+        );
+        assert_eq!(edit_draft(&mut d, b"\nw", &mut paste), Edit::Keep);
+        assert_eq!(d, b"echo abcdex\ny\nz\nw");
         // Outside one, Enter sends.
-        assert_eq!(edit_draft(&mut d, b"\r", false), Edit::Send);
+        assert_eq!(edit_draft(&mut d, b"\r", &mut typed), Edit::Send);
         // Ctrl-U clears it; Esc alone or Ctrl-C cancels it.
-        assert_eq!(edit_draft(&mut d, &[0x15], false), Edit::Keep);
+        assert_eq!(edit_draft(&mut d, &[0x15], &mut typed), Edit::Keep);
         assert!(d.is_empty());
-        assert_eq!(edit_draft(&mut d, &[0x1b], false), Edit::Cancel);
-        assert_eq!(edit_draft(&mut d, &[0x03], false), Edit::Cancel);
+        assert_eq!(edit_draft(&mut d, &[0x1b], &mut typed), Edit::Cancel);
+        assert_eq!(edit_draft(&mut d, &[0x03], &mut typed), Edit::Cancel);
     }
     #[test]
     fn the_draft_line_shows_its_note_whole_keeps_the_end_and_draws_no_control_characters() {
