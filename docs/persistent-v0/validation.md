@@ -52,36 +52,43 @@ Each of these checks was broken on purpose, one at a time, and its test failed: 
 
 ## The attached view
 
-`the_attached_view_draws_the_cells_and_cursor_the_host_holds` runs `kajo-host attach HANDLE --observe` inside a second persistent terminal, one row taller than the watched one, because the view keeps its last row for its status line. That terminal's own engine reads what the view draws. The test compares what that terminal then holds with what the host holds, cell by cell: width, style, text, foreground and background, and the cursor's position and visibility. A fixture program in the watched terminal goes through four steps, and the test compares after each one:
+`the_attached_view_draws_the_cells_and_cursor_the_host_holds` runs `kajo-host attach HANDLE --observe` inside a second persistent terminal, one row taller than the watched one, because the view keeps its last row for its status line. That terminal's own engine reads what the view draws. The test compares what that terminal then holds with what the host holds, cell by cell: width, style, text, foreground and background, and the cursor's position and visibility. A fixture program in the watched terminal goes through five steps, and the test compares after each one:
 
 1. Every style the view draws (bold, italic, faint, blink, inverse, invisible, strikethrough, overline, underline), true and palette colours, blank cells with a background, wide and combining text, and a visible cursor away from the text. The view attaches after this step, so it is drawn as a fresh screen.
-2. Changes the view draws cell by cell: a hidden cursor, a wide character overwritten by two narrow ones, a shorter line, new colour on old text, a wide character where nothing was, and a background taken away.
+2. Changes the view draws cell by cell: a hidden cursor, a wide character overwritten by two narrow ones, a shorter line, new colour on old text, a wide character where nothing was, a background taken away, and the rest of a line erased with a background colour.
 3. The alternate screen.
 4. Back to the first screen, with the cursor shown again.
+5. The cursor hidden again.
 
-It also checks that the status line names the role, and that detaching leaves the alternate screen, shows the cursor, ends mouse reporting and hands the terminal back to a shell that runs a command.
+It also waits for the status line to name the role. It then checks that detaching leaves the alternate screen, shows the cursor the view hid for step 5, and hands the terminal back to a shell that runs a command. A failed comparison names the differing cells, up to three per row. A refusal for a moment from a busy owner is retried until the 8 s limit.
 
-Each part was broken on purpose, one at a time, and the test failed at the step that exercises it, naming the cell:
+These parts were broken on purpose, one at a time, on macOS, and the test failed at the step that exercises each one:
 - each of the nine style codes;
-- blank cells drawn after a change;
-- showing the cursor;
-- the second half of a wide character;
+- palette colours;
 - foreground and background swapped;
-- leaving the alternate screen on detach.
+- blank cells drawn after a change;
+- a background on blank cells (caught at step 2, by the erased line);
+- the second half of a wide character;
+- showing the cursor;
+- the role in the status line;
+- leaving the alternate screen on detach;
+- showing the cursor on detach.
 
-The output of those breaks was not logged.
+The first version of the detach check passed without the view showing the cursor, because the cursor was already visible; the read-only review found that, and step 5 is the fix. Not broken on purpose: combining text, and the switch to the alternate screen. The output of those breaks was not logged.
 
-It passed three runs in a row on macOS arm64 and on Ubuntu 24.04 aarch64; on Linux, breaking how the view draws blank cells after a change also failed it. Each run takes about a second.
+Three runs in a row passed on macOS arm64 and on Ubuntu 24.04 aarch64, at under a second each ([log](results/attached-view.log)). On Linux, breaking how the view draws blank cells after a change also failed it.
 
 Not checked:
 - a view smaller than the host's terminal, where the view cuts rows and columns off;
+- resizing the view's own terminal while it watches;
 - a wide character in the last column, which the view leaves out;
 - underline styles other than a single line, which the view draws as one;
 - the history pages;
-- the view while it holds control (mouse, resize, typing);
+- the view after the stream ends or the host ends it with an error;
+- the view while it holds control: mouse reporting, resize, typing. An observer never turns mouse reporting on, so turning it off on detach is not tested either;
 - other terminals: the judge is the engine the host itself uses, not Terminal.app, VTE or another emulator.
 
-The comparison reads a blank cell as a space, as it looks.
+The comparison reads a blank cell as a space, because the view draws an empty cell as a space and the two look the same.
 
 ## Input receipts
 
