@@ -2428,13 +2428,16 @@ mod ssh_route {
         })
     }
 
+    /// One relayed connection: its two sockets, and whether it was cut.
+    type Relayed = (Arc<AtomicBool>, TcpStream, TcpStream);
+
     /// A TCP relay between the client and sshd that can hold either direction, or cut.
     struct Proxy {
         port: u16,
         up: Arc<AtomicBool>,
         down: Arc<AtomicBool>,
-        cut: Arc<AtomicBool>,
-        streams: Arc<Mutex<Vec<TcpStream>>>,
+        closed: Arc<AtomicBool>,
+        connections: Arc<Mutex<Vec<Relayed>>>,
     }
     impl Proxy {
         fn to(target: u16) -> R<Proxy> {
@@ -2443,43 +2446,63 @@ mod ssh_route {
                 port: listener.local_addr()?.port(),
                 up: Default::default(),
                 down: Default::default(),
-                cut: Default::default(),
-                streams: Default::default(),
+                closed: Default::default(),
+                connections: Default::default(),
             };
-            let (up, down, cut, streams) = (
+            let (up, down, closed, connections) = (
                 p.up.clone(),
                 p.down.clone(),
-                p.cut.clone(),
-                p.streams.clone(),
+                p.closed.clone(),
+                p.connections.clone(),
             );
             thread::spawn(move || {
                 for client in listener.incoming().flatten() {
-                    if cut.load(Ordering::SeqCst) {
+                    if closed.load(Ordering::SeqCst) {
                         break;
                     }
                     let Ok(server) = TcpStream::connect(("127.0.0.1", target)) else {
                         continue;
                     };
-                    let (Ok(c2), Ok(s2)) = (client.try_clone(), server.try_clone()) else {
+                    let (Ok(c2), Ok(s2), Ok(c3), Ok(s3)) = (
+                        client.try_clone(),
+                        server.try_clone(),
+                        client.try_clone(),
+                        server.try_clone(),
+                    ) else {
                         continue;
                     };
-                    streams.lock().unwrap().extend([c2, s2]);
-                    let (Ok(c3), Ok(s3)) = (client.try_clone(), server.try_clone()) else {
-                        continue;
-                    };
+                    let cut = Arc::new(AtomicBool::new(false));
+                    connections.lock().unwrap().push((cut.clone(), c2, s2));
                     pump(c3, server, up.clone(), cut.clone());
-                    pump(s3, client, down.clone(), cut.clone());
+                    pump(s3, client, down.clone(), cut);
                 }
             });
             Ok(p)
         }
-        fn cut(&self) {
-            self.cut.store(true, Ordering::SeqCst);
-            for s in self.streams.lock().unwrap().drain(..) {
-                let _ = s.shutdown(Shutdown::Both);
+        /// Cuts the connections there are, dropping what is held, and lets new ones
+        /// through unheld.
+        fn cut_connections(&self) {
+            for (cut, a, b) in self.connections.lock().unwrap().drain(..) {
+                cut.store(true, Ordering::SeqCst);
+                let _ = a.shutdown(Shutdown::Both);
+                let _ = b.shutdown(Shutdown::Both);
             }
-            // Wake the accepting thread so it sees the cut and stops.
+            self.up.store(false, Ordering::SeqCst);
+            self.down.store(false, Ordering::SeqCst);
+        }
+        /// Cuts the connections there are and accepts no more.
+        fn cut(&self) {
+            self.closed.store(true, Ordering::SeqCst);
+            self.cut_connections();
+            // Wake the accepting thread so it sees it is closed and stops.
             let _ = TcpStream::connect(("127.0.0.1", self.port));
+        }
+    }
+    impl Drop for Proxy {
+        fn drop(&mut self) {
+            if !self.closed.load(Ordering::SeqCst) {
+                self.cut();
+            }
         }
     }
     /// Copies one direction; while `held`, keeps what it read instead of passing it on.
@@ -2785,6 +2808,143 @@ mod ssh_route {
                 .any(|r| r.as_str().unwrap().contains("printf mac > over-app")),
             "{watched}"
         );
+        Ok(())
+    }
+
+    /// A running app, its standard error read line by line as it comes; stopped if a
+    /// test ends before reading its report.
+    #[cfg(target_os = "macos")]
+    struct App {
+        child: Option<Child>,
+        lines: std::sync::mpsc::Receiver<String>,
+    }
+    #[cfg(target_os = "macos")]
+    impl Drop for App {
+        fn drop(&mut self) {
+            if let Some(mut c) = self.child.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+    }
+    /// The app over SSH through `port`, waiting 1.5 s between taking control and
+    /// submitting `text`: the test's window to hold the connection.
+    #[cfg(target_os = "macos")]
+    fn spawn_app(l: &Lab, id: &str, s: &Sshd, port: u16, text: &str) -> R<App> {
+        let app = repository_root()?.join(".build/kajo-client-app");
+        if !app.is_file() {
+            return Err(format!("{} is missing: run `make client-app`", app.display()).into());
+        }
+        let mut child = Command::new(&app)
+            .args(["--self-test", id, text, "--ssh"])
+            .arg(format!("127.0.0.1:{port}"))
+            .args([&s.user, &s.key_file])
+            .arg(l.d.join("ssh/host.pub"))
+            .arg(relay_command(l))
+            .args(["--wait-before-submit", "1500"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let err = child.stderr.take().ok_or("no standard error")?;
+        let (tx, lines) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            use std::io::BufRead;
+            for line in std::io::BufReader::new(err).lines().map_while(Result::ok) {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        Ok(App {
+            child: Some(child),
+            lines,
+        })
+    }
+    /// Until the app says it has heard it has control: only then is the window open.
+    #[cfg(target_os = "macos")]
+    fn heard_control(app: &App) -> R<()> {
+        let end = Instant::now() + Duration::from_secs(10);
+        loop {
+            let left = end.saturating_duration_since(Instant::now());
+            let line = app
+                .lines
+                .recv_timeout(left)
+                .map_err(|_| "the app never said it has control")?;
+            if line.contains(r#""progress":"controller""#) {
+                return Ok(());
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    fn app_report(mut app: App) -> R<(serde_json::Value, bool)> {
+        let status = app.child.take().ok_or("no app")?.wait()?;
+        // The reader ends with the app's standard error; its last line is the report.
+        let last = app.lines.iter().last().unwrap_or_default();
+        let report = serde_json::from_str(&last)
+            .map_err(|e| format!("the app's last line was {last:?}: {e}"))?;
+        Ok((report, status.success()))
+    }
+    /// After a cut: "may have been sent", then a new session observing, and the host
+    /// still counting `count` a second later.
+    #[cfg(target_os = "macos")]
+    fn reconnected_without_resending(l: &Lab, id: &str, app: App, count: u64) -> R<()> {
+        let (report, ok) = app_report(app)?;
+        assert!(!ok, "the self-test cannot finish after a cut: {report}");
+        assert_eq!(report["receipt"]["state"], "may-have-been-sent", "{report}");
+        let again = &report["reconnected"];
+        assert_eq!(
+            (&again["role"], &again["status"]),
+            (&serde_json::json!("observer"), &serde_json::json!("live")),
+            "{report}"
+        );
+        assert!(again["sequence"].as_i64().unwrap_or(-1) >= 0, "{report}");
+        thread::sleep(Duration::from_secs(1));
+        assert_eq!(submitted(l, id)?, count);
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_mac_app_after_a_cut_before_the_host_took_it_reconnects_and_sends_nothing() -> R<()> {
+        let l = lab("xa")?;
+        let id = l.cli(&["create", "app-cut-a", l.d.to_str().unwrap()])?;
+        let _cleanup = Cleanup(&l, &id);
+        let s = sshd(&l)?;
+        let proxy = Proxy::to(s.port)?;
+        let app = spawn_app(&l, &id, &s, proxy.port, "printf a >> app-cut-a\n")?;
+        // Once the app has heard it has control, hold its way to the host: its
+        // submission, 1.5 s later, is held there; then cut.
+        heard_control(&app)?;
+        proxy.up.store(true, Ordering::SeqCst);
+        thread::sleep(Duration::from_millis(2500));
+        proxy.cut_connections();
+        reconnected_without_resending(&l, &id, app, 0)?;
+        assert!(!l.d.join("app-cut-a").exists(), "the held submission ran");
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_mac_app_after_a_cut_after_the_host_wrote_it_reconnects_and_sends_nothing_more() -> R<()>
+    {
+        let l = lab("xb")?;
+        let id = l.cli(&["create", "app-cut-b", l.d.to_str().unwrap()])?;
+        let _cleanup = Cleanup(&l, &id);
+        let s = sshd(&l)?;
+        let proxy = Proxy::to(s.port)?;
+        let text = "printf b >> app-cut-b\n";
+        let app = spawn_app(&l, &id, &s, proxy.port, text)?;
+        // Once the app has heard it has control, hold the way back: the host writes
+        // the submission 1.5 s later, and its receipt is held; then cut.
+        heard_control(&app)?;
+        proxy.down.store(true, Ordering::SeqCst);
+        wait_for("the host to write the submission", || {
+            submitted(&l, &id).is_ok_and(|n| n == text.len() as u64)
+        })?;
+        proxy.cut_connections();
+        reconnected_without_resending(&l, &id, app, text.len() as u64)?;
+        assert_eq!(l.file("app-cut-b")?, "b");
         Ok(())
     }
 }
