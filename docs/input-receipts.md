@@ -1,6 +1,6 @@
 # Input receipts: what happened to my input?
 
-**Kajo 0.3.0 / Salomoniko step 2 · design proposal, not implemented.** This page proposes the wire and client rules for step 2 of [Salomoniko](salomoniko.md#implementation-order-and-proof): "Make input truth observable." It applies the [operation contract](execution-backbone.md#operation-contract) for **Send terminal input** to the experimental [KPT1 owner and relay](persistent-v0/contract.md). The four decisions at the end need a person's answer before any code.
+**Kajo 0.3.0 / Salomoniko step 2 · decided 11 December 2026 and built; evidence and limits in [validation](persistent-v0/validation.md#input-receipts).** This page proposes the wire and client rules for step 2 of [Salomoniko](salomoniko.md#implementation-order-and-proof): "Make input truth observable." It applies the [operation contract](execution-backbone.md#operation-contract) for **Send terminal input** to the experimental [KPT1 owner and relay](persistent-v0/contract.md). Yair decided the four questions at the end on 11 December 2026.
 
 ## Today
 
@@ -20,6 +20,8 @@ For each submission, a client shows exactly one of these, and changes it only on
 | Written | Receipt: all *n* bytes entered the terminal driver | Watch the screen |
 | Partly written | Receipt: *k* of *n* bytes entered, then it stopped | Inspect the live command line; never resend the rest |
 | Refused | Receipt: nothing was written, with the reason | Edit; sending again is a new request |
+| Busy | Receipt: another submission to this terminal is still outstanding; nothing was written | Wait for the first one's receipt |
+| Duplicate | Receipt: this request id was already used and its outcome is no longer known; nothing was written | Look at the screen; never resend |
 | May have been sent | No receipt before the connection ended | Reconnect and look; never resent automatically |
 
 "Written" means the PTY driver accepted the bytes. It does not mean a program read them, acted on them, or finished.
@@ -28,20 +30,28 @@ For each submission, a client shows exactly one of these, and changes it only on
 
 Three additions. `kajo.cells/1` and the meaning of `INPUT` and its ACK stay as they are, so the desktop presenter's live typing and old clients are unchanged.
 
-- **`FEATURES` (op 23)**, client → relay and relay → owner, sent once after attaching. The reply lists capabilities, e.g. `receipt-v1`. An old relay answers "operation denied for attachment" and an old owner "unsupported operation", both before any effect. The client then knows Send is unavailable: a draft can be composed but not submitted.
-- **`SUBMIT` (op 24)**, client → relay → owner. Data: a request id (u64, chosen by the client, unique per attachment), then the bytes (at most 8 KiB with the id). The owner admits it like `INPUT`: current incarnation, current lease, not busy, not empty. It also refuses an id it has already seen from this lease (decision 2). Then it calls `write_within`.
-- **`RECEIPT` (frame kind 25)**, owner → relay → client, forwarded unchanged. Exactly one per `SUBMIT` the owner received. Its sequence is the owner's after the write, so the client knows which screen cut the input preceded. Payload: request id u64, outcome u8 (0 refused, 1 written, 2 partly written), bytes written u32, bytes submitted u32, reason text. The client shows the text only after `clean`.
+- **`FEATURES` (op 23)**, client → relay and relay → owner, sent once after attaching. The owner answers with its capabilities, `receipt-v1`; the relay replies with a `FEATURES` frame listing those it can carry. An old relay answers "operation denied for attachment" and an old owner "unsupported operation", both before any effect, and the relay then replies with an empty list. Either way the client knows Send is unavailable: a draft can be composed but not submitted.
+- **`SUBMIT` (op 24)**, client → relay → owner. Data: a request id (u64, chosen by the client, random), then the text (at most 8,184 bytes). The owner answers every `SUBMIT` whose id it could read with exactly one receipt. A request it never took (its call queue full, the terminal stopped) gets an error instead, which the relay turns into "refused"; nothing was written.
+- **`RECEIPT` (frame kind 25)**, owner → relay → client. Its sequence is the owner's after the write, so the client knows which screen cut the input preceded. Payload: request id u64; outcome u8; flags u8 (bit 0: a repeat of an earlier receipt); bytes written u32; bytes submitted u32; reason text, which the client shows only after `clean`.
 
-The owner's outcome follows `write_within` exactly:
-- Every admission refusal gives **refused** with 0 bytes.
-- A write that stops after *k* bytes gives **partly written** with *k* of *n*.
-- A complete write gives **written** with *n*.
+| Outcome | Code | Who says so, and when |
+|---|---|---|
+| Refused | 0 | Owner: stale incarnation, no current lease, terminal ended, empty text, the caller gone before the owner reached it (its socket, asked at that moment), or not one byte accepted. Relay: read-only attachment, owner unreachable before the request was sent, owner queue full. Nothing was written. |
+| Written | 1 | Owner: all *n* bytes entered the terminal driver. |
+| Partly written | 2 | Owner: *k* of *n* bytes entered, then the program stopped reading or the write failed. |
+| Busy | 3 | Relay: this attachment already has a submission outstanding. Nothing was written; nothing is queued. |
+| Duplicate | 4 | Owner: the id was used before and its receipt is no longer kept. Nothing was written. |
+| Unknown | 5 | Relay: the request reached the owner's socket but its answer was lost. The client shows "may have been sent". |
 
-A reply lost on the way never becomes a receipt.
+**Repeats (decision 2).** The owner remembers every id its terminal session has answered (eight bytes each; the session ends with the owner) and keeps the last 64 receipts. A repeated id is never written again: it gets its original receipt, flagged as a repeat, or **duplicate** once that receipt is no longer kept. A stale incarnation is refused first. A repeat gets its original receipt even without the current lease: nothing is written either way, and "refused" would say the text was not written when it may have been.
+
+**One in flight (decision 3).** Only the current lease holder can submit, the owner serves calls one at a time, and the relay holds at most one submission per attachment: a second is answered **busy** at once, not queued. Together that is one outstanding submission per terminal session; other terminals are unaffected. The relay makes the owner call on its own thread, so lease renewals keep flowing meanwhile; typing (`INPUT`, `KEY`, `MOUSE`) is refused until the receipt, so Enter cannot overtake the submission and run the line before it. Resizing is not refused.
+
+The owner reports the total it has written for submissions as `submitted=` in `inspect`: the host-side count the proofs compare with what clients say.
 
 ## Client rules
 
-1. **One submission in flight per attachment.** The next waits for a receipt or for the connection's end.
+1. **One submission in flight.** The next is submitted only after a receipt or the connection's end.
 2. **No receipt before the connection ends: "may have been sent".** Keep that text apart from any new draft. Never resend it, even to the same handle after reconnecting, and attach as an observer again.
 3. **A receipt for an id the client is not waiting for is ignored,** as are frames from a retired attachment.
 4. **A peer without `receipt-v1` may still be observed.** It never offers confirmed Send.
@@ -61,16 +71,16 @@ A reply lost on the way never becomes a receipt.
 - The client state machine, with every frame order and a loss at each point.
 
 **On a real owner (lifecycle):**
-1. Written: a receipt of *n*, and the host's byte count grows by *n*.
+1. Written: a receipt of *n*, and the host's `submitted=` count grows by *n*.
 2. The program is not reading: partly written, *k* of *n*.
-3. No lease, an expired lease, a stale handle, a busy owner: refused, and the host's byte count is unchanged.
+3. No lease, an expired lease, a stale incarnation: refused, and the host's count is unchanged. A repeated id: the original receipt, flagged, and the count unchanged.
 4. Cut the route before admission, and again after the write but before the receipt. Both clients say "may have been sent"; the host counts differ (0 and *n*). Reconnecting sends zero extra copies.
 5. Under an output flood and bulk history paging, the receipt still arrives within a bound.
 6. An old relay or owner: `FEATURES` refused, Send unavailable, observation unaffected.
 
-## Decisions for review
+## Decisions (Yair, 11 December 2026)
 
-1. **New `SUBMIT`/`RECEIPT` alongside `INPUT`**, rather than changing what `INPUT` and its ACK mean. Proposed: new. Legacy ACKs and errors cannot be reinterpreted safely (backbone, "Where today's implementation stops").
-2. **The owner refuses a repeated request id.** It keeps the last 64 ids per lease. Proposed: yes. The client never resends, but this makes a relay bug or replay harmless at the one place that writes.
-3. **One submission in flight per attachment.** Proposed: yes. It keeps the order and the bound simple; pipelining can come later if a measurement asks for it.
-4. **Text submissions only in v1.** Proposed: yes. Keys and live typing keep today's path.
+1. **New operations alongside `INPUT`: approved.** `INPUT` keeps its meaning. A submission has its own lifecycle, acknowledgement and failure semantics, so it gets its own operation.
+2. **The owner refuses repeated request ids: approved.** The owner prevents duplicate submissions. A repeated id never causes a second submission; it gets the previous outcome if that is still known, and otherwise an explicit duplicate answer. A lost acknowledgement never triggers an implicit resubmission.
+3. **One submission in flight: approved.** One outstanding submission per terminal session. Further submissions get an explicit busy answer; no implicit queueing in v1. Independent terminal sessions keep working concurrently.
+4. **Text only in v1: approved.** Keys, mouse, resize and interrupt keep today's path.

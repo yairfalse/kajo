@@ -399,6 +399,7 @@
         "Experiments/PersistentTerminal/src/main.rs",
         "Experiments/PersistentTerminal/src/protocol.rs",
         "Experiments/PersistentTerminal/src/registry.rs",
+        "Experiments/PersistentTerminal/src/submit.rs",
         "Experiments/PersistentTerminal/src/view.rs",
         "Experiments/PersistentTerminal/src/wire.rs",
         "Experiments/PersistentTerminal/tests/lifecycle.rs",

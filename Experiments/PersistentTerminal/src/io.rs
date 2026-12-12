@@ -383,9 +383,33 @@ pub fn stop_groups(master: &File, child: &Child) -> io::Result<usize> {
 pub fn same(a: &[u8; 32], b: &[u8; 32]) -> bool {
     a.iter().zip(b).fold(0, |d, (x, y)| d | (x ^ y)) == 0
 }
-/// Writes all of `b` to a non-blocking terminal, waiting up to `patience` in total for
-/// the program to read. The error says how much went in: the caller must not resend.
-pub fn write_within(mut f: &File, b: &[u8], patience: std::time::Duration) -> io::Result<()> {
+/// Whether the other end of `s` has closed, asked without blocking or consuming
+/// anything: a peek that finds the end of the stream.
+pub fn peer_closed(s: &UnixStream) -> bool {
+    let mut b = [0u8; 1];
+    let n = unsafe {
+        libc::recv(
+            s.as_raw_fd(),
+            b.as_mut_ptr().cast(),
+            1,
+            libc::MSG_PEEK | libc::MSG_DONTWAIT,
+        )
+    };
+    n == 0
+        || (n < 0
+            && !matches!(
+                io::Error::last_os_error().kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+            ))
+}
+/// Writes as much of `b` as the terminal accepts within `patience`, and says how much
+/// that was. The count is exact: these bytes entered the terminal driver. Any error
+/// comes with the count before it.
+pub fn write_counted(
+    mut f: &File,
+    b: &[u8],
+    patience: std::time::Duration,
+) -> (usize, Option<io::Error>) {
     let deadline = std::time::Instant::now() + patience;
     let mut done = 0;
     while done < b.len() {
@@ -405,24 +429,27 @@ pub fn write_within(mut f: &File, b: &[u8], patience: std::time::Duration) -> io
                 };
                 unsafe { libc::poll(&mut p, 1, left.as_millis() as i32) };
             }
-            Err(e) => {
-                return Err(io::Error::new(
-                    e.kind(),
-                    format!(
-                        "{done} of {} bytes reached the terminal, then: {e}; do not retry",
-                        b.len()
-                    ),
-                ));
-            }
+            Err(e) => return (done, Some(e)),
         }
     }
-    if done == b.len() {
-        Ok(())
-    } else {
-        Err(bad(&format!(
+    (done, None)
+}
+/// Writes all of `b` to a non-blocking terminal, waiting up to `patience` in total for
+/// the program to read. The error says how much went in: the caller must not resend.
+pub fn write_within(f: &File, b: &[u8], patience: std::time::Duration) -> io::Result<()> {
+    match write_counted(f, b, patience) {
+        (done, None) if done == b.len() => Ok(()),
+        (done, None) => Err(bad(&format!(
             "the program is not reading: {done} of {} bytes reached the terminal; do not retry",
             b.len()
-        )))
+        ))),
+        (done, Some(e)) => Err(io::Error::new(
+            e.kind(),
+            format!(
+                "{done} of {} bytes reached the terminal, then: {e}; do not retry",
+                b.len()
+            ),
+        )),
     }
 }
 #[cfg(test)]
@@ -555,6 +582,43 @@ mod writes {
             .unwrap_or_else(|| panic!("no byte count in: {e}"));
         assert!(e.contains(" of 1048576 bytes reached the terminal"), "{e}");
         assert!(n > 0 && n < 1 << 20, "{e}");
+    }
+    #[test]
+    fn a_counted_write_says_exactly_how_many_bytes_went_in() {
+        let (mut r, w) = pipe();
+        // Nobody reads: some of it fits in the pipe, the rest does not.
+        let (n, e) = write_counted(
+            &w,
+            &vec![7u8; 1 << 20],
+            std::time::Duration::from_millis(30),
+        );
+        assert!(e.is_none() && n > 0 && n < 1 << 20, "{n} {e:?}");
+        let mut got = vec![0; n + 1];
+        let mut read = 0;
+        use std::io::Read;
+        unsafe { libc::fcntl(r.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) };
+        while let Ok(k) = r.read(&mut got[read..]) {
+            if k == 0 {
+                break;
+            }
+            read += k;
+        }
+        assert_eq!(read, n, "the count is what the reader can read, no more");
+        // Everything fits: the whole count.
+        let (n, e) = write_counted(&w, b"abc", std::time::Duration::from_millis(30));
+        assert_eq!((n, e.is_none()), (3, true));
+    }
+    #[test]
+    fn a_closed_peer_is_seen_at_once_and_an_open_one_is_not() {
+        let (a, b) = UnixStream::pair().unwrap();
+        assert!(!peer_closed(&a), "open, nothing sent");
+        (&b).write_all(b"x").unwrap();
+        assert!(!peer_closed(&a), "open, data waiting");
+        // A caller's request is read whole before this question is asked.
+        let mut x = [0u8; 1];
+        (&a).read_exact(&mut x).unwrap();
+        drop(b);
+        assert!(peer_closed(&a), "closed");
     }
     #[test]
     fn secrets_compare_equal_only_when_every_byte_matches() {

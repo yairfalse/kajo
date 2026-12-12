@@ -1,8 +1,8 @@
 use crate::{
-    bad, io, lease,
+    Rpc, bad, io, lease,
     protocol::*,
     registry::{secret, send},
-    rpc, view, wire,
+    rpc, rpc_frame, submit, view, wire,
 };
 use std::{
     env,
@@ -46,6 +46,8 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str) -> Result<()> {
         Command(u8, Vec<u8>),
         Done,
         Lost,
+        /// The outstanding submission has its receipt.
+        Submitted,
     }
     let (tx, rx) = mpsc::sync_channel(8);
     // Read the view from now on, so the owner never waits on it.
@@ -70,6 +72,7 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str) -> Result<()> {
             _ => return Err(bad("host unavailable, terminal outcome unknown")),
         }
     }
+    let submitted = tx.clone();
     thread::spawn(move || {
         let mut r = std::io::stdin().lock();
         while let Ok((op, _, b)) = super::protocol::read_max(&mut r, 8192) {
@@ -80,6 +83,8 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str) -> Result<()> {
         let _ = tx.send(Msg::Done);
     });
     let mut token = None;
+    // One submission outstanding per attachment (docs/input-receipts.md, decision 3).
+    let mut outstanding = false;
 
     let result = (|| {
         if policy == "control" {
@@ -122,6 +127,63 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str) -> Result<()> {
                                 }
                                 emit(&out, ACK, 0, b"observer")?;
                             }
+                            FEATURES => {
+                                // Carry receipts only when the owner offers them.
+                                let offered = query(FEATURES, [0; 32], vec![])
+                                    .is_ok_and(|f| f.as_slice() == RECEIPT_V1);
+                                emit(&out, FEATURES, 0, if offered { RECEIPT_V1 } else { b"" })?
+                            }
+                            SUBMIT => {
+                                if b.len() < 8 {
+                                    return Err(bad("malformed submission"));
+                                }
+                                let id = u64::from_le_bytes(b[..8].try_into().unwrap());
+                                let total = (b.len() - 8) as u32;
+                                let refuse = |outcome, why: &str| {
+                                    emit(&out, RECEIPT, 0, &relay_receipt(id, total, outcome, why))
+                                };
+                                match token {
+                                    None => {
+                                        refuse(Outcome::Refused, "read-only: take control first")?
+                                    }
+                                    Some(_) if outstanding => refuse(
+                                        Outcome::Busy,
+                                        "another submission to this terminal is outstanding",
+                                    )?,
+                                    Some(key) => {
+                                        // On its own thread: renewals and other control
+                                        // keep flowing while the owner writes.
+                                        outstanding = true;
+                                        let (out, done, dir) =
+                                            (out.clone(), submitted.clone(), dir.to_path_buf());
+                                        thread::spawn(move || {
+                                            let answer = rpc_frame(
+                                                &dir,
+                                                Req {
+                                                    op: SUBMIT,
+                                                    key,
+                                                    inc,
+                                                    data: b,
+                                                },
+                                            );
+                                            let (seq, receipt) = receipt_from(id, total, answer);
+                                            // Clear the outstanding mark before the client
+                                            // can see the receipt: the queue is in order,
+                                            // so its next submission comes after it.
+                                            let _ = done.send(Msg::Submitted);
+                                            let _ = emit(&out, RECEIPT, seq, &receipt);
+                                        });
+                                    }
+                                }
+                            }
+                            // Typing could overtake the submission on its way and,
+                            // with Enter, run the line before the submitted text
+                            // arrives: refuse it until the receipt, without queueing.
+                            INPUT | KEY | MOUSE if outstanding => {
+                                return Err(bad(
+                                    "a submission is outstanding; nothing was typed; wait for its receipt",
+                                ));
+                            }
                             INPUT | KEY | SIZE | MOUSE => {
                                 query(
                                     op,
@@ -137,6 +199,7 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str) -> Result<()> {
                         emit(&out, ERR, 0, e.to_string().as_bytes())?
                     }
                 }
+                Ok(Msg::Submitted) => outstanding = false,
                 Ok(Msg::Lost) => return Err(bad("host unavailable, terminal outcome unknown")),
                 Ok(Msg::Done) | Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -165,6 +228,66 @@ fn pty_ended(status: Result<Vec<u8>>) -> Result<bool> {
         Some("true") => Ok(true),
         Some("false") => Ok(false),
         _ => Err(bad("terminal state unknown: no end-of-stream field")),
+    }
+}
+/// A receipt the relay gives itself, for a submission the owner never wrote.
+fn relay_receipt(id: u64, total: u32, outcome: Outcome, why: &str) -> Vec<u8> {
+    Receipt {
+        id,
+        outcome,
+        repeat: false,
+        written: 0,
+        total,
+        why: why.into(),
+    }
+    .encode()
+}
+/// The receipt to pass on for one submission, from the owner's answer: its own
+/// receipt for this id unchanged; "refused" when it refused the request before
+/// taking it or the request never left; "unknown" when the answer was lost or is
+/// not a receipt for this id.
+fn receipt_from(
+    id: u64,
+    total: u32,
+    answer: std::result::Result<(u8, u64, Vec<u8>), Rpc>,
+) -> (u64, Vec<u8>) {
+    match answer {
+        Ok((RECEIPT, seq, p))
+            if Receipt::decode(&p).is_some_and(|r| r.id == id && r.total == total) =>
+        {
+            (seq, p)
+        }
+        Ok((ERR, _, p)) => (0, relay_receipt(id, total, Outcome::Refused, &clean(&p))),
+        Err(Rpc::NotSent(e)) => (
+            0,
+            relay_receipt(
+                id,
+                total,
+                Outcome::Refused,
+                &format!("terminal unavailable: {}", clean(e.to_string().as_bytes())),
+            ),
+        ),
+        Err(Rpc::Lost(e)) => (
+            0,
+            relay_receipt(
+                id,
+                total,
+                Outcome::Unknown,
+                &format!(
+                    "no answer from the terminal ({}); it may have been sent",
+                    clean(e.to_string().as_bytes())
+                ),
+            ),
+        ),
+        Ok(_) => (
+            0,
+            relay_receipt(
+                id,
+                total,
+                Outcome::Unknown,
+                "the terminal's answer was not a receipt for this submission; it may have been sent",
+            ),
+        ),
     }
 }
 /// Passes the owner's view frames on until its end (true) or until the view breaks.
@@ -251,7 +374,7 @@ fn start(alias: Option<&str>) -> Result<Child> {
         .stdout(Stdio::piped())
         .spawn()
 }
-const HELP: &str = "kajo terminal [--ssh ALIAS] new NAME [HOST_DIRECTORY [PROJECT]] | create NAME [HOST_DIRECTORY [PROJECT]] | list | inspect HANDLE | attach HANDLE [--control|--observe] | watch HANDLE [--until SEQUENCE | --quiet MS] [--timeout MS] | history HANDLE [START [LIMIT [SEQUENCE]]] | search HANDLE TEXT | result HANDLE FILE:LINE MESSAGE | stop HANDLE | remove HANDLE [--lost]\nAttached view: Ctrl-] d detach, Ctrl-] a take control, Ctrl-] r release, Ctrl-] h history. An observer never changes the PTY.";
+const HELP: &str = "kajo terminal [--ssh ALIAS] new NAME [HOST_DIRECTORY [PROJECT]] | create NAME [HOST_DIRECTORY [PROJECT]] | list | inspect HANDLE | attach HANDLE [--control|--observe] | watch HANDLE [--until SEQUENCE | --quiet MS] [--timeout MS] | send HANDLE TEXT [--timeout MS] | history HANDLE [START [LIMIT [SEQUENCE]]] | search HANDLE TEXT | result HANDLE FILE:LINE MESSAGE | stop HANDLE | remove HANDLE [--lost]\nAttached view: Ctrl-] d detach, Ctrl-] a take control, Ctrl-] r release, Ctrl-] h history. An observer never changes the PTY.";
 pub(super) fn front(mut a: Vec<String>) -> Result<()> {
     if a.is_empty() || a == ["--help"] {
         println!("{HELP}");
@@ -292,6 +415,9 @@ pub(super) fn front(mut a: Vec<String>) -> Result<()> {
     }
     if a.first().is_some_and(|x| x == "watch") {
         return watch_command(alias.as_deref(), &a[1..]);
+    }
+    if a.first().is_some_and(|x| x == "send") {
+        return send_command(alias.as_deref(), &a[1..]);
     }
     let attach = a.first().is_some_and(|x| x == "attach");
     if attach {
@@ -342,6 +468,151 @@ pub(super) fn front(mut a: Vec<String>) -> Result<()> {
         return Err(bad("connection ended without confirmation"));
     }
     Ok(())
+}
+/// `send HANDLE TEXT [--timeout MS]`: takes control, submits TEXT once and prints
+/// what happened to it as JSON (docs/input-receipts.md). Exit 0 only when every byte
+/// was written. Never resends: without a receipt it says "may have been sent".
+fn send_command(alias: Option<&str>, args: &[String]) -> Result<()> {
+    let (handle, text, rest) = match args {
+        [h, t, rest @ ..] => (h, t, rest),
+        _ => return Err(bad(HELP)),
+    };
+    let timeout = match rest {
+        [] => Duration::from_secs(10),
+        [f, v] if f == "--timeout" => {
+            Duration::from_millis(v.parse().map_err(|_| bad("invalid timeout"))?)
+        }
+        _ => return Err(bad(HELP)),
+    };
+    let mut c = start(alias)?;
+    let mut w = c.stdin.take().unwrap();
+    let r = c.stdout.take().unwrap();
+    send(
+        &mut w,
+        CAPS,
+        0,
+        &serde_json::to_vec(&["attach", handle.as_str(), "control"])?,
+    )?;
+    let id = u64::from_le_bytes(io::random::<8>()?);
+    let (composer, sequence, problem) = submit_once(r, &mut w, id, text.as_bytes(), timeout);
+    // Closing the request side ends the relay, which releases control. Kill it only
+    // if it does not end: a killed relay leaves its lease to expire.
+    drop(w);
+    let end = Instant::now() + Duration::from_secs(3);
+    while c.try_wait()?.is_none() {
+        if Instant::now() > end {
+            let _ = c.kill();
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let _ = c.wait();
+    println!("{}", submit_json(&composer, sequence, problem.as_deref()));
+    send_verdict(composer.shown())
+}
+/// The exit of `send`, in words that never contradict the state it printed.
+fn send_verdict(shown: &submit::Shown) -> Result<()> {
+    use submit::Shown::*;
+    Err(bad(match shown {
+        Written { .. } => return Ok(()),
+        MayHaveBeenSent { .. } => "no receipt: it may have been sent; do not resend it",
+        Partly { .. } => "partly written; do not resend the rest",
+        Draft | Sending => "nothing was submitted; see state",
+        Refused { .. } | Busy { .. } | Duplicate { .. } => "nothing was written; see state",
+    }))
+}
+/// Attaches, learns whether the peer carries receipts, submits once and waits for the
+/// receipt or the end. Returns the composer, the receipt's host sequence, and why
+/// nothing could be submitted.
+fn submit_once(
+    mut reader: impl Read + Send + 'static,
+    w: &mut impl Write,
+    id: u64,
+    text: &[u8],
+    timeout: Duration,
+) -> (submit::Composer, Option<u64>, Option<String>) {
+    let deadline = Instant::now() + timeout;
+    let mut composer = submit::Composer::default();
+    let (tx, rx) = mpsc::sync_channel::<Incoming>(64);
+    thread::spawn(move || {
+        loop {
+            let r = super::protocol::read(&mut reader);
+            let done = r.is_err();
+            if tx.send(r).is_err() || done {
+                break;
+            }
+        }
+    });
+    enum Step {
+        Control,
+        Features,
+        Receipt,
+    }
+    let mut step = Step::Control;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let frame = match rx.recv_timeout(left) {
+            Ok(Ok(f)) => f,
+            Ok(Err(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                composer.lost("the connection ended before a receipt");
+                return (composer, None, Some("the connection ended".into()));
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                composer.lost("no receipt before the timeout");
+                return (composer, None, Some("timed out".into()));
+            }
+        };
+        match (&step, frame) {
+            (Step::Control, (ACK, _, p)) if p == b"controller" => {
+                if send(w, FEATURES, 0, &[]).is_err() {
+                    return (composer, None, Some("the connection ended".into()));
+                }
+                step = Step::Features;
+            }
+            (Step::Control, (ERR, _, p)) => return (composer, None, Some(clean(&p))),
+            (Step::Features, (FEATURES, _, p)) => composer.features(&p),
+            // A relay that predates receipts refuses the question.
+            (Step::Features, (ERR, _, _)) => composer.legacy(),
+            (Step::Receipt, (RECEIPT, seq, p)) if composer.receipt(&p) => {
+                return (composer, Some(seq), None);
+            }
+            _ => {}
+        }
+        if matches!(step, Step::Features) && composer.shown() == &submit::Shown::Draft {
+            match composer.submit(id, text) {
+                Ok(data) => {
+                    if send(w, SUBMIT, 0, &data).is_err() {
+                        composer.lost("the connection ended while submitting");
+                        return (composer, None, None);
+                    }
+                    step = Step::Receipt;
+                }
+                // Not yet known: wait for the answer. Known and refused: say why.
+                Err(why) if why.starts_with("not yet known") => {}
+                Err(why) => return (composer, None, Some(why.into())),
+            }
+        }
+    }
+}
+fn submit_json(c: &submit::Composer, sequence: Option<u64>, problem: Option<&str>) -> String {
+    use submit::Shown::*;
+    let (state, written, of, why): (_, Option<u32>, Option<u32>, Option<&str>) = match c.shown() {
+        Draft | Sending => ("unavailable", None, None, problem),
+        Written { bytes } => ("written", Some(*bytes), Some(*bytes), None),
+        Partly { written, of, why } => ("partly-written", Some(*written), Some(*of), Some(why)),
+        Refused { why } => ("refused", Some(0), None, Some(why)),
+        Busy { why } => ("busy", Some(0), None, Some(why)),
+        Duplicate { why } => ("duplicate", Some(0), None, Some(why)),
+        MayHaveBeenSent { why } => ("may-have-been-sent", None, None, Some(why)),
+    };
+    serde_json::json!({
+        "state": state,
+        "written": written,
+        "of": of,
+        "sequence": sequence,
+        "why": why.map(|w| clean(w.as_bytes())),
+    })
+    .to_string()
 }
 /// When a headless watcher prints.
 #[derive(Clone, Copy)]
@@ -506,8 +777,8 @@ pub(super) fn watch(
                 },
             ),
             Ok((ACK, _, _)) => attached = true,
-            // A reply to a history request is not part of the view.
-            Ok((PAGE, _, _)) => {}
+            // Replies to history, feature and submission requests are not the view.
+            Ok((PAGE | FEATURES | RECEIPT, _, _)) => {}
             Ok((kind, seq, p)) => {
                 let _ = replica.frame(attachment, kind, seq, &p);
             }
@@ -923,6 +1194,8 @@ fn interactive(w: &mut impl Write, mut reader: impl Read + Send + 'static) -> Re
                     redraw = true;
                     break;
                 }
+                // Not the view: replies to requests this presenter does not make.
+                FEATURES | RECEIPT => {}
                 _ => return Err(bad("invalid update")),
             }
         }
@@ -1115,7 +1388,7 @@ fn drain_end(
                     return Ok(());
                 }
             }
-            ACK | PAGE => {}
+            ACK | PAGE | FEATURES | RECEIPT => {}
             _ => return Err(bad("invalid final update")),
         }
     }
@@ -1207,6 +1480,83 @@ mod final_frames {
         let e = drain_end(&rx, &mut r, g).unwrap_err();
         assert!(e.to_string().contains("projection"), "{e}");
         assert!(matches!(r.status(), view::Status::LastSeen { seq: 7, .. }));
+    }
+}
+#[cfg(test)]
+mod relay_receipts {
+    use super::*;
+    fn owner(outcome: Outcome, written: u32) -> Vec<u8> {
+        Receipt {
+            id: 7,
+            outcome,
+            repeat: false,
+            written,
+            total: 5,
+            why: String::new(),
+        }
+        .encode()
+    }
+    fn io_error() -> std::io::Error {
+        std::io::Error::new(std::io::ErrorKind::TimedOut, "timed out")
+    }
+    #[test]
+    fn the_owners_receipt_passes_unchanged_and_everything_else_is_said_plainly() {
+        // The owner's own receipt for this submission, with its sequence.
+        let r = owner(Outcome::Written, 5);
+        assert_eq!(receipt_from(7, 5, Ok((RECEIPT, 42, r.clone()))), (42, r));
+        let outcome = |answer| Receipt::decode(&receipt_from(7, 5, answer).1).unwrap();
+        // The owner refused the request before taking it (a full queue, say).
+        let r = outcome(Ok((
+            ERR,
+            3,
+            b"owner busy; nothing was done; retry".to_vec(),
+        )));
+        assert_eq!((r.outcome, r.written), (Outcome::Refused, 0));
+        // The request never left: nothing can have been written.
+        let r = outcome(Err(Rpc::NotSent(io_error())));
+        assert_eq!(r.outcome, Outcome::Refused);
+        // It left and its answer was lost: anything may have happened.
+        let r = outcome(Err(Rpc::Lost(io_error())));
+        assert_eq!(r.outcome, Outcome::Unknown);
+        // An answer that is not this submission's receipt proves nothing either.
+        for wrong in [
+            Ok((RECEIPT, 1, owner(Outcome::Written, 5)[..10].to_vec())),
+            Ok((ACK, 1, b"written".to_vec())),
+            Ok((RECEIPT, 1, {
+                let mut r = owner(Outcome::Written, 5);
+                r[0] = 8;
+                r
+            })),
+        ] {
+            assert_eq!(outcome(wrong).outcome, Outcome::Unknown);
+        }
+        // Whatever the relay says carries this submission's id and length.
+        let r = outcome(Err(Rpc::Lost(io_error())));
+        assert_eq!((r.id, r.total), (7, 5));
+    }
+}
+#[cfg(test)]
+mod send_exit {
+    use super::*;
+    #[test]
+    fn a_missing_receipt_is_never_called_not_written() {
+        use submit::Shown::*;
+        assert!(send_verdict(&Written { bytes: 3 }).is_ok());
+        let said = |s| send_verdict(&s).unwrap_err().to_string();
+        let lost = said(MayHaveBeenSent { why: "x".into() });
+        assert!(
+            lost.contains("may have been sent") && !lost.contains("not written"),
+            "{lost}"
+        );
+        assert!(
+            said(Partly {
+                written: 1,
+                of: 3,
+                why: "x".into()
+            })
+            .contains("partly written")
+        );
+        assert!(said(Refused { why: "x".into() }).contains("nothing was written"));
     }
 }
 #[cfg(test)]
