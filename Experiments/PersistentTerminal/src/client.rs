@@ -1261,6 +1261,15 @@ fn submit_draft(
         Err(why) => Err(why),
     })
 }
+/// The note beside a draft: while an Enter waits for the host's answer about
+/// receipts, that wait; otherwise the stored note. Derived, so it never outlives it.
+fn held_note(held: bool, note: Option<&'static str>) -> Option<&'static str> {
+    if held {
+        Some("asking about receipts; sends when answered")
+    } else {
+        note
+    }
+}
 /// Why Enter did not send, short enough to sit beside the draft.
 fn refusal_short(why: &'static str) -> &'static str {
     match why {
@@ -1701,9 +1710,15 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
                 FEATURES => {
                     composer.features(&p);
                     features_known = true;
-                    // Within the limit only: past it the Enter has been withdrawn.
-                    send_now = std::mem::take(&mut send_when_known)
-                        && features_asked.is_some_and(|t| t.elapsed() <= FEATURES_LIMIT);
+                    // Within the limit only: past it the Enter is withdrawn, and says so.
+                    if std::mem::take(&mut send_when_known) {
+                        if features_asked.is_some_and(|t| t.elapsed() <= FEATURES_LIMIT) {
+                            send_now = true;
+                        } else {
+                            draft_note = Some("not sent; Enter again");
+                            redraw = true;
+                        }
+                    }
                 }
                 // Only a receipt for the outstanding submission counts.
                 RECEIPT => {
@@ -1900,7 +1915,7 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
                     Some(d) => draft_line(
                         d,
                         matches!(phase, Phase::Live) && !ended,
-                        draft_note
+                        held_note(send_when_known, draft_note)
                             .map(String::from)
                             .or_else(|| last_outcome.as_ref().map(send_short))
                             .as_deref(),
@@ -1967,7 +1982,7 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
                             Some(d) => draft_line(
                                 d,
                                 matches!(phase, Phase::Live) && !ended,
-                                draft_note
+                                held_note(send_when_known, draft_note)
                                     .map(String::from)
                                     .or_else(|| last_outcome.as_ref().map(send_short))
                                     .as_deref(),
@@ -2066,7 +2081,7 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
                                             Some("the host gave no receipts answer")
                                         } else {
                                             send_when_known = true;
-                                            Some("asking about receipts; sends when answered")
+                                            None
                                         }
                                     }
                                     Err(why) => Some(refusal_short(why)),
@@ -2665,6 +2680,21 @@ mod drafts {
         let line = draft_line(b"echo visible", true, Some(note), 50);
         assert!(line.contains(&"echo visible"[12 - DRAFT_MIN..]), "{line:?}");
         assert_eq!(width(&line), 49, "{line:?}");
+    }
+    #[test]
+    fn a_held_enter_shows_its_wait_only_while_it_is_held() {
+        let waiting = "asking about receipts; sends when answered";
+        assert_eq!(held_note(true, None), Some(waiting));
+        assert_eq!(
+            held_note(true, Some("take control first: Ctrl-] a")),
+            Some(waiting)
+        );
+        // Withdrawn, by a key, a loss or a late answer: the wait is gone with it.
+        assert_eq!(held_note(false, None), None);
+        assert_eq!(
+            held_note(false, Some("not sent; Enter again")),
+            Some("not sent; Enter again")
+        );
     }
     #[test]
     fn notes_beside_a_draft_are_short_and_say_no_more_than_the_receipt() {
