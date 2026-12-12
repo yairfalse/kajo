@@ -2930,7 +2930,10 @@ fn the_mac_app_paints_the_hosts_colours_joined_lines_and_its_cursor_in_kajo_ink(
         .ok_or(format!("no output row in {report}"))?;
     assert_eq!(rows[y], "RED    ─── █ 界x", "{report}");
     assert!(rows[y + 1] == "│ B" && rows[y + 2] == "│ C", "{report}");
-    assert!(rows[y + 3].starts_with("╭─╮ I") && rows[y + 4] == "hid X", "{report}");
+    assert!(
+        rows[y + 3].starts_with("╭─╮ I") && rows[y + 4] == "hid X",
+        "{report}"
+    );
     let at = |image: &[u8], col: usize, row: usize, dx: usize, dy: usize| {
         pixel(image, w, col * cw + dx, row * ch + dy)
     };
@@ -2965,7 +2968,10 @@ fn the_mac_app_paints_the_hosts_colours_joined_lines_and_its_cursor_in_kajo_ink(
     assert!(cell(11, y).iter().all(|&p| p == PAPER));
     assert!(cell(15, y).iter().any(|&p| near(p, PAPER)), "x is missing");
     assert!(
-        cell(13, y).iter().chain(&cell(14, y)).any(|&p| near(p, PAPER)),
+        cell(13, y)
+            .iter()
+            .chain(&cell(14, y))
+            .any(|&p| near(p, PAPER)),
         "界 is missing"
     );
     // A rounded corner at the start of a row is drawn in the text colour, and an
@@ -3000,7 +3006,10 @@ fn the_mac_app_paints_the_hosts_colours_joined_lines_and_its_cursor_in_kajo_ink(
     let (cx, cy) = (n(&drawn["cursor"][0]), n(&drawn["cursor"][1]));
     assert_eq!((cx, cy), (4, y + 4), "{report}");
     let block = cell(cx, cy);
-    assert!(block.iter().all(|&p| p == SIGNAL), "the hidden X shows on the block");
+    assert!(
+        block.iter().all(|&p| p == SIGNAL),
+        "the hidden X shows on the block"
+    );
     assert_eq!(at(&observer, cx, cy, cw / 2, ch / 2), GROUND);
     assert_eq!(at(&observer, cx, cy, 0, ch / 2), SIGNAL);
     // Snappy: one changed row repaints one row, and a whole screen, this one or a dense
