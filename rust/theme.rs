@@ -66,7 +66,7 @@ struct Preset {
     ansi: [u32; 16],
 }
 
-/// Ink ground, Paper type, the red cursor block from the masthead.
+/// Ink ground, Paper type, a red Signal cursor block.
 const KAJO: Preset = Preset {
     foreground: PAPER,
     background: 0x191816,
