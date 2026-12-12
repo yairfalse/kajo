@@ -16,4 +16,4 @@ ssh = ["dep:kajo-client-ssh"]
 [dependencies]
 kajo-client-core = { path = "../client-core" }
 kajo-client-ssh = { path = "../client-ssh", optional = true }
-serde_json = "=1.0.154"
+serde_json = "=1.0.157"
