@@ -209,12 +209,12 @@ Not checked:
 
 ## Kajo's colours on the host
 
-The host's terminal resolves cell colours with Kajo Ink's palette: the sixteen ANSI colours of the `KAJO` preset in `rust/theme.rs`, then the standard 6×6×6 cube and grey ramp ([`engine.rs`](../../Experiments/PersistentTerminal/src/engine.rs)). Rows carry resolved colours, so every viewer shows the same ones: the attached view in another terminal, the Mac app, and the phone next. Cells with the default colours still carry none, and each viewer uses its own ground and text.
+The host's terminal resolves cell colours with Kajo Ink's palette: the sixteen ANSI colours of the `KAJO` preset in `rust/theme.rs`, then the standard 6×6×6 cube and grey ramp ([`engine.rs`](../../Experiments/PersistentTerminal/src/engine.rs)). Rows carry resolved colours, so every viewer that paints colours shows the same ones: the attached view in another terminal now, and the Mac app's painter once [#73](https://github.com/yairfalse/kajo/pull/73) lands, then the phone. Cells with the default colours still carry none, and each viewer uses its own ground and text.
 
 | Case | Check | What it does not establish |
 |---|---|---|
-| Verified: red, bright red, yellow, cube colour 196 and grey 244 resolve to `#EE5232`, `#FF6E4A`, `#F4C300`, `#FF0000` and `#808080`; a reset cell carries no colour. | `palette::the_host_resolves_ansi_colours_…` | A viewer's own theme: a Kajo Paper viewer gets Ink's colours, which are tuned for a dark ground. A program that changes the palette (OSC 4) changes it for every viewer. |
-| Verified: the host's sixteen equal the `KAJO` preset in `rust/theme.rs`, read from the repository at run time. | `palette::the_hosts_sixteen_colours_…` | |
+| Verified on macOS: red, bright red, yellow, cube colour 196 and grey 244 resolve to `#EE5232`, `#FF6E4A`, `#F4C300`, `#FF0000` and `#808080`; a reset cell carries no colour. After a full reset (`ESC c`), and after a program's change to red (OSC 4) is undone with OSC 104, red is Kajo's again; while changed, it is the program's. | `palette::the_host_resolves_ansi_colours_…` | A viewer's own theme: a Kajo Paper viewer gets Ink's colours, which are tuned for a dark ground. A program that changes the palette (OSC 4) changes it for every viewer. |
+| Verified on macOS: the host's sixteen equal the `KAJO` preset in `rust/theme.rs`, read from the repository at run time; comments and digit separators in its list are ignored. | `palette::the_hosts_sixteen_colours_…` | Linux: not run there yet. |
 
 Each was broken once and failed: a host that never sets the palette fails the first; one colour changed by one step fails both.
 

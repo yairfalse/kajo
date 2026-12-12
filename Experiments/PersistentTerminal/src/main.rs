@@ -990,6 +990,18 @@ mod palette {
                 None,
             ]
         );
+        // A full reset, and a program's palette change undone with OSC 104, come back to
+        // Kajo's colours, not the engine's default.
+        let red = Some([0xEE, 0x52, 0x32]);
+        assert_eq!(foregrounds(b"\x1bc\x1b[31mr")[0], red);
+        assert_eq!(
+            foregrounds(b"\x1b]4;1;rgb:00/00/ff\x07\x1b]104\x07\x1b[31mr")[0],
+            red
+        );
+        assert_eq!(
+            foregrounds(b"\x1b]4;1;rgb:00/00/ff\x07\x1b[31mr")[0],
+            Some([0, 0, 255])
+        );
     }
     #[test]
     fn the_hosts_sixteen_colours_are_those_of_kajo_ink_in_the_shared_theme() {
@@ -1010,6 +1022,13 @@ mod palette {
             let hex = &theme[at..].split("0x").nth(1).unwrap()[..6];
             u32::from_str_radix(hex, 16).unwrap()
         };
+        // Line comments and digit separators are formatting, not colours.
+        let list: String = list
+            .lines()
+            .map(|l| l.split("//").next().unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join("\n")
+            .replace('_', "");
         let ansi: Vec<u32> = list
             .split(',')
             .map(str::trim)
