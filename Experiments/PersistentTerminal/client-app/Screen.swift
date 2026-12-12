@@ -214,9 +214,9 @@ final class Painter {
                 } else {
                     let scalars = Array(under.text.unicodeScalars)
                     let scalar = scalars[screen.cursorX - under.x]
-                    // A block element in the ground colour would cover the block; the
-                    // block alone marks the cell.
-                    text = (0x2580...0x259F).contains(scalar.value) ? " " : String(scalar)
+                    // A full block in the ground colour would cover the cursor; the block
+                    // alone marks the cell. Partial blocks and shades show through.
+                    text = scalar.value == 0x2588 ? " " : String(scalar)
                 }
                 block = Run(
                     // Bold, italic, invisible and the underline; its own colours.

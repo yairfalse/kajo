@@ -66,8 +66,15 @@ final class Session {
         }
     }
 
+    /// Milliseconds the last answer took to decode from JSON.
+    private(set) var decoded: Double = 0
+
     func next(_ milliseconds: UInt32) -> [String: Any] {
-        answer(kajo_client_next(id, milliseconds))
+        let p = kajo_client_next(id, milliseconds)
+        let start = DispatchTime.now().uptimeNanoseconds
+        let event = answer(p)
+        decoded = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
+        return event
     }
 
     deinit {
@@ -84,7 +91,9 @@ final class TerminalView: NSView {
     private(set) var sequence: Int = -1
     /// What the client may say about the rows: live, ended, last-seen, …
     private(set) var status = ""
-    /// Milliseconds each screen took to read and paint, in order.
+    /// Milliseconds each screen took from its JSON to painted pixels, in order: decoding
+    /// (`decoded`, measured by the caller), reading and painting. The binding's own
+    /// building of the JSON, interleaved with waiting for the host, is not included.
     private(set) var paints: [Double] = []
     private var canvas: CGContext?
     /// Space around the screen, in points.
@@ -103,14 +112,14 @@ final class TerminalView: NSView {
 
     override var isFlipped: Bool { true }
 
-    func show(_ event: [String: Any]) {
+    func show(_ event: [String: Any], decoded: Double = 0) {
         let start = DispatchTime.now().uptimeNanoseconds
         rows = event["text"] as? [String] ?? []
         sequence = (event["sequence"] as? NSNumber)?.intValue ?? -1
         status = event["status"] as? String ?? ""
         screen = Screen(event: event)
         paint()
-        paints.append(Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6)
+        paints.append(decoded + Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6)
     }
 
     /// Paints the screen into the view's own canvas, kept between screens.
@@ -190,7 +199,7 @@ func selfTest(
                 let event = session.next(wait)
                 switch event["event"] as? String {
                 case "screen":
-                    view.show(event)
+                    view.show(event, decoded: session.decoded)
                     if let at = submittedAt, view.sequence > at.sequence {
                         let ms = Double(DispatchTime.now().uptimeNanoseconds - at.time) / 1e6
                         result["submit_to_screen_ms"] = rounded(ms)

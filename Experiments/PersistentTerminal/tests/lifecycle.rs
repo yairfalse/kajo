@@ -3125,6 +3125,28 @@ fn the_mac_app_cursor_shows_on_a_full_block_and_an_unassigned_character_is_not_b
         cell(1).iter().any(|&p| p != GROUND),
         "U+0378 is painted blank"
     );
+    // On a lower half block the block shows through, in the ground colour: Signal above,
+    // ground below, as in a progress bar under the cursor.
+    let Painted {
+        controller,
+        w,
+        cw,
+        ch,
+        ..
+    } = painted("mh", "printf 'h \\342\\226\\204\\033[D'\nsleep 3\n")?;
+    let half = |rows: std::ops::Range<usize>| {
+        rows.flat_map(|dy| (0..cw).map(move |dx| (dx, dy)))
+            .map(|(dx, dy)| pixel(&controller, w, 2 * cw + dx, y * ch + dy))
+            .collect::<Vec<_>>()
+    };
+    assert!(
+        half(1..ch / 2 - 1).iter().all(|&p| p == SIGNAL),
+        "the cursor's upper half is not Signal"
+    );
+    assert!(
+        half(ch / 2 + 2..ch - 1).iter().all(|&p| p == GROUND),
+        "the half block does not show on the cursor"
+    );
     Ok(())
 }
 
