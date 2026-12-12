@@ -1,6 +1,6 @@
 # The platform boundary: one client core, any screen
 
-**Kajo 0.3.0 / Salomoniko step 3 · decided 12 December 2026. Built so far: the client core is a crate of its own ([evidence](persistent-v0/validation.md#client-core)); the binding, the Mac app and the SSH connection are not built yet.** Step 3 of [Salomoniko](salomoniko.md#implementation-order-and-proof) is "Prove the platform boundary before building a whole app": build the shared core without desktop or host dependencies, drive one native view through a narrow binding, and reach a provisioned host over authenticated SSH. This page proposes how; Yair decided the three questions at the end on 12 December 2026.
+**Kajo 0.3.0 / Salomoniko step 3 · decided 12 December 2026. Built so far: the client core is a crate of its own, and the binding exists ([evidence](persistent-v0/validation.md#client-core), [binding](persistent-v0/validation.md#binding)); the Mac app and the SSH connection are not built yet.** Step 3 of [Salomoniko](salomoniko.md#implementation-order-and-proof) is "Prove the platform boundary before building a whole app": build the shared core without desktop or host dependencies, drive one native view through a narrow binding, and reach a provisioned host over authenticated SSH. This page proposes how; Yair decided the three questions at the end on 12 December 2026.
 
 ## Before step 3
 
@@ -28,7 +28,7 @@ The same core then needs only a different screen, and a different SSH key store,
 |---|---|---|
 | **Client core** (a crate of its own) | The replica, the composer, the frame codec and the attachment generation; turns frames into state and intents into frames. | Do input or output; know about SSH, sockets, processes, terminal devices, AppKit, UIKit or GTK. |
 | **Connection** (one per route) | Reaching the host and carrying frames both ways: a local socket, the system `ssh` for the CLI, an in-process SSH client for apps. Host-key check and key loading. | Know about cells, drafts or receipts. |
-| **Binding** (a few C functions) | Open, act, wait for the next event, close. Events carry owned copies: changed rows with widths, status, authority, receipts. Results from a superseded attachment are dropped by the core. | Hand the app file descriptors, owner secrets or callbacks into a screen that may be gone. Be frozen: per Salomoniko, no stable C ABI until a second consumer uses the same API. |
+| **Binding** (a few C functions) | Open, act, wait for the next event, close, free, in JSON ([header](../Experiments/PersistentTerminal/client-binding/include/kajo_client.h)). Events carry owned copies: the latest whole screen with widths, the role, receipts, refusals, disconnection. Results from a superseded attachment are dropped by the core. Built so far it reaches the relay through two descriptors the app or a test hands over; part 4 adds SSH. | Hand the app file descriptors, owner secrets or callbacks into a screen that may be gone. Be frozen: per Salomoniko, no stable C ABI until a second consumer uses the same API. |
 | **Native view** | Drawing, the local draft, keys, and lifecycle. | Decide anything the core decides. |
 
 The CLI's `watch` and `send` and the terminal presenter move onto the core crate too, so there is one core and the existing tests keep guarding it.
@@ -40,7 +40,7 @@ The CLI's `watch` and `send` and the terminal presenter move onto the core crate
 2. With the CLI and presenter on the core crate, every existing unit and lifecycle test passes unchanged.
 
 **On a real host:**
-3. Through the binding alone, driven from a test: the same text and widths as `watch` at the same sequence; a submission and its receipt; a result from a superseded attachment ignored.
+3. Through the binding alone, driven from a test: the same text and widths as `watch` at the same sequence; a submission and its receipt; a result from a superseded attachment ignored (this last one waits for reattaching within a session, which is not built).
 4. The native app, in a self-test mode like Kajo's `--*-probe` runs (no person needed): observe, take control, submit, see the receipt, release. Locally, then over SSH to the Linux VM.
 5. Cut the SSH connection at two points the test controls: before the host takes the submission, and after the host has written it but before the receipt reaches the app. Both times the app shows "may have been sent", reconnects observing and sends nothing again; the host's `submitted=` count grew by 0 and by *n* respectively.
 6. The app's binary imports no process-starting functions (`posix_spawn`, `fork`, `exec*`), checked with `nm`.

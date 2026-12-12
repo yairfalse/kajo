@@ -1,0 +1,354 @@
+//! One attachment to a hosted terminal, for a native app. The client core decides what
+//! may be shown (the replica) and what happened to a submission (the composer); this
+//! file only carries frames between a relay and the core and turns the core's state
+//! into events.
+use kajo_client_core::{
+    protocol::{
+        self, ACK, ACQUIRE, CAPS, ERR, FEATURES, PAGE, PROFILE, RECEIPT, RELEASE, RENEW, SUBMIT,
+    },
+    submit::{Composer, Shown},
+    view::{self, Replica, Status},
+};
+use serde_json::{Value, json};
+use std::{
+    collections::VecDeque,
+    io::{Read, Write},
+    sync::{Arc, Condvar, Mutex, MutexGuard},
+    thread,
+    time::{Duration, Instant},
+};
+
+/// Events the app has not read yet, beyond the screen, which is only ever the latest.
+/// An app that falls this far behind loses the session rather than events.
+const PENDING_MAX: usize = 256;
+/// The relay holds control for 5 s and renews it only when asked.
+const RENEW_EVERY: Duration = Duration::from_secs(2);
+/// How long a submission waits to learn whether the host confirms submissions.
+const FEATURES_WAIT: Duration = Duration::from_secs(2);
+
+type Writer = Arc<Mutex<Option<Box<dyn Write + Send>>>>;
+
+#[derive(Default)]
+struct State {
+    replica: Replica,
+    attachment: u64,
+    composer: Composer,
+    profile: bool,
+    /// The relay's latest word on control; `None` until it says.
+    controller: Option<bool>,
+    /// The relay has answered `FEATURES`, or refused it.
+    features: bool,
+    /// The screen changed since the app last read it.
+    screen: bool,
+    pending: VecDeque<Value>,
+    /// Nothing more will arrive, and why.
+    gone: Option<String>,
+}
+
+pub struct Session {
+    shared: Arc<(Mutex<State>, Condvar)>,
+    writer: Writer,
+}
+
+impl Session {
+    /// Attaches to `handle`, observing, through a relay that reads requests from
+    /// `writer` and writes frames to `reader`.
+    pub fn open(
+        handle: &str,
+        mut reader: impl Read + Send + 'static,
+        writer: impl Write + Send + 'static,
+    ) -> Result<Session, String> {
+        let mut state = State::default();
+        state.attachment = state.replica.attach();
+        let session = Session {
+            shared: Arc::new((Mutex::new(state), Condvar::new())),
+            writer: Arc::new(Mutex::new(Some(Box::new(writer)))),
+        };
+        let attach =
+            serde_json::to_vec(&["attach", handle, "interactive"]).map_err(|e| e.to_string())?;
+        session.send(CAPS, &attach)?;
+        session.send(FEATURES, &[])?;
+        let shared = session.shared.clone();
+        thread::spawn(move || {
+            loop {
+                let frame = protocol::read(&mut reader);
+                let done = frame.is_err();
+                let (m, cv) = &*shared;
+                let mut st = lock(m);
+                if st.gone.is_some() {
+                    break;
+                }
+                st.take(frame);
+                cv.notify_all();
+                if done {
+                    break;
+                }
+            }
+        });
+        let (shared, writer) = (session.shared.clone(), session.writer.clone());
+        thread::spawn(move || {
+            loop {
+                thread::sleep(RENEW_EVERY);
+                let (controller, gone) = {
+                    let st = lock(&shared.0);
+                    (st.controller == Some(true), st.gone.is_some())
+                };
+                if gone || (controller && write(&writer, RENEW, &[]).is_err()) {
+                    break;
+                }
+            }
+        });
+        Ok(session)
+    }
+
+    /// `{"act": "control" | "release" | "submit", ...}`. Its outcome comes as an event.
+    pub fn act(&self, intent: &Value) -> Result<(), String> {
+        match intent["act"].as_str() {
+            Some("control") => self.send(ACQUIRE, &[]),
+            Some("release") => self.send(RELEASE, &[]),
+            Some("submit") => {
+                let id = intent["id"]
+                    .as_u64()
+                    .ok_or("a submission needs a numeric id")?;
+                let text = intent["text"].as_str().ok_or("a submission needs text")?;
+                let data = self.compose(id, text.as_bytes())?;
+                self.send(SUBMIT, &data).inspect_err(|_| {
+                    // Part of it may have reached the relay: never call it unsent.
+                    let mut st = lock(&self.shared.0);
+                    st.lose_submission("the connection ended while submitting");
+                    self.shared.1.notify_all();
+                })
+            }
+            _ => Err("unknown act: use control, release or submit".into()),
+        }
+    }
+
+    /// The composer's request for `text`, once the relay has said whether it confirms
+    /// submissions (asked when the session opened).
+    fn compose(&self, id: u64, text: &[u8]) -> Result<Vec<u8>, String> {
+        let deadline = Instant::now() + FEATURES_WAIT;
+        let (m, cv) = &*self.shared;
+        let mut st = lock(m);
+        loop {
+            if let Some(why) = &st.gone {
+                return Err(why.clone());
+            }
+            if st.features || Instant::now() >= deadline {
+                return st.composer.submit(id, text).map_err(String::from);
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            st = cv
+                .wait_timeout(st, left)
+                .map(|(g, _)| g)
+                .unwrap_or_else(|e| e.into_inner().0);
+        }
+    }
+
+    /// The next event, waiting up to `timeout`; `{"event": "none"}` if there is none.
+    pub fn next(&self, timeout: Duration) -> Value {
+        let deadline = Instant::now() + timeout;
+        let (m, cv) = &*self.shared;
+        let mut st = lock(m);
+        loop {
+            if let Some(e) = st.pending.pop_front() {
+                return e;
+            }
+            if st.screen {
+                st.screen = false;
+                return screen(&st.replica);
+            }
+            if let Some(why) = &st.gone {
+                return json!({"event": "disconnected", "why": why});
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return json!({"event": "none"});
+            }
+            st = cv
+                .wait_timeout(st, left)
+                .map(|(g, _)| g)
+                .unwrap_or_else(|e| e.into_inner().0);
+        }
+    }
+
+    /// Ends the session. Closing the request side ends the relay, which releases control.
+    pub fn close(&self) {
+        {
+            let mut st = lock(&self.shared.0);
+            if st.gone.is_none() {
+                st.gone = Some("closed".into());
+            }
+        }
+        self.shared.1.notify_all();
+        lock(&self.writer).take();
+    }
+
+    fn send(&self, kind: u8, data: &[u8]) -> Result<(), String> {
+        if let Some(why) = &lock(&self.shared.0).gone {
+            return Err(why.clone());
+        }
+        write(&self.writer, kind, data)
+    }
+}
+
+impl State {
+    /// One frame from the relay, or the end of its stream.
+    fn take(&mut self, frame: std::io::Result<(u8, u64, Vec<u8>)>) {
+        let attachment = self.attachment;
+        match frame {
+            Ok((CAPS, _, p)) if !self.profile && p == PROFILE => self.profile = true,
+            Ok((kind, _, p)) if !self.profile => {
+                let why = if kind == ERR {
+                    clean(&p)
+                } else {
+                    "incompatible or missing attachment profile".into()
+                };
+                self.replica.lost(attachment, &why);
+                self.screen = true;
+                self.end(why);
+            }
+            Ok((ACK, _, p)) => {
+                let now = match p.as_slice() {
+                    b"controller" => true,
+                    b"observer" => false,
+                    _ => return,
+                };
+                if self.controller != Some(now) {
+                    self.controller = Some(now);
+                    let role = if now { "controller" } else { "observer" };
+                    self.push(json!({"event": "role", "role": role}));
+                }
+            }
+            Ok((FEATURES, _, p)) => {
+                self.composer.features(&p);
+                self.features = true;
+            }
+            // `FEATURES` is the first request after attaching, so the first refusal
+            // after the attachment's acknowledgement answers it: a relay that predates
+            // receipts. Send stays off.
+            Ok((ERR, 0, _)) if !self.features && self.controller.is_some() => {
+                self.composer.legacy();
+                self.features = true;
+            }
+            Ok((RECEIPT, seq, p)) => {
+                if self.composer.receipt(&p) {
+                    let e = receipt(self.composer.shown(), Some(seq));
+                    self.push(e);
+                }
+            }
+            Ok((PAGE, _, _)) => {}
+            Ok((kind, seq, p)) => {
+                let before = self.replica.status();
+                let _ = self.replica.frame(attachment, kind, seq, &p);
+                if kind == ERR && seq == 0 && self.replica.status() == before {
+                    // An answer to a request, such as taking control; the view goes on.
+                    self.push(json!({"event": "refused", "why": clean(&p)}));
+                } else {
+                    self.screen = true;
+                }
+            }
+            Err(_) => {
+                self.replica
+                    .lost(attachment, "connection lost; execution outcome unknown");
+                self.screen = true;
+                self.lose_submission("the connection ended before a receipt");
+                self.end("the connection ended".into());
+            }
+        }
+    }
+
+    /// A submission without its receipt may have been sent; say so, once.
+    fn lose_submission(&mut self, why: &str) {
+        if self.composer.shown() == &Shown::Sending {
+            self.composer.lost(why);
+            let e = receipt(self.composer.shown(), None);
+            self.push(e);
+        }
+    }
+
+    fn push(&mut self, e: Value) {
+        if self.pending.len() >= PENDING_MAX {
+            let why = "the app fell behind; events went unread";
+            self.replica.lost(self.attachment, why);
+            self.screen = true;
+            self.end(why.into());
+            return;
+        }
+        self.pending.push_back(e);
+    }
+
+    fn end(&mut self, why: String) {
+        if self.gone.is_none() {
+            self.gone = Some(why);
+        }
+    }
+}
+
+fn write(writer: &Writer, kind: u8, data: &[u8]) -> Result<(), String> {
+    let mut w = lock(writer);
+    let w = w.as_mut().ok_or("the session is closed")?;
+    w.write_all(&protocol::frame(kind, 0, data))
+        .and_then(|_| w.flush())
+        .map_err(|e| format!("the connection ended: {e}"))
+}
+
+/// The screen as `kajo terminal watch` prints it, with `"event": "screen"`.
+fn screen(r: &Replica) -> Value {
+    let g = r.grid();
+    let (status, sequence, why) = match r.status() {
+        Status::Disconnected => ("disconnected", None, None),
+        Status::Synchronizing => ("synchronizing", None, None),
+        Status::Live { seq } => ("live", Some(seq), None),
+        Status::Ended { seq } => ("ended", Some(seq), None),
+        Status::LastSeen { seq, why } => ("last-seen", Some(seq), Some(why)),
+        Status::Unavailable { why } => ("unavailable", None, Some(why)),
+    };
+    json!({
+        "event": "screen",
+        "status": status,
+        "sequence": sequence,
+        "why": why.map(|w| clean(w.as_bytes())),
+        "columns": g.meta[0],
+        "rows": g.meta[1],
+        "cursor": [g.meta[2], g.meta[3]],
+        "alternate_screen": g.meta[4] == 1,
+        "cursor_visible": g.meta[5] == 1,
+        "text": view::text(g),
+        "widths": view::widths(g),
+    })
+}
+
+fn receipt(shown: &Shown, sequence: Option<u64>) -> Value {
+    let (state, written, of, why): (_, Option<u32>, Option<u32>, Option<&str>) = match shown {
+        Shown::Draft | Shown::Sending => ("sending", None, None, None),
+        Shown::Written { bytes } => ("written", Some(*bytes), Some(*bytes), None),
+        Shown::Partly { written, of, why } => {
+            ("partly-written", Some(*written), Some(*of), Some(why))
+        }
+        Shown::Refused { why } => ("refused", Some(0), None, Some(why)),
+        Shown::Busy { why } => ("busy", Some(0), None, Some(why)),
+        Shown::Duplicate { why } => ("duplicate", Some(0), None, Some(why)),
+        Shown::MayHaveBeenSent { why } => ("may-have-been-sent", None, None, Some(why)),
+    };
+    json!({
+        "event": "receipt",
+        "state": state,
+        "written": written,
+        "of": of,
+        "sequence": sequence,
+        "why": why.map(|w| clean(w.as_bytes())),
+    })
+}
+
+/// Host text for display: no control characters (DEL and C1 included), at most 256.
+fn clean(b: &[u8]) -> String {
+    String::from_utf8_lossy(b)
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(256)
+        .collect()
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
