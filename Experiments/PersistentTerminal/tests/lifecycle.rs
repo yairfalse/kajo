@@ -2454,6 +2454,9 @@ mod ssh_route {
             );
             thread::spawn(move || {
                 for client in listener.incoming().flatten() {
+                    if cut.load(Ordering::SeqCst) {
+                        break;
+                    }
                     let Ok(server) = TcpStream::connect(("127.0.0.1", target)) else {
                         continue;
                     };
@@ -2475,6 +2478,8 @@ mod ssh_route {
             for s in self.streams.lock().unwrap().drain(..) {
                 let _ = s.shutdown(Shutdown::Both);
             }
+            // Wake the accepting thread so it sees the cut and stops.
+            let _ = TcpStream::connect(("127.0.0.1", self.port));
         }
     }
     /// Copies one direction; while `held`, keeps what it read instead of passing it on.
@@ -2654,10 +2659,11 @@ mod ssh_route {
             // Reads nothing, so the end of its input changes nothing for it.
             command: "exec sleep 30".into(),
         };
-        let (mut output, input) = kajo_client_ssh::connect(&route, Duration::from_secs(10))
+        let c = kajo_client_ssh::connect(&route, Duration::from_secs(10))
             .map_err(|e| format!("connect: {e}"))?;
+        let mut output = c.output;
         let closed = Instant::now();
-        drop(input);
+        drop(c.input);
         let (tx, rx) = std::sync::mpsc::channel();
         thread::spawn(move || {
             let mut b = [0; 64];
@@ -2669,6 +2675,49 @@ mod ssh_route {
         assert!(ended?, "the command wrote something");
         assert!(
             closed.elapsed() >= Duration::from_secs(1),
+            "ended before the grace"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn hanging_up_ends_the_connection_even_with_input_the_host_never_reads() -> R<()> {
+        let l = lab("sh")?;
+        let s = sshd(&l)?;
+        let route = kajo_client_ssh::Route {
+            address: format!("127.0.0.1:{}", s.port),
+            user: s.user.clone(),
+            key_file: s.key_file.clone().into(),
+            host_key: s.host_key.clone(),
+            command: "exec sleep 30".into(),
+        };
+        let c = kajo_client_ssh::connect(&route, Duration::from_secs(10))
+            .map_err(|e| format!("connect: {e}"))?;
+        let (mut output, mut input, hang_up) = (c.output, c.input, c.hang_up);
+        // More input than the channel window and every buffer on the way can hold: the
+        // command never reads it, so sending it never finishes.
+        thread::spawn(move || {
+            let chunk = vec![b'#'; 64 * 1024];
+            for _ in 0..128 {
+                if input.write_all(&chunk).is_err() {
+                    break;
+                }
+            }
+        });
+        thread::sleep(Duration::from_millis(500));
+        let hung_up = Instant::now();
+        hang_up.hang_up();
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let mut b = [0; 64];
+            let _ = tx.send(output.read(&mut b).map(|n| n == 0));
+        });
+        let ended = rx
+            .recv_timeout(Duration::from_secs(6))
+            .map_err(|_| "the output did not end within 6 s of hanging up")?;
+        assert!(ended?, "the command wrote something");
+        assert!(
+            hung_up.elapsed() >= Duration::from_secs(1),
             "ended before the grace"
         );
         Ok(())

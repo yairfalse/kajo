@@ -135,7 +135,7 @@ The binding uses it when built with its `ssh` feature: `open` takes an `ssh` rou
 - requests no forwarding, and refuses every channel the host opens;
 - runs one command through the host's login shell: the relay.
 
-The relay's output and input reach the binding as a pair of pipes. When the app ends the input, a command that does not end within 2 s is given up anyway.
+The relay's output and input reach the binding as a pair of pipes. When the app ends the input or hangs up, a command that does not end within 2 s is given up anyway.
 
 The tests run a real `sshd` as this user on a local port: OpenSSH 10.5 on macOS, 9.6 on Linux. It reads none of the machine's `sshd_config` and no `~/.ssh/rc`, and uses host and client keys made for the test. A proxy between the client and `sshd` can hold either direction or cut the connection. The relay command first leaves a marker file, so a test can tell whether the host ran anything.
 
@@ -144,7 +144,7 @@ The tests run a real `sshd` as this user on a local port: OpenSSH 10.5 on macOS,
 | Measured: a host whose key is not the pinned one is refused ("not the pinned one"), and a host that refuses the client's key is reported as such; in both, the host ran nothing (no marker). | `the_ssh_route_refuses_…`, `the_ssh_route_says_so_…` | A host-key change mid-connection; RSA or NIST-curve keys, which this build does not support. |
 | Measured: over SSH the binding observes, takes control, submits with a written receipt matching the host's count, and releases; its screen is what `watch` sees at the same sequence. | `over_ssh_an_app_sees_the_screen_…` | Another machine or a real network: `sshd` and the host are on this machine. |
 | Measured: the design's two cuts. Held on its way to the host and then cut, a submission is "may have been sent", the host counted nothing, and the command never ran. Held on its way back after the host wrote it, then cut: "may have been sent", the host counted it once, and the file holds one copy. Afterwards a new session, opened observing, submits nothing. | `over_ssh_a_cut_before_…`, `over_ssh_a_cut_after_…` | That an app never resends after reconnecting: the binding has no reconnect to resend from; the Mac app's own reconnect is part 4b. A cut noticed only by keepalives (here the proxy closes the connection); a phone switching networks. |
-| Measured: once the app ends the input, the connection ends within the grace even when the command ignores the end of its input. | `closing_the_input_ends_the_connection_…` | |
+| Measured: once the app ends the input, or hangs up (the binding does when a session is closed), the connection ends within the grace: when the command ignores the end of its input, and when the host never reads input still waiting to be sent. | `closing_the_input_ends_the_connection_…`, `hanging_up_ends_the_connection_…` | |
 | By reading only: no forwarding is requested, and every channel the host opens is refused; certificates are never accepted. | | A host that opens a channel: OpenSSH opens none unless asked. |
 
 Each of these was broken once on macOS and a test failed:
@@ -153,7 +153,8 @@ Each of these was broken once on macOS and a test failed:
 - the test's own proxy holding nothing (both cut tests: the held submission then ran, or its receipt arrived);
 - no giving up after the grace;
 - a command that leaves no marker (the test that relies on it);
-- descriptors and a route accepted together.
+- descriptors and a route accepted together;
+- hanging up that starts no grace (both grace tests).
 
 `cargo audit` of the whole lock file, with the advisory database of 12 December 2026, flags 3 advisories against `serde_json` 1.0.154, fixed in 1.0.157, and marks `serde` 1.0.229 yanked. Both were pinned by `kajo-host` before this route existed. Moving those pins is a separate change.
 
@@ -164,6 +165,8 @@ Found by the read-only review, all fixed as above:
 - a command that ignored the end of its input kept the connection open;
 - the refusal tests checked only the error text;
 - the test `sshd` read this machine's configuration.
+
+`sykli review` then found that the grace began only once queued input was sent, so a host that stopped reading input kept the connection forever. Hanging up now starts the grace whatever is queued, and the test proxy stops accepting once cut.
 
 The tests need `/usr/sbin/sshd` and `ssh-keygen`, which both machines have. The Mac app does not use this route yet.
 

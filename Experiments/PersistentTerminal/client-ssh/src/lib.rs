@@ -147,11 +147,29 @@ impl Handler for Pinned {
     }
 }
 
+/// A started command on the host.
+pub struct Connection {
+    /// What the command writes; ends when the connection or the command ends.
+    pub output: PipeReader,
+    /// The command's input; closing it ends the command's input.
+    pub input: PipeWriter,
+    /// Ends the connection, gracefully if it can.
+    pub hang_up: HangUp,
+}
+
+/// Closing the input, or this, gives the command `CLOSE_GRACE` to end; then the
+/// connection is given up, whatever input is still waiting to be sent.
+#[derive(Clone)]
+pub struct HangUp(Arc<tokio::sync::Notify>);
+impl HangUp {
+    pub fn hang_up(&self) {
+        self.0.notify_one();
+    }
+}
+
 /// Connects and starts `route.command` on the host, within `timeout`; blocks the caller
-/// meanwhile. Returns the command's output (ends when the connection or the command
-/// ends) and its input (closing it ends the command's input, and the channel soon
-/// after).
-pub fn connect(route: &Route, timeout: Duration) -> Result<(PipeReader, PipeWriter), String> {
+/// meanwhile.
+pub fn connect(route: &Route, timeout: Duration) -> Result<Connection, String> {
     let pinned = PublicKey::from_openssh(route.host_key.trim())
         .map_err(|e| format!("the pinned host key is not a public key: {e}"))?;
     if pinned.algorithm() != Algorithm::Ed25519 {
@@ -165,6 +183,8 @@ pub fn connect(route: &Route, timeout: Duration) -> Result<(PipeReader, PipeWrit
     let (output, to_app) = std::io::pipe().map_err(|e| e.to_string())?;
     let (from_app, input) = std::io::pipe().map_err(|e| e.to_string())?;
     let (ready, started) = mpsc::channel();
+    let hang_up = HangUp(Arc::new(tokio::sync::Notify::new()));
+    let ending = hang_up.0.clone();
     let setup = Setup {
         address: route.address.clone(),
         user: route.user.clone(),
@@ -183,11 +203,15 @@ pub fn connect(route: &Route, timeout: Duration) -> Result<(PipeReader, PipeWrit
                 Ok(r) => r,
                 Err(e) => return drop(ready.send(Err(e.to_string()))),
             };
-            runtime.block_on(run(setup, ready, to_app, from_app));
+            runtime.block_on(run(setup, ready, to_app, from_app, ending));
         })
         .map_err(|e| format!("could not start a thread: {e}"))?;
     match started.recv_timeout(timeout + Duration::from_secs(1)) {
-        Ok(Ok(())) => Ok((output, input)),
+        Ok(Ok(())) => Ok(Connection {
+            output,
+            input,
+            hang_up,
+        }),
         Ok(Err(why)) => Err(why),
         Err(_) => Err("the host did not answer in time".into()),
     }
@@ -207,6 +231,7 @@ async fn run(
     ready: mpsc::Sender<Result<(), String>>,
     mut to_app: PipeWriter,
     mut from_app: PipeReader,
+    hang_up: Arc<tokio::sync::Notify>,
 ) {
     let refused = Arc::new(AtomicBool::new(false));
     let handler = Pinned {
@@ -273,6 +298,7 @@ async fn run(
     }
     // The app's input, read on a thread of its own: a pipe read blocks.
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
+    let input_ended = hang_up.clone();
     let reading = thread::Builder::new()
         .name("kajo-ssh-input".into())
         .spawn(move || {
@@ -289,29 +315,36 @@ async fn run(
                     Err(_) => break,
                 }
             }
+            input_ended.notify_one();
         });
     if reading.is_err() {
         return;
     }
     let (mut read_half, write_half) = channel.split();
     // Input in a task of its own, so waiting for window space never stops the output
-    // being read. At the end of input the command's input ends; if the command has not
-    // ended the channel after a grace, the connection is given up anyway (the host only
-    // closes a channel once the command's output closes).
+    // being read. The end of input reaches the command once what came before is sent.
     let give_up = Arc::new(tokio::sync::Notify::new());
-    let ending = give_up.clone();
+    let failed = give_up.clone();
     let sending = tokio::spawn(async move {
         while let Some(bytes) = rx.recv().await {
             if write_half.data(&bytes[..]).await.is_err() {
-                return ending.notify_one();
+                return failed.notify_one();
             }
         }
         let _ = write_half.eof().await;
-        tokio::time::sleep(CLOSE_GRACE).await;
-        let _ = write_half.close().await;
-        ending.notify_one();
     });
+    // Once the app hangs up or ends the input, the command has a grace to end the
+    // channel; then the connection is given up, even with input still unsent (a host
+    // that stops reading) or a command still running (the host closes a channel only
+    // once the command's output closes).
+    let mut deadline: Option<tokio::time::Instant> = None;
     loop {
+        let grace = async {
+            match deadline {
+                Some(d) => tokio::time::sleep_until(d).await,
+                None => std::future::pending().await,
+            }
+        };
         tokio::select! {
             message = read_half.wait() => match message {
                 // Blocking here is bounded: the binding always reads what arrives.
@@ -324,6 +357,10 @@ async fn run(
                 Some(_) => {}
             },
             _ = give_up.notified() => break,
+            _ = hang_up.notified(), if deadline.is_none() => {
+                deadline = Some(tokio::time::Instant::now() + CLOSE_GRACE);
+            }
+            _ = grace => break,
         }
     }
     // The app sees the end of the output; the host sees the connection go.
