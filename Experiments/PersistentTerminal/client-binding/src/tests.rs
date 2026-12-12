@@ -4,8 +4,8 @@
 use super::*;
 use kajo_client_core::{
     protocol::{
-        self, ACK, ACQUIRE, CAPS, ERR, FEATURES, Outcome, PROFILE, RECEIPT, RELEASE, ROWS, Receipt,
-        SUBMIT,
+        self, ACK, ACQUIRE, CAPS, ERR, FEATURES, Outcome, PROFILE, RECEIPT, RELEASE, RENEW, ROWS,
+        Receipt, SUBMIT,
     },
     wire,
 };
@@ -41,10 +41,16 @@ fn session() -> (u64, UnixStream) {
         relay,
     )
 }
+/// The next request of this kind; renewals, sent every 2 s while in control, are skipped.
 fn expect(relay: &mut UnixStream, kind: u8) -> Vec<u8> {
-    let (k, _, p) = protocol::read(relay).unwrap();
-    assert_eq!(k, kind, "{}", String::from_utf8_lossy(&p));
-    p
+    loop {
+        let (k, _, p) = protocol::read(relay).unwrap();
+        if k == RENEW && kind != RENEW {
+            continue;
+        }
+        assert_eq!(k, kind, "{}", String::from_utf8_lossy(&p));
+        return p;
+    }
 }
 fn say(relay: &mut UnixStream, kind: u8, seq: u64, p: &[u8]) {
     relay.write_all(&protocol::frame(kind, seq, p)).unwrap();
@@ -95,13 +101,39 @@ fn bad_requests_get_an_error_and_never_crash() {
         take(unsafe { kajo_client_open(ptr::null()) })["error"],
         "no request"
     );
+    // Not taken: no descriptor numbers, or numbers that name no open descriptor.
     for bad in [
         "not json",
-        r#"{"read_fd": 0, "write_fd": 1}"#,
+        r#"{"handle": "h"}"#,
         r#"{"handle": "h", "read_fd": -1, "write_fd": 1}"#,
         r#"{"handle": "h", "read_fd": "0", "write_fd": 1}"#,
+        r#"{"handle": "h", "read_fd": 999999, "write_fd": 999999}"#,
     ] {
         assert!(open_with(bad)["error"].is_string(), "{bad}");
+    }
+    // Taken: once both name open descriptors they are the binding's, so every later
+    // error closes them and the other end sees the end.
+    let long = "h".repeat(5 * 1024 * 1024);
+    for request in [
+        json!({}),
+        json!({"handle": 7}),
+        json!({"handle": &long[..9000]}),
+        json!({"handle": long}),
+    ] {
+        let (ours, mut peer) = UnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let fd = ours.into_raw_fd();
+        let mut r = request.clone();
+        r["read_fd"] = json!(fd);
+        r["write_fd"] = json!(fd);
+        let v = open_with(&r.to_string());
+        assert!(v["error"].is_string(), "{v}");
+        let mut b = [0; 1];
+        assert_eq!(
+            std::io::Read::read(&mut peer, &mut b).map_err(|e| e.kind()),
+            Ok(0),
+            "{v}"
+        );
     }
     assert_eq!(
         act(u64::MAX, json!({"act": "control"}))["error"],
@@ -248,32 +280,99 @@ fn an_app_that_stops_reading_loses_the_session_not_events() {
     let (s, mut relay) = session();
     attached(s, &mut relay, b"observer", Some(b"receipt-v1"));
     for i in 0..300 {
-        say(
-            &mut relay,
-            ACK,
-            0,
-            if i % 2 == 0 {
-                b"controller"
-            } else {
-                b"observer"
-            },
-        );
+        let role: &[u8] = if i % 2 == 0 {
+            b"controller"
+        } else {
+            b"observer"
+        };
+        say(&mut relay, ACK, 0, role);
     }
     // Read nothing while the binding takes them all in and gives up.
     std::thread::sleep(Duration::from_millis(500));
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    let mut seen = 0;
-    loop {
-        let e = next(s);
-        if e["event"] == "disconnected" {
-            assert_eq!(e["why"], "the app fell behind; events went unread");
-            break;
-        }
-        seen += 1;
-        assert!(std::time::Instant::now() < deadline && seen < 1000, "{e}");
+    // Exactly the first 256 changes, in order, then the screen marked lost, then the end.
+    for i in 0..256 {
+        let role = if i % 2 == 0 { "controller" } else { "observer" };
+        assert_eq!(next(s), json!({"event": "role", "role": role}), "event {i}");
     }
-    assert!(seen <= 256 + 1, "{seen}");
+    let lost = next(s);
+    assert_eq!(
+        (&lost["event"], &lost["status"]),
+        (&json!("screen"), &json!("last-seen")),
+        "{lost}"
+    );
+    assert_eq!(
+        next(s),
+        json!({"event": "disconnected", "why": "the app fell behind; events went unread"})
+    );
     kajo_client_close(s);
+}
+
+#[test]
+fn close_returns_while_a_write_is_stuck_on_a_relay_that_stopped_reading() {
+    let (s, mut relay) = session();
+    attached(s, &mut relay, b"observer", Some(b"receipt-v1"));
+    // The relay stops reading: requests fill the socket until a write blocks.
+    let filler = std::thread::spawn(move || {
+        for _ in 0..1_000_000 {
+            if act(s, json!({"act": "control"}))["error"].is_string() {
+                return;
+            }
+        }
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        kajo_client_close(s);
+        let _ = tx.send(());
+    });
+    assert!(
+        rx.recv_timeout(Duration::from_secs(2)).is_ok(),
+        "close waited behind a stuck write"
+    );
+    filler.join().unwrap();
+    drop(relay);
+}
+
+/// A request side that takes the attachment and the features question, then fails.
+struct FailsAfter(usize);
+impl Write for FailsAfter {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        if self.0 == 0 {
+            return Err(std::io::ErrorKind::BrokenPipe.into());
+        }
+        self.0 -= 1;
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_submission_whose_write_fails_is_accepted_and_may_have_been_sent() {
+    let (ours, mut relay) = UnixStream::pair().unwrap();
+    let s = Session::open("h", ours, FailsAfter(2)).unwrap();
+    say(&mut relay, CAPS, 0, PROFILE);
+    say(&mut relay, ROWS, 5, &first_screen());
+    say(&mut relay, ACK, 0, b"controller");
+    say(&mut relay, FEATURES, 0, b"receipt-v1");
+    let wait = Duration::from_secs(2);
+    while s.next(wait)["event"] != "role" {}
+    // Accepted: from here its outcome is the receipt, never the answer.
+    let text = json!({"act": "submit", "id": 3, "text": "echo hi\n"});
+    assert_eq!(s.act(&text), Ok(()));
+    let r = loop {
+        let e = s.next(wait);
+        if e["event"] != "screen" {
+            break e;
+        }
+    };
+    assert_eq!(
+        (&r["event"], &r["state"]),
+        (&json!("receipt"), &json!("may-have-been-sent")),
+        "{r}"
+    );
+    s.close();
 }
 
 #[test]
@@ -292,4 +391,51 @@ fn closing_a_session_on_one_socket_ends_the_connection_for_both_ends() {
     };
     // The end of the stream, not a wait that ran out.
     assert_eq!(end.kind(), std::io::ErrorKind::UnexpectedEof, "{end}");
+}
+
+#[test]
+fn close_returns_while_a_write_is_stuck_on_a_pipe_nobody_reads() {
+    // Two pipes, as with a relay process: frames come in on one, requests go out on
+    // the other, which this test never reads (but keeps open, so writes block).
+    let (from_relay, mut relay_out) = std::io::pipe().unwrap();
+    let (to_relay_unread, to_relay) = std::io::pipe().unwrap();
+    let request = json!({
+        "handle": "h",
+        "read_fd": from_relay.into_raw_fd(),
+        "write_fd": to_relay.into_raw_fd(),
+    });
+    let v = open_with(&request.to_string());
+    let s = v["session"].as_u64().unwrap_or_else(|| panic!("{v}"));
+    for (kind, seq, p) in [
+        (CAPS, 0, PROFILE.to_vec()),
+        (ROWS, 5, first_screen()),
+        (ACK, 0, b"observer".to_vec()),
+        (FEATURES, 0, b"receipt-v1".to_vec()),
+    ] {
+        relay_out
+            .write_all(&protocol::frame(kind, seq, &p))
+            .unwrap();
+    }
+    while next(s)["event"] != "role" {}
+    let filler = std::thread::spawn(move || {
+        for _ in 0..1_000_000 {
+            if act(s, json!({"act": "control"}))["error"].is_string() {
+                return;
+            }
+        }
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        kajo_client_close(s);
+        let _ = tx.send(());
+    });
+    assert!(
+        rx.recv_timeout(Duration::from_secs(2)).is_ok(),
+        "close waited behind a stuck write"
+    );
+    // The stuck write ends when the relay's side goes; then the filler stops.
+    drop(to_relay_unread);
+    filler.join().unwrap();
+    drop(relay_out);
 }

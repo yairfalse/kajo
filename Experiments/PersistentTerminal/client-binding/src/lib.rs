@@ -34,11 +34,13 @@ static NEXT: AtomicU64 = AtomicU64::new(1);
 unsafe extern "C" {
     fn signal(signum: c_int, handler: usize) -> usize;
     fn shutdown(fd: c_int, how: c_int) -> c_int;
+    fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
 }
-/// SIGPIPE, SIG_IGN and SHUT_RDWR, the same on macOS, iOS and Linux.
+/// SIGPIPE, SIG_IGN, SHUT_RDWR and F_GETFD, the same on macOS, iOS and Linux.
 const SIGPIPE: c_int = 13;
 const SIG_IGN: usize = 1;
 const SHUT_RDWR: c_int = 2;
+const F_GETFD: c_int = 1;
 
 /// The read side, shared between the session's reader and the table above.
 struct Reading(Arc<File>);
@@ -51,8 +53,9 @@ impl Read for Reading {
 /// Attaches, observing, to a hosted terminal. See include/kajo_client.h.
 ///
 /// # Safety
-/// `request` is null or a NUL-terminated string that stays valid during the call. The
-/// descriptors it names are handed over: the session closes them.
+/// `request` is null or a NUL-terminated string that stays valid during the call. Once
+/// `read_fd` and `write_fd` name open descriptors they are handed over, whatever the
+/// answer: the binding closes them, on an error at once.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kajo_client_open(request: *const c_char) -> *mut c_char {
     // SAFETY: as documented above.
@@ -65,12 +68,19 @@ pub unsafe extern "C" fn kajo_client_open(request: *const c_char) -> *mut c_char
 unsafe fn open(request: *const c_char) -> Result<u64, String> {
     // SAFETY: the caller's promise, passed on.
     let r = unsafe { read(request) }?;
-    let handle = r["handle"].as_str().ok_or("the request needs a handle")?;
     let (rfd, wfd) = (fd(&r["read_fd"])?, fd(&r["write_fd"])?);
+    for f in [rfd, wfd] {
+        // Adopting a number that names nothing would close someone else's later.
+        // SAFETY: F_GETFD only reads the descriptor's flags.
+        if unsafe { fcntl(f, F_GETFD) } < 0 {
+            return Err(format!("descriptor {f} is not open"));
+        }
+    }
     // A relay that vanished must be an error on write, not a signal that ends the app.
     // SAFETY: signal() with a valid signal number and SIG_IGN.
     unsafe { signal(SIGPIPE, SIG_IGN) };
-    // SAFETY: the caller hands these descriptors over; nothing else closes them now.
+    // From here the descriptors are ours: every error below closes them.
+    // SAFETY: the caller hands these open descriptors over; nothing else closes them.
     let reader = Arc::new(unsafe { File::from_raw_fd(rfd) });
     let writer = if wfd == rfd {
         reader.try_clone().map_err(|e| e.to_string())?
@@ -78,6 +88,7 @@ unsafe fn open(request: *const c_char) -> Result<u64, String> {
         // SAFETY: as above.
         unsafe { File::from_raw_fd(wfd) }
     };
+    let handle = r["handle"].as_str().ok_or("the request needs a handle")?;
     let session = Session::open(handle, Reading(reader.clone()), writer)?;
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     sessions().insert(id, (Arc::new(session), reader));
@@ -107,18 +118,19 @@ pub extern "C" fn kajo_client_next(session: u64, timeout_ms: u32) -> *mut c_char
     })
 }
 
-/// Ends the session and forgets it. Closing an unknown session does nothing.
+/// Ends the session and forgets it. Never waits on the relay: a write still stuck on
+/// it ends when the relay reads or goes. Closing an unknown session does nothing.
 #[unsafe(no_mangle)]
 pub extern "C" fn kajo_client_close(session: u64) {
     let Some((s, reading)) = sessions().remove(&session) else {
         return;
     };
-    s.close();
-    // One socket for both directions stays open while the reader holds its copy, and
-    // the reader waits on it: shut it down so both ends see the end. On a pipe this
-    // fails harmlessly; closing the write side above already ends the relay.
+    // First the socket, so a write stuck on it fails now: one socket for both
+    // directions stays open while the reader holds its copy, and the reader waits on
+    // it. On a pipe this fails harmlessly; closing the write side ends the relay.
     // SAFETY: `reading` keeps the descriptor open until this returns.
     unsafe { shutdown(reading.as_raw_fd(), SHUT_RDWR) };
+    s.close();
 }
 
 /// Frees an answer from this library.

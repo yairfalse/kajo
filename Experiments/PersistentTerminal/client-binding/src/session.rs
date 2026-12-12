@@ -13,7 +13,10 @@ use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
     io::{Read, Write},
-    sync::{Arc, Condvar, Mutex, MutexGuard},
+    sync::{
+        Arc, Condvar, Mutex, MutexGuard, TryLockError,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -25,8 +28,17 @@ const PENDING_MAX: usize = 256;
 const RENEW_EVERY: Duration = Duration::from_secs(2);
 /// How long a submission waits to learn whether the host confirms submissions.
 const FEATURES_WAIT: Duration = Duration::from_secs(2);
+/// The relay reads its first request, the attachment, with this limit.
+const ATTACH_MAX: usize = 8192;
 
-type Writer = Arc<Mutex<Option<Box<dyn Write + Send>>>>;
+/// The request side. Closing never waits for it: a write stuck on a relay that stopped
+/// reading drops it once that write returns.
+#[derive(Default)]
+struct WriteSide {
+    w: Mutex<Option<Box<dyn Write + Send>>>,
+    closing: AtomicBool,
+}
+type Writer = Arc<WriteSide>;
 
 #[derive(Default)]
 struct State {
@@ -60,48 +72,61 @@ impl Session {
     ) -> Result<Session, String> {
         let mut state = State::default();
         state.attachment = state.replica.attach();
-        let session = Session {
-            shared: Arc::new((Mutex::new(state), Condvar::new())),
-            writer: Arc::new(Mutex::new(Some(Box::new(writer)))),
-        };
         let attach =
             serde_json::to_vec(&["attach", handle, "interactive"]).map_err(|e| e.to_string())?;
+        if attach.len() > ATTACH_MAX {
+            return Err("the handle is too long".into());
+        }
+        let session = Session {
+            shared: Arc::new((Mutex::new(state), Condvar::new())),
+            writer: Arc::new(WriteSide {
+                w: Mutex::new(Some(Box::new(writer))),
+                closing: AtomicBool::new(false),
+            }),
+        };
         session.send(CAPS, &attach)?;
         session.send(FEATURES, &[])?;
         let shared = session.shared.clone();
-        thread::spawn(move || {
-            loop {
-                let frame = protocol::read(&mut reader);
-                let done = frame.is_err();
-                let (m, cv) = &*shared;
-                let mut st = lock(m);
-                if st.gone.is_some() {
-                    break;
+        let spawned = |e: std::io::Error| format!("could not start a thread: {e}");
+        thread::Builder::new()
+            .spawn(move || {
+                loop {
+                    let frame = protocol::read(&mut reader);
+                    let done = frame.is_err();
+                    let (m, cv) = &*shared;
+                    let mut st = lock(m);
+                    if st.gone.is_some() {
+                        break;
+                    }
+                    st.take(frame);
+                    cv.notify_all();
+                    if done {
+                        break;
+                    }
                 }
-                st.take(frame);
-                cv.notify_all();
-                if done {
-                    break;
-                }
-            }
-        });
+            })
+            .map_err(spawned)?;
         let (shared, writer) = (session.shared.clone(), session.writer.clone());
-        thread::spawn(move || {
-            loop {
-                thread::sleep(RENEW_EVERY);
-                let (controller, gone) = {
-                    let st = lock(&shared.0);
-                    (st.controller == Some(true), st.gone.is_some())
-                };
-                if gone || (controller && write(&writer, RENEW, &[]).is_err()) {
-                    break;
+        thread::Builder::new()
+            .spawn(move || {
+                loop {
+                    thread::sleep(RENEW_EVERY);
+                    let (controller, gone) = {
+                        let st = lock(&shared.0);
+                        (st.controller == Some(true), st.gone.is_some())
+                    };
+                    if gone || (controller && write(&writer, RENEW, &[]).is_err()) {
+                        break;
+                    }
                 }
-            }
-        });
+            })
+            .map_err(spawned)?;
         Ok(session)
     }
 
     /// `{"act": "control" | "release" | "submit", ...}`. Its outcome comes as an event.
+    /// A submission answered with an error was not sent; once accepted, its receipt
+    /// event is the only outcome, "may have been sent" included.
     pub fn act(&self, intent: &Value) -> Result<(), String> {
         match intent["act"].as_str() {
             Some("control") => self.send(ACQUIRE, &[]),
@@ -112,12 +137,13 @@ impl Session {
                     .ok_or("a submission needs a numeric id")?;
                 let text = intent["text"].as_str().ok_or("a submission needs text")?;
                 let data = self.compose(id, text.as_bytes())?;
-                self.send(SUBMIT, &data).inspect_err(|_| {
+                if self.send(SUBMIT, &data).is_err() {
                     // Part of it may have reached the relay: never call it unsent.
                     let mut st = lock(&self.shared.0);
                     st.lose_submission("the connection ended while submitting");
                     self.shared.1.notify_all();
-                })
+                }
+                Ok(())
             }
             _ => Err("unknown act: use control, release or submit".into()),
         }
@@ -180,7 +206,13 @@ impl Session {
             }
         }
         self.shared.1.notify_all();
-        lock(&self.writer).take();
+        self.writer.closing.store(true, Ordering::SeqCst);
+        match self.writer.w.try_lock() {
+            Ok(mut w) => drop(w.take()),
+            Err(TryLockError::Poisoned(e)) => drop(e.into_inner().take()),
+            // A write is under way; it drops the request side when it returns.
+            Err(TryLockError::WouldBlock) => {}
+        }
     }
 
     fn send(&self, kind: u8, data: &[u8]) -> Result<(), String> {
@@ -284,12 +316,22 @@ impl State {
     }
 }
 
-fn write(writer: &Writer, kind: u8, data: &[u8]) -> Result<(), String> {
-    let mut w = lock(writer);
-    let w = w.as_mut().ok_or("the session is closed")?;
-    w.write_all(&protocol::frame(kind, 0, data))
-        .and_then(|_| w.flush())
-        .map_err(|e| format!("the connection ended: {e}"))
+fn write(side: &WriteSide, kind: u8, data: &[u8]) -> Result<(), String> {
+    if data.len() > protocol::MAX {
+        return Err("a request too large to send".into());
+    }
+    let mut guard = lock(&side.w);
+    if side.closing.load(Ordering::SeqCst) {
+        guard.take();
+    }
+    let w = guard.as_mut().ok_or("the session is closed")?;
+    let written = w
+        .write_all(&protocol::frame(kind, 0, data))
+        .and_then(|_| w.flush());
+    if side.closing.load(Ordering::SeqCst) {
+        guard.take();
+    }
+    written.map_err(|e| format!("the connection ended: {e}"))
 }
 
 /// The screen as `kajo terminal watch` prints it, with `"event": "screen"`.

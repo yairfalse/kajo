@@ -1987,10 +1987,20 @@ fn bind(l: &Lab, id: &str) -> R<Bound> {
     let read_fd = relay.stdout.take().unwrap().into_raw_fd();
     let write_fd = relay.stdin.take().unwrap().into_raw_fd();
     let request = serde_json::json!({"handle": id, "read_fd": read_fd, "write_fd": write_fd});
-    let c = CString::new(request.to_string())?;
-    // SAFETY: a valid C string for the call; the descriptors are handed over.
-    let v = answer(unsafe { kajo_client_binding::kajo_client_open(c.as_ptr()) })?;
-    let s = v["session"].as_u64().ok_or_else(|| format!("open: {v}"))?;
+    let opened = (|| -> R<u64> {
+        let c = CString::new(request.to_string())?;
+        // SAFETY: a valid C string for the call; the descriptors are handed over.
+        let v = answer(unsafe { kajo_client_binding::kajo_client_open(c.as_ptr()) })?;
+        Ok(v["session"].as_u64().ok_or_else(|| format!("open: {v}"))?)
+    })();
+    let s = match opened {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = relay.kill();
+            let _ = relay.wait();
+            return Err(e);
+        }
+    };
     Ok(Bound {
         s,
         relay,
@@ -2164,7 +2174,8 @@ fn through_the_binding_a_submission_cut_before_its_receipt_may_have_been_sent() 
         }
     };
     assert_eq!(e["event"], "disconnected", "{e}");
-    // Nothing was resent, and the full queue took nothing more.
+    // The count did not grow. With the queue full a resend could not be told apart
+    // here; that the binding never resends is shown by its unit tests.
     thread::sleep(Duration::from_secs(1));
     assert_eq!(submitted(&l, &id)?, before);
     Ok(())

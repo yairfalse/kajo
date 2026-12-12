@@ -3,18 +3,32 @@
 //
 // Every function that returns char * returns one JSON object, owned by the caller, who
 // frees it with kajo_client_free. The app never receives a file descriptor, a pointer
-// into the library's state or a callback.
+// into the library's state or a callback. Any function may be called from any thread.
+#ifndef KAJO_CLIENT_H
+#define KAJO_CLIENT_H
+
 #include <stdint.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 // {"handle": "...", "read_fd": R, "write_fd": W}: attach, observing, to the terminal
-// `handle` through a relay that writes frames to R and reads requests from W. The
-// descriptors become the session's; it closes them. Ignores SIGPIPE for the process,
-// so a vanished relay is an error, not a crash.
+// `handle` through a relay that writes frames to R and reads requests from W (R and W
+// may be one socket). Both must be blocking descriptors.
+//
+// Ownership: if R or W is not a number naming an open descriptor, the answer is an
+// error and both stay the caller's. Otherwise both are handed over whatever the answer:
+// on an error they are already closed; on success the session closes them.
+//
+// Ignores SIGPIPE for the process, so a vanished relay is an error, not a crash.
 // Answers {"session": N} or {"error": "..."}.
 char *kajo_client_open(const char *request);
 
 // {"act": "control"} | {"act": "release"} | {"act": "submit", "id": N, "text": "..."}.
-// The outcome arrives later as an event. Answers {"ok": true} or {"error": "..."}.
+// Answers {"ok": true} or {"error": "..."}; the outcome arrives later as an event.
+// A submission answered with an error was not sent. Once answered ok, its receipt event
+// is its only outcome, "may-have-been-sent" included: never resend it on your own.
 char *kajo_client_act(uint64_t session, const char *intent);
 
 // Waits up to timeout_ms for the next event and answers it, or {"event": "none"}:
@@ -23,11 +37,20 @@ char *kajo_client_act(uint64_t session, const char *intent);
 //   {"event": "receipt", "state": "written" | "partly-written" | "refused" | "busy" |
 //    "duplicate" | "may-have-been-sent", "written", "of", "sequence", "why"}
 //   {"event": "refused", "why"}: the host refused a request, such as taking control
-//   {"event": "disconnected", "why"}: nothing more will arrive
-// The screen event is always the latest screen: intermediate ones are not queued.
+//   {"event": "disconnected", "why"}: nothing more will arrive; still call close
+// The screen event is always the latest screen: intermediate ones are not queued, and
+// its order relative to other events is not promised. An app that leaves 256 other
+// events unread loses the session (disconnected) rather than losing events.
 char *kajo_client_next(uint64_t session, uint32_t timeout_ms);
 
-// Ends the session: closes the request side, which ends the relay and releases control.
+// Ends the session and forgets its number. Never waits on the relay: closing the
+// request side ends the relay, which releases control. Closing twice does nothing.
 void kajo_client_close(uint64_t session);
 
 void kajo_client_free(char *answer);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif
