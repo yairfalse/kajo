@@ -3560,7 +3560,8 @@ mod ssh_route {
         v.send(5, b"echo free-$((8+1))\n")?;
         wait_for("the viewer's shell", || {
             host_text(&l, &viewer).is_ok_and(|t| t.iter().any(|r| r == "free-9"))
-        })?;
+        })
+        .map_err(|e| format!("{e}; the viewer shows {:#?}", host_text(&l, &viewer)))?;
         hold(&mut w)?;
         w.send(5, &[3])?;
         println!("over SSH detaching from a busy terminal ended while the way out was held");
