@@ -8,6 +8,7 @@
 //
 //   kajo-client-app --self-test HANDLE TEXT
 //   kajo-client-app --self-test HANDLE TEXT --ssh ADDRESS USER KEY_FILE HOST_KEY_FILE COMMAND
+//   … [--wait-before-submit MS]   (a test's window between taking control and submitting)
 //
 // HOST_KEY_FILE holds the pinned host key, as a .pub file; COMMAND runs the relay there.
 //
@@ -15,7 +16,10 @@
 // settle, draws the screen in its native view off screen, releases, and prints one JSON
 // report: what it drew (rows, host sequence, and how many pixels the drawing changed,
 // against a drawing of the empty view), the roles it saw and the receipt, with any
-// error beside them. Exits 0 only if it all ran and the receipt says written.
+// error beside them. If the connection is cut and the receipt says the submission may
+// have been sent, it never sends it again: over SSH it reconnects observing and reports
+// that session's role and screen (`reconnected`). Exits 0 only if it all ran and the
+// receipt says written.
 import AppKit
 import Foundation
 import KajoClient
@@ -117,7 +121,9 @@ final class TerminalView: NSView {
 
 /// Runs the self-test. The report always carries what was learned, the receipt above
 /// all: a failure later on (the connection ending, say) adds its error, never hides it.
-func selfTest(handle: String, text: String, route: [String: Any]) -> [String: Any] {
+func selfTest(
+    handle: String, text: String, route: [String: Any], waitBeforeSubmit: UInt32
+) -> [String: Any] {
     var result: [String: Any] = [:]
     var roles: [String] = []
     var receipt: [String: Any]?
@@ -149,6 +155,8 @@ func selfTest(handle: String, text: String, route: [String: Any]) -> [String: An
         try until("the first screen") { _ in !roles.isEmpty && view.sequence >= 0 }
         try session.act(["act": "control"])
         try until("control") { _ in roles.last == "controller" }
+        // A test's window to hold the connection between taking control and submitting.
+        Thread.sleep(forTimeInterval: Double(waitBeforeSubmit) / 1000)
         try session.act(["act": "submit", "id": UInt64.random(in: 1...(1 << 53)), "text": text])
         try until("the receipt") { _ in receipt != nil }
         // Quiet for 1.5 s, as `kajo terminal watch --quiet 1500` waits.
@@ -169,7 +177,37 @@ func selfTest(handle: String, text: String, route: [String: Any]) -> [String: An
     }
     result["roles"] = roles
     result["receipt"] = receipt ?? [:]
+    // A submission that may have been sent is never sent again. Over SSH the app can
+    // reach the host again itself: it reconnects observing, shows the screen, and stops.
+    if receipt?["state"] as? String == "may-have-been-sent", route["ssh"] != nil {
+        result["reconnected"] = reconnect(handle: handle, route: route)
+    }
     return result
+}
+
+/// A fresh session, observing: its role and first screen, or why there is none.
+func reconnect(handle: String, route: [String: Any]) -> [String: Any] {
+    do {
+        let session = try Session(handle: handle, route: route)
+        let view = TerminalView(frame: NSRect(x: 0, y: 0, width: 800, height: 420))
+        var role: String?
+        let end = Date().addingTimeInterval(10)
+        while Date() < end, role == nil || view.sequence < 0 {
+            let event = session.next(500)
+            switch event["event"] as? String {
+            case "screen": view.show(event)
+            case "role": role = event["role"] as? String
+            case "refused", "disconnected": return ["error": json(event)]
+            default: break
+            }
+        }
+        guard let role, view.sequence >= 0 else { return ["error": "timed out reconnecting"] }
+        return ["role": role, "sequence": view.sequence, "rows": view.rows]
+    } catch let failure as Failure {
+        return ["error": failure.why]
+    } catch {
+        return ["error": "\(error)"]
+    }
 }
 
 func report(_ object: [String: Any]) {
@@ -178,27 +216,37 @@ func report(_ object: [String: Any]) {
 
 let arguments = CommandLine.arguments
 let usage =
-    "usage: kajo-client-app --self-test HANDLE TEXT [--ssh ADDRESS USER KEY_FILE HOST_KEY_FILE COMMAND]"
-guard arguments.count >= 4, arguments[1] == "--self-test",
-    arguments.count == 4 || (arguments.count == 10 && arguments[4] == "--ssh")
-else {
+    "usage: kajo-client-app --self-test HANDLE TEXT [--ssh ADDRESS USER KEY_FILE HOST_KEY_FILE COMMAND] [--wait-before-submit MS]"
+guard arguments.count >= 4, arguments[1] == "--self-test" else {
     report(["error": usage])
     exit(2)
 }
 var route: [String: Any] = ["read_fd": 0, "write_fd": 1]
-if arguments.count == 10 {
-    guard let hostKey = try? String(contentsOfFile: arguments[8], encoding: .utf8) else {
-        report(["error": "could not read the host key file \(arguments[8])"])
+var waitBeforeSubmit: UInt32 = 0
+var rest = Array(arguments.dropFirst(4))
+while let option = rest.first {
+    if option == "--ssh", rest.count >= 6 {
+        guard let hostKey = try? String(contentsOfFile: rest[4], encoding: .utf8) else {
+            report(["error": "could not read the host key file \(rest[4])"])
+            exit(2)
+        }
+        route = [
+            "ssh": [
+                "address": rest[1], "user": rest[2], "key_file": rest[3],
+                "host_key": hostKey, "command": rest[5],
+            ]
+        ]
+        rest.removeFirst(6)
+    } else if option == "--wait-before-submit", rest.count >= 2, let ms = UInt32(rest[1]) {
+        waitBeforeSubmit = ms
+        rest.removeFirst(2)
+    } else {
+        report(["error": usage])
         exit(2)
     }
-    route = [
-        "ssh": [
-            "address": arguments[5], "user": arguments[6], "key_file": arguments[7],
-            "host_key": hostKey, "command": arguments[9],
-        ]
-    ]
 }
-let result = selfTest(handle: arguments[2], text: arguments[3], route: route)
+let result = selfTest(
+    handle: arguments[2], text: arguments[3], route: route, waitBeforeSubmit: waitBeforeSubmit)
 report(result)
 // 0 only when the whole self-test ran and the receipt says written.
 let state = (result["receipt"] as? [String: Any])?["state"] as? String
