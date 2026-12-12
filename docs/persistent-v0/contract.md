@@ -61,7 +61,7 @@ Same Unix account is the local security principal: owned 0700 catalogue, private
 
 | Event | Outcome |
 |---|---|
-| Close pane/tab/window, kill UI, cut SSH | Attachment dies. Other observers and host job continue. Reattach to existing identity. |
+| Close pane/tab/window, kill UI, cut SSH | Attachment dies. Other observers and host job continue. Reattach to existing identity: an attached view still running does so by itself, as an observer, and sends nothing typed while it was cut off. |
 | Lose SSH or a relay mid-command | Outcome unknown unless independently inspected. Never replay input. No inference that the shell exited. |
 | PTY output reaches EOF | Final accepted grid remains visible in an attached view. The direct child can exit earlier: a descendant holding the slave can still write. If the shell was already reaped while something still holds the terminal, Stop retires the terminal without signalling anything, says so in its reply ("processes still holding the terminal were not signalled"), and the resource can then be removed. After EOF, stop the owner to release retained state. |
 | Kill owner / host reboot / logout policy kills owner | Cannot restore live PTY or memory. Catalogue may remain; report unknown, not an invented exit. The stopped marker requires explicit successful stop. |

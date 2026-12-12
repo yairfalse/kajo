@@ -608,10 +608,13 @@ impl Drop for Lab {
 fn resource(l: &Lab, id: &str) -> PathBuf {
     l.d.join("store").join(id.split(':').nth(1).unwrap())
 }
-fn wait_for(what: &str, mut done: impl FnMut() -> bool) -> R<()> {
+fn wait_for(what: &str, done: impl FnMut() -> bool) -> R<()> {
+    wait_up_to(what, Duration::from_secs(8), done)
+}
+fn wait_up_to(what: &str, within: Duration, mut done: impl FnMut() -> bool) -> R<()> {
     let t = Instant::now();
     while !done() {
-        if t.elapsed() > Duration::from_secs(8) {
+        if t.elapsed() > within {
             return Err(format!("timed out waiting for {what}").into());
         }
         thread::sleep(Duration::from_millis(10));
@@ -1284,7 +1287,7 @@ fn drawn(v: &kajo_client_core::wire::View, rows: usize, cols: u16) -> R<Vec<Vec<
         .collect()
 }
 
-/// Waits until `watched` shows `marker` on row 8 and the view running in `viewer`
+/// Waits until a row of `watched` reads `marker` and the view running in `viewer`
 /// shows the same cells and cursor; says which rows differ if it never does.
 fn view_shows(l: &Lab, watched: &str, viewer: &str, marker: &str) -> R<()> {
     let cursor =
@@ -1308,7 +1311,9 @@ fn view_shows(l: &Lab, watched: &str, viewer: &str, marker: &str) -> R<()> {
             }
         };
         let (cols, rows) = (host.meta[0], usize::from(host.meta[1]));
-        let at_marker = kajo_client_core::view::text(&host)[7] == marker;
+        let at_marker = kajo_client_core::view::text(&host)
+            .iter()
+            .any(|r| r == marker);
         let (want, got) = (drawn(&host, rows, cols)?, drawn(&view, rows, cols)?);
         if at_marker && want == got && cursor(&host) == cursor(&view) {
             return Ok(());
@@ -1412,17 +1417,197 @@ fn the_attached_view_draws_the_cells_and_cursor_the_host_holds() -> R<()> {
     wait_for("the viewer's own screen", || {
         cells_of(&l, &viewer).is_ok_and(|s| s.meta[4] == 0 && s.meta[5] == 1)
     })?;
+    // Typed while the view may still be ending: the shell's prompt can share the row
+    // with its answer ("$ view-42-gone"), while the typed line reads "$((6*7))".
     hold(&mut v)?;
     v.send(5, b"echo view-$((6*7))-gone\n")?;
     wait_for("the shell's answer", || {
         cells_of(&l, &viewer).is_ok_and(|s| {
             kajo_client_core::view::text(&s)
                 .iter()
-                .any(|r| r == "view-42-gone")
+                .any(|r| r.ends_with("view-42-gone"))
         })
-    })?;
+    })
+    .map_err(|e| format!("{e}; the viewer shows {:#?}", host_text(&l, &viewer)))?;
     println!(
         "the view drew the host's cells and cursor at all five steps, and detaching handed the terminal back"
+    );
+    Ok(())
+}
+
+/// The two terminals of a view test, sized: `watched` 50×10, and `viewer` one row
+/// taller for the view's status line. Returns a controlling peer on each.
+fn view_terminals(l: &Lab, watched: &str, viewer: &str) -> R<(Peer, Peer)> {
+    let mut w = l.attach(watched, "control")?;
+    let mut v = l.attach(viewer, "control")?;
+    hold(&mut w)?;
+    w.send(6, &[50, 0, 10, 0])?;
+    hold(&mut v)?;
+    v.send(6, &[50, 0, 11, 0])?;
+    wait_for("both sizes", || {
+        observed(l, watched, "rows").is_ok_and(|r| r == "10")
+            && observed(l, viewer, "rows").is_ok_and(|r| r == "11")
+    })?;
+    Ok((w, v))
+}
+fn host_text(l: &Lab, id: &str) -> R<Vec<String>> {
+    Ok(kajo_client_core::view::text(&cells_of(l, id)?))
+}
+/// Waits until the view's status line, the viewer's last row, starts with `prefix`;
+/// says each line it read, in order, if it never does.
+fn status_reads(l: &Lab, viewer: &str, prefix: &str, within: Duration) -> R<()> {
+    let mut seen: Vec<String> = Vec::new();
+    wait_up_to(
+        &format!("a status line starting {prefix:?}"),
+        within,
+        || {
+            if let Ok(t) = host_text(l, viewer)
+                && seen.last() != Some(&t[10])
+            {
+                seen.push(t[10].clone());
+            }
+            seen.last().is_some_and(|s| s.starts_with(prefix))
+        },
+    )
+    .map_err(|e| format!("{e}; it read, in order: {seen:?}").into())
+}
+/// The relay of the view attached to `handle`: the child of the `attach` process
+/// whose arguments name that handle, which only this test's processes do.
+fn view_relay(handle: &str) -> R<i32> {
+    let ps = Command::new("ps")
+        .args(["-A", "-ww", "-o", "pid=,ppid=,command="])
+        .output()?;
+    let all: Vec<(i32, i32, String)> = String::from_utf8(ps.stdout)?
+        .lines()
+        .filter_map(|line| {
+            let (pid, rest) = line.trim_start().split_once(' ')?;
+            let (ppid, command) = rest.trim_start().split_once(' ')?;
+            Some((pid.parse().ok()?, ppid.parse().ok()?, command.to_owned()))
+        })
+        .collect();
+    let named = format!("attach {handle}");
+    let view = all
+        .iter()
+        .find(|(_, _, command)| command.contains(&named))
+        .ok_or("no view process")?
+        .0;
+    Ok(all
+        .iter()
+        .find(|(_, parent, _)| *parent == view)
+        .ok_or("the view has no relay")?
+        .0)
+}
+/// Takes control in the view (Ctrl-] a), again until the owner lets it: a lease the
+/// lost relay held lasts up to 5 s.
+fn view_takes_control(l: &Lab, viewer: &str, v: &mut Peer) -> R<()> {
+    let t = Instant::now();
+    loop {
+        hold(v)?;
+        v.send(5, &[29, b'a'])?;
+        if status_reads(l, viewer, "controller  |", Duration::from_secs(1)).is_ok() {
+            return Ok(());
+        }
+        if t.elapsed() > Duration::from_secs(10) {
+            return Err("the view never took control again".into());
+        }
+    }
+}
+
+#[test]
+fn after_its_relay_dies_the_view_reattaches_observing_and_drops_what_was_typed() -> R<()> {
+    let l = lab("vr")?;
+    let dir = l.d.display().to_string();
+    let watched = l.cli(&["create", "watched", &dir])?;
+    let _watched = Cleanup(&l, &watched);
+    let viewer = l.cli(&["create", "viewer", &dir])?;
+    let _viewer = Cleanup(&l, &viewer);
+    let store = l.d.join("store").display().to_string();
+    assert!(
+        !format!("{store}{}", l.bin)
+            .chars()
+            .any(|c| c == '\'' || c.is_control())
+    );
+    let (mut w, mut v) = view_terminals(&l, &watched, &viewer)?;
+    hold(&mut w)?;
+    w.send(5, b"echo ready-$((1+1))\n")?;
+    wait_for("the watched shell", || {
+        host_text(&l, &watched).is_ok_and(|t| t.iter().any(|r| r == "ready-2"))
+    })?;
+    // The test's own writer steps aside: the view attaches taking control.
+    w.send(17, &[])?;
+    wait_for("control to be free", || {
+        observed(&l, &watched, "controller_active").is_ok_and(|c| c == "false" || c == "0")
+    })?;
+    hold(&mut v)?;
+    v.send(
+        5,
+        format!(
+            "KAJO_HOST_HOME='{store}' '{}' attach {watched} --control\n",
+            l.bin
+        )
+        .as_bytes(),
+    )?;
+    status_reads(&l, &viewer, "controller  |", Duration::from_secs(8))?;
+    view_shows(&l, &watched, &viewer, "ready-2")?;
+    hold(&mut v)?;
+    v.send(5, b"echo before-$((2+2))\n")?;
+    wait_for("typing through the view", || {
+        host_text(&l, &watched).is_ok_and(|t| t.iter().any(|r| r == "before-4"))
+    })?;
+    // The connection goes: its relay is killed while the view holds control.
+    let relay = view_relay(&watched)?;
+    // SAFETY: a process this test started, found by its own handle.
+    assert_eq!(unsafe { libc::kill(relay, libc::SIGKILL) }, 0);
+    status_reads(
+        &l,
+        &viewer,
+        "Connection lost, reconnecting; last keys may not",
+        Duration::from_secs(8),
+    )?;
+    // Typed while lost: dropped, never sent once it is back.
+    hold(&mut v)?;
+    v.send(5, b"echo lost-$((3+3))\n")?;
+    // Back as an observer although it first attached taking control, still warning
+    // about the keys.
+    let back = "observer (reconnected, last keys unconfirmed)  |";
+    status_reads(&l, &viewer, back, Duration::from_secs(8))?;
+    assert_ne!(view_relay(&watched)?, relay);
+    view_shows(&l, &watched, &viewer, "before-4")?;
+    // Typed while observing: not sent either. The view drops it itself: had it sent
+    // anything, held or new, the host would have answered "read-only" on this line.
+    hold(&mut v)?;
+    v.send(5, b"echo watching-$((4+4))\n")?;
+    thread::sleep(Duration::from_millis(500));
+    let status = host_text(&l, &viewer)?[10].clone();
+    assert!(status.starts_with(back), "{status:?}");
+    view_takes_control(&l, &viewer, &mut v)?;
+    hold(&mut v)?;
+    v.send(5, b"echo after-$((5+5))\n")?;
+    wait_for("typing after taking control again", || {
+        host_text(&l, &watched).is_ok_and(|t| t.iter().any(|r| r == "after-10"))
+    })
+    .map_err(|e| {
+        format!(
+            "{e}\nwatched: {:#?}\nviewer: {:#?}",
+            host_text(&l, &watched),
+            host_text(&l, &viewer)
+        )
+    })?;
+    let text = host_text(&l, &watched)?;
+    assert!(
+        !text
+            .iter()
+            .any(|r| r.contains("lost") || r.contains("watching")),
+        "{text:#?}"
+    );
+    view_shows(&l, &watched, &viewer, "after-10")?;
+    hold(&mut v)?;
+    v.send(5, &[29, b'd'])?;
+    wait_for("the viewer's own screen", || {
+        cells_of(&l, &viewer).is_ok_and(|s| s.meta[4] == 0)
+    })?;
+    println!(
+        "after its relay died the view reattached observing, sent nothing typed meanwhile, and took control again on request"
     );
     Ok(())
 }
@@ -3165,6 +3350,283 @@ mod ssh_route {
         proxy.cut_connections();
         reconnected_without_resending(&l, &id, app, text.len() as u64)?;
         assert_eq!(l.file("app-cut-b")?, "b");
+        Ok(())
+    }
+
+    /// The view attached to `watched` over the system `ssh`, run by the viewer's
+    /// shell, through `port`. Its SSH configuration pins this lab's host key and
+    /// client key; the helper it starts on the host runs the lab's relay.
+    fn view_over_ssh(
+        l: &Lab,
+        s: &Sshd,
+        port: u16,
+        watched: &str,
+        viewer: &str,
+        v: &mut Peer,
+    ) -> R<()> {
+        let d = l.d.join("ssh");
+        let known = d.join("known_hosts");
+        fs::write(&known, format!("[127.0.0.1]:{port} {}", s.host_key))?;
+        let config = d.join("config");
+        fs::write(
+            &config,
+            format!(
+                "Host kajo-test\n  HostName 127.0.0.1\n  Port {port}\n  User {}\n  IdentityFile {}\n  IdentitiesOnly yes\n  UserKnownHostsFile {}\n  GlobalKnownHostsFile /dev/null\n",
+                s.user,
+                s.key_file,
+                known.display()
+            ),
+        )?;
+        let helper = d.join("relay");
+        fs::write(
+            &helper,
+            format!(
+                "#!/bin/sh\nexec env -i PATH=/usr/bin:/bin SHELL=/bin/sh LANG=C.UTF-8 HOME='{d}' KAJO_HOST_HOME='{d}/store' '{bin}' \"$@\"\n",
+                d = l.d.display(),
+                bin = l.bin
+            ),
+        )?;
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o755))?;
+        hold(v)?;
+        v.send(
+            5,
+            format!(
+                "KAJO_SSH_CONFIG='{}' KAJO_REMOTE_HOST_BIN='{}' '{}' --ssh kajo-test attach {watched} --observe\n",
+                config.display(),
+                helper.display(),
+                l.bin
+            )
+            .as_bytes(),
+        )?;
+        status_reads(l, viewer, "observer  |", Duration::from_secs(10))
+    }
+    /// Two terminals, one watched with a line on it, the other running the view over
+    /// SSH through `proxy`, showing the same cells.
+    fn watched_over_ssh(
+        l: &Lab,
+        s: &Sshd,
+        proxy: &Proxy,
+        watched: &str,
+        viewer: &str,
+    ) -> R<(Peer, Peer)> {
+        let (mut w, mut v) = view_terminals(l, watched, viewer)?;
+        hold(&mut w)?;
+        w.send(5, b"echo ready-$((1+1))\n")?;
+        wait_for("the watched shell", || {
+            host_text(l, watched).is_ok_and(|t| t.iter().any(|r| r == "ready-2"))
+        })?;
+        view_over_ssh(l, s, proxy.port, watched, viewer, &mut v)?;
+        view_shows(l, watched, viewer, "ready-2")?;
+        Ok((w, v))
+    }
+    /// After a reattachment the view follows the terminal again, not only its last
+    /// screen: a new line appears in it.
+    fn view_follows(l: &Lab, watched: &str, viewer: &str, w: &mut Peer) -> R<()> {
+        hold(w)?;
+        w.send(5, b"echo live-$((6+1))\n")?;
+        view_shows(l, watched, viewer, "live-7")
+    }
+
+    #[test]
+    fn over_ssh_the_view_reattaches_after_a_cut_and_follows_the_terminal() -> R<()> {
+        let l = lab("vc")?;
+        let dir = l.d.display().to_string();
+        let watched = l.cli(&["create", "watched", &dir])?;
+        let _watched = Cleanup(&l, &watched);
+        let viewer = l.cli(&["create", "viewer", &dir])?;
+        let _viewer = Cleanup(&l, &viewer);
+        let s = sshd(&l)?;
+        let proxy = Proxy::to(s.port)?;
+        let (mut w, _v) = watched_over_ssh(&l, &s, &proxy, &watched, &viewer)?;
+        proxy.cut_connections();
+        status_reads(
+            &l,
+            &viewer,
+            "Connection lost, reconnecting |",
+            Duration::from_secs(8),
+        )?;
+        status_reads(
+            &l,
+            &viewer,
+            "observer (reconnected)  |",
+            Duration::from_secs(10),
+        )?;
+        view_shows(&l, &watched, &viewer, "ready-2")?;
+        view_follows(&l, &watched, &viewer, &mut w)?;
+        println!("over SSH the view reattached after a cut and follows the terminal again");
+        Ok(())
+    }
+
+    /// The terminal is removed while the view is cut off. Reattaching is refused: the
+    /// view says why and keeps trying, attaches to nothing else, and still detaches.
+    #[test]
+    fn over_ssh_a_view_whose_terminal_was_removed_says_why_and_keeps_trying() -> R<()> {
+        let l = lab("vg")?;
+        let dir = l.d.display().to_string();
+        let watched = l.cli(&["create", "watched", &dir])?;
+        let _watched = Cleanup(&l, &watched);
+        let viewer = l.cli(&["create", "viewer", &dir])?;
+        let _viewer = Cleanup(&l, &viewer);
+        let s = sshd(&l)?;
+        let proxy = Proxy::to(s.port)?;
+        let (w, mut v) = watched_over_ssh(&l, &s, &proxy, &watched, &viewer)?;
+        drop(w);
+        // Cut, and hold the next connection until the terminal is gone.
+        proxy.cut_connections();
+        proxy.up.store(true, Ordering::SeqCst);
+        proxy.down.store(true, Ordering::SeqCst);
+        status_reads(
+            &l,
+            &viewer,
+            "Connection lost, reconnecting |",
+            Duration::from_secs(8),
+        )?;
+        l.cli(&["stop", &watched])?;
+        l.cli(&["remove", &watched])?;
+        proxy.up.store(false, Ordering::SeqCst);
+        proxy.down.store(false, Ordering::SeqCst);
+        status_reads(
+            &l,
+            &viewer,
+            "Reattaching refused, retrying:",
+            Duration::from_secs(20),
+        )?;
+        // The next attempt is refused and handled too: only a handled refusal leads to
+        // the attempt after it (1 s, then 2 s and 4 s apart).
+        let attempts = || proxy.connections.lock().map(|c| c.len()).unwrap_or(0);
+        let before = attempts();
+        wait_up_to("two more attempts", Duration::from_secs(15), || {
+            attempts() >= before + 2
+        })?;
+        status_reads(
+            &l,
+            &viewer,
+            "Reattaching refused, retrying:",
+            Duration::from_secs(8),
+        )?;
+        let said = host_text(&l, &viewer)?[10].clone();
+        hold(&mut v)?;
+        v.send(5, &[29, b'd'])?;
+        // Leaving while cut off says the outcome is unknown, on the restored screen.
+        wait_for(
+            "the viewer's own screen, saying the outcome is unknown",
+            || {
+                cells_of(&l, &viewer).is_ok_and(|s| {
+                    s.meta[4] == 0
+                        && kajo_client_core::view::text(&s)
+                            .iter()
+                            .any(|r| r.contains("detached while disconnected"))
+                })
+            },
+        )?;
+        println!(
+            "over SSH a view whose terminal was removed said {said:?}, kept trying, and on detach said the outcome is unknown"
+        );
+        Ok(())
+    }
+
+    /// Detaching from a terminal that keeps writing, while the way to the host is held:
+    /// the view gives its terminal back at once, before it waits for the relay, and
+    /// waits for the relay no longer than its limit. Waiting first, with the relay's
+    /// frames unread, left the review's run hanging over 15 s with the terminal raw.
+    #[test]
+    fn over_ssh_detaching_from_a_busy_terminal_ends_while_the_way_out_is_held() -> R<()> {
+        let l = lab("vb")?;
+        let dir = l.d.display().to_string();
+        let watched = l.cli(&["create", "watched", &dir])?;
+        let _watched = Cleanup(&l, &watched);
+        let viewer = l.cli(&["create", "viewer", &dir])?;
+        let _viewer = Cleanup(&l, &viewer);
+        let s = sshd(&l)?;
+        let proxy = Proxy::to(s.port)?;
+        let (mut w, mut v) = watched_over_ssh(&l, &s, &proxy, &watched, &viewer)?;
+        hold(&mut w)?;
+        w.send(5, b"yes kajo-stream-$((2+3))\n")?;
+        wait_for("the stream", || {
+            host_text(&l, &viewer).is_ok_and(|t| t.iter().any(|r| r == "kajo-stream-5"))
+        })?;
+        proxy.up.store(true, Ordering::SeqCst);
+        hold(&mut v)?;
+        v.send(5, &[29, b'd'])?;
+        // The terminal comes back while the way out is still held.
+        let detached = Instant::now();
+        wait_up_to(
+            "the viewer's own screen while the way out is held",
+            Duration::from_millis(1500),
+            || cells_of(&l, &viewer).is_ok_and(|s| s.meta[4] == 0),
+        )?;
+        // The relay cannot end while its end never reaches the host: the view stops it at
+        // its 3 s limit, says so, and the shell answers, the way out held all along. The
+        // line is typed while the view is still ending, so the shell's prompt can share
+        // the row with the answer ("$ free-9"); the typed line reads "free-$((8+1))".
+        hold(&mut v)?;
+        v.send(5, b"echo free-$((8+1))\n")?;
+        wait_up_to(
+            "the viewer's shell while the way out is held",
+            Duration::from_secs(6),
+            || host_text(&l, &viewer).is_ok_and(|t| t.iter().any(|r| r.ends_with("free-9"))),
+        )
+        .map_err(|e| format!("{e}; the viewer shows {:#?}", host_text(&l, &viewer)))?;
+        let ended = detached.elapsed();
+        // Only a relay stopped at the limit says this; one that ends by itself with an
+        // error says "connection ended without confirmation". Wrapped across rows, so
+        // compared without spaces.
+        let text: String = host_text(&l, &viewer)?
+            .concat()
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        assert!(text.contains("didnotendwithin3s"), "{text}");
+        assert!(ended < Duration::from_secs(8), "{ended:?}");
+        proxy.up.store(false, Ordering::SeqCst);
+        hold(&mut w)?;
+        w.send(5, &[3])?;
+        println!(
+            "over SSH detaching from a busy terminal gave the terminal back at once and ended at the relay's limit, the way out held"
+        );
+        Ok(())
+    }
+
+    /// The network goes silent without closing anything: the proxy holds every byte
+    /// both ways. Only SSH's own keepalive (10 s, three misses) notices; then the view
+    /// reattaches. Slow by nature: about 30 to 40 s.
+    #[test]
+    fn over_ssh_the_view_reattaches_after_the_network_goes_silent() -> R<()> {
+        let l = lab("vq")?;
+        let dir = l.d.display().to_string();
+        let watched = l.cli(&["create", "watched", &dir])?;
+        let _watched = Cleanup(&l, &watched);
+        let viewer = l.cli(&["create", "viewer", &dir])?;
+        let _viewer = Cleanup(&l, &viewer);
+        let s = sshd(&l)?;
+        let proxy = Proxy::to(s.port)?;
+        let (mut w, _v) = watched_over_ssh(&l, &s, &proxy, &watched, &viewer)?;
+        proxy.up.store(true, Ordering::SeqCst);
+        proxy.down.store(true, Ordering::SeqCst);
+        let silent = Instant::now();
+        status_reads(
+            &l,
+            &viewer,
+            "Connection lost, reconnecting |",
+            Duration::from_secs(60),
+        )?;
+        let noticed = silent.elapsed();
+        // The network comes back for the next connection.
+        proxy.up.store(false, Ordering::SeqCst);
+        proxy.down.store(false, Ordering::SeqCst);
+        status_reads(
+            &l,
+            &viewer,
+            "observer (reconnected)  |",
+            Duration::from_secs(20),
+        )?;
+        view_shows(&l, &watched, &viewer, "ready-2")?;
+        view_follows(&l, &watched, &viewer, &mut w)?;
+        println!(
+            "over SSH the view noticed a silent network after {:.1} s and reattached",
+            noticed.as_secs_f64()
+        );
         Ok(())
     }
 }
