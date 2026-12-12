@@ -3903,9 +3903,7 @@ mod ssh_route {
             matches!(launch.try_wait(), Ok(Some(_)))
         });
         if finished.is_err() {
-            let _ = Command::new("xcrun")
-                .args(["simctl", "terminate", &phone, "app.kajo.phone"])
-                .status();
+            within(Command::new("xcrun").args(["simctl", "terminate", &phone, "app.kajo.phone"]));
             let _ = launch.kill();
             let _ = launch.wait();
         }
