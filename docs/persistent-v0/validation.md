@@ -52,7 +52,7 @@ Each of these checks was broken on purpose, one at a time, and its test failed: 
 
 ## Input receipts
 
-Step 2 of [Salomoniko](../salomoniko.md), as decided in [input receipts](../input-receipts.md): what happened to submitted text. Measured on macOS arm64 and on Linux aarch64 with the pinned engines, six consecutive runs each, all passing: [macOS log](results/mac-input-receipts.log), [Linux log](results/linux-input-receipts.log). The logs are of 69534a6; the only code change after them makes the owner refuse, saying so, a submission whose caller it cannot check (its socket could not be kept, which is not tested), and the final head passed the live gate on both systems.
+Step 2 of [Salomoniko](../salomoniko.md), as decided in [input receipts](../input-receipts.md): what happened to submitted text. Measured on macOS arm64 and on Linux aarch64 with the pinned engines: three consecutive runs each at bd4afcf, all passing ([macOS log](results/mac-input-receipts.log), [Linux log](results/linux-input-receipts.log)); before that, six per system at 69534a6, all passing.
 
 | Case | Test | What it does not establish |
 |---|---|---|
