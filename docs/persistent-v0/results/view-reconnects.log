@@ -88,3 +88,45 @@ ok
 test ssh_route::over_ssh_the_view_reattaches_after_the_network_goes_silent ... over SSH the view noticed a silent network after 40.0 s and reattached
 ok
 test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 44 filtered out; finished in 62.89s
+
+# The busy-detach test after ed0530a, which changed only its check of the message: three runs on each system.
+
+## macOS 27.2.1 arm64, 2026-12-12T15:21Z
+### run 1
+
+running 1 test
+over SSH detaching from a busy terminal gave the terminal back at once and ended at the relay's limit, the way out held
+test ssh_route::over_ssh_detaching_from_a_busy_terminal_ends_while_the_way_out_is_held ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 53 filtered out; finished in 4.21s
+### run 2
+
+running 1 test
+over SSH detaching from a busy terminal gave the terminal back at once and ended at the relay's limit, the way out held
+test ssh_route::over_ssh_detaching_from_a_busy_terminal_ends_while_the_way_out_is_held ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 53 filtered out; finished in 4.33s
+### run 3
+
+running 1 test
+over SSH detaching from a busy terminal gave the terminal back at once and ended at the relay's limit, the way out held
+test ssh_route::over_ssh_detaching_from_a_busy_terminal_ends_while_the_way_out_is_held ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 53 filtered out; finished in 4.05s
+
+## Ubuntu 24.04 aarch64, 2026-12-12T15:20Z
+### run 1
+running 1 test
+over SSH detaching from a busy terminal gave the terminal back at once and ended at the relay's limit, the way out held
+test ssh_route::over_ssh_detaching_from_a_busy_terminal_ends_while_the_way_out_is_held ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 48 filtered out; finished in 3.55s
+### run 2
+running 1 test
+over SSH detaching from a busy terminal gave the terminal back at once and ended at the relay's limit, the way out held
+test ssh_route::over_ssh_detaching_from_a_busy_terminal_ends_while_the_way_out_is_held ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 48 filtered out; finished in 3.44s
+### run 3
+running 1 test
+over SSH detaching from a busy terminal gave the terminal back at once and ended at the relay's limit, the way out held
+test ssh_route::over_ssh_detaching_from_a_busy_terminal_ends_while_the_way_out_is_held ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 48 filtered out; finished in 3.89s
