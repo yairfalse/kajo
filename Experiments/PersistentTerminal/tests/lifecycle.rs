@@ -1800,3 +1800,158 @@ fn the_owner_refuses_submissions_that_are_not_text() -> R<()> {
     assert_eq!(submitted(&l, &id)?, (tab.len() + ret.len()) as u64);
     Ok(())
 }
+
+// Handoff with receipts (docs/execution-backbone.md, "Authority across handoff").
+/// One request straight to the owner; its answer's kind and raw payload.
+fn raw_frame(
+    l: &Lab,
+    id: &str,
+    op: u8,
+    inc: &str,
+    key: &[u8; 32],
+    data: &[u8],
+) -> R<(u8, Vec<u8>)> {
+    raw_frame_at(&resource(l, id).join("socket"), op, inc, key, data)
+}
+fn raw_frame_at(
+    socket: &std::path::Path,
+    op: u8,
+    inc: &str,
+    key: &[u8; 32],
+    data: &[u8],
+) -> R<(u8, Vec<u8>)> {
+    use std::os::unix::net::UnixStream;
+    let mut s = UnixStream::connect(socket)?;
+    s.set_read_timeout(Some(Duration::from_secs(5)))?;
+    let mut h = b"KPT1".to_vec();
+    h.push(op);
+    for i in 0..16 {
+        h.push(u8::from_str_radix(&inc[i * 2..i * 2 + 2], 16)?);
+    }
+    h.extend(key);
+    h.extend((data.len() as u16).to_le_bytes());
+    h.extend(data);
+    s.write_all(&h)?;
+    let mut head = [0; 17];
+    s.read_exact(&mut head)?;
+    let mut b = vec![0; u32::from_le_bytes(head[13..].try_into()?) as usize];
+    s.read_exact(&mut b)?;
+    Ok((head[4], b))
+}
+/// Waits until `name` reads exactly `want`, then a little longer to see it stay so.
+fn settles_to(l: &Lab, name: &str, want: &str) -> R<()> {
+    let read = || fs::read_to_string(l.d.join(name)).unwrap_or_default();
+    wait_for(&format!("{name} to read {want:?}"), || read() == want)?;
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(read(), want, "{name} changed afterwards");
+    Ok(())
+}
+/// Takes control for `ms`, or says why not.
+fn try_token(l: &Lab, id: &str, inc: &str, key: &[u8; 32], ms: u32) -> R<[u8; 32]> {
+    try_token_at(&resource(l, id).join("socket"), inc, key, ms)
+}
+fn try_token_at(socket: &std::path::Path, inc: &str, key: &[u8; 32], ms: u32) -> R<[u8; 32]> {
+    let (kind, b) = raw_frame_at(socket, 16, inc, key, &ms.to_le_bytes())?;
+    if kind == 10 && b.len() == 32 {
+        return Ok(b.try_into().unwrap());
+    }
+    Err(String::from_utf8_lossy(&b).into_owned().into())
+}
+
+#[test]
+fn after_control_passes_the_old_writer_can_neither_write_resize_nor_release() -> R<()> {
+    let l = lab("rh")?;
+    let id = l.cli(&["create", "handoff", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    let inc = id.split(':').nth(2).unwrap().to_owned();
+    let key = owner_key(&l, &id)?;
+    let lease_required = |(kind, b): (u8, Vec<u8>), what: &str| {
+        let why = String::from_utf8_lossy(&b).into_owned();
+        assert_eq!(kind, 0, "{what} was accepted: {why}");
+        assert!(why.contains("lease"), "{what}: {why}");
+    };
+    // Two clients reach for control at once, each for 600 ms: exactly one gets it.
+    let racers: Vec<_> = (0..2)
+        .map(|_| {
+            let (socket, inc) = (resource(&l, &id).join("socket"), inc.clone());
+            thread::spawn(move || try_token_at(&socket, &inc, &key, 600).map_err(|e| e.to_string()))
+        })
+        .collect();
+    let mut results = Vec::new();
+    for racer in racers {
+        results.push(racer.join().map_err(|_| "a racer panicked")?);
+    }
+    let winners: Vec<_> = results.iter().filter_map(|r| r.as_ref().ok()).collect();
+    assert_eq!(winners.len(), 1, "{results:?}");
+    let old = *winners[0];
+    let lost = results.iter().find_map(|r| r.as_ref().err()).unwrap();
+    assert!(lost.contains("busy"), "{lost}");
+    // The winner submits once.
+    let a = b"printf a >> handoff\n";
+    let r = raw_receipt(&l, &id, &inc, &old, &submission(1, a))?;
+    assert_eq!(r.outcome, WRITTEN, "{r:?}");
+    // Its lease runs out (a laptop asleep, a phone out of range); the other client
+    // takes control.
+    thread::sleep(Duration::from_millis(750));
+    let new = try_token(&l, &id, &inc, &key, 5000)?;
+    // What the old writer still had on its way arrives now, and does nothing.
+    let r = raw_receipt(
+        &l,
+        &id,
+        &inc,
+        &old,
+        &submission(2, b"printf X >> handoff\n"),
+    )?;
+    assert_eq!((r.outcome, r.written), (REFUSED, 0), "{r:?}");
+    assert!(r.why.contains("lease"), "{r:?}");
+    lease_required(
+        raw_frame(&l, &id, 5, &inc, &old, b"printf Y >> handoff\n")?,
+        "typing",
+    );
+    lease_required(
+        raw_frame(&l, &id, 6, &inc, &old, &[90, 0, 30, 0])?,
+        "resize",
+    );
+    lease_required(raw_frame(&l, &id, 17, &inc, &old, &[])?, "release");
+    assert_eq!(observed(&l, &id, "cols")?, "80", "the old writer resized");
+    // The old release did not cancel the new writer's control.
+    assert_eq!(observed(&l, &id, "controller_active")?, "true");
+    let b = b"printf b >> handoff\n";
+    let r = raw_receipt(&l, &id, &inc, &new, &submission(3, b))?;
+    assert_eq!(r.outcome, WRITTEN, "{r:?}");
+    // Only the two writers' own text ran, in order; nothing of the old one's later.
+    settles_to(&l, "handoff", "ab")?;
+    assert_eq!(submitted(&l, &id)?, (a.len() + b.len()) as u64);
+    Ok(())
+}
+
+#[test]
+fn a_desk_client_whose_control_lapsed_gets_refused_receipts_after_a_phone_takes_over() -> R<()> {
+    let l = lab("rd")?;
+    let id = l.cli(&["create", "desk", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    let mut desk = l.attach(&id, "control")?;
+    desk.send(FEATURES, &[])?;
+    desk.until(FEATURES)?;
+    let a = b"printf a >> desk\n";
+    desk.send(SUBMIT, &submission(1, a))?;
+    assert_eq!(next_receipt(&mut desk)?.outcome, WRITTEN);
+    // The desk stops renewing (asleep); its control lapses on the owner's clock.
+    wait_for("the desk's control to lapse", || {
+        observed(&l, &id, "controller_active").is_ok_and(|c| c == "false")
+    })?;
+    let mut phone = l.attach(&id, "control")?;
+    phone.send(FEATURES, &[])?;
+    phone.until(FEATURES)?;
+    // The desk wakes and submits what it had: refused, nothing written.
+    desk.send(SUBMIT, &submission(2, b"printf X >> desk\n"))?;
+    let r = next_receipt(&mut desk)?;
+    assert_eq!((r.outcome, r.written), (REFUSED, 0), "{r:?}");
+    assert!(r.why.contains("lease"), "{r:?}");
+    let b = b"printf b >> desk\n";
+    phone.send(SUBMIT, &submission(3, b))?;
+    assert_eq!(next_receipt(&mut phone)?.outcome, WRITTEN);
+    settles_to(&l, "desk", "ab")?;
+    assert_eq!(submitted(&l, &id)?, (a.len() + b.len()) as u64);
+    Ok(())
+}
