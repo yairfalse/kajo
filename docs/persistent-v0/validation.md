@@ -106,6 +106,22 @@ Found by the read-only review: a handle over 4 MiB, or a descriptor number namin
 
 Not built: reattaching within one session, so the design's "result from a superseded attachment" case waits for it; a closed session's id is forgotten, so nothing more from it reaches the app.
 
+## Mac app
+
+Step 3, part 3: [`client-app`](../../Experiments/PersistentTerminal/client-app/main.swift), a small Mac app in Swift over the binding's static library, shipped nowhere (`make client-app`, also the repository gate's `client-app` task). Its native view draws the latest screen's rows. It starts no program: whoever launches it hands it a relay's output and input as its standard input and output; in the test, the test starts the relay.
+
+| Case | Check | What it does not establish |
+|---|---|---|
+| Measured on macOS: in its self-test the app observes, takes control, submits, gets a written receipt matching the host's count, waits 1.5 s of quiet, draws the screen off screen, and releases; the roles it saw were observer, controller, observer. The empty view drew no pixels and the screen drew some, and the rows and host sequence it drew are what `kajo terminal watch` sees, the command it typed included. | `a_native_mac_app_takes_control_…` (macOS only; `make persistent-test` builds the app first) | A window a person sees: the view draws into a bitmap. That the drawn pixels spell the rows: only that the screen drew some and the empty view none. An iPhone: there is no iOS SDK here. How the app would reach a host without someone else starting the relay: that is part 4, SSH. |
+| Verified: the app's binary imports none of `posix_spawn*`, `fork`, `vfork`, `forkpty`, `exec*`, `system`, `popen` (any `$`-suffixed variant), `NSTask` (Foundation's `Process`), `NSUser*Task`, `NSAppleScript`, `NSWorkspace`, `dlopen`, `dlsym`, `NSClassFromString`, `objc_getClass`, `objc_lookUpClass`; a binary that does is never put in place. | `make client-app` | A program started by a route not on that list: the list is a guard, not a proof. |
+| Measured on macOS: when the submission ends the shell (`exit`), the self-test cannot finish and says so, and its report still carries the written receipt; the host counted the 5 bytes. | `the_mac_app_reports_its_receipt_…` | |
+
+Found while building: linked plainly, the app imported `posix_spawn`, `fork` and `execvp`, brought along unused by the Rust standard library inside the binding's static library. Linking with dead-code stripping removes them, and the binary shrinks from 1.8 MB to 735 KB.
+
+Each was broken once on macOS and failed: linking without dead-code stripping, the app using `Process` on a path it runs, and the app calling `forkpty` all refuse the build and leave no app in place (a `Process` only in code nothing calls is stripped, and rightly passes); a view that ignores the screens it is given, and one that draws no text, fail the real-host test; a pattern `grep` cannot run fails the build and leaves no app; a report that drops the receipt on an error fails its test.
+
+Found by the read-only review: the first version reported the view as drawn whenever a bitmap existed, so a view that drew nothing passed, and it reported rows taken after drawing; the import list missed `forkpty`, `NSUserUnixTask`, `exec` variants and suffixed names; a refused binary stayed in place; the quiet wait was 0.5 s, shorter than `watch`'s; and the repository gate never built the app. All are fixed as above. `sykli review` then found that a connection ending after the receipt made the self-test report only its error, dropping the receipt, and that an error from `grep` itself would have passed the import check; both are fixed and tested.
+
 ## Latency and resource measurements
 
 Explicit Stop has an additional regression on [macOS](results/mac-stop-final.log) and [Linux](results/linux-stop-final.log): the job ignores SIGHUP. Stop first obtains a kernel-confirmed pause of the direct shell, sends SIGKILL to the observed foreground and shell groups, and reaps the shell. The caller immediately removes the resource and checks that the shell never ran its queued successor command. The test then checks that the observed job disappears or becomes a zombie, not that every descendant has already been reaped at acknowledgement. The same test holds the catalogue creation lock while inspecting an existing running job.

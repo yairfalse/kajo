@@ -1,0 +1,4 @@
+module KajoClient {
+    header "kajo_client.h"
+    export *
+}
