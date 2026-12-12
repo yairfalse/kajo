@@ -427,6 +427,7 @@
       "inputs": [
         "Experiments/PersistentTerminal/Cargo.lock",
         "Experiments/PersistentTerminal/Cargo.toml",
+        "Experiments/PersistentTerminal/build.rs",
         "Experiments/PersistentTerminal/client-core/Cargo.toml",
         "Experiments/PersistentTerminal/client-core/src/lib.rs",
         "Experiments/PersistentTerminal/client-core/src/protocol.rs",
