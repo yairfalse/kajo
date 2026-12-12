@@ -2976,7 +2976,7 @@ fn the_mac_app_paints_the_hosts_colours_joined_lines_and_its_cursor_in_kajo_ink(
     );
     // A rounded corner at the start of a row is drawn in the text colour, and an
     // outlined wedge in its own colour.
-    assert!(cell(0, y + 3).iter().any(|&p| p == PAPER), "╭ is not Paper");
+    assert!(cell(0, y + 3).contains(&PAPER), "╭ is not Paper");
     let green = rgb(drawn["lines"][y + 3]
         .as_array()
         .unwrap()
