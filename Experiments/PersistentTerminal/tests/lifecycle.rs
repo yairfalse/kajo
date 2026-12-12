@@ -1251,6 +1251,13 @@ fn fixture_program_for_the_view_proof() {
     }
 }
 
+/// Keeps control, or takes it again if a slow step let its 5 s lease lapse: a renewal,
+/// then an acquisition the relay refuses while the lease is still held.
+fn hold(p: &mut Peer) -> R<()> {
+    p.send(18, &[])?;
+    p.send(16, &[])
+}
+
 /// A terminal's cells as a fresh observer first receives them.
 fn cells_of(l: &Lab, id: &str) -> R<kajo_client_core::wire::View> {
     let mut p = l.open(id, "observe")?;
@@ -1356,15 +1363,15 @@ fn the_attached_view_draws_the_cells_and_cursor_the_host_holds() -> R<()> {
     let mut w = l.attach(&watched, "control")?;
     let mut v = l.attach(&viewer, "control")?;
     // One row taller: the view keeps its terminal's last row for its status line.
-    w.send(18, &[])?;
+    hold(&mut w)?;
     w.send(6, &[50, 0, 10, 0])?;
-    v.send(18, &[])?;
+    hold(&mut v)?;
     v.send(6, &[50, 0, 11, 0])?;
     wait_for("both sizes", || {
         observed(&l, &watched, "rows").is_ok_and(|r| r == "10")
             && observed(&l, &viewer, "rows").is_ok_and(|r| r == "11")
     })?;
-    w.send(18, &[])?;
+    hold(&mut w)?;
     w.send(
         5,
         format!("{VIEW_FIXTURE}=1 '{exe}' --ignored --exact fixture_program_for_the_view_proof --nocapture > /dev/null 2>&1\n")
@@ -1376,7 +1383,7 @@ fn the_attached_view_draws_the_cells_and_cursor_the_host_holds() -> R<()> {
     wait_for("the first step", || {
         cells_of(&l, &watched).is_ok_and(|s| kajo_client_core::view::text(&s)[7] == "view step 1")
     })?;
-    v.send(18, &[])?;
+    hold(&mut v)?;
     v.send(
         5,
         format!(
@@ -1394,18 +1401,18 @@ fn the_attached_view_draws_the_cells_and_cursor_the_host_holds() -> R<()> {
         })
     })?;
     for step in ["view step 2", "view step 3", "view step 4", "view step 5"] {
-        w.send(18, &[])?;
+        hold(&mut w)?;
         w.send(5, b"\n")?;
         view_shows(&l, &watched, &viewer, step)?;
     }
     // Detaching gives the viewer's terminal back: its own screen, and the cursor the
     // view hid for step 5 shown again, then its shell running commands again.
-    v.send(18, &[])?;
+    hold(&mut v)?;
     v.send(5, &[29, b'd'])?;
     wait_for("the viewer's own screen", || {
         cells_of(&l, &viewer).is_ok_and(|s| s.meta[4] == 0 && s.meta[5] == 1)
     })?;
-    v.send(18, &[])?;
+    hold(&mut v)?;
     v.send(5, b"echo view-$((6*7))-gone\n")?;
     wait_for("the shell's answer", || {
         cells_of(&l, &viewer).is_ok_and(|s| {

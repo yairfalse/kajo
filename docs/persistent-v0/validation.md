@@ -60,7 +60,7 @@ Each of these checks was broken on purpose, one at a time, and its test failed: 
 4. Back to the first screen, with the cursor shown again.
 5. The cursor hidden again.
 
-It also waits for the status line to name the role. It then checks that detaching leaves the alternate screen, shows the cursor the view hid for step 5, and hands the terminal back to a shell that runs a command. A failed comparison names each differing cell. A refusal for a moment from a busy owner is retried until the 8 s limit.
+It also waits for the status line to name the role. It then checks that detaching leaves the alternate screen, shows the cursor the view hid for step 5, and hands the terminal back to a shell that runs a command. A failed comparison names the differing cells, up to three per row. A refusal for a moment from a busy owner is retried until the 8 s limit.
 
 These parts were broken on purpose, one at a time, on macOS, and the test failed at the step that exercises each one:
 - each of the nine style codes;
