@@ -45,6 +45,29 @@ fn val<T>(v: &T) -> *const c_void {
 }
 const CONT: usize = 4096;
 pub const MAX: usize = 4 * 1024 * 1024;
+/// Kajo Ink's sixteen ANSI colours: the `KAJO` preset of rust/theme.rs, which a test
+/// keeps this copy equal to.
+pub const KAJO_ANSI: [u32; 16] = [
+    0x2A2825, 0xEE5232, 0x9DB868, 0xF4C300, 0x6F95E0, 0xC68AB8, 0x6FB5B0, 0xD8CFBE, 0x7A756B,
+    0xFF6E4A, 0xB5CF7F, 0xFFD83D, 0x93B1F0, 0xDDA6CF, 0x8FD0CA, 0xFFF8EA,
+];
+/// The palette the host resolves cell colours with, so every viewer shows Kajo's
+/// colours: Kajo Ink's sixteen, then the standard 6×6×6 cube and grey ramp.
+pub fn palette() -> [[u8; 3]; 256] {
+    const LEVELS: [u8; 6] = [0, 95, 135, 175, 215, 255];
+    let mut p = [[0; 3]; 256];
+    for (slot, c) in p.iter_mut().zip(KAJO_ANSI) {
+        *slot = [(c >> 16) as u8, (c >> 8) as u8, c as u8];
+    }
+    for i in 0..216 {
+        p[16 + i] = [LEVELS[i / 36], LEVELS[i / 6 % 6], LEVELS[i % 6]];
+    }
+    for i in 0..24 {
+        let v = 8 + 10 * i as u8;
+        p[232 + i] = [v, v, v];
+    }
+    p
+}
 pub struct Term(H);
 impl Drop for Term {
     fn drop(&mut self) {
@@ -87,6 +110,9 @@ impl Term {
             );
             ok(ghostty_terminal_set(h, 32, val(&CONT)));
             ok(ghostty_terminal_set(h, 28, val(&(512 * 1024usize))));
+            // GHOSTTY_TERMINAL_OPT_COLOR_PALETTE: 256 GhosttyColorRgb, three bytes each.
+            let p = palette();
+            ok(ghostty_terminal_set(h, 15, p.as_ptr().cast()));
             Self(h)
         }
     }
