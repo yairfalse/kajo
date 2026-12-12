@@ -1093,12 +1093,19 @@ impl Link {
                 Ok(Some(status)) if status.success() => return Ok(()),
                 Ok(Some(_)) => return Err(bad("connection ended without confirmation")),
                 Ok(None) if Instant::now() < end => thread::sleep(Duration::from_millis(20)),
-                _ => {
+                Ok(None) => {
                     let _ = self.child.kill();
                     let _ = self.child.wait();
                     return Err(bad(
                         "the connection did not end within 3 s; stopped it without confirmation",
                     ));
+                }
+                Err(e) => {
+                    let _ = self.child.kill();
+                    let _ = self.child.wait();
+                    return Err(bad(&format!(
+                        "could not wait for the connection to end ({e}); stopped it without confirmation"
+                    )));
                 }
             }
         }
