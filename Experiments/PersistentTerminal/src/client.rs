@@ -1420,9 +1420,9 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<()> {
                 delay,
             };
             notice = if unconfirmed {
-                "Connection lost; your last keys may not have arrived. Reconnecting | Ctrl-] d detach"
+                "Connection lost, reconnecting; last keys may not have arrived | Ctrl-] d detach"
             } else {
-                "Connection lost; reconnecting | Ctrl-] d detach"
+                "Connection lost, reconnecting | Ctrl-] d detach"
             }
             .into();
             old = Some(Default::default());

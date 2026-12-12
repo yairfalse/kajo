@@ -608,10 +608,13 @@ impl Drop for Lab {
 fn resource(l: &Lab, id: &str) -> PathBuf {
     l.d.join("store").join(id.split(':').nth(1).unwrap())
 }
-fn wait_for(what: &str, mut done: impl FnMut() -> bool) -> R<()> {
+fn wait_for(what: &str, done: impl FnMut() -> bool) -> R<()> {
+    wait_up_to(what, Duration::from_secs(8), done)
+}
+fn wait_up_to(what: &str, within: Duration, mut done: impl FnMut() -> bool) -> R<()> {
     let t = Instant::now();
     while !done() {
-        if t.elapsed() > Duration::from_secs(8) {
+        if t.elapsed() > within {
             return Err(format!("timed out waiting for {what}").into());
         }
         thread::sleep(Duration::from_millis(10));
@@ -1284,7 +1287,7 @@ fn drawn(v: &kajo_client_core::wire::View, rows: usize, cols: u16) -> R<Vec<Vec<
         .collect()
 }
 
-/// Waits until `watched` shows `marker` on row 8 and the view running in `viewer`
+/// Waits until a row of `watched` reads `marker` and the view running in `viewer`
 /// shows the same cells and cursor; says which rows differ if it never does.
 fn view_shows(l: &Lab, watched: &str, viewer: &str, marker: &str) -> R<()> {
     let cursor =
@@ -1308,7 +1311,9 @@ fn view_shows(l: &Lab, watched: &str, viewer: &str, marker: &str) -> R<()> {
             }
         };
         let (cols, rows) = (host.meta[0], usize::from(host.meta[1]));
-        let at_marker = kajo_client_core::view::text(&host)[7] == marker;
+        let at_marker = kajo_client_core::view::text(&host)
+            .iter()
+            .any(|r| r == marker);
         let (want, got) = (drawn(&host, rows, cols)?, drawn(&view, rows, cols)?);
         if at_marker && want == got && cursor(&host) == cursor(&view) {
             return Ok(());
@@ -1423,6 +1428,182 @@ fn the_attached_view_draws_the_cells_and_cursor_the_host_holds() -> R<()> {
     })?;
     println!(
         "the view drew the host's cells and cursor at all five steps, and detaching handed the terminal back"
+    );
+    Ok(())
+}
+
+/// The two terminals of a view test, sized: `watched` 50×10, and `viewer` one row
+/// taller for the view's status line. Returns a controlling peer on each.
+fn view_terminals(l: &Lab, watched: &str, viewer: &str) -> R<(Peer, Peer)> {
+    let mut w = l.attach(watched, "control")?;
+    let mut v = l.attach(viewer, "control")?;
+    hold(&mut w)?;
+    w.send(6, &[50, 0, 10, 0])?;
+    hold(&mut v)?;
+    v.send(6, &[50, 0, 11, 0])?;
+    wait_for("both sizes", || {
+        observed(l, watched, "rows").is_ok_and(|r| r == "10")
+            && observed(l, viewer, "rows").is_ok_and(|r| r == "11")
+    })?;
+    Ok((w, v))
+}
+fn host_text(l: &Lab, id: &str) -> R<Vec<String>> {
+    Ok(kajo_client_core::view::text(&cells_of(l, id)?))
+}
+/// Waits until the view's status line, the viewer's last row, starts with `prefix`;
+/// says each line it read, in order, if it never does.
+fn status_reads(l: &Lab, viewer: &str, prefix: &str, within: Duration) -> R<()> {
+    let mut seen: Vec<String> = Vec::new();
+    wait_up_to(
+        &format!("a status line starting {prefix:?}"),
+        within,
+        || {
+            if let Ok(t) = host_text(l, viewer)
+                && seen.last() != Some(&t[10])
+            {
+                seen.push(t[10].clone());
+            }
+            seen.last().is_some_and(|s| s.starts_with(prefix))
+        },
+    )
+    .map_err(|e| format!("{e}; it read, in order: {seen:?}").into())
+}
+/// The relay of the view attached to `handle`: the child of the `attach` process
+/// whose arguments name that handle, which only this test's processes do.
+fn view_relay(handle: &str) -> R<i32> {
+    let ps = Command::new("ps")
+        .args(["-A", "-ww", "-o", "pid=,ppid=,command="])
+        .output()?;
+    let all: Vec<(i32, i32, String)> = String::from_utf8(ps.stdout)?
+        .lines()
+        .filter_map(|line| {
+            let (pid, rest) = line.trim_start().split_once(' ')?;
+            let (ppid, command) = rest.trim_start().split_once(' ')?;
+            Some((pid.parse().ok()?, ppid.parse().ok()?, command.to_owned()))
+        })
+        .collect();
+    let named = format!("attach {handle}");
+    let view = all
+        .iter()
+        .find(|(_, _, command)| command.contains(&named))
+        .ok_or("no view process")?
+        .0;
+    Ok(all
+        .iter()
+        .find(|(_, parent, _)| *parent == view)
+        .ok_or("the view has no relay")?
+        .0)
+}
+/// Takes control in the view (Ctrl-] a), again until the owner lets it: a lease the
+/// lost relay held lasts up to 5 s.
+fn view_takes_control(l: &Lab, viewer: &str, v: &mut Peer) -> R<()> {
+    let t = Instant::now();
+    loop {
+        hold(v)?;
+        v.send(5, &[29, b'a'])?;
+        if status_reads(l, viewer, "controller  |", Duration::from_secs(1)).is_ok() {
+            return Ok(());
+        }
+        if t.elapsed() > Duration::from_secs(10) {
+            return Err("the view never took control again".into());
+        }
+    }
+}
+
+#[test]
+fn after_its_relay_dies_the_view_reattaches_observing_and_drops_what_was_typed() -> R<()> {
+    let l = lab("vr")?;
+    let dir = l.d.display().to_string();
+    let watched = l.cli(&["create", "watched", &dir])?;
+    let _watched = Cleanup(&l, &watched);
+    let viewer = l.cli(&["create", "viewer", &dir])?;
+    let _viewer = Cleanup(&l, &viewer);
+    let store = l.d.join("store").display().to_string();
+    assert!(
+        !format!("{store}{}", l.bin)
+            .chars()
+            .any(|c| c == '\'' || c.is_control())
+    );
+    let (mut w, mut v) = view_terminals(&l, &watched, &viewer)?;
+    hold(&mut w)?;
+    w.send(5, b"echo ready-$((1+1))\n")?;
+    wait_for("the watched shell", || {
+        host_text(&l, &watched).is_ok_and(|t| t.iter().any(|r| r == "ready-2"))
+    })?;
+    // The test's own writer steps aside: the view attaches taking control.
+    w.send(17, &[])?;
+    wait_for("control to be free", || {
+        observed(&l, &watched, "controller_active").is_ok_and(|c| c == "false" || c == "0")
+    })?;
+    hold(&mut v)?;
+    v.send(
+        5,
+        format!(
+            "KAJO_HOST_HOME='{store}' '{}' attach {watched} --control\n",
+            l.bin
+        )
+        .as_bytes(),
+    )?;
+    status_reads(&l, &viewer, "controller  |", Duration::from_secs(8))?;
+    view_shows(&l, &watched, &viewer, "ready-2")?;
+    hold(&mut v)?;
+    v.send(5, b"echo before-$((2+2))\n")?;
+    wait_for("typing through the view", || {
+        host_text(&l, &watched).is_ok_and(|t| t.iter().any(|r| r == "before-4"))
+    })?;
+    // The connection goes: its relay is killed while the view holds control.
+    let relay = view_relay(&watched)?;
+    // SAFETY: a process this test started, found by its own handle.
+    assert_eq!(unsafe { libc::kill(relay, libc::SIGKILL) }, 0);
+    status_reads(
+        &l,
+        &viewer,
+        "Connection lost, reconnecting; last keys may not",
+        Duration::from_secs(8),
+    )?;
+    // Typed while lost: dropped, never sent once it is back.
+    hold(&mut v)?;
+    v.send(5, b"echo lost-$((3+3))\n")?;
+    // Back as an observer although it first attached taking control.
+    status_reads(
+        &l,
+        &viewer,
+        "observer (reconnected)  |",
+        Duration::from_secs(8),
+    )?;
+    assert_ne!(view_relay(&watched)?, relay);
+    view_shows(&l, &watched, &viewer, "before-4")?;
+    // Typed while observing: not sent either.
+    hold(&mut v)?;
+    v.send(5, b"echo watching-$((4+4))\n")?;
+    view_takes_control(&l, &viewer, &mut v)?;
+    hold(&mut v)?;
+    v.send(5, b"echo after-$((5+5))\n")?;
+    wait_for("typing after taking control again", || {
+        host_text(&l, &watched).is_ok_and(|t| t.iter().any(|r| r == "after-10"))
+    })
+    .map_err(|e| {
+        format!(
+            "{e}\nwatched: {:#?}\nviewer: {:#?}",
+            host_text(&l, &watched),
+            host_text(&l, &viewer)
+        )
+    })?;
+    let text = host_text(&l, &watched)?;
+    assert!(
+        !text
+            .iter()
+            .any(|r| r.contains("lost") || r.contains("watching")),
+        "{text:#?}"
+    );
+    view_shows(&l, &watched, &viewer, "after-10")?;
+    hold(&mut v)?;
+    v.send(5, &[29, b'd'])?;
+    wait_for("the viewer's own screen", || {
+        cells_of(&l, &viewer).is_ok_and(|s| s.meta[4] == 0)
+    })?;
+    println!(
+        "after its relay died the view reattached observing, sent nothing typed meanwhile, and took control again on request"
     );
     Ok(())
 }
