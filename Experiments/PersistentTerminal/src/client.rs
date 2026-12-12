@@ -1197,10 +1197,16 @@ fn draft_line(draft: &[u8], live: bool, note: Option<&str>, cols: u16) -> String
         .map(|c| if c.is_control() { '·' } else { c })
         .collect();
     let head = if live { "Send: " } else { "Send (offline): " };
-    let tail = format!("_  ({})", note.unwrap_or("Enter sends, Esc cancels"));
-    // The note must show whole: the draft gives way, keeping its end.
     let width = |s: &str| s.chars().map(columns).sum::<usize>();
-    let room = usize::from(cols).saturating_sub(1 + width(head) + width(&tail));
+    let line = usize::from(cols).saturating_sub(1);
+    // The note is cut before the draft gets fewer than DRAFT_MIN columns: what is
+    // typed always shows. The draft keeps its end.
+    let note_room = line.saturating_sub(width(head) + "_  ()".len() + DRAFT_MIN);
+    let tail = format!(
+        "_  ({})",
+        fit(note.unwrap_or("Enter sends, Esc cancels"), note_room)
+    );
+    let room = line.saturating_sub(width(head) + width(&tail));
     let mut shown = Vec::new();
     let mut used = 0;
     for &c in text.iter().rev() {
@@ -1212,6 +1218,35 @@ fn draft_line(draft: &[u8], live: bool, note: Option<&str>, cols: u16) -> String
     }
     let shown: String = shown.into_iter().rev().collect();
     format!("{head}{shown}{tail}")
+}
+/// Columns the draft keeps on its line, whatever the note.
+const DRAFT_MIN: usize = 8;
+/// A send's outcome as a draft's note: short, so the draft beside it shows. The status
+/// line, outside a draft, gives it in full.
+fn send_short(shown: &submit::Shown) -> String {
+    use submit::Shown::*;
+    match shown {
+        Draft => "last: nothing sent".into(),
+        Sending => "last: awaiting its receipt".into(),
+        Written { bytes } => format!("last: written, {bytes} bytes"),
+        Partly { written, of, .. } => format!("last: partly written, {written} of {of}"),
+        Refused { .. } => "last: refused, not written".into(),
+        Busy { .. } => "last: busy, not written".into(),
+        Duplicate { .. } => "last: duplicate, not written".into(),
+        MayHaveBeenSent { .. } => "last: may have been sent".into(),
+    }
+}
+/// Why Enter did not send, short enough to sit beside the draft.
+fn refusal_short(why: &'static str) -> &'static str {
+    match why {
+        "this terminal's host cannot confirm submissions" => "host cannot confirm sends",
+        "a submission is still outstanding" => "last send awaits its receipt",
+        "nothing to submit" => "nothing to send",
+        "a submission carries at most 8,184 bytes" => "at most 8,184 bytes",
+        "a submission must be UTF-8 text" => "UTF-8 text only",
+        w if w.starts_with("a submission is text") => "text only, no control keys",
+        w => w,
+    }
 }
 /// How many terminal columns a character takes: two for wide East Asian text and
 /// emoji, none for combining marks and zero-width characters, one otherwise. Close
@@ -1280,13 +1315,16 @@ fn send_said(shown: &submit::Shown) -> String {
 /// The status line outside a draft: the role, then the last send's outcome or the keys
 /// this attachment can use. One attached with `--observe` can never take control, so
 /// it is offered neither control nor sending.
-fn status_of(role: &str, last_send: Option<&str>, can_control: bool) -> String {
+fn status_of(role: &str, last: Option<&submit::Shown>, can_control: bool) -> String {
     let keys = if can_control {
         "Ctrl-] d detach, a control, r release, s send, h history"
     } else {
         "Ctrl-] d detach, h history"
     };
-    format!("{role}  |  {}", last_send.unwrap_or(keys))
+    match last {
+        Some(shown) => format!("{role}  |  {}", send_said(shown)),
+        None => format!("{role}  |  {keys}"),
+    }
 }
 /// One key typed into an open draft: what it does to the draft.
 #[derive(Debug, PartialEq)]
@@ -1429,7 +1467,7 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
     // When this connection was asked about receipts, and whether it has answered.
     let mut features_asked: Option<Instant> = None;
     let mut features_known = false;
-    let mut last_send: Option<String> = None;
+    let mut last_outcome: Option<submit::Shown> = None;
     let mut role = String::new();
     // Why Enter did not send the open draft, shown in place of its key hints.
     let mut draft_note: Option<&str> = None;
@@ -1550,7 +1588,7 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
                             (false, false) => "",
                         }
                     );
-                    notice = status_of(&role, last_send.as_deref(), can_control);
+                    notice = status_of(&role, last_outcome.as_ref(), can_control);
                     if ctl
                         && !write_failed
                         && let Some(l) = link.as_mut()
@@ -1604,7 +1642,8 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
                     let sending = composer.shown() == &submit::Shown::Sending;
                     composer.lost("the terminal ended before its receipt");
                     if sending {
-                        last_send = Some(send_said(composer.shown()));
+                        last_outcome = Some(composer.shown().clone());
+                        draft_note = None;
                     }
                     notice = if sending {
                         "Terminal stream ended; your send may have been sent | Ctrl-] d detach"
@@ -1624,10 +1663,10 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
                 // Only a receipt for the outstanding submission counts.
                 RECEIPT => {
                     if composer.receipt(&p) {
-                        last_send = Some(send_said(composer.shown()));
                         // An open draft shows it in place of an older note.
+                        last_outcome = Some(composer.shown().clone());
                         draft_note = None;
-                        notice = status_of(&role, last_send.as_deref(), can_control);
+                        notice = status_of(&role, last_outcome.as_ref(), can_control);
                         redraw = true;
                     }
                 }
@@ -1666,7 +1705,8 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
                 let sending = composer.shown() == &submit::Shown::Sending;
                 composer.lost("the terminal ended before its receipt");
                 if sending {
-                    last_send = Some(send_said(composer.shown()));
+                    last_outcome = Some(composer.shown().clone());
+                    draft_note = None;
                 }
                 notice = if sending {
                     "Terminal stream ended; your send may have been sent | Ctrl-] d detach"
@@ -1687,7 +1727,8 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
             let sending = composer.shown() == &submit::Shown::Sending;
             composer.lost("the connection was lost before its receipt");
             if sending {
-                last_send = Some(send_said(composer.shown()));
+                last_outcome = Some(composer.shown().clone());
+                draft_note = None;
             }
             let delay = match phase {
                 Phase::Reattaching { delay, .. } => (delay * 2).min(LAST_RETRY),
@@ -1784,7 +1825,10 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
                     Some(d) => draft_line(
                         d,
                         matches!(phase, Phase::Live) && !ended,
-                        draft_note.or(last_send.as_deref()),
+                        draft_note
+                            .map(String::from)
+                            .or_else(|| last_outcome.as_ref().map(send_short))
+                            .as_deref(),
                         geo.0,
                     ),
                     None => notice.clone(),
@@ -1848,7 +1892,10 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
                             Some(d) => draft_line(
                                 d,
                                 matches!(phase, Phase::Live) && !ended,
-                                draft_note.or(last_send.as_deref()),
+                                draft_note
+                                    .map(String::from)
+                                    .or_else(|| last_outcome.as_ref().map(send_short))
+                                    .as_deref(),
                                 geo.0,
                             ),
                             None => notice.clone(),
@@ -1870,6 +1917,12 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
         let live = matches!(phase, Phase::Live);
         if !keys.next(&bytes[..n], rc == 0, |op, b| {
             if op == SUBMIT {
+                // An attachment asked for with --observe can never send: no draft.
+                if !can_control {
+                    notice = format!("{role}  |  this view only observes; it cannot send");
+                    status_changed = true;
+                    return Ok(());
+                }
                 // A draft keeps showing the last send's outcome as its note, so a
                 // receipt that arrives while typing is seen before the next send.
                 if draft.is_none() {
@@ -1902,16 +1955,16 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
                             // keys; one still awaited stays. The role is drawn again only
                             // while live: after a loss or an end, the notice says so.
                             if composer.shown() != &submit::Shown::Sending {
-                                last_send = None;
+                                last_outcome = None;
                             }
                             if live && !ended {
-                                notice = status_of(&role, last_send.as_deref(), can_control);
+                                notice = status_of(&role, last_outcome.as_ref(), can_control);
                             }
                         }
                         Edit::Send => {
                             let connected = live && !write_failed && !ended;
                             draft_note = if !connected {
-                                Some("not connected; the draft is kept")
+                                Some("offline; the draft is kept")
                             } else if !ctl {
                                 Some("take control first: Ctrl-] a")
                             } else {
@@ -1924,21 +1977,22 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
                                                 send(l.writer(), SUBMIT, 0, &data).is_err();
                                         }
                                         draft = None;
-                                        last_send = Some(send_said(composer.shown()));
+                                        last_outcome = Some(composer.shown().clone());
+                                        draft_note = None;
                                         notice =
-                                            status_of(&role, last_send.as_deref(), can_control);
+                                            status_of(&role, last_outcome.as_ref(), can_control);
                                         None
                                     }
                                     Err(why) if why.starts_with("not yet known") => {
                                         if features_asked
                                             .is_some_and(|t| t.elapsed() > FEATURES_LIMIT)
                                         {
-                                            Some("the host did not say whether it confirms sends")
+                                            Some("the host gave no receipts answer")
                                         } else {
-                                            Some("asking the host about receipts; Enter again")
+                                            Some("asking about receipts; Enter again")
                                         }
                                     }
-                                    Err(why) => Some(why),
+                                    Err(why) => Some(refusal_short(why)),
                                 }
                             };
                         }
@@ -2527,6 +2581,43 @@ mod drafts {
         assert_eq!(fit("ab界cd", 3), "ab");
         assert_eq!(fit("ab界cd", 4), "ab界");
         assert_eq!(fit("e\u{301}x", 1), "e\u{301}");
+        // A note too long for the line is cut; the draft keeps its columns.
+        let note = "a very long note about why this cannot be sent, longer than the line";
+        let line = draft_line(b"echo visible", true, Some(note), 50);
+        assert!(line.contains(&"echo visible"[12 - DRAFT_MIN..]), "{line:?}");
+        assert_eq!(width(&line), 49, "{line:?}");
+    }
+    #[test]
+    fn notes_beside_a_draft_are_short_and_say_no_more_than_the_receipt() {
+        use submit::Shown::*;
+        let lost = MayHaveBeenSent {
+            why: "the connection was lost before its receipt".into(),
+        };
+        assert_eq!(send_short(&lost), "last: may have been sent");
+        assert_eq!(
+            send_short(&Written { bytes: 19 }),
+            "last: written, 19 bytes"
+        );
+        assert_eq!(send_short(&Sending), "last: awaiting its receipt");
+        for shown in [
+            Refused { why: "x".into() },
+            Busy { why: "y".into() },
+            Duplicate { why: "z".into() },
+        ] {
+            assert!(send_short(&shown).ends_with("not written"), "{shown:?}");
+        }
+        // Every refusal the core can give has a short form that fits beside a draft at
+        // 50 columns.
+        for why in [
+            "this terminal's host cannot confirm submissions",
+            "a submission is still outstanding",
+            "nothing to submit",
+            "a submission carries at most 8,184 bytes",
+            "a submission must be UTF-8 text",
+            "a submission is text: no control characters but newline, return and tab; send keys separately",
+        ] {
+            assert!(refusal_short(why).len() <= 30, "{why}");
+        }
     }
     #[test]
     fn a_send_is_described_by_its_receipt_and_never_as_more() {

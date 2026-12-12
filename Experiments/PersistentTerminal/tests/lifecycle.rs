@@ -1701,7 +1701,7 @@ fn in_the_view_a_line_is_sent_once_with_its_receipt_and_only_with_control() -> R
     status_reads(
         &l,
         &viewer,
-        &format!("Send: _  (Sent: written, {} bytes)", line.len()),
+        &format!("Send: _  (last: written, {} bytes)", line.len()),
         Duration::from_secs(8),
     )?;
     type_in_view(
@@ -3835,6 +3835,68 @@ mod ssh_route {
         assert_eq!(rows_reading(&l, &watched, "once-11")?, 1);
         println!(
             "over SSH a send cut before its receipt was shown as may have been sent; holding control again, the view sent nothing more and the host wrote it once"
+        );
+        Ok(())
+    }
+
+    /// While a send awaits its receipt, a second draft's Enter is refused. When the
+    /// connection is then cut, that draft's note turns to the first send's "may have
+    /// been sent", not the older refusal; and the second draft is never written.
+    #[test]
+    fn over_ssh_a_draft_open_across_a_cut_shows_that_the_last_send_may_have_been_sent() -> R<()> {
+        let l = lab("vx")?;
+        let dir = l.d.display().to_string();
+        let watched = l.cli(&["create", "watched", &dir])?;
+        let _watched = Cleanup(&l, &watched);
+        let viewer = l.cli(&["create", "viewer", &dir])?;
+        let _viewer = Cleanup(&l, &viewer);
+        let s = sshd(&l)?;
+        let proxy = Proxy::to(s.port)?;
+        let (mut w, mut v) = view_terminals_wide(&l, &watched, &viewer, 80)?;
+        watched_and_free(&l, &watched, &mut w)?;
+        view_over_ssh(&l, &s, proxy.port, &watched, &viewer, &mut v, "--control")?;
+        type_in_view(&mut v, &[29, b's'])?;
+        type_in_view(&mut v, b"echo first-$((1+1))")?;
+        status_reads(
+            &l,
+            &viewer,
+            "Send: echo first-$((1+1))_",
+            Duration::from_secs(8),
+        )?;
+        proxy.down.store(true, Ordering::SeqCst);
+        let line = "echo first-$((1+1))\r";
+        type_in_view(&mut v, b"\r")?;
+        wait_for("the host to write the first line", || {
+            submitted(&l, &watched).is_ok_and(|n| n == line.len() as u64)
+        })?;
+        type_in_view(&mut v, &[29, b's'])?;
+        type_in_view(&mut v, b"echo second\r")?;
+        status_reads(
+            &l,
+            &viewer,
+            "Send: echo second_  (last send awaits its receipt)",
+            Duration::from_secs(8),
+        )?;
+        proxy.cut_connections();
+        wait_for("the draft's note after the cut", || {
+            host_text(&l, &viewer)
+                .is_ok_and(|t| t[10].contains("echo second_  (last: may have been sent)"))
+        })?;
+        type_in_view(&mut v, &[0x1b])?;
+        status_reads(
+            &l,
+            &viewer,
+            "observer (reconnected, last keys unconfirmed)  |",
+            Duration::from_secs(15),
+        )?;
+        view_takes_control(&l, &viewer, &mut v)?;
+        thread::sleep(Duration::from_millis(1500));
+        assert_eq!(submitted(&l, &watched)?, line.len() as u64);
+        assert_eq!(rows_reading(&l, &watched, "first-2")?, 1);
+        let text = host_text(&l, &watched)?;
+        assert!(!text.iter().any(|r| r.contains("second")), "{text:#?}");
+        println!(
+            "over SSH a draft open across a cut showed the last send may have been sent; the second draft was never written"
         );
         Ok(())
     }
