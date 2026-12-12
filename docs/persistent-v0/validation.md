@@ -153,7 +153,7 @@ Ctrl-] s opens a draft on the view's status line:
 - **An attachment asked for with `--observe` is offered only the keys it can use:** detach and history. Ctrl-] s there opens no draft; it says the view only observes.
 - **"May have been sent; not resent"** when the connection is lost, or the stream ends, before the receipt. That includes a stream that ends after a failed write, where a receipt read while draining is not applied.
 - **Nothing is resent,** after a reconnect either.
-- **The view asks each new connection's host whether it confirms sends.** A relay older than receipts refuses that question as an unknown operation; then Send is off, Enter says so, and the refusal is not shown as news. A host that has not answered within 5 s is said not to have.
+- **The view asks each new connection's host whether it confirms sends.** A relay older than receipts refuses that question as an unknown operation; then Send is off, Enter says so, and the refusal is not shown as news. A host that has not answered within 5 s is said not to have. An Enter pressed before the answer is held and the draft sent once the host says yes. Editing or cancelling the draft, a loss, an end, a refusal, or no answer within 5 s withdraws it, and then nothing is sent.
 - **Notes beside a draft are short labels,** such as "last: may have been sent" or "take control first: Ctrl-] a". The status line, outside a draft, gives the outcome in full. A note is cut before the draft gets fewer than 8 columns, so what is typed always shows, keeping its end. The status line is measured in screen columns, wide text counting two.
 
 Three live tests, the view running inside a second terminal, 80 columns wide:
@@ -202,6 +202,7 @@ Not checked:
 - **A partly written, busy or duplicate receipt in the view.** Only their wording is unit-tested; the owner's receipts themselves are tested in [Input receipts](#input-receipts).
 - **A host without receipts, or one that never answers.** No live test.
 - **The draft at widths below 50 columns.** The width rule for characters is a short list of ranges, not full Unicode widths.
+- **The held Enter itself.** The answer arrives milliseconds after attaching, so no test forces Enter before it. The new SSH test met that race once in the full Linux suite, before the Enter was held: the view asked for Enter again and sent nothing. The suite then passed twice with the fix.
 - **Sending while the history pages are open.**
 - **Bytes typed after Enter in the same read.** They are dropped.
 
