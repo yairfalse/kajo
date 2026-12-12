@@ -393,6 +393,10 @@
         "Experiments/PersistentTerminal/Cargo.lock",
         "Experiments/PersistentTerminal/Cargo.toml",
         "Experiments/PersistentTerminal/build.rs",
+        "Experiments/PersistentTerminal/client-binding/Cargo.toml",
+        "Experiments/PersistentTerminal/client-binding/src/lib.rs",
+        "Experiments/PersistentTerminal/client-binding/src/session.rs",
+        "Experiments/PersistentTerminal/client-binding/src/tests.rs",
         "Experiments/PersistentTerminal/client-core/Cargo.toml",
         "Experiments/PersistentTerminal/client-core/src/lib.rs",
         "Experiments/PersistentTerminal/client-core/src/protocol.rs",
@@ -428,6 +432,7 @@
         "Experiments/PersistentTerminal/Cargo.lock",
         "Experiments/PersistentTerminal/Cargo.toml",
         "Experiments/PersistentTerminal/build.rs",
+        "Experiments/PersistentTerminal/client-binding/Cargo.toml",
         "Experiments/PersistentTerminal/client-core/Cargo.toml",
         "Experiments/PersistentTerminal/client-core/src/lib.rs",
         "Experiments/PersistentTerminal/client-core/src/protocol.rs",
@@ -435,6 +440,30 @@
         "Experiments/PersistentTerminal/client-core/src/view.rs",
         "Experiments/PersistentTerminal/client-core/src/wire.rs",
         "Makefile",
+        "rust-toolchain.toml"
+      ],
+      "env": {
+        "CARGO_BUILD_BUILD_DIR": "${worktree_cache}/cargo-build",
+        "CARGO_TARGET_DIR": "${worktree_cache}/cargo-target"
+      }
+    },
+    {
+      "name": "client-binding",
+      "run": "cargo test --locked --manifest-path Experiments/PersistentTerminal/Cargo.toml -p kajo-client-binding",
+      "inputs": [
+        "Experiments/PersistentTerminal/Cargo.lock",
+        "Experiments/PersistentTerminal/Cargo.toml",
+        "Experiments/PersistentTerminal/build.rs",
+        "Experiments/PersistentTerminal/client-binding/Cargo.toml",
+        "Experiments/PersistentTerminal/client-binding/src/lib.rs",
+        "Experiments/PersistentTerminal/client-binding/src/session.rs",
+        "Experiments/PersistentTerminal/client-binding/src/tests.rs",
+        "Experiments/PersistentTerminal/client-core/Cargo.toml",
+        "Experiments/PersistentTerminal/client-core/src/lib.rs",
+        "Experiments/PersistentTerminal/client-core/src/protocol.rs",
+        "Experiments/PersistentTerminal/client-core/src/submit.rs",
+        "Experiments/PersistentTerminal/client-core/src/view.rs",
+        "Experiments/PersistentTerminal/client-core/src/wire.rs",
         "rust-toolchain.toml"
       ],
       "env": {

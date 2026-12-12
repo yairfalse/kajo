@@ -1950,3 +1950,233 @@ fn a_desk_client_whose_control_lapsed_gets_a_refused_receipt_after_a_phone_takes
     assert_eq!(submitted(&l, &id)?, (a.len() + b.len()) as u64);
     Ok(())
 }
+
+// ---- The binding (docs/platform-boundary.md): what a native app calls ----
+use std::ffi::{CStr, CString, c_char};
+
+/// A session through the C binding over a relay this test starts: the binding takes
+/// the relay's pipes, so the app side starts nothing.
+struct Bound {
+    s: u64,
+    relay: Child,
+    /// The latest screen event, whichever helper read it: as an app keeps it.
+    screen: std::cell::RefCell<Option<serde_json::Value>>,
+}
+impl Drop for Bound {
+    fn drop(&mut self) {
+        kajo_client_binding::kajo_client_close(self.s);
+        let _ = self.relay.kill();
+        let _ = self.relay.wait();
+    }
+}
+fn answer(p: *mut c_char) -> R<serde_json::Value> {
+    // SAFETY: the binding's answer, read once and freed once.
+    let v = serde_json::from_str(unsafe { CStr::from_ptr(p) }.to_str()?)?;
+    unsafe { kajo_client_binding::kajo_client_free(p) };
+    Ok(v)
+}
+fn bind(l: &Lab, id: &str) -> R<Bound> {
+    use std::os::fd::IntoRawFd;
+    let mut relay = l
+        .cmd()
+        .arg("rpc")
+        .stderr(Stdio::null())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let read_fd = relay.stdout.take().unwrap().into_raw_fd();
+    let write_fd = relay.stdin.take().unwrap().into_raw_fd();
+    let request = serde_json::json!({"handle": id, "read_fd": read_fd, "write_fd": write_fd});
+    let opened = (|| -> R<u64> {
+        let c = CString::new(request.to_string())?;
+        // SAFETY: a valid C string for the call; the descriptors are handed over.
+        let v = answer(unsafe { kajo_client_binding::kajo_client_open(c.as_ptr()) })?;
+        Ok(v["session"].as_u64().ok_or_else(|| format!("open: {v}"))?)
+    })();
+    let s = match opened {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = relay.kill();
+            let _ = relay.wait();
+            return Err(e);
+        }
+    };
+    Ok(Bound {
+        s,
+        relay,
+        screen: Default::default(),
+    })
+}
+impl Bound {
+    fn act(&self, intent: serde_json::Value) -> R<()> {
+        let c = CString::new(intent.to_string())?;
+        // SAFETY: a valid C string for the call.
+        let v = answer(unsafe { kajo_client_binding::kajo_client_act(self.s, c.as_ptr()) })?;
+        if v["ok"] == true {
+            Ok(())
+        } else {
+            Err(format!("{intent}: {v}").into())
+        }
+    }
+    fn next(&self, ms: u32) -> R<serde_json::Value> {
+        let e = answer(kajo_client_binding::kajo_client_next(self.s, ms))?;
+        if e["event"] == "screen" {
+            *self.screen.borrow_mut() = Some(e.clone());
+        }
+        Ok(e)
+    }
+    /// The first event of this kind, skipping others.
+    fn until(&self, event: &str) -> R<serde_json::Value> {
+        let end = Instant::now() + Duration::from_secs(8);
+        loop {
+            let e = self.next(500)?;
+            if e["event"] == event {
+                return Ok(e);
+            }
+            if e["event"] == "disconnected" || Instant::now() > end {
+                return Err(format!("waiting for {event}: {e}").into());
+            }
+        }
+    }
+    /// The latest screen, once `quiet` passes with no event.
+    fn settled(&self, quiet: u32) -> R<serde_json::Value> {
+        let end = Instant::now() + Duration::from_secs(10);
+        loop {
+            let e = self.next(quiet)?;
+            if e["event"] == "disconnected" || Instant::now() > end {
+                return Err(format!("the screen never settled: {e}").into());
+            }
+            if e["event"] == "none"
+                && let Some(screen) = self.screen.borrow().clone()
+            {
+                return Ok(screen);
+            }
+        }
+    }
+}
+
+#[test]
+fn through_the_binding_an_app_sees_the_screen_watch_sees_at_the_same_sequence() -> R<()> {
+    let l = lab("bw")?;
+    let id = l.cli(&["create", "bound", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    {
+        // Wide and combining text, written before the app attaches.
+        let mut w = l.attach(&id, "control")?;
+        w.send(
+            5,
+            b"printf 'mark \\347\\225\\214 e\\314\\201\\n' > shown; cat shown\n",
+        )?;
+        l.file("shown")?;
+    }
+    let b = bind(&l, &id)?;
+    assert_eq!(b.until("role")?["role"], "observer");
+    let app = b.settled(1500)?;
+    let (watched, ok) = watch(&l, &id, &["--quiet", "1500"])?;
+    assert!(ok, "{watched}");
+    assert_eq!(app["status"], "live", "{app}");
+    let text = app["text"].as_array().unwrap();
+    assert!(
+        text.iter()
+            .any(|r| r.as_str().unwrap().contains("mark 界 e\u{301}")),
+        "{app}"
+    );
+    for key in [
+        "status",
+        "sequence",
+        "columns",
+        "rows",
+        "cursor",
+        "alternate_screen",
+        "cursor_visible",
+        "text",
+        "widths",
+    ] {
+        assert_eq!(app[key], watched[key], "{key}: app {app} watch {watched}");
+    }
+    Ok(())
+}
+
+#[test]
+fn through_the_binding_an_app_takes_control_submits_keeps_control_and_releases() -> R<()> {
+    let l = lab("bs")?;
+    let id = l.cli(&["create", "submit", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    let b = bind(&l, &id)?;
+    assert_eq!(b.until("role")?["role"], "observer");
+    b.act(serde_json::json!({"act": "control"}))?;
+    assert_eq!(b.until("role")?["role"], "controller");
+    let text = "printf ok > bound\n";
+    b.act(serde_json::json!({"act": "submit", "id": 71, "text": text}))?;
+    let r = b.until("receipt")?;
+    assert_eq!(
+        (&r["state"], &r["written"]),
+        (
+            &serde_json::json!("written"),
+            &serde_json::json!(text.len())
+        ),
+        "{r}"
+    );
+    assert_eq!(l.file("bound")?, "ok");
+    assert_eq!(submitted(&l, &id)?, text.len() as u64);
+    // The relay holds control for 5 s; the binding renews it while the app has it.
+    thread::sleep(Duration::from_secs(6));
+    assert_eq!(observed(&l, &id, "controller_active")?, "true");
+    b.act(serde_json::json!({"act": "release"}))?;
+    assert_eq!(b.until("role")?["role"], "observer");
+    wait_for("control to be released", || {
+        observed(&l, &id, "controller_active").is_ok_and(|c| c == "false")
+    })?;
+    // An observer's submission writes nothing.
+    b.act(serde_json::json!({"act": "submit", "id": 72, "text": "printf no > unbound\n"}))?;
+    let r = b.until("receipt")?;
+    assert_eq!(r["state"], "refused", "{r}");
+    assert_eq!(submitted(&l, &id)?, text.len() as u64);
+    Ok(())
+}
+
+#[test]
+fn through_the_binding_a_submission_cut_before_its_receipt_may_have_been_sent() -> R<()> {
+    let l = lab("bc")?;
+    let id = l.cli(&["create", "cut", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    let mut b = bind(&l, &id)?;
+    b.act(serde_json::json!({"act": "control"}))?;
+    while b.until("role")?["role"] != "controller" {}
+    // A program that never reads, then its terminal's input queue full.
+    b.act(
+        serde_json::json!({"act": "submit", "id": 1, "text": "echo on > holding; exec sleep 30\n"}),
+    )?;
+    assert_eq!(b.until("receipt")?["state"], "written");
+    l.file("holding")?;
+    thread::sleep(Duration::from_millis(300));
+    let lines = String::from_utf8(comment_lines(8128))?;
+    for n in 1000.. {
+        assert!(
+            n < 1032,
+            "32 submissions all written: the program is reading"
+        );
+        b.act(serde_json::json!({"act": "submit", "id": n, "text": lines}))?;
+        if b.until("receipt")?["state"] != "written" {
+            break;
+        }
+    }
+    let before = submitted(&l, &id)?;
+    // The owner waits 250 ms on a full queue before answering; the relay dies first.
+    b.act(serde_json::json!({"act": "submit", "id": 50, "text": lines}))?;
+    b.relay.kill()?;
+    let r = b.until("receipt")?;
+    assert_eq!(r["state"], "may-have-been-sent", "{r}");
+    let e = loop {
+        let e = b.next(2000)?;
+        if e["event"] == "disconnected" || e["event"] == "none" {
+            break e;
+        }
+    };
+    assert_eq!(e["event"], "disconnected", "{e}");
+    // The count did not grow. With the queue full a resend could not be told apart
+    // here; that the binding never resends is shown by its unit tests.
+    thread::sleep(Duration::from_secs(1));
+    assert_eq!(submitted(&l, &id)?, before);
+    Ok(())
+}
