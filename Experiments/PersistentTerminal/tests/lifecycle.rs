@@ -1787,15 +1787,16 @@ fn the_owner_refuses_submissions_that_are_not_text() -> R<()> {
     }
     assert_eq!(submitted(&l, &id)?, 0);
     assert!(!l.d.join("broke-out").exists());
-    // Newline, return and tab are text.
-    let r = raw_receipt(
-        &l,
-        &id,
-        inc,
-        &token,
-        &submission(210, b"printf 'a\\tb' > tabbed\r"),
-    )?;
-    assert_eq!(r.outcome, WRITTEN, "{r:?}");
-    assert_eq!(l.file("tabbed")?, "a\tb");
+    // Newline, return and tab are text: accepted and written in full. Typed, not
+    // pasted, they reach a line editor as the Enter and Tab keys; a comment line keeps
+    // that harmless, and return alone runs a command.
+    let tab = b"#a\tb\n";
+    let r = raw_receipt(&l, &id, inc, &token, &submission(210, tab))?;
+    assert_eq!((r.outcome, r.written), (WRITTEN, tab.len() as u32), "{r:?}");
+    let ret = b"printf ok > returned\r";
+    let r = raw_receipt(&l, &id, inc, &token, &submission(211, ret))?;
+    assert_eq!((r.outcome, r.written), (WRITTEN, ret.len() as u32), "{r:?}");
+    assert_eq!(l.file("returned")?, "ok");
+    assert_eq!(submitted(&l, &id)?, (tab.len() + ret.len()) as u64);
     Ok(())
 }
