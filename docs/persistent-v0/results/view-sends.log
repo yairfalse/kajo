@@ -1,7 +1,7 @@
 # Sending from the attached view: three live tests, three runs in a row on each system, one test at a time
-# (test output only; build lines left out). Tree: feat/view-sends at 6a1ed55.
+# (test output only; build lines left out). Tree: feat/view-sends at d4e7187.
 
-## macOS 27.2.1 arm64, 2026-12-12T15:47Z, OpenSSH 10.5p1
+## macOS 27.2.1 arm64, 2026-12-12T15:56Z, OpenSSH 10.5p1
 ### run 1
 
 running 3 tests
@@ -12,7 +12,7 @@ ok
 test ssh_route::over_ssh_a_send_cut_before_its_receipt_may_have_been_sent_and_is_not_resent ... over SSH a send cut before its receipt was shown as may have been sent; holding control again, the view sent nothing more and the host wrote it once
 ok
 
-test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 54 filtered out; finished in 9.25s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 54 filtered out; finished in 9.21s
 ### run 2
 
 running 3 tests
@@ -23,7 +23,7 @@ ok
 test ssh_route::over_ssh_a_send_cut_before_its_receipt_may_have_been_sent_and_is_not_resent ... over SSH a send cut before its receipt was shown as may have been sent; holding control again, the view sent nothing more and the host wrote it once
 ok
 
-test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 54 filtered out; finished in 8.90s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 54 filtered out; finished in 9.18s
 ### run 3
 
 running 3 tests
@@ -34,9 +34,9 @@ ok
 test ssh_route::over_ssh_a_send_cut_before_its_receipt_may_have_been_sent_and_is_not_resent ... over SSH a send cut before its receipt was shown as may have been sent; holding control again, the view sent nothing more and the host wrote it once
 ok
 
-test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 54 filtered out; finished in 8.15s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 54 filtered out; finished in 10.11s
 
-## Ubuntu 24.04 aarch64, 2026-12-12T15:47Z, OpenSSH 9.6p1 Ubuntu-3ubuntu13.20
+## Ubuntu 24.04 aarch64, 2026-12-12T15:56Z, OpenSSH 9.6p1 Ubuntu-3ubuntu13.20
 ### run 1
 running 3 tests
 test in_the_view_a_line_is_sent_once_with_its_receipt_and_only_with_control ... a line sent from the view was written once with its receipt; without control nothing was; a draft outlived the terminal's end without claiming a role
@@ -45,7 +45,7 @@ test ssh_route::over_ssh_a_draft_open_across_a_cut_shows_that_the_last_send_may_
 ok
 test ssh_route::over_ssh_a_send_cut_before_its_receipt_may_have_been_sent_and_is_not_resent ... over SSH a send cut before its receipt was shown as may have been sent; holding control again, the view sent nothing more and the host wrote it once
 ok
-test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 49 filtered out; finished in 7.80s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 49 filtered out; finished in 10.11s
 ### run 2
 running 3 tests
 test in_the_view_a_line_is_sent_once_with_its_receipt_and_only_with_control ... a line sent from the view was written once with its receipt; without control nothing was; a draft outlived the terminal's end without claiming a role
@@ -54,7 +54,7 @@ test ssh_route::over_ssh_a_draft_open_across_a_cut_shows_that_the_last_send_may_
 ok
 test ssh_route::over_ssh_a_send_cut_before_its_receipt_may_have_been_sent_and_is_not_resent ... over SSH a send cut before its receipt was shown as may have been sent; holding control again, the view sent nothing more and the host wrote it once
 ok
-test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 49 filtered out; finished in 7.77s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 49 filtered out; finished in 11.11s
 ### run 3
 running 3 tests
 test in_the_view_a_line_is_sent_once_with_its_receipt_and_only_with_control ... a line sent from the view was written once with its receipt; without control nothing was; a draft outlived the terminal's end without claiming a role
@@ -63,4 +63,4 @@ test ssh_route::over_ssh_a_draft_open_across_a_cut_shows_that_the_last_send_may_
 ok
 test ssh_route::over_ssh_a_send_cut_before_its_receipt_may_have_been_sent_and_is_not_resent ... over SSH a send cut before its receipt was shown as may have been sent; holding control again, the view sent nothing more and the host wrote it once
 ok
-test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 49 filtered out; finished in 8.01s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 49 filtered out; finished in 8.90s
