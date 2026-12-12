@@ -1,11 +1,15 @@
 // A small Mac app that shows a terminal hosted by kajo-host through Kajo's client core
 // and its C binding (docs/platform-boundary.md, step 3 part 3). Shipped nowhere.
 //
-// It starts no program: whoever launches it hands over a relay's output as its
-// standard input and the relay's input as its standard output. Its report goes to
-// standard error.
+// It starts no program. Either whoever launches it hands over a relay's output as its
+// standard input and the relay's input as its standard output, or it reaches the host
+// itself over SSH, in its own process (step 3 part 4), and the host starts the relay.
+// Its report goes to standard error.
 //
 //   kajo-client-app --self-test HANDLE TEXT
+//   kajo-client-app --self-test HANDLE TEXT --ssh ADDRESS USER KEY_FILE HOST_KEY_FILE COMMAND
+//
+// HOST_KEY_FILE holds the pinned host key, as a .pub file; COMMAND runs the relay there.
 //
 // Observes, takes control, submits TEXT, waits for the receipt and for the screen to
 // settle, draws the screen in its native view off screen, releases, and prints one JSON
@@ -37,8 +41,9 @@ func json(_ object: [String: Any]) -> String {
 final class Session {
     let id: UInt64
 
-    init(handle: String, readFD: Int32, writeFD: Int32) throws {
-        let request = json(["handle": handle, "read_fd": readFD, "write_fd": writeFD])
+    /// `route` is either the descriptors to use or `["ssh": …]`.
+    init(handle: String, route: [String: Any]) throws {
+        let request = json(route.merging(["handle": handle]) { _, new in new })
         let reply = request.withCString { answer(kajo_client_open($0)) }
         guard let id = (reply["session"] as? NSNumber)?.uint64Value else {
             throw Failure(why: "open: \(reply["error"] ?? reply)")
@@ -112,12 +117,12 @@ final class TerminalView: NSView {
 
 /// Runs the self-test. The report always carries what was learned, the receipt above
 /// all: a failure later on (the connection ending, say) adds its error, never hides it.
-func selfTest(handle: String, text: String) -> [String: Any] {
+func selfTest(handle: String, text: String, route: [String: Any]) -> [String: Any] {
     var result: [String: Any] = [:]
     var roles: [String] = []
     var receipt: [String: Any]?
     do {
-        let session = try Session(handle: handle, readFD: 0, writeFD: 1)
+        let session = try Session(handle: handle, route: route)
         let view = TerminalView(frame: NSRect(x: 0, y: 0, width: 800, height: 420))
         let blank = view.render()
         /// Reads events, the view always taking the latest screen, until `done` or 10 s;
@@ -172,11 +177,28 @@ func report(_ object: [String: Any]) {
 }
 
 let arguments = CommandLine.arguments
-guard arguments.count == 4, arguments[1] == "--self-test" else {
-    report(["error": "usage: kajo-client-app --self-test HANDLE TEXT"])
+let usage =
+    "usage: kajo-client-app --self-test HANDLE TEXT [--ssh ADDRESS USER KEY_FILE HOST_KEY_FILE COMMAND]"
+guard arguments.count >= 4, arguments[1] == "--self-test",
+    arguments.count == 4 || (arguments.count == 10 && arguments[4] == "--ssh")
+else {
+    report(["error": usage])
     exit(2)
 }
-let result = selfTest(handle: arguments[2], text: arguments[3])
+var route: [String: Any] = ["read_fd": 0, "write_fd": 1]
+if arguments.count == 10 {
+    guard let hostKey = try? String(contentsOfFile: arguments[8], encoding: .utf8) else {
+        report(["error": "could not read the host key file \(arguments[8])"])
+        exit(2)
+    }
+    route = [
+        "ssh": [
+            "address": arguments[5], "user": arguments[6], "key_file": arguments[7],
+            "host_key": hostKey, "command": arguments[9],
+        ]
+    ]
+}
+let result = selfTest(handle: arguments[2], text: arguments[3], route: route)
 report(result)
 // 0 only when the whole self-test ran and the receipt says written.
 let state = (result["receipt"] as? [String: Any])?["state"] as? String

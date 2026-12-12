@@ -52,7 +52,7 @@ CLIENT_BINDING = $(CARGO_TARGET_DIR)/release/libkajo_client_binding.a
 CLIENT_APP_REFUSED = ^_(posix_spawn[a-z_]*|fork|vfork|forkpty|exec[A-Za-z]*|system|popen|dlopen|dlsym|NSClassFromString|objc_getClass|objc_lookUpClass)(\$$.*)?$$|NSTask|NSUser[A-Za-z]*Task|NSAppleScript|NSWorkspace|10Foundation7Process
 client-app:
 	@rm -f $(CLIENT_APP) $(CLIENT_APP).new
-	$(CARGO) build --locked --release --manifest-path Experiments/PersistentTerminal/Cargo.toml -p kajo-client-binding
+	$(CARGO) build --locked --release --manifest-path Experiments/PersistentTerminal/Cargo.toml -p kajo-client-binding --features ssh
 	@mkdir -p .build
 	xcrun swiftc -target $(TARGET) -swift-version 5 -warnings-as-errors -O \
 		-I Experiments/PersistentTerminal/client-binding/include \

@@ -170,6 +170,19 @@ Found by the read-only review, all fixed as above:
 
 The tests need `/usr/sbin/sshd` and `ssh-keygen`, which both machines have. The Mac app does not use this route yet.
 
+## Mac app over SSH
+
+Step 3, part 4b: the small Mac app reaches a host itself, over SSH in its own process. `make client-app` now builds the binding with its `ssh` feature, and the app's self-test takes `--ssh ADDRESS USER KEY_FILE HOST_KEY_FILE COMMAND`.
+
+With the SSH client inside, the app is 2,980,912 bytes, against 735 KB without it. Its imports still include none of the refused process-starting or dynamic-lookup functions.
+
+| Case | Check | What it does not establish |
+|---|---|---|
+| Measured on macOS against the test `sshd` of the SSH route: the app, with its standard input and output closed, observes, takes control, submits, gets a written receipt matching the host's count, draws the screen, and releases; what it drew is what `watch` sees at the same sequence. | `ssh_route::the_mac_app_over_ssh_…` (macOS only) | Another machine. |
+| Measured once, across the VM boundary ([log](results/mac-app-over-ssh-to-linux.log)): the app on this Mac, over SSH through Lima's port forward to the VM's OpenSSH 9.6 (run unprivileged with keys made for the run), to `kajo-host` built in the VM. The roles were observer, controller, observer; the receipt said written, 21 bytes; in the VM the file held `vm`, the host counted 21, and `watch` saw the same text at the same sequence (3) as the app drew. | the log | Two separate machines on a real network, a cut on that path, a phone. A run by hand, not a gated test. |
+
+The first attempt at the VM run lost the text's trailing newline in the shell that started it, so the command was typed but not entered (receipt written 20, host count 20, no file). The log records it, and the run was repeated on a fresh terminal.
+
 ## Latency and resource measurements
 
 Explicit Stop has an additional regression on [macOS](results/mac-stop-final.log) and [Linux](results/linux-stop-final.log): the job ignores SIGHUP. Stop first obtains a kernel-confirmed pause of the direct shell, sends SIGKILL to the observed foreground and shell groups, and reaps the shell. The caller immediately removes the resource and checks that the shell never ran its queued successor command. The test then checks that the observed job disappears or becomes a zombie, not that every descendant has already been reaped at acknowledgement. The same test holds the catalogue creation lock while inspecting an existing running job.

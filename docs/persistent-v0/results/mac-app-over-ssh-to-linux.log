@@ -1,0 +1,15 @@
+# Salomoniko step 3, part 4b: the small Mac app over SSH to a host in the Linux VM, 12 December 2026.
+# Mac: macOS arm64 (Darwin 27.2); the app built by `make client-app` from this pull request's code (the binding with its ssh feature; 2,980,912 bytes).
+# Host: Linux aarch64 (Ubuntu 24.04.5, kernel 6.8.0-155) in the Lima VM; kajo-host built from feature/kajo-linux-macos at e800a8e with the pinned engine.
+# SSH: the VM's /usr/sbin/sshd (OpenSSH 9.6p1) run as the user with -f /dev/null on 127.0.0.1:52613 and keys made for this run; reached from the Mac through Lima's port forward.
+# Command, paths shortened ($VM is the run's folder in the VM, $SCRATCH the Mac's):
+#   kajo-client-app --self-test HANDLE $'printf vm > from-mac\n' --ssh 127.0.0.1:52613 USER $SCRATCH/client $SCRATCH/host.pub \
+#     "env -i PATH=/usr/bin:/bin SHELL=/bin/sh LANG=C.UTF-8 HOME=$VM KAJO_HOST_HOME=$VM/store $VM/src/.build/kajo-host rpc"
+## The app's report (its standard error), exit status 0
+{"drawn": {"blank_ink": 0, "ink": 766, "rows": ["$ printf vm > from-mac", "$", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", ""], "sequence": 3}, "receipt": {"event": "receipt", "of": 21, "repeat": false, "sequence": 1, "state": "written", "why": null, "written": 21}, "roles": ["observer", "controller", "observer"]}
+## Checked in the VM afterwards
+file from-mac: vm
+kajo-host inspect: seq=3 controller_active=false submitted=21
+kajo-host watch --quiet 1500: status live, sequence 3; text identical to the rows the app drew: True; same sequence: True
+## A first attempt, recorded
+The shell running the command dropped the text's trailing newline ($(printf ...) strips it), so the command was typed but not entered: receipt written 20, host count 20, no file. That terminal was stopped and removed and the run repeated on a fresh one, above.
