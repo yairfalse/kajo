@@ -1,6 +1,6 @@
 # The platform boundary: one client core, any screen
 
-**Kajo 0.3.0 / Salomoniko step 3 · proposal, 12 December 2026; three decisions for Yair at the end.** Step 3 of [Salomoniko](salomoniko.md#implementation-order-and-proof) is "Prove the platform boundary before building a whole app": build the shared core without desktop or host dependencies, drive one native view through a narrow binding, and reach a provisioned host over authenticated SSH. This page proposes how. Nothing here is built yet.
+**Kajo 0.3.0 / Salomoniko step 3 · decided 12 December 2026, not built yet.** Step 3 of [Salomoniko](salomoniko.md#implementation-order-and-proof) is "Prove the platform boundary before building a whole app": build the shared core without desktop or host dependencies, drive one native view through a narrow binding, and reach a provisioned host over authenticated SSH. This page proposes how; Yair decided the three questions at the end on 12 December 2026.
 
 ## Today
 
@@ -48,20 +48,12 @@ The CLI's `watch` and `send` and the terminal presenter move onto the core crate
 - An iPhone or Simulator build (needs Xcode), the device itself, and the Apple Developer account: step 4.
 - The phone's own work: Keychain, first-run setup, dictation, accessibility, background and lock behaviour.
 - Return records, delegated grants and revocation, keeping the host awake, QUIC and Iroh.
-- Shipping any of this in Kajo.app, unless decision 1 says otherwise.
+- Shipping any of this in Kajo.app.
 
-## Decisions for Yair
+## Decisions (Yair, 12 December 2026)
 
-1. **The first native view.**
-   - **A. A small Mac app of its own, under `Experiments/` (recommended).** Built with `swiftc` like Kajo.app, linked to the core through the binding, shipped nowhere. It calls Rust the way an iPhone app would, and Kajo.app stays untouched.
-   - B. A window inside Kajo.app behind an experiment switch. Closer to the product, but it puts unshipped code into the app people install.
-   - C. An iOS Simulator app. Proves iOS directly, but needs Xcode installed on this Mac first.
-2. **How an app reaches the host.**
-   - **A. An SSH client inside the app, written in Rust, as an optional connection crate beside the core (recommended).** One implementation for iPhone and later Android; the core stays free of it. It adds dependencies (most likely the `russh` crate): their count, size, licences and advisories are measured and listed in the pull request that adds them, before anything lands. For step 3 it uses a dedicated test key and a host key pinned in advance; no agent forwarding.
-   - B. An SSH client in Swift (Apple's SwiftNIO SSH), on Apple platforms only. No new Rust dependencies, but Android would need another one.
-   - C. The system `ssh`, as the CLI does, for step 3, deciding the phone's route in step 4. Smallest now, but it leaves point 4 of the promise unproven.
-3. **Where the core lives.**
-   - **A. Its own crate in `Experiments/`, which `kajo-host` uses by path (recommended).** The compiler then enforces the boundary: the core cannot reach the owner, the relay or the presenter.
-   - B. A module inside `kajo-host`, kept apart by review only.
+1. **The first native view: a small Mac app of its own, under `Experiments/`.** Built with `swiftc` like Kajo.app, linked to the core through the binding, shipped nowhere. It calls Rust the way an iPhone app would, and Kajo.app stays untouched. Not chosen: a window inside Kajo.app (puts unshipped code into the installed app); an iOS Simulator app (needs Xcode first).
+2. **How an app reaches the host: an SSH client inside the app, written in Rust, as an optional connection crate beside the core.** One implementation for iPhone and later Android; the core stays free of it. Its dependencies (most likely the `russh` crate) are measured and listed (count, size, licences, advisories) in the pull request that adds them, before anything lands. For step 3 it uses a dedicated test key and a host key pinned in advance; no agent forwarding. Not chosen: SwiftNIO SSH (Apple only); the system `ssh` (leaves point 4 of the promise unproven).
+3. **Where the core lives: its own crate in `Experiments/`, which `kajo-host` uses by path.** The compiler enforces the boundary: the core cannot reach the owner, the relay or the presenter. Not chosen: a module kept apart by review only.
 
-**Only Yair can do:** install Xcode on this Mac, needed for 1C and for step 4; nothing else is needed for step 3 with 1A, 2A and 3A.
+**Only Yair can do:** install Xcode on this Mac, needed for step 4; nothing else is needed for step 3.
