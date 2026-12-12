@@ -435,10 +435,8 @@ pub(super) fn front(mut a: Vec<String>) -> Result<()> {
         };
         // The view has restored the terminal and dropped its frame reader by now, so
         // the relay can finish writing, see its input close and end.
-        if let Some(l) = interactive(alias.as_deref(), &a[1], policy)?
-            && !l.finish()
-        {
-            return Err(bad("connection ended without confirmation"));
+        if let Some(l) = interactive(alias.as_deref(), &a[1], policy)? {
+            l.finish()?;
         }
         if let Some(id) = created {
             println!("Detached. Reattach with this handle: {id}");
@@ -1083,20 +1081,30 @@ impl Link {
     fn writer(&mut self) -> &mut std::process::ChildStdin {
         self.w.as_mut().expect("a link writes until it is finished")
     }
-    /// Closes the relay's input and waits for it, up to `FINISH_LIMIT`: whether it
-    /// ended cleanly. One that does not end in time is killed, and any control it
-    /// held lapses with its lease; ssh over a slow network can take that long.
-    fn finish(mut self) -> bool {
+    /// Closes the relay's input and waits for it, up to `FINISH_LIMIT`. One that does
+    /// not end in time is stopped, and any control it held lapses with its lease; ssh
+    /// over a slow network can take that long. The error says which of the two it was.
+    fn finish(mut self) -> Result<()> {
         drop(self.w.take());
         let end = Instant::now() + FINISH_LIMIT;
         loop {
             match self.child.try_wait() {
-                Ok(Some(status)) => return status.success(),
+                Ok(Some(status)) if status.success() => return Ok(()),
+                Ok(Some(_)) => return Err(bad("connection ended without confirmation")),
                 Ok(None) if Instant::now() < end => thread::sleep(Duration::from_millis(20)),
-                _ => {
+                Ok(None) => {
                     let _ = self.child.kill();
                     let _ = self.child.wait();
-                    return false;
+                    return Err(bad(
+                        "the connection did not end within 3 s; stopped it without confirmation",
+                    ));
+                }
+                Err(e) => {
+                    let _ = self.child.kill();
+                    let _ = self.child.wait();
+                    return Err(bad(&format!(
+                        "could not wait for the connection to end ({e}); stopped it without confirmation"
+                    )));
                 }
             }
         }
@@ -1673,7 +1681,14 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
                 delay,
             };
             notice = if let Some(why) = refusal {
-                format!("Reattaching refused, retrying: {why} | Ctrl-] d detach")
+                format!(
+                    "Reattaching refused{}, retrying: {why} | Ctrl-] d detach",
+                    if keys_unconfirmed {
+                        " (last keys unconfirmed)"
+                    } else {
+                        ""
+                    }
+                )
             } else if sending {
                 "Connection lost, reconnecting; your send may have been sent, not resent | Ctrl-] d detach"
                     .into()

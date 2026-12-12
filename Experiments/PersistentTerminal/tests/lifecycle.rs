@@ -3692,20 +3692,35 @@ mod ssh_route {
             Duration::from_millis(1500),
             || cells_of(&l, &viewer).is_ok_and(|s| s.meta[4] == 0),
         )?;
-        thread::sleep(Duration::from_secs(2).saturating_sub(detached.elapsed()));
-        proxy.up.store(false, Ordering::SeqCst);
-        // Then the view ends: the relay finishes, or is stopped at the limit. The line is
-        // typed while the view may still be ending, so the shell's prompt can share the
-        // row with the answer ("$ free-9"); the typed line itself reads "free-$((8+1))".
+        // The relay cannot end while its end never reaches the host: the view stops it at
+        // its 3 s limit, says so, and the shell answers, the way out held all along. The
+        // line is typed while the view is still ending, so the shell's prompt can share
+        // the row with the answer ("$ free-9"); the typed line reads "free-$((8+1))".
         hold(&mut v)?;
         v.send(5, b"echo free-$((8+1))\n")?;
-        wait_for("the viewer's shell", || {
-            host_text(&l, &viewer).is_ok_and(|t| t.iter().any(|r| r.ends_with("free-9")))
-        })
+        wait_up_to(
+            "the viewer's shell while the way out is held",
+            Duration::from_secs(6),
+            || host_text(&l, &viewer).is_ok_and(|t| t.iter().any(|r| r.ends_with("free-9"))),
+        )
         .map_err(|e| format!("{e}; the viewer shows {:#?}", host_text(&l, &viewer)))?;
+        let ended = detached.elapsed();
+        // Only a relay stopped at the limit says this; one that ends by itself with an
+        // error says "connection ended without confirmation". Wrapped across rows, so
+        // compared without spaces.
+        let text: String = host_text(&l, &viewer)?
+            .concat()
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        assert!(text.contains("didnotendwithin3s"), "{text}");
+        assert!(ended < Duration::from_secs(8), "{ended:?}");
+        proxy.up.store(false, Ordering::SeqCst);
         hold(&mut w)?;
         w.send(5, &[3])?;
-        println!("over SSH detaching from a busy terminal ended while the way out was held");
+        println!(
+            "over SSH detaching from a busy terminal gave the terminal back at once and ended at the relay's limit, the way out held"
+        );
         Ok(())
     }
 
