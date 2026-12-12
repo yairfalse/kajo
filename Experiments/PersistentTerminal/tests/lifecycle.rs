@@ -3348,4 +3348,207 @@ mod ssh_route {
         assert_eq!(l.file("app-cut-b")?, "b");
         Ok(())
     }
+
+    /// The view attached to `watched` over the system `ssh`, run by the viewer's
+    /// shell, through `port`. Its SSH configuration pins this lab's host key and
+    /// client key; the helper it starts on the host runs the lab's relay.
+    fn view_over_ssh(
+        l: &Lab,
+        s: &Sshd,
+        port: u16,
+        watched: &str,
+        viewer: &str,
+        v: &mut Peer,
+    ) -> R<()> {
+        let d = l.d.join("ssh");
+        let known = d.join("known_hosts");
+        fs::write(&known, format!("[127.0.0.1]:{port} {}", s.host_key))?;
+        let config = d.join("config");
+        fs::write(
+            &config,
+            format!(
+                "Host kajo-test\n  HostName 127.0.0.1\n  Port {port}\n  User {}\n  IdentityFile {}\n  IdentitiesOnly yes\n  UserKnownHostsFile {}\n  GlobalKnownHostsFile /dev/null\n",
+                s.user,
+                s.key_file,
+                known.display()
+            ),
+        )?;
+        let helper = d.join("relay");
+        fs::write(
+            &helper,
+            format!(
+                "#!/bin/sh\nexec env -i PATH=/usr/bin:/bin SHELL=/bin/sh LANG=C.UTF-8 HOME='{d}' KAJO_HOST_HOME='{d}/store' '{bin}' \"$@\"\n",
+                d = l.d.display(),
+                bin = l.bin
+            ),
+        )?;
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o755))?;
+        hold(v)?;
+        v.send(
+            5,
+            format!(
+                "KAJO_SSH_CONFIG='{}' KAJO_REMOTE_HOST_BIN='{}' '{}' --ssh kajo-test attach {watched} --observe\n",
+                config.display(),
+                helper.display(),
+                l.bin
+            )
+            .as_bytes(),
+        )?;
+        status_reads(l, viewer, "observer  |", Duration::from_secs(10))
+    }
+    /// Two terminals, one watched with a line on it, the other running the view over
+    /// SSH through `proxy`, showing the same cells.
+    fn watched_over_ssh(
+        l: &Lab,
+        s: &Sshd,
+        proxy: &Proxy,
+        watched: &str,
+        viewer: &str,
+    ) -> R<(Peer, Peer)> {
+        let (mut w, mut v) = view_terminals(l, watched, viewer)?;
+        hold(&mut w)?;
+        w.send(5, b"echo ready-$((1+1))\n")?;
+        wait_for("the watched shell", || {
+            host_text(l, watched).is_ok_and(|t| t.iter().any(|r| r == "ready-2"))
+        })?;
+        view_over_ssh(l, s, proxy.port, watched, viewer, &mut v)?;
+        view_shows(l, watched, viewer, "ready-2")?;
+        Ok((w, v))
+    }
+    /// After a reattachment the view follows the terminal again, not only its last
+    /// screen: a new line appears in it.
+    fn view_follows(l: &Lab, watched: &str, viewer: &str, w: &mut Peer) -> R<()> {
+        hold(w)?;
+        w.send(5, b"echo live-$((6+1))\n")?;
+        view_shows(l, watched, viewer, "live-7")
+    }
+
+    #[test]
+    fn over_ssh_the_view_reattaches_after_a_cut_and_follows_the_terminal() -> R<()> {
+        let l = lab("vc")?;
+        let dir = l.d.display().to_string();
+        let watched = l.cli(&["create", "watched", &dir])?;
+        let _watched = Cleanup(&l, &watched);
+        let viewer = l.cli(&["create", "viewer", &dir])?;
+        let _viewer = Cleanup(&l, &viewer);
+        let s = sshd(&l)?;
+        let proxy = Proxy::to(s.port)?;
+        let (mut w, _v) = watched_over_ssh(&l, &s, &proxy, &watched, &viewer)?;
+        proxy.cut_connections();
+        status_reads(
+            &l,
+            &viewer,
+            "Connection lost, reconnecting |",
+            Duration::from_secs(8),
+        )?;
+        status_reads(
+            &l,
+            &viewer,
+            "observer (reconnected)  |",
+            Duration::from_secs(10),
+        )?;
+        view_shows(&l, &watched, &viewer, "ready-2")?;
+        view_follows(&l, &watched, &viewer, &mut w)?;
+        println!("over SSH the view reattached after a cut and follows the terminal again");
+        Ok(())
+    }
+
+    /// The terminal is removed while the view is cut off. Reattaching is refused: the
+    /// view says why and keeps trying, attaches to nothing else, and still detaches.
+    #[test]
+    fn over_ssh_a_view_whose_terminal_was_removed_says_why_and_keeps_trying() -> R<()> {
+        let l = lab("vg")?;
+        let dir = l.d.display().to_string();
+        let watched = l.cli(&["create", "watched", &dir])?;
+        let _watched = Cleanup(&l, &watched);
+        let viewer = l.cli(&["create", "viewer", &dir])?;
+        let _viewer = Cleanup(&l, &viewer);
+        let s = sshd(&l)?;
+        let proxy = Proxy::to(s.port)?;
+        let (w, mut v) = watched_over_ssh(&l, &s, &proxy, &watched, &viewer)?;
+        drop(w);
+        // Cut, and hold the next connection until the terminal is gone.
+        proxy.cut_connections();
+        proxy.up.store(true, Ordering::SeqCst);
+        proxy.down.store(true, Ordering::SeqCst);
+        status_reads(
+            &l,
+            &viewer,
+            "Connection lost, reconnecting |",
+            Duration::from_secs(8),
+        )?;
+        l.cli(&["stop", &watched])?;
+        l.cli(&["remove", &watched])?;
+        proxy.up.store(false, Ordering::SeqCst);
+        proxy.down.store(false, Ordering::SeqCst);
+        status_reads(
+            &l,
+            &viewer,
+            "Reattaching refused, retrying:",
+            Duration::from_secs(20),
+        )?;
+        // The next attempt is refused too, and the view stays where it was.
+        let attempts = || proxy.connections.lock().map(|c| c.len()).unwrap_or(0);
+        let before = attempts();
+        wait_for("another attempt", || attempts() > before)?;
+        status_reads(
+            &l,
+            &viewer,
+            "Reattaching refused, retrying:",
+            Duration::from_secs(8),
+        )?;
+        let said = host_text(&l, &viewer)?[10].clone();
+        hold(&mut v)?;
+        v.send(5, &[29, b'd'])?;
+        wait_for("the viewer's own screen", || {
+            cells_of(&l, &viewer).is_ok_and(|s| s.meta[4] == 0)
+        })?;
+        println!(
+            "over SSH a view whose terminal was removed said {said:?}, kept trying and detached"
+        );
+        Ok(())
+    }
+
+    /// The network goes silent without closing anything: the proxy holds every byte
+    /// both ways. Only SSH's own keepalive (10 s, three misses) notices; then the view
+    /// reattaches. Slow by nature: about 30 to 40 s.
+    #[test]
+    fn over_ssh_the_view_reattaches_after_the_network_goes_silent() -> R<()> {
+        let l = lab("vq")?;
+        let dir = l.d.display().to_string();
+        let watched = l.cli(&["create", "watched", &dir])?;
+        let _watched = Cleanup(&l, &watched);
+        let viewer = l.cli(&["create", "viewer", &dir])?;
+        let _viewer = Cleanup(&l, &viewer);
+        let s = sshd(&l)?;
+        let proxy = Proxy::to(s.port)?;
+        let (mut w, _v) = watched_over_ssh(&l, &s, &proxy, &watched, &viewer)?;
+        proxy.up.store(true, Ordering::SeqCst);
+        proxy.down.store(true, Ordering::SeqCst);
+        let silent = Instant::now();
+        status_reads(
+            &l,
+            &viewer,
+            "Connection lost, reconnecting |",
+            Duration::from_secs(60),
+        )?;
+        let noticed = silent.elapsed();
+        // The network comes back for the next connection.
+        proxy.up.store(false, Ordering::SeqCst);
+        proxy.down.store(false, Ordering::SeqCst);
+        status_reads(
+            &l,
+            &viewer,
+            "observer (reconnected)  |",
+            Duration::from_secs(20),
+        )?;
+        view_shows(&l, &watched, &viewer, "ready-2")?;
+        view_follows(&l, &watched, &viewer, &mut w)?;
+        println!(
+            "over SSH the view noticed a silent network after {:.1} s and reattached",
+            noticed.as_secs_f64()
+        );
+        Ok(())
+    }
 }

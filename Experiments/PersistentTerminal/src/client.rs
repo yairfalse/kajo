@@ -1143,8 +1143,6 @@ enum Phase {
         at: Instant,
         delay: Duration,
     },
-    /// The host answered a reattachment with a refusal: no more attempts.
-    Refused,
 }
 const FIRST_RETRY: Duration = Duration::from_secs(1);
 const LAST_RETRY: Duration = Duration::from_secs(10);
@@ -1166,7 +1164,9 @@ fn done(link: Option<Link>, phase: Phase) -> Result<()> {
 }
 /// The attached view. After a lost connection it reattaches on its own, always as an
 /// observer, keeping the last screen until a whole new one arrives; what was typed
-/// meanwhile is dropped, never sent later. An end or a refusal from the host stops it.
+/// meanwhile is dropped, never sent later. A refusal is shown and retried, since a
+/// busy owner refuses for a moment; the fenced handle never reaches another terminal.
+/// An end from the host or a detach stops it.
 fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<()> {
     let again = if policy == "observe" {
         "observe"
@@ -1250,6 +1250,8 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<()> {
         }
         let mut lost =
             matches!(phase, Phase::Reattaching { since, .. } if since.elapsed() > REATTACH_LIMIT);
+        // The host's reason when it refused a reattachment; shown while retrying.
+        let mut refusal = None;
         for _ in 0..if ended || lost { 0 } else { 8 } {
             let (from, msg) = match rx.try_recv() {
                 Ok(m) => m,
@@ -1290,20 +1292,15 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<()> {
                     continue;
                 }
                 Phase::Reattaching { .. } => {
-                    notice = if k == ERR {
-                        format!(
-                            "The host refused to reattach: {} | Ctrl-] d detach",
-                            clean(&p)
-                        )
+                    refusal = Some(if k == ERR {
+                        clean(&p)
                     } else {
-                        "The host's answer to reattaching was not a screen | Ctrl-] d detach".into()
-                    };
-                    link = None;
-                    phase = Phase::Refused;
-                    redraw = true;
+                        "its answer was not a screen".into()
+                    });
+                    lost = true;
                     break;
                 }
-                Phase::Waiting { .. } | Phase::Refused => continue,
+                Phase::Waiting { .. } => continue,
                 Phase::Live => {}
             }
             match k {
@@ -1419,12 +1416,14 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<()> {
                 at: Instant::now() + delay,
                 delay,
             };
-            notice = if unconfirmed {
+            notice = if let Some(why) = refusal {
+                format!("Reattaching refused, retrying: {why} | Ctrl-] d detach")
+            } else if unconfirmed {
                 "Connection lost, reconnecting; last keys may not have arrived | Ctrl-] d detach"
+                    .into()
             } else {
-                "Connection lost, reconnecting | Ctrl-] d detach"
-            }
-            .into();
+                "Connection lost, reconnecting | Ctrl-] d detach".into()
+            };
             old = Some(Default::default());
             redraw = true;
         }
