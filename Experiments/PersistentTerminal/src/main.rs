@@ -382,11 +382,12 @@ impl Owner {
             answer(Outcome::Refused, 0, "the terminal has ended")
         } else if text.is_empty() {
             answer(Outcome::Refused, 0, "empty submission")
-        } else if !caller.load(Ordering::Acquire) || peer.is_some_and(io::peer_closed) {
+        } else if !caller.load(Ordering::Acquire) || peer.is_none_or(io::peer_closed) {
             // The caller gave up waiting (a relay says "may have been sent" after its
             // patience) and may already be submitting the next one: never write this
             // one behind its back. Its socket is asked directly, right now: the flag
-            // is set only once the connection's own thread notices.
+            // is set only once the connection's own thread notices. A caller whose
+            // socket could not be kept to ask (out of descriptors) is not written for.
             answer(
                 Outcome::Refused,
                 0,

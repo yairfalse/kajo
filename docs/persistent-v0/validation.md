@@ -52,7 +52,7 @@ Each of these checks was broken on purpose, one at a time, and its test failed: 
 
 ## Input receipts
 
-Step 2 of [Salomoniko](../salomoniko.md), as decided in [input receipts](../input-receipts.md): what happened to submitted text. Measured on macOS arm64 and on Linux aarch64 with the pinned engines, six consecutive runs each, all passing: [macOS log](results/mac-input-receipts.log), [Linux log](results/linux-input-receipts.log).
+Step 2 of [Salomoniko](../salomoniko.md), as decided in [input receipts](../input-receipts.md): what happened to submitted text. Measured on macOS arm64 and on Linux aarch64 with the pinned engines, six consecutive runs each, all passing: [macOS log](results/mac-input-receipts.log), [Linux log](results/linux-input-receipts.log). The logs are of 69534a6; the only code change after them makes the owner refuse a submission whose caller it cannot check (its socket could not be kept), and the final head passed the live gate on both systems.
 
 | Case | Test | What it does not establish |
 |---|---|---|
@@ -71,7 +71,7 @@ Each of these was taken out on purpose, one at a time, on macOS, and its test fa
 
 One race was found and fixed rather than proved by a test. The relay wrote a receipt before clearing its own outstanding mark, so a fast client could be told "busy" although it had waited; this happened once on Linux under heavy echo. The mark is now cleared through the relay's in-order queue first. `submissions_sent_one_after_another_…` did not reproduce the race before the fix (three runs on macOS, six on Linux), so the ordering, not that test, is the proof. After the fix, twelve full runs (six per system) passed.
 
-Not tested: paging history while a submission is outstanding; an old relay or owner against a real host (the relay's and client's handling of a refused `FEATURES` is unit-tested). Limits by design: a busy owner at `FEATURES` turns Send off for that attachment until it reattaches; an observer is told `receipt-v1` although it cannot submit until it takes control; a repeated id with different text gets the original submission's receipt when the lengths match, and "unknown" from the relay when they do not; nothing is written either way; `SUBMIT` writes the bytes it is given, control characters included.
+Not tested: paging history while a submission is outstanding; an old relay or owner against a real host; the relay's own handling of a refused `FEATURES` (only the client's is unit-tested). Limits by design: a busy owner at `FEATURES` turns Send off for that attachment until it reattaches; an observer is told `receipt-v1` although it cannot submit until it takes control; a repeated id with different text gets the original submission's receipt when the lengths match, and "unknown" from the relay when they do not; nothing is written either way; `SUBMIT` writes the bytes it is given, control characters included.
 
 ## Latency and resource measurements
 
