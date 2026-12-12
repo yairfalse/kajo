@@ -1438,15 +1438,20 @@ fn the_attached_view_draws_the_cells_and_cursor_the_host_holds() -> R<()> {
 /// The two terminals of a view test, sized: `watched` 50×10, and `viewer` one row
 /// taller for the view's status line. Returns a controlling peer on each.
 fn view_terminals(l: &Lab, watched: &str, viewer: &str) -> R<(Peer, Peer)> {
+    view_terminals_wide(l, watched, viewer, 50)
+}
+/// The same, `cols` wide: a status line holds more at 80 columns than at 50.
+fn view_terminals_wide(l: &Lab, watched: &str, viewer: &str, cols: u8) -> R<(Peer, Peer)> {
     let mut w = l.attach(watched, "control")?;
     let mut v = l.attach(viewer, "control")?;
     hold(&mut w)?;
-    w.send(6, &[50, 0, 10, 0])?;
+    w.send(6, &[cols, 0, 10, 0])?;
     hold(&mut v)?;
-    v.send(6, &[50, 0, 11, 0])?;
+    v.send(6, &[cols, 0, 11, 0])?;
     wait_for("both sizes", || {
         observed(l, watched, "rows").is_ok_and(|r| r == "10")
             && observed(l, viewer, "rows").is_ok_and(|r| r == "11")
+            && observed(l, viewer, "cols").is_ok_and(|c| c == cols.to_string())
     })?;
     Ok((w, v))
 }
@@ -1644,7 +1649,8 @@ fn in_the_view_a_line_is_sent_once_with_its_receipt_and_only_with_control() -> R
     let viewer = l.cli(&["create", "viewer", &dir])?;
     let _viewer = Cleanup(&l, &viewer);
     let store = l.d.join("store").display().to_string();
-    let (mut w, mut v) = view_terminals(&l, &watched, &viewer)?;
+    // 80 columns: a whole pasted draft and its key hints fit on the status line.
+    let (mut w, mut v) = view_terminals_wide(&l, &watched, &viewer, 80)?;
     watched_and_free(&l, &watched, &mut w)?;
     type_in_view(
         &mut v,
@@ -1688,6 +1694,32 @@ fn in_the_view_a_line_is_sent_once_with_its_receipt_and_only_with_control() -> R
         1,
         "{text:#?}"
     );
+    // A paste into a draft, while holding control, stays in it whole: its Esc, Ctrl-C
+    // and line breaks neither cancel, send nor reach the terminal. Esc then cancels.
+    type_in_view(&mut v, &[29, b's'])?;
+    status_reads(&l, &viewer, "Send: _", Duration::from_secs(8))?;
+    type_in_view(
+        &mut v,
+        b"\x1b[200~echo pasted-$((2+2))\x1b[31m\x03\r\nsecond-$((3*3))\x1b[201~",
+    )?;
+    wait_for("the pasted draft", || {
+        host_text(&l, &viewer)
+            .is_ok_and(|t| t[10].starts_with("Send: echo pasted-$((2+2))[31m·second-$((3*3))_"))
+    })?;
+    type_in_view(&mut v, &[0x1b])?;
+    status_reads(
+        &l,
+        &viewer,
+        "controller  |  Ctrl-] d detach",
+        Duration::from_secs(8),
+    )?;
+    thread::sleep(Duration::from_millis(500));
+    let text = host_text(&l, &watched)?;
+    assert!(
+        !text.iter().any(|r| r.contains("pasted") || r.contains("second")),
+        "{text:#?}"
+    );
+    assert_eq!(submitted(&l, &watched)?, line.len() as u64);
     // Without control Enter says so and keeps the draft; Esc then cancels it.
     type_in_view(&mut v, &[29, b'r'])?;
     status_reads(&l, &viewer, "observer  |", Duration::from_secs(8))?;
@@ -3732,7 +3764,8 @@ mod ssh_route {
         let _viewer = Cleanup(&l, &viewer);
         let s = sshd(&l)?;
         let proxy = Proxy::to(s.port)?;
-        let (mut w, mut v) = view_terminals(&l, &watched, &viewer)?;
+        // 80 columns: the role, its warning and the send's outcome share the status line.
+        let (mut w, mut v) = view_terminals_wide(&l, &watched, &viewer, 80)?;
         watched_and_free(&l, &watched, &mut w)?;
         view_over_ssh(&l, &s, proxy.port, &watched, &viewer, &mut v, "--control")?;
         type_in_view(&mut v, &[29, b's'])?;
@@ -3760,14 +3793,17 @@ mod ssh_route {
         status_reads(
             &l,
             &viewer,
-            "observer (reconnected)  |  May have been sent",
+            "observer (reconnected, last keys unconfirmed)  |  May have been sent",
             Duration::from_secs(15),
         )?;
-        thread::sleep(Duration::from_secs(1));
+        // Holding control again, the view still sends nothing more: an observer could
+        // not have, so only this shows nothing was kept to resend.
+        view_takes_control(&l, &viewer, &mut v)?;
+        thread::sleep(Duration::from_millis(1500));
         assert_eq!(submitted(&l, &watched)?, line.len() as u64);
         assert_eq!(rows_reading(&l, &watched, "once-11")?, 1);
         println!(
-            "over SSH a send cut before its receipt was shown as may have been sent, and the host wrote it once"
+            "over SSH a send cut before its receipt was shown as may have been sent; holding control again, the view sent nothing more and the host wrote it once"
         );
         Ok(())
     }
