@@ -27,20 +27,24 @@ char *kajo_client_open(const char *request);
 
 // {"act": "control"} | {"act": "release"} | {"act": "submit", "id": N, "text": "..."}.
 // Answers {"ok": true} or {"error": "..."}; the outcome arrives later as an event.
+// Give each new submission a fresh random id. The same id again writes nothing and
+// returns the earlier outcome with "repeat": true.
 // A submission answered with an error was not sent. Once answered ok, its receipt event
 // is its only outcome, "may-have-been-sent" included: never resend it on your own.
+// A request the connection cannot take ends the session (disconnected).
 char *kajo_client_act(uint64_t session, const char *intent);
 
 // Waits up to timeout_ms for the next event and answers it, or {"event": "none"}:
 //   {"event": "role", "role": "controller" | "observer"}
 //   {"event": "screen", "status": "live" | "ended" | "last-seen" | ..., "sequence", "text", "widths", ...}
 //   {"event": "receipt", "state": "written" | "partly-written" | "refused" | "busy" |
-//    "duplicate" | "may-have-been-sent", "written", "of", "sequence", "why"}
+//    "duplicate" | "may-have-been-sent", "written", "of", "sequence", "repeat", "why"}
 //   {"event": "refused", "why"}: the host refused a request, such as taking control
 //   {"event": "disconnected", "why"}: nothing more will arrive; still call close
 // The screen event is always the latest screen: intermediate ones are not queued, and
 // its order relative to other events is not promised. An app that leaves 256 other
-// events unread loses the session (disconnected) rather than losing events.
+// events unread loses the session (disconnected) rather than losing events; a receipt
+// is never dropped, and an outstanding submission is then "may-have-been-sent".
 char *kajo_client_next(uint64_t session, uint32_t timeout_ms);
 
 // Ends the session and forgets its number. Never waits on the relay: closing the

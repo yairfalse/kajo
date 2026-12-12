@@ -4,7 +4,8 @@
 //! into events.
 use kajo_client_core::{
     protocol::{
-        self, ACK, ACQUIRE, CAPS, ERR, FEATURES, PAGE, PROFILE, RECEIPT, RELEASE, RENEW, SUBMIT,
+        self, ACK, ACQUIRE, CAPS, ERR, FEATURES, PAGE, PROFILE, RECEIPT, RELEASE, RENEW, Receipt,
+        SUBMIT,
     },
     submit::{Composer, Shown},
     view::{self, Replica, Status},
@@ -107,20 +108,29 @@ impl Session {
             })
             .map_err(spawned)?;
         let (shared, writer) = (session.shared.clone(), session.writer.clone());
-        thread::Builder::new()
-            .spawn(move || {
-                loop {
-                    thread::sleep(RENEW_EVERY);
-                    let (controller, gone) = {
-                        let st = lock(&shared.0);
-                        (st.controller == Some(true), st.gone.is_some())
-                    };
-                    if gone || (controller && write(&writer, RENEW, &[]).is_err()) {
-                        break;
-                    }
+        let renewing = thread::Builder::new().spawn(move || {
+            loop {
+                thread::sleep(RENEW_EVERY);
+                let (controller, gone) = {
+                    let st = lock(&shared.0);
+                    (st.controller == Some(true), st.gone.is_some())
+                };
+                if gone {
+                    break;
                 }
-            })
-            .map_err(spawned)?;
+                if controller && let Err(why) = write(&writer, RENEW, &[]) {
+                    // Control cannot be kept: never let the app go on showing it.
+                    lock(&shared.0).broken(&why);
+                    shared.1.notify_all();
+                    break;
+                }
+            }
+        });
+        if let Err(e) = renewing {
+            // The reader is running: end it too (the caller shuts the socket down).
+            session.close();
+            return Err(spawned(e));
+        }
         Ok(session)
     }
 
@@ -215,11 +225,18 @@ impl Session {
         }
     }
 
+    /// Sends one request. A connection that cannot take it ends the session.
     fn send(&self, kind: u8, data: &[u8]) -> Result<(), String> {
         if let Some(why) = &lock(&self.shared.0).gone {
             return Err(why.clone());
         }
-        write(&self.writer, kind, data)
+        if data.len() > protocol::MAX {
+            return Err("a request too large to send".into());
+        }
+        write(&self.writer, kind, data).inspect_err(|why| {
+            lock(&self.shared.0).broken(why);
+            self.shared.1.notify_all();
+        })
     }
 }
 
@@ -264,7 +281,9 @@ impl State {
             }
             Ok((RECEIPT, seq, p)) => {
                 if self.composer.receipt(&p) {
-                    let e = receipt(self.composer.shown(), Some(seq));
+                    // The earlier outcome of a reused id is not a new write: say so.
+                    let repeat = Receipt::decode(&p).is_some_and(|r| r.repeat);
+                    let e = receipt(self.composer.shown(), Some(seq), repeat);
                     self.push(e);
                 }
             }
@@ -293,17 +312,25 @@ impl State {
     fn lose_submission(&mut self, why: &str) {
         if self.composer.shown() == &Shown::Sending {
             self.composer.lost(why);
-            let e = receipt(self.composer.shown(), None);
+            let e = receipt(self.composer.shown(), None, false);
             self.push(e);
         }
     }
 
+    /// The session cannot go on: the view is lost, an outstanding submission may have
+    /// been sent, and nothing more will arrive.
+    fn broken(&mut self, why: &str) {
+        self.replica.lost(self.attachment, why);
+        self.screen = true;
+        self.lose_submission(why);
+        self.end(why.into());
+    }
+
     fn push(&mut self, e: Value) {
-        if self.pending.len() >= PENDING_MAX {
-            let why = "the app fell behind; events went unread";
-            self.replica.lost(self.attachment, why);
-            self.screen = true;
-            self.end(why.into());
+        // A receipt is the only outcome of an accepted submission, so it is never
+        // dropped; there is at most one per submission, so receipts cannot flood.
+        if e["event"] != "receipt" && self.pending.len() >= PENDING_MAX {
+            self.broken("the app fell behind; events went unread");
             return;
         }
         self.pending.push_back(e);
@@ -360,7 +387,7 @@ fn screen(r: &Replica) -> Value {
     })
 }
 
-fn receipt(shown: &Shown, sequence: Option<u64>) -> Value {
+fn receipt(shown: &Shown, sequence: Option<u64>, repeat: bool) -> Value {
     let (state, written, of, why): (_, Option<u32>, Option<u32>, Option<&str>) = match shown {
         Shown::Draft | Shown::Sending => ("sending", None, None, None),
         Shown::Written { bytes } => ("written", Some(*bytes), Some(*bytes), None),
@@ -378,6 +405,7 @@ fn receipt(shown: &Shown, sequence: Option<u64>) -> Value {
         "written": written,
         "of": of,
         "sequence": sequence,
+        "repeat": repeat,
         "why": why.map(|w| clean(w.as_bytes())),
     })
 }

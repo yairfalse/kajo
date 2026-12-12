@@ -439,3 +439,116 @@ fn close_returns_while_a_write_is_stuck_on_a_pipe_nobody_reads() {
     filler.join().unwrap();
     drop(relay_out);
 }
+
+fn written(id: u64, total: u32, repeat: bool) -> Vec<u8> {
+    Receipt {
+        id,
+        outcome: Outcome::Written,
+        repeat,
+        written: total,
+        total,
+        why: String::new(),
+    }
+    .encode()
+}
+/// Role changes the app does not read, `n` of them.
+fn flood(relay: &mut UnixStream, n: usize) {
+    for i in 0..n {
+        let role: &[u8] = if i % 2 == 0 {
+            b"observer"
+        } else {
+            b"controller"
+        };
+        say(relay, ACK, 0, role);
+    }
+}
+fn skip_roles(s: u64, n: usize) {
+    for i in 0..n {
+        assert_eq!(next(s)["event"], "role", "event {i}");
+    }
+}
+
+#[test]
+fn a_receipt_is_never_dropped_for_a_full_queue() {
+    let (s, mut relay) = session();
+    attached(s, &mut relay, b"controller", Some(b"receipt-v1"));
+    act(s, json!({"act": "submit", "id": 5, "text": "ls\n"}));
+    expect(&mut relay, SUBMIT);
+    // The queue is full when the receipt arrives, and overflows after it.
+    flood(&mut relay, 256);
+    say(&mut relay, RECEIPT, 9, &written(5, 3, false));
+    flood(&mut relay, 10);
+    std::thread::sleep(Duration::from_millis(500));
+    skip_roles(s, 256);
+    let r = next(s);
+    assert_eq!(
+        (&r["state"], &r["written"]),
+        (&json!("written"), &json!(3)),
+        "{r}"
+    );
+    assert_eq!(next(s)["status"], "last-seen");
+    assert_eq!(next(s)["event"], "disconnected");
+    kajo_client_close(s);
+}
+
+#[test]
+fn an_overflow_with_a_submission_outstanding_says_it_may_have_been_sent() {
+    let (s, mut relay) = session();
+    attached(s, &mut relay, b"controller", Some(b"receipt-v1"));
+    act(s, json!({"act": "submit", "id": 6, "text": "ls\n"}));
+    expect(&mut relay, SUBMIT);
+    flood(&mut relay, 300);
+    std::thread::sleep(Duration::from_millis(500));
+    skip_roles(s, 256);
+    let r = next(s);
+    assert_eq!(
+        (&r["event"], &r["state"]),
+        (&json!("receipt"), &json!("may-have-been-sent")),
+        "{r}"
+    );
+    assert_eq!(next(s)["status"], "last-seen");
+    assert_eq!(next(s)["event"], "disconnected");
+    kajo_client_close(s);
+}
+
+#[test]
+fn a_reused_id_is_reported_as_a_repeat_not_a_new_write() {
+    let (s, mut relay) = session();
+    attached(s, &mut relay, b"controller", Some(b"receipt-v1"));
+    for (id, repeat) in [(4, false), (4, true)] {
+        act(s, json!({"act": "submit", "id": id, "text": "ls\n"}));
+        expect(&mut relay, SUBMIT);
+        say(&mut relay, RECEIPT, 20, &written(id, 3, repeat));
+        let r = next(s);
+        assert_eq!(
+            (&r["state"], &r["repeat"]),
+            (&json!("written"), &json!(repeat)),
+            "{r}"
+        );
+    }
+    kajo_client_close(s);
+}
+
+#[test]
+fn a_renewal_that_cannot_be_sent_ends_the_session() {
+    let (ours, mut relay) = UnixStream::pair().unwrap();
+    let s = Session::open("h", ours, FailsAfter(2)).unwrap();
+    say(&mut relay, CAPS, 0, PROFILE);
+    say(&mut relay, ROWS, 5, &first_screen());
+    say(&mut relay, ACK, 0, b"controller");
+    say(&mut relay, FEATURES, 0, b"receipt-v1");
+    // The first renewal, 2 s on, fails: the app must not go on showing control.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let end = loop {
+        let e = s.next(Duration::from_millis(500));
+        if e["event"] == "disconnected" {
+            break e;
+        }
+        assert!(std::time::Instant::now() < deadline, "still connected: {e}");
+    };
+    assert!(
+        end["why"].as_str().unwrap().contains("connection ended"),
+        "{end}"
+    );
+    s.close();
+}

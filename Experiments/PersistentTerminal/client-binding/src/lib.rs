@@ -89,7 +89,12 @@ unsafe fn open(request: *const c_char) -> Result<u64, String> {
         unsafe { File::from_raw_fd(wfd) }
     };
     let handle = r["handle"].as_str().ok_or("the request needs a handle")?;
-    let session = Session::open(handle, Reading(reader.clone()), writer)?;
+    let session = Session::open(handle, Reading(reader.clone()), writer).inspect_err(|_| {
+        // A reader may already be waiting on one socket for both directions: shut it
+        // down so the descriptors close, as promised for every error.
+        // SAFETY: `reader` keeps the descriptor open until this returns.
+        unsafe { shutdown(reader.as_raw_fd(), SHUT_RDWR) };
+    })?;
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     sessions().insert(id, (Arc::new(session), reader));
     Ok(id)
