@@ -69,7 +69,8 @@ pub unsafe extern "C" fn kajo_client_open(request: *const c_char) -> *mut c_char
 unsafe fn open(request: *const c_char) -> Result<u64, String> {
     // SAFETY: the caller's promise, passed on.
     let r = unsafe { read(request) }?;
-    if !r["ssh"].is_null() {
+    let descriptors = !r["read_fd"].is_null() || !r["write_fd"].is_null();
+    if !r["ssh"].is_null() && !descriptors {
         return open_ssh(&r);
     }
     let (rfd, wfd) = (fd(&r["read_fd"])?, fd(&r["write_fd"])?);
@@ -92,6 +93,10 @@ unsafe fn open(request: *const c_char) -> Result<u64, String> {
         // SAFETY: as above.
         unsafe { File::from_raw_fd(wfd) }
     };
+    // Descriptors and a route both: the descriptors are taken, so this error closes them.
+    if !r["ssh"].is_null() {
+        return Err("a request takes descriptors or an ssh route, not both".into());
+    }
     let handle = r["handle"].as_str().ok_or("the request needs a handle")?;
     let session = Session::open(handle, Reading(reader.clone()), writer).inspect_err(|_| {
         // A reader may already be waiting on one socket for both directions: shut it
@@ -110,6 +115,8 @@ unsafe fn open(request: *const c_char) -> Result<u64, String> {
 #[cfg(feature = "ssh")]
 fn open_ssh(r: &Value) -> Result<u64, String> {
     let handle = r["handle"].as_str().ok_or("the request needs a handle")?;
+    // Before connecting: a handle that cannot be attached ends here, not after SSH.
+    session::attachment(handle)?;
     let ssh = &r["ssh"];
     let text = |name: &str| {
         ssh[name]

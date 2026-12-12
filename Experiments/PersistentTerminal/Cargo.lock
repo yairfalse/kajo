@@ -512,6 +512,7 @@ version = "0.0.1"
 dependencies = [
  "kajo-client-binding",
  "kajo-client-core",
+ "kajo-client-ssh",
  "libc",
  "serde",
  "serde_json",

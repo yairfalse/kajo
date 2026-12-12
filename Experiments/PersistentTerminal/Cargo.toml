@@ -34,3 +34,4 @@ serde_json = "=1.0.154"
 
 [dev-dependencies]
 kajo-client-binding = { path = "client-binding", features = ["ssh"] }
+kajo-client-ssh = { path = "client-ssh" }

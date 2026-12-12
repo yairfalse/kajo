@@ -23,10 +23,13 @@ extern "C" {
 //
 // Or, in a build with the ssh feature, {"handle": "...", "ssh": {"address": "host:port",
 // "user", "key_file", "host_key", "command"}}: the library reaches the host itself
-// over SSH, in this process. It accepts only `host_key` (pinned, as in a .pub file),
-// authenticates only with the unencrypted key in `key_file`, forwards nothing, and runs
-// `command` there: the relay, such as "kajo-host rpc". A cut connection is the end of
-// the session, as with descriptors.
+// over SSH, in this process. It accepts only `host_key` (pinned, ed25519, as in a .pub
+// file), authenticates only with the unencrypted ed25519 key in `key_file`, forwards
+// nothing, and has the host's login shell run `command`: the relay, such as
+// "kajo-host rpc"; quote anything you build into it. This call then blocks for up to
+// about 11 s: keep it off the main thread. A cut connection is the end of the session,
+// as with descriptors. A request with both descriptors and an ssh route is refused (its
+// descriptors closed, as above).
 //
 // Ignores SIGPIPE for the process, so a vanished relay is an error, not a crash.
 // Answers {"session": N} or {"error": "..."}.

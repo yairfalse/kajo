@@ -2348,8 +2348,11 @@ mod ssh_route {
         keygen(&d.join("client"))?;
         fs::copy(d.join("client.pub"), d.join("authorized_keys"))?;
         let port = TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
+        // `-f /dev/null`: none of this machine's sshd_config; no ~/.ssh/rc either.
+        let log = fs::File::create(d.join("sshd.log"))?;
         let mut child = Command::new("/usr/sbin/sshd")
-            .args(["-D", "-e", "-p", &port.to_string()])
+            .args(["-D", "-e", "-f", "/dev/null", "-p", &port.to_string()])
+            .args(["-o", "PermitUserRC=no"])
             .args(["-o", "ListenAddress=127.0.0.1", "-o", "PidFile=none"])
             .args(["-o", "UsePAM=no", "-o", "StrictModes=no"])
             .args([
@@ -2367,13 +2370,14 @@ mod ssh_route {
             ))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(log)
             .spawn()?;
         let up = Instant::now();
         while TcpStream::connect(("127.0.0.1", port)).is_err() {
             if child.try_wait()?.is_some() || up.elapsed() > Duration::from_secs(5) {
                 let _ = child.kill();
-                return Err("sshd did not start".into());
+                let log = fs::read_to_string(d.join("sshd.log")).unwrap_or_default();
+                return Err(format!("sshd did not start: {log}").into());
             }
             thread::sleep(Duration::from_millis(20));
         }
@@ -2386,10 +2390,11 @@ mod ssh_route {
             user: user.trim().to_owned(),
         })
     }
-    /// The relay as the lab runs it, started by sshd on the host side.
+    /// The relay as the lab runs it, started by sshd on the host side. It first leaves
+    /// a file, `ssh-ran`, so a test can tell whether the host ran anything.
     fn relay_command(l: &Lab) -> String {
         format!(
-            "env -i PATH=/usr/bin:/bin SHELL=/bin/sh LANG=C.UTF-8 HOME='{d}' KAJO_HOST_HOME='{d}/store' '{bin}' rpc",
+            "touch '{d}/ssh-ran' && env -i PATH=/usr/bin:/bin SHELL=/bin/sh LANG=C.UTF-8 HOME='{d}' KAJO_HOST_HOME='{d}/store' '{bin}' rpc",
             d = l.d.display(),
             bin = l.bin
         )
@@ -2504,6 +2509,7 @@ mod ssh_route {
             .err()
             .ok_or("opened a session with the wrong host key")?;
         assert!(e.to_string().contains("not the pinned one"), "{e}");
+        assert!(!l.d.join("ssh-ran").exists(), "the host ran the command");
         Ok(())
     }
 
@@ -2519,6 +2525,7 @@ mod ssh_route {
             .err()
             .ok_or("opened a session with a key the host does not know")?;
         assert!(e.to_string().contains("refused the key"), "{e}");
+        assert!(!l.d.join("ssh-ran").exists(), "the host ran the command");
         Ok(())
     }
 
@@ -2530,6 +2537,10 @@ mod ssh_route {
         let s = sshd(&l)?;
         let b = bind_ssh(&l, &id, &s, s.port, &s.host_key, &s.key_file)?;
         assert_eq!(b.until("role")?["role"], "observer");
+        assert!(
+            l.d.join("ssh-ran").exists(),
+            "the marker the refusal tests rely on"
+        );
         b.act(serde_json::json!({"act": "control"}))?;
         assert_eq!(b.until("role")?["role"], "controller");
         let text = "printf ssh > over-ssh\n";
@@ -2628,6 +2639,38 @@ mod ssh_route {
         proxy.cut();
         after_the_cut(&l, &id, &s, &b, text.len() as u64)?;
         assert_eq!(l.file("cut-b")?, "b");
+        Ok(())
+    }
+
+    #[test]
+    fn closing_the_input_ends_the_connection_even_if_the_command_ignores_it() -> R<()> {
+        let l = lab("sg")?;
+        let s = sshd(&l)?;
+        let route = kajo_client_ssh::Route {
+            address: format!("127.0.0.1:{}", s.port),
+            user: s.user.clone(),
+            key_file: s.key_file.clone().into(),
+            host_key: s.host_key.clone(),
+            // Reads nothing, so the end of its input changes nothing for it.
+            command: "exec sleep 30".into(),
+        };
+        let (mut output, input) = kajo_client_ssh::connect(&route, Duration::from_secs(10))
+            .map_err(|e| format!("connect: {e}"))?;
+        let closed = Instant::now();
+        drop(input);
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let mut b = [0; 64];
+            let _ = tx.send(output.read(&mut b).map(|n| n == 0));
+        });
+        let ended = rx
+            .recv_timeout(Duration::from_secs(6))
+            .map_err(|_| "the output did not end within 6 s of closing the input")?;
+        assert!(ended?, "the command wrote something");
+        assert!(
+            closed.elapsed() >= Duration::from_secs(1),
+            "ended before the grace"
+        );
         Ok(())
     }
 }

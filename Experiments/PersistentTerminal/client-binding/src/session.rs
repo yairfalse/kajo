@@ -58,6 +58,16 @@ struct State {
     gone: Option<String>,
 }
 
+/// The attachment request for `handle`, or why it cannot be sent.
+pub(crate) fn attachment(handle: &str) -> Result<Vec<u8>, String> {
+    let attach =
+        serde_json::to_vec(&["attach", handle, "interactive"]).map_err(|e| e.to_string())?;
+    if attach.len() > ATTACH_MAX {
+        return Err("the handle is too long".into());
+    }
+    Ok(attach)
+}
+
 pub struct Session {
     shared: Arc<(Mutex<State>, Condvar)>,
     writer: Writer,
@@ -73,11 +83,7 @@ impl Session {
     ) -> Result<Session, String> {
         let mut state = State::default();
         state.attachment = state.replica.attach();
-        let attach =
-            serde_json::to_vec(&["attach", handle, "interactive"]).map_err(|e| e.to_string())?;
-        if attach.len() > ATTACH_MAX {
-            return Err("the handle is too long".into());
-        }
+        let attach = attachment(handle)?;
         let session = Session {
             shared: Arc::new((Mutex::new(state), Condvar::new())),
             writer: Arc::new(WriteSide {

@@ -583,3 +583,21 @@ fn a_new_submission_waits_until_the_last_receipt_is_read() {
     assert_eq!(&expect(&mut relay, SUBMIT)[8..], b"pwd\n");
     kajo_client_close(s);
 }
+
+#[test]
+fn a_request_with_descriptors_and_an_ssh_route_is_refused_and_its_descriptors_closed() {
+    let (ours, mut peer) = UnixStream::pair().unwrap();
+    peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let fd = ours.into_raw_fd();
+    let request = json!({"handle": "h", "read_fd": fd, "write_fd": fd, "ssh": {}});
+    let v = open_with(&request.to_string());
+    assert_eq!(
+        v["error"],
+        "a request takes descriptors or an ssh route, not both"
+    );
+    let mut b = [0; 1];
+    assert_eq!(
+        std::io::Read::read(&mut peer, &mut b).map_err(|e| e.kind()),
+        Ok(0)
+    );
+}

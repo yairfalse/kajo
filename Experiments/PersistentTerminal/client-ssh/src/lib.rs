@@ -1,19 +1,20 @@
 //! The connection a Kajo app uses to reach a host over SSH, in its own process
 //! (docs/platform-boundary.md, decision 2). It knows nothing of terminals: it checks the
 //! host's key against a pinned one, authenticates with one key file, runs one command
-//! on the host (the relay), and carries bytes both ways. No agent, no forwarding, no
-//! password, no other key.
+//! on the host (the relay), and carries bytes both ways. No agent, no password, no
+//! other key; it requests no forwarding and refuses every channel the host opens.
 //!
 //! The app gets the command's output and input as a pair of pipes, so the binding
 //! treats SSH like any other route, and a cut connection reads as the end of the
-//! output.
+//! output. Writing to the input after the connection ended raises SIGPIPE: the caller
+//! ignores it (the binding does).
 use russh::{
-    ChannelMsg,
-    client::{self, Config, Handler},
-    keys::{PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate, load_secret_key},
+    Channel, ChannelMsg, ChannelOpenFailure,
+    client::{self, ChannelOpenHandle, Config, Handler, Msg, Session},
+    keys::{Algorithm, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate, load_secret_key},
 };
 use std::{
-    io::{PipeReader, PipeWriter, Read, Write},
+    io::{ErrorKind, PipeReader, PipeWriter, Read, Write},
     path::PathBuf,
     sync::{
         Arc,
@@ -24,23 +25,36 @@ use std::{
     time::Duration,
 };
 
+/// After the app ends the input, how long the host has to end the command before the
+/// channel is closed anyway: a command that ignores the end of its input must not keep
+/// the connection, its thread and the socket alive.
+const CLOSE_GRACE: Duration = Duration::from_secs(2);
+
 /// Where and how to reach a host.
 pub struct Route {
     /// `host:port`.
     pub address: String,
     pub user: String,
-    /// An unencrypted OpenSSH private key, ed25519 for example.
+    /// An unencrypted OpenSSH ed25519 private key.
     pub key_file: PathBuf,
-    /// The host's public key, as in `known_hosts` or a `.pub` file: `ssh-ed25519 AAAA…`.
+    /// The host's ed25519 public key as in a `.pub` file: `ssh-ed25519 AAAA… comment`.
     pub host_key: String,
-    /// What to run on the host: the relay, such as `kajo-host rpc`.
+    /// What the host's login shell runs (`$SHELL -c`): the relay, such as
+    /// `kajo-host rpc`. The caller quotes anything it builds into it.
     pub command: String,
 }
 
-/// Accepts only the pinned key, and notes a refusal so the error can say so.
+/// Accepts only the pinned key, and notes a refusal so the error can say so. Refuses
+/// every channel the host opens: nothing is forwarded either way.
 struct Pinned {
     key: PublicKey,
     refused: Arc<AtomicBool>,
+}
+async fn refuse(reply: ChannelOpenHandle) -> Result<(), russh::Error> {
+    reply
+        .reject(ChannelOpenFailure::AdministrativelyProhibited)
+        .await;
+    Ok(())
 }
 impl Handler for Pinned {
     type Error = russh::Error;
@@ -55,24 +69,110 @@ impl Handler for Pinned {
         }
         Ok(same)
     }
+    async fn server_channel_open_forwarded_tcpip(
+        &mut self,
+        _: Channel<Msg>,
+        _: &str,
+        _: u32,
+        _: &str,
+        _: u32,
+        reply: ChannelOpenHandle,
+        _: &mut Session,
+    ) -> Result<(), Self::Error> {
+        refuse(reply).await
+    }
+    async fn server_channel_open_forwarded_streamlocal(
+        &mut self,
+        _: Channel<Msg>,
+        _: &str,
+        reply: ChannelOpenHandle,
+        _: &mut Session,
+    ) -> Result<(), Self::Error> {
+        refuse(reply).await
+    }
+    async fn server_channel_open_agent_forward(
+        &mut self,
+        _: Channel<Msg>,
+        reply: ChannelOpenHandle,
+        _: &mut Session,
+    ) -> Result<(), Self::Error> {
+        refuse(reply).await
+    }
+    async fn server_channel_open_unknown(
+        &mut self,
+        _: Channel<Msg>,
+        reply: ChannelOpenHandle,
+        _: &mut Session,
+    ) -> Result<(), Self::Error> {
+        refuse(reply).await
+    }
+    async fn server_channel_open_session(
+        &mut self,
+        _: Channel<Msg>,
+        reply: ChannelOpenHandle,
+        _: &mut Session,
+    ) -> Result<(), Self::Error> {
+        refuse(reply).await
+    }
+    async fn server_channel_open_direct_tcpip(
+        &mut self,
+        _: Channel<Msg>,
+        _: &str,
+        _: u32,
+        _: &str,
+        _: u32,
+        reply: ChannelOpenHandle,
+        _: &mut Session,
+    ) -> Result<(), Self::Error> {
+        refuse(reply).await
+    }
+    async fn server_channel_open_direct_streamlocal(
+        &mut self,
+        _: Channel<Msg>,
+        _: &str,
+        reply: ChannelOpenHandle,
+        _: &mut Session,
+    ) -> Result<(), Self::Error> {
+        refuse(reply).await
+    }
+    async fn server_channel_open_x11(
+        &mut self,
+        _: Channel<Msg>,
+        _: &str,
+        _: u32,
+        reply: ChannelOpenHandle,
+        _: &mut Session,
+    ) -> Result<(), Self::Error> {
+        refuse(reply).await
+    }
 }
 
-/// Connects and starts `route.command` on the host, within `timeout`. Returns the
-/// command's output (ends when the connection or the command ends) and its input
-/// (closing it ends the command's input).
+/// Connects and starts `route.command` on the host, within `timeout`; blocks the caller
+/// meanwhile. Returns the command's output (ends when the connection or the command
+/// ends) and its input (closing it ends the command's input, and the channel soon
+/// after).
 pub fn connect(route: &Route, timeout: Duration) -> Result<(PipeReader, PipeWriter), String> {
     let pinned = PublicKey::from_openssh(route.host_key.trim())
         .map_err(|e| format!("the pinned host key is not a public key: {e}"))?;
+    if pinned.algorithm() != Algorithm::Ed25519 {
+        return Err("the pinned host key is not ed25519, the only kind this build knows".into());
+    }
     let key = load_secret_key(&route.key_file, None)
         .map_err(|e| format!("the key file could not be read: {e}"))?;
+    if key.algorithm() != Algorithm::Ed25519 {
+        return Err("the key is not ed25519, the only kind this build knows".into());
+    }
     let (output, to_app) = std::io::pipe().map_err(|e| e.to_string())?;
     let (from_app, input) = std::io::pipe().map_err(|e| e.to_string())?;
     let (ready, started) = mpsc::channel();
-    let (address, user, command) = (
-        route.address.clone(),
-        route.user.clone(),
-        route.command.clone(),
-    );
+    let setup = Setup {
+        address: route.address.clone(),
+        user: route.user.clone(),
+        key,
+        pinned,
+        command: route.command.clone(),
+        timeout,
+    };
     thread::Builder::new()
         .name("kajo-ssh".into())
         .spawn(move || {
@@ -83,19 +183,7 @@ pub fn connect(route: &Route, timeout: Duration) -> Result<(PipeReader, PipeWrit
                 Ok(r) => r,
                 Err(e) => return drop(ready.send(Err(e.to_string()))),
             };
-            runtime.block_on(run(
-                Setup {
-                    address,
-                    user,
-                    key,
-                    pinned,
-                    command,
-                    timeout,
-                },
-                ready,
-                to_app,
-                from_app,
-            ));
+            runtime.block_on(run(setup, ready, to_app, from_app));
         })
         .map_err(|e| format!("could not start a thread: {e}"))?;
     match started.recv_timeout(timeout + Duration::from_secs(1)) {
@@ -129,6 +217,7 @@ async fn run(
         let config = Arc::new(Config {
             keepalive_interval: Some(Duration::from_secs(10)),
             keepalive_max: 3,
+            nodelay: true,
             ..Default::default()
         });
         let mut session = client::connect(config, setup.address.as_str(), handler)
@@ -188,9 +277,16 @@ async fn run(
         .name("kajo-ssh-input".into())
         .spawn(move || {
             let mut buf = vec![0; 32 * 1024];
-            while let Ok(n) = from_app.read(&mut buf) {
-                if n == 0 || tx.blocking_send(buf[..n].to_vec()).is_err() {
-                    break;
+            loop {
+                match from_app.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if tx.blocking_send(buf[..n].to_vec()).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                    Err(_) => break,
                 }
             }
         });
@@ -198,7 +294,23 @@ async fn run(
         return;
     }
     let (mut read_half, write_half) = channel.split();
-    let mut input_open = true;
+    // Input in a task of its own, so waiting for window space never stops the output
+    // being read. At the end of input the command's input ends; if the command has not
+    // ended the channel after a grace, the connection is given up anyway (the host only
+    // closes a channel once the command's output closes).
+    let give_up = Arc::new(tokio::sync::Notify::new());
+    let ending = give_up.clone();
+    let sending = tokio::spawn(async move {
+        while let Some(bytes) = rx.recv().await {
+            if write_half.data(&bytes[..]).await.is_err() {
+                return ending.notify_one();
+            }
+        }
+        let _ = write_half.eof().await;
+        tokio::time::sleep(CLOSE_GRACE).await;
+        let _ = write_half.close().await;
+        ending.notify_one();
+    });
     loop {
         tokio::select! {
             message = read_half.wait() => match message {
@@ -211,22 +323,12 @@ async fn run(
                 Some(ChannelMsg::Eof | ChannelMsg::Close) | None => break,
                 Some(_) => {}
             },
-            chunk = rx.recv(), if input_open => match chunk {
-                Some(bytes) => {
-                    if write_half.data(&bytes[..]).await.is_err() {
-                        break;
-                    }
-                }
-                None => {
-                    input_open = false;
-                    let _ = write_half.eof().await;
-                }
-            },
+            _ = give_up.notified() => break,
         }
     }
     // The app sees the end of the output; the host sees the connection go.
     drop(to_app);
-    let _ = write_half.close().await;
+    sending.abort();
     let _ = session
         .disconnect(russh::Disconnect::ByApplication, "", "")
         .await;
