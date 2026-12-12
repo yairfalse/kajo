@@ -1447,7 +1447,14 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
                 delay,
             };
             notice = if let Some(why) = refusal {
-                format!("Reattaching refused, retrying: {why} | Ctrl-] d detach")
+                format!(
+                    "Reattaching refused{}, retrying: {why} | Ctrl-] d detach",
+                    if keys_unconfirmed {
+                        " (last keys unconfirmed)"
+                    } else {
+                        ""
+                    }
+                )
             } else if keys_unconfirmed {
                 "Connection lost, reconnecting; last keys may not have arrived | Ctrl-] d detach"
                     .into()
