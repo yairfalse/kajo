@@ -2262,3 +2262,40 @@ fn a_native_mac_app_takes_control_submits_and_draws_the_hosts_screen() -> R<()> 
     );
     Ok(())
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn the_mac_app_reports_its_receipt_when_the_terminal_ends_after_it() -> R<()> {
+    let app = repository_root()?.join(".build/kajo-client-app");
+    if !app.is_file() {
+        return Err(format!("{} is missing: run `make client-app`", app.display()).into());
+    }
+    let l = lab("me")?;
+    let id = l.cli(&["create", "ends", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    let mut relay = l
+        .cmd()
+        .arg("rpc")
+        .stderr(Stdio::null())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    // The submission ends the shell: the stream ends right after its receipt.
+    let out = Command::new(&app)
+        .args(["--self-test", &id, "exit\n"])
+        .stdin(Stdio::from(relay.stdout.take().unwrap()))
+        .stdout(Stdio::from(relay.stdin.take().unwrap()))
+        .stderr(Stdio::piped())
+        .output()?;
+    let _ = relay.kill();
+    let _ = relay.wait();
+    let err = String::from_utf8(out.stderr)?;
+    let report: serde_json::Value = serde_json::from_str(err.lines().last().unwrap_or(""))
+        .map_err(|e| format!("the app printed {err:?}: {e}"))?;
+    // The self-test could not finish, and says so; the receipt is still reported.
+    assert!(!out.status.success(), "{report}");
+    assert!(report["error"].is_string(), "{report}");
+    assert_eq!(report["receipt"]["state"], "written", "{report}");
+    assert_eq!(submitted(&l, &id)?, 5);
+    Ok(())
+}

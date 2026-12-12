@@ -60,7 +60,8 @@ client-app:
 		-framework AppKit -Xlinker -dead_strip -o $(CLIENT_APP).new
 	@out=$$(nm -u $(CLIENT_APP).new); rc=$$?; \
 	  test $$rc = 0 -a -n "$$out" || { echo "client app: could not read its imports" >&2; exit 1; }; \
-	  hits=$$(printf '%s\n' "$$out" | grep -E '$(CLIENT_APP_REFUSED)'); \
+	  hits=$$(printf '%s\n' "$$out" | grep -E '$(CLIENT_APP_REFUSED)'); grc=$$?; \
+	  test $$grc -le 1 || { echo "client app: could not check its imports" >&2; exit 1; }; \
 	  test -z "$$hits" || { printf '%s\n' "$$hits" >&2; \
 	  echo "client app: it imports a way to start a program; see docs/platform-boundary.md" >&2; exit 1; }
 	mv -f $(CLIENT_APP).new $(CLIENT_APP)

@@ -10,7 +10,8 @@
 // Observes, takes control, submits TEXT, waits for the receipt and for the screen to
 // settle, draws the screen in its native view off screen, releases, and prints one JSON
 // report: what it drew (rows, host sequence, and how many pixels the drawing changed,
-// against a drawing of the empty view). Exits 0 only if the receipt says written.
+// against a drawing of the empty view), the roles it saw and the receipt, with any
+// error beside them. Exits 0 only if it all ran and the receipt says written.
 import AppKit
 import Foundation
 import KajoClient
@@ -109,46 +110,57 @@ final class TerminalView: NSView {
     }
 }
 
-func selfTest(handle: String, text: String) throws -> [String: Any] {
-    let session = try Session(handle: handle, readFD: 0, writeFD: 1)
-    let view = TerminalView(frame: NSRect(x: 0, y: 0, width: 800, height: 420))
-    let blank = view.render()
+/// Runs the self-test. The report always carries what was learned, the receipt above
+/// all: a failure later on (the connection ending, say) adds its error, never hides it.
+func selfTest(handle: String, text: String) -> [String: Any] {
+    var result: [String: Any] = [:]
     var roles: [String] = []
     var receipt: [String: Any]?
-    /// Reads events, the view always taking the latest screen, until `done` or 10 s;
-    /// each wait for an event lasts up to `wait` milliseconds.
-    func until(_ what: String, wait: UInt32 = 500, _ done: ([String: Any]) -> Bool) throws {
-        let end = Date().addingTimeInterval(10)
-        while Date() < end {
-            let event = session.next(wait)
-            switch event["event"] as? String {
-            case "screen": view.show(event)
-            case "role": roles.append(event["role"] as? String ?? "?")
-            case "receipt": receipt = event
-            case "refused", "disconnected":
-                throw Failure(why: "waiting for \(what): \(json(event))")
-            default: break
+    do {
+        let session = try Session(handle: handle, readFD: 0, writeFD: 1)
+        let view = TerminalView(frame: NSRect(x: 0, y: 0, width: 800, height: 420))
+        let blank = view.render()
+        /// Reads events, the view always taking the latest screen, until `done` or 10 s;
+        /// each wait for an event lasts up to `wait` milliseconds.
+        func until(_ what: String, wait: UInt32 = 500, _ done: ([String: Any]) -> Bool) throws {
+            let end = Date().addingTimeInterval(10)
+            while Date() < end {
+                let event = session.next(wait)
+                switch event["event"] as? String {
+                case "screen": view.show(event)
+                case "role": roles.append(event["role"] as? String ?? "?")
+                case "receipt": receipt = event
+                case "refused", "disconnected":
+                    throw Failure(why: "waiting for \(what): \(json(event))")
+                default: break
+                }
+                if let why = event["error"] {
+                    throw Failure(why: "waiting for \(what): \(why)")
+                }
+                if done(event) { return }
             }
-            if let why = event["error"] {
-                throw Failure(why: "waiting for \(what): \(why)")
-            }
-            if done(event) { return }
+            throw Failure(why: "timed out waiting for \(what)")
         }
-        throw Failure(why: "timed out waiting for \(what)")
+        try until("the first screen") { _ in !roles.isEmpty && view.sequence >= 0 }
+        try session.act(["act": "control"])
+        try until("control") { _ in roles.last == "controller" }
+        try session.act(["act": "submit", "id": UInt64.random(in: 1...(1 << 53)), "text": text])
+        try until("the receipt") { _ in receipt != nil }
+        // Quiet for 1.5 s, as `kajo terminal watch --quiet 1500` waits.
+        try until("a quiet screen", wait: 1500) { event in event["event"] as? String == "none" }
+        result["drawn"] = [
+            "sequence": view.sequence, "rows": view.rows, "ink": view.render(), "blank_ink": blank,
+        ]
+        try session.act(["act": "release"])
+        try until("release") { _ in roles.last == "observer" }
+    } catch let failure as Failure {
+        result["error"] = failure.why
+    } catch {
+        result["error"] = "\(error)"
     }
-    try until("the first screen") { _ in !roles.isEmpty && view.sequence >= 0 }
-    try session.act(["act": "control"])
-    try until("control") { _ in roles.last == "controller" }
-    try session.act(["act": "submit", "id": UInt64.random(in: 1...(1 << 53)), "text": text])
-    try until("the receipt") { _ in receipt != nil }
-    // Quiet for 1.5 s, as `kajo terminal watch --quiet 1500` waits.
-    try until("a quiet screen", wait: 1500) { event in event["event"] as? String == "none" }
-    let drawn: [String: Any] = [
-        "sequence": view.sequence, "rows": view.rows, "ink": view.render(), "blank_ink": blank,
-    ]
-    try session.act(["act": "release"])
-    try until("release") { _ in roles.last == "observer" }
-    return ["roles": roles, "receipt": receipt ?? [:], "drawn": drawn]
+    result["roles"] = roles
+    result["receipt"] = receipt ?? [:]
+    return result
 }
 
 func report(_ object: [String: Any]) {
@@ -160,15 +172,8 @@ guard arguments.count == 4, arguments[1] == "--self-test" else {
     report(["error": "usage: kajo-client-app --self-test HANDLE TEXT"])
     exit(2)
 }
-do {
-    let result = try selfTest(handle: arguments[2], text: arguments[3])
-    report(result)
-    let state = (result["receipt"] as? [String: Any])?["state"] as? String
-    exit(state == "written" ? 0 : 1)
-} catch let failure as Failure {
-    report(["error": failure.why])
-    exit(1)
-} catch {
-    report(["error": "\(error)"])
-    exit(1)
-}
+let result = selfTest(handle: arguments[2], text: arguments[3])
+report(result)
+// 0 only when the whole self-test ran and the receipt says written.
+let state = (result["receipt"] as? [String: Any])?["state"] as? String
+exit(result["error"] == nil && state == "written" ? 0 : 1)
