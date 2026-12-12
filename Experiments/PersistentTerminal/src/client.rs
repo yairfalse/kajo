@@ -1919,8 +1919,12 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
             if op == SUBMIT {
                 // An attachment asked for with --observe can never send: no draft.
                 if !can_control {
-                    notice = format!("{role}  |  this view only observes; it cannot send");
-                    status_changed = true;
+                    // The role is drawn only while live: after a loss or an end, the
+                    // notice keeps saying so.
+                    if live && !ended {
+                        notice = format!("{role}  |  this view only observes; it cannot send");
+                        status_changed = true;
+                    }
                     return Ok(());
                 }
                 // A draft keeps showing the last send's outcome as its note, so a

@@ -1419,6 +1419,15 @@ fn the_attached_view_draws_the_cells_and_cursor_the_host_holds() -> R<()> {
         "observer  |  this view only observes",
         Duration::from_secs(8),
     )?;
+    // Once the terminal has ended, Ctrl-] s leaves the end on the status line: the view
+    // does not claim a role again.
+    l.cli(&["stop", &watched])?;
+    status_reads(&l, &viewer, "Terminal stream ended", Duration::from_secs(8))?;
+    hold(&mut v)?;
+    v.send(5, &[29, b's'])?;
+    thread::sleep(Duration::from_millis(500));
+    let status = host_text(&l, &viewer)?[10].clone();
+    assert!(status.starts_with("Terminal stream ended"), "{status:?}");
     // Detaching gives the viewer's terminal back: its own screen, and the cursor the
     // view hid for step 5 shown again, then its shell running commands again.
     hold(&mut v)?;
