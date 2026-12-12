@@ -9,7 +9,8 @@
 //
 // Observes, takes control, submits TEXT, waits for the receipt and for the screen to
 // settle, draws the screen in its native view off screen, releases, and prints one JSON
-// report. Exits 0 only if the receipt says written.
+// report: what it drew (rows, host sequence, and how many pixels the drawing changed,
+// against a drawing of the empty view). Exits 0 only if the receipt says written.
 import AppKit
 import Foundation
 import KajoClient
@@ -87,25 +88,39 @@ final class TerminalView: NSView {
         }
     }
 
-    /// Draws into a bitmap, off screen: the view renders what it holds without a window.
-    func render() -> Bool {
-        guard let rep = bitmapImageRepForCachingDisplay(in: bounds) else { return false }
+    /// Draws into a bitmap, off screen, and counts the pixels that differ from the
+    /// background (the corner, where nothing is drawn); -1 if it could not draw.
+    func render() -> Int {
+        guard let rep = bitmapImageRepForCachingDisplay(in: bounds) else { return -1 }
         cacheDisplay(in: bounds, to: rep)
-        return true
+        guard let data = rep.bitmapData, rep.bitsPerPixel % 8 == 0 else { return -1 }
+        let size = rep.bitsPerPixel / 8
+        let background = Array(UnsafeBufferPointer(start: data, count: size))
+        var ink = 0
+        for y in 0..<rep.pixelsHigh {
+            for x in 0..<rep.pixelsWide {
+                let pixel = data + y * rep.bytesPerRow + x * size
+                if (0..<size).contains(where: { pixel[$0] != background[$0] }) {
+                    ink += 1
+                }
+            }
+        }
+        return ink
     }
 }
 
 func selfTest(handle: String, text: String) throws -> [String: Any] {
-    _ = NSApplication.shared
     let session = try Session(handle: handle, readFD: 0, writeFD: 1)
     let view = TerminalView(frame: NSRect(x: 0, y: 0, width: 800, height: 420))
+    let blank = view.render()
     var roles: [String] = []
     var receipt: [String: Any]?
-    /// Reads events, the view always taking the latest screen, until `done` or 10 s.
-    func until(_ what: String, _ done: ([String: Any]) -> Bool) throws {
+    /// Reads events, the view always taking the latest screen, until `done` or 10 s;
+    /// each wait for an event lasts up to `wait` milliseconds.
+    func until(_ what: String, wait: UInt32 = 500, _ done: ([String: Any]) -> Bool) throws {
         let end = Date().addingTimeInterval(10)
         while Date() < end {
-            let event = session.next(500)
+            let event = session.next(wait)
             switch event["event"] as? String {
             case "screen": view.show(event)
             case "role": roles.append(event["role"] as? String ?? "?")
@@ -126,14 +141,14 @@ func selfTest(handle: String, text: String) throws -> [String: Any] {
     try until("control") { _ in roles.last == "controller" }
     try session.act(["act": "submit", "id": UInt64.random(in: 1...(1 << 53)), "text": text])
     try until("the receipt") { _ in receipt != nil }
-    try until("a quiet screen") { event in event["event"] as? String == "none" }
-    let drawn = view.render()
+    // Quiet for 1.5 s, as `kajo terminal watch --quiet 1500` waits.
+    try until("a quiet screen", wait: 1500) { event in event["event"] as? String == "none" }
+    let drawn: [String: Any] = [
+        "sequence": view.sequence, "rows": view.rows, "ink": view.render(), "blank_ink": blank,
+    ]
     try session.act(["act": "release"])
     try until("release") { _ in roles.last == "observer" }
-    return [
-        "roles": roles, "receipt": receipt ?? [:], "sequence": view.sequence, "rows": view.rows,
-        "drawn": drawn,
-    ]
+    return ["roles": roles, "receipt": receipt ?? [:], "drawn": drawn]
 }
 
 func report(_ object: [String: Any]) {

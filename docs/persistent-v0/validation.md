@@ -108,16 +108,18 @@ Not built: reattaching within one session, so the design's "result from a supers
 
 ## Mac app
 
-Step 3, part 3: [`client-app`](../../Experiments/PersistentTerminal/client-app/main.swift), a small Mac app in Swift over the binding's static library, shipped nowhere (`make client-app`). Its native view draws the latest screen's rows. It starts no program: whoever launches it hands it a relay's output and input as its standard input and output; in the test, the test starts the relay.
+Step 3, part 3: [`client-app`](../../Experiments/PersistentTerminal/client-app/main.swift), a small Mac app in Swift over the binding's static library, shipped nowhere (`make client-app`, also the repository gate's `client-app` task). Its native view draws the latest screen's rows. It starts no program: whoever launches it hands it a relay's output and input as its standard input and output; in the test, the test starts the relay.
 
 | Case | Check | What it does not establish |
 |---|---|---|
-| Measured on macOS: in its self-test the app observes, takes control, submits, gets a written receipt matching the host's count, waits for the screen to settle, draws it off screen, and releases; the roles it saw were observer, controller, observer; what it drew is what `kajo terminal watch` sees at the same host sequence, the command it typed included. | `a_native_mac_app_takes_control_…` (macOS only; `make persistent-test` builds the app first) | A window a person sees: the view draws into a bitmap, not on screen. An iPhone: there is no iOS SDK here. How the app would reach a host without someone else starting the relay: that is part 4, SSH. |
-| Verified: the app's binary imports nothing that starts a program (`posix_spawn`, `fork`, `exec`, `system`, `popen`, Foundation's `Process` or `NSTask`). | `make client-app`, run on every build of the app | Code reached only through a dynamic lookup. |
+| Measured on macOS: in its self-test the app observes, takes control, submits, gets a written receipt matching the host's count, waits 1.5 s of quiet, draws the screen off screen, and releases; the roles it saw were observer, controller, observer. The empty view drew no pixels and the screen drew some, and the rows and host sequence it drew are what `kajo terminal watch` sees, the command it typed included. | `a_native_mac_app_takes_control_…` (macOS only; `make persistent-test` builds the app first) | A window a person sees: the view draws into a bitmap. That the drawn pixels spell the rows: only that the screen drew some and the empty view none. An iPhone: there is no iOS SDK here. How the app would reach a host without someone else starting the relay: that is part 4, SSH. |
+| Verified: the app's binary imports none of `posix_spawn*`, `fork`, `vfork`, `forkpty`, `exec*`, `system`, `popen` (any `$`-suffixed variant), `NSTask` (Foundation's `Process`), `NSUser*Task`, `NSAppleScript`, `NSWorkspace`, `dlopen`, `dlsym`, `NSClassFromString`, `objc_getClass`, `objc_lookUpClass`; a binary that does is never put in place. | `make client-app` | A program started by a route not on that list: the list is a guard, not a proof. |
 
 Found while building: linked plainly, the app imported `posix_spawn`, `fork` and `execvp`, brought along unused by the Rust standard library inside the binding's static library. Linking with dead-code stripping removes them, and the binary shrinks from 1.8 MB to 735 KB.
 
-Each was broken once on macOS and failed: linking without dead-code stripping, and the app using `Process` on a path it runs, both refuse the build (a `Process` only in code nothing calls is stripped, and rightly passes); a view that ignores the screens it is given fails the real-host test.
+Each was broken once on macOS and failed: linking without dead-code stripping, the app using `Process` on a path it runs, and the app calling `forkpty` all refuse the build and leave no app in place (a `Process` only in code nothing calls is stripped, and rightly passes); a view that ignores the screens it is given, and one that draws no text, fail the real-host test.
+
+Found by the read-only review: the first version reported the view as drawn whenever a bitmap existed, so a view that drew nothing passed, and it reported rows taken after drawing; the import list missed `forkpty`, `NSUserUnixTask`, `exec` variants and suffixed names; a refused binary stayed in place; the quiet wait was 0.5 s, shorter than `watch`'s; and the repository gate never built the app. All are fixed as above.
 
 ## Latency and resource measurements
 

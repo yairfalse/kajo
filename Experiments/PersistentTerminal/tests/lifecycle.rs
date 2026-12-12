@@ -2243,16 +2243,15 @@ fn a_native_mac_app_takes_control_submits_and_draws_the_hosts_screen() -> R<()> 
     );
     assert_eq!(l.file("from-app")?, "app");
     assert_eq!(submitted(&l, &id)?, text.len() as u64);
-    assert_eq!(report["drawn"], true, "{report}");
-    // What the app drew is the host's screen: watch sees the same text at the same
-    // sequence.
+    // It drew: nothing on the empty view, ink once it held the screen.
+    let drawn = &report["drawn"];
+    assert_eq!(drawn["blank_ink"], 0, "{report}");
+    assert!(drawn["ink"].as_i64().unwrap_or(0) > 0, "{report}");
+    // What it drew is the host's screen: watch sees the same text at the same sequence.
     let (watched, ok) = watch(&l, &id, &["--quiet", "1500"])?;
     assert!(ok, "{watched}");
-    assert_eq!(
-        report["sequence"], watched["sequence"],
-        "{report} {watched}"
-    );
-    assert_eq!(report["rows"], watched["text"], "{report} {watched}");
+    assert_eq!(drawn["sequence"], watched["sequence"], "{report} {watched}");
+    assert_eq!(drawn["rows"], watched["text"], "{report} {watched}");
     assert!(
         watched["text"]
             .as_array()
