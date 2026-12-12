@@ -209,7 +209,7 @@ Not checked:
 
 ## Kajo's colours on the host
 
-The host's terminal resolves cell colours with Kajo Ink's palette: the sixteen ANSI colours of the `KAJO` preset in `rust/theme.rs`, then the standard 6×6×6 cube and grey ramp ([`engine.rs`](../../Experiments/PersistentTerminal/src/engine.rs)). Rows carry resolved colours, so every viewer that paints colours shows the same ones: the attached view in another terminal now, and the Mac app's painter once [#73](https://github.com/yairfalse/kajo/pull/73) lands, then the phone. Cells with the default colours still carry none, and each viewer uses its own ground and text.
+The host's terminal resolves cell colours with Kajo Ink's palette: the sixteen ANSI colours of the `KAJO` preset in `rust/theme.rs`, then the standard 6×6×6 cube and grey ramp ([`engine.rs`](../../Experiments/PersistentTerminal/src/engine.rs)). Rows carry resolved colours, so every viewer that paints colours shows the same ones: the attached view in another terminal and the Mac app's painter ([Painting the screen](#painting-the-screen)), then the phone. Cells with the default colours still carry none, and each viewer uses its own ground and text.
 
 | Case | Check | What it does not establish |
 |---|---|---|
@@ -276,11 +276,11 @@ Not built: reattaching within one session, so the design's "result from a supers
 
 ## Mac app
 
-Step 3, part 3: [`client-app`](../../Experiments/PersistentTerminal/client-app/main.swift), a small Mac app in Swift over the binding's static library, shipped nowhere (`make client-app`, also the repository gate's `client-app` task). Its native view draws the latest screen's rows. It starts no program: whoever launches it hands it a relay's output and input as its standard input and output (in the test, the test starts the relay), or, since part 4b, it reaches the host over SSH itself ([Mac app over SSH](#mac-app-over-ssh)).
+Step 3, part 3: [`client-app`](../../Experiments/PersistentTerminal/client-app/main.swift), a small Mac app in Swift over the binding's static library, shipped nowhere (`make client-app`, also the repository gate's `client-app` task). Its native view paints the latest screen ([Painting the screen](#painting-the-screen)). It starts no program: whoever launches it hands it a relay's output and input as its standard input and output (in the test, the test starts the relay), or, since part 4b, it reaches the host over SSH itself ([Mac app over SSH](#mac-app-over-ssh)).
 
 | Case | Check | What it does not establish |
 |---|---|---|
-| Measured on macOS: in its self-test the app observes, takes control, submits, gets a written receipt matching the host's count, waits 1.5 s of quiet, draws the screen off screen, and releases; the roles it saw were observer, controller, observer. The empty view drew no pixels and the screen drew some, and the rows and host sequence it drew are what `kajo terminal watch` sees, the command it typed included. | `a_native_mac_app_takes_control_…` (macOS only; `make persistent-test` builds the app first) | A window a person sees: the view draws into a bitmap. That the drawn pixels spell the rows: only that the screen drew some and the empty view none. An iPhone: there is no iOS SDK here. How the app would reach a host without someone else starting the relay: see [Mac app over SSH](#mac-app-over-ssh). |
+| Measured on macOS: in its self-test the app observes, takes control, submits, gets a written receipt matching the host's count, waits 1.5 s of quiet, draws the screen off screen, and releases; the roles it saw were observer, controller, observer. The empty view drew no pixels and the screen drew some, and the rows and host sequence it drew are what `kajo terminal watch` sees, the command it typed included. | `a_native_mac_app_takes_control_…` (macOS only; `make persistent-test` builds the app first) | A window a person sees: the view draws into a bitmap. That the drawn pixels spell the rows: only that the screen drew some and the empty view none (what the pixels show is in [Painting the screen](#painting-the-screen)). An iPhone: there is no iOS SDK here. How the app would reach a host without someone else starting the relay: see [Mac app over SSH](#mac-app-over-ssh). |
 | Verified: the app's binary imports none of `posix_spawn*`, `fork`, `vfork`, `forkpty`, `exec*`, `system`, `popen` (any `$`-suffixed variant), `NSTask` (Foundation's `Process`), `NSUser*Task`, `NSAppleScript`, `NSWorkspace`, `dlopen`, `dlsym`, `NSClassFromString`, `objc_getClass`, `objc_lookUpClass`; a binary that does is never put in place. | `make client-app` | A program started by a route not on that list: the list is a guard, not a proof. |
 | Measured on macOS: when the submission ends the shell (`exit`), the self-test cannot finish and says so, and its report still carries the written receipt; the host counted the 5 bytes. | `the_mac_app_reports_its_receipt_…` | |
 
@@ -353,6 +353,52 @@ With the SSH client inside, the app is about 2.98 MB (the exact size varies with
 The first attempt at the VM run lost the text's trailing newline in the shell that started it, so the command was typed but not entered (receipt written 20, host count 20, no file). The log records it, and the run was repeated on a fresh terminal. That attempt's self-test would itself have reported success: only the checks in the VM showed that nothing ran.
 
 After a cut the app never sends a submission again. If its receipt says "may have been sent", over SSH it reconnects, observing, and reports that session's role and first screen. After a silent loss, its self-test's 10 s wait for a receipt ends before SSH keepalives notice (about 30 to 40 s), so it reports a timeout, no receipt, and does not reconnect.
+
+## Painting the screen
+
+Toward step 4: the terminal view the iPhone app will use, built and measured on the Mac first. The client core groups each row into runs of cells that look alike ([`view::runs`](../../Experiments/PersistentTerminal/client-core/src/view.rs)); the binding's screen event carries them as `lines` ([header](../../Experiments/PersistentTerminal/client-binding/include/kajo_client.h)); the Mac app paints them with [`Screen.swift`](../../Experiments/PersistentTerminal/client-app/Screen.swift), which uses Core Graphics and Core Text only, so an iPhone app can build the same file.
+
+- **Kajo Ink** (the `KAJO` preset of `rust/theme.rs`): the `#191816` ground, Paper text, a Signal cursor block for the controller and a Signal outline for an observer, who cannot type.
+- **Styles:** bold, italic, faint, inverse, invisible, the five underline styles, strikethrough and overline. Blink is painted steady.
+- **Shapes, not glyphs,** for box-drawing lines (light, heavy, dashed, rounded corners, half lines), block elements and shades, and the four Powerline wedges, so lines join across cells and rows whatever the font. Double lines still come from the font.
+- **Wide and combined graphemes** are placed as units; everything else comes from the font or the system's fallback.
+- **Colours** are those the host resolved, with Kajo Ink's palette ([Kajo's colours on the host](#kajos-colours-on-the-host)). The checks take each colour from what the host sent.
+
+The live test checks only some of these in pixels (below). The rest (bold, italic, faint, the other four underline styles, strikethrough, overline, heavy and dashed lines, half lines, shades, quadrants, the solid wedges) were looked at in a demo screen's picture, not tested.
+
+Speed comes from three things. Each row is an image of its own, kept until the row changes, so a changed row repaints one row; on a phone each image can be a layer. Glyph lookups and fallback fonts are cached. And the painter warms its fonts before connecting, so the first screen arrives to a warm painter.
+
+| Case | Check | What it does not establish |
+|---|---|---|
+| Measured on macOS, five runs ([log](results/phone-view.log)): the app takes control, submits a script that prints its test rows and leaves the cursor on a hidden letter while the shell sleeps, then saves the screen as the controller and as an observer see it. In the pixels: the ground is Kajo Ink; some pixels of `RED` are the colour the host sent; two blue cells are entirely blue; a full block fills its cell; `界` is painted and the letter after it is in its own cell; a vertical line runs through two rows with no gap; a rounded corner starting a row is Paper; an outlined wedge is its own green; an inverse letter is mostly Paper; an underline crosses two cells; the cursor is a solid Signal block for the controller, with the hidden letter not showing on it, and for an observer Signal at its edge and ground at its centre. | `the_mac_app_paints_…` (macOS only) | An iPhone, its screen scale (3×) or its processor. A window a person sees: the view paints into bitmaps. Fonts other than SF Mono 13 pt. |
+| Measured, same runs, an 80 × 24 screen: the test's own screen (five rows of content) from nothing in 0.75 to 0.78 ms (p50; p99 at most 1.7 ms); a dense screen, every cell a letter with styles and colours mixed, from nothing in 1.55 to 1.58 ms (p50; p99 at most 3.0 ms); both must stay within one 60 Hz frame (16.7 ms, p50) to pass. One changed row, a letter added in process to the last screen and taken away again, repainted one row of 24, in 0.16 to 0.17 ms (p50). Each screen as it came from the host, from its JSON (decoded, read and painted), at most 1.5 ms; the warm-up 3.3 to 4.0 ms. From the submission to the first newer screen, painted: 2.8 to 3.3 ms, with the relay on the same Mac. | the same test | A key typed at the host: the one-row figure is a repaint in process. The binding's own building of each screen's JSON. A screen from unrelated output that is on its way when the submission is made can end that timing early: the app takes the screens already waiting, but not one still in transit (the test's terminal is otherwise idle). Time to the display (the screen's own refresh is not included), a network, a phone. |
+| Measured on macOS: with the cursor moved back onto a full block, the controller's block is still mostly Signal; on a lower half block it is Signal above and ground below, the block showing through; an unassigned character (U+0378) is not painted blank. | `the_mac_app_cursor_shows_…` (macOS only) | Characters no font has at all: on macOS the system's LastResort font supplied a glyph for every one tried (U+0378, U+0590, U+E000, U+1FBFF, U+F0000, U+10FFFD), so the painter's outlined box for a missing glyph is a guard that was not reached. |
+| Verified: runs join alike cells and split at any change of style, colour or background; empty unstyled cells have none; wide and combined graphemes are units; the binding sends `fg`, `bg` and `flags` only when set. | `runs_join_…` (client core), the binding's screen checks | |
+
+By hand, in a fresh app process, the first screen took 33.5 ms before the warm-up and 7.9 ms after it; timing the painter alone found the first bold text at 8.7 ms and the first CJK character at 7.5 ms.
+
+Found while building:
+- A grapheme drawn as a unit moved Core Text's text position, and the next glyphs were drawn from there: `é` after `界面` landed 33 columns to the right. Glyphs are now drawn from a reset position, and the test's letter after a wide character catches it.
+- Box lines first took the font's underline thickness, one pixel at 2×, so heavy lines were 2 px; they are now an eighth of a cell (1 pt light, 2 pt heavy).
+- The first measure of submission to screen waited to see the command's echo, which a command that clears the screen can replace before the app reads it; two of three runs failed. It now times the first newer screen.
+
+Found by the read-only review, and fixed with a check that failed first:
+- Rounded corners and outlined wedges are stroked, but only the fill colour was set: a corner starting a row came out black, and a wedge took the previous run's colour.
+- The controller's cursor block dropped the invisible flag and showed hidden text in the ground colour.
+
+`sykli review` then asked to look at three more, all addressed:
+- The controller's block on a full block (`█`) was covered by the block itself, drawn in the ground colour, and the cursor vanished. Block elements under the cursor are no longer redrawn on it; the new test failed before the fix.
+- A screen already waiting when the submission was made could end the submission-to-screen timing early. The app now takes every waiting screen before it submits. No test forces a waiting screen.
+- A character with no glyph anywhere would be blank; such a cell now gets an outlined box. On macOS this was not reached (above).
+
+A second `sykli review`, again nothing blocking:
+- The first fix left every block element off the cursor, so a progress bar lost its shape there. Only a full block is left off now; the lower half block check failed before this.
+- The time for each screen as it came started after its JSON was decoded; it now includes decoding. The binding's building of that JSON is still not included.
+- A screen in transit when the submission is made can still end the submission timing early; this is stated as a limit above.
+
+It also found that the docs claimed more than the test checked, that "under a millisecond" rested on a mostly empty screen (hence the dense screen), and that a binding sending a unit wider than two cells or a screen past 4,096 columns could crash the painter; such runs are now refused and such screens clamped, and a bitmap that cannot be made paints nothing.
+
+Each was broken once on macOS and failed its check: glyphs drawn without resetting the text position, `│` drawn by the font, an observer's cursor painted solid, a row cache that never keeps a row, no background fill, another ground colour, a yellow cursor, a 20 ms pause in each paint, the host's colours ignored, a full block an eighth short, no submission-to-screen time, an outlined wedge in the text colour, inverse ignored, no single underline, and units not drawn all fail the live test, as did the corner, the hidden letter, the full block and the half block under the cursor before their fixes; runs that join cells of different colours fail the core's test; a binding that drops colours fails its screen check.
 
 ## Latency and resource measurements
 

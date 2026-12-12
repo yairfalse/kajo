@@ -204,6 +204,63 @@ pub fn widths(grid: &wire::View) -> Vec<String> {
         .collect()
 }
 
+/// A stretch of one row's cells that look alike, for painting: same flags and colours.
+/// Either a plain run, one cell per Unicode scalar of `text` (each a narrow, one-scalar
+/// grapheme, an empty cell as a space), or one grapheme of `span` cells (wide, or more
+/// than one scalar), which a painter must place as a unit.
+#[derive(Debug, PartialEq, Eq, Clone)]
+pub struct Run {
+    /// The first column.
+    pub x: u16,
+    pub text: String,
+    /// `Some(columns)` for a single grapheme placed as a unit, `None` for a plain run.
+    pub span: Option<u16>,
+    /// The cell's style flags as the host sends them: bit 0 bold, 1 italic, 2 faint,
+    /// 3 blink, 4 inverse, 5 invisible, 6 strikethrough, 7 overline; bits 8 to 10 the
+    /// underline style (1 single, 2 double, 3 curly, 4 dotted, 5 dashed).
+    pub flags: u16,
+    /// Colour overrides; `None` is the painter's own foreground or background.
+    pub fg: Option<[u8; 3]>,
+    pub bg: Option<[u8; 3]>,
+}
+
+/// Each row as runs, left to right. Cells that show nothing (empty, unstyled, on the
+/// default background) and the spacer cells of wide characters have no run.
+pub fn runs(grid: &wire::View) -> Vec<Vec<Run>> {
+    grid.rows
+        .iter()
+        .map(|row| {
+            let mut runs: Vec<Run> = Vec::new();
+            let _ = wire::read_cells(row, grid.meta[0], |x, width, flags, g, fg, bg| {
+                // Ghostty cell widths: 0 narrow, 1 wide, 2 spacer tail, 3 spacer head.
+                if width >= 2 || (g.is_empty() && flags == 0 && bg.is_none()) {
+                    return;
+                }
+                let text = if g.is_empty() { " " } else { g };
+                let unit = width == 1 || text.chars().count() > 1;
+                if !unit
+                    && let Some(last) = runs.last_mut()
+                    && last.span.is_none()
+                    && (last.flags, last.fg, last.bg) == (flags, fg, bg)
+                    && usize::from(last.x) + last.text.chars().count() == usize::from(x)
+                {
+                    last.text.push_str(text);
+                    return;
+                }
+                runs.push(Run {
+                    x,
+                    text: text.to_owned(),
+                    span: unit.then_some(u16::from(width) + 1),
+                    flags,
+                    fg,
+                    bg,
+                });
+            });
+            runs
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -447,5 +504,76 @@ mod tests {
             .unwrap();
         assert_eq!(text(&v), ["界e\u{301}"]);
         assert_eq!(widths(&v), ["120"]);
+    }
+
+    /// One row of cells: (width, flags, text, foreground, background).
+    type Cell<'a> = (u8, u16, &'a str, Option<[u8; 3]>, Option<[u8; 3]>);
+    fn styled(cells: &[Cell]) -> wire::View {
+        let mut row = vec![];
+        for &(w, flags, g, fg, bg) in cells {
+            row.push(w);
+            row.extend(flags.to_le_bytes());
+            row.extend((g.len() as u16).to_le_bytes());
+            row.extend(g.as_bytes());
+            for c in [fg, bg] {
+                match c {
+                    Some(rgb) => {
+                        row.push(1);
+                        row.extend(rgb)
+                    }
+                    None => row.push(0),
+                }
+            }
+        }
+        let mut v = wire::View::default();
+        let cols = cells.len() as u16;
+        v.apply(&wire::delta([cols, 1, 0, 0, 0, 0, 0, 0, 0, 0], &[(0, row)]))
+            .unwrap();
+        v
+    }
+
+    #[test]
+    fn runs_join_alike_cells_and_place_wide_or_combined_graphemes_as_units() {
+        const RED: Option<[u8; 3]> = Some([200, 0, 0]);
+        const BLUE: Option<[u8; 3]> = Some([0, 0, 200]);
+        let v = styled(&[
+            (0, 0, "l", None, None),
+            (0, 0, "s", None, None),
+            // An empty, unstyled cell shows nothing and breaks the run.
+            (0, 0, "", None, None),
+            (0, 1, "a", RED, None),
+            (0, 1, "b", RED, None),
+            // Same look, but a different background: a new run.
+            (0, 1, "c", RED, BLUE),
+            // An empty cell with a background is painted, as a space.
+            (0, 0, "", None, BLUE),
+            (1, 0, "界", None, None),
+            (2, 0, "", None, None),
+            (0, 0, "e\u{301}", None, None),
+            // Underlined spaces still show.
+            (0, 1 << 8, "", None, None),
+            (0, 1 << 8, "", None, None),
+            (0, 0, "", RED, None),
+        ]);
+        let run = |x, text: &str, span, flags, fg, bg| Run {
+            x,
+            text: text.into(),
+            span,
+            flags,
+            fg,
+            bg,
+        };
+        assert_eq!(
+            runs(&v),
+            [vec![
+                run(0, "ls", None, 0, None, None),
+                run(3, "ab", None, 1, RED, None),
+                run(5, "c", None, 1, RED, BLUE),
+                run(6, " ", None, 0, None, BLUE),
+                run(7, "界", Some(2), 0, None, None),
+                run(9, "e\u{301}", Some(1), 0, None, None),
+                run(10, "  ", None, 1 << 8, None, None),
+            ]]
+        );
     }
 }

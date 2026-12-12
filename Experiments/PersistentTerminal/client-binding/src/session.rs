@@ -396,7 +396,29 @@ fn screen(r: &Replica) -> Value {
         "cursor_visible": g.meta[5] == 1,
         "text": view::text(g),
         "widths": view::widths(g),
+        "lines": view::runs(g)
+            .iter()
+            .map(|row| row.iter().map(run).collect())
+            .collect::<Vec<Vec<Value>>>(),
     })
+}
+
+/// One run for painting: `x` and `text` always; `span`, `flags`, `fg` and `bg` only when
+/// they say something (a unit grapheme, a style, a colour override).
+fn run(r: &view::Run) -> Value {
+    let mut o = json!({"x": r.x, "text": r.text});
+    if let Some(span) = r.span {
+        o["span"] = json!(span);
+    }
+    if r.flags != 0 {
+        o["flags"] = json!(r.flags);
+    }
+    for (key, color) in [("fg", r.fg), ("bg", r.bg)] {
+        if let Some([red, green, blue]) = color {
+            o[key] = json!(format!("#{red:02x}{green:02x}{blue:02x}"));
+        }
+    }
+    o
 }
 
 fn receipt(shown: &Shown, sequence: Option<u64>, repeat: bool) -> Value {

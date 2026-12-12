@@ -9,19 +9,23 @@
 //   kajo-client-app --self-test HANDLE TEXT
 //   kajo-client-app --self-test HANDLE TEXT --ssh ADDRESS USER KEY_FILE HOST_KEY_FILE COMMAND
 //   … [--wait-before-submit MS]   (a test's window between taking control and submitting)
+//   … [--images DIR]   (the drawn screen as the controller and as an observer see it:
+//                      DIR/{controller,observer}.png, and .rgba: raw rows, top first)
 //
 // HOST_KEY_FILE holds the pinned host key, as a .pub file; COMMAND runs the relay there.
 //
 // Observes, takes control, submits TEXT, waits for the receipt and for the screen to
 // settle, draws the screen in its native view off screen, releases, and prints one JSON
-// report: what it drew (rows, host sequence, and how many pixels the drawing changed,
-// against a drawing of the empty view), the roles it saw and the receipt, with any
+// report: what it drew (rows, runs, cursor, host sequence, and how many pixels the drawing
+// changed, against a drawing of the empty view), how long from submitting to the first
+// newer screen, painted, and how long painting took, the roles it saw and the receipt, with any
 // error beside them. If the connection is cut and the receipt says the submission may
 // have been sent, it never sends it again: over SSH it reconnects observing and reports
 // that session's role and screen (`reconnected`). Exits 0 only if it all ran and the
 // receipt says written.
 import AppKit
 import Foundation
+import ImageIO
 import KajoClient
 
 struct Failure: Error {
@@ -62,8 +66,15 @@ final class Session {
         }
     }
 
+    /// Milliseconds the last answer took to decode from JSON.
+    private(set) var decoded: Double = 0
+
     func next(_ milliseconds: UInt32) -> [String: Any] {
-        answer(kajo_client_next(id, milliseconds))
+        let p = kajo_client_next(id, milliseconds)
+        let start = DispatchTime.now().uptimeNanoseconds
+        let event = answer(p)
+        decoded = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
+        return event
     }
 
     deinit {
@@ -71,34 +82,76 @@ final class Session {
     }
 }
 
-/// The native view: the latest screen's rows in a monospaced font.
+/// The native view: the latest screen, painted by Kajo's painter (Screen.swift), which
+/// the iPhone app will share. Each screen is painted when it arrives, as an app would.
 final class TerminalView: NSView {
+    let painter: Painter
+    private(set) var screen = Screen()
     private(set) var rows: [String] = []
     private(set) var sequence: Int = -1
     /// What the client may say about the rows: live, ended, last-seen, …
     private(set) var status = ""
-    private let font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
+    /// Milliseconds each screen took from its JSON to painted pixels, in order: decoding
+    /// (`decoded`, measured by the caller), reading and painting. The binding's own
+    /// building of the JSON, interleaved with waiting for the host, is not included.
+    private(set) var paints: [Double] = []
+    private var canvas: CGContext?
+    /// Space around the screen, in points.
+    static let margin: CGFloat = 6
+
+    var role = Role.observer {
+        didSet { paint() }
+    }
+
+    init(frame: NSRect, scale: CGFloat = 2) {
+        painter = Painter(font: NSFont.monospacedSystemFont(ofSize: 13, weight: .regular) as CTFont, scale: scale)
+        super.init(frame: frame)
+    }
+
+    required init?(coder: NSCoder) { nil }
 
     override var isFlipped: Bool { true }
 
-    func show(_ screen: [String: Any]) {
-        rows = screen["text"] as? [String] ?? []
-        sequence = (screen["sequence"] as? NSNumber)?.intValue ?? -1
-        status = screen["status"] as? String ?? ""
+    func show(_ event: [String: Any], decoded: Double = 0) {
+        let start = DispatchTime.now().uptimeNanoseconds
+        rows = event["text"] as? [String] ?? []
+        sequence = (event["sequence"] as? NSNumber)?.intValue ?? -1
+        status = event["status"] as? String ?? ""
+        screen = Screen(event: event)
+        paint()
+        paints.append(decoded + Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6)
+    }
+
+    /// Paints the screen into the view's own canvas, kept between screens.
+    private func paint() {
+        let size = painter.size(of: screen)
+        let (w, h) = (Int(size.width * painter.scale), Int(size.height * painter.scale))
+        guard w > 0, h > 0 else { return }
+        if canvas?.width != w || canvas?.height != h {
+            canvas = CGContext(
+                data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0, space: Painter.space,
+                bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
+            canvas?.scaleBy(x: painter.scale, y: painter.scale)
+            canvas?.translateBy(x: 0, y: size.height)
+            canvas?.scaleBy(x: 1, y: -1)
+        }
+        if let canvas {
+            painter.paint(screen, role: role, in: canvas)
+        }
         needsDisplay = true
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        NSColor.textBackgroundColor.setFill()
-        bounds.fill()
-        let attributes: [NSAttributedString.Key: Any] = [
-            .font: font, .foregroundColor: NSColor.textColor,
-        ]
-        let line = font.ascender - font.descender + font.leading
-        for (i, row) in rows.enumerated() {
-            (row as NSString).draw(
-                at: NSPoint(x: 4, y: 4 + CGFloat(i) * line), withAttributes: attributes)
-        }
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+        ctx.setFillColor(painter.theme.ground.cg)
+        ctx.fill(bounds)
+        guard let image = canvas?.makeImage() else { return }
+        let size = painter.size(of: screen)
+        ctx.saveGState()
+        ctx.translateBy(x: TerminalView.margin, y: TerminalView.margin + size.height)
+        ctx.scaleBy(x: 1, y: -1)
+        ctx.draw(image, in: CGRect(origin: .zero, size: size))
+        ctx.restoreGState()
     }
 
     /// Draws into a bitmap, off screen, and counts the pixels that differ from the
@@ -125,15 +178,19 @@ final class TerminalView: NSView {
 /// Runs the self-test. The report always carries what was learned, the receipt above
 /// all: a failure later on (the connection ending, say) adds its error, never hides it.
 func selfTest(
-    handle: String, text: String, route: [String: Any], waitBeforeSubmit: UInt32
+    handle: String, text: String, route: [String: Any], waitBeforeSubmit: UInt32, images: String?
 ) -> [String: Any] {
     var result: [String: Any] = [:]
     var roles: [String] = []
     var receipt: [String: Any]?
     do {
-        let session = try Session(handle: handle, route: route)
+        // The painter warms up before the connection, as an app would while connecting.
         let view = TerminalView(frame: NSRect(x: 0, y: 0, width: 800, height: 420))
+        result["warm_ms"] = rounded(elapsed { view.painter.warm() })
+        let session = try Session(handle: handle, route: route)
         let blank = view.render()
+        // Submission to screen: from the request to the first newer screen, painted.
+        var submittedAt: (time: UInt64, sequence: Int)?
         /// Reads events, the view always taking the latest screen, until `done` or 10 s;
         /// each wait for an event lasts up to `wait` milliseconds.
         func until(_ what: String, wait: UInt32 = 500, _ done: ([String: Any]) -> Bool) throws {
@@ -141,8 +198,17 @@ func selfTest(
             while Date() < end {
                 let event = session.next(wait)
                 switch event["event"] as? String {
-                case "screen": view.show(event)
-                case "role": roles.append(event["role"] as? String ?? "?")
+                case "screen":
+                    view.show(event, decoded: session.decoded)
+                    if let at = submittedAt, view.sequence > at.sequence {
+                        let ms = Double(DispatchTime.now().uptimeNanoseconds - at.time) / 1e6
+                        result["submit_to_screen_ms"] = rounded(ms)
+                        submittedAt = nil
+                    }
+                case "role":
+                    let role = event["role"] as? String ?? "?"
+                    roles.append(role)
+                    view.role = role == "controller" ? .controller : .observer
                 case "receipt": receipt = event
                 case "refused", "disconnected":
                     throw Failure(why: "waiting for \(what): \(json(event))")
@@ -163,19 +229,34 @@ func selfTest(
         report(["progress": "controller"])
         // A test's window to hold the connection between taking control and submitting.
         Thread.sleep(forTimeInterval: Double(waitBeforeSubmit) / 1000)
+        // Take every screen already waiting, so none from before the request is timed.
+        try until("the screens already waiting", wait: 0) { event in event["event"] as? String == "none" }
+        submittedAt = (DispatchTime.now().uptimeNanoseconds, view.sequence)
         try session.act(["act": "submit", "id": UInt64.random(in: 1...(1 << 53)), "text": text])
         try until("the receipt") { _ in receipt != nil }
         // Quiet for 1.5 s, as `kajo terminal watch --quiet 1500` waits.
         try until("a quiet screen", wait: 1500) { event in event["event"] as? String == "none" }
         let ink = view.render()
+        let painter = view.painter
+        let size = painter.size(of: view.screen)
         result["drawn"] = [
             "sequence": view.sequence, "rows": view.rows, "ink": ink, "blank_ink": blank,
+            "lines": view.screen.lines.map { $0.map(\.json) },
+            "cursor": [view.screen.cursorX, view.screen.cursorY],
+            "cell": [Int(painter.cell.width * painter.scale), Int(painter.cell.height * painter.scale)],
+            "size": [Int(size.width * painter.scale), Int(size.height * painter.scale)],
         ]
         if ink < 0 || blank < 0 {
             throw Failure(why: "the view could not draw")
         }
+        if let images {
+            for (name, role) in [("controller", Role.controller), ("observer", Role.observer)] {
+                try save(painter.image(view.screen, role: role), to: "\(images)/\(name)")
+            }
+        }
         try session.act(["act": "release"])
         try until("release") { _ in roles.last == "observer" }
+        result["paint"] = measure(view)
     } catch let failure as Failure {
         result["error"] = failure.why
     } catch {
@@ -189,6 +270,108 @@ func selfTest(
         result["reconnected"] = reconnect(handle: handle, route: route)
     }
     return result
+}
+
+/// How long `body` took, in milliseconds.
+func elapsed(_ body: () -> Void) -> Double {
+    let start = DispatchTime.now().uptimeNanoseconds
+    body()
+    return Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
+}
+
+/// Milliseconds to three places.
+func rounded(_ ms: Double) -> Double {
+    (ms * 1000).rounded() / 1000
+}
+
+/// The middle, the 99th percentile and the most, in milliseconds.
+func quantiles(_ samples: [Double]) -> [String: Double] {
+    let s = samples.sorted()
+    guard !s.isEmpty else { return [:] }
+    return [
+        "p50": rounded(s[s.count / 2]), "p99": rounded(s[min(s.count - 1, s.count * 99 / 100)]),
+        "max": rounded(s[s.count - 1]),
+    ]
+}
+
+/// How fast the painter is, in milliseconds: every screen as it arrived (read and
+/// painted); the last screen from nothing; a dense screen, every cell a letter, from
+/// nothing; and one changed row, as when a key is typed (a letter added in process to the
+/// last screen), with how many rows each of those repaints had to draw.
+func measure(_ view: TerminalView) -> [String: Any] {
+    let painter = view.painter
+    let screen = view.screen
+    let size = painter.size(of: screen)
+    guard screen.rows > 0, screen.lines.count == screen.rows,
+        let ctx = CGContext(
+            data: nil, width: Int(size.width * painter.scale), height: Int(size.height * painter.scale),
+            bitsPerComponent: 8, bytesPerRow: 0, space: Painter.space,
+            bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
+    else { return ["error": "no screen to measure"] }
+    ctx.scaleBy(x: painter.scale, y: painter.scale)
+    ctx.translateBy(x: 0, y: size.height)
+    ctx.scaleBy(x: 1, y: -1)
+    var full: [Double] = []
+    for _ in 0..<50 {
+        painter.forget()
+        full.append(elapsed { painter.paint(screen, role: .controller, in: ctx) })
+    }
+    // Every cell a letter, in runs of eight with styles and colours mixed.
+    var dense = screen
+    let colours: [RGB?] = [nil, RGB(0xEE, 0x52, 0x32), RGB(0x9D, 0xB8, 0x68), RGB(0x6F, 0x95, 0xE0)]
+    let letters = "abcdefghijklmnopqrstuvwxyz".unicodeScalars.map(String.init)
+    dense.lines = (0..<screen.rows).map { y in
+        stride(from: 0, to: screen.columns, by: 8).map { x in
+            let text = (x..<min(x + 8, screen.columns)).map { letters[($0 + y) % 26] }.joined()
+            return Run(x: x, text: text, flags: (x / 8 + y) % 4, fg: colours[(x / 8 + y) % 4])
+        }
+    }
+    var heavy: [Double] = []
+    for _ in 0..<50 {
+        painter.forget()
+        heavy.append(elapsed { painter.paint(dense, role: .controller, in: ctx) })
+    }
+    // Back to the last screen, every row cached, before changing one.
+    painter.forget()
+    painter.paint(screen, role: .controller, in: ctx)
+    // One changed row, as when a key is typed: a letter added in place to the last row 0.
+    var typed = screen
+    typed.lines[0] = screen.lines[0] + [Run(x: screen.columns - 1, text: "k")]
+    var one: [Double] = []
+    var painted: Set<Int> = []
+    for i in 0..<200 {
+        one.append(elapsed { painter.paint(i % 2 == 0 ? typed : screen, role: .controller, in: ctx) })
+        painted.insert(painter.painted)
+    }
+    return [
+        "updates": view.paints.count, "update_ms": quantiles(view.paints), "full_ms": quantiles(full),
+        "dense_ms": quantiles(heavy),
+        "one_row_ms": quantiles(one), "one_row_painted": painted.sorted(),
+    ]
+}
+
+/// Writes an image twice: PATH.png, and PATH.rgba, its raw RGBA rows, top first.
+func save(_ image: CGImage?, to path: String) throws {
+    guard let image else { throw Failure(why: "nothing to save") }
+    let (w, h) = (image.width, image.height)
+    var pixels = [UInt8](repeating: 0, count: w * h * 4)
+    let drawn = pixels.withUnsafeMutableBytes { buffer -> Bool in
+        guard
+            let ctx = CGContext(
+                data: buffer.baseAddress, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                space: Painter.space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        else { return false }
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+        return true
+    }
+    guard drawn else { throw Failure(why: "could not read the image's pixels") }
+    try Data(pixels).write(to: URL(fileURLWithPath: path + ".rgba"))
+    let url = URL(fileURLWithPath: path + ".png")
+    guard let out = CGImageDestinationCreateWithURL(url as CFURL, "public.png" as CFString, 1, nil) else {
+        throw Failure(why: "could not write \(url.path)")
+    }
+    CGImageDestinationAddImage(out, image, nil)
+    guard CGImageDestinationFinalize(out) else { throw Failure(why: "could not write \(url.path)") }
 }
 
 /// A fresh session, observing: its role and first screen, or why there is none.
@@ -225,13 +408,14 @@ func report(_ object: [String: Any]) {
 
 let arguments = CommandLine.arguments
 let usage =
-    "usage: kajo-client-app --self-test HANDLE TEXT [--ssh ADDRESS USER KEY_FILE HOST_KEY_FILE COMMAND] [--wait-before-submit MS]"
+    "usage: kajo-client-app --self-test HANDLE TEXT [--ssh ADDRESS USER KEY_FILE HOST_KEY_FILE COMMAND] [--wait-before-submit MS] [--images DIR]"
 guard arguments.count >= 4, arguments[1] == "--self-test" else {
     report(["error": usage])
     exit(2)
 }
 var route: [String: Any] = ["read_fd": 0, "write_fd": 1]
 var waitBeforeSubmit: UInt32 = 0
+var images: String?
 var rest = Array(arguments.dropFirst(4))
 var seen: Set<String> = []
 /// A test's window, at most a minute, in plain digits.
@@ -262,13 +446,17 @@ while let option = rest.first {
     } else if option == "--wait-before-submit", rest.count >= 2, let ms = milliseconds(rest[1]) {
         waitBeforeSubmit = ms
         rest.removeFirst(2)
+    } else if option == "--images", rest.count >= 2, !rest[1].hasPrefix("--") {
+        images = rest[1]
+        rest.removeFirst(2)
     } else {
         report(["error": usage])
         exit(2)
     }
 }
 let result = selfTest(
-    handle: arguments[2], text: arguments[3], route: route, waitBeforeSubmit: waitBeforeSubmit)
+    handle: arguments[2], text: arguments[3], route: route, waitBeforeSubmit: waitBeforeSubmit,
+    images: images)
 report(result)
 // 0 only when the whole self-test ran and the receipt says written.
 let state = (result["receipt"] as? [String: Any])?["state"] as? String

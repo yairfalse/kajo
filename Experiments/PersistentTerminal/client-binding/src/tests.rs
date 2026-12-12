@@ -55,12 +55,16 @@ fn expect(relay: &mut UnixStream, kind: u8) -> Vec<u8> {
 fn say(relay: &mut UnixStream, kind: u8, seq: u64, p: &[u8]) {
     relay.write_all(&protocol::frame(kind, seq, p)).unwrap();
 }
-/// A 2x2 screen whose two rows read `ab` and `cd`.
+/// A 2x2 screen whose two rows read `ab` and `cd`, the `d` bold and Signal red.
 fn first_screen() -> Vec<u8> {
     let row = |t: &str| {
         let mut r = vec![];
         for ch in t.chars() {
-            r.extend([0, 0, 0, 1, 0, ch as u8, 0, 0]);
+            if ch == 'd' {
+                r.extend([0, 1, 0, 1, 0, ch as u8, 1, 0xe8, 0x3b, 0x18, 0]);
+            } else {
+                r.extend([0, 0, 0, 1, 0, ch as u8, 0, 0]);
+            }
         }
         r
     };
@@ -90,6 +94,15 @@ fn attached(s: u64, relay: &mut UnixStream, role: &[u8], features: Option<&[u8]>
     assert_eq!(
         (&screen["status"], &screen["sequence"], &screen["text"]),
         (&json!("live"), &json!(5), &json!(["ab", "cd"])),
+        "{screen}"
+    );
+    // The same rows as runs for painting: alike cells joined, a style only where set.
+    assert_eq!(
+        screen["lines"],
+        json!([
+            [{"x": 0, "text": "ab"}],
+            [{"x": 0, "text": "c"}, {"x": 1, "text": "d", "flags": 1, "fg": "#e83b18"}],
+        ]),
         "{screen}"
     );
 }

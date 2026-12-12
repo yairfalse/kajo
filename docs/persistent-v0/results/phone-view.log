@@ -1,0 +1,26 @@
+# Painting the screen: the live paint test, five runs in a row, one test at a time
+# (its summary line only; build lines left out). Tree: feat/phone-terminal-view at 7bb7b05, with the host on Kajo Ink's palette (#74).
+# macOS 27.2.1 arm64, Apple M4 Pro, 2026-12-12; the app's painter at 2x, SF Mono 13 pt,
+# an 80 x 24 screen; the relay on the same Mac. Times in milliseconds, p50 and p99:
+# - this screen: the test's own screen (five rows of content), painted from
+#   nothing, 50 times;
+# - a dense screen: every cell a letter, in runs of eight with styles and colours mixed,
+#   painted from nothing, 50 times;
+# - one changed row: a letter added in process to the last screen's first row, then
+#   taken away, 200 repaints;
+# - screens as they came from the host, from their JSON (decoded, read, painted); the
+#   warm-up before connecting;
+#   and the time from the submission to the first newer screen, painted.
+
+painted in Kajo Ink: this screen p50 0.779 ms (p99 1.145), a dense screen p50 1.576 ms (p99 3.013), one changed row p50 0.167 ms (p99 0.234), screens as they came p50 0.764 ms (max 1.268, 3 screens), warm-up 3.61 ms, submission to screen 3.264 ms
+painted in Kajo Ink: this screen p50 0.759 ms (p99 1.684), a dense screen p50 1.554 ms (p99 2.955), one changed row p50 0.164 ms (p99 0.225), screens as they came p50 0.732 ms (max 1.494, 4 screens), warm-up 3.361 ms, submission to screen 2.751 ms
+painted in Kajo Ink: this screen p50 0.754 ms (p99 1.126), a dense screen p50 1.555 ms (p99 2.9), one changed row p50 0.165 ms (p99 0.283), screens as they came p50 0.789 ms (max 1.361, 3 screens), warm-up 3.348 ms, submission to screen 3.253 ms
+painted in Kajo Ink: this screen p50 0.754 ms (p99 1.135), a dense screen p50 1.551 ms (p99 2.768), one changed row p50 0.165 ms (p99 0.299), screens as they came p50 0.738 ms (max 1.263, 3 screens), warm-up 4.024 ms, submission to screen 3.136 ms
+painted in Kajo Ink: this screen p50 0.781 ms (p99 1.331), a dense screen p50 1.551 ms (p99 2.755), one changed row p50 0.168 ms (p99 0.237), screens as they came p50 0.708 ms (max 1.243, 3 screens), warm-up 3.388 ms, submission to screen 3.081 ms
+
+# By hand, before and after the warm-up (one run each, demo screens of box lines,
+# blocks, bold, italic and wide characters, a fresh app process):
+#   before: screens as they came max 33.549 ms
+#   after:  screens as they came max 7.856 ms; warm-up 19.443 ms, before connecting
+# Timing the painter alone, cold, showed where the first screen's time went: the first
+# bold text 8.7 ms, the first CJK character 7.5 ms, the first paint 4.4 ms.
