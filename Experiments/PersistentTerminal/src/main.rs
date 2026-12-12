@@ -965,6 +965,83 @@ mod vt_check {
     }
 }
 #[cfg(test)]
+mod palette {
+    use super::*;
+    /// The foreground of each cell of the first row after `bytes`.
+    fn foregrounds(bytes: &[u8]) -> Vec<Option<[u8; 3]>> {
+        let mut t = Term::new();
+        t.feed(bytes);
+        let rows = Render::new().rows(&t, true);
+        let mut fg = vec![];
+        wire::read_cells(&rows[0].1, t.meta()[0], |_, _, _, _, f, _| fg.push(f)).unwrap();
+        fg
+    }
+    #[test]
+    fn the_host_resolves_ansi_colours_with_kajo_inks_palette() {
+        let fg = foregrounds(b"\x1b[31mr\x1b[91mR\x1b[33my\x1b[38;5;196mc\x1b[38;5;244mg\x1b[0md");
+        assert_eq!(
+            fg[..6],
+            [
+                Some([0xEE, 0x52, 0x32]),
+                Some([0xFF, 0x6E, 0x4A]),
+                Some([0xF4, 0xC3, 0x00]),
+                Some([255, 0, 0]),
+                Some([128, 128, 128]),
+                None,
+            ]
+        );
+        // A full reset, and a program's palette change undone with OSC 104, come back to
+        // Kajo's colours, not the engine's default.
+        let red = Some([0xEE, 0x52, 0x32]);
+        assert_eq!(foregrounds(b"\x1bc\x1b[31mr")[0], red);
+        assert_eq!(
+            foregrounds(b"\x1b]4;1;rgb:00/00/ff\x07\x1b]104\x07\x1b[31mr")[0],
+            red
+        );
+        assert_eq!(
+            foregrounds(b"\x1b]4;1;rgb:00/00/ff\x07\x1b[31mr")[0],
+            Some([0, 0, 255])
+        );
+    }
+    #[test]
+    fn the_hosts_sixteen_colours_are_those_of_kajo_ink_in_the_shared_theme() {
+        // Read at run time from the repository root above the current directory, so only
+        // the gate task that runs this test depends on the file (it declares it).
+        let mut root = std::env::current_dir().unwrap();
+        while !root.join("rust/theme.rs").is_file() {
+            assert!(root.pop(), "no rust/theme.rs above the current directory");
+        }
+        let theme = &fs::read_to_string(root.join("rust/theme.rs")).unwrap();
+        let preset = &theme[theme.find("const KAJO: Preset").expect("the KAJO preset")..];
+        let list = &preset[preset.find("ansi: [").unwrap() + 7..];
+        let list = &list[..list.find(']').unwrap()];
+        let named = |name: &str| {
+            let at = theme
+                .find(&format!("pub const {name}: u32 = 0x"))
+                .expect(name);
+            let hex = &theme[at..].split("0x").nth(1).unwrap()[..6];
+            u32::from_str_radix(hex, 16).unwrap()
+        };
+        // Line comments and digit separators are formatting, not colours.
+        let list: String = list
+            .lines()
+            .map(|l| l.split("//").next().unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join("\n")
+            .replace('_', "");
+        let ansi: Vec<u32> = list
+            .split(',')
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(|t| match t.strip_prefix("0x") {
+                Some(hex) => u32::from_str_radix(hex, 16).unwrap(),
+                None => named(t),
+            })
+            .collect();
+        assert_eq!(ansi, engine::KAJO_ANSI);
+    }
+}
+#[cfg(test)]
 mod display_contract {
     use super::*;
     #[test]
