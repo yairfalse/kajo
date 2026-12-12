@@ -1417,15 +1417,18 @@ fn the_attached_view_draws_the_cells_and_cursor_the_host_holds() -> R<()> {
     wait_for("the viewer's own screen", || {
         cells_of(&l, &viewer).is_ok_and(|s| s.meta[4] == 0 && s.meta[5] == 1)
     })?;
+    // Typed while the view may still be ending: the shell's prompt can share the row
+    // with its answer ("$ view-42-gone"), while the typed line reads "$((6*7))".
     hold(&mut v)?;
     v.send(5, b"echo view-$((6*7))-gone\n")?;
     wait_for("the shell's answer", || {
         cells_of(&l, &viewer).is_ok_and(|s| {
             kajo_client_core::view::text(&s)
                 .iter()
-                .any(|r| r == "view-42-gone")
+                .any(|r| r.ends_with("view-42-gone"))
         })
-    })?;
+    })
+    .map_err(|e| format!("{e}; the viewer shows {:#?}", host_text(&l, &viewer)))?;
     println!(
         "the view drew the host's cells and cursor at all five steps, and detaching handed the terminal back"
     );
@@ -3628,9 +3631,9 @@ mod ssh_route {
     }
 
     /// Detaching from a terminal that keeps writing, while the way to the host is held:
-    /// the view must let go of the relay's frames before waiting for it, or ssh, still
-    /// writing them, never ends and the viewer's terminal stays raw. The review found
-    /// it hanging over 15 s.
+    /// the view gives its terminal back at once, before it waits for the relay, and
+    /// waits for the relay no longer than its limit. Waiting first, with the relay's
+    /// frames unread, left the review's run hanging over 15 s with the terminal raw.
     #[test]
     fn over_ssh_detaching_from_a_busy_terminal_ends_while_the_way_out_is_held() -> R<()> {
         let l = lab("vb")?;
@@ -3650,16 +3653,24 @@ mod ssh_route {
         proxy.up.store(true, Ordering::SeqCst);
         hold(&mut v)?;
         v.send(5, &[29, b'd'])?;
-        thread::sleep(Duration::from_secs(2));
+        // The terminal comes back while the way out is still held.
+        let detached = Instant::now();
+        wait_up_to(
+            "the viewer's own screen while the way out is held",
+            Duration::from_millis(1500),
+            || cells_of(&l, &viewer).is_ok_and(|s| s.meta[4] == 0),
+        )?;
+        thread::sleep(Duration::from_secs(2).saturating_sub(detached.elapsed()));
         proxy.up.store(false, Ordering::SeqCst);
-        wait_for("the viewer's own screen", || {
-            cells_of(&l, &viewer).is_ok_and(|s| s.meta[4] == 0)
-        })?;
+        // Then the view ends: the relay finishes, or is stopped at the limit. The line is
+        // typed while the view may still be ending, so the shell's prompt can share the
+        // row with the answer ("$ free-9"); the typed line itself reads "free-$((8+1))".
         hold(&mut v)?;
         v.send(5, b"echo free-$((8+1))\n")?;
         wait_for("the viewer's shell", || {
-            host_text(&l, &viewer).is_ok_and(|t| t.iter().any(|r| r == "free-9"))
-        })?;
+            host_text(&l, &viewer).is_ok_and(|t| t.iter().any(|r| r.ends_with("free-9")))
+        })
+        .map_err(|e| format!("{e}; the viewer shows {:#?}", host_text(&l, &viewer)))?;
         hold(&mut w)?;
         w.send(5, &[3])?;
         println!("over SSH detaching from a busy terminal ended while the way out was held");
