@@ -17,7 +17,7 @@ research-test:
 	rustfmt --edition 2024 --config skip_children=true --emit stdout research/native-execution/lab/remote/drive.rs > /dev/null
 
 # Opt-in only: do not install, release, or resolve an engine for ordinary shells.
-.PHONY: persistent persistent-test client-core-check client-core-words client-core-deps client-core-symbols
+.PHONY: persistent persistent-test client-app client-core-check client-core-words client-core-deps client-core-symbols
 ifneq ($(wildcard $(CURDIR)/.build/persistent-vt/libghostty-vt.*),)
 KAJO_VT_LIB_DIR ?= $(CURDIR)/.build/persistent-vt
 export KAJO_VT_LIB_DIR
@@ -27,6 +27,10 @@ persistent: cli
 	$(CARGO) build --locked --release --manifest-path Experiments/PersistentTerminal/Cargo.toml
 	install -m 755 "$(CARGO_TARGET_DIR)/release/kajo-host" .build/kajo-host
 
+# On macOS the live gate also runs the small Mac app's self-test, so it builds it first.
+ifeq ($(shell uname -s),Darwin)
+persistent-test: client-app
+endif
 persistent-test:
 	@test -n "$(KAJO_VT_LIB_DIR)" || { echo 'Provision .build/persistent-vt with the verified engine before running the live gate.' >&2; exit 2; }
 	$(CARGO) fmt --check --all --manifest-path Experiments/PersistentTerminal/Cargo.toml
@@ -34,6 +38,26 @@ persistent-test:
 	$(CARGO) clippy --locked --workspace --all-targets --manifest-path Experiments/PersistentTerminal/Cargo.toml -- -D warnings
 	$(CARGO) build --locked --bin kajo
 	KPT_PROVE_PROJECT=1 $(CARGO) test --locked --workspace --manifest-path Experiments/PersistentTerminal/Cargo.toml
+
+# The small Mac app of Salomoniko step 3 (docs/platform-boundary.md): Swift over the
+# client binding's static library. Shipped nowhere; the live gate runs its self-test.
+# Linked with dead-code stripping: without it the Rust standard library brings its
+# process-starting code along unused. The check after it refuses an app that imports
+# anything that starts a program, as an iPhone app cannot.
+CLIENT_APP = .build/kajo-client-app
+CLIENT_BINDING = $(CARGO_TARGET_DIR)/release/libkajo_client_binding.a
+client-app:
+	$(CARGO) build --locked --release --manifest-path Experiments/PersistentTerminal/Cargo.toml -p kajo-client-binding
+	@mkdir -p .build
+	xcrun swiftc -target $(TARGET) -swift-version 5 -warnings-as-errors -O \
+		-I Experiments/PersistentTerminal/client-binding/include \
+		Experiments/PersistentTerminal/client-app/main.swift "$(CLIENT_BINDING)" \
+		-framework AppKit -Xlinker -dead_strip -o $(CLIENT_APP)
+	@out=$$(nm -u $(CLIENT_APP)); rc=$$?; \
+	  test $$rc = 0 -a -n "$$out" || { echo "client app: could not read its imports" >&2; exit 1; }; \
+	  hits=$$(printf '%s\n' "$$out" | grep -E '^_(posix_spawn[a-z_]*|fork|vfork|exec[lv][a-z]*|system|popen)$$|NSTask|10Foundation7Process'); \
+	  test -z "$$hits" || { printf '%s\n' "$$hits" >&2; \
+	  echo "client app: it can start programs; see docs/platform-boundary.md" >&2; exit 1; }
 
 # The client core (docs/platform-boundary.md): its tests pass, it builds for iOS, and it
 # has no dependencies and nothing that starts processes or touches the network, files,

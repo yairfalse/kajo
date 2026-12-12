@@ -2180,3 +2180,86 @@ fn through_the_binding_a_submission_cut_before_its_receipt_may_have_been_sent() 
     assert_eq!(submitted(&l, &id)?, before);
     Ok(())
 }
+
+// ---- The small Mac app (docs/platform-boundary.md, step 3 part 3) ----
+
+/// The repository root, found by walking up from the current directory.
+#[cfg(target_os = "macos")]
+fn repository_root() -> R<PathBuf> {
+    let mut d = std::env::current_dir()?;
+    loop {
+        if d.join("Experiments").is_dir() && d.join("Makefile").is_file() {
+            return Ok(d);
+        }
+        if !d.pop() {
+            return Err("no repository root above the current directory".into());
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_native_mac_app_takes_control_submits_and_draws_the_hosts_screen() -> R<()> {
+    let app = repository_root()?.join(".build/kajo-client-app");
+    if !app.is_file() {
+        return Err(format!("{} is missing: run `make client-app`", app.display()).into());
+    }
+    let l = lab("ma")?;
+    let id = l.cli(&["create", "app", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    // The test starts the relay and hands its pipes to the app, which starts nothing.
+    let mut relay = l
+        .cmd()
+        .arg("rpc")
+        .stderr(Stdio::null())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let text = "printf app > from-app\n";
+    let out = Command::new(&app)
+        .args(["--self-test", &id, text])
+        .stdin(Stdio::from(relay.stdout.take().unwrap()))
+        .stdout(Stdio::from(relay.stdin.take().unwrap()))
+        .stderr(Stdio::piped())
+        .output()?;
+    let _ = relay.kill();
+    let _ = relay.wait();
+    let err = String::from_utf8(out.stderr)?;
+    let report: serde_json::Value = serde_json::from_str(err.lines().last().unwrap_or(""))
+        .map_err(|e| format!("the app printed {err:?}: {e}"))?;
+    assert!(out.status.success(), "{report}");
+    assert_eq!(
+        report["roles"],
+        serde_json::json!(["observer", "controller", "observer"]),
+        "{report}"
+    );
+    assert_eq!(
+        (&report["receipt"]["state"], &report["receipt"]["written"]),
+        (
+            &serde_json::json!("written"),
+            &serde_json::json!(text.len())
+        ),
+        "{report}"
+    );
+    assert_eq!(l.file("from-app")?, "app");
+    assert_eq!(submitted(&l, &id)?, text.len() as u64);
+    assert_eq!(report["drawn"], true, "{report}");
+    // What the app drew is the host's screen: watch sees the same text at the same
+    // sequence.
+    let (watched, ok) = watch(&l, &id, &["--quiet", "1500"])?;
+    assert!(ok, "{watched}");
+    assert_eq!(
+        report["sequence"], watched["sequence"],
+        "{report} {watched}"
+    );
+    assert_eq!(report["rows"], watched["text"], "{report} {watched}");
+    assert!(
+        watched["text"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r.as_str().unwrap().contains("printf app > from-app")),
+        "{watched}"
+    );
+    Ok(())
+}

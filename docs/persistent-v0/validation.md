@@ -106,6 +106,19 @@ Found by the read-only review: a handle over 4 MiB, or a descriptor number namin
 
 Not built: reattaching within one session, so the design's "result from a superseded attachment" case waits for it; a closed session's id is forgotten, so nothing more from it reaches the app.
 
+## Mac app
+
+Step 3, part 3: [`client-app`](../../Experiments/PersistentTerminal/client-app/main.swift), a small Mac app in Swift over the binding's static library, shipped nowhere (`make client-app`). Its native view draws the latest screen's rows. It starts no program: whoever launches it hands it a relay's output and input as its standard input and output; in the test, the test starts the relay.
+
+| Case | Check | What it does not establish |
+|---|---|---|
+| Measured on macOS: in its self-test the app observes, takes control, submits, gets a written receipt matching the host's count, waits for the screen to settle, draws it off screen, and releases; the roles it saw were observer, controller, observer; what it drew is what `kajo terminal watch` sees at the same host sequence, the command it typed included. | `a_native_mac_app_takes_control_…` (macOS only; `make persistent-test` builds the app first) | A window a person sees: the view draws into a bitmap, not on screen. An iPhone: there is no iOS SDK here. How the app would reach a host without someone else starting the relay: that is part 4, SSH. |
+| Verified: the app's binary imports nothing that starts a program (`posix_spawn`, `fork`, `exec`, `system`, `popen`, Foundation's `Process` or `NSTask`). | `make client-app`, run on every build of the app | Code reached only through a dynamic lookup. |
+
+Found while building: linked plainly, the app imported `posix_spawn`, `fork` and `execvp`, brought along unused by the Rust standard library inside the binding's static library. Linking with dead-code stripping removes them, and the binary shrinks from 1.8 MB to 735 KB.
+
+Each was broken once on macOS and failed: linking without dead-code stripping, and the app using `Process` on a path it runs, both refuse the build (a `Process` only in code nothing calls is stripped, and rightly passes); a view that ignores the screens it is given fails the real-host test.
+
 ## Latency and resource measurements
 
 Explicit Stop has an additional regression on [macOS](results/mac-stop-final.log) and [Linux](results/linux-stop-final.log): the job ignores SIGHUP. Stop first obtains a kernel-confirmed pause of the direct shell, sends SIGKILL to the observed foreground and shell groups, and reaps the shell. The caller immediately removes the resource and checks that the shell never ran its queued successor command. The test then checks that the observed job disappears or becomes a zombie, not that every descendant has already been reaped at acknowledgement. The same test holds the catalogue creation lock while inspecting an existing running job.
