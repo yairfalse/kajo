@@ -2722,4 +2722,69 @@ mod ssh_route {
         );
         Ok(())
     }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_mac_app_over_ssh_takes_control_submits_and_draws_the_hosts_screen() -> R<()> {
+        let app = repository_root()?.join(".build/kajo-client-app");
+        if !app.is_file() {
+            return Err(format!("{} is missing: run `make client-app`", app.display()).into());
+        }
+        let l = lab("xm")?;
+        let id = l.cli(&["create", "app-ssh", l.d.to_str().unwrap()])?;
+        let _cleanup = Cleanup(&l, &id);
+        let s = sshd(&l)?;
+        let host_key_file = l.d.join("ssh/host.pub");
+        let text = "printf mac > over-app\n";
+        // The app reaches the host itself; its standard input and output are unused.
+        let out = Command::new(&app)
+            .args(["--self-test", &id, text, "--ssh"])
+            .arg(format!("127.0.0.1:{}", s.port))
+            .args([&s.user, &s.key_file])
+            .arg(&host_key_file)
+            .arg(relay_command(&l))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()?;
+        let err = String::from_utf8(out.stderr)?;
+        let report: serde_json::Value = serde_json::from_str(err.lines().last().unwrap_or(""))
+            .map_err(|e| format!("the app printed {err:?}: {e}"))?;
+        assert!(out.status.success(), "{report}");
+        assert_eq!(
+            report["roles"],
+            serde_json::json!(["observer", "controller", "observer"]),
+            "{report}"
+        );
+        assert_eq!(
+            (&report["receipt"]["state"], &report["receipt"]["written"]),
+            (
+                &serde_json::json!("written"),
+                &serde_json::json!(text.len())
+            ),
+            "{report}"
+        );
+        assert_eq!(l.file("over-app")?, "mac");
+        assert_eq!(submitted(&l, &id)?, text.len() as u64);
+        assert!(
+            l.d.join("ssh-ran").exists(),
+            "the relay did not come through sshd"
+        );
+        let drawn = &report["drawn"];
+        assert_eq!(drawn["blank_ink"], 0, "{report}");
+        assert!(drawn["ink"].as_i64().unwrap_or(0) > 0, "{report}");
+        let (watched, ok) = watch(&l, &id, &["--quiet", "1500"])?;
+        assert!(ok, "{watched}");
+        assert_eq!(drawn["sequence"], watched["sequence"], "{report} {watched}");
+        assert_eq!(drawn["rows"], watched["text"], "{report} {watched}");
+        assert!(
+            watched["text"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r.as_str().unwrap().contains("printf mac > over-app")),
+            "{watched}"
+        );
+        Ok(())
+    }
 }

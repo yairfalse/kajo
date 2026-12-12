@@ -496,6 +496,7 @@
         "Experiments/PersistentTerminal/client-core/src/view.rs",
         "Experiments/PersistentTerminal/client-core/src/wire.rs",
         "Experiments/PersistentTerminal/client-ssh/Cargo.toml",
+        "Experiments/PersistentTerminal/client-ssh/src/lib.rs",
         "Makefile",
         "rust-toolchain.toml"
       ],

@@ -108,11 +108,11 @@ Not built: reattaching within one session, so the design's "result from a supers
 
 ## Mac app
 
-Step 3, part 3: [`client-app`](../../Experiments/PersistentTerminal/client-app/main.swift), a small Mac app in Swift over the binding's static library, shipped nowhere (`make client-app`, also the repository gate's `client-app` task). Its native view draws the latest screen's rows. It starts no program: whoever launches it hands it a relay's output and input as its standard input and output; in the test, the test starts the relay.
+Step 3, part 3: [`client-app`](../../Experiments/PersistentTerminal/client-app/main.swift), a small Mac app in Swift over the binding's static library, shipped nowhere (`make client-app`, also the repository gate's `client-app` task). Its native view draws the latest screen's rows. It starts no program: whoever launches it hands it a relay's output and input as its standard input and output (in the test, the test starts the relay), or, since part 4b, it reaches the host over SSH itself ([Mac app over SSH](#mac-app-over-ssh)).
 
 | Case | Check | What it does not establish |
 |---|---|---|
-| Measured on macOS: in its self-test the app observes, takes control, submits, gets a written receipt matching the host's count, waits 1.5 s of quiet, draws the screen off screen, and releases; the roles it saw were observer, controller, observer. The empty view drew no pixels and the screen drew some, and the rows and host sequence it drew are what `kajo terminal watch` sees, the command it typed included. | `a_native_mac_app_takes_control_…` (macOS only; `make persistent-test` builds the app first) | A window a person sees: the view draws into a bitmap. That the drawn pixels spell the rows: only that the screen drew some and the empty view none. An iPhone: there is no iOS SDK here. How the app would reach a host without someone else starting the relay: that is part 4, SSH. |
+| Measured on macOS: in its self-test the app observes, takes control, submits, gets a written receipt matching the host's count, waits 1.5 s of quiet, draws the screen off screen, and releases; the roles it saw were observer, controller, observer. The empty view drew no pixels and the screen drew some, and the rows and host sequence it drew are what `kajo terminal watch` sees, the command it typed included. | `a_native_mac_app_takes_control_…` (macOS only; `make persistent-test` builds the app first) | A window a person sees: the view draws into a bitmap. That the drawn pixels spell the rows: only that the screen drew some and the empty view none. An iPhone: there is no iOS SDK here. How the app would reach a host without someone else starting the relay: see [Mac app over SSH](#mac-app-over-ssh). |
 | Verified: the app's binary imports none of `posix_spawn*`, `fork`, `vfork`, `forkpty`, `exec*`, `system`, `popen` (any `$`-suffixed variant), `NSTask` (Foundation's `Process`), `NSUser*Task`, `NSAppleScript`, `NSWorkspace`, `dlopen`, `dlsym`, `NSClassFromString`, `objc_getClass`, `objc_lookUpClass`; a binary that does is never put in place. | `make client-app` | A program started by a route not on that list: the list is a guard, not a proof. |
 | Measured on macOS: when the submission ends the shell (`exit`), the self-test cannot finish and says so, and its report still carries the written receipt; the host counted the 5 bytes. | `the_mac_app_reports_its_receipt_…` | |
 
@@ -143,7 +143,7 @@ The tests run a real `sshd` as this user on a local port: OpenSSH 10.5 on macOS,
 |---|---|---|
 | Measured: a host whose key is not the pinned one is refused ("not the pinned one"), and a host that refuses the client's key is reported as such; in both, the host ran nothing (no marker). | `the_ssh_route_refuses_…`, `the_ssh_route_says_so_…` | A host-key change mid-connection; RSA or NIST-curve keys, which this build does not support. |
 | Measured: over SSH the binding observes, takes control, submits with a written receipt matching the host's count, and releases; its screen is what `watch` sees at the same sequence. | `over_ssh_an_app_sees_the_screen_…` | Another machine or a real network: `sshd` and the host are on this machine. |
-| Measured: the design's two cuts. Held on its way to the host and then cut, a submission is "may have been sent", the host counted nothing, and the command never ran. Held on its way back after the host wrote it, then cut: "may have been sent", the host counted it once, and the file holds one copy. Afterwards a new session, opened observing, submits nothing. | `over_ssh_a_cut_before_…`, `over_ssh_a_cut_after_…` | That an app never resends after reconnecting: the binding has no reconnect to resend from; the Mac app's own reconnect is part 4b. A cut noticed only by keepalives (here the proxy closes the connection); a phone switching networks. |
+| Measured: the design's two cuts. Held on its way to the host and then cut, a submission is "may have been sent", the host counted nothing, and the command never ran. Held on its way back after the host wrote it, then cut: "may have been sent", the host counted it once, and the file holds one copy. Afterwards a new session, opened observing, submits nothing. | `over_ssh_a_cut_before_…`, `over_ssh_a_cut_after_…` | That an app never resends after reconnecting: the binding has no reconnect to resend from, and neither does the Mac app yet (not built; see [Mac app over SSH](#mac-app-over-ssh)). A cut noticed only by keepalives (here the proxy closes the connection); a phone switching networks. |
 | Measured: once the app ends the input (a command that ignores the end of its input), or hangs up (a host that never reads input still waiting to be sent), the output ends after at least 1 s and within 6 s; the grace is 2 s, and the SSH disconnect follows. The binding hangs up whenever a session is closed; closing the input alone cannot start the grace while earlier input is stuck. | `closing_the_input_ends_the_connection_…`, `hanging_up_ends_the_connection_…` | |
 | By reading only: no forwarding is requested, and every channel the host opens is refused; certificates are never accepted. | | A host that opens a channel: OpenSSH opens none unless asked. |
 
@@ -168,7 +168,22 @@ Found by the read-only review, all fixed as above:
 
 `sykli review` then found that the grace began only once queued input was sent, so a host that stopped reading input kept the connection forever. Hanging up now starts the grace whatever is queued, and the test proxy stops accepting once cut.
 
-The tests need `/usr/sbin/sshd` and `ssh-keygen`, which both machines have. The Mac app does not use this route yet.
+The tests need `/usr/sbin/sshd` and `ssh-keygen`, which both machines have. The Mac app uses this route since part 4b ([Mac app over SSH](#mac-app-over-ssh)).
+
+## Mac app over SSH
+
+Step 3, part 4b: the small Mac app reaches a host itself, over SSH in its own process. `make client-app` now builds the binding with its `ssh` feature, and the app's self-test takes `--ssh ADDRESS USER KEY_FILE HOST_KEY_FILE COMMAND`.
+
+With the SSH client inside, the app is about 2.98 MB (the exact size varies with the build folder's path), against 735 KB without it. The SSH client's C and assembly are built for the app's macOS 14, so linking gives no warning. Its imports still include none of the refused process-starting or dynamic-lookup functions.
+
+| Case | Check | What it does not establish |
+|---|---|---|
+| Measured on macOS against the test `sshd` of the SSH route: the app, its standard input and output pointed at `/dev/null` and unused, observes, takes control, submits, gets a written receipt matching the host's count, draws the screen, and releases; what it drew is what `watch` sees at the same sequence. | `ssh_route::the_mac_app_over_ssh_…` (macOS only) | Another machine. |
+| Measured once, across the VM boundary ([log](results/mac-app-over-ssh-to-linux.log)): the app on this Mac, over SSH through Lima's port forward to the VM's OpenSSH 9.6 (run unprivileged with keys made for the run), to `kajo-host` built in the VM. The roles were observer, controller, observer; the receipt said written, 21 bytes; in the VM the file held `vm`, the host counted 21, and `watch` saw the same text at the same sequence (3) as the app drew. | the log | Two separate machines on a real network, a cut on that path, a phone. A run by hand, not a gated test. |
+
+The first attempt at the VM run lost the text's trailing newline in the shell that started it, so the command was typed but not entered (receipt written 20, host count 20, no file). The log records it, and the run was repeated on a fresh terminal. That attempt's self-test would itself have reported success: only the checks in the VM showed that nothing ran.
+
+Not built: the app reconnecting. After a cut that closes the connection it shows "may have been sent" (the binding's receipt) and ends; after a silent loss, its self-test's 10 s wait for a receipt ends first (SSH keepalives notice the loss in about 30 to 40 s), so it reports a timeout and no receipt. In neither case does it reconnect, observe again and show that it sent nothing more, which the design's promise 3 asks of an app. That the binding never resends is shown on the SSH route; an app's own reconnect is still to be built.
 
 ## Latency and resource measurements
 
