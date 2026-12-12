@@ -17,8 +17,8 @@
 // Observes, takes control, submits TEXT, waits for the receipt and for the screen to
 // settle, draws the screen in its native view off screen, releases, and prints one JSON
 // report: what it drew (rows, runs, cursor, host sequence, and how many pixels the drawing
-// changed, against a drawing of the empty view), how long the text took from submission
-// to the screen and how long painting took, the roles it saw and the receipt, with any
+// changed, against a drawing of the empty view), how long from submitting to the first
+// newer screen, painted, and how long painting took, the roles it saw and the receipt, with any
 // error beside them. If the connection is cut and the receipt says the submission may
 // have been sent, it never sends it again: over SSH it reconnects observing and reports
 // that session's role and screen (`reconnected`). Exits 0 only if it all ran and the
@@ -180,10 +180,8 @@ func selfTest(
         result["warm_ms"] = rounded(elapsed { view.painter.warm() })
         let session = try Session(handle: handle, route: route)
         let blank = view.render()
-        // Submission to screen: from the request to the first screen that shows the start
-        // of the text's first line, as the host's terminal echoed it.
-        let echo = String(text.prefix { $0 != "\n" }.prefix(20))
-        var submittedAt: UInt64?
+        // Submission to screen: from the request to the first newer screen, painted.
+        var submittedAt: (time: UInt64, sequence: Int)?
         /// Reads events, the view always taking the latest screen, until `done` or 10 s;
         /// each wait for an event lasts up to `wait` milliseconds.
         func until(_ what: String, wait: UInt32 = 500, _ done: ([String: Any]) -> Bool) throws {
@@ -193,8 +191,9 @@ func selfTest(
                 switch event["event"] as? String {
                 case "screen":
                     view.show(event)
-                    if let at = submittedAt, !echo.isEmpty, view.rows.joined().contains(echo) {
-                        result["echo_ms"] = rounded(Double(DispatchTime.now().uptimeNanoseconds - at) / 1e6)
+                    if let at = submittedAt, view.sequence > at.sequence {
+                        let ms = Double(DispatchTime.now().uptimeNanoseconds - at.time) / 1e6
+                        result["submit_to_screen_ms"] = rounded(ms)
                         submittedAt = nil
                     }
                 case "role":
@@ -221,7 +220,7 @@ func selfTest(
         report(["progress": "controller"])
         // A test's window to hold the connection between taking control and submitting.
         Thread.sleep(forTimeInterval: Double(waitBeforeSubmit) / 1000)
-        submittedAt = DispatchTime.now().uptimeNanoseconds
+        submittedAt = (DispatchTime.now().uptimeNanoseconds, view.sequence)
         try session.act(["act": "submit", "id": UInt64.random(in: 1...(1 << 53)), "text": text])
         try until("the receipt") { _ in receipt != nil }
         // Quiet for 1.5 s, as `kajo terminal watch --quiet 1500` waits.

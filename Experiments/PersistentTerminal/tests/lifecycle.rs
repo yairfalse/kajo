@@ -2951,7 +2951,10 @@ fn the_mac_app_paints_the_hosts_colours_joined_lines_and_its_cursor_in_kajo_ink(
         .unwrap_or(""));
     let mut ground = cell(4, y);
     ground.extend(cell(5, y));
-    assert!(ground.iter().all(|&p| p == blue), "the blue cells are not {blue:?}");
+    assert!(
+        ground.iter().all(|&p| p == blue),
+        "the blue cells are not {blue:?}"
+    );
     // A full block fills its cell, and the letter after a wide character has its own.
     assert!(cell(11, y).iter().all(|&p| p == PAPER));
     assert!(cell(15, y).iter().any(|&p| near(p, PAPER)), "x is missing");
@@ -2968,8 +2971,25 @@ fn the_mac_app_paints_the_hosts_colours_joined_lines_and_its_cursor_in_kajo_ink(
     // Snappy: a typed key repaints one row, and a whole screen paints within a frame.
     let paint = &report["paint"];
     assert_eq!(paint["one_row_painted"], serde_json::json!([1]), "{report}");
-    assert!(paint["full_ms"]["p50"].as_f64().unwrap_or(f64::MAX) < 16.7, "{report}");
-    assert!(report["echo_ms"].as_f64().is_some(), "{report}");
+    assert!(
+        paint["full_ms"]["p50"].as_f64().unwrap_or(f64::MAX) < 16.7,
+        "{report}"
+    );
+    assert!(report["submit_to_screen_ms"].as_f64().is_some(), "{report}");
+    println!(
+        "painted in Kajo Ink: whole screen p50 {} ms (p99 {}), one typed row p50 {} ms (p99 {}), \
+         screens as they came p50 {} ms (max {}, {} screens), warm-up {} ms, \
+         submission to screen {} ms",
+        paint["full_ms"]["p50"],
+        paint["full_ms"]["p99"],
+        paint["one_row_ms"]["p50"],
+        paint["one_row_ms"]["p99"],
+        paint["update_ms"]["p50"],
+        paint["update_ms"]["max"],
+        paint["updates"],
+        report["warm_ms"],
+        report["submit_to_screen_ms"]
+    );
     Ok(())
 }
 
