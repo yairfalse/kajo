@@ -1417,15 +1417,18 @@ fn the_attached_view_draws_the_cells_and_cursor_the_host_holds() -> R<()> {
     wait_for("the viewer's own screen", || {
         cells_of(&l, &viewer).is_ok_and(|s| s.meta[4] == 0 && s.meta[5] == 1)
     })?;
+    // Typed while the view may still be ending: the shell's prompt can share the row
+    // with its answer ("$ view-42-gone"), while the typed line reads "$((6*7))".
     hold(&mut v)?;
     v.send(5, b"echo view-$((6*7))-gone\n")?;
     wait_for("the shell's answer", || {
         cells_of(&l, &viewer).is_ok_and(|s| {
             kajo_client_core::view::text(&s)
                 .iter()
-                .any(|r| r == "view-42-gone")
+                .any(|r| r.ends_with("view-42-gone"))
         })
-    })?;
+    })
+    .map_err(|e| format!("{e}; the viewer shows {:#?}", host_text(&l, &viewer)))?;
     println!(
         "the view drew the host's cells and cursor at all five steps, and detaching handed the terminal back"
     );
