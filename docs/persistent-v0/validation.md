@@ -131,6 +131,42 @@ Limits and what was not run:
 - **Only local cuts were run.** The cuts were a local proxy and a killed process. No real network change (Wi-Fi to cellular), sleep or second machine.
 - **A reattachment while the history pages are open is not tested.**
 
+## Sending from the attached view
+
+Ctrl-] s opens a draft on the view's status line:
+- **Typing stays in the draft.** Keys edit it in the view and never reach the terminal as typed. A paste keeps its line breaks. Esc or Ctrl-C cancels; Ctrl-U clears.
+- **Enter submits it once** through the receipt-bearing `SUBMIT`, followed by a carriage return. It does so only while the view holds control. Without control, or offline, Enter says why and keeps the draft.
+- **The status line then says what the receipt says:** written with its byte count, partly written, refused, busy or duplicate.
+- **"May have been sent; not resent"** when the connection is lost, or the stream ends, before the receipt.
+- **Nothing is resent,** after a reconnect either.
+- **The view asks each new connection's host whether it confirms sends.** A host that does not leaves Enter saying so.
+
+Two live tests, the view running inside a second terminal as above:
+- **`in_the_view_a_line_is_sent_once_with_its_receipt_and_only_with_control`** (local).
+  - While the draft is open, nothing reaches the terminal.
+  - Enter writes the line once: the host counts its 19 bytes, the command appears once and its output once, and the status line reads "Sent: written, 19 bytes".
+  - After releasing control, Enter says "take control first" and keeps the draft. Esc cancels it, and the host's count does not move.
+- **`over_ssh_a_send_cut_before_its_receipt_may_have_been_sent_and_is_not_resent`.**
+  - The view holds control over SSH through the test proxy.
+  - The proxy holds the way back, so the line reaches the host and the host writes it, but the receipt never arrives; then the connection is cut.
+  - The view says the send may have been sent, and keeps saying so after it reattaches as an observer.
+  - The host's count stays at one line, and its output appears once.
+
+Unit tests cover editing the draft, the draft line (its end stays visible and it draws no control characters), and the wording of every outcome.
+
+These were broken on purpose, one at a time, on macOS, and each break failed a test:
+- **Draft keys going to the terminal.**
+- **Enter sending without control.** The host's own "read-only" refusal then showed, so the host refuses it too.
+- **Leaving out the carriage return.**
+- **Not marking an outstanding send as lost on a cut.** After reattaching, the view said "Sending" again.
+
+Not checked:
+- **A partly written, busy or duplicate receipt in the view.** Only their wording is unit-tested; the owner's receipts themselves are tested in [Input receipts](#input-receipts).
+- **A host without receipts.**
+- **A draft longer than the status line, and its editing beyond the cases above.**
+- **Wide or combining text in the draft.**
+- **Sending while the history pages are open.**
+
 ## Input receipts
 
 Step 2 of [Salomoniko](../salomoniko.md), as decided in [input receipts](../input-receipts.md): what happened to submitted text. Measured on macOS arm64 and on Linux aarch64 with the pinned engines: three consecutive runs each at cb6d658, all passing, the handoff tests included ([macOS log](results/mac-input-receipts.log), [Linux log](results/linux-input-receipts.log)); before that, three per system at bd4afcf and six at 69534a6, all passing.
