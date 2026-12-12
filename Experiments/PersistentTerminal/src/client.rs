@@ -433,7 +433,13 @@ pub(super) fn front(mut a: Vec<String>) -> Result<()> {
             Some("--observe") => "observe",
             _ => return Err(bad(HELP)),
         };
-        interactive(alias.as_deref(), &a[1], policy)?;
+        // The view has restored the terminal and dropped its frame reader by now, so
+        // the relay can finish writing, see its input close and end.
+        if let Some(l) = interactive(alias.as_deref(), &a[1], policy)?
+            && !l.finish()
+        {
+            return Err(bad("connection ended without confirmation"));
+        }
         if let Some(id) = created {
             println!("Detached. Reattach with this handle: {id}");
         }
@@ -1148,26 +1154,25 @@ const FIRST_RETRY: Duration = Duration::from_secs(1);
 const LAST_RETRY: Duration = Duration::from_secs(10);
 /// A reattachment that has not shown a screen by then counts as lost.
 const REATTACH_LIMIT: Duration = Duration::from_secs(15);
-/// Ends the attached view. A relay that is live is asked to end and must confirm;
-/// one still reattaching is stopped.
-fn done(link: Option<Link>, phase: Phase) -> Result<()> {
-    match (link, phase) {
-        (Some(l), Phase::Live) => {
-            if l.finish() {
-                Ok(())
-            } else {
-                Err(bad("connection ended without confirmation"))
-            }
-        }
-        _ => Ok(()),
+/// Ends the attached view. A live relay goes back to the caller, to be asked to end
+/// once the view has given the terminal back and stopped reading its frames: waiting
+/// for it here, with frames left unread, could block both. One still reattaching is
+/// stopped, and leaving while cut off says the outcome is unknown, as before.
+fn done(link: Option<Link>, phase: Phase) -> Result<Option<Link>> {
+    match phase {
+        Phase::Live => Ok(link),
+        _ => Err(bad(
+            "detached while disconnected; execution outcome unknown",
+        )),
     }
 }
 /// The attached view. After a lost connection it reattaches on its own, always as an
 /// observer, keeping the last screen until a whole new one arrives; what was typed
 /// meanwhile is dropped, never sent later. A refusal is shown and retried, since a
 /// busy owner refuses for a moment; the fenced handle never reaches another terminal.
-/// An end from the host or a detach stops it.
-fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<()> {
+/// An end from the host or a detach stops it. Returns the live relay, if any, for the
+/// caller to finish.
+fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option<Link>> {
     let again = if policy == "observe" {
         "observe"
     } else {
@@ -1210,6 +1215,8 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<()> {
     let mut number = 0u64;
     let mut phase = Phase::Live;
     let mut reconnected = false;
+    // Keys typed in control may not have arrived before a loss; said until control returns.
+    let mut keys_unconfirmed = false;
     let mut geo = geometry();
     let mut ctl = false;
     let mut notice = "Connecting".to_owned();
@@ -1286,16 +1293,19 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<()> {
                         .map_err(|e| refused(&e))?;
                     phase = Phase::Live;
                     reconnected = true;
+                    // Nothing typed while cut off carries over: not a half-typed escape
+                    // sequence, not a Ctrl-] waiting for its command key.
+                    keys = Keys::default();
                     notice = "Reattached; observing | Ctrl-] d detach".into();
                     old = Some(Default::default());
                     redraw = true;
                     continue;
                 }
                 Phase::Reattaching { .. } => {
-                    refusal = Some(if k == ERR {
-                        clean(&p)
-                    } else {
-                        "its answer was not a screen".into()
+                    refusal = Some(match k {
+                        ERR => clean(&p),
+                        CAPS => "incompatible attachment profile".into(),
+                        _ => "its answer was not a screen".into(),
                     });
                     lost = true;
                     break;
@@ -1313,13 +1323,18 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<()> {
                 }
                 ACK => {
                     ctl = p == b"controller";
+                    // The warning about keys stays until this view holds control again.
+                    if ctl {
+                        keys_unconfirmed = false;
+                    }
                     notice = format!(
                         "{}{}  |  Ctrl-] d detach, a control, r release, h history",
                         clean(&p),
-                        if std::mem::take(&mut reconnected) {
-                            " (reconnected)"
-                        } else {
-                            ""
+                        match (std::mem::take(&mut reconnected), keys_unconfirmed) {
+                            (true, true) => " (reconnected, last keys unconfirmed)",
+                            (true, false) => " (reconnected)",
+                            (false, true) => " (last keys unconfirmed)",
+                            (false, false) => "",
                         }
                     );
                     if ctl
@@ -1401,8 +1416,9 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<()> {
             }
         }
         if lost {
-            // Never resend: keys typed while in control may or may not have arrived.
-            let unconfirmed = ctl || write_failed;
+            // Never resend: keys typed while in control may or may not have arrived. The
+            // warning outlives failed attempts, until this view holds control again.
+            keys_unconfirmed |= ctl || write_failed;
             let delay = match phase {
                 Phase::Reattaching { delay, .. } => (delay * 2).min(LAST_RETRY),
                 _ => FIRST_RETRY,
@@ -1418,7 +1434,7 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<()> {
             };
             notice = if let Some(why) = refusal {
                 format!("Reattaching refused, retrying: {why} | Ctrl-] d detach")
-            } else if unconfirmed {
+            } else if keys_unconfirmed {
                 "Connection lost, reconnecting; last keys may not have arrived | Ctrl-] d detach"
                     .into()
             } else {
