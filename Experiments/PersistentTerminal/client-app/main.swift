@@ -75,6 +75,8 @@ final class Session {
 final class TerminalView: NSView {
     private(set) var rows: [String] = []
     private(set) var sequence: Int = -1
+    /// What the client may say about the rows: live, ended, last-seen, …
+    private(set) var status = ""
     private let font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
 
     override var isFlipped: Bool { true }
@@ -82,6 +84,7 @@ final class TerminalView: NSView {
     func show(_ screen: [String: Any]) {
         rows = screen["text"] as? [String] ?? []
         sequence = (screen["sequence"] as? NSNumber)?.intValue ?? -1
+        status = screen["status"] as? String ?? ""
         needsDisplay = true
     }
 
@@ -200,9 +203,12 @@ func reconnect(handle: String, route: [String: Any]) -> [String: Any] {
             case "refused", "disconnected": return ["error": json(event)]
             default: break
             }
+            if let why = event["error"] {
+                return ["error": "\(why)"]
+            }
         }
         guard let role, view.sequence >= 0 else { return ["error": "timed out reconnecting"] }
-        return ["role": role, "sequence": view.sequence, "rows": view.rows]
+        return ["role": role, "status": view.status, "sequence": view.sequence, "rows": view.rows]
     } catch let failure as Failure {
         return ["error": failure.why]
     } catch {
@@ -224,8 +230,21 @@ guard arguments.count >= 4, arguments[1] == "--self-test" else {
 var route: [String: Any] = ["read_fd": 0, "write_fd": 1]
 var waitBeforeSubmit: UInt32 = 0
 var rest = Array(arguments.dropFirst(4))
+var seen: Set<String> = []
+/// A test's window, at most a minute, in plain digits.
+func milliseconds(_ text: String) -> UInt32? {
+    guard !text.isEmpty, text.allSatisfy(\.isASCII), text.allSatisfy(\.isNumber),
+        let ms = UInt32(text), ms <= 60_000
+    else { return nil }
+    return ms
+}
 while let option = rest.first {
-    if option == "--ssh", rest.count >= 6 {
+    // Each option once.
+    guard seen.insert(option).inserted else {
+        report(["error": usage])
+        exit(2)
+    }
+    if option == "--ssh", rest.count >= 6, !rest[1...5].contains(where: { $0.hasPrefix("--") }) {
         guard let hostKey = try? String(contentsOfFile: rest[4], encoding: .utf8) else {
             report(["error": "could not read the host key file \(rest[4])"])
             exit(2)
@@ -237,7 +256,7 @@ while let option = rest.first {
             ]
         ]
         rest.removeFirst(6)
-    } else if option == "--wait-before-submit", rest.count >= 2, let ms = UInt32(rest[1]) {
+    } else if option == "--wait-before-submit", rest.count >= 2, let ms = milliseconds(rest[1]) {
         waitBeforeSubmit = ms
         rest.removeFirst(2)
     } else {

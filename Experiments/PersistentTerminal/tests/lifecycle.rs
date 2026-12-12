@@ -2498,6 +2498,13 @@ mod ssh_route {
             let _ = TcpStream::connect(("127.0.0.1", self.port));
         }
     }
+    impl Drop for Proxy {
+        fn drop(&mut self) {
+            if !self.closed.load(Ordering::SeqCst) {
+                self.cut();
+            }
+        }
+    }
     /// Copies one direction; while `held`, keeps what it read instead of passing it on.
     fn pump(mut from: TcpStream, mut to: TcpStream, held: Arc<AtomicBool>, cut: Arc<AtomicBool>) {
         thread::spawn(move || {
@@ -2804,29 +2811,43 @@ mod ssh_route {
         Ok(())
     }
 
+    /// A running app, stopped if a test ends before reading its report.
+    #[cfg(target_os = "macos")]
+    struct App(Option<Child>);
+    #[cfg(target_os = "macos")]
+    impl Drop for App {
+        fn drop(&mut self) {
+            if let Some(mut c) = self.0.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+    }
     /// The app over SSH through `port`, waiting 1.5 s between taking control and
     /// submitting `text`: the test's window to hold the connection.
     #[cfg(target_os = "macos")]
-    fn spawn_app(l: &Lab, id: &str, s: &Sshd, port: u16, text: &str) -> R<Child> {
+    fn spawn_app(l: &Lab, id: &str, s: &Sshd, port: u16, text: &str) -> R<App> {
         let app = repository_root()?.join(".build/kajo-client-app");
         if !app.is_file() {
             return Err(format!("{} is missing: run `make client-app`", app.display()).into());
         }
-        Ok(Command::new(&app)
-            .args(["--self-test", id, text, "--ssh"])
-            .arg(format!("127.0.0.1:{port}"))
-            .args([&s.user, &s.key_file])
-            .arg(l.d.join("ssh/host.pub"))
-            .arg(relay_command(l))
-            .args(["--wait-before-submit", "1500"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()?)
+        Ok(App(Some(
+            Command::new(&app)
+                .args(["--self-test", id, text, "--ssh"])
+                .arg(format!("127.0.0.1:{port}"))
+                .args([&s.user, &s.key_file])
+                .arg(l.d.join("ssh/host.pub"))
+                .arg(relay_command(l))
+                .args(["--wait-before-submit", "1500"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()?,
+        )))
     }
     #[cfg(target_os = "macos")]
-    fn app_report(app: Child) -> R<(serde_json::Value, bool)> {
-        let out = app.wait_with_output()?;
+    fn app_report(mut app: App) -> R<(serde_json::Value, bool)> {
+        let out = app.0.take().ok_or("no app")?.wait_with_output()?;
         let err = String::from_utf8(out.stderr)?;
         let report = serde_json::from_str(err.lines().last().unwrap_or(""))
             .map_err(|e| format!("the app printed {err:?}: {e}"))?;
@@ -2835,12 +2856,16 @@ mod ssh_route {
     /// After a cut: "may have been sent", then a new session observing, and the host
     /// still counting `count` a second later.
     #[cfg(target_os = "macos")]
-    fn reconnected_without_resending(l: &Lab, id: &str, app: Child, count: u64) -> R<()> {
+    fn reconnected_without_resending(l: &Lab, id: &str, app: App, count: u64) -> R<()> {
         let (report, ok) = app_report(app)?;
         assert!(!ok, "the self-test cannot finish after a cut: {report}");
         assert_eq!(report["receipt"]["state"], "may-have-been-sent", "{report}");
         let again = &report["reconnected"];
-        assert_eq!(again["role"], "observer", "{report}");
+        assert_eq!(
+            (&again["role"], &again["status"]),
+            (&serde_json::json!("observer"), &serde_json::json!("live")),
+            "{report}"
+        );
         assert!(again["sequence"].as_i64().unwrap_or(-1) >= 0, "{report}");
         thread::sleep(Duration::from_secs(1));
         assert_eq!(submitted(l, id)?, count);
