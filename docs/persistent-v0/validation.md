@@ -156,7 +156,7 @@ Each of these was broken once on macOS and a test failed:
 - descriptors and a route accepted together;
 - hanging up that starts no grace (both grace tests).
 
-`cargo audit` of the whole lock file, with the advisory database of 12 December 2026, flags 3 advisories against `serde_json` 1.0.154, fixed in 1.0.157, and marks `serde` 1.0.229 yanked. Both were pinned by `kajo-host` before this route existed. Moving those pins is a separate change.
+`cargo audit` of the whole lock file, with the advisory database of 12 December 2026, flags 3 advisories against `serde_json` 1.0.154, fixed in 1.0.157, and marks `serde` 1.0.229 yanked. Both were pinned by `kajo-host` before this route existed. Pull request 68 moved those pins to `serde_json` 1.0.157 and `serde` 1.0.230.
 
 Found by the read-only review, all fixed as above:
 - the audit claim covered only the SSH crates;

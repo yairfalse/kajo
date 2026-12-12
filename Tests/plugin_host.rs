@@ -1676,6 +1676,46 @@ fn review_findings_lists_the_kept_review_by_severity() {
     );
 }
 
+/// RUSTSEC-2026-0650: before 1.0.157, serde_json with `raw_value` parsed the
+/// string under its private RawValue key again with a fresh depth limit, so a
+/// note nesting that key ran the plugin out of stack. A review note is
+/// repository data anyone with push access can write. 300 layers overflow the
+/// release build too, whose frames are smaller than the debug build's.
+#[test]
+fn review_findings_reads_a_note_built_to_exhaust_the_stack_as_unknown() {
+    let workflow = Workflow::new();
+    workflow.commit();
+    let tree = workflow.tree();
+    let mut note = "1".to_string();
+    for _ in 0..300 {
+        let text = format!("{}{note}{}", "[".repeat(120), "]".repeat(120))
+            .replace('\\', "\\u005c")
+            .replace('"', "\\u0022");
+        note = format!(r#"{{"$serde_json::private::RawValue":"{text}"}}"#);
+    }
+    // Under the reply limit, so git's output reaches the parser whole.
+    assert!(note.len() < 1024 * 1024, "{}", note.len());
+    let file = workflow.scratch.0.join("deep-note");
+    fs::write(&file, &note).unwrap();
+    workflow.git(&[
+        "notes",
+        "--ref",
+        "refs/notes/sykli/review",
+        "add",
+        "-F",
+        file.to_str().unwrap(),
+        &tree,
+    ]);
+    let reply = workflow.act("review-findings", &json!({"tree": tree, "branch": "main"}));
+    assert_eq!(reply["view"]["rows"][0]["label"], "Unknown", "{reply}");
+    assert!(
+        reply["view"]["rows"][0]["detail"]
+            .as_str()
+            .is_some_and(|detail| detail.contains("not a review sykli wrote")),
+        "{reply}"
+    );
+}
+
 const OHJAA_LIST: &str = "repo     current    decision  build-small                      2026-12-01  Build the smallest thing that works.
 mine     current    taste     plain-words                      2026-11-20  Answer first, in plain English.
 mine     current    decision  prove-it                         2026-12-02  Verify locally first.
