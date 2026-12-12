@@ -1,8 +1,10 @@
 # The platform boundary: one client core, any screen
 
-**Kajo 0.3.0 / Salomoniko step 3 · decided 12 December 2026, not built yet.** Step 3 of [Salomoniko](salomoniko.md#implementation-order-and-proof) is "Prove the platform boundary before building a whole app": build the shared core without desktop or host dependencies, drive one native view through a narrow binding, and reach a provisioned host over authenticated SSH. This page proposes how; Yair decided the three questions at the end on 12 December 2026.
+**Kajo 0.3.0 / Salomoniko step 3 · decided 12 December 2026. Built so far: the client core is a crate of its own ([evidence](persistent-v0/validation.md#client-core)); the binding, the Mac app and the SSH connection are not built yet.** Step 3 of [Salomoniko](salomoniko.md#implementation-order-and-proof) is "Prove the platform boundary before building a whole app": build the shared core without desktop or host dependencies, drive one native view through a narrow binding, and reach a provisioned host over authenticated SSH. This page proposes how; Yair decided the three questions at the end on 12 December 2026.
 
-## Today
+## Before step 3
+
+As it stood when this was decided, on 12 December 2026:
 
 - **The client core exists, inside the host's crate.** `view.rs` (the replica: snapshot, ordered updates, loss), `submit.rs` (the composer and its receipts), `protocol.rs` and `wire.rs` come to about 1,100 lines in [`Experiments/PersistentTerminal`](../Experiments/PersistentTerminal/src). They do no input or output of their own: frames go in, typed state comes out, and the composer returns the bytes to send. Apart from one error helper they use only the standard library. They are compiled into `kajo-host`, together with the owner, the relay, the terminal presenter and the CLI.
 - **Remote access works through the system `ssh`.** `kajo terminal --ssh ALIAS` runs `/usr/bin/ssh`, which starts the host's relay (`kajo-host rpc`); the relay speaks the same frames over its standard input and output. Reconnecting to the same Linux shell over it was measured ([validation](persistent-v0/validation.md), [log](persistent-v0/results/ssh-final.log)). An iPhone app cannot start a program, so it cannot use this route.

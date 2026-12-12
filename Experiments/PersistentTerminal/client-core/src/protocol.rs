@@ -1,5 +1,4 @@
 // KPT1 is a local experimental wire version; integer fields are little endian.
-use crate::io::bad;
 use std::io::{self, Read, Write};
 pub const ID: u8 = 1;
 pub const INSPECT: u8 = 2;
@@ -65,6 +64,9 @@ pub fn frame(kind: u8, seq: u64, p: &[u8]) -> Vec<u8> {
     b.extend((p.len() as u32).to_le_bytes());
     b.extend(p);
     b
+}
+fn bad(s: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, s)
 }
 pub fn read(r: &mut impl Read) -> io::Result<(u8, u64, Vec<u8>)> {
     read_max(r, MAX)

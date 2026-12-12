@@ -17,7 +17,7 @@ research-test:
 	rustfmt --edition 2024 --config skip_children=true --emit stdout research/native-execution/lab/remote/drive.rs > /dev/null
 
 # Opt-in only: do not install, release, or resolve an engine for ordinary shells.
-.PHONY: persistent persistent-test
+.PHONY: persistent persistent-test client-core-check client-core-words client-core-deps client-core-symbols
 ifneq ($(wildcard $(CURDIR)/.build/persistent-vt/libghostty-vt.*),)
 KAJO_VT_LIB_DIR ?= $(CURDIR)/.build/persistent-vt
 export KAJO_VT_LIB_DIR
@@ -29,11 +29,52 @@ persistent: cli
 
 persistent-test:
 	@test -n "$(KAJO_VT_LIB_DIR)" || { echo 'Provision .build/persistent-vt with the verified engine before running the live gate.' >&2; exit 2; }
-	$(CARGO) fmt --check --manifest-path Experiments/PersistentTerminal/Cargo.toml
+	$(CARGO) fmt --check --all --manifest-path Experiments/PersistentTerminal/Cargo.toml
 	rustfmt --edition 2024 --check Experiments/PersistentTerminal/src/engine.rs Experiments/PersistentTerminal/validation/*.rs
-	$(CARGO) clippy --locked --all-targets --manifest-path Experiments/PersistentTerminal/Cargo.toml -- -D warnings
+	$(CARGO) clippy --locked --workspace --all-targets --manifest-path Experiments/PersistentTerminal/Cargo.toml -- -D warnings
 	$(CARGO) build --locked --bin kajo
-	KPT_PROVE_PROJECT=1 $(CARGO) test --locked --manifest-path Experiments/PersistentTerminal/Cargo.toml
+	KPT_PROVE_PROJECT=1 $(CARGO) test --locked --workspace --manifest-path Experiments/PersistentTerminal/Cargo.toml
+
+# The client core (docs/platform-boundary.md): its tests pass, it builds for iOS, and it
+# has no dependencies and nothing that starts processes or touches the network, files,
+# threads, the environment, standard input or output, or OS handles. Needs, once:
+# rustup target add aarch64-apple-ios.
+CORE = Experiments/PersistentTerminal/client-core
+CORE_WORDS = process|net|os|fs|thread|env|option_env|path|include|include_str|include_bytes|stdin|stdout|stderr|print|println|eprint|eprintln|dbg
+client-core-check: client-core-words client-core-deps client-core-symbols
+	$(CARGO) test --locked --manifest-path $(CORE)/Cargo.toml
+
+# Every Rust file in the crate, tests included; whole-line comments are skipped. A word in
+# a string or a trailing comment also fails: reword it.
+client-core-words:
+	@out=$$(grep -rn -E '\b($(CORE_WORDS))\b' --include='*.rs' $(CORE)); rc=$$?; \
+	  test $$rc -le 1 || { echo "client core: could not read its sources" >&2; exit 1; }; \
+	  hits=$$(printf '%s\n' "$$out" | grep -v -E '^[^:]*:[0-9]+:[[:space:]]*//' | grep -v '^$$'); \
+	  test -z "$$hits" || { printf '%s\n' "$$hits" >&2; \
+	  echo "client core: no processes, network, files, threads, environment, standard I/O, OS handles or included files; see docs/platform-boundary.md" >&2; exit 1; }
+
+# Any target, any feature, dev-dependencies included: the tree is the crate alone.
+client-core-deps:
+	@n=$$($(CARGO) tree --locked --manifest-path $(CORE)/Cargo.toml --target all --all-features -e normal,build,dev --prefix none | wc -l | tr -d ' '); \
+	  test "$$n" = 1 || { echo "client core: it has dependencies; see docs/platform-boundary.md" >&2; exit 1; }
+
+# Built for iOS, its compiled code calls nothing in std's process, network, file, thread,
+# environment, OS or standard I/O parts. Generic code is compiled where it is used, so
+# this complements the word check rather than replacing it.
+client-core-symbols:
+	$(CARGO) build --locked --manifest-path $(CORE)/Cargo.toml --target aarch64-apple-ios
+	@dir=$$($(CARGO) metadata --format-version 1 --no-deps --manifest-path $(CORE)/Cargo.toml | sed -E 's/.*"target_directory":"([^"]*)".*/\1/'); \
+	  lib="$$dir/aarch64-apple-ios/debug/libkajo_client_core.rlib"; \
+	  test -f "$$lib" || { echo "client core: no iOS library at $$lib" >&2; exit 1; }; \
+	  out=$$(nm -u -C "$$lib" 2>&1); rc=$$?; \
+	  test $$rc = 0 || { printf '%s\n' "$$out" >&2; echo "client core: nm failed on the iOS library" >&2; exit 1; }; \
+	  syms=$$(printf '%s\n' "$$out" | grep -v ': no symbols$$'); \
+	  ! printf '%s\n' "$$syms" | grep -q -E 'nm: (error|warning)' || { printf '%s\n' "$$syms" | grep -E 'nm: (error|warning)' >&2; echo "client core: nm reported a problem" >&2; exit 1; }; \
+	  printf '%s\n' "$$syms" | grep -q 'core::' || { echo "client core: no Rust symbols read from the iOS library" >&2; exit 1; }; \
+	  ! printf '%s\n' "$$syms" | grep -q -E '(^|[[:space:]])_+(ZN[0-9]|R[A-Z][A-Za-z0-9_]*)' || { echo "client core: nm left symbols undemangled" >&2; exit 1; }; \
+	  hits=$$(printf '%s\n' "$$syms" | grep -E 'std::(process|net|fs|thread|env|os|io::stdio)|std::sys::'); \
+	  test -z "$$hits" || { printf '%s\n' "$$hits" >&2; \
+	  echo "client core: its iOS build calls processes, network, files, threads, environment, standard I/O or OS code; see docs/platform-boundary.md" >&2; exit 1; }
 
 APP = .build/Kajo.app
 APP_EXECUTABLE = $(APP)/Contents/MacOS/kajo
