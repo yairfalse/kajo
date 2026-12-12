@@ -1,0 +1,19 @@
+# The phone app in the iOS simulator: `make phone-test`, three runs in a row (summary line
+# and result only). Tree: feat/ios-app at 7250109 (with the view fitting the screen). Xcode 27.2, iOS 27.2 simulator runtime
+# (24B8117), iPhone 18 Pro, on macOS 27.2.1 arm64, Apple M4 Pro, 2026-12-13. The app is the
+# simulator build: these are this Mac's processor through the simulator, not an iPhone's.
+# Times in milliseconds, p50 of 50 whole-screen and dense-screen paints and 200 one-row
+# repaints; the submission to the first newer screen, painted; the warm-up before connecting.
+
+the phone app in the simulator: whole screen p50 0.817 ms, dense p50 1.559 ms, one row p50 0.16 ms, submission to screen 5.291 ms, warm-up 94.614 ms
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 59 filtered out; finished in 13.98s
+the phone app in the simulator: whole screen p50 0.755 ms, dense p50 1.705 ms, one row p50 0.161 ms, submission to screen 4.795 ms, warm-up 83.889 ms
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 59 filtered out; finished in 13.87s
+the phone app in the simulator: whole screen p50 0.773 ms, dense p50 1.524 ms, one row p50 0.155 ms, submission to screen 4.165 ms, warm-up 7.454 ms
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 59 filtered out; finished in 10.40s
+
+# Before the view waited for the window (first screenshot run): the screen below the header
+# was Kajo Ink with no terminal on it; the check found 0 Signal pixels and failed.
+# With the view's frame left fixed (a break of the fitting): the view was 800 x 420 points
+# against the 652 x 384 the screen needs, and the size check failed.
+# The screenshot (phone-simulator.png) is from a fourth run at the same tree.

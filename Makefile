@@ -59,6 +59,7 @@ client-app:
 	xcrun swiftc -target $(TARGET) -swift-version 5 -warnings-as-errors -O \
 		-I Experiments/PersistentTerminal/client-binding/include \
 		Experiments/PersistentTerminal/client-app/main.swift \
+		Experiments/PersistentTerminal/client-app/SelfTest.swift \
 		Experiments/PersistentTerminal/client-app/Screen.swift "$(CLIENT_BINDING)" \
 		-framework AppKit -Xlinker -dead_strip -o $(CLIENT_APP).new
 	@out=$$(nm -u $(CLIENT_APP).new); rc=$$?; \
@@ -68,6 +69,42 @@ client-app:
 	  test -z "$$hits" || { printf '%s\n' "$$hits" >&2; \
 	  echo "client app: it imports a way to start a program; see docs/platform-boundary.md" >&2; exit 1; }
 	mv -f $(CLIENT_APP).new $(CLIENT_APP)
+
+# The phone app, first slice (docs/salomoniko.md, step 4): the same self-test and painter
+# in an iPhone app, for the iOS simulator. Needs Xcode with the iOS platform, and once:
+# rustup target add aarch64-apple-ios-sim. Ad hoc signed, which only the simulator takes;
+# the same import guard as the Mac app. Shipped nowhere.
+PHONE_APP = .build/KajoPhone.app
+PHONE_BINDING = $(CARGO_TARGET_DIR)/aarch64-apple-ios-sim/release/libkajo_client_binding.a
+.PHONY: phone-app
+phone-app:
+	@rm -rf $(PHONE_APP) $(PHONE_APP).new
+	IPHONEOS_DEPLOYMENT_TARGET=17.0 \
+	  $(CARGO) build --locked --release --manifest-path Experiments/PersistentTerminal/Cargo.toml -p kajo-client-binding --features ssh --target aarch64-apple-ios-sim
+	@mkdir -p $(PHONE_APP).new
+	xcrun --sdk iphonesimulator swiftc -target arm64-apple-ios17.0-simulator -swift-version 5 -warnings-as-errors -O \
+		-I Experiments/PersistentTerminal/client-binding/include \
+		Experiments/PersistentTerminal/phone-app/main.swift \
+		Experiments/PersistentTerminal/client-app/SelfTest.swift \
+		Experiments/PersistentTerminal/client-app/Screen.swift "$(PHONE_BINDING)" \
+		-framework UIKit -Xlinker -dead_strip -o $(PHONE_APP).new/KajoPhone
+	cp Experiments/PersistentTerminal/phone-app/Info.plist $(PHONE_APP).new/Info.plist
+	@out=$$(nm -u $(PHONE_APP).new/KajoPhone); rc=$$?; \
+	  test $$rc = 0 -a -n "$$out" || { echo "phone app: could not read its imports" >&2; exit 1; }; \
+	  hits=$$(printf '%s\n' "$$out" | grep -E '$(CLIENT_APP_REFUSED)'); grc=$$?; \
+	  test $$grc -le 1 || { echo "phone app: could not check its imports" >&2; exit 1; }; \
+	  test -z "$$hits" || { printf '%s\n' "$$hits" >&2; \
+	  echo "phone app: it imports a way to start a program; see docs/platform-boundary.md" >&2; exit 1; }
+	codesign --force --sign - $(PHONE_APP).new
+	mv $(PHONE_APP).new $(PHONE_APP)
+
+# Runs the phone app's self-test in an iPhone simulator, against a local sshd and host
+# (the ignored live test). Boots the first available iPhone unless KAJO_SIMULATOR names
+# one, and leaves it running.
+.PHONY: phone-test
+phone-test: phone-app
+	@test -n "$(KAJO_VT_LIB_DIR)" || { echo 'Provision .build/persistent-vt with the verified engine first.' >&2; exit 2; }
+	$(CARGO) test --locked --manifest-path Experiments/PersistentTerminal/Cargo.toml --test lifecycle -- --ignored --nocapture the_phone_app
 
 # The client core (docs/platform-boundary.md): its tests pass, it builds for iOS, and it
 # has no dependencies and nothing that starts processes or touches the network, files,

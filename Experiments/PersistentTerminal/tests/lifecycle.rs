@@ -3708,6 +3708,296 @@ mod ssh_route {
         Ok(())
     }
 
+    /// Runs `command` (output discarded) and stops it after 10 s, so a stuck simctl cannot
+    /// hold a test past its own deadline; true if it finished and succeeded.
+    #[cfg(target_os = "macos")]
+    fn within(command: &mut Command) -> bool {
+        let Ok(mut child) = command.stdout(Stdio::null()).stderr(Stdio::null()).spawn() else {
+            return false;
+        };
+        let mut ok = false;
+        let _ = wait_up_to("simctl", Duration::from_secs(10), || {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    ok = status.success();
+                    true
+                }
+                Ok(None) => false,
+                Err(_) => true,
+            }
+        });
+        let _ = child.kill();
+        let _ = child.wait();
+        ok
+    }
+
+    /// Width, height and RGB pixels (top row first) of an uncompressed 24- or 32-bit BMP,
+    /// as `simctl io screenshot --type=bmp` writes.
+    #[cfg(target_os = "macos")]
+    fn bmp(b: &[u8]) -> R<(usize, usize, Vec<[u8; 3]>)> {
+        let u32_at = |i: usize| -> R<u32> {
+            Ok(u32::from_le_bytes(
+                b.get(i..i + 4).ok_or("short BMP")?.try_into()?,
+            ))
+        };
+        if b.get(..2) != Some(b"BM".as_slice()) {
+            return Err("not a BMP".into());
+        }
+        let offset = u32_at(10)? as usize;
+        let w = u32_at(18)? as i32;
+        let h = u32_at(22)? as i32;
+        let bpp = u16::from_le_bytes(b.get(28..30).ok_or("short BMP")?.try_into()?) as usize;
+        let compression = u32_at(30)?;
+        if !(bpp == 24 || bpp == 32) || !(compression == 0 || compression == 3) || w <= 0 {
+            return Err(format!("unexpected BMP: {bpp} bits, compression {compression}").into());
+        }
+        let (w, rows) = (w as usize, h.unsigned_abs() as usize);
+        let stride = (w * bpp / 8).div_ceil(4) * 4;
+        let mut pixels = Vec::with_capacity(w * rows);
+        for r in 0..rows {
+            // Positive height: bottom row first.
+            let row = if h > 0 { rows - 1 - r } else { r };
+            for x in 0..w {
+                let i = offset + row * stride + x * bpp / 8;
+                let p = b.get(i..i + 3).ok_or("short BMP")?;
+                pixels.push([p[2], p[1], p[0]]);
+            }
+        }
+        Ok((w, rows, pixels))
+    }
+
+    /// A booted iPhone simulator's id: `KAJO_SIMULATOR` if set, else a booted iPhone on the
+    /// newest iOS runtime, else the newest runtime's first iPhone; booted here if need be
+    /// (and left running). Runtimes before iOS 17, the app's minimum, are not used.
+    #[cfg(target_os = "macos")]
+    fn simulator() -> R<String> {
+        let boot = |id: &str| -> R<String> {
+            // Booting a booted device fails harmlessly; bootstatus waits until it is up.
+            let _ = Command::new("xcrun")
+                .args(["simctl", "boot", id])
+                .stderr(Stdio::null())
+                .status()?;
+            let booted = Command::new("xcrun")
+                .args(["simctl", "bootstatus", id, "-b"])
+                .stdout(Stdio::null())
+                .status()?;
+            if !booted.success() {
+                return Err(format!("simulator {id} did not boot").into());
+            }
+            Ok(id.to_owned())
+        };
+        if let Ok(id) = std::env::var("KAJO_SIMULATOR") {
+            return boot(&id);
+        }
+        let out = Command::new("xcrun")
+            .args(["simctl", "list", "devices", "available", "-j"])
+            .output()?;
+        if !out.status.success() {
+            return Err(format!("simctl: {}", String::from_utf8_lossy(&out.stderr)).into());
+        }
+        let list: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+        // Runtime keys end in the version: com.apple.CoreSimulator.SimRuntime.iOS-27-2.
+        let version = |runtime: &str| -> Option<Vec<u32>> {
+            let v = runtime.rsplit_once(".iOS-")?.1;
+            v.split('-').map(|n| n.parse().ok()).collect()
+        };
+        let mut runtimes: Vec<(Vec<u32>, &serde_json::Value)> = list["devices"]
+            .as_object()
+            .ok_or("simctl listed no devices")?
+            .iter()
+            .filter_map(|(runtime, devices)| Some((version(runtime)?, devices)))
+            .filter(|(v, _)| v.first().is_some_and(|&major| major >= 17))
+            .collect();
+        runtimes.sort_by(|a, b| b.0.cmp(&a.0));
+        let phones: Vec<&serde_json::Value> = runtimes
+            .iter()
+            .flat_map(|(_, devices)| devices.as_array().into_iter().flatten())
+            .filter(|d| d["name"].as_str().unwrap_or("").starts_with("iPhone"))
+            .collect();
+        let phone = phones
+            .iter()
+            .find(|d| d["state"] == "Booted")
+            .or(phones.first())
+            .and_then(|d| d["udid"].as_str())
+            .ok_or("no iPhone simulator on iOS 17 or later: install the iOS platform in Xcode")?;
+        boot(phone)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "needs an iPhone simulator; run with `make phone-test`"]
+    fn the_phone_app_in_the_simulator_over_ssh_takes_control_submits_and_paints() -> R<()> {
+        let app = repository_root()?.join(".build/KajoPhone.app");
+        if !app.is_dir() {
+            return Err(format!("{} is missing: run `make phone-app`", app.display()).into());
+        }
+        let phone = simulator()?;
+        let installed = Command::new("xcrun")
+            .args(["simctl", "install", &phone])
+            .arg(&app)
+            .status()?;
+        assert!(installed.success(), "simctl could not install the app");
+        let l = lab("xp")?;
+        let id = l.cli(&["create", "phone-ssh", l.d.to_str().unwrap()])?;
+        let _cleanup = Cleanup(&l, &id);
+        let s = sshd(&l)?;
+        let host_key_file = l.d.join("ssh/host.pub");
+        let text = "printf phone > over-phone\n";
+        // The simulator shares this Mac's network: the app reaches the test's sshd itself.
+        // simctl waits for the app to exit; if it has not within a minute, it is stopped.
+        let (said_out, said_err) = (l.d.join("phone.out"), l.d.join("phone.err"));
+        let mut launch = Command::new("xcrun")
+            .args([
+                "simctl",
+                "launch",
+                "--console",
+                "--terminate-running-process",
+                &phone,
+            ])
+            .args([
+                "app.kajo.phone",
+                "--self-test",
+                &id,
+                text,
+                "--hold",
+                "4000",
+                "--ssh",
+            ])
+            .arg(format!("127.0.0.1:{}", s.port))
+            .args([&s.user, &s.key_file])
+            .arg(&host_key_file)
+            .arg(relay_command(&l))
+            .stdin(Stdio::null())
+            .stdout(fs::File::create(&said_out)?)
+            .stderr(fs::File::create(&said_err)?)
+            .spawn()?;
+        // Once the report is out the app holds its window for 4 s: a screenshot of the
+        // simulator's screen then shows what the app put there.
+        let shot = l.d.join("phone.bmp");
+        let reported = || {
+            fs::read_to_string(&said_err)
+                .unwrap_or_default()
+                .lines()
+                .chain(fs::read_to_string(&said_out).unwrap_or_default().lines())
+                .any(|line| line.contains("\"receipt\""))
+        };
+        let mut took = false;
+        let finished = wait_up_to("the phone app", Duration::from_secs(60), || {
+            if !took && reported() {
+                took = true;
+                within(
+                    Command::new("xcrun")
+                        .args(["simctl", "io", &phone, "screenshot", "--type=bmp"])
+                        .arg(&shot),
+                );
+                if let Ok(path) = std::env::var("KAJO_PHONE_SCREENSHOT") {
+                    within(Command::new("xcrun").args([
+                        "simctl",
+                        "io",
+                        &phone,
+                        "screenshot",
+                        &path,
+                    ]));
+                }
+            }
+            matches!(launch.try_wait(), Ok(Some(_)))
+        });
+        if finished.is_err() {
+            within(Command::new("xcrun").args(["simctl", "terminate", &phone, "app.kajo.phone"]));
+            let _ = launch.kill();
+            let _ = launch.wait();
+        }
+        let said = format!(
+            "{}{}",
+            fs::read_to_string(&said_out).unwrap_or_default(),
+            fs::read_to_string(&said_err).unwrap_or_default()
+        );
+        finished.map_err(|e| format!("{e}: {said:?}"))?;
+        let report: serde_json::Value = said
+            .lines()
+            .rev()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line.trim()).ok())
+            .find(|r| r.get("receipt").is_some())
+            .ok_or(format!("no report from the phone app: {said:?}"))?;
+        assert!(report["error"].is_null(), "{report}");
+        assert_eq!(
+            report["roles"],
+            serde_json::json!(["observer", "controller", "observer"]),
+            "{report}"
+        );
+        assert_eq!(
+            (&report["receipt"]["state"], &report["receipt"]["written"]),
+            (
+                &serde_json::json!("written"),
+                &serde_json::json!(text.len())
+            ),
+            "{report}"
+        );
+        assert_eq!(l.file("over-phone")?, "phone");
+        assert_eq!(submitted(&l, &id)?, text.len() as u64);
+        assert!(
+            l.d.join("ssh-ran").exists(),
+            "the relay did not come through sshd"
+        );
+        // It painted in its UIView: nothing on the empty view, the host's screen after.
+        let drawn = &report["drawn"];
+        // The view takes the painted screen's size plus its 6 pt margin on each side, so
+        // the scroll view reaches every column and row the host has.
+        let points = |v: &serde_json::Value| (v[0].as_f64(), v[1].as_f64());
+        let (view, screen) = (points(&drawn["view"]), points(&drawn["screen_points"]));
+        assert_eq!(
+            view,
+            (screen.0.map(|w| w + 12.0), screen.1.map(|h| h + 12.0)),
+            "{report}"
+        );
+        assert_eq!(drawn["blank_ink"], 0, "{report}");
+        assert!(drawn["ink"].as_i64().unwrap_or(0) > 0, "{report}");
+        let (watched, ok) = watch(&l, &id, &["--quiet", "1500"])?;
+        assert!(ok, "{watched}");
+        assert_eq!(drawn["sequence"], watched["sequence"], "{report} {watched}");
+        assert_eq!(drawn["rows"], watched["text"], "{report} {watched}");
+        assert!(
+            watched["text"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r.as_str().unwrap().contains("printf phone > over-phone")),
+            "{watched}"
+        );
+        // The iPhone's screen showed the app's view: mostly Kajo Ink, and below the header
+        // line Paper text and Signal (the observer's cursor outline). Screenshots may be
+        // colour-managed, so colours are matched within a margin.
+        let (sw, sh, pixels) = bmp(&fs::read(&shot)?)?;
+        let near = |p: [u8; 3], q: [u8; 3]| p.iter().zip(q).all(|(&a, b)| a.abs_diff(b) <= 12);
+        // The header line ends about a tenth of the way down; the terminal starts below.
+        let below = &pixels[sw * (sh * 12 / 100)..];
+        let count = |c: [u8; 3]| below.iter().filter(|&&p| near(p, c)).count();
+        let (ink, paper, signal) = (
+            count([0x19, 0x18, 0x16]),
+            count([0xF2, 0xE8, 0xD5]),
+            count([0xE8, 0x3B, 0x18]),
+        );
+        assert!(
+            ink * 2 > below.len(),
+            "the screen is not mostly Kajo Ink: {ink} of {}",
+            below.len()
+        );
+        assert!(
+            paper > 100 && signal > 10,
+            "no text or cursor on screen: {paper} Paper, {signal} Signal"
+        );
+        println!(
+            "the phone app in the simulator: whole screen p50 {} ms, dense p50 {} ms, one row p50 {} ms, \
+             submission to screen {} ms, warm-up {} ms",
+            report["paint"]["full_ms"]["p50"],
+            report["paint"]["dense_ms"]["p50"],
+            report["paint"]["one_row_ms"]["p50"],
+            report["submit_to_screen_ms"],
+            report["warm_ms"]
+        );
+        Ok(())
+    }
+
     /// A running app, its standard error read line by line as it comes; stopped if a
     /// test ends before reading its report.
     #[cfg(target_os = "macos")]

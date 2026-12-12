@@ -483,6 +483,7 @@
         "Experiments/PersistentTerminal/Cargo.toml",
         "Experiments/PersistentTerminal/build.rs",
         "Experiments/PersistentTerminal/client-app/Screen.swift",
+        "Experiments/PersistentTerminal/client-app/SelfTest.swift",
         "Experiments/PersistentTerminal/client-app/main.swift",
         "Experiments/PersistentTerminal/client-binding/Cargo.toml",
         "Experiments/PersistentTerminal/client-binding/include/kajo_client.h",
@@ -498,6 +499,40 @@
         "Experiments/PersistentTerminal/client-core/src/wire.rs",
         "Experiments/PersistentTerminal/client-ssh/Cargo.toml",
         "Experiments/PersistentTerminal/client-ssh/src/lib.rs",
+        "Makefile",
+        "rust-toolchain.toml"
+      ],
+      "env": {
+        "CARGO_BUILD_BUILD_DIR": "${worktree_cache}/cargo-build",
+        "CARGO_TARGET_DIR": "${worktree_cache}/cargo-target"
+      }
+    },
+    {
+      "name": "phone-app",
+      "run": "make phone-app",
+      "inputs": [
+        "Experiments/PersistentTerminal/Cargo.lock",
+        "Experiments/PersistentTerminal/Cargo.toml",
+        "Experiments/PersistentTerminal/build.rs",
+        "Experiments/PersistentTerminal/client-app/Screen.swift",
+        "Experiments/PersistentTerminal/client-app/SelfTest.swift",
+        "Experiments/PersistentTerminal/client-app/main.swift",
+        "Experiments/PersistentTerminal/client-binding/Cargo.toml",
+        "Experiments/PersistentTerminal/client-binding/include/kajo_client.h",
+        "Experiments/PersistentTerminal/client-binding/include/module.modulemap",
+        "Experiments/PersistentTerminal/client-binding/src/lib.rs",
+        "Experiments/PersistentTerminal/client-binding/src/session.rs",
+        "Experiments/PersistentTerminal/client-binding/src/tests.rs",
+        "Experiments/PersistentTerminal/client-core/Cargo.toml",
+        "Experiments/PersistentTerminal/client-core/src/lib.rs",
+        "Experiments/PersistentTerminal/client-core/src/protocol.rs",
+        "Experiments/PersistentTerminal/client-core/src/submit.rs",
+        "Experiments/PersistentTerminal/client-core/src/view.rs",
+        "Experiments/PersistentTerminal/client-core/src/wire.rs",
+        "Experiments/PersistentTerminal/client-ssh/Cargo.toml",
+        "Experiments/PersistentTerminal/client-ssh/src/lib.rs",
+        "Experiments/PersistentTerminal/phone-app/Info.plist",
+        "Experiments/PersistentTerminal/phone-app/main.swift",
         "Makefile",
         "rust-toolchain.toml"
       ],
