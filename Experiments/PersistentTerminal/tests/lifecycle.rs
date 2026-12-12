@@ -2811,13 +2811,17 @@ mod ssh_route {
         Ok(())
     }
 
-    /// A running app, stopped if a test ends before reading its report.
+    /// A running app, its standard error read line by line as it comes; stopped if a
+    /// test ends before reading its report.
     #[cfg(target_os = "macos")]
-    struct App(Option<Child>);
+    struct App {
+        child: Option<Child>,
+        lines: std::sync::mpsc::Receiver<String>,
+    }
     #[cfg(target_os = "macos")]
     impl Drop for App {
         fn drop(&mut self) {
-            if let Some(mut c) = self.0.take() {
+            if let Some(mut c) = self.child.take() {
                 let _ = c.kill();
                 let _ = c.wait();
             }
@@ -2831,27 +2835,55 @@ mod ssh_route {
         if !app.is_file() {
             return Err(format!("{} is missing: run `make client-app`", app.display()).into());
         }
-        Ok(App(Some(
-            Command::new(&app)
-                .args(["--self-test", id, text, "--ssh"])
-                .arg(format!("127.0.0.1:{port}"))
-                .args([&s.user, &s.key_file])
-                .arg(l.d.join("ssh/host.pub"))
-                .arg(relay_command(l))
-                .args(["--wait-before-submit", "1500"])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::piped())
-                .spawn()?,
-        )))
+        let mut child = Command::new(&app)
+            .args(["--self-test", id, text, "--ssh"])
+            .arg(format!("127.0.0.1:{port}"))
+            .args([&s.user, &s.key_file])
+            .arg(l.d.join("ssh/host.pub"))
+            .arg(relay_command(l))
+            .args(["--wait-before-submit", "1500"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let err = child.stderr.take().ok_or("no standard error")?;
+        let (tx, lines) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            use std::io::BufRead;
+            for line in std::io::BufReader::new(err).lines().map_while(Result::ok) {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        Ok(App {
+            child: Some(child),
+            lines,
+        })
+    }
+    /// Until the app says it has heard it has control: only then is the window open.
+    #[cfg(target_os = "macos")]
+    fn heard_control(app: &App) -> R<()> {
+        let end = Instant::now() + Duration::from_secs(10);
+        loop {
+            let left = end.saturating_duration_since(Instant::now());
+            let line = app
+                .lines
+                .recv_timeout(left)
+                .map_err(|_| "the app never said it has control")?;
+            if line.contains(r#""progress":"controller""#) {
+                return Ok(());
+            }
+        }
     }
     #[cfg(target_os = "macos")]
     fn app_report(mut app: App) -> R<(serde_json::Value, bool)> {
-        let out = app.0.take().ok_or("no app")?.wait_with_output()?;
-        let err = String::from_utf8(out.stderr)?;
-        let report = serde_json::from_str(err.lines().last().unwrap_or(""))
-            .map_err(|e| format!("the app printed {err:?}: {e}"))?;
-        Ok((report, out.status.success()))
+        let status = app.child.take().ok_or("no app")?.wait()?;
+        // The reader ends with the app's standard error; its last line is the report.
+        let last = app.lines.iter().last().unwrap_or_default();
+        let report = serde_json::from_str(&last)
+            .map_err(|e| format!("the app's last line was {last:?}: {e}"))?;
+        Ok((report, status.success()))
     }
     /// After a cut: "may have been sent", then a new session observing, and the host
     /// still counting `count` a second later.
@@ -2881,11 +2913,9 @@ mod ssh_route {
         let s = sshd(&l)?;
         let proxy = Proxy::to(s.port)?;
         let app = spawn_app(&l, &id, &s, proxy.port, "printf a >> app-cut-a\n")?;
-        // Once the app has control, hold its way to the host: its submission, 1.5 s
-        // later, is held there; then cut.
-        wait_for("the app to take control", || {
-            observed(&l, &id, "controller_active").is_ok_and(|c| c == "true")
-        })?;
+        // Once the app has heard it has control, hold its way to the host: its
+        // submission, 1.5 s later, is held there; then cut.
+        heard_control(&app)?;
         proxy.up.store(true, Ordering::SeqCst);
         thread::sleep(Duration::from_millis(2500));
         proxy.cut_connections();
@@ -2905,12 +2935,9 @@ mod ssh_route {
         let proxy = Proxy::to(s.port)?;
         let text = "printf b >> app-cut-b\n";
         let app = spawn_app(&l, &id, &s, proxy.port, text)?;
-        // Once the app has control (and has heard so), hold the way back: the host
-        // writes the submission, the receipt is held; then cut.
-        wait_for("the app to take control", || {
-            observed(&l, &id, "controller_active").is_ok_and(|c| c == "true")
-        })?;
-        thread::sleep(Duration::from_millis(300));
+        // Once the app has heard it has control, hold the way back: the host writes
+        // the submission 1.5 s later, and its receipt is held; then cut.
+        heard_control(&app)?;
         proxy.down.store(true, Ordering::SeqCst);
         wait_for("the host to write the submission", || {
             submitted(&l, &id).is_ok_and(|n| n == text.len() as u64)

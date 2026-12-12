@@ -158,6 +158,9 @@ func selfTest(
         try until("the first screen") { _ in !roles.isEmpty && view.sequence >= 0 }
         try session.act(["act": "control"])
         try until("control") { _ in roles.last == "controller" }
+        // A progress line before the report: a test can hold the connection only once
+        // the app has heard it has control.
+        report(["progress": "controller"])
         // A test's window to hold the connection between taking control and submitting.
         Thread.sleep(forTimeInterval: Double(waitBeforeSubmit) / 1000)
         try session.act(["act": "submit", "id": UInt64.random(in: 1...(1 << 53)), "text": text])
