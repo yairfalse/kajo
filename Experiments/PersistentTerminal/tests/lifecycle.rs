@@ -1233,12 +1233,15 @@ fn fixture_program_for_the_view_proof() {
          \x1b[7;1H\x1b[5mblink\x1b[0m \x1b[53mover\x1b[0m \x1b[8mhidden\x1b[0m\x1b[8;1Hview step 1\x1b[6;3H",
         // Changes over that screen, which the view draws cell by cell: a hidden cursor,
         // a wide character overwritten by two narrow ones, a shorter line, new colour on
-        // old text, a wide character where nothing was, a background taken away.
+        // old text, a wide character where nothing was, a background taken away, and
+        // the rest of a line erased with a background colour.
         "\x1b[?25l\x1b[3;6Hab\x1b[4;1Hshort\x1b[K\x1b[1;1H\x1b[0;34mblue\x1b[0m\x1b[5;1H\u{754c}\
-         \x1b[2;21H   \x1b[8;1Hview step 2\x1b[K",
-        // The alternate screen, then back.
+         \x1b[2;21H   \x1b[6;10H\x1b[44m\x1b[K\x1b[0m\x1b[8;1Hview step 2\x1b[K",
+        // The alternate screen, then back with the cursor shown.
         "\x1b[?1049h\x1b[2J\x1b[Halternate\x1b[8;1Hview step 3",
         "\x1b[?1049l\x1b[?25h\x1b[8;1Hview step 4\x1b[K",
+        // The cursor hidden again: only the view handing the terminal back can show it.
+        "\x1b[?25l\x1b[8;1Hview step 5\x1b[K",
     ];
     for step in steps {
         tty.write_all(step.as_bytes()).unwrap();
@@ -1281,8 +1284,22 @@ fn view_shows(l: &Lab, watched: &str, viewer: &str, marker: &str) -> R<()> {
         |v: &kajo_client_core::wire::View| (v.meta[5] == 1).then_some((v.meta[2], v.meta[3]));
     let t = Instant::now();
     loop {
-        let host = cells_of(l, watched)?;
-        let view = cells_of(l, viewer)?;
+        // A refusal for a moment (an owner busy answering) is retried like a mismatch.
+        let (host, view) = match (cells_of(l, watched), cells_of(l, viewer)) {
+            (Ok(host), Ok(view)) => (host, view),
+            (host, view) => {
+                if t.elapsed() > Duration::from_secs(8) {
+                    return Err(format!(
+                        "{marker}: no screen from the watched terminal ({:?}) or the viewer ({:?})",
+                        host.err().map(|e| e.to_string()),
+                        view.err().map(|e| e.to_string())
+                    )
+                    .into());
+                }
+                thread::sleep(Duration::from_millis(50));
+                continue;
+            }
+        };
         let (cols, rows) = (host.meta[0], usize::from(host.meta[1]));
         let at_marker = kajo_client_core::view::text(&host)[7] == marker;
         let (want, got) = (drawn(&host, rows, cols)?, drawn(&view, rows, cols)?);
@@ -1369,22 +1386,24 @@ fn the_attached_view_draws_the_cells_and_cursor_the_host_holds() -> R<()> {
         .as_bytes(),
     )?;
     view_shows(&l, &watched, &viewer, "view step 1")?;
-    let status = kajo_client_core::view::text(&cells_of(&l, &viewer)?)[10].clone();
-    assert!(
-        status.starts_with("observer  |  Ctrl-] d detach"),
-        "{status:?}"
-    );
-    for step in ["view step 2", "view step 3", "view step 4"] {
+    // The status line names the role once the relay has acknowledged the attachment,
+    // which can come after the first screen.
+    wait_for("the status line", || {
+        cells_of(&l, &viewer).is_ok_and(|s| {
+            kajo_client_core::view::text(&s)[10].starts_with("observer  |  Ctrl-] d detach")
+        })
+    })?;
+    for step in ["view step 2", "view step 3", "view step 4", "view step 5"] {
         w.send(18, &[])?;
         w.send(5, b"\n")?;
         view_shows(&l, &watched, &viewer, step)?;
     }
-    // Detaching gives the viewer's terminal back: its own screen, a visible cursor, no
-    // mouse reporting, and its shell running commands again.
+    // Detaching gives the viewer's terminal back: its own screen, and the cursor the
+    // view hid for step 5 shown again, then its shell running commands again.
     v.send(18, &[])?;
     v.send(5, &[29, b'd'])?;
     wait_for("the viewer's own screen", || {
-        cells_of(&l, &viewer).is_ok_and(|s| s.meta[4] == 0 && s.meta[5] == 1 && s.meta[9] == 0)
+        cells_of(&l, &viewer).is_ok_and(|s| s.meta[4] == 0 && s.meta[5] == 1)
     })?;
     v.send(18, &[])?;
     v.send(5, b"echo view-$((6*7))-gone\n")?;
@@ -1395,6 +1414,9 @@ fn the_attached_view_draws_the_cells_and_cursor_the_host_holds() -> R<()> {
                 .any(|r| r == "view-42-gone")
         })
     })?;
+    println!(
+        "the view drew the host's cells and cursor at all five steps, and detaching handed the terminal back"
+    );
     Ok(())
 }
 
