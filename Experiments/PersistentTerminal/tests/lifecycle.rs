@@ -1958,15 +1958,18 @@ use std::ffi::{CStr, CString, c_char};
 /// the relay's pipes, so the app side starts nothing.
 struct Bound {
     s: u64,
-    relay: Child,
+    /// The relay this test started, if any (none over SSH: the host starts it).
+    relay: Option<Child>,
     /// The latest screen event, whichever helper read it: as an app keeps it.
     screen: std::cell::RefCell<Option<serde_json::Value>>,
 }
 impl Drop for Bound {
     fn drop(&mut self) {
         kajo_client_binding::kajo_client_close(self.s);
-        let _ = self.relay.kill();
-        let _ = self.relay.wait();
+        if let Some(relay) = self.relay.as_mut() {
+            let _ = relay.kill();
+            let _ = relay.wait();
+        }
     }
 }
 fn answer(p: *mut c_char) -> R<serde_json::Value> {
@@ -2003,7 +2006,7 @@ fn bind(l: &Lab, id: &str) -> R<Bound> {
     };
     Ok(Bound {
         s,
-        relay,
+        relay: Some(relay),
         screen: Default::default(),
     })
 }
@@ -2164,7 +2167,7 @@ fn through_the_binding_a_submission_cut_before_its_receipt_may_have_been_sent() 
     let before = submitted(&l, &id)?;
     // The owner waits 250 ms on a full queue before answering; the relay dies first.
     b.act(serde_json::json!({"act": "submit", "id": 50, "text": lines}))?;
-    b.relay.kill()?;
+    b.relay.as_mut().unwrap().kill()?;
     let r = b.until("receipt")?;
     assert_eq!(r["state"], "may-have-been-sent", "{r}");
     let e = loop {
@@ -2298,4 +2301,425 @@ fn the_mac_app_reports_its_receipt_when_the_terminal_ends_after_it() -> R<()> {
     assert_eq!(report["receipt"]["state"], "written", "{report}");
     assert_eq!(submitted(&l, &id)?, 5);
     Ok(())
+}
+
+// ---- The SSH route (docs/platform-boundary.md, step 3 part 4): a real, unprivileged
+// sshd on a local port, the binding's own SSH client, and a proxy between them that
+// the test can hold in either direction or cut. ----
+mod ssh_route {
+    use super::*;
+    use std::{
+        net::{Shutdown, TcpListener, TcpStream},
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, Ordering},
+        },
+    };
+
+    /// sshd as this user, with its own host key and one authorized client key, all in
+    /// the lab. Stopped when dropped.
+    struct Sshd {
+        port: u16,
+        child: Child,
+        host_key: String,
+        key_file: String,
+        user: String,
+    }
+    impl Drop for Sshd {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+    fn keygen(path: &std::path::Path) -> R<()> {
+        let o = Command::new("ssh-keygen")
+            .args(["-q", "-t", "ed25519", "-N", "", "-C", "kajo-test", "-f"])
+            .arg(path)
+            .output()?;
+        if !o.status.success() {
+            return Err(String::from_utf8_lossy(&o.stderr).into_owned().into());
+        }
+        Ok(())
+    }
+    fn sshd(l: &Lab) -> R<Sshd> {
+        let d = l.d.join("ssh");
+        fs::DirBuilder::new().mode(0o700).create(&d)?;
+        keygen(&d.join("host"))?;
+        keygen(&d.join("client"))?;
+        fs::copy(d.join("client.pub"), d.join("authorized_keys"))?;
+        let port = TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
+        // `-f /dev/null`: none of this machine's sshd_config; no ~/.ssh/rc either.
+        let log = fs::File::create(d.join("sshd.log"))?;
+        let mut child = Command::new("/usr/sbin/sshd")
+            .args(["-D", "-e", "-f", "/dev/null", "-p", &port.to_string()])
+            .args(["-o", "PermitUserRC=no"])
+            .args(["-o", "ListenAddress=127.0.0.1", "-o", "PidFile=none"])
+            .args(["-o", "UsePAM=no", "-o", "StrictModes=no"])
+            .args([
+                "-o",
+                "PasswordAuthentication=no",
+                "-o",
+                "KbdInteractiveAuthentication=no",
+            ])
+            .arg("-o")
+            .arg(format!("HostKey={}", d.join("host").display()))
+            .arg("-o")
+            .arg(format!(
+                "AuthorizedKeysFile={}",
+                d.join("authorized_keys").display()
+            ))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(log)
+            .spawn()?;
+        let up = Instant::now();
+        while TcpStream::connect(("127.0.0.1", port)).is_err() {
+            if child.try_wait()?.is_some() || up.elapsed() > Duration::from_secs(5) {
+                let _ = child.kill();
+                let log = fs::read_to_string(d.join("sshd.log")).unwrap_or_default();
+                return Err(format!("sshd did not start: {log}").into());
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        let user = String::from_utf8(Command::new("id").arg("-un").output()?.stdout)?;
+        Ok(Sshd {
+            port,
+            child,
+            host_key: fs::read_to_string(d.join("host.pub"))?,
+            key_file: d.join("client").display().to_string(),
+            user: user.trim().to_owned(),
+        })
+    }
+    /// The relay as the lab runs it, started by sshd on the host side. It first leaves
+    /// a file, `ssh-ran`, so a test can tell whether the host ran anything.
+    fn relay_command(l: &Lab) -> String {
+        format!(
+            "touch '{d}/ssh-ran' && env -i PATH=/usr/bin:/bin SHELL=/bin/sh LANG=C.UTF-8 HOME='{d}' KAJO_HOST_HOME='{d}/store' '{bin}' rpc",
+            d = l.d.display(),
+            bin = l.bin
+        )
+    }
+    fn bind_ssh(
+        l: &Lab,
+        id: &str,
+        s: &Sshd,
+        port: u16,
+        host_key: &str,
+        key_file: &str,
+    ) -> R<Bound> {
+        let request = serde_json::json!({
+            "handle": id,
+            "ssh": {
+                "address": format!("127.0.0.1:{port}"),
+                "user": s.user,
+                "key_file": key_file,
+                "host_key": host_key,
+                "command": relay_command(l),
+            },
+        });
+        let c = CString::new(request.to_string())?;
+        // SAFETY: a valid C string for the call.
+        let v = answer(unsafe { kajo_client_binding::kajo_client_open(c.as_ptr()) })?;
+        let session = v["session"].as_u64().ok_or_else(|| format!("open: {v}"))?;
+        Ok(Bound {
+            s: session,
+            relay: None,
+            screen: Default::default(),
+        })
+    }
+
+    /// A TCP relay between the client and sshd that can hold either direction, or cut.
+    struct Proxy {
+        port: u16,
+        up: Arc<AtomicBool>,
+        down: Arc<AtomicBool>,
+        cut: Arc<AtomicBool>,
+        streams: Arc<Mutex<Vec<TcpStream>>>,
+    }
+    impl Proxy {
+        fn to(target: u16) -> R<Proxy> {
+            let listener = TcpListener::bind("127.0.0.1:0")?;
+            let p = Proxy {
+                port: listener.local_addr()?.port(),
+                up: Default::default(),
+                down: Default::default(),
+                cut: Default::default(),
+                streams: Default::default(),
+            };
+            let (up, down, cut, streams) = (
+                p.up.clone(),
+                p.down.clone(),
+                p.cut.clone(),
+                p.streams.clone(),
+            );
+            thread::spawn(move || {
+                for client in listener.incoming().flatten() {
+                    if cut.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let Ok(server) = TcpStream::connect(("127.0.0.1", target)) else {
+                        continue;
+                    };
+                    let (Ok(c2), Ok(s2)) = (client.try_clone(), server.try_clone()) else {
+                        continue;
+                    };
+                    streams.lock().unwrap().extend([c2, s2]);
+                    let (Ok(c3), Ok(s3)) = (client.try_clone(), server.try_clone()) else {
+                        continue;
+                    };
+                    pump(c3, server, up.clone(), cut.clone());
+                    pump(s3, client, down.clone(), cut.clone());
+                }
+            });
+            Ok(p)
+        }
+        fn cut(&self) {
+            self.cut.store(true, Ordering::SeqCst);
+            for s in self.streams.lock().unwrap().drain(..) {
+                let _ = s.shutdown(Shutdown::Both);
+            }
+            // Wake the accepting thread so it sees the cut and stops.
+            let _ = TcpStream::connect(("127.0.0.1", self.port));
+        }
+    }
+    /// Copies one direction; while `held`, keeps what it read instead of passing it on.
+    fn pump(mut from: TcpStream, mut to: TcpStream, held: Arc<AtomicBool>, cut: Arc<AtomicBool>) {
+        thread::spawn(move || {
+            let mut b = [0; 16384];
+            loop {
+                let n = match from.read(&mut b) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n,
+                };
+                while held.load(Ordering::SeqCst) && !cut.load(Ordering::SeqCst) {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                if cut.load(Ordering::SeqCst) || to.write_all(&b[..n]).is_err() {
+                    break;
+                }
+            }
+            let _ = to.shutdown(Shutdown::Write);
+        });
+    }
+
+    #[test]
+    fn the_ssh_route_refuses_a_host_whose_key_is_not_the_pinned_one() -> R<()> {
+        let l = lab("sk")?;
+        let id = l.cli(&["create", "pinned", l.d.to_str().unwrap()])?;
+        let _cleanup = Cleanup(&l, &id);
+        let s = sshd(&l)?;
+        // Pinned to another key: the client's own public key.
+        let other = fs::read_to_string(l.d.join("ssh/client.pub"))?;
+        let e = bind_ssh(&l, &id, &s, s.port, &other, &s.key_file)
+            .err()
+            .ok_or("opened a session with the wrong host key")?;
+        assert!(e.to_string().contains("not the pinned one"), "{e}");
+        assert!(!l.d.join("ssh-ran").exists(), "the host ran the command");
+        Ok(())
+    }
+
+    #[test]
+    fn the_ssh_route_says_so_when_the_host_refuses_the_key() -> R<()> {
+        let l = lab("sr")?;
+        let id = l.cli(&["create", "refused", l.d.to_str().unwrap()])?;
+        let _cleanup = Cleanup(&l, &id);
+        let s = sshd(&l)?;
+        keygen(&l.d.join("ssh/stranger"))?;
+        let stranger = l.d.join("ssh/stranger").display().to_string();
+        let e = bind_ssh(&l, &id, &s, s.port, &s.host_key, &stranger)
+            .err()
+            .ok_or("opened a session with a key the host does not know")?;
+        assert!(e.to_string().contains("refused the key"), "{e}");
+        assert!(!l.d.join("ssh-ran").exists(), "the host ran the command");
+        Ok(())
+    }
+
+    #[test]
+    fn over_ssh_an_app_sees_the_screen_takes_control_submits_and_releases() -> R<()> {
+        let l = lab("so")?;
+        let id = l.cli(&["create", "over", l.d.to_str().unwrap()])?;
+        let _cleanup = Cleanup(&l, &id);
+        let s = sshd(&l)?;
+        let b = bind_ssh(&l, &id, &s, s.port, &s.host_key, &s.key_file)?;
+        assert_eq!(b.until("role")?["role"], "observer");
+        assert!(
+            l.d.join("ssh-ran").exists(),
+            "the marker the refusal tests rely on"
+        );
+        b.act(serde_json::json!({"act": "control"}))?;
+        assert_eq!(b.until("role")?["role"], "controller");
+        let text = "printf ssh > over-ssh\n";
+        b.act(serde_json::json!({"act": "submit", "id": 81, "text": text}))?;
+        let r = b.until("receipt")?;
+        assert_eq!(
+            (&r["state"], &r["written"]),
+            (
+                &serde_json::json!("written"),
+                &serde_json::json!(text.len())
+            ),
+            "{r}"
+        );
+        assert_eq!(l.file("over-ssh")?, "ssh");
+        assert_eq!(submitted(&l, &id)?, text.len() as u64);
+        // What came over SSH is the host's screen: watch sees it at the same sequence.
+        let app = b.settled(1500)?;
+        let (watched, ok) = watch(&l, &id, &["--quiet", "1500"])?;
+        assert!(ok, "{watched}");
+        for key in ["sequence", "text", "widths", "cursor"] {
+            assert_eq!(app[key], watched[key], "{key}: app {app} watch {watched}");
+        }
+        b.act(serde_json::json!({"act": "release"}))?;
+        assert_eq!(b.until("role")?["role"], "observer");
+        Ok(())
+    }
+
+    /// Takes control over SSH through `proxy`, holds one direction, submits `text`.
+    fn submit_held(
+        l: &Lab,
+        id: &str,
+        s: &Sshd,
+        proxy: &Proxy,
+        hold_up: bool,
+        text: &str,
+    ) -> R<Bound> {
+        let b = bind_ssh(l, id, s, proxy.port, &s.host_key, &s.key_file)?;
+        b.act(serde_json::json!({"act": "control"}))?;
+        while b.until("role")?["role"] != "controller" {}
+        if hold_up {
+            proxy.up.store(true, Ordering::SeqCst);
+        } else {
+            proxy.down.store(true, Ordering::SeqCst);
+        }
+        b.act(serde_json::json!({"act": "submit", "id": 91, "text": text}))?;
+        Ok(b)
+    }
+    /// After a cut: "may have been sent", then the end; then a fresh session, observing,
+    /// sends nothing, and the host's count stays `count`.
+    fn after_the_cut(l: &Lab, id: &str, s: &Sshd, b: &Bound, count: u64) -> R<()> {
+        let r = b.until("receipt")?;
+        assert_eq!(r["state"], "may-have-been-sent", "{r}");
+        let end = loop {
+            let e = b.next(3000)?;
+            if e["event"] == "disconnected" || e["event"] == "none" {
+                break e;
+            }
+        };
+        assert_eq!(end["event"], "disconnected", "{end}");
+        let again = bind_ssh(l, id, s, s.port, &s.host_key, &s.key_file)?;
+        assert_eq!(again.until("role")?["role"], "observer");
+        thread::sleep(Duration::from_secs(1));
+        assert_eq!(submitted(l, id)?, count);
+        Ok(())
+    }
+
+    #[test]
+    fn over_ssh_a_cut_before_the_host_takes_a_submission_writes_nothing() -> R<()> {
+        let l = lab("sa")?;
+        let id = l.cli(&["create", "cut-a", l.d.to_str().unwrap()])?;
+        let _cleanup = Cleanup(&l, &id);
+        let s = sshd(&l)?;
+        let proxy = Proxy::to(s.port)?;
+        // The submission is held on its way to the host, and the connection cut.
+        let b = submit_held(&l, &id, &s, &proxy, true, "printf a >> cut-a\n")?;
+        thread::sleep(Duration::from_millis(300));
+        proxy.cut();
+        after_the_cut(&l, &id, &s, &b, 0)?;
+        assert!(!l.d.join("cut-a").exists(), "the held submission ran");
+        Ok(())
+    }
+
+    #[test]
+    fn over_ssh_a_cut_after_the_host_wrote_a_submission_leaves_one_copy() -> R<()> {
+        let l = lab("sb")?;
+        let id = l.cli(&["create", "cut-b", l.d.to_str().unwrap()])?;
+        let _cleanup = Cleanup(&l, &id);
+        let s = sshd(&l)?;
+        let proxy = Proxy::to(s.port)?;
+        // The receipt is held on its way back: the host writes, the app hears nothing.
+        let text = "printf b >> cut-b\n";
+        let b = submit_held(&l, &id, &s, &proxy, false, text)?;
+        wait_for("the host to write the submission", || {
+            submitted(&l, &id).is_ok_and(|n| n == text.len() as u64)
+        })?;
+        proxy.cut();
+        after_the_cut(&l, &id, &s, &b, text.len() as u64)?;
+        assert_eq!(l.file("cut-b")?, "b");
+        Ok(())
+    }
+
+    #[test]
+    fn closing_the_input_ends_the_connection_even_if_the_command_ignores_it() -> R<()> {
+        let l = lab("sg")?;
+        let s = sshd(&l)?;
+        let route = kajo_client_ssh::Route {
+            address: format!("127.0.0.1:{}", s.port),
+            user: s.user.clone(),
+            key_file: s.key_file.clone().into(),
+            host_key: s.host_key.clone(),
+            // Reads nothing, so the end of its input changes nothing for it.
+            command: "exec sleep 30".into(),
+        };
+        let c = kajo_client_ssh::connect(&route, Duration::from_secs(10))
+            .map_err(|e| format!("connect: {e}"))?;
+        let mut output = c.output;
+        let closed = Instant::now();
+        drop(c.input);
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let mut b = [0; 64];
+            let _ = tx.send(output.read(&mut b).map(|n| n == 0));
+        });
+        let ended = rx
+            .recv_timeout(Duration::from_secs(6))
+            .map_err(|_| "the output did not end within 6 s of closing the input")?;
+        assert!(ended?, "the command wrote something");
+        assert!(
+            closed.elapsed() >= Duration::from_secs(1),
+            "ended before the grace"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn hanging_up_ends_the_connection_even_with_input_the_host_never_reads() -> R<()> {
+        let l = lab("sh")?;
+        let s = sshd(&l)?;
+        let route = kajo_client_ssh::Route {
+            address: format!("127.0.0.1:{}", s.port),
+            user: s.user.clone(),
+            key_file: s.key_file.clone().into(),
+            host_key: s.host_key.clone(),
+            command: "exec sleep 30".into(),
+        };
+        let c = kajo_client_ssh::connect(&route, Duration::from_secs(10))
+            .map_err(|e| format!("connect: {e}"))?;
+        let (mut output, mut input, hang_up) = (c.output, c.input, c.hang_up);
+        // More input than the channel window and every buffer on the way can hold: the
+        // command never reads it, so sending it never finishes.
+        thread::spawn(move || {
+            let chunk = vec![b'#'; 64 * 1024];
+            for _ in 0..128 {
+                if input.write_all(&chunk).is_err() {
+                    break;
+                }
+            }
+        });
+        thread::sleep(Duration::from_millis(500));
+        let hung_up = Instant::now();
+        hang_up.hang_up();
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let mut b = [0; 64];
+            let _ = tx.send(output.read(&mut b).map(|n| n == 0));
+        });
+        let ended = rx
+            .recv_timeout(Duration::from_secs(6))
+            .map_err(|_| "the output did not end within 6 s of hanging up")?;
+        assert!(ended?, "the command wrote something");
+        assert!(
+            hung_up.elapsed() >= Duration::from_secs(1),
+            "ended before the grace"
+        );
+        Ok(())
+    }
 }

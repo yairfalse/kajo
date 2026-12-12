@@ -1,0 +1,12 @@
+[package]
+name = "kajo-client-ssh"
+version = "0.0.1"
+edition = "2024"
+publish = false
+
+# The SSH connection an app uses to reach a host (docs/platform-boundary.md, decision
+# 2). russh with the ring backend only, approved by Yair on 12 December 2026: 74
+# crates, permissive licences, no known advisories, about 1.3 MB. No RSA or NIST keys.
+[dependencies]
+russh = { version = "=0.66.1", default-features = false, features = ["ring"] }
+tokio = { version = "=1.54.2", features = ["rt", "net", "time", "sync", "macros"] }

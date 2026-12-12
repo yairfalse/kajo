@@ -9,6 +9,11 @@ publish = false
 [lib]
 crate-type = ["staticlib", "rlib"]
 
+[features]
+# The in-process SSH route (client-ssh), for apps, which cannot start the system ssh.
+ssh = ["dep:kajo-client-ssh"]
+
 [dependencies]
 kajo-client-core = { path = "../client-core" }
+kajo-client-ssh = { path = "../client-ssh", optional = true }
 serde_json = "=1.0.154"

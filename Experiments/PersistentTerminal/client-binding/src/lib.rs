@@ -25,9 +25,11 @@ use std::{
     time::Duration,
 };
 
-/// Each open session, with the descriptor it reads from: kept open here until the
-/// session is closed, so shutting it down then can never reach a reused descriptor.
-type Open = BTreeMap<u64, (Arc<Session>, Arc<File>)>;
+/// Each open session, with what ends its route when it is closed: shutting down the
+/// descriptor it reads from (kept open by this until then, so it can never reach a
+/// reused descriptor), or hanging up its SSH connection.
+type Ending = Box<dyn FnOnce() + Send>;
+type Open = BTreeMap<u64, (Arc<Session>, Ending)>;
 static SESSIONS: Mutex<Open> = Mutex::new(BTreeMap::new());
 static NEXT: AtomicU64 = AtomicU64::new(1);
 
@@ -68,6 +70,10 @@ pub unsafe extern "C" fn kajo_client_open(request: *const c_char) -> *mut c_char
 unsafe fn open(request: *const c_char) -> Result<u64, String> {
     // SAFETY: the caller's promise, passed on.
     let r = unsafe { read(request) }?;
+    let descriptors = !r["read_fd"].is_null() || !r["write_fd"].is_null();
+    if !r["ssh"].is_null() && !descriptors {
+        return open_ssh(&r);
+    }
     let (rfd, wfd) = (fd(&r["read_fd"])?, fd(&r["write_fd"])?);
     for f in [rfd, wfd] {
         // Adopting a number that names nothing would close someone else's later.
@@ -88,6 +94,10 @@ unsafe fn open(request: *const c_char) -> Result<u64, String> {
         // SAFETY: as above.
         unsafe { File::from_raw_fd(wfd) }
     };
+    // Descriptors and a route both: the descriptors are taken, so this error closes them.
+    if !r["ssh"].is_null() {
+        return Err("a request takes descriptors or an ssh route, not both".into());
+    }
     let handle = r["handle"].as_str().ok_or("the request needs a handle")?;
     let session = Session::open(handle, Reading(reader.clone()), writer).inspect_err(|_| {
         // A reader may already be waiting on one socket for both directions: shut it
@@ -96,8 +106,52 @@ unsafe fn open(request: *const c_char) -> Result<u64, String> {
         unsafe { shutdown(reader.as_raw_fd(), SHUT_RDWR) };
     })?;
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
-    sessions().insert(id, (Arc::new(session), reader));
+    let ending: Ending = Box::new(move || {
+        // One socket for both directions stays open while the reader holds its copy,
+        // and the reader waits on it: shut it down so both ends see the end. On a pipe
+        // this fails harmlessly; closing the write side ends the relay.
+        // SAFETY: `reader` keeps the descriptor open until this returns.
+        unsafe { shutdown(reader.as_raw_fd(), SHUT_RDWR) };
+    });
+    sessions().insert(id, (Arc::new(session), ending));
     Ok(id)
+}
+
+/// `{"handle", "ssh": {"address", "user", "key_file", "host_key", "command"}}`: the
+/// binding reaches the host itself, over SSH in its own process, and runs the relay
+/// there (docs/platform-boundary.md, decision 2).
+#[cfg(feature = "ssh")]
+fn open_ssh(r: &Value) -> Result<u64, String> {
+    let handle = r["handle"].as_str().ok_or("the request needs a handle")?;
+    // Before connecting: a handle that cannot be attached ends here, not after SSH.
+    session::attachment(handle)?;
+    let ssh = &r["ssh"];
+    let text = |name: &str| {
+        ssh[name]
+            .as_str()
+            .map(String::from)
+            .ok_or_else(|| format!("the ssh route needs {name}"))
+    };
+    let route = kajo_client_ssh::Route {
+        address: text("address")?,
+        user: text("user")?,
+        key_file: text("key_file")?.into(),
+        host_key: text("host_key")?,
+        command: text("command")?,
+    };
+    // SAFETY: signal() with a valid signal number and SIG_IGN.
+    unsafe { signal(SIGPIPE, SIG_IGN) };
+    let connection = kajo_client_ssh::connect(&route, Duration::from_secs(10))?;
+    let hang_up = connection.hang_up.clone();
+    let session = Session::open(handle, connection.output, connection.input)
+        .inspect_err(|_| hang_up.hang_up())?;
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    sessions().insert(id, (Arc::new(session), Box::new(move || hang_up.hang_up())));
+    Ok(id)
+}
+#[cfg(not(feature = "ssh"))]
+fn open_ssh(_: &Value) -> Result<u64, String> {
+    Err("this build has no ssh route".into())
 }
 
 /// `{"act": "control" | "release" | "submit", ...}` for an open session.
@@ -127,14 +181,11 @@ pub extern "C" fn kajo_client_next(session: u64, timeout_ms: u32) -> *mut c_char
 /// it ends when the relay reads or goes. Closing an unknown session does nothing.
 #[unsafe(no_mangle)]
 pub extern "C" fn kajo_client_close(session: u64) {
-    let Some((s, reading)) = sessions().remove(&session) else {
+    let Some((s, ending)) = sessions().remove(&session) else {
         return;
     };
-    // First the socket, so a write stuck on it fails now: one socket for both
-    // directions stays open while the reader holds its copy, and the reader waits on
-    // it. On a pipe this fails harmlessly; closing the write side ends the relay.
-    // SAFETY: `reading` keeps the descriptor open until this returns.
-    unsafe { shutdown(reading.as_raw_fd(), SHUT_RDWR) };
+    // First the route, so a write stuck on it fails now and the reader sees the end.
+    ending();
     s.close();
 }
 
