@@ -48,11 +48,19 @@ char *kajo_client_act(uint64_t session, const char *intent);
 
 // Waits up to timeout_ms for the next event and answers it, or {"event": "none"}:
 //   {"event": "role", "role": "controller" | "observer"}
-//   {"event": "screen", "status": "live" | "ended" | "last-seen" | ..., "sequence", "text", "widths", ...}
+//   {"event": "screen", "status": "live" | "ended" | "last-seen" | ..., "sequence", "text", "widths",
+//    "lines", "cursor", "cursor_visible", ...}
 //   {"event": "receipt", "state": "written" | "partly-written" | "refused" | "busy" |
 //    "duplicate" | "may-have-been-sent", "written", "of", "sequence", "repeat", "why"}
 //   {"event": "refused", "why"}: the host refused a request, such as taking control
 //   {"event": "disconnected", "why"}: nothing more will arrive; still call close
+// "text" is each row as plain text, for checks and accessibility; "lines" is each row as
+// runs for painting: {"x", "text", "span"?, "flags"?, "fg"?, "bg"?}. Without "span", a
+// run is one cell per Unicode scalar of its text from column x; with it, the text is one
+// grapheme to place as a unit over span cells. "flags": bit 0 bold, 1 italic, 2 faint,
+// 3 blink, 4 inverse, 5 invisible, 6 strikethrough, 7 overline; bits 8-10 the underline
+// (1 single, 2 double, 3 curly, 4 dotted, 5 dashed). "fg" and "bg" are "#rrggbb"
+// overrides; absent means the app's own colours. Cells that show nothing have no run.
 // The screen event is always the latest screen: intermediate ones are not queued, and
 // its order relative to other events is not promised. An app that leaves 256 other
 // events unread loses the session (disconnected) rather than losing events; a receipt

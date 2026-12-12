@@ -2845,6 +2845,134 @@ fn a_native_mac_app_takes_control_submits_and_draws_the_hosts_screen() -> R<()> 
     Ok(())
 }
 
+/// One sRGB pixel of a raw RGBA image `w` pixels wide.
+#[cfg(target_os = "macos")]
+fn pixel(image: &[u8], w: usize, x: usize, y: usize) -> [u8; 3] {
+    let i = (y * w + x) * 4;
+    [image[i], image[i + 1], image[i + 2]]
+}
+
+#[cfg(target_os = "macos")]
+fn near(a: [u8; 3], b: [u8; 3]) -> bool {
+    a.iter().zip(b).all(|(&p, q)| p.abs_diff(q) <= 2)
+}
+
+/// "#rrggbb" as bytes.
+#[cfg(target_os = "macos")]
+fn rgb(hex: &str) -> [u8; 3] {
+    let v = u32::from_str_radix(hex.trim_start_matches('#'), 16).unwrap_or(0);
+    [(v >> 16) as u8, (v >> 8) as u8, v as u8]
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn the_mac_app_paints_the_hosts_colours_joined_lines_and_its_cursor_in_kajo_ink() -> R<()> {
+    const GROUND: [u8; 3] = [0x19, 0x18, 0x16];
+    const PAPER: [u8; 3] = [0xF2, 0xE8, 0xD5];
+    const SIGNAL: [u8; 3] = [0xE8, 0x3B, 0x18];
+    let app = repository_root()?.join(".build/kajo-client-app");
+    if !app.is_file() {
+        return Err(format!("{} is missing: run `make client-app`", app.display()).into());
+    }
+    let l = lab("mp")?;
+    let id = l.cli(&["create", "paint", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    // Red text, two cells on a blue ground, a light line, a full block, a wide character
+    // with a letter after it; then a vertical line on two rows.
+    fs::write(
+        l.d.join("paint.sh"),
+        "printf '\\033[31mRED\\033[0m \\033[44m  \\033[0m ─── █ 界x\\n│ B\\n│ C\\n'\n",
+    )?;
+    let images = l.d.join("images");
+    fs::create_dir(&images)?;
+    let mut relay = l
+        .cmd()
+        .arg("rpc")
+        .stderr(Stdio::null())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let out = Command::new(&app)
+        .args(["--self-test", &id, "clear; sh paint.sh\n", "--images"])
+        .arg(&images)
+        .stdin(Stdio::from(relay.stdout.take().unwrap()))
+        .stdout(Stdio::from(relay.stdin.take().unwrap()))
+        .stderr(Stdio::piped())
+        .output()?;
+    let _ = relay.kill();
+    let _ = relay.wait();
+    let err = String::from_utf8(out.stderr)?;
+    let report: serde_json::Value = serde_json::from_str(err.lines().last().unwrap_or(""))
+        .map_err(|e| format!("the app printed {err:?}: {e}"))?;
+    assert!(out.status.success(), "{report}");
+    let drawn = &report["drawn"];
+    let n = |v: &serde_json::Value| v.as_u64().unwrap_or(0) as usize;
+    let (cw, ch) = (n(&drawn["cell"][0]), n(&drawn["cell"][1]));
+    let (w, h) = (n(&drawn["size"][0]), n(&drawn["size"][1]));
+    assert!(cw > 0 && ch > 0, "{report}");
+    let controller = fs::read(images.join("controller.rgba"))?;
+    let observer = fs::read(images.join("observer.rgba"))?;
+    assert_eq!((controller.len(), observer.len()), (w * h * 4, w * h * 4));
+    let rows: Vec<&str> = drawn["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r.as_str().unwrap())
+        .collect();
+    let y = rows
+        .iter()
+        .position(|r| r.starts_with("RED"))
+        .ok_or(format!("no output row in {report}"))?;
+    assert_eq!(rows[y], "RED    ─── █ 界x", "{report}");
+    assert!(rows[y + 1] == "│ B" && rows[y + 2] == "│ C", "{report}");
+    let at = |image: &[u8], col: usize, row: usize, dx: usize, dy: usize| {
+        pixel(image, w, col * cw + dx, row * ch + dy)
+    };
+    let cell = |col: usize, row: usize| -> Vec<[u8; 3]> {
+        (0..ch)
+            .flat_map(|dy| (0..cw).map(move |dx| (dx, dy)))
+            .map(|(dx, dy)| at(&controller, col, row, dx, dy))
+            .collect()
+    };
+    // The ground is Kajo Ink where nothing is drawn.
+    assert_eq!(at(&controller, 60, y, cw / 2, ch / 2), GROUND);
+    // The text is in the colour the host resolved for it.
+    let runs = drawn["lines"][y].as_array().unwrap();
+    let red = rgb(runs.iter().find(|r| r["text"] == "RED").unwrap()["fg"]
+        .as_str()
+        .ok_or(format!("RED has no colour: {report}"))?);
+    assert!(
+        (0..3).any(|col| cell(col, y).iter().any(|&p| near(p, red))),
+        "no pixel of RED is {red:?}"
+    );
+    // A background colour fills its cells.
+    let blue = rgb(runs.iter().find(|r| r["x"] == 4).unwrap()["bg"]
+        .as_str()
+        .unwrap_or(""));
+    let mut ground = cell(4, y);
+    ground.extend(cell(5, y));
+    assert!(ground.iter().all(|&p| p == blue), "the blue cells are not {blue:?}");
+    // A full block fills its cell, and the letter after a wide character has its own.
+    assert!(cell(11, y).iter().all(|&p| p == PAPER));
+    assert!(cell(15, y).iter().any(|&p| near(p, PAPER)), "x is missing");
+    // The vertical line runs through both rows with no gap between them.
+    let line = (0..cw)
+        .find(|&dx| at(&controller, 0, y + 1, dx, ch / 2) == PAPER)
+        .ok_or("no vertical line in the first column")?;
+    assert!((0..2 * ch).all(|dy| at(&controller, 0, y + 1, line, dy) == PAPER));
+    // The cursor: a solid Signal block for the controller, an outline for an observer.
+    let (cx, cy) = (n(&drawn["cursor"][0]), n(&drawn["cursor"][1]));
+    assert_eq!(at(&controller, cx, cy, cw / 2, ch / 2), SIGNAL);
+    assert_eq!(at(&observer, cx, cy, cw / 2, ch / 2), GROUND);
+    assert_eq!(at(&observer, cx, cy, 0, ch / 2), SIGNAL);
+    // Snappy: a typed key repaints one row, and a whole screen paints within a frame.
+    let paint = &report["paint"];
+    assert_eq!(paint["one_row_painted"], serde_json::json!([1]), "{report}");
+    assert!(paint["full_ms"]["p50"].as_f64().unwrap_or(f64::MAX) < 16.7, "{report}");
+    assert!(report["echo_ms"].as_f64().is_some(), "{report}");
+    Ok(())
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn the_mac_app_reports_its_receipt_when_the_terminal_ends_after_it() -> R<()> {

@@ -58,7 +58,8 @@ client-app:
 	@mkdir -p .build
 	xcrun swiftc -target $(TARGET) -swift-version 5 -warnings-as-errors -O \
 		-I Experiments/PersistentTerminal/client-binding/include \
-		Experiments/PersistentTerminal/client-app/main.swift "$(CLIENT_BINDING)" \
+		Experiments/PersistentTerminal/client-app/main.swift \
+		Experiments/PersistentTerminal/client-app/Screen.swift "$(CLIENT_BINDING)" \
 		-framework AppKit -Xlinker -dead_strip -o $(CLIENT_APP).new
 	@out=$$(nm -u $(CLIENT_APP).new); rc=$$?; \
 	  test $$rc = 0 -a -n "$$out" || { echo "client app: could not read its imports" >&2; exit 1; }; \
