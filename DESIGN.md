@@ -56,7 +56,7 @@ on dark presets, ANSI 15 on light ones) is exempt.
 | --- | --- | --- | --- |
 | Ground | warm Ink `#191816` | Paper | Terminal field, title bar, tabs, status line |
 | Text | Paper | Ink | Terminal and native text |
-| Cursor | Signal block | Signal block | Where typing goes (the masthead's red cursor) |
+| Cursor | Signal block | Signal block | Where typing goes (a red Signal cursor block) |
 | Focus | Sun | Ink | Active tab, active pane, selected row: a 2 px bar |
 | Attention | Signal | dark Signal | A tool asked for attention; always beside words |
 | Selection | Machine | Machine tint | Selected terminal text; an instrument's primary action |
@@ -117,10 +117,10 @@ window with them. **Neutral Dark** keeps the same roles without the warmth.
   `kajo-{16,32,48,64,128,256,512,1024}.png` are approved raster sizes;
   `kajo.icns` is the macOS bundle asset. Linux installs the supported
   hicolor sizes under the application ID. There is no Windows target.
-- `assets/branding/github/`: README masthead and the independent 2:1
-  social composition. Both carry their own background and use a supplied
-  derivative. Do not add a stock illustration or a second master. The
-  social card follows the False Systems site's cards: paper `#f1ebdc`, ink
+- `assets/branding/github/`: the 2:1 card that opens the README and is
+  the repository's social preview. It carries its own background and uses
+  a supplied derivative. Do not add a stock illustration or a second
+  master. The card follows the False Systems site's cards: paper `#f1ebdc`, ink
   `#171715`, oxide `#c75b36`, Geist and Geist Mono, the unchanged False
   Systems logo, and the supplied 512 px icon on an ink panel. To
   regenerate `social-preview.png`, render `social-source.html` at
@@ -139,5 +139,5 @@ The [1280 × 640 social preview](assets/branding/github/social-preview.png)
 is the share image. [GitHub's social preview rules](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/customizing-your-repositorys-social-media-preview)
 allow uploads for public repositories. Kajo is public, so upload it under
 Settings → General → Social preview; GitHub has no API for this. Leave
-visibility and the False Systems avatar unchanged. The
-README masthead does not depend on this setting.
+visibility and the False Systems avatar unchanged. The README shows the
+same image from the repository, whatever this setting says.
