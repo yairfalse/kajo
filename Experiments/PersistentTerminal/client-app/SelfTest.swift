@@ -99,6 +99,14 @@ final class ScreenModel {
         painter = Painter(font: font, scale: scale)
     }
 
+    /// The size of the last painted screen, in points; nil before the first.
+    var painted: CGSize? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let canvas else { return nil }
+        return CGSize(width: CGFloat(canvas.width) / painter.scale, height: CGFloat(canvas.height) / painter.scale)
+    }
+
     /// The last painted screen, for a view to draw. Taken when drawing, not after each
     /// paint, so a screen that is never displayed costs no copy.
     var image: CGImage? {
@@ -161,6 +169,8 @@ protocol TerminalDisplay: AnyObject {
     /// Draws the view off screen and counts the pixels that differ from the background
     /// (the corner, where nothing is drawn); -1 if it could not draw.
     func render() -> Int
+    /// The view's size in points, once it has taken the last screen.
+    var size: CGSize { get }
 }
 
 /// Pixels of `image` that differ from its top-left corner; -1 if it cannot be read.
@@ -258,6 +268,8 @@ func selfTest(
             "cursor": [view.screen.cursorX, view.screen.cursorY],
             "cell": [Int(painter.cell.width * painter.scale), Int(painter.cell.height * painter.scale)],
             "size": [Int(size.width * painter.scale), Int(size.height * painter.scale)],
+            "view": [Double(shown.size.width), Double(shown.size.height)],
+            "screen_points": [Double(size.width), Double(size.height)],
         ]
         if ink < 0 || blank < 0 {
             throw Failure(why: "the view could not draw")
@@ -280,7 +292,7 @@ func selfTest(
     // A submission that may have been sent is never sent again. Over SSH the app can
     // reach the host again itself: it reconnects observing, shows the screen, and stops.
     if receipt?["state"] as? String == "may-have-been-sent", route["ssh"] != nil {
-        result["reconnected"] = reconnect(handle: handle, route: route, font: font)
+        result["reconnected"] = reconnect(handle: handle, route: route, display: display)
     }
     return result
 }
@@ -388,10 +400,11 @@ func save(_ image: CGImage?, to path: String) throws {
 }
 
 /// A fresh session, observing: its role and first screen, or why there is none.
-func reconnect(handle: String, route: [String: Any], font: CTFont) -> [String: Any] {
+func reconnect(handle: String, route: [String: Any], display: () -> TerminalDisplay) -> [String: Any] {
     do {
         let session = try Session(handle: handle, route: route)
-        let view = ScreenModel(font: font, scale: 2)
+        // A new view, so an app shows the new session, not the one that was cut.
+        let view = display().model
         var role: String?
         let end = Date().addingTimeInterval(10)
         while Date() < end, role == nil || view.sequence < 0 {

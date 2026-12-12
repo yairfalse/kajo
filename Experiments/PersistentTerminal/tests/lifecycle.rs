@@ -3708,6 +3708,29 @@ mod ssh_route {
         Ok(())
     }
 
+    /// Runs `command` (output discarded) and stops it after 10 s, so a stuck simctl cannot
+    /// hold a test past its own deadline; true if it finished and succeeded.
+    #[cfg(target_os = "macos")]
+    fn within(command: &mut Command) -> bool {
+        let Ok(mut child) = command.stdout(Stdio::null()).stderr(Stdio::null()).spawn() else {
+            return false;
+        };
+        let mut ok = false;
+        let _ = wait_up_to("simctl", Duration::from_secs(10), || {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    ok = status.success();
+                    true
+                }
+                Ok(None) => false,
+                Err(_) => true,
+            }
+        });
+        let _ = child.kill();
+        let _ = child.wait();
+        ok
+    }
+
     /// Width, height and RGB pixels (top row first) of an uncompressed 24- or 32-bit BMP,
     /// as `simctl io screenshot --type=bmp` writes.
     #[cfg(target_os = "macos")]
@@ -3862,18 +3885,19 @@ mod ssh_route {
         let finished = wait_up_to("the phone app", Duration::from_secs(60), || {
             if !took && reported() {
                 took = true;
-                let _ = Command::new("xcrun")
-                    .args(["simctl", "io", &phone, "screenshot", "--type=bmp"])
-                    .arg(&shot)
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
+                within(
+                    Command::new("xcrun")
+                        .args(["simctl", "io", &phone, "screenshot", "--type=bmp"])
+                        .arg(&shot),
+                );
                 if let Ok(path) = std::env::var("KAJO_PHONE_SCREENSHOT") {
-                    let _ = Command::new("xcrun")
-                        .args(["simctl", "io", &phone, "screenshot", &path])
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status();
+                    within(Command::new("xcrun").args([
+                        "simctl",
+                        "io",
+                        &phone,
+                        "screenshot",
+                        &path,
+                    ]));
                 }
             }
             matches!(launch.try_wait(), Ok(Some(_)))
@@ -3919,6 +3943,15 @@ mod ssh_route {
         );
         // It painted in its UIView: nothing on the empty view, the host's screen after.
         let drawn = &report["drawn"];
+        // The view takes the painted screen's size plus its 6 pt margin on each side, so
+        // the scroll view reaches every column and row the host has.
+        let points = |v: &serde_json::Value| (v[0].as_f64(), v[1].as_f64());
+        let (view, screen) = (points(&drawn["view"]), points(&drawn["screen_points"]));
+        assert_eq!(
+            view,
+            (screen.0.map(|w| w + 12.0), screen.1.map(|h| h + 12.0)),
+            "{report}"
+        );
         assert_eq!(drawn["blank_ink"], 0, "{report}");
         assert!(drawn["ink"].as_i64().unwrap_or(0) > 0, "{report}");
         let (watched, ok) = watch(&l, &id, &["--quiet", "1500"])?;

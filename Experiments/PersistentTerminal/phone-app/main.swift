@@ -22,11 +22,29 @@ final class TerminalView: UIView, TerminalDisplay {
         super.init(frame: frame)
         isOpaque = true
         model.changed = { [weak self] in
-            DispatchQueue.main.async { self?.setNeedsDisplay() }
+            DispatchQueue.main.async { self?.fit() }
         }
     }
 
     required init?(coder: NSCoder) { nil }
+
+    /// Takes the size of the last painted screen, with its margin, so the scroll view can
+    /// reach every column and row the host has, then redraws.
+    func fit() {
+        if let painted = model.painted {
+            let size = CGSize(
+                width: painted.width + 2 * TerminalView.margin, height: painted.height + 2 * TerminalView.margin)
+            if frame.size != size {
+                frame.size = size
+                (superview as? UIScrollView)?.contentSize = size
+            }
+        }
+        setNeedsDisplay()
+    }
+
+    nonisolated var size: CGSize {
+        DispatchQueue.main.sync { MainActor.assumeIsolated { bounds.size } }
+    }
 
     override func draw(_ rect: CGRect) {
         guard let ctx = UIGraphicsGetCurrentContext() else { return }

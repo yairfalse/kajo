@@ -39,6 +39,8 @@ final class TerminalView: NSView, TerminalDisplay {
         model.draw(in: ctx, bounds: bounds, margin: TerminalView.margin)
     }
 
+    var size: CGSize { bounds.size }
+
     func render() -> Int {
         guard let rep = bitmapImageRepForCachingDisplay(in: bounds) else { return -1 }
         cacheDisplay(in: bounds, to: rep)
