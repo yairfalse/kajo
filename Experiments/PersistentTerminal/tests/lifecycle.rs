@@ -2864,30 +2864,30 @@ fn rgb(hex: &str) -> [u8; 3] {
     [(v >> 16) as u8, (v >> 8) as u8, v as u8]
 }
 
+/// What the Mac app painted for a script: its report, the screen as the controller and
+/// as an observer see it (raw RGBA), the image width and the cell size in pixels.
 #[cfg(target_os = "macos")]
-#[test]
-fn the_mac_app_paints_the_hosts_colours_joined_lines_and_its_cursor_in_kajo_ink() -> R<()> {
-    const GROUND: [u8; 3] = [0x19, 0x18, 0x16];
-    const PAPER: [u8; 3] = [0xF2, 0xE8, 0xD5];
-    const SIGNAL: [u8; 3] = [0xE8, 0x3B, 0x18];
+struct Painted {
+    report: serde_json::Value,
+    controller: Vec<u8>,
+    observer: Vec<u8>,
+    w: usize,
+    cw: usize,
+    ch: usize,
+}
+
+/// Runs the Mac app's self-test on a new terminal that runs `script` (cleared first),
+/// and reads back the images it saved.
+#[cfg(target_os = "macos")]
+fn painted(tag: &str, script: &str) -> R<Painted> {
     let app = repository_root()?.join(".build/kajo-client-app");
     if !app.is_file() {
         return Err(format!("{} is missing: run `make client-app`", app.display()).into());
     }
-    let l = lab("mp")?;
+    let l = lab(tag)?;
     let id = l.cli(&["create", "paint", l.d.to_str().unwrap()])?;
     let _cleanup = Cleanup(&l, &id);
-    // Red text, two cells on a blue ground, a light line, a full block, a wide character
-    // with a letter after it; a vertical line on two rows; a rounded corner starting a
-    // row, an inverse letter, two underlined spaces and a green outlined wedge; and last
-    // the cursor left on a hidden letter while the shell sleeps.
-    fs::write(
-        l.d.join("paint.sh"),
-        "printf '\\033[31mRED\\033[0m \\033[44m  \\033[0m ─── █ 界x\\n│ B\\n│ C\\n'\n\
-         printf '╭─╮ \\033[7mI\\033[0m \\033[4m  \\033[0m \\033[32m\\356\\202\\261\\033[0m\\n'\n\
-         printf 'hid \\033[8mX\\033[0m\\033[D'\n\
-         sleep 3\n",
-    )?;
+    fs::write(l.d.join("paint.sh"), script)?;
     let images = l.d.join("images");
     fs::create_dir(&images)?;
     let mut relay = l
@@ -2910,14 +2910,50 @@ fn the_mac_app_paints_the_hosts_colours_joined_lines_and_its_cursor_in_kajo_ink(
     let report: serde_json::Value = serde_json::from_str(err.lines().last().unwrap_or(""))
         .map_err(|e| format!("the app printed {err:?}: {e}"))?;
     assert!(out.status.success(), "{report}");
-    let drawn = &report["drawn"];
     let n = |v: &serde_json::Value| v.as_u64().unwrap_or(0) as usize;
+    let drawn = &report["drawn"];
     let (cw, ch) = (n(&drawn["cell"][0]), n(&drawn["cell"][1]));
     let (w, h) = (n(&drawn["size"][0]), n(&drawn["size"][1]));
     assert!(cw > 0 && ch > 0, "{report}");
     let controller = fs::read(images.join("controller.rgba"))?;
     let observer = fs::read(images.join("observer.rgba"))?;
     assert_eq!((controller.len(), observer.len()), (w * h * 4, w * h * 4));
+    Ok(Painted {
+        report,
+        controller,
+        observer,
+        w,
+        cw,
+        ch,
+    })
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn the_mac_app_paints_the_hosts_colours_joined_lines_and_its_cursor_in_kajo_ink() -> R<()> {
+    const GROUND: [u8; 3] = [0x19, 0x18, 0x16];
+    const PAPER: [u8; 3] = [0xF2, 0xE8, 0xD5];
+    const SIGNAL: [u8; 3] = [0xE8, 0x3B, 0x18];
+    // Red text, two cells on a blue ground, a light line, a full block, a wide character
+    // with a letter after it; a vertical line on two rows; a rounded corner starting a
+    // row, an inverse letter, two underlined spaces and a green outlined wedge; and last
+    // the cursor left on a hidden letter while the shell sleeps.
+    let Painted {
+        report,
+        controller,
+        observer,
+        w,
+        cw,
+        ch,
+    } = painted(
+        "mp",
+        "printf '\\033[31mRED\\033[0m \\033[44m  \\033[0m ─── █ 界x\\n│ B\\n│ C\\n'\n\
+         printf '╭─╮ \\033[7mI\\033[0m \\033[4m  \\033[0m \\033[32m\\356\\202\\261\\033[0m\\n'\n\
+         printf 'hid \\033[8mX\\033[0m\\033[D'\n\
+         sleep 3\n",
+    )?;
+    let drawn = &report["drawn"];
+    let n = |v: &serde_json::Value| v.as_u64().unwrap_or(0) as usize;
     let rows: Vec<&str> = drawn["rows"]
         .as_array()
         .unwrap()
@@ -3038,6 +3074,56 @@ fn the_mac_app_paints_the_hosts_colours_joined_lines_and_its_cursor_in_kajo_ink(
         paint["updates"],
         report["warm_ms"],
         report["submit_to_screen_ms"]
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn the_mac_app_cursor_shows_on_a_full_block_and_an_unassigned_character_is_not_blank() -> R<()> {
+    const GROUND: [u8; 3] = [0x19, 0x18, 0x16];
+    const SIGNAL: [u8; 3] = [0xE8, 0x3B, 0x18];
+    // A letter, U+0378 (unassigned), a space and a full block, the cursor moved back
+    // onto the block while the shell sleeps.
+    let Painted {
+        report,
+        controller,
+        w,
+        cw,
+        ch,
+        ..
+    } = painted(
+        "mq",
+        "printf 'q\\315\\270 \\342\\226\\210\\033[D'\nsleep 3\n",
+    )?;
+    let drawn = &report["drawn"];
+    let rows: Vec<&str> = drawn["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r.as_str().unwrap())
+        .collect();
+    let y = rows
+        .iter()
+        .position(|r| r.starts_with('q'))
+        .ok_or(format!("no output row in {report}"))?;
+    let cell = |col: usize| -> Vec<[u8; 3]> {
+        (0..ch)
+            .flat_map(|dy| (0..cw).map(move |dx| (dx, dy)))
+            .map(|(dx, dy)| pixel(&controller, w, col * cw + dx, y * ch + dy))
+            .collect()
+    };
+    assert_eq!(drawn["cursor"], serde_json::json!([3, y]), "{report}");
+    // The controller's block is still Signal on the full block, not covered by it.
+    let block = cell(3);
+    assert!(
+        block.iter().filter(|&&p| p == SIGNAL).count() * 2 > block.len(),
+        "the cursor vanished on the full block"
+    );
+    // A character no font has still shows something.
+    assert!(
+        cell(1).iter().any(|&p| p != GROUND),
+        "U+0378 is painted blank"
     );
     Ok(())
 }

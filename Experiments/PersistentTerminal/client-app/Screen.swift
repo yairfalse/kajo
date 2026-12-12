@@ -213,7 +213,10 @@ final class Painter {
                     text = under.text
                 } else {
                     let scalars = Array(under.text.unicodeScalars)
-                    text = String(scalars[screen.cursorX - under.x])
+                    let scalar = scalars[screen.cursorX - under.x]
+                    // A block element in the ground colour would cover the block; the
+                    // block alone marks the cell.
+                    text = (0x2580...0x259F).contains(scalar.value) ? " " : String(scalar)
                 }
                 block = Run(
                     // Bold, italic, invisible and the underline; its own colours.
@@ -349,7 +352,14 @@ final class Painter {
             if shape(scalar.value, in: box, ctx) {
                 continue
             }
-            guard let found = glyph(scalar, style) else { continue }
+            guard let found = glyph(scalar, style) else {
+                // No font has it: an outlined box, so it is not mistaken for a space.
+                ctx.saveGState()
+                ctx.setLineWidth(thin)
+                ctx.stroke(box.insetBy(dx: cell.width * 0.2 + thin / 2, dy: cell.height * 0.2 + thin / 2))
+                ctx.restoreGState()
+                continue
+            }
             if batch.map({ !CFEqual($0.font, found.font) }) ?? true {
                 flush()
                 batch = (found.font, [], [])

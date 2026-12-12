@@ -220,6 +220,8 @@ func selfTest(
         report(["progress": "controller"])
         // A test's window to hold the connection between taking control and submitting.
         Thread.sleep(forTimeInterval: Double(waitBeforeSubmit) / 1000)
+        // Take every screen already waiting, so none from before the request is timed.
+        try until("the screens already waiting", wait: 0) { event in event["event"] as? String == "none" }
         submittedAt = (DispatchTime.now().uptimeNanoseconds, view.sequence)
         try session.act(["act": "submit", "id": UInt64.random(in: 1...(1 << 53)), "text": text])
         try until("the receipt") { _ in receipt != nil }
