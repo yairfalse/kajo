@@ -560,9 +560,20 @@ fn a_new_submission_waits_until_the_last_receipt_is_read() {
     act(s, json!({"act": "submit", "id": 1, "text": "ls\n"}));
     expect(&mut relay, SUBMIT);
     say(&mut relay, RECEIPT, 9, &written(1, 3, false));
-    std::thread::sleep(Duration::from_millis(300));
-    // Its receipt is unread: nothing more is sent, so unread receipts never pile up.
-    let r = act(s, json!({"act": "submit", "id": 2, "text": "pwd\n"}));
+    // Until the binding has taken the receipt in, the first is still outstanding; then
+    // its receipt is unread: nothing more is sent, so unread receipts never pile up.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let r = loop {
+        let r = act(s, json!({"act": "submit", "id": 2, "text": "pwd\n"}));
+        if r["error"] != "a submission is still outstanding" {
+            break r;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the receipt never arrived"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
     assert_eq!(r["error"], "read the earlier submission's receipt first");
     assert_eq!(next(s)["state"], "written");
     assert_eq!(
