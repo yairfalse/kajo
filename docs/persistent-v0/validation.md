@@ -183,7 +183,7 @@ With the SSH client inside, the app is about 2.98 MB (the exact size varies with
 
 The first attempt at the VM run lost the text's trailing newline in the shell that started it, so the command was typed but not entered (receipt written 20, host count 20, no file). The log records it, and the run was repeated on a fresh terminal. That attempt's self-test would itself have reported success: only the checks in the VM showed that nothing ran.
 
-Not built: the app reconnecting. After a cut it shows "may have been sent" (the binding's receipt) and ends; it does not reconnect, observe again and show that it sent nothing more, which the design's promise 3 asks of an app. That the binding never resends is shown on the SSH route; an app's own reconnect is still to be built.
+Not built: the app reconnecting. After a cut that closes the connection it shows "may have been sent" (the binding's receipt) and ends; after a silent loss, its self-test's 10 s wait for a receipt ends first (SSH keepalives notice the loss in about 30 to 40 s), so it reports a timeout and no receipt. In neither case does it reconnect, observe again and show that it sent nothing more, which the design's promise 3 asks of an app. That the binding never resends is shown on the SSH route; an app's own reconnect is still to be built.
 
 ## Latency and resource measurements
 
