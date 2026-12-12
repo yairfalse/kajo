@@ -1207,6 +1207,226 @@ fn two_clients_show_the_same_expected_grid_at_the_same_host_sequence() -> R<()> 
     Ok(())
 }
 
+const VIEW_FIXTURE: &str = "KAJO_TEST_VIEW_FIXTURE";
+/// The program the view proof runs inside the terminal it watches: this test binary,
+/// started by that terminal's shell. Each step ends with its name on row 8 and waits
+/// for the test to type a line.
+#[test]
+#[ignore = "a helper program, started inside a terminal by the view proof"]
+fn fixture_program_for_the_view_proof() {
+    if std::env::var_os(VIEW_FIXTURE).is_none() {
+        return;
+    }
+    let mut tty = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")
+        .unwrap();
+    let steps = [
+        // Every style the view draws, true and palette colours, blank cells with a
+        // background, wide and combining text, and a visible cursor away from the text.
+        "\x1b[2J\x1b[H\x1b[1;31mbold red\x1b[0m \x1b[3;4mitalic under\x1b[0m \x1b[7minverse\x1b[0m \
+         \x1b[9mstruck\x1b[0m \x1b[2mfaint\x1b[0m\r\n\
+         \x1b[38;2;10;200;30;48;2;40;40;90mtrue colour\x1b[0m \x1b[32;44mpalette\x1b[0m \x1b[45m   \x1b[0m\r\n\
+         wide:\u{754c}\u{754c}|combining:e\u{301}|end\r\n\
+         a line that will get shorter\
+         \x1b[7;1H\x1b[5mblink\x1b[0m \x1b[53mover\x1b[0m \x1b[8mhidden\x1b[0m\x1b[8;1Hview step 1\x1b[6;3H",
+        // Changes over that screen, which the view draws cell by cell: a hidden cursor,
+        // a wide character overwritten by two narrow ones, a shorter line, new colour on
+        // old text, a wide character where nothing was, a background taken away, and
+        // the rest of a line erased with a background colour.
+        "\x1b[?25l\x1b[3;6Hab\x1b[4;1Hshort\x1b[K\x1b[1;1H\x1b[0;34mblue\x1b[0m\x1b[5;1H\u{754c}\
+         \x1b[2;21H   \x1b[6;10H\x1b[44m\x1b[K\x1b[0m\x1b[8;1Hview step 2\x1b[K",
+        // The alternate screen, then back with the cursor shown.
+        "\x1b[?1049h\x1b[2J\x1b[Halternate\x1b[8;1Hview step 3",
+        "\x1b[?1049l\x1b[?25h\x1b[8;1Hview step 4\x1b[K",
+        // The cursor hidden again: only the view handing the terminal back can show it.
+        "\x1b[?25l\x1b[8;1Hview step 5\x1b[K",
+    ];
+    for step in steps {
+        tty.write_all(step.as_bytes()).unwrap();
+        tty.flush().unwrap();
+        let mut b = [0u8; 1];
+        while tty.read(&mut b).unwrap() == 1 && b[0] != b'\n' {}
+    }
+}
+
+/// Keeps control, or takes it again if a slow step let its 5 s lease lapse: a renewal,
+/// then an acquisition the relay refuses while the lease is still held.
+fn hold(p: &mut Peer) -> R<()> {
+    p.send(18, &[])?;
+    p.send(16, &[])
+}
+
+/// A terminal's cells as a fresh observer first receives them.
+fn cells_of(l: &Lab, id: &str) -> R<kajo_client_core::wire::View> {
+    let mut p = l.open(id, "observe")?;
+    p.until(19)?;
+    let mut v = kajo_client_core::wire::View::default();
+    v.apply(&p.until(12)?)?;
+    Ok(v)
+}
+
+type Cell = (u8, u16, String, Option<[u8; 3]>, Option<[u8; 3]>);
+/// Rows `0..rows` of `v`, `cols` cells each: width, style, text and colours. A blank
+/// cell reads as a space, as it looks.
+fn drawn(v: &kajo_client_core::wire::View, rows: usize, cols: u16) -> R<Vec<Vec<Cell>>> {
+    v.rows[..rows]
+        .iter()
+        .map(|row| {
+            let mut cells = Vec::new();
+            kajo_client_core::wire::read_cells(row, cols, |_, width, flags, text, fg, bg| {
+                let text = if text.is_empty() { " " } else { text };
+                cells.push((width, flags, text.to_owned(), fg, bg))
+            })?;
+            Ok(cells)
+        })
+        .collect()
+}
+
+/// Waits until `watched` shows `marker` on row 8 and the view running in `viewer`
+/// shows the same cells and cursor; says which rows differ if it never does.
+fn view_shows(l: &Lab, watched: &str, viewer: &str, marker: &str) -> R<()> {
+    let cursor =
+        |v: &kajo_client_core::wire::View| (v.meta[5] == 1).then_some((v.meta[2], v.meta[3]));
+    let t = Instant::now();
+    loop {
+        // A refusal for a moment (an owner busy answering) is retried like a mismatch.
+        let (host, view) = match (cells_of(l, watched), cells_of(l, viewer)) {
+            (Ok(host), Ok(view)) => (host, view),
+            (host, view) => {
+                if t.elapsed() > Duration::from_secs(8) {
+                    return Err(format!(
+                        "{marker}: no screen from the watched terminal ({:?}) or the viewer ({:?})",
+                        host.err().map(|e| e.to_string()),
+                        view.err().map(|e| e.to_string())
+                    )
+                    .into());
+                }
+                thread::sleep(Duration::from_millis(50));
+                continue;
+            }
+        };
+        let (cols, rows) = (host.meta[0], usize::from(host.meta[1]));
+        let at_marker = kajo_client_core::view::text(&host)[7] == marker;
+        let (want, got) = (drawn(&host, rows, cols)?, drawn(&view, rows, cols)?);
+        if at_marker && want == got && cursor(&host) == cursor(&view) {
+            return Ok(());
+        }
+        if t.elapsed() > Duration::from_secs(8) {
+            // Each differing cell, (width, style, text, foreground, background); at
+            // most three per row.
+            let cells: Vec<String> = (0..rows)
+                .flat_map(|y| {
+                    (0..usize::from(cols))
+                        .filter(|&x| want[y][x] != got[y][x])
+                        .take(3)
+                        .map(|x| {
+                            format!(
+                                "row {y} column {x}: host {:?} view {:?}",
+                                want[y][x], got[y][x]
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            return Err(format!(
+                "{marker} (reached: {at_marker}): cursor host {:?} view {:?}\n{}",
+                cursor(&host),
+                cursor(&view),
+                cells.join("\n")
+            )
+            .into());
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn the_attached_view_draws_the_cells_and_cursor_the_host_holds() -> R<()> {
+    let l = lab("vw")?;
+    let dir = l.d.display().to_string();
+    let watched = l.cli(&["create", "watched", &dir])?;
+    let _watched = Cleanup(&l, &watched);
+    let viewer = l.cli(&["create", "viewer", &dir])?;
+    let _viewer = Cleanup(&l, &viewer);
+    let exe = std::env::current_exe()?.display().to_string();
+    let store = l.d.join("store").display().to_string();
+    // Typed into interactive shells: no quote or control character may break them.
+    assert!(
+        !format!("{exe}{store}{}", l.bin)
+            .chars()
+            .any(|c| c == '\'' || c.is_control()),
+        "{exe} {store} {}",
+        l.bin
+    );
+    let mut w = l.attach(&watched, "control")?;
+    let mut v = l.attach(&viewer, "control")?;
+    // One row taller: the view keeps its terminal's last row for its status line.
+    hold(&mut w)?;
+    w.send(6, &[50, 0, 10, 0])?;
+    hold(&mut v)?;
+    v.send(6, &[50, 0, 11, 0])?;
+    wait_for("both sizes", || {
+        observed(&l, &watched, "rows").is_ok_and(|r| r == "10")
+            && observed(&l, &viewer, "rows").is_ok_and(|r| r == "11")
+    })?;
+    hold(&mut w)?;
+    w.send(
+        5,
+        format!("{VIEW_FIXTURE}=1 '{exe}' --ignored --exact fixture_program_for_the_view_proof --nocapture > /dev/null 2>&1\n")
+            .as_bytes(),
+    )?;
+    // The view, started by the viewer's shell, draws into the viewer's terminal, whose
+    // own engine reads it: what that terminal then holds is what a person would see.
+    // It attaches after the first step, so that one is drawn as a fresh screen.
+    wait_for("the first step", || {
+        cells_of(&l, &watched).is_ok_and(|s| kajo_client_core::view::text(&s)[7] == "view step 1")
+    })?;
+    hold(&mut v)?;
+    v.send(
+        5,
+        format!(
+            "KAJO_HOST_HOME='{store}' '{}' attach {watched} --observe\n",
+            l.bin
+        )
+        .as_bytes(),
+    )?;
+    view_shows(&l, &watched, &viewer, "view step 1")?;
+    // The status line names the role once the relay has acknowledged the attachment,
+    // which can come after the first screen.
+    wait_for("the status line", || {
+        cells_of(&l, &viewer).is_ok_and(|s| {
+            kajo_client_core::view::text(&s)[10].starts_with("observer  |  Ctrl-] d detach")
+        })
+    })?;
+    for step in ["view step 2", "view step 3", "view step 4", "view step 5"] {
+        hold(&mut w)?;
+        w.send(5, b"\n")?;
+        view_shows(&l, &watched, &viewer, step)?;
+    }
+    // Detaching gives the viewer's terminal back: its own screen, and the cursor the
+    // view hid for step 5 shown again, then its shell running commands again.
+    hold(&mut v)?;
+    v.send(5, &[29, b'd'])?;
+    wait_for("the viewer's own screen", || {
+        cells_of(&l, &viewer).is_ok_and(|s| s.meta[4] == 0 && s.meta[5] == 1)
+    })?;
+    hold(&mut v)?;
+    v.send(5, b"echo view-$((6*7))-gone\n")?;
+    wait_for("the shell's answer", || {
+        cells_of(&l, &viewer).is_ok_and(|s| {
+            kajo_client_core::view::text(&s)
+                .iter()
+                .any(|r| r == "view-42-gone")
+        })
+    })?;
+    println!(
+        "the view drew the host's cells and cursor at all five steps, and detaching handed the terminal back"
+    );
+    Ok(())
+}
+
 #[test]
 fn attaching_to_an_ended_stream_shows_its_final_screen_as_ended() -> R<()> {
     let l = lab("en")?;
