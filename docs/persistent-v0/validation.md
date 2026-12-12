@@ -176,7 +176,7 @@ Three live tests, the view running inside a second terminal, 80 columns wide:
 
 The view drawing test also checks that Ctrl-] s in an `--observe` view opens no draft.
 
-Three runs in a row of the two live tests passed on macOS arm64 and Ubuntu 24.04 aarch64 ([log](results/view-sends.log)).
+Three runs in a row of the three live tests passed on macOS arm64 and Ubuntu 24.04 aarch64 ([log](results/view-sends.log)).
 
 Unit tests cover:
 - editing the draft, including pastes and escape sequences;

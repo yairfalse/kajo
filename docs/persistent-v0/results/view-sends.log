@@ -1,54 +1,66 @@
-# Sending from the attached view: two live tests, three runs in a row on each system, one test at a time
-# (test output only; build lines left out). Tree: feat/view-sends at 8d63d43.
+# Sending from the attached view: three live tests, three runs in a row on each system, one test at a time
+# (test output only; build lines left out). Tree: feat/view-sends at 6a1ed55.
 
-## macOS 27.2.1 arm64, 2026-12-12T15:37Z, OpenSSH 10.5p1
+## macOS 27.2.1 arm64, 2026-12-12T15:47Z, OpenSSH 10.5p1
 ### run 1
 
-running 2 tests
+running 3 tests
 test in_the_view_a_line_is_sent_once_with_its_receipt_and_only_with_control ... a line sent from the view was written once with its receipt; without control nothing was; a draft outlived the terminal's end without claiming a role
+ok
+test ssh_route::over_ssh_a_draft_open_across_a_cut_shows_that_the_last_send_may_have_been_sent ... over SSH a draft open across a cut showed the last send may have been sent; the second draft was never written
 ok
 test ssh_route::over_ssh_a_send_cut_before_its_receipt_may_have_been_sent_and_is_not_resent ... over SSH a send cut before its receipt was shown as may have been sent; holding control again, the view sent nothing more and the host wrote it once
 ok
 
-test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 54 filtered out; finished in 5.43s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 54 filtered out; finished in 9.25s
 ### run 2
 
-running 2 tests
+running 3 tests
 test in_the_view_a_line_is_sent_once_with_its_receipt_and_only_with_control ... a line sent from the view was written once with its receipt; without control nothing was; a draft outlived the terminal's end without claiming a role
+ok
+test ssh_route::over_ssh_a_draft_open_across_a_cut_shows_that_the_last_send_may_have_been_sent ... over SSH a draft open across a cut showed the last send may have been sent; the second draft was never written
 ok
 test ssh_route::over_ssh_a_send_cut_before_its_receipt_may_have_been_sent_and_is_not_resent ... over SSH a send cut before its receipt was shown as may have been sent; holding control again, the view sent nothing more and the host wrote it once
 ok
 
-test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 54 filtered out; finished in 4.69s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 54 filtered out; finished in 8.90s
 ### run 3
 
-running 2 tests
+running 3 tests
 test in_the_view_a_line_is_sent_once_with_its_receipt_and_only_with_control ... a line sent from the view was written once with its receipt; without control nothing was; a draft outlived the terminal's end without claiming a role
+ok
+test ssh_route::over_ssh_a_draft_open_across_a_cut_shows_that_the_last_send_may_have_been_sent ... over SSH a draft open across a cut showed the last send may have been sent; the second draft was never written
 ok
 test ssh_route::over_ssh_a_send_cut_before_its_receipt_may_have_been_sent_and_is_not_resent ... over SSH a send cut before its receipt was shown as may have been sent; holding control again, the view sent nothing more and the host wrote it once
 ok
 
-test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 54 filtered out; finished in 4.69s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 54 filtered out; finished in 8.15s
 
-## Ubuntu 24.04 aarch64, 2026-12-12T15:38Z, OpenSSH 9.6p1 Ubuntu-3ubuntu13.20
+## Ubuntu 24.04 aarch64, 2026-12-12T15:47Z, OpenSSH 9.6p1 Ubuntu-3ubuntu13.20
 ### run 1
-running 2 tests
+running 3 tests
 test in_the_view_a_line_is_sent_once_with_its_receipt_and_only_with_control ... a line sent from the view was written once with its receipt; without control nothing was; a draft outlived the terminal's end without claiming a role
+ok
+test ssh_route::over_ssh_a_draft_open_across_a_cut_shows_that_the_last_send_may_have_been_sent ... over SSH a draft open across a cut showed the last send may have been sent; the second draft was never written
 ok
 test ssh_route::over_ssh_a_send_cut_before_its_receipt_may_have_been_sent_and_is_not_resent ... over SSH a send cut before its receipt was shown as may have been sent; holding control again, the view sent nothing more and the host wrote it once
 ok
-test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 49 filtered out; finished in 4.16s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 49 filtered out; finished in 7.80s
 ### run 2
-running 2 tests
+running 3 tests
 test in_the_view_a_line_is_sent_once_with_its_receipt_and_only_with_control ... a line sent from the view was written once with its receipt; without control nothing was; a draft outlived the terminal's end without claiming a role
+ok
+test ssh_route::over_ssh_a_draft_open_across_a_cut_shows_that_the_last_send_may_have_been_sent ... over SSH a draft open across a cut showed the last send may have been sent; the second draft was never written
 ok
 test ssh_route::over_ssh_a_send_cut_before_its_receipt_may_have_been_sent_and_is_not_resent ... over SSH a send cut before its receipt was shown as may have been sent; holding control again, the view sent nothing more and the host wrote it once
 ok
-test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 49 filtered out; finished in 4.17s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 49 filtered out; finished in 7.77s
 ### run 3
-running 2 tests
+running 3 tests
 test in_the_view_a_line_is_sent_once_with_its_receipt_and_only_with_control ... a line sent from the view was written once with its receipt; without control nothing was; a draft outlived the terminal's end without claiming a role
+ok
+test ssh_route::over_ssh_a_draft_open_across_a_cut_shows_that_the_last_send_may_have_been_sent ... over SSH a draft open across a cut showed the last send may have been sent; the second draft was never written
 ok
 test ssh_route::over_ssh_a_send_cut_before_its_receipt_may_have_been_sent_and_is_not_resent ... over SSH a send cut before its receipt was shown as may have been sent; holding control again, the view sent nothing more and the host wrote it once
 ok
-test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 49 filtered out; finished in 4.27s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 49 filtered out; finished in 8.01s
