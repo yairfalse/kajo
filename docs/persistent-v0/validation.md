@@ -52,7 +52,7 @@ Each of these checks was broken on purpose, one at a time, and its test failed: 
 
 ## Input receipts
 
-Step 2 of [Salomoniko](../salomoniko.md), as decided in [input receipts](../input-receipts.md): what happened to submitted text. Measured on macOS arm64 and on Linux aarch64 with the pinned engines: three consecutive runs each at bd4afcf, all passing ([macOS log](results/mac-input-receipts.log), [Linux log](results/linux-input-receipts.log)); before that, six per system at 69534a6, all passing.
+Step 2 of [Salomoniko](../salomoniko.md), as decided in [input receipts](../input-receipts.md): what happened to submitted text. Measured on macOS arm64 and on Linux aarch64 with the pinned engines: three consecutive runs each at cb6d658, all passing, the handoff tests included ([macOS log](results/mac-input-receipts.log), [Linux log](results/linux-input-receipts.log)); before that, three per system at bd4afcf and six at 69534a6, all passing.
 
 | Case | Test | What it does not establish |
 |---|---|---|
