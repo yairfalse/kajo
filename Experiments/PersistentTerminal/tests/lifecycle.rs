@@ -3128,12 +3128,25 @@ fn the_mac_app_cursor_shows_on_a_full_block_and_an_unassigned_character_is_not_b
     // On a lower half block the block shows through, in the ground colour: Signal above,
     // ground below, as in a progress bar under the cursor.
     let Painted {
+        report,
         controller,
         w,
         cw,
         ch,
         ..
     } = painted("mh", "printf 'h \\342\\226\\204\\033[D'\nsleep 3\n")?;
+    // This terminal's own row and cursor, not the first one's.
+    let y = report["drawn"]["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|r| r.as_str().unwrap_or("").starts_with("h "))
+        .ok_or(format!("no output row in {report}"))?;
+    assert_eq!(
+        report["drawn"]["cursor"],
+        serde_json::json!([2, y]),
+        "{report}"
+    );
     let half = |rows: std::ops::Range<usize>| {
         rows.flat_map(|dy| (0..cw).map(move |dx| (dx, dy)))
             .map(|(dx, dy)| pixel(&controller, w, 2 * cw + dx, y * ch + dy))
