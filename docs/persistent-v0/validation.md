@@ -71,6 +71,8 @@ Each part was broken on purpose, one at a time, and the test failed at the step 
 
 The output of those breaks was not logged.
 
+It passed three runs in a row on macOS arm64 and on Ubuntu 24.04 aarch64; on Linux, breaking how the view draws blank cells after a change also failed it. Each run takes about a second.
+
 Not checked:
 - a view smaller than the host's terminal, where the view cuts rows and columns off;
 - a wide character in the last column, which the view leaves out;
