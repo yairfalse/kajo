@@ -149,14 +149,14 @@ Ctrl-] s opens a draft on the view's status line:
 - **A paste stays in the draft whole.** Its line breaks stay (a CR LF is one, even split across reads), and its other control characters, DEL included, are dropped. Nothing in a paste cancels, deletes or sends.
 - **Enter submits it once** through the receipt-bearing `SUBMIT`, followed by a carriage return. It does so only while the view holds control. Without control, or offline, Enter says why and keeps the draft.
 - **The status line says what the receipt says:** written with its byte count, partly written, refused, busy or duplicate.
-- **A new draft shows the last outcome as its note,** and a receipt that arrives while typing replaces the draft's older note, so no outcome goes unseen. Cancelling a draft brings the key hints back once that outcome is final. The role is drawn again only while live; after a loss or an end, the status line keeps saying so.
-- **An attachment asked for with `--observe` is offered only the keys it can use:** detach and history.
+- **A new draft shows the last outcome as its note,** and any new outcome (a receipt, a loss, an end) replaces the draft's older note, so no outcome goes unseen. Cancelling a draft brings the key hints back once that outcome is final. The role is drawn again only while live; after a loss or an end, the status line keeps saying so.
+- **An attachment asked for with `--observe` is offered only the keys it can use:** detach and history. Ctrl-] s there opens no draft; it says the view only observes.
 - **"May have been sent; not resent"** when the connection is lost, or the stream ends, before the receipt. That includes a stream that ends after a failed write, where a receipt read while draining is not applied.
 - **Nothing is resent,** after a reconnect either.
 - **The view asks each new connection's host whether it confirms sends.** A relay older than receipts refuses that question as an unknown operation; then Send is off, Enter says so, and the refusal is not shown as news. A host that has not answered within 5 s is said not to have.
-- **The draft line keeps its note whole.** The draft gives way, keeping its end. The status line is measured in screen columns, wide text counting two.
+- **Notes beside a draft are short labels,** such as "last: may have been sent" or "take control first: Ctrl-] a". The status line, outside a draft, gives the outcome in full. A note is cut before the draft gets fewer than 8 columns, so what is typed always shows, keeping its end. The status line is measured in screen columns, wide text counting two.
 
-Two live tests, the view running inside a second terminal, 80 columns wide:
+Three live tests, the view running inside a second terminal, 80 columns wide:
 - **`in_the_view_a_line_is_sent_once_with_its_receipt_and_only_with_control`** (local).
   - While the draft is open, nothing reaches the terminal.
   - Enter writes the line once: the host counts its 19 bytes, the command appears once and its output once, and the status line reads "Sent: written, 19 bytes".
@@ -169,6 +169,12 @@ Two live tests, the view running inside a second terminal, 80 columns wide:
   - The proxy holds the way back, so the line reaches the host and the host writes it, but the receipt never arrives; then the connection is cut.
   - The view says the send may have been sent, and keeps saying so after it reattaches as an observer.
   - The view then takes control again: an observer could not have resent anything, so this is what shows nothing was kept to resend. The host's count stays at one line, and its output appears once.
+- **`over_ssh_a_draft_open_across_a_cut_shows_that_the_last_send_may_have_been_sent`.**
+  - While the first send's receipt is held, a second draft's Enter is refused ("last send awaits its receipt").
+  - The connection is cut. That draft's note turns to "last: may have been sent".
+  - After control is taken again, the host has written only the first line, once.
+
+The view drawing test also checks that Ctrl-] s in an `--observe` view opens no draft.
 
 Three runs in a row of the two live tests passed on macOS arm64 and Ubuntu 24.04 aarch64 ([log](results/view-sends.log)).
 
@@ -187,6 +193,9 @@ These were broken on purpose, one at a time, on macOS, and each break failed a t
 - **Drawing the role again on every cancel.** After the end, the status line then claimed a role.
 - **Leaving the last outcome out of the draft's note.**
 - **A pasted CR LF split across reads counted twice.** Caught by the unit test.
+- **Keeping an older note across a loss.**
+- **Notes beside the draft at full length.** The draft had no room.
+- **An `--observe` view opening drafts.**
 
 Not checked:
 - **A partly written, busy or duplicate receipt in the view.** Only their wording is unit-tested; the owner's receipts themselves are tested in [Input receipts](#input-receipts).
