@@ -433,16 +433,17 @@ pub(super) fn front(mut a: Vec<String>) -> Result<()> {
             Some("--observe") => "observe",
             _ => return Err(bad(HELP)),
         };
-        a.truncate(2);
-        a.push(policy.into());
+        interactive(alias.as_deref(), &a[1], policy)?;
+        if let Some(id) = created {
+            println!("Detached. Reattach with this handle: {id}");
+        }
+        return Ok(());
     }
     let mut c = start(alias.as_deref())?;
     let mut w = c.stdin.take().unwrap();
     let mut r = c.stdout.take().unwrap();
     send(&mut w, CAPS, 0, &serde_json::to_vec(&a)?)?;
-    let res = if attach {
-        interactive(&mut w, r)
-    } else {
+    let res = {
         let (k, _, b) = super::protocol::read(&mut r)?;
         if k == ACK {
             let (out, partial) = management_output(&a[0], &b)?;
@@ -456,14 +457,8 @@ pub(super) fn front(mut a: Vec<String>) -> Result<()> {
         }
     };
     drop(w);
-    if attach && res.is_err() {
-        let _ = c.kill();
-    }
     let x = c.wait()?;
     res?;
-    if let Some(id) = created {
-        println!("Detached. Reattach with this handle: {id}");
-    }
     if !x.success() {
         return Err(bad("connection ended without confirmation"));
     }
@@ -1073,8 +1068,121 @@ impl Keys {
         Ok(true)
     }
 }
-fn interactive(w: &mut impl Write, mut reader: impl Read + Send + 'static) -> Result<()> {
-    let (k, _, b) = super::protocol::read(&mut reader)?;
+/// One connection to the relay: its process and the writing end of its input.
+/// Dropping it kills the relay; `finish` lets it end by itself.
+struct Link {
+    child: Child,
+    w: Option<std::process::ChildStdin>,
+}
+impl Link {
+    fn writer(&mut self) -> &mut std::process::ChildStdin {
+        self.w.as_mut().expect("a link writes until it is finished")
+    }
+    /// Closes the relay's input and waits for it: whether it ended cleanly.
+    fn finish(mut self) -> bool {
+        drop(self.w.take());
+        self.child.wait().is_ok_and(|s| s.success())
+    }
+}
+impl Drop for Link {
+    fn drop(&mut self) {
+        if self.w.take().is_some() {
+            let _ = self.child.kill();
+        }
+        let _ = self.child.wait();
+    }
+}
+/// Frames from the relay, tagged with the number of the connection that read them.
+type Tagged = (u64, Incoming);
+/// Starts a relay and asks it to attach `handle` under `policy`. Its frames reach
+/// `tx` tagged with `number`, and each one pokes `notify`.
+fn link(
+    alias: Option<&str>,
+    handle: &str,
+    policy: &str,
+    number: u64,
+    tx: &mpsc::SyncSender<Tagged>,
+    notify: &UnixStream,
+) -> Result<Link> {
+    let mut child = start(alias)?;
+    let mut reader = child.stdout.take().expect("piped output");
+    let mut link = Link {
+        w: child.stdin.take(),
+        child,
+    };
+    let (tx, mut notify) = (tx.clone(), notify.try_clone()?);
+    send(
+        link.writer(),
+        CAPS,
+        0,
+        &serde_json::to_vec(&["attach", handle, policy])?,
+    )?;
+    thread::spawn(move || {
+        loop {
+            let r = super::protocol::read(&mut reader);
+            let done = r.is_err();
+            if tx.send((number, r)).is_err() || notify.write_all(&[1]).is_err() || done {
+                break;
+            }
+        }
+    });
+    Ok(link)
+}
+/// Where the attached view's connection stands.
+#[derive(Clone, Copy)]
+enum Phase {
+    Live,
+    /// Reattaching after a loss: waiting for the profile, then for a whole screen.
+    Reattaching {
+        since: Instant,
+        profile: bool,
+        delay: Duration,
+    },
+    /// Lost; the next attempt is at `at`.
+    Waiting {
+        at: Instant,
+        delay: Duration,
+    },
+    /// The host answered a reattachment with a refusal: no more attempts.
+    Refused,
+}
+const FIRST_RETRY: Duration = Duration::from_secs(1);
+const LAST_RETRY: Duration = Duration::from_secs(10);
+/// A reattachment that has not shown a screen by then counts as lost.
+const REATTACH_LIMIT: Duration = Duration::from_secs(15);
+/// Ends the attached view. A relay that is live is asked to end and must confirm;
+/// one still reattaching is stopped.
+fn done(link: Option<Link>, phase: Phase) -> Result<()> {
+    match (link, phase) {
+        (Some(l), Phase::Live) => {
+            if l.finish() {
+                Ok(())
+            } else {
+                Err(bad("connection ended without confirmation"))
+            }
+        }
+        _ => Ok(()),
+    }
+}
+/// The attached view. After a lost connection it reattaches on its own, always as an
+/// observer, keeping the last screen until a whole new one arrives; what was typed
+/// meanwhile is dropped, never sent later. An end or a refusal from the host stops it.
+fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<()> {
+    let again = if policy == "observe" {
+        "observe"
+    } else {
+        "interactive"
+    };
+    let (tx, rx) = mpsc::sync_channel::<Tagged>(8);
+    use std::os::fd::AsRawFd;
+    let (notify, mut wake) = UnixStream::pair()?;
+    let mut link = Some(self::link(alias, handle, policy, 0, &tx, &notify)?);
+    let first = || -> Result<(u8, u64, Vec<u8>)> {
+        rx.recv()
+            .map_err(|_| bad("disconnected; execution outcome unknown"))?
+            .1
+    };
+    let (k, _, b) = first()?;
     if k != CAPS || b != PROFILE {
         return Err(if k == ERR {
             bad(&clean(&b))
@@ -1082,15 +1190,16 @@ fn interactive(w: &mut impl Write, mut reader: impl Read + Send + 'static) -> Re
             bad("incompatible attachment profile")
         });
     }
-    let (k, seq, p) = super::protocol::read(&mut reader)?;
+    let (k, seq, p) = first()?;
     if k != ROWS {
         return Err(bad("missing initial viewport"));
     }
     let mut replica = view::Replica::default();
-    let attachment = replica.attach();
+    let mut attachment = replica.attach();
     replica
         .frame(attachment, k, seq, &p)
         .map_err(|e| refused(&e))?;
+    wake.set_nonblocking(true)?;
     let _signals = signals::Guard::install()?;
     let _tty = Tty::new()?;
     {
@@ -1098,19 +1207,9 @@ fn interactive(w: &mut impl Write, mut reader: impl Read + Send + 'static) -> Re
         out.write_all(b"\x1b[?1049h\x1b[?2004h")?;
         out.flush()?;
     }
-    let (tx, rx) = mpsc::sync_channel(8);
-    use std::os::fd::AsRawFd;
-    let (mut notify, mut wake) = UnixStream::pair()?;
-    wake.set_nonblocking(true)?;
-    thread::spawn(move || {
-        loop {
-            let r = super::protocol::read(&mut reader);
-            let done = r.is_err();
-            if tx.send(r).is_err() || notify.write_all(&[1]).is_err() || done {
-                break;
-            }
-        }
-    });
+    let mut number = 0u64;
+    let mut phase = Phase::Live;
+    let mut reconnected = false;
     let mut geo = geometry();
     let mut ctl = false;
     let mut notice = "Connecting".to_owned();
@@ -1123,17 +1222,90 @@ fn interactive(w: &mut impl Write, mut reader: impl Read + Send + 'static) -> Re
     paint(&Default::default(), replica.grid(), &notice, geo, true)?;
     loop {
         if signals::STOP.load(std::sync::atomic::Ordering::Relaxed) {
-            return Ok(());
+            return done(link, phase);
         }
         let mut old = None;
         let mut redraw = false;
-        for _ in 0..if ended { 0 } else { 8 } {
-            let msg = match rx.try_recv() {
+        if let Phase::Waiting { at, delay } = phase
+            && Instant::now() >= at
+        {
+            number += 1;
+            match self::link(alias, handle, again, number, &tx, &notify) {
+                Ok(l) => {
+                    link = Some(l);
+                    phase = Phase::Reattaching {
+                        since: Instant::now(),
+                        profile: false,
+                        delay,
+                    };
+                }
+                Err(_) => {
+                    let delay = (delay * 2).min(LAST_RETRY);
+                    phase = Phase::Waiting {
+                        at: Instant::now() + delay,
+                        delay,
+                    };
+                }
+            }
+        }
+        let mut lost =
+            matches!(phase, Phase::Reattaching { since, .. } if since.elapsed() > REATTACH_LIMIT);
+        for _ in 0..if ended || lost { 0 } else { 8 } {
+            let (from, msg) = match rx.try_recv() {
                 Ok(m) => m,
-                Err(mpsc::TryRecvError::Empty) => break,
-                Err(_) => return Err(bad("disconnected; execution outcome unknown")),
+                Err(_) => break,
             };
-            let (k, n, p) = msg.map_err(|_| bad("disconnected; execution outcome unknown"))?;
+            // Anything a superseded connection still delivers is stale.
+            if from != number || link.is_none() {
+                continue;
+            }
+            let Ok((k, n, p)) = msg else {
+                lost = true;
+                break;
+            };
+            match phase {
+                Phase::Reattaching {
+                    since,
+                    profile: false,
+                    delay,
+                } if k == CAPS && p == PROFILE => {
+                    phase = Phase::Reattaching {
+                        since,
+                        profile: true,
+                        delay,
+                    };
+                    continue;
+                }
+                // Reattached: a whole new screen replaces the kept one.
+                Phase::Reattaching { profile: true, .. } if k == ROWS => {
+                    attachment = replica.attach();
+                    replica
+                        .frame(attachment, ROWS, n, &p)
+                        .map_err(|e| refused(&e))?;
+                    phase = Phase::Live;
+                    reconnected = true;
+                    notice = "Reattached; observing | Ctrl-] d detach".into();
+                    old = Some(Default::default());
+                    redraw = true;
+                    continue;
+                }
+                Phase::Reattaching { .. } => {
+                    notice = if k == ERR {
+                        format!(
+                            "The host refused to reattach: {} | Ctrl-] d detach",
+                            clean(&p)
+                        )
+                    } else {
+                        "The host's answer to reattaching was not a screen | Ctrl-] d detach".into()
+                    };
+                    link = None;
+                    phase = Phase::Refused;
+                    redraw = true;
+                    break;
+                }
+                Phase::Waiting { .. } | Phase::Refused => continue,
+                Phase::Live => {}
+            }
             match k {
                 ROWS => {
                     old.get_or_insert_with(|| replica.grid().clone());
@@ -1145,11 +1317,19 @@ fn interactive(w: &mut impl Write, mut reader: impl Read + Send + 'static) -> Re
                 ACK => {
                     ctl = p == b"controller";
                     notice = format!(
-                        "{}  |  Ctrl-] d detach, a control, r release, h history",
-                        clean(&p)
+                        "{}{}  |  Ctrl-] d detach, a control, r release, h history",
+                        clean(&p),
+                        if std::mem::take(&mut reconnected) {
+                            " (reconnected)"
+                        } else {
+                            ""
+                        }
                     );
-                    if ctl && !write_failed {
-                        write_failed = resize(w, geo).is_err();
+                    if ctl
+                        && !write_failed
+                        && let Some(l) = link.as_mut()
+                    {
+                        write_failed = resize(l.writer(), geo).is_err();
                     }
                     redraw = true
                 }
@@ -1199,19 +1379,53 @@ fn interactive(w: &mut impl Write, mut reader: impl Read + Send + 'static) -> Re
                 _ => return Err(bad("invalid update")),
             }
         }
-        if !ended && ctl && !write_failed && heartbeat.elapsed() >= Duration::from_secs(1) {
-            write_failed = send(w, RENEW, 0, &[]).is_err();
+        if !ended
+            && ctl
+            && !write_failed
+            && heartbeat.elapsed() >= Duration::from_secs(1)
+            && let Some(l) = link.as_mut()
+        {
+            write_failed = send(l.writer(), RENEW, 0, &[]).is_err();
             heartbeat = Instant::now();
         }
-        if write_failed && !ended {
-            // The relay's read half can close before its last rows reach our reader.
-            // No further writes or retries: finish only on an actual host END.
-            drain_end(&rx, &mut replica, attachment)?;
-            ended = true;
+        if write_failed && !ended && !lost {
+            // The relay's read half can close before its last rows reach our reader:
+            // apply what it already sent, and end only on an actual host END.
+            if drain_end(&rx, number, &mut replica, attachment)? {
+                ended = true;
+                ctl = false;
+                page = None;
+                old = Some(Default::default());
+                notice =
+                    "Terminal stream ended; last delivery unconfirmed | Ctrl-] d detach".into();
+                redraw = true;
+            } else {
+                lost = true;
+            }
+        }
+        if lost {
+            // Never resend: keys typed while in control may or may not have arrived.
+            let unconfirmed = ctl || write_failed;
+            let delay = match phase {
+                Phase::Reattaching { delay, .. } => (delay * 2).min(LAST_RETRY),
+                _ => FIRST_RETRY,
+            };
+            link = None;
+            replica.lost(attachment, "connection lost");
             ctl = false;
+            write_failed = false;
             page = None;
+            phase = Phase::Waiting {
+                at: Instant::now() + delay,
+                delay,
+            };
+            notice = if unconfirmed {
+                "Connection lost; your last keys may not have arrived. Reconnecting | Ctrl-] d detach"
+            } else {
+                "Connection lost; reconnecting | Ctrl-] d detach"
+            }
+            .into();
             old = Some(Default::default());
-            notice = "Terminal stream ended; last delivery unconfirmed | Ctrl-] d detach".into();
             redraw = true;
         }
         let desired = if ctl && !ended && page.is_none() {
@@ -1240,7 +1454,10 @@ fn interactive(w: &mut impl Write, mut reader: impl Read + Send + 'static) -> Re
         let changed = g != geo;
         if changed {
             geo = g;
-            if ctl && resize(w, geo).is_err() {
+            if ctl
+                && let Some(l) = link.as_mut()
+                && resize(l.writer(), geo).is_err()
+            {
                 write_failed = true;
                 continue;
             }
@@ -1310,7 +1527,7 @@ fn interactive(w: &mut impl Write, mut reader: impl Read + Send + 'static) -> Re
         let n = if f[0].revents != 0 {
             let n = std::io::stdin().read(&mut bytes)?;
             if n == 0 {
-                return Ok(());
+                return done(link, phase);
             }
             n
         } else {
@@ -1331,26 +1548,28 @@ fn interactive(w: &mut impl Write, mut reader: impl Read + Send + 'static) -> Re
                     b'R' => (last, u64::MAX),
                     _ => continue,
                 };
-                write_failed = page_request(w, s, limit, t).is_err();
+                if let Some(l) = link.as_mut() {
+                    write_failed = page_request(l.writer(), s, limit, t).is_err();
+                }
             }
             continue;
         }
+        let live = matches!(phase, Phase::Live);
         if !keys.next(&bytes[..n], rc == 0, |op, b| {
-            if write_failed {
+            // Not connected: dropped here, never kept to send later.
+            let Some(l) = link.as_mut().filter(|_| live && !write_failed) else {
                 return Ok(());
-            }
+            };
             if op == PAGE && !ended {
-                write_failed = page_request(w, last, limit, u64::MAX).is_err();
+                write_failed = page_request(l.writer(), last, limit, u64::MAX).is_err();
                 return Ok(());
             }
             if !ended && (ctl || op == ACQUIRE || op == RELEASE) {
-                write_failed = send(w, op, 0, b).is_err();
-                Ok(())
-            } else {
-                Ok(())
+                write_failed = send(l.writer(), op, 0, b).is_err();
             }
+            Ok(())
         })? {
-            return Ok(());
+            return done(link, phase);
         }
     }
 }
@@ -1362,30 +1581,36 @@ fn refused(e: &view::Refused) -> std::io::Error {
         view::Refused::Lost(why) => bad(&format!("{}; reattach", clean(why.as_bytes()))),
     }
 }
-/// After our write side failed: keep applying what the host already sent, and finish
-/// only on an actual end from it.
+/// After our write side failed: keep applying what connection `number` already sent.
+/// True on an actual end from the host; false when the connection is gone without
+/// one, so the outcome is unknown.
 fn drain_end(
-    rx: &mpsc::Receiver<Incoming>,
+    rx: &mpsc::Receiver<Tagged>,
+    number: u64,
     replica: &mut view::Replica,
     attachment: u64,
-) -> Result<()> {
+) -> Result<bool> {
     let deadline = Instant::now() + Duration::from_secs(2);
-    let unknown = || bad("connection lost; last input delivery and execution outcome unknown");
     loop {
-        let remaining = deadline
-            .checked_duration_since(Instant::now())
-            .ok_or_else(unknown)?;
-        let (kind, n, payload) = rx
-            .recv_timeout(remaining)
-            .map_err(|_| unknown())?
-            .map_err(|_| unknown())?;
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Ok(false);
+        };
+        let Ok((from, frame)) = rx.recv_timeout(remaining) else {
+            return Ok(false);
+        };
+        if from != number {
+            continue;
+        }
+        let Ok((kind, n, payload)) = frame else {
+            return Ok(false);
+        };
         match kind {
             ROWS | END | ERR => {
                 replica
                     .frame(attachment, kind, n, &payload)
                     .map_err(|e| refused(&e))?;
                 if kind == END {
-                    return Ok(());
+                    return Ok(true);
                 }
             }
             ACK | PAGE | FEATURES | RECEIPT => {}
@@ -1441,43 +1666,55 @@ mod final_frames {
     fn closed_input_keeps_final_rows_and_requires_explicit_end() {
         let (tx, rx) = mpsc::channel();
         let update = wire::delta([1, 1, 0, 0, 0, 0, 0, 0, 0, 0], &[(0, row(b'X'))]);
-        tx.send(Ok((ROWS, 8, update))).unwrap();
-        tx.send(Ok((END, 9, vec![]))).unwrap();
+        tx.send((3, Ok((ROWS, 8, update)))).unwrap();
+        tx.send((3, Ok((END, 9, vec![])))).unwrap();
         drop(tx);
         let (mut r, g) = live_at(7);
-        drain_end(&rx, &mut r, g).unwrap();
+        assert!(drain_end(&rx, 3, &mut r, g).unwrap());
         assert_eq!(r.grid().rows, vec![row(b'X')]);
         assert_eq!(r.status(), view::Status::Ended { seq: 9 });
-        // No end at all: the outcome stays unknown.
-        let (_tx, rx) = mpsc::channel::<Incoming>();
+        // No end at all: the connection is lost and the outcome stays unknown.
+        let (_tx, rx) = mpsc::channel::<Tagged>();
         let (mut r, g) = live_at(7);
         drop(_tx);
-        assert!(drain_end(&rx, &mut r, g).is_err());
+        assert!(!drain_end(&rx, 3, &mut r, g).unwrap());
+        assert!(matches!(r.status(), view::Status::Live { seq: 7 }));
         // An end that skips a sequence is a gap, not a final screen.
         let (tx, rx) = mpsc::channel();
-        tx.send(Ok((END, 10, vec![]))).unwrap();
+        tx.send((3, Ok((END, 10, vec![])))).unwrap();
         let (mut r, g) = live_at(7);
-        assert!(drain_end(&rx, &mut r, g).is_err());
+        assert!(drain_end(&rx, 3, &mut r, g).is_err());
+    }
+    #[test]
+    fn while_draining_frames_from_a_superseded_connection_are_ignored() {
+        let (tx, rx) = mpsc::channel();
+        let stale = wire::delta([1, 1, 0, 0, 0, 0, 0, 0, 0, 0], &[(0, row(b'S'))]);
+        tx.send((2, Ok((ROWS, 8, stale)))).unwrap();
+        tx.send((2, Ok((END, 9, vec![])))).unwrap();
+        tx.send((3, Ok((END, 8, vec![])))).unwrap();
+        let (mut r, g) = live_at(7);
+        assert!(drain_end(&rx, 3, &mut r, g).unwrap());
+        assert_eq!(r.grid().rows, vec![row(b'A')]);
+        assert_eq!(r.status(), view::Status::Ended { seq: 8 });
     }
     #[test]
     fn while_draining_a_refused_command_is_ignored_and_an_error_from_the_owner_is_not() {
         let (tx, rx) = mpsc::channel();
-        tx.send(Ok((ERR, 0, b"read-only: take control first".to_vec())))
+        tx.send((0, Ok((ERR, 0, b"read-only: take control first".to_vec()))))
             .unwrap();
-        tx.send(Ok((END, 8, vec![]))).unwrap();
+        tx.send((0, Ok((END, 8, vec![])))).unwrap();
         let (mut r, g) = live_at(7);
-        drain_end(&rx, &mut r, g).unwrap();
+        assert!(drain_end(&rx, 0, &mut r, g).unwrap());
         assert_eq!(r.status(), view::Status::Ended { seq: 8 });
         let (tx, rx) = mpsc::channel();
-        tx.send(Ok((
-            ERR,
-            8,
-            b"cell outside supported projection limits".to_vec(),
-        )))
+        tx.send((
+            0,
+            Ok((ERR, 8, b"cell outside supported projection limits".to_vec())),
+        ))
         .unwrap();
-        tx.send(Ok((END, 9, vec![]))).unwrap();
+        tx.send((0, Ok((END, 9, vec![])))).unwrap();
         let (mut r, g) = live_at(7);
-        let e = drain_end(&rx, &mut r, g).unwrap_err();
+        let e = drain_end(&rx, 0, &mut r, g).unwrap_err();
         assert!(e.to_string().contains("projection"), "{e}");
         assert!(matches!(r.status(), view::Status::LastSeen { seq: 7, .. }));
     }
