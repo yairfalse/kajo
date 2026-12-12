@@ -40,7 +40,7 @@ persistent-test:
 # threads, the environment, standard input or output, or OS handles. Needs, once:
 # rustup target add aarch64-apple-ios.
 CORE = Experiments/PersistentTerminal/client-core
-CORE_WORDS = process|net|os|fs|thread|env|path|include|stdin|stdout|stderr|print|println|eprint|eprintln|dbg
+CORE_WORDS = process|net|os|fs|thread|env|option_env|path|include|include_str|include_bytes|stdin|stdout|stderr|print|println|eprint|eprintln|dbg
 client-core-check: client-core-words client-core-deps client-core-symbols
 	$(CARGO) test --locked --manifest-path $(CORE)/Cargo.toml
 
@@ -66,8 +66,12 @@ client-core-symbols:
 	@dir=$$($(CARGO) metadata --format-version 1 --no-deps --manifest-path $(CORE)/Cargo.toml | sed -E 's/.*"target_directory":"([^"]*)".*/\1/'); \
 	  lib="$$dir/aarch64-apple-ios/debug/libkajo_client_core.rlib"; \
 	  test -f "$$lib" || { echo "client core: no iOS library at $$lib" >&2; exit 1; }; \
-	  syms=$$(nm -u -C "$$lib" 2>/dev/null); \
-	  test -n "$$syms" || { echo "client core: could not read the iOS library's symbols" >&2; exit 1; }; \
+	  out=$$(nm -u -C "$$lib" 2>&1); rc=$$?; \
+	  test $$rc = 0 || { printf '%s\n' "$$out" >&2; echo "client core: nm failed on the iOS library" >&2; exit 1; }; \
+	  syms=$$(printf '%s\n' "$$out" | grep -v ': no symbols$$'); \
+	  ! printf '%s\n' "$$syms" | grep -q -E 'nm: (error|warning)' || { printf '%s\n' "$$syms" | grep -E 'nm: (error|warning)' >&2; echo "client core: nm reported a problem" >&2; exit 1; }; \
+	  printf '%s\n' "$$syms" | grep -q 'core::' || { echo "client core: no Rust symbols read from the iOS library" >&2; exit 1; }; \
+	  ! printf '%s\n' "$$syms" | grep -q -E '(^|[[:space:]])_+(ZN[0-9]|R[A-Z][A-Za-z0-9_]*)' || { echo "client core: nm left symbols undemangled" >&2; exit 1; }; \
 	  hits=$$(printf '%s\n' "$$syms" | grep -E 'std::(process|net|fs|thread|env|os|io::stdio)|std::sys::'); \
 	  test -z "$$hits" || { printf '%s\n' "$$hits" >&2; \
 	  echo "client core: its iOS build calls processes, network, files, threads, environment, standard I/O or OS code; see docs/platform-boundary.md" >&2; exit 1; }
