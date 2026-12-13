@@ -12,9 +12,11 @@ the window or a prompt is visible; neither of those was measured.
 | Kajo before, against Ghostty | 228.4 ms (207.7–233.9); Ghostty 187.3 ms (176.0–195.1) |
 | Kajo before and after, same run | 224.2 ms (205.5–232.9) before; 163.2 ms (153.8–271.3) after |
 | Kajo after, against Ghostty | 162.9 ms (133.5–166.9); Ghostty 180.9 ms (179.0–195.1) |
+| Kajo before and after, with the socket bound first | 203.5 ms (184.6–229.2) before; 163.1 ms (149.3–179.9) after |
 
-Writing and drawing the 1,040 KiB stayed between 10 and 22 ms for both apps in every
-run, and idle CPU at 0.01–0.03% of a core.
+Writing the 1,040 KiB into the PTY until `tcdrain` returned stayed between 10 and 22 ms
+for both apps in every run (the host had read it; no drawn frame is observed), and idle
+CPU at 0.01–0.03% of a core.
 
 Why it was slower: a Time Profiler trace of a launch (`xctrace`, `Time Profiler`)
 showed the shell forked at about 212 ms, after `applicationDidFinishLaunching` had
@@ -24,8 +26,9 @@ while rendering that frame (layout, Core Animation commit). The deck now starts 
 when it opens it, about 105 ms in at launch; the fast renderer still waits for the
 window. Restoring a workspace holds that and starts only the tab it shows; the other
 tabs' panes start when first shown, as before. The view resizes a shell started early
-as usual once laid out. The publication listener now starts before the first shell, so
-a `kajo` command in a shell's startup files finds its socket.
+as usual once laid out. The publication socket is now bound, synchronously and in about a
+millisecond, before the first shell starts, so a `kajo` command in a shell's startup
+files connects; its request waits in the socket's backlog until served.
 
 The rest of the launch, for the next round: creating the application (about 37 ms)
 and the window (about 20 ms) are AppKit's; the main menu's customisation takes about
@@ -39,6 +42,8 @@ read and the run failed. The workload now stays until that reading.
 Checked: the deck probe now checks that a new pane's shell is running when `openShell`
 returns, and the workspace probe that a restore starts the tab it shows and not the
 hidden one; each failed when broken (no early start; a restore starting every tab).
+The desktop test's zsh publishes through the CLI from its startup file, and that
+publication must succeed; with the listener started after the window, it failed.
 The terminal, workspace, repository, shortcut and deck probes (`make test-terminal`),
 `make test` and `make test-desktop` pass. Footprints varied between runs (44–172 MiB
 after output) and are not claimed. Not measured: the `--typing-probe` (keypress to
