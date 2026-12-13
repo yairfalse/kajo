@@ -1,3 +1,54 @@
+# A shell ready before the window is drawn (macOS)
+
+Measured on 2026-12-13, macOS 27.2.1 on an M4 Pro, against Ghostty 1.4.0, with
+`kajo-tests --compare-terminal` and `--compare-kajo`: five alternating fresh
+launches per app, isolated data folders, a 1,040 KiB workload. "PTY ready" is from
+launching the app to the shell (the workload) starting on its PTY.
+
+| Build | PTY ready, median (range) | 1,040 KiB write and drain | Idle CPU |
+| --- | ---: | ---: | ---: |
+| Ghostty 1.4.0 | 187.3 ms (176.0–195.1); 195.1 ms (184.7–259.9) on a second run | 13.7 ms; 20.4 ms | 0.01% |
+| Kajo before | 228.4 ms (207.7–233.9); 232.9 ms (230.5–248.1) | 12.3 ms; 12.8 ms | 0.01% |
+| Kajo after | 163.3 ms (142.1–280.7); 157.4 ms (138.9–171.2) | 11.0 ms; 13.1 ms | 0.02–0.03% |
+
+Why it was slower: a Time Profiler trace of a launch (`xctrace`, `Time Profiler`)
+showed the shell forked at about 212 ms, after `applicationDidFinishLaunching` had
+ended at about 157 ms. A terminal started its process from `viewDidMoveToWindow`, in a
+block queued behind the window's first frame, and SwiftUI adds the terminal view only
+while rendering that frame (layout, Core Animation commit). The deck now starts the
+pane it opens for display at once, about 105 ms in at launch; the fast renderer still
+waits for the window, and any other pane still starts when first shown. The view
+resizes the shell as usual once laid out. The shell is ready before the window is
+drawn, and the first frame can already show its prompt.
+
+The rest of the launch, for the next round: creating the application (about 37 ms)
+and the window (about 20 ms) are AppKit's; the main menu's customisation takes about
+11 ms; setting the SwiftUI content view about 21 ms and SwiftUI layout during the
+first frame about 30 ms.
+
+The comparison itself had broken: its workload exited right after its output, and
+Ghostty 1.4.0 quits with its last window, so the footprint after output could not be
+read and the run failed. The workload now stays until that reading.
+
+Checked: the terminal, workspace, repository, shortcut and deck probes
+(`make test-terminal`), `make test` and `make test-desktop` pass. Footprints varied
+between runs (44–172 MiB after output) and are not claimed. Not measured: the
+`--typing-probe` (keypress to Metal echo) failed on this Mac in this session with "No
+rendered frame after PTY echo" for the build before the change as well as after, so it
+says nothing about either; the 2.5 ms measured in an earlier round stands unrechecked.
+
+## Kajo next to Ghostty, the same screen
+
+The same demo (box drawing, blocks and shades, the sixteen colours, bold, italic, dim,
+inverse, the underline styles, wide characters, a Powerline wedge) in both windows,
+captured with `screencapture -l` of each app's own window: Kajo's lines join, its
+blocks fill, its heavy lines are heavy and its cursor is the Signal block. One
+difference: a curly underline (SGR 4:3, which editors use for spelling and
+diagnostics) is a wave in Ghostty and reads as dots in Kajo. SwiftTerm's Metal
+renderer (`appendUnderlineSegments`) draws a wave as flat segments one amplitude long,
+four per wavelength, each at its own height, so they do not join. That is a change to
+SwiftTerm, not to Kajo.
+
 # A visual pass over the plugin views (macOS)
 
 `kajo --views-probe` (`make probe-views`) opens Git Graph, Toimija: Work,
