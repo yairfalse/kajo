@@ -79,9 +79,9 @@ final class Workshop: ObservableObject {
             self?.recordExit(workspace: workspace, code: code)
         }
         // Bound here, before the first shell starts: a `kajo` command in its startup files
-        // connects at once, and its request waits in the socket's backlog until served
-        // below. Binding takes about a millisecond; loading the workspace stays off the
-        // main thread.
+        // connects at once. The core's listener accepts it and holds the publication, on
+        // the core's publication timeout, until it is served below. Binding takes about a
+        // millisecond; loading the workspace stays off the main thread.
         let publicationListener = Result { try PublicationListener() }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let loaded = Result {

@@ -28,7 +28,8 @@ window. Restoring a workspace holds that and starts only the tab it shows; the o
 tabs' panes start when first shown, as before. The view resizes a shell started early
 as usual once laid out. The publication socket is now bound, synchronously and in about a
 millisecond, before the first shell starts, so a `kajo` command in a shell's startup
-files connects; its request waits in the socket's backlog until served.
+files connects; the core's listener accepts it at once and holds the publication, on
+its publication timeout, until the app serves it.
 
 The rest of the launch, for the next round: creating the application (about 37 ms)
 and the window (about 20 ms) are AppKit's; the main menu's customisation takes about
