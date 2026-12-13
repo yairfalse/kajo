@@ -11,8 +11,11 @@ extension KajoApp {
         window?.makeKeyAndOrderFront(nil)
         Task { @MainActor in
             guard let session = model.terminals.active else { exit(1) }
+            // A frame is drawn only for a window on screen: give it the same time to appear.
             let deadline = ContinuousClock.now.advanced(by: .seconds(4))
-            while !session.hasOutput && ContinuousClock.now < deadline { try? await Task.sleep(for: .milliseconds(20)) }
+            while !(session.hasOutput && session.terminal.isOnScreen) && ContinuousClock.now < deadline {
+                try? await Task.sleep(for: .milliseconds(20))
+            }
             var status: Int32 = 0
             do {
                 guard session.hasOutput else { throw KajoError("The probe shell did not start.") }

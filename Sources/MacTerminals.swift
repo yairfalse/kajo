@@ -37,6 +37,14 @@ final class MountedTerminal: LocalProcessTerminalView {
         catch { Logger(subsystem: "app.kajo.instrument", category: "terminal").info("Metal unavailable; using Core Graphics") }
     }
 
+    /// What SwiftTerm's frame driver needs before it draws: the app shown and this
+    /// view's window present, not minimised and at least partly visible.
+    @MainActor
+    var isOnScreen: Bool {
+        guard let window, !NSApp.isHidden, !window.isMiniaturized else { return false }
+        return window.occlusionState.contains(.visible)
+    }
+
     @MainActor
     func measureEcho() async throws -> [Double] {
         struct Measurement { var start: UInt64?; var parsed = false; var milliseconds: Double? }
@@ -51,9 +59,14 @@ final class MountedTerminal: LocalProcessTerminalView {
             }
         }
         defer { TerminalView.onFramePresented = nil; setProcessOutputHandler(nil) }
+        // SwiftTerm draws nothing while the window is off screen and resumes when it
+        // returns, so a sample started off screen could time the absence: none is.
+        let offScreen = KajoError("The window is off screen (hidden, minimised, covered or on another Space), "
+            + "and SwiftTerm draws no frame for it.")
         var measurements: [Double] = []
         for _ in 0..<20 {
             try await Task.sleep(for: .milliseconds(240))
+            guard isOnScreen else { throw offScreen }
             sample.withLock { $0 = Measurement(start: DispatchTime.now().uptimeNanoseconds) }
             send(txt: "x")
             let deadline = ContinuousClock.now.advanced(by: .seconds(1))
@@ -61,9 +74,9 @@ final class MountedTerminal: LocalProcessTerminalView {
                 try await Task.sleep(for: .milliseconds(2))
             }
             let result = sample.withLock { $0 }
-            guard let elapsed = result.milliseconds else {
-                throw KajoError(result.parsed ? "No rendered frame after PTY echo." : "No PTY output after typing sample.")
-            }
+            guard result.parsed else { throw KajoError("No PTY output after typing sample.") }
+            guard isOnScreen else { throw offScreen }
+            guard let elapsed = result.milliseconds else { throw KajoError("No rendered frame after PTY echo.") }
             measurements.append(elapsed)
         }
         return measurements.sorted()
