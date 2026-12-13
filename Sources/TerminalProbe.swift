@@ -10,10 +10,10 @@ extension KajoApp {
         NSApplication.shared.activate(ignoringOtherApps: true)
         window?.makeKeyAndOrderFront(nil)
         Task { @MainActor in
-            guard let session = model.terminals.active, let window else { exit(1) }
+            guard let session = model.terminals.active else { exit(1) }
             // A frame is drawn only for a window on screen: give it the same time to appear.
             let deadline = ContinuousClock.now.advanced(by: .seconds(4))
-            while !(session.hasOutput && window.occlusionState.contains(.visible)) && ContinuousClock.now < deadline {
+            while !(session.hasOutput && session.terminal.isOnScreen) && ContinuousClock.now < deadline {
                 try? await Task.sleep(for: .milliseconds(20))
             }
             var status: Int32 = 0

@@ -53,19 +53,30 @@ build before the change as well as after, with "No rendered frame after PTY echo
 ## Typing echo, rechecked (macOS)
 
 The `--typing-probe` writes one character to the shell's PTY and times until the first
-frame drawn after the echo: for Metal, the command buffer completing. It starts at the
-PTY, not at a key press, and ends before the display shows the frame. The earlier
-failure was the window being off screen: SwiftTerm's frame driver draws nothing for a
-window that is not visible, and hiding the app during the probe gives exactly that
-failure. The probe now waits, within its four seconds, for the window to be on screen,
-and a failure with the window off screen names that cause (checked by hiding the app).
+frame drawn after the echo. For Metal that is the command buffer completing, on a Metal
+thread; for Core Graphics (`KAJO_RENDERER=cpu`), the end of the view's `draw` on the main
+thread. It starts at the PTY, not at a key press, and ends before the display shows the
+frame. The median it prints is the upper of the two middle samples of 20.
 
-Measured on 2026-12-14, the same Mac, 20 samples per run, median (max):
+A likely cause of the earlier failure is the window being off screen: SwiftTerm's frame
+driver draws nothing while the app is hidden or the window is minimised or not visible,
+and hiding the app during the probe gives exactly that failure. The earlier run recorded
+nothing about its window, so this is not confirmed for it. The probe now waits, within
+its four seconds, for the window to be on screen by the same three conditions. It
+starts no sample with the window off screen, since SwiftTerm resumes drawing when the
+window returns and the sample would then time the absence, and a sample that ends with
+the window off screen fails naming that cause. With the app hidden through the
+run, the old probe printed only "No rendered frame after PTY echo" and the new one names
+the cause. Hiding it for half a second of a sample failed with or without the start
+check: no frame came within that sample's second, so no run showed a slow sample passing.
 
-| Build | Metal | Core Graphics |
+Measured on 2026-12-14, the same Mac, 20 samples per run. The change leaves the timing
+itself as it was; its runs include the revisions of this change.
+
+| Build | Metal, median (max) | Core Graphics, median (max) |
 | --- | ---: | ---: |
-| 51e8326, the shell started before the window | 2.39 ms (2.99), 2.47 ms (2.91) | not run |
-| with this probe change | 2.34 ms (2.90), 2.39 ms (3.24), 1.90 ms (2.70) | 3.88 ms (4.54) |
+| 51e8326, the shell started before the window | 2.39 and 2.47 ms (2.91–2.99), two runs | not run |
+| with this probe change | 1.90–2.49 ms (2.70–3.81), eight runs | 3.88–4.69 ms (4.54–6.64), three runs |
 
 An earlier round measured 2.52 and 2.47 ms for Metal. Ghostty was not measured this
 way, so this is not a comparison with it.
