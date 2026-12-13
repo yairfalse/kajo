@@ -168,6 +168,10 @@ extension KajoApp {
         let split = try openShell(try folder("workspace/split"), workspace: root, split: true)
         try await started(split)
         let gone = try openShell(try folder("workspace/gone"), workspace: root)
+        // A pane opened starts its shell at once, before the window has drawn it.
+        guard (gone.terminal.process?.shellPid ?? 0) > 0 else {
+            throw KajoError("A new pane's shell did not start when the pane was opened.")
+        }
         try await started(gone)
         try await end(gone)
         try await end(owner)

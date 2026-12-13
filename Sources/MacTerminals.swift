@@ -72,11 +72,6 @@ final class MountedTerminal: LocalProcessTerminalView {
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         guard window != nil else { return }
-        // Start the shell now, not after the window's first frame has been laid out and
-        // drawn: that wait put about 45 ms before every new shell. A later layout resizes
-        // it as usual. A view still hidden here starts below, as before; starting twice
-        // does nothing.
-        if !isHiddenOrHasHiddenAncestor { onMount?() }
         DispatchQueue.main.async { [weak self] in
             guard let self, let window = self.window, !self.isHiddenOrHasHiddenAncestor else { return }
             if self.shouldFocusOnMount?() == true { window.makeFirstResponder(self) }
@@ -164,9 +159,10 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProc
         }
     }
 
-    /// Starts the pane's process, once. The deck starts a pane it opens for display at
-    /// once, so the shell is ready before the window's first frame; any other pane starts
-    /// when its view is first shown. Its view resizes it as usual once laid out.
+    /// Starts the pane's process, once. The deck starts a pane it opens at once, so the
+    /// shell is ready before the window's first frame; a restored workspace starts only
+    /// the tab it shows, and the other tabs' panes start when first shown. Its view
+    /// resizes it as usual once laid out.
     func start() {
         guard !started else { return }
         started = true
@@ -311,6 +307,9 @@ final class TerminalDeck: ObservableObject {
         }
     }
 
+    /// While a workspace is restored, opened panes wait to be started.
+    private var holdingStarts = false
+
     private func tab(of session: TerminalSession) -> DeckModel.View.Tab? {
         view.tabs.first { $0.owner == session.paneID || $0.split == session.paneID }
     }
@@ -418,8 +417,9 @@ final class TerminalDeck: ObservableObject {
         // Clear the find match while `active` is still the pane it is in.
         dismissFind(restoreFocus: false)
         show(opened.view)
-        // The pane opened for display starts now, not after the window has drawn it.
-        if active === session { session.start() }
+        // A pane opened starts now, not after the window has drawn it; a restore holds
+        // its tabs and starts only the one it shows.
+        if !holdingStarts { session.start() }
         status = ""
     }
 
@@ -459,6 +459,8 @@ final class TerminalDeck: ObservableObject {
         let layout = try DeckModel.prepareLayout(entry)
         let original = active
         let previous = Set(sessions.map(\.paneID))
+        holdingStarts = true
+        defer { holdingStarts = false }
         func openPane(_ directory: String, split: Bool, stacked: Bool = false) throws {
             let checkout = worktree.flatMap { Self.belongs(directory, to: $0) ? $0 : nil }
             try openShell(worktree: checkout, directory: directory, probe: probe,
@@ -473,7 +475,12 @@ final class TerminalDeck: ObservableObject {
                 if let title = tab.title { setTabName(title, for: owner) }
                 if let peer = tab.split { try openPane(peer, split: true, stacked: tab.stacked) }
             }
-            if let first { activate(first) }
+            if let first {
+                activate(first)
+                // The tab shown starts now; the others start when first shown.
+                tab(of: first).map { [$0.owner, $0.split].compactMap { $0 } }?
+                    .compactMap { byPane[$0] }.forEach { $0.start() }
+            }
         } catch {
             for session in sessions.reversed() where !previous.contains(session.paneID) { close(session) }
             if let original { activate(original) }
