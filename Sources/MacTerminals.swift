@@ -72,6 +72,11 @@ final class MountedTerminal: LocalProcessTerminalView {
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         guard window != nil else { return }
+        // Start the shell now, not after the window's first frame has been laid out and
+        // drawn: that wait put about 45 ms before every new shell. A later layout resizes
+        // it as usual. A view still hidden here starts below, as before; starting twice
+        // does nothing.
+        if !isHiddenOrHasHiddenAncestor { onMount?() }
         DispatchQueue.main.async { [weak self] in
             guard let self, let window = self.window, !self.isHiddenOrHasHiddenAncestor else { return }
             if self.shouldFocusOnMount?() == true { window.makeFirstResponder(self) }
@@ -109,6 +114,9 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProc
     @Published private(set) var displayTitle: String
     private lazy var boundary = TerminalBoundary(terminal)
     private var started = false
+    private var rendererEnabled = false
+    private let executable: String
+    private let arguments: [String]
     private var explicitlyStopped = false
     private(set) var launchedAt: UInt64?
 
@@ -124,6 +132,8 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProc
         worktree = pane.worktree
         workspaceKey = pane.workspace
         isAgent = pane.agent != nil
+        self.executable = executable
+        self.arguments = arguments
         super.init()
         terminal.font = InstrumentStyle.defaultFont()
         apply(preferences, palette: palette)
@@ -143,21 +153,32 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProc
                 self.terminal.setProcessOutputHandler(nil)
             }
         }
-        let (token, paneToken, directory) = (token, paneToken, startingDirectory)
         terminal.onMount = { [weak self] in
-            guard let self, !self.started else { return }
-            self.started = true
-            self.terminal.enableFastRenderer()
-            self.launchedAt = UInt64(Date().timeIntervalSince1970)
-            var environment = TerminalEnvironment.inherited()
-            environment["TERM"] = "xterm-256color"
-            environment["COLORTERM"] = "truecolor"
-            environment["KAJO_ATTENTION_TOKEN"] = token
-            environment["KAJO_PANE_TOKEN"] = paneToken
-            self.terminal.startProcess(executable: executable, args: arguments,
-                                       environment: environment.map { "\($0.key)=\($0.value)" },
-                                       currentDirectory: directory)
+            guard let self else { return }
+            // The fast renderer needs the window; the process may already be running.
+            if !self.rendererEnabled {
+                self.rendererEnabled = true
+                self.terminal.enableFastRenderer()
+            }
+            self.start()
         }
+    }
+
+    /// Starts the pane's process, once. The deck starts a pane it opens for display at
+    /// once, so the shell is ready before the window's first frame; any other pane starts
+    /// when its view is first shown. Its view resizes it as usual once laid out.
+    func start() {
+        guard !started else { return }
+        started = true
+        launchedAt = UInt64(Date().timeIntervalSince1970)
+        var environment = TerminalEnvironment.inherited()
+        environment["TERM"] = "xterm-256color"
+        environment["COLORTERM"] = "truecolor"
+        environment["KAJO_ATTENTION_TOKEN"] = token
+        environment["KAJO_PANE_TOKEN"] = paneToken
+        terminal.startProcess(executable: executable, args: arguments,
+                              environment: environment.map { "\($0.key)=\($0.value)" },
+                              currentDirectory: startingDirectory)
     }
 
     /// Take what the deck now says about this pane.
@@ -397,6 +418,8 @@ final class TerminalDeck: ObservableObject {
         // Clear the find match while `active` is still the pane it is in.
         dismissFind(restoreFocus: false)
         show(opened.view)
+        // The pane opened for display starts now, not after the window has drawn it.
+        if active === session { session.start() }
         status = ""
     }
 
