@@ -47,10 +47,28 @@ The desktop test's zsh publishes through the CLI from its startup file, and that
 publication must succeed; with the listener started after the window, it failed.
 The terminal, workspace, repository, shortcut and deck probes (`make test-terminal`),
 `make test` and `make test-desktop` pass. Footprints varied between runs (44–172 MiB
-after output) and are not claimed. Not measured: the `--typing-probe` (keypress to
-Metal echo) failed on this Mac in this session with "No rendered frame after PTY echo"
-for the build before the change as well as after, so it says nothing about either; the
-2.5 ms measured in an earlier round stands unrechecked.
+after output) and are not claimed. The `--typing-probe` failed in that session, for the
+build before the change as well as after, with "No rendered frame after PTY echo".
+
+## Typing echo, rechecked (macOS)
+
+The `--typing-probe` writes one character to the shell's PTY and times until the first
+frame drawn after the echo: for Metal, the command buffer completing. It starts at the
+PTY, not at a key press, and ends before the display shows the frame. The earlier
+failure was the window being off screen: SwiftTerm's frame driver draws nothing for a
+window that is not visible, and hiding the app during the probe gives exactly that
+failure. The probe now waits, within its four seconds, for the window to be on screen,
+and a failure with the window off screen names that cause (checked by hiding the app).
+
+Measured on 2026-12-14, the same Mac, 20 samples per run, median (max):
+
+| Build | Metal | Core Graphics |
+| --- | ---: | ---: |
+| 51e8326, the shell started before the window | 2.39 ms (2.99), 2.47 ms (2.91) | not run |
+| with this probe change | 2.34 ms (2.90), 2.39 ms (3.24), 1.90 ms (2.70) | 3.88 ms (4.54) |
+
+An earlier round measured 2.52 and 2.47 ms for Metal. Ghostty was not measured this
+way, so this is not a comparison with it.
 
 ## Kajo next to Ghostty, the same screen
 

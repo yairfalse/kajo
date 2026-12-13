@@ -62,7 +62,12 @@ final class MountedTerminal: LocalProcessTerminalView {
             }
             let result = sample.withLock { $0 }
             guard let elapsed = result.milliseconds else {
-                throw KajoError(result.parsed ? "No rendered frame after PTY echo." : "No PTY output after typing sample.")
+                guard result.parsed else { throw KajoError("No PTY output after typing sample.") }
+                // SwiftTerm's frame driver draws nothing while the window is
+                // off screen, so a hidden window looks like a renderer stall.
+                throw KajoError(window?.occlusionState.contains(.visible) == true
+                    ? "No rendered frame after PTY echo."
+                    : "No rendered frame after PTY echo: the window is not on screen (hidden, minimised, covered or on another Space), and SwiftTerm draws nothing for it.")
             }
             measurements.append(elapsed)
         }
