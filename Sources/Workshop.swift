@@ -78,13 +78,17 @@ final class Workshop: ObservableObject {
         terminals.onNaturalExit = { [weak self] workspace, code in
             self?.recordExit(workspace: workspace, code: code)
         }
+        // Bound here, before the first shell starts: a `kajo` command in its startup files
+        // connects at once. The core's listener accepts it and holds the publication, on
+        // the core's publication timeout, until it is served below. Binding takes about a
+        // millisecond; loading the workspace stays off the main thread.
+        let publicationListener = Result { try PublicationListener() }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let loaded = Result {
                 let directory = try LocalTransport.directory()
                 let workspace = try Workspace.load(from: directory.appendingPathComponent("workspace.json"))
                 return (directory, workspace)
             }
-            let publicationListener = Result { try PublicationListener() }
             DispatchQueue.main.async {
                 guard let self else { return }
                 var failures: [String] = []

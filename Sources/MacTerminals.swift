@@ -109,6 +109,9 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProc
     @Published private(set) var displayTitle: String
     private lazy var boundary = TerminalBoundary(terminal)
     private var started = false
+    private var rendererEnabled = false
+    private let executable: String
+    private let arguments: [String]
     private var explicitlyStopped = false
     private(set) var launchedAt: UInt64?
 
@@ -124,6 +127,8 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProc
         worktree = pane.worktree
         workspaceKey = pane.workspace
         isAgent = pane.agent != nil
+        self.executable = executable
+        self.arguments = arguments
         super.init()
         terminal.font = InstrumentStyle.defaultFont()
         apply(preferences, palette: palette)
@@ -143,21 +148,33 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProc
                 self.terminal.setProcessOutputHandler(nil)
             }
         }
-        let (token, paneToken, directory) = (token, paneToken, startingDirectory)
         terminal.onMount = { [weak self] in
-            guard let self, !self.started else { return }
-            self.started = true
-            self.terminal.enableFastRenderer()
-            self.launchedAt = UInt64(Date().timeIntervalSince1970)
-            var environment = TerminalEnvironment.inherited()
-            environment["TERM"] = "xterm-256color"
-            environment["COLORTERM"] = "truecolor"
-            environment["KAJO_ATTENTION_TOKEN"] = token
-            environment["KAJO_PANE_TOKEN"] = paneToken
-            self.terminal.startProcess(executable: executable, args: arguments,
-                                       environment: environment.map { "\($0.key)=\($0.value)" },
-                                       currentDirectory: directory)
+            guard let self else { return }
+            // The fast renderer needs the window; the process may already be running.
+            if !self.rendererEnabled {
+                self.rendererEnabled = true
+                self.terminal.enableFastRenderer()
+            }
+            self.start()
         }
+    }
+
+    /// Starts the pane's process, once. The deck starts a pane it opens at once, so the
+    /// shell is ready before the window's first frame; a restored workspace starts only
+    /// the tab it shows, and the other tabs' panes start when first shown. Its view
+    /// resizes it as usual once laid out.
+    func start() {
+        guard !started else { return }
+        started = true
+        launchedAt = UInt64(Date().timeIntervalSince1970)
+        var environment = TerminalEnvironment.inherited()
+        environment["TERM"] = "xterm-256color"
+        environment["COLORTERM"] = "truecolor"
+        environment["KAJO_ATTENTION_TOKEN"] = token
+        environment["KAJO_PANE_TOKEN"] = paneToken
+        terminal.startProcess(executable: executable, args: arguments,
+                              environment: environment.map { "\($0.key)=\($0.value)" },
+                              currentDirectory: startingDirectory)
     }
 
     /// Take what the deck now says about this pane.
@@ -290,6 +307,9 @@ final class TerminalDeck: ObservableObject {
         }
     }
 
+    /// While a workspace is restored, opened panes wait to be started.
+    private var holdingStarts = false
+
     private func tab(of session: TerminalSession) -> DeckModel.View.Tab? {
         view.tabs.first { $0.owner == session.paneID || $0.split == session.paneID }
     }
@@ -397,6 +417,9 @@ final class TerminalDeck: ObservableObject {
         // Clear the find match while `active` is still the pane it is in.
         dismissFind(restoreFocus: false)
         show(opened.view)
+        // A pane opened starts now, not after the window has drawn it; a restore holds
+        // its tabs and starts only the one it shows.
+        if !holdingStarts { session.start() }
         status = ""
     }
 
@@ -436,6 +459,8 @@ final class TerminalDeck: ObservableObject {
         let layout = try DeckModel.prepareLayout(entry)
         let original = active
         let previous = Set(sessions.map(\.paneID))
+        holdingStarts = true
+        defer { holdingStarts = false }
         func openPane(_ directory: String, split: Bool, stacked: Bool = false) throws {
             let checkout = worktree.flatMap { Self.belongs(directory, to: $0) ? $0 : nil }
             try openShell(worktree: checkout, directory: directory, probe: probe,
@@ -450,7 +475,12 @@ final class TerminalDeck: ObservableObject {
                 if let title = tab.title { setTabName(title, for: owner) }
                 if let peer = tab.split { try openPane(peer, split: true, stacked: tab.stacked) }
             }
-            if let first { activate(first) }
+            if let first {
+                activate(first)
+                // The tab shown starts now; the others start when first shown.
+                tab(of: first).map { [$0.owner, $0.split].compactMap { $0 } }?
+                    .compactMap { byPane[$0] }.forEach { $0.start() }
+            }
         } catch {
             for session in sessions.reversed() where !previous.contains(session.paneID) { close(session) }
             if let original { activate(original) }

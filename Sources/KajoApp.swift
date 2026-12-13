@@ -32,6 +32,9 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
             catch { model.status = "Terminal settings could not be loaded: \(error.localizedDescription)" }
         }
+        // The publication listener starts first: the first shell now starts before the
+        // window is drawn, and a `kajo` command in its startup files must find the socket.
+        if probeMode == nil || probeMode == .gitReview { model.start() }
         do { try model.terminals.openShell(probe: probeMode != nil) }
         catch { model.status = error.localizedDescription }
         // Native controls and the frame follow the terminal theme's lightness.
@@ -63,12 +66,10 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         case .views: runViewsProbe(window)
         case .workspace: runWorkspaceProbe(window)
         case .gitReview:
-            model.start()
             runGitReviewProbe()
         case .typing: runTypingProbe()
         case .terminal: runProbe(window)
         case nil:
-            model.start()
             NSApplication.shared.activate(ignoringOtherApps: true)
         }
     }

@@ -540,7 +540,15 @@ func verifyDesktop(appExecutable: URL, cliExecutable: URL, in dir: URL) throws {
     let shellMarker = dir.appendingPathComponent("shell-ready")
     environment["KAJO_DESKTOP_TEST_SHELL_MARKER"] = shellMarker.path
     let startup = #"[[ -t 0 && -t 1 ]] && print -r -- "$PWD" > "$KAJO_DESKTOP_TEST_SHELL_MARKER""#
-    try Data((startup + "\n").utf8).write(to: dir.appendingPathComponent(".zshrc"))
+    // A shell's startup files may publish at once; its exit status is recorded.
+    let publishing = #"""
+        if [[ -n "$KAJO_DESKTOP_TEST_PUBLISH_MARKER" ]]; then
+          print -r -- '["published from a shell startup file"]' | "$KAJO_DESKTOP_TEST_CLI" view json >/dev/null 2>&1
+          print -r -- $? > "$KAJO_DESKTOP_TEST_PUBLISH_MARKER"
+        fi
+        """#
+    try Data((startup + "\n" + publishing + "\n").utf8).write(to: dir.appendingPathComponent(".zshrc"))
+    environment["KAJO_DESKTOP_TEST_CLI"] = cliExecutable.path
 
     func launch(_ executable: URL, _ args: [String], input: FileHandle = .nullDevice, output: Pipe? = nil) throws -> Process {
         let process = Process()
@@ -600,7 +608,10 @@ func verifyDesktop(appExecutable: URL, cliExecutable: URL, in dir: URL) throws {
     let prefs = Data(#"{"version":1,"terminal":{"shell":"/kajo-missing-shell"}}"#.utf8)
     let preferences = dir.appendingPathComponent("preferences.json")
     try prefs.write(to: preferences)
+    let published = dir.appendingPathComponent("startup-published")
+    environment["KAJO_DESKTOP_TEST_PUBLISH_MARKER"] = published.path
     let app = try launch(appExecutable, [])
+    environment.removeValue(forKey: "KAJO_DESKTOP_TEST_PUBLISH_MARKER")
     defer { stop(app) }
     let socket = dir.appendingPathComponent("socket").path
     let ready = wait(upTo: 10) {
@@ -620,6 +631,10 @@ func verifyDesktop(appExecutable: URL, cliExecutable: URL, in dir: URL) throws {
         guard let text = try? String(contentsOf: shellMarker, encoding: .utf8) else { return false }
         return text.trimmingCharacters(in: .newlines) == NSHomeDirectory()
     }, "Normal Kajo launch did not open an interactive shell in the home directory")
+    try require(wait(upTo: 8) {
+        (try? String(contentsOf: published, encoding: .utf8))?.trimmingCharacters(in: .newlines) == "0"
+    }, "A publication from the first shell's startup file failed: exit \((try? String(contentsOf: published, encoding: .utf8)) ?? "none")")
+    print("PASS a publication from the first shell's startup file reached Kajo")
 
     try publish(["view", "json"], input: #"{"source":"desktop-smoke","runs":[1,2]}"#)
     try publish(["view", "json"], input: "{", expectedStatus: 1)
@@ -713,6 +728,12 @@ private func terminalWorkload(markers: URL) throws {
     let measured = TerminalDrain(grid: "\(grid.ws_row)x\(grid.ws_col)", bytes: block.count * 32,
                                  seconds: ProcessInfo.processInfo.systemUptime - start)
     try JSONEncoder().encode(measured).write(to: markers.appendingPathComponent("drained"), options: .atomic)
+    // Stay until the host's footprint after the output has been read: a host may quit
+    // as soon as its last child exits.
+    let finish = markers.appendingPathComponent("finish").path
+    while !FileManager.default.fileExists(atPath: finish) && ProcessInfo.processInfo.systemUptime - start < 8 {
+        Thread.sleep(forTimeInterval: 0.01)
+    }
 }
 
 private struct TerminalUsage {
@@ -727,7 +748,7 @@ private struct TerminalUsage {
                 proc_pid_rusage(pid, RUSAGE_INFO_V4, $0)
             }
         }
-        try require(status == 0, "Could not measure terminal process resources")
+        try require(status == 0, "Could not measure terminal process resources (pid \(pid), errno \(errno))")
         cpuNanoseconds = info.ri_user_time + info.ri_system_time
         footprint = info.ri_phys_footprint
         time = ProcessInfo.processInfo.systemUptime
@@ -780,14 +801,20 @@ private func compareTerminals(kajo: URL, other: URL, otherIsKajo: Bool, fixture:
         guard let ready = Double(String(decoding: try observe("ready"), as: UTF8.self)), ready >= start else {
             throw KajoError("Workload returned an invalid readiness timestamp.")
         }
+        func usage(_ when: String) throws -> TerminalUsage {
+            do { return try TerminalUsage(pid: launch.processIdentifier) } catch {
+                throw KajoError("\(app.lastPathComponent), \(when): \(error)")
+            }
+        }
         Thread.sleep(forTimeInterval: 1.1) // allow grid and initial draws to settle
-        let idleStart = try TerminalUsage(pid: launch.processIdentifier)
+        let idleStart = try usage("idle start")
         Thread.sleep(forTimeInterval: 1)
-        let idleEnd = try TerminalUsage(pid: launch.processIdentifier)
+        let idleEnd = try usage("idle end")
         try Data().write(to: folder.appendingPathComponent("write-output"), options: .atomic)
         let drained = try JSONDecoder().decode(TerminalDrain.self, from: observe("drained"))
         Thread.sleep(forTimeInterval: 0.5)
-        let after = try TerminalUsage(pid: launch.processIdentifier)
+        let after = try usage("after output")
+        try Data().write(to: folder.appendingPathComponent("finish"), options: .atomic)
         let mib = 1024.0 * 1024.0
         return Sample(ready: (ready - start) * 1000, drain: drained.seconds * 1000,
                       grid: drained.grid, bytes: drained.bytes,

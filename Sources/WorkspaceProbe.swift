@@ -143,6 +143,11 @@ extension KajoApp {
               model.status == "Skipped 1 unavailable workspace pane." else {
             throw KajoError("Saved layout did not restore a named split with the original key and a missing-pane notice.")
         }
+        // The tab shown started at the restore itself; the hidden tab waits until shown.
+        let hiddenPID = restoredTabs[1].terminal.process.shellPid
+        guard restored.terminal.process.shellPid > 0, restoredPeer.terminal.process.shellPid > 0, hiddenPID == 0 else {
+            throw KajoError("A restore must start the tab it shows and leave the hidden tab (shell \(hiddenPID)) to start when shown.")
+        }
         try await waitFor("Restored terminals did not start fresh PTYs in the saved directories.") {
             restored.hasOutput && restoredPeer.hasOutput && restored.childDirectory == outside
                 && restoredPeer.childDirectory == split && restored.terminal.process.shellPid != oldPID
