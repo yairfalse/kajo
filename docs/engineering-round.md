@@ -2,7 +2,7 @@
 
 Measured on 2026-12-14, macOS 27.2.1 on an M4 Pro, display at 2×, with `kajo
 --launch-probe`. It takes the usual launch path (settings, the publication socket, a
-regular app) in its own data folder, and prints, in milliseconds from the kernel's
+regular app) in a new temporary data folder of its own, and prints, in milliseconds from the kernel's
 process start:
 
 - `main`;
@@ -22,7 +22,7 @@ before the prompt. The probe fails if the launch did not bind the publication so
 or if the shell did not start before AppKit finished launching. `make test-terminal` runs
 it.
 
-The runs below used a fresh `KAJO_DATA_DIR` each. The first launch of a new build is slow
+The runs below, made before the probe had its own folder, used a fresh `KAJO_DATA_DIR` each. The first launch of a new build is slow
 while macOS checks it (975 ms to the output frame once) and is left out. Twice a run
 failed because the window was not visible; another window covering it is the likely
 cause, not confirmed.

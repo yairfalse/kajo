@@ -11,7 +11,7 @@ extension KajoApp {
     /// the first frame completed after that output (the output frame). A frame already being
     /// drawn when the output came can complete after it without showing it, so the output
     /// can appear up to one frame later than the output frame. The launch takes the usual
-    /// path in its own data folder (a temporary one unless KAJO_DATA_DIR is set). The shell
+    /// path in a new temporary data folder of its own, whatever KAJO_DATA_DIR says. The shell
     /// is the probes' `zsh -dfi`, so no startup file adds to it, or with
     /// KAJO_PROBE_OWN_SHELL=1 your own login shell, whose first output may come before its
     /// prompt. It fails if the launch did not bind the publication socket, or if the
@@ -70,11 +70,10 @@ extension KajoApp {
         }
     }
 
-    /// Gives the launch probe a temporary data folder before settings load, unless
-    /// KAJO_DATA_DIR already names one.
+    /// Gives the launch probe a new temporary data folder before settings load. It never
+    /// takes KAJO_DATA_DIR's: a running Kajo there would answer for the socket it checks.
     @MainActor
     static func useLaunchProbeData() {
-        guard ProcessInfo.processInfo.environment["KAJO_DATA_DIR"] == nil else { return }
         // A short name: the socket inside must fit macOS's 104-byte socket path.
         var template = Array((NSTemporaryDirectory() + "kajo-launch.XXXXXX").utf8CString)
         let made = template.withUnsafeMutableBufferPointer { mkdtemp($0.baseAddress!) != nil }
