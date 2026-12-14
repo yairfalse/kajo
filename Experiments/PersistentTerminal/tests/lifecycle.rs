@@ -3574,7 +3574,7 @@ mod ssh_route {
         let route = kajo_client_ssh::Route {
             address: format!("127.0.0.1:{}", s.port),
             user: s.user.clone(),
-            key_file: s.key_file.clone().into(),
+            key: kajo_client_ssh::Key::File(s.key_file.clone().into()),
             host_key: s.host_key.clone(),
             // Reads nothing, so the end of its input changes nothing for it.
             command: "exec sleep 30".into(),
@@ -3607,7 +3607,7 @@ mod ssh_route {
         let route = kajo_client_ssh::Route {
             address: format!("127.0.0.1:{}", s.port),
             user: s.user.clone(),
-            key_file: s.key_file.clone().into(),
+            key: kajo_client_ssh::Key::File(s.key_file.clone().into()),
             host_key: s.host_key.clone(),
             command: "exec sleep 30".into(),
         };
