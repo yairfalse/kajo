@@ -209,7 +209,8 @@ fn ask(r: &Value) -> Result<Value, String> {
             Ok(json!({"host_key": key.line, "fingerprint": key.fingerprint}))
         }
         Some("terminals") => Ok(json!({"list": terminals(&route(&r["ssh"])?)?})),
-        _ => Err("ask for public-key, host-key or terminals".into()),
+        Some("address") => Ok(json!({"address": kajo_client_ssh::address(text("typed")?)?})),
+        _ => Err("ask for address, public-key, host-key or terminals".into()),
     }
 }
 #[cfg(not(feature = "ssh"))]

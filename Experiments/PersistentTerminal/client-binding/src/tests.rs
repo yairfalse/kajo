@@ -646,11 +646,19 @@ fn a_seed_answers_its_public_key_and_a_bad_one_an_error() {
     }
     assert_eq!(
         ask(json!({"ask": "else"}))["error"],
-        "ask for public-key, host-key or terminals"
+        "ask for address, public-key, host-key or terminals"
     );
     assert_eq!(
         ask(json!({"ask": "host-key"}))["error"],
         "the question needs address"
+    );
+    assert_eq!(
+        ask(json!({"ask": "address", "typed": "2001:db8::7"}))["address"],
+        "[2001:db8::7]:22"
+    );
+    assert_eq!(
+        ask(json!({"ask": "address", "typed": "user@boxi"}))["error"],
+        "the address is a name or an IP address"
     );
 }
 

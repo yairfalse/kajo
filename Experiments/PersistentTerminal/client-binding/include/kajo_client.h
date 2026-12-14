@@ -36,6 +36,9 @@ extern "C" {
 // Answers {"session": N} or {"error": "..."}.
 char *kajo_client_open(const char *request);
 // In a build with the ssh feature, what an app asks before it has a route:
+//   {"ask": "address", "typed": "..."} answers {"address": "host:port" | "[v6]:port"}:
+//   what a person typed as a machine's address, with port 22 unless one is given. An
+//   IPv6 address with a port needs brackets.
 //   {"ask": "public-key", "key_seed": "<64 hex digits>"} answers {"public_key":
 //   "ssh-ed25519 AAAA…"}: the line a host puts in authorized_keys. The seed is 32 random
 //   bytes from the platform's secure generator, kept in the platform's key store; the

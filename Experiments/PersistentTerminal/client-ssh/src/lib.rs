@@ -68,6 +68,50 @@ pub fn public_line(seed: &[u8; 32]) -> String {
     public.to_openssh().expect("an ed25519 public key encodes")
 }
 
+/// What a person typed as a machine's address, as [`Route::address`] takes it: a name or
+/// an IPv4 or IPv6 address, with port 22 unless one is given. An IPv6 address with a port
+/// needs brackets, as in `[2001:db8::7]:2222`; without them it is all address.
+pub fn address(typed: &str) -> Result<String, String> {
+    let typed = typed.trim();
+    let port = |text: &str| {
+        text.parse::<u16>()
+            .ok()
+            .filter(|port| *port != 0)
+            .ok_or_else(|| format!("{text} is not a port"))
+    };
+    let (host, port) = if let Some(rest) = typed.strip_prefix('[') {
+        let (host, after) = rest
+            .split_once(']')
+            .ok_or("an address that opens a bracket closes it")?;
+        let port = match after.strip_prefix(':') {
+            Some(text) => port(text)?,
+            None if after.is_empty() => 22,
+            None => return Err("after the bracket comes a colon and a port".into()),
+        };
+        if host.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err("brackets hold an IPv6 address".into());
+        }
+        (host, port)
+    } else if typed.parse::<std::net::Ipv6Addr>().is_ok() {
+        (typed, 22)
+    } else {
+        match typed.rsplit_once(':') {
+            Some((host, text)) => (host, port(text)?),
+            None => (typed, 22),
+        }
+    };
+    let name = !host.is_empty()
+        && host.len() <= 253
+        && host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'));
+    match host.parse::<std::net::Ipv6Addr>() {
+        Ok(_) => Ok(format!("[{host}]:{port}")),
+        Err(_) if name => Ok(format!("{host}:{port}")),
+        Err(_) => Err("the address is a name or an IP address".into()),
+    }
+}
+
 /// A host's key, as it offered it.
 pub struct HostKey {
     /// As in a `.pub` file, without a comment: what [`Route::host_key`] pins.

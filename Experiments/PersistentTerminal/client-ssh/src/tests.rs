@@ -172,3 +172,34 @@ fn a_host_that_is_not_there_says_so() {
         .unwrap();
     assert!(why.starts_with("could not connect"), "{why}");
 }
+
+#[test]
+fn a_typed_address_gets_its_port_and_ipv6_its_brackets() {
+    for (typed, wanted) in [
+        ("boxi", "boxi:22"),
+        (" boxi.example:2222 ", "boxi.example:2222"),
+        ("192.0.2.7", "192.0.2.7:22"),
+        ("192.0.2.7:8022", "192.0.2.7:8022"),
+        ("2001:db8::7", "[2001:db8::7]:22"),
+        ("[2001:db8::7]", "[2001:db8::7]:22"),
+        ("[2001:db8::7]:2222", "[2001:db8::7]:2222"),
+        ("::1", "[::1]:22"),
+    ] {
+        assert_eq!(address(typed).as_deref(), Ok(wanted), "{typed}");
+    }
+    for typed in [
+        "",
+        "boxi:",
+        "boxi:0",
+        "boxi:70000",
+        "[2001:db8::7",
+        "[boxi]:22",
+        "[2001:db8::7]22",
+        "bo xi",
+        "user@boxi",
+        "boxi;rm",
+        ":22",
+    ] {
+        assert!(address(typed).is_err(), "{typed}");
+    }
+}
