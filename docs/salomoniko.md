@@ -8,6 +8,8 @@ Start the backbone work with [When is it the same terminal?](execution-backbone.
 
 Companion interaction design: [Kajo in your pocket](mobile-companion.md) · [three-screen storyboard](mobile-companion.svg).
 
+How a phone reaches its host from any network, with no server: [Reaching your machines from anywhere](remote-access.md) (proposal).
+
 | Evidence | What to keep | What not to assume |
 |---|---|---|
 | Persistent v0, `72ac9c2`: [resource contract](persistent-v0/contract.md), [owner](../Experiments/PersistentTerminal/src/main.rs), [replica](../Experiments/PersistentTerminal/client-core/src/wire.rs) | Per-terminal PTY owner, bounded history, host/resource/incarnation handle, full grid then sequenced changes, exclusive renewable writer. | These are experimental product paths, not a tested mobile SDK. |
