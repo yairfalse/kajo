@@ -125,7 +125,7 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProc
     var onFinished: (() -> Void)?
     @Published var failure: String?
     @Published private(set) var hasOutput = false
-    /// When the first output arrived from the PTY, before the main thread saw it.
+    /// When SwiftTerm had parsed the first output from the PTY, before the main thread saw it.
     private(set) var firstOutputAt: Date?
     /// When this pane asked for its process to start.
     private(set) var processStartedAt: Date?

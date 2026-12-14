@@ -13,13 +13,17 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var paletteObserver: AnyCancellable?
     /// When `main` began, for `--launch-probe`.
     static var mainStarted: Date?
+    /// The launch probe's temporary data folder, removed when it exits.
+    static var launchProbeData: URL?
     private var launchBegan: Date?
+    private var appKitFinished: Date?
 
     /// Settings, the publication socket and the first shell come before AppKit finishes
     /// launching and before the window exists. A login shell's startup files take longer
     /// than all of that, so the shell starts as soon as the app object can host its view.
     func applicationWillFinishLaunching(_ notification: Notification) {
         launchBegan = Date()
+        if probeMode == .launch { Self.useLaunchProbeData() }
         // The launch probe takes the usual path; only its shell is the probes' own.
         let usualLaunch = probeMode == nil || probeMode == .launch
         if usualLaunch {
@@ -35,13 +39,14 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // The publication listener starts first: the first shell starts before the
         // window exists, and a `kajo` command in its startup files must find the socket.
         if usualLaunch || probeMode == .gitReview { model.start() }
-        // With KAJO_PROBE_PERSONAL=1 the launch probe starts your own shell, as a launch does.
-        let ownShell = probeMode == .launch && ProcessInfo.processInfo.environment["KAJO_PROBE_PERSONAL"] == "1"
+        // With KAJO_PROBE_OWN_SHELL=1 the launch probe starts your own shell, as a launch does.
+        let ownShell = probeMode == .launch && ProcessInfo.processInfo.environment["KAJO_PROBE_OWN_SHELL"] == "1"
         do { try model.terminals.openShell(probe: probeMode != nil && !ownShell) }
         catch { model.status = error.localizedDescription }
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        appKitFinished = Date()
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 580),
                               styleMask: [.titled, .closable, .resizable, .miniaturizable, .fullSizeContentView],
                               backing: .buffered, defer: false)
@@ -82,7 +87,7 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         case .gitReview:
             runGitReviewProbe()
         case .typing: runTypingProbe()
-        case .launch: runLaunchProbe(began: launchBegan ?? Date())
+        case .launch: runLaunchProbe(began: launchBegan ?? Date(), appKitFinished: appKitFinished ?? Date())
         case .terminal: runProbe(window)
         case nil:
             NSApplication.shared.activate(ignoringOtherApps: true)

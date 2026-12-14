@@ -6,13 +6,17 @@ import SwiftTerm
 /// tabs, find, zoom, the palette and the Toimija agent-session jump, driven through the
 /// menu bar and the keyboard.
 extension KajoApp {
-    /// `--launch-probe`: times from the kernel starting this process to the shell
-    /// starting, the first terminal frame, the shell's first output arriving from the
-    /// PTY, and the first frame completed after it, which shows the prompt. The launch
-    /// takes the usual path; the shell is the probes' own `zsh -dfi`, so no startup file
-    /// adds to it, or with KAJO_PROBE_PERSONAL=1 your own login shell, as a launch starts.
+    /// `--launch-probe`: times, from the kernel starting this process, the shell starting,
+    /// the first terminal frame, the shell's first output once SwiftTerm has parsed it, and
+    /// the first frame completed after that output (the output frame). A frame already being
+    /// drawn when the output came can complete after it without showing it, so the output
+    /// can appear up to one frame later than the output frame. The launch takes the usual
+    /// path in its own data folder (a temporary one unless KAJO_DATA_DIR is set). The shell
+    /// is the probes' `zsh -dfi`, so no startup file adds to it, or with
+    /// KAJO_PROBE_OWN_SHELL=1 your own login shell, whose first output may come before its
+    /// prompt. It fails if the shell did not start before AppKit finished launching.
     @MainActor
-    func runLaunchProbe(began: Date) {
+    func runLaunchProbe(began: Date, appKitFinished: Date) {
         let finished = Date()
         NSApplication.shared.activate(ignoringOtherApps: true)
         let frames = OSAllocatedUnfairLock(initialState: [Date]())
@@ -26,33 +30,56 @@ extension KajoApp {
             exit(1)
         }
         Task { @MainActor in
-            @MainActor func promptFrame() -> Date? {
+            @MainActor func outputFrame() -> Date? {
                 guard let output = session.firstOutputAt else { return nil }
                 return frames.withLock { $0.first { $0 > output } }
             }
             let deadline = ContinuousClock.now.advanced(by: .seconds(4))
-            while promptFrame() == nil && ContinuousClock.now < deadline {
+            while outputFrame() == nil && ContinuousClock.now < deadline {
                 try? await Task.sleep(for: .milliseconds(10))
             }
             TerminalView.onFramePresented = nil
             let firstFrame = frames.withLock { $0.first }
-            var status: Int32 = 0
-            if let firstFrame, let shell = session.processStartedAt, let output = session.firstOutputAt,
-               let prompt = promptFrame() {
+            var status: Int32 = 1
+            if let shell = session.processStartedAt, shell >= appKitFinished {
+                fputs("FAIL: The first shell started after AppKit finished launching.\n", stderr)
+            } else if let firstFrame, let shell = session.processStartedAt, let output = session.firstOutputAt,
+                      let shown = outputFrame() {
                 func ms(_ date: Date) -> Double { date.timeIntervalSince(started) * 1000 }
                 print(String(format: "Launch: main %.1f ms, launch handling %.1f to %.1f ms, shell started %.1f ms, "
-                             + "first frame %.1f ms, shell output %.1f ms, prompt frame %.1f ms",
-                             ms(main), ms(began), ms(finished), ms(shell), ms(firstFrame), ms(output), ms(prompt)))
+                             + "first frame %.1f ms, shell output %.1f ms, output frame %.1f ms",
+                             ms(main), ms(began), ms(finished), ms(shell), ms(firstFrame), ms(output), ms(shown)))
+                status = 0
             } else {
-                let missing = firstFrame == nil ? "a terminal frame"
-                    : session.firstOutputAt == nil ? "the shell's output" : "a frame after the shell's output"
+                let missing = session.processStartedAt == nil ? "The shell did not start"
+                    : firstFrame == nil ? "No terminal frame was drawn"
+                    : session.firstOutputAt == nil ? "The shell printed nothing"
+                    : "No frame was drawn after the shell's output"
                 let screen = session.terminal.isOnScreen ? "" : " The window is off screen."
-                fputs("FAIL: No \(missing) within 4 seconds of launch.\(screen)\n", stderr)
-                status = 1
+                fputs("FAIL: \(missing) within 4 seconds of launch.\(screen)\n", stderr)
             }
             model.terminals.stopAll()
+            if let data = Self.launchProbeData { try? FileManager.default.removeItem(at: data) }
             exit(status)
         }
+    }
+
+    /// Gives the launch probe a temporary data folder before settings load, unless
+    /// KAJO_DATA_DIR already names one.
+    @MainActor
+    static func useLaunchProbeData() {
+        guard ProcessInfo.processInfo.environment["KAJO_DATA_DIR"] == nil else { return }
+        var template = Array((NSTemporaryDirectory() + "kajo-launch-probe.XXXXXX").utf8CString)
+        guard let made = mkdtemp(&template) else {
+            fputs("FAIL: The launch probe could not make its data folder.\n", stderr)
+            exit(1)
+        }
+        let path = String(cString: made)
+        guard setenv("KAJO_DATA_DIR", path, 1) == 0 else {
+            fputs("FAIL: The launch probe could not use its data folder.\n", stderr)
+            exit(1)
+        }
+        launchProbeData = URL(fileURLWithPath: path)
     }
 
     /// When the kernel started this process, from `sysctl`.
