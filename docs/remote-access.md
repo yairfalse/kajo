@@ -159,7 +159,8 @@ pinned keys do, on every path.
     each account that can log in (`sshd -T -C user=…,addr=…`, which applies `Match`
     rules), not only the global ones. It refuses otherwise, and checks again when
     the settings change. The restricted line limits the phone's key, not the
-    machine's other logins. Whether that check can be made complete is open.
+    machine's other logins. The settings on disk may also differ from what the
+    running server loaded. Whether that check can be made complete is open.
 - **Kajo asks the router to open the SSH port:** an IPv6 pinhole with PCP or UPnP
   IGD:2 (its IPv6 firewall service), an IPv4 mapping with PCP, NAT-PMP or UPnP where
   the home has a public IPv4. It renews them, and on Fedora also opens the port in
