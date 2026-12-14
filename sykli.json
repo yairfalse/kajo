@@ -478,7 +478,7 @@
     },
     {
       "name": "client-ssh",
-      "run": "cargo test --locked --manifest-path Experiments/PersistentTerminal/Cargo.toml -p kajo-client-ssh",
+      "run": "cargo test --locked --manifest-path Experiments/PersistentTerminal/Cargo.toml -p kajo-client-ssh && cargo test --locked --manifest-path Experiments/PersistentTerminal/Cargo.toml -p kajo-client-binding --features ssh",
       "inputs": [
         "Experiments/PersistentTerminal/Cargo.lock",
         "Experiments/PersistentTerminal/Cargo.toml",

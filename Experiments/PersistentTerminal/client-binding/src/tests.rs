@@ -614,3 +614,64 @@ fn a_request_with_descriptors_and_an_ssh_route_is_refused_and_its_descriptors_cl
         Ok(0)
     );
 }
+
+#[cfg(feature = "ssh")]
+fn ask(request: Value) -> Value {
+    let c = CString::new(request.to_string()).unwrap();
+    // SAFETY: a valid C string for the call.
+    take(unsafe { kajo_client_ssh(c.as_ptr()) })
+}
+
+#[cfg(feature = "ssh")]
+#[test]
+fn a_seed_answers_its_public_key_and_a_bad_one_an_error() {
+    // RFC 8032, test 1.
+    let seed = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60";
+    assert_eq!(
+        ask(json!({"ask": "public-key", "key_seed": seed}))["public_key"],
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINdamAGCsQq31Uv+08lkBzoO4XLz2qYjJa8CGmj3B1Ea"
+    );
+    for bad in [
+        "",
+        "9d61",
+        &seed[1..],
+        &format!("{}zz", &seed[2..]),
+        &format!("{seed}00"),
+    ] {
+        assert_eq!(
+            ask(json!({"ask": "public-key", "key_seed": bad}))["error"],
+            "the seed is not 64 hexadecimal digits",
+            "{bad}"
+        );
+    }
+    assert_eq!(
+        ask(json!({"ask": "else"}))["error"],
+        "ask for public-key or host-key"
+    );
+    assert_eq!(
+        ask(json!({"ask": "host-key"}))["error"],
+        "the question needs address"
+    );
+}
+
+#[cfg(feature = "ssh")]
+#[test]
+fn an_ssh_route_takes_one_key_not_two_or_none() {
+    let route = |keys: Value| {
+        let mut ssh = json!({"address": "[::1]:1", "user": "u", "host_key": "k", "command": "c"});
+        ssh.as_object_mut()
+            .unwrap()
+            .extend(keys.as_object().unwrap().clone());
+        open_with(&json!({"handle": "h", "ssh": ssh}).to_string())
+    };
+    for keys in [json!({}), json!({"key_file": "/nowhere", "key_seed": "00"})] {
+        assert_eq!(
+            route(keys)["error"],
+            "the ssh route needs key_file or key_seed, not both"
+        );
+    }
+    assert_eq!(
+        route(json!({"key_seed": "00"}))["error"],
+        "the seed is not 64 hexadecimal digits"
+    );
+}

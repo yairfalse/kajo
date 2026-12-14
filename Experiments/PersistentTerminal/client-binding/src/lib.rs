@@ -117,9 +117,61 @@ unsafe fn open(request: *const c_char) -> Result<u64, String> {
     Ok(id)
 }
 
-/// `{"handle", "ssh": {"address", "user", "key_file", "host_key", "command"}}`: the
-/// binding reaches the host itself, over SSH in its own process, and runs the relay
-/// there (docs/platform-boundary.md, decision 2).
+/// 64 hexadecimal digits as the 32 bytes of a key's seed.
+#[cfg(feature = "ssh")]
+fn seed(hex: &str) -> Result<[u8; 32], String> {
+    let bad = || "the seed is not 64 hexadecimal digits".to_string();
+    if hex.len() != 64 || !hex.is_ascii() {
+        return Err(bad());
+    }
+    let mut seed = [0; 32];
+    for (byte, pair) in seed.iter_mut().zip(hex.as_bytes().chunks(2)) {
+        let pair = std::str::from_utf8(pair).map_err(|_| bad())?;
+        *byte = u8::from_str_radix(pair, 16).map_err(|_| bad())?;
+    }
+    Ok(seed)
+}
+
+/// What an app asks before it has a route: see include/kajo_client.h.
+#[cfg(feature = "ssh")]
+fn ask(r: &Value) -> Result<Value, String> {
+    let text = |name: &str| {
+        r[name]
+            .as_str()
+            .ok_or_else(|| format!("the question needs {name}"))
+    };
+    match r["ask"].as_str() {
+        Some("public-key") => Ok(json!({
+            "public_key": kajo_client_ssh::public_line(&seed(text("key_seed")?)?),
+        })),
+        Some("host-key") => {
+            let key = kajo_client_ssh::host_key(text("address")?, Duration::from_secs(10))?;
+            Ok(json!({"host_key": key.line, "fingerprint": key.fingerprint}))
+        }
+        _ => Err("ask for public-key or host-key".into()),
+    }
+}
+#[cfg(not(feature = "ssh"))]
+fn ask(_: &Value) -> Result<Value, String> {
+    Err("this build has no ssh route".into())
+}
+
+/// Answers a question about SSH keys. See include/kajo_client.h.
+///
+/// # Safety
+/// `request` is null or a NUL-terminated string that stays valid during the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kajo_client_ssh(request: *const c_char) -> *mut c_char {
+    // SAFETY: the caller's promise, passed on.
+    answer(match unsafe { read(request) }.and_then(|r| ask(&r)) {
+        Ok(v) => v,
+        Err(why) => json!({"error": why}),
+    })
+}
+
+/// `{"handle", "ssh": {"address", "user", "key_file" | "key_seed", "host_key",
+/// "command"}}`: the binding reaches the host itself, over SSH in its own process, and
+/// runs the relay there (docs/platform-boundary.md, decision 2).
 #[cfg(feature = "ssh")]
 fn open_ssh(r: &Value) -> Result<u64, String> {
     let handle = r["handle"].as_str().ok_or("the request needs a handle")?;
@@ -135,7 +187,11 @@ fn open_ssh(r: &Value) -> Result<u64, String> {
     let route = kajo_client_ssh::Route {
         address: text("address")?,
         user: text("user")?,
-        key: kajo_client_ssh::Key::File(text("key_file")?.into()),
+        key: match (ssh["key_file"].as_str(), ssh["key_seed"].as_str()) {
+            (Some(file), None) => kajo_client_ssh::Key::File(file.into()),
+            (None, Some(hex)) => kajo_client_ssh::Key::Seed(seed(hex)?),
+            _ => return Err("the ssh route needs key_file or key_seed, not both".into()),
+        },
         host_key: text("host_key")?,
         command: text("command")?,
     };
