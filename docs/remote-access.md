@@ -1,8 +1,9 @@
 # Reaching your machines from anywhere, with no server
 
-**Proposal. Its direction was decided by Yair on 14 and 15 December 2026.** Of what it
-describes, only the SSH client inside the app and the phone app in the iOS Simulator
-exist ([platform boundary](platform-boundary.md)); nothing else is built. A shell keeps
+**Proposal. Its direction was decided by Yair on 14 and 15 December 2026.** What exists
+today: `kajo-host` with its [input receipts](input-receipts.md), the SSH client inside
+the app and the phone app in the iOS Simulator ([platform boundary](platform-boundary.md)).
+Nothing else below is built. A shell keeps
 running on your own machine. From a phone or another computer, on any network, you
 watch it, type into it and come back to it, and nobody in between can read or type.
 No one runs a server for this and no one is paid. It is Salomoniko step 4
@@ -40,10 +41,10 @@ on the phone.
    first test host runs Fedora.
 2. **The phone makes its own key,** keeps it in the Keychain (Android: encrypted with
    a Keystore key) and never exports it.
-3. **The phone's key reaches only Kajo,** never a shell: in `authorized_keys` it
-   carries `restrict,command="kajo-host rpc"`.
+3. **The phone's key reaches only Kajo,** never a shell.
 4. **The host's key is pinned** at the first connection, after the person confirms its
-   fingerprint; a changed key is refused.
+   fingerprint; a changed key is refused. (With the pairing proposed below, scanning
+   the host's code is that confirmation.)
 5. **Direct first.** The same network, then IPv6. What carries traffic where no direct
    path exists comes later, from the people's own machines (stage two below).
 6. **No server run by anyone, no paid service.** The Apple Developer Program, already
@@ -84,12 +85,13 @@ pinned keys do, on every path.
 - **A host has an SSH host key,** pinned by its devices, and a separate **discovery
   key** that names its DHT record. Keeping them apart stops anyone who connects to
   the host's port from linking it to the record, and lets the discovery key rotate.
+  How paired devices learn a rotated key is open.
 - **Each phone or laptop has its own key,** made on the device.
 - **Pairing** pins both keys and records the device's permissions: `observe`,
   `control`, `stop` (the research's grant model). Proposed flow:
   1. On the host, the person opens a pairing window. Kajo makes a one-time key and
-     shows a QR code with the host key, the address hints, the discovery key and
-     that one-time key, valid for a few minutes.
+     shows a QR code with the host key, the address hints, the discovery key's
+     public half and that one-time key, valid for a few minutes.
   2. During that window only, the host accepts the one-time key, for the pairing
      command and nothing else (with OpenSSH, a temporary `authorized_keys` line
      restricted to it). The phone scans the code, makes its own key, connects with
@@ -115,7 +117,9 @@ pinned keys do, on every path.
 - **Anywhere else:** the host publishes a small record in the BitTorrent DHT under its
   discovery key. The record holds its current IPv6 and IPv4 addresses and port,
   sealed separately to each paired device's key, so only paired devices read them
-  and a removed device reads no later record. A DHT record holds at most 1,000
+  and a removed device reads no later record. Device keys are ed25519 signing keys,
+  so sealing needs an X25519 key: converted, or a second key handed over at pairing.
+  A DHT record holds at most 1,000
   bytes (BEP 44), enough for a handful of devices; beyond that, one shared key
   that changes when a device is removed.
   - **When it publishes:** when an address changes, and every hour.
@@ -125,7 +129,8 @@ pinned keys do, on every path.
 - **What the DHT does not hide:**
   - the DHT nodes the host publishes to see its IP address and its discovery key;
   - the nodes a phone asks see the phone's IP address;
-  - hourly republishing shows when the host is up.
+  - hourly republishing shows when the host is up;
+  - the record's size shows roughly how many devices are paired.
 
   Sealing the record keeps the addresses out of what is stored and the paired
   devices out of it, not the host's own address out of the nodes it talks to.
@@ -139,9 +144,17 @@ pinned keys do, on every path.
 ## 3. Getting in, directly
 
 - **The SSH server on the host** is open: see the open questions. The leaning is
-  OpenSSH with the decided `restrict,command="kajo-host rpc"` line: no new listener
-  and decades of exposure on the internet. On a Mac that needs Remote Login turned
-  on; on Fedora, SELinux expects `authorized_keys` in its standard place.
+  OpenSSH: no new listening program and decades of exposure on the internet. On a
+  Mac that needs Remote Login turned on; on Fedora, SELinux expects
+  `authorized_keys` in its standard place. With OpenSSH:
+  - **One line per device** in `authorized_keys`, such as
+    `restrict,command="kajo-host rpc --device <id>"`, so the host knows which device
+    connected and applies its permissions.
+  - **Removing a device** removes its line and ends that device's running process:
+    `sshd` keeps an open session after its key is gone.
+  - **Before any port is opened,** Kajo reads the server's effective settings
+    (`sshd -T`) and refuses unless password and keyboard-interactive logins are off.
+    The restricted line limits the phone's key, not the machine's other logins.
 - **Kajo asks the router to open the SSH port:** an IPv6 pinhole with PCP or UPnP
   IGD:2 (its IPv6 firewall service), an IPv4 mapping with PCP, NAT-PMP or UPnP where
   the home has a public IPv4. It renews them, and on Fedora also opens the port in
@@ -157,7 +170,7 @@ pinned keys do, on every path.
   phone's key restricted to Kajo.
 - **A direct path means an SSH port reachable from the internet.** That goes beyond
   [Salomoniko](salomoniko.md), whose design required no public listener; it is what
-  reaching a host with no server costs. Limit handshake attempts per IPv4 address
+  a direct path without hole punching costs. Limit handshake attempts per IPv4 address
   and per IPv6 /64, and block a noisy one for a while.
 - A path is shown to the person (local, IPv6, IPv4) and never used for a security
   decision.
@@ -209,7 +222,8 @@ Kajo gets its own small layer in which a device's key is its address.
 
 **What it would take, honestly:**
 - **A protocol to design:** reliable delivery, NAT traversal and relaying on top of
-  Noise. That is also Iroh's design. The differences proposed here are a scope of
+  Noise. Iroh solves the same problem with QUIC and TLS 1.3. The differences
+  proposed here are a scope of
   only Kajo's traffic, members instead of third-party relays, and a small dependency
   budget, which the design still has to prove.
 - **It conflicts with the research's first decision as it stands.** That decision
@@ -245,7 +259,7 @@ them.
 
 - **The host's SSH server: OpenSSH or Kajo's own.**
   - **OpenSSH** with the restricted key line: decades of exposure and no new listening
-    program, as the research chose SSH because it "needs no new listener". On a Mac
+    program; the research proposes SSH first because it "needs no new listener". On a Mac
     it needs Remote Login, and on Fedora SELinux's file rules. It is the machine's
     whole login service that then faces the internet, keys only.
   - **Kajo's own server** on `russh`: one port only while remote access is on, the same
@@ -253,6 +267,8 @@ them.
     decided. But it is a listener of Kajo's own to keep safe, and `russh`'s server
     side has far less exposure than OpenSSH. The `russh` client alone brought 74
     crates (`client-ssh`).
+- **The discovery key:** how devices learn a rotated one, and what a device that was
+  offline during a rotation does.
 - **The DHT client:** its size and dependencies, IPv4-only reach from IPv6-only phones,
   and how often a lookup fails in practice.
 - **Router support:** how many home routers grant a PCP or UPnP pinhole, tested on the
