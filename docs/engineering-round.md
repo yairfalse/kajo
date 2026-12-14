@@ -93,6 +93,17 @@ renderer (`appendUnderlineSegments`) draws a wave as flat segments one amplitude
 four per wavelength, each at its own height, so they do not join. That is a change to
 SwiftTerm, not to Kajo.
 
+The fix is proposed upstream as migueldeicaza/SwiftTerm#899, and Kajo takes it from
+the fork until then (`docs/terminal.md`). The same demo in the same window size at
+2×, captured from a build of 918083c (before) and from a build with the fork: "curly" is underlined
+by a joined wave instead of dots. The two captures differ in 643 pixels: 131 in that
+underline (one row of cells, 5 pixels tall), and 512 in the cursor, a 16 × 32 block
+that blinked on in one capture and off in the other. Nothing else in the window
+changed. The captures were taken on this Mac and are not kept in the repository. The
+fix is to the Metal renderer, which Kajo uses unless `KAJO_RENDERER=cpu` is set or
+Metal is unavailable; the Core Graphics renderer still restarts its wave in every
+cell and is not changed.
+
 # A visual pass over the plugin views (macOS)
 
 `kajo --views-probe` (`make probe-views`) opens Git Graph, Toimija: Work,
