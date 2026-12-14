@@ -85,6 +85,7 @@ phone-app:
 	xcrun --sdk iphonesimulator swiftc -target arm64-apple-ios17.0-simulator -swift-version 5 -warnings-as-errors -O \
 		-I Experiments/PersistentTerminal/client-binding/include \
 		Experiments/PersistentTerminal/phone-app/main.swift \
+		Experiments/PersistentTerminal/phone-app/Machines.swift \
 		Experiments/PersistentTerminal/client-app/SelfTest.swift \
 		Experiments/PersistentTerminal/client-app/Screen.swift "$(PHONE_BINDING)" \
 		-framework UIKit -Xlinker -dead_strip -o $(PHONE_APP).new/KajoPhone

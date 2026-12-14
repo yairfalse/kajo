@@ -5,7 +5,7 @@
 // Launched with the self-test's arguments (in the simulator: `xcrun simctl launch
 // --console … app.kajo.phone --self-test HANDLE TEXT --ssh …`), it runs the self-test on
 // a thread of its own, prints its report to standard error and exits with its code.
-// Launched without them, it shows an empty Kajo Ink screen saying so. It reaches a host
+// Launched without them, it shows the machines this phone knows (Machines.swift). It reaches a host
 // over SSH in its own process (`--ssh`): an iPhone app can start no program, and without
 // `--ssh` the self-test's other route, standard input and output, leads nowhere here.
 import KajoClient
@@ -130,7 +130,15 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     ) {
         guard let scene = scene as? UIWindowScene else { return }
         let window = UIWindow(windowScene: scene)
-        window.rootViewController = Root()
+        window.overrideUserInterfaceStyle = .dark
+        window.tintColor = Look.signal
+        if CommandLine.arguments.dropFirst().first == "--self-test" {
+            window.rootViewController = Root()
+        } else {
+            let navigation = UINavigationController(rootViewController: MachinesController())
+            navigation.navigationBar.prefersLargeTitles = false
+            window.rootViewController = navigation
+        }
         window.makeKeyAndVisible()
         self.window = window
     }

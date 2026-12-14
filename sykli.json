@@ -562,6 +562,7 @@
         "Experiments/PersistentTerminal/client-ssh/src/lib.rs",
         "Experiments/PersistentTerminal/client-ssh/src/tests.rs",
         "Experiments/PersistentTerminal/phone-app/Info.plist",
+        "Experiments/PersistentTerminal/phone-app/Machines.swift",
         "Experiments/PersistentTerminal/phone-app/main.swift",
         "Makefile",
         "rust-toolchain.toml"
