@@ -51,9 +51,9 @@ shared decisions in the core.
 On macOS, `Workshop.swift` is the app model, `KajoView.swift` the window,
 `KajoApp.swift` the delegate and launch, and `main.swift` only starts it.
 `Probe.swift` lists the `kajo --*-probe` self-tests and the other
-`*Probe.swift` files implement them (`TerminalProbe.swift` has both
-`--terminal-probe` and `--typing-probe`); none of them ships behaviour the
-app itself uses.
+`*Probe.swift` files implement them (`TerminalProbe.swift` has
+`--terminal-probe`, `--typing-probe` and `--launch-probe`); none of them ships
+behaviour the app itself uses.
 
 On Linux, `desktop.rs` only starts the app. `workshop.rs` opens the window:
 `Workshop` holds the handles every action needs, each action is one of
