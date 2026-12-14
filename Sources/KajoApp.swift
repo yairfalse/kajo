@@ -40,7 +40,9 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // The publication listener starts first: the first shell now starts before the
         // window is drawn, and a `kajo` command in its startup files must find the socket.
         if usualLaunch || probeMode == .gitReview { model.start() }
-        do { try model.terminals.openShell(probe: probeMode != nil) }
+        // With KAJO_PROBE_PERSONAL=1 the launch probe starts your own shell, as a launch does.
+        let ownShell = probeMode == .launch && ProcessInfo.processInfo.environment["KAJO_PROBE_PERSONAL"] == "1"
+        do { try model.terminals.openShell(probe: probeMode != nil && !ownShell) }
         catch { model.status = error.localizedDescription }
         // Native controls and the frame follow the terminal theme's lightness.
         paletteObserver = model.terminals.$palette.sink { [weak window] palette in

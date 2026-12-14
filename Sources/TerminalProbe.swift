@@ -1,5 +1,4 @@
 import AppKit
-import Combine
 import os
 import SwiftTerm
 
@@ -7,50 +6,46 @@ import SwiftTerm
 /// tabs, find, zoom, the palette and the Toimija agent-session jump, driven through the
 /// menu bar and the keyboard.
 extension KajoApp {
-    /// `--launch-probe`: times from the kernel starting this process to the first
-    /// terminal frame, and to the first frame completed after the main thread saw the
-    /// shell's first output, its prompt. The launch takes the usual path; the shell is
-    /// the probes' own `zsh -dfi`, so no startup file adds to it.
+    /// `--launch-probe`: times from the kernel starting this process to the shell
+    /// starting, the first terminal frame, the shell's first output arriving from the
+    /// PTY, and the first frame completed after it, which shows the prompt. The launch
+    /// takes the usual path; the shell is the probes' own `zsh -dfi`, so no startup file
+    /// adds to it, or with KAJO_PROBE_PERSONAL=1 your own login shell, as a launch starts.
     @MainActor
     func runLaunchProbe(began: Date) {
         let finished = Date()
         NSApplication.shared.activate(ignoringOtherApps: true)
-        struct Marks { var firstFrame: Date?; var output: Date?; var promptFrame: Date? }
-        let marks = OSAllocatedUnfairLock(initialState: Marks())
+        let frames = OSAllocatedUnfairLock(initialState: [Date]())
         TerminalView.onFramePresented = {
             let now = Date()
-            marks.withLock { state in
-                if state.firstFrame == nil { state.firstFrame = now }
-                if let output = state.output, state.promptFrame == nil, now > output { state.promptFrame = now }
-            }
+            frames.withLock { if $0.count < 256 { $0.append(now) } }
         }
         guard let session = model.terminals.active, let started = Self.processStart(),
               let main = Self.mainStarted else {
             fputs("FAIL: The launch probe has no shell or no start time.\n", stderr)
             exit(1)
         }
-        let outputSeen = session.$hasOutput.first { $0 }.sink { _ in
-            let now = Date()
-            marks.withLock { $0.output = now }
-        }
         Task { @MainActor in
+            @MainActor func promptFrame() -> Date? {
+                guard let output = session.firstOutputAt else { return nil }
+                return frames.withLock { $0.first { $0 > output } }
+            }
             let deadline = ContinuousClock.now.advanced(by: .seconds(4))
-            while marks.withLock({ $0.promptFrame }) == nil && ContinuousClock.now < deadline {
+            while promptFrame() == nil && ContinuousClock.now < deadline {
                 try? await Task.sleep(for: .milliseconds(10))
             }
             TerminalView.onFramePresented = nil
-            outputSeen.cancel()
-            let state = marks.withLock { $0 }
+            let firstFrame = frames.withLock { $0.first }
             var status: Int32 = 0
-            if let firstFrame = state.firstFrame, let output = state.output, let promptFrame = state.promptFrame {
+            if let firstFrame, let shell = session.processStartedAt, let output = session.firstOutputAt,
+               let prompt = promptFrame() {
                 func ms(_ date: Date) -> Double { date.timeIntervalSince(started) * 1000 }
-                print(String(format: "Launch (%@): main %.1f ms, launch handling %.1f to %.1f ms, "
+                print(String(format: "Launch: main %.1f ms, launch handling %.1f to %.1f ms, shell started %.1f ms, "
                              + "first frame %.1f ms, shell output %.1f ms, prompt frame %.1f ms",
-                             session.terminal.isUsingMetalRenderer ? "Metal" : "Core Graphics",
-                             ms(main), ms(began), ms(finished), ms(firstFrame), ms(output), ms(promptFrame)))
+                             ms(main), ms(began), ms(finished), ms(shell), ms(firstFrame), ms(output), ms(prompt)))
             } else {
-                let missing = state.firstFrame == nil ? "a terminal frame"
-                    : state.output == nil ? "the shell's output" : "a frame after the shell's output"
+                let missing = firstFrame == nil ? "a terminal frame"
+                    : session.firstOutputAt == nil ? "the shell's output" : "a frame after the shell's output"
                 let screen = session.terminal.isOnScreen ? "" : " The window is off screen."
                 fputs("FAIL: No \(missing) within 4 seconds of launch.\(screen)\n", stderr)
                 status = 1

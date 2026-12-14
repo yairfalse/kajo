@@ -125,6 +125,10 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProc
     var onFinished: (() -> Void)?
     @Published var failure: String?
     @Published private(set) var hasOutput = false
+    /// When the first output arrived from the PTY, before the main thread saw it.
+    private(set) var firstOutputAt: Date?
+    /// When this pane asked for its process to start.
+    private(set) var processStartedAt: Date?
     @Published private(set) var displayTitle: String
     private lazy var boundary = TerminalBoundary(terminal)
     private var started = false
@@ -161,8 +165,10 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProc
                 return true
             }
             guard first else { return }
+            let arrived = Date()
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
+                self.firstOutputAt = arrived
                 self.hasOutput = true
                 self.terminal.setProcessOutputHandler(nil)
             }
@@ -185,7 +191,9 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProc
     func start() {
         guard !started else { return }
         started = true
-        launchedAt = UInt64(Date().timeIntervalSince1970)
+        let now = Date()
+        processStartedAt = now
+        launchedAt = UInt64(now.timeIntervalSince1970)
         var environment = TerminalEnvironment.inherited()
         environment["TERM"] = "xterm-256color"
         environment["COLORTERM"] = "truecolor"
