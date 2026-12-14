@@ -18,8 +18,9 @@ frame is drawn, not yet displayed.
 
 The shell is the probes' `zsh -dfi`, whose first output is its prompt. With
 `KAJO_PROBE_OWN_SHELL=1` it is your own login shell, whose startup files may print
-before the prompt. The probe fails if the shell did not start before AppKit finished
-launching. `make test-terminal` runs it.
+before the prompt. The probe fails if the launch did not bind the publication socket,
+or if the shell did not start before AppKit finished launching. `make test-terminal` runs
+it.
 
 The runs below used a fresh `KAJO_DATA_DIR` each. The first launch of a new build is slow
 while macOS checks it (975 ms to the output frame once) and is left out. Twice a run

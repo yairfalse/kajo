@@ -14,7 +14,8 @@ extension KajoApp {
     /// path in its own data folder (a temporary one unless KAJO_DATA_DIR is set). The shell
     /// is the probes' `zsh -dfi`, so no startup file adds to it, or with
     /// KAJO_PROBE_OWN_SHELL=1 your own login shell, whose first output may come before its
-    /// prompt. It fails if the shell did not start before AppKit finished launching.
+    /// prompt. It fails if the launch did not bind the publication socket, or if the
+    /// shell did not start before AppKit finished launching.
     @MainActor
     func runLaunchProbe(began: Date, appKitFinished: Date) {
         let finished = Date()
@@ -41,7 +42,12 @@ extension KajoApp {
             TerminalView.onFramePresented = nil
             let firstFrame = frames.withLock { $0.first }
             var status: Int32 = 1
-            if let shell = session.processStartedAt, shell >= appKitFinished {
+            // The usual launch binds the publication socket before the shell starts.
+            var socket = stat()
+            let socketPath = (ProcessInfo.processInfo.environment["KAJO_DATA_DIR"] ?? "") + "/socket"
+            if stat(socketPath, &socket) != 0 || socket.st_mode & S_IFMT != S_IFSOCK {
+                fputs("FAIL: The launch did not bind the publication socket.\n", stderr)
+            } else if let shell = session.processStartedAt, shell >= appKitFinished {
                 fputs("FAIL: The first shell started after AppKit finished launching.\n", stderr)
             } else if let firstFrame, let shell = session.processStartedAt, let output = session.firstOutputAt,
                       let shown = outputFrame() {
@@ -69,20 +75,15 @@ extension KajoApp {
     @MainActor
     static func useLaunchProbeData() {
         guard ProcessInfo.processInfo.environment["KAJO_DATA_DIR"] == nil else { return }
-        let data = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
-            .appendingPathComponent("kajo-launch-probe.\(UUID().uuidString)", isDirectory: true)
-        do {
-            try FileManager.default.createDirectory(at: data, withIntermediateDirectories: false,
-                                                    attributes: [.posixPermissions: 0o700])
-        } catch {
-            fputs("FAIL: The launch probe could not make its data folder: \(error.localizedDescription)\n", stderr)
+        // A short name: the socket inside must fit macOS's 104-byte socket path.
+        var template = Array((NSTemporaryDirectory() + "kajo-launch.XXXXXX").utf8CString)
+        let made = template.withUnsafeMutableBufferPointer { mkdtemp($0.baseAddress!) != nil }
+        let path = template.withUnsafeBufferPointer { String(cString: $0.baseAddress!) }
+        guard made, setenv("KAJO_DATA_DIR", path, 1) == 0 else {
+            fputs("FAIL: The launch probe could not make or use its data folder.\n", stderr)
             exit(1)
         }
-        guard setenv("KAJO_DATA_DIR", data.path, 1) == 0 else {
-            fputs("FAIL: The launch probe could not use its data folder.\n", stderr)
-            exit(1)
-        }
-        launchProbeData = data
+        launchProbeData = URL(fileURLWithPath: path, isDirectory: true)
     }
 
     /// When the kernel started this process, from `sysctl`.
