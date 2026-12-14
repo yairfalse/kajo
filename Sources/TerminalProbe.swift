@@ -173,25 +173,22 @@ extension KajoApp {
                 exit(1)
             }
             print("PASS Kajo.app: both zsh and bash ran interactively on the live PTY.")
-            // Terminal output is untrusted: OSC 22 does not change or hide the pointer. Two
-            // plain sets: whichever shape were taken, the second set leaves a shape in place.
-            view.send(txt: #"printf '\033]22;none\033\\\033]22;pointer\033\\%s_%s\n' KAJO OSC22_DONE"# + "\r")
-            guard await waitFor({ buffer().contains("KAJO_OSC22_DONE") }) else {
-                fputs("FAIL: The OSC 22 probe printed nothing.\n", stderr)
+            // A program may set the pointer over its terminal (OSC 22), as in Ghostty and kitty,
+            // and put it back: the pointing hand, then the usual pointer. The view takes a
+            // shape on its event queue, so each check waits for it.
+            view.send(txt: #"printf '\033]22;pointer\033\\%s_%s\n' KAJO OSC22_SET"# + "\r")
+            guard await waitFor({ buffer().contains("KAJO_OSC22_SET") && view.currentMousePointerShape == .pointer }) else {
+                fputs("FAIL: A program could not set the pointer (OSC 22).\n", stderr)
                 model.terminals.stopAll()
                 exit(1)
             }
-            // The view takes a new shape on its event queue: give one time to arrive.
-            let settled = ContinuousClock.now.advanced(by: .milliseconds(500))
-            while view.currentMousePointerShape == nil && ContinuousClock.now < settled {
-                try? await Task.sleep(for: .milliseconds(25))
-            }
-            guard view.currentMousePointerShape == nil else {
-                fputs("FAIL: Terminal output changed the pointer shape (OSC 22).\n", stderr)
+            view.send(txt: #"printf '\033]22;\033\\%s_%s\n' KAJO OSC22_RESET"# + "\r")
+            guard await waitFor({ buffer().contains("KAJO_OSC22_RESET") && view.currentMousePointerShape == nil }) else {
+                fputs("FAIL: A program could not put the pointer back (OSC 22).\n", stderr)
                 model.terminals.stopAll()
                 exit(1)
             }
-            print("PASS Kajo.app: terminal output cannot change or hide the pointer (OSC 22).")
+            print("PASS Kajo.app: a program can set the pointer and put it back (OSC 22).")
             guard view.layer?.backgroundColor == InstrumentStyle.field.cgColor else {
                 fputs("FAIL: Kajo did not apply the terminal background.\n", stderr)
                 model.terminals.stopAll()
