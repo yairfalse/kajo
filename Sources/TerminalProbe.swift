@@ -83,8 +83,9 @@ extension KajoApp {
                 exit(1)
             }
             print("PASS Kajo.app: both zsh and bash ran interactively on the live PTY.")
-            // Terminal output is untrusted: OSC 22 does not change or hide the pointer.
-            view.send(txt: #"printf '\033]22;none\033\\\033]22;>pointer\033\\%s_%s\n' KAJO OSC22_DONE"# + "\r")
+            // Terminal output is untrusted: OSC 22 does not change or hide the pointer. Two
+            // plain sets: whichever shape were taken, the second set leaves a shape in place.
+            view.send(txt: #"printf '\033]22;none\033\\\033]22;pointer\033\\%s_%s\n' KAJO OSC22_DONE"# + "\r")
             guard await waitFor({ buffer().contains("KAJO_OSC22_DONE") }) else {
                 fputs("FAIL: The OSC 22 probe printed nothing.\n", stderr)
                 model.terminals.stopAll()
