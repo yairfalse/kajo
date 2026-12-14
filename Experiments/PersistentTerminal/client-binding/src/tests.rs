@@ -646,7 +646,7 @@ fn a_seed_answers_its_public_key_and_a_bad_one_an_error() {
     }
     assert_eq!(
         ask(json!({"ask": "else"}))["error"],
-        "ask for public-key or host-key"
+        "ask for public-key, host-key or terminals"
     );
     assert_eq!(
         ask(json!({"ask": "host-key"}))["error"],
@@ -673,5 +673,139 @@ fn an_ssh_route_takes_one_key_not_two_or_none() {
     assert_eq!(
         route(json!({"key_seed": "00"}))["error"],
         "the seed is not 64 hexadecimal digits"
+    );
+}
+
+/// sshd as this user on `[::1]`, with its own host key, accepting the RFC 8032 seed's
+/// key; stopped and removed when dropped.
+#[cfg(feature = "ssh")]
+struct Sshd {
+    dir: std::path::PathBuf,
+    port: u16,
+    child: std::process::Child,
+}
+#[cfg(feature = "ssh")]
+impl Drop for Sshd {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+#[cfg(feature = "ssh")]
+const SEED: &str = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60";
+#[cfg(feature = "ssh")]
+fn sshd(name: &str) -> Sshd {
+    use std::{fs, net::TcpListener, net::TcpStream, process::Command, process::Stdio};
+    let dir = std::env::temp_dir().join(format!("kajo-binding-{}-{name}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir(&dir).unwrap();
+    let made = Command::new("ssh-keygen")
+        .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+        .arg(dir.join("host"))
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let line = ask(json!({"ask": "public-key", "key_seed": SEED}));
+    fs::write(
+        dir.join("authorized_keys"),
+        format!("{}\n", line["public_key"].as_str().unwrap()),
+    )
+    .unwrap();
+    let port = TcpListener::bind("[::1]:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let log = fs::File::create(dir.join("sshd.log")).unwrap();
+    let mut child = Command::new("/usr/sbin/sshd")
+        .args(["-D", "-e", "-f", "/dev/null", "-p", &port.to_string()])
+        .args([
+            "-o",
+            "PermitUserRC=no",
+            "-o",
+            "ListenAddress=::1",
+            "-o",
+            "PidFile=none",
+        ])
+        .args(["-o", "UsePAM=no", "-o", "StrictModes=no"])
+        .args([
+            "-o",
+            "PasswordAuthentication=no",
+            "-o",
+            "KbdInteractiveAuthentication=no",
+        ])
+        .arg("-o")
+        .arg(format!("HostKey={}", dir.join("host").display()))
+        .arg("-o")
+        .arg(format!(
+            "AuthorizedKeysFile={}",
+            dir.join("authorized_keys").display()
+        ))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(log)
+        .spawn()
+        .unwrap();
+    let up = std::time::Instant::now();
+    while TcpStream::connect(("::1", port)).is_err() {
+        assert!(
+            child.try_wait().unwrap().is_none() && up.elapsed() < Duration::from_secs(5),
+            "sshd did not start"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Sshd { dir, port, child }
+}
+
+/// A relay that reads the 25-byte list request and answers `kind` with `body`.
+#[cfg(feature = "ssh")]
+fn relay_answering(kind: u8, body: &str) -> String {
+    let mut frame = format!("KPT1\\{kind:03o}");
+    frame.push_str(&"\\000".repeat(8));
+    for byte in (body.len() as u32).to_le_bytes() {
+        frame.push_str(&format!("\\{byte:03o}"));
+    }
+    format!("head -c 25 >/dev/null; printf '{frame}%s' '{body}'")
+}
+
+#[cfg(feature = "ssh")]
+#[test]
+fn a_hosts_terminals_are_asked_over_ipv6_with_the_seed_key_and_a_refusal_is_said() {
+    let s = sshd("terminals");
+    let address = format!("[::1]:{}", s.port);
+    let pinned = ask(json!({"ask": "host-key", "address": address}));
+    assert!(
+        pinned["fingerprint"]
+            .as_str()
+            .unwrap()
+            .starts_with("SHA256:"),
+        "{pinned}"
+    );
+    let user = String::from_utf8(
+        std::process::Command::new("id")
+            .arg("-un")
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let route = |command: String| {
+        json!({"address": address, "user": user.trim(), "key_seed": SEED,
+            "host_key": pinned["host_key"], "command": command})
+    };
+    let list = r#"{"host":"h","terminals":[{"name":"demo","state":"running"}],"partial":false,"warnings":[]}"#;
+    let v = ask(json!({"ask": "terminals", "ssh": route(relay_answering(10, list))}));
+    assert_eq!(v["list"]["terminals"][0]["name"], "demo", "{v}");
+    assert_eq!(v["list"]["partial"], false);
+    let v = ask(json!({"ask": "terminals", "ssh": route(relay_answering(0, "no store"))}));
+    assert_eq!(v["error"], "the host refused: no store");
+    let v = ask(json!({"ask": "terminals", "ssh": route("true".into())}));
+    assert!(
+        v["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("the host's answer could not be read"),
+        "{v}"
     );
 }

@@ -132,6 +132,66 @@ fn seed(hex: &str) -> Result<[u8; 32], String> {
     Ok(seed)
 }
 
+/// The route in a request's `"ssh"`.
+#[cfg(feature = "ssh")]
+fn route(ssh: &Value) -> Result<kajo_client_ssh::Route, String> {
+    let text = |name: &str| {
+        ssh[name]
+            .as_str()
+            .map(String::from)
+            .ok_or_else(|| format!("the ssh route needs {name}"))
+    };
+    Ok(kajo_client_ssh::Route {
+        address: text("address")?,
+        user: text("user")?,
+        key: match (ssh["key_file"].as_str(), ssh["key_seed"].as_str()) {
+            (Some(file), None) => kajo_client_ssh::Key::File(file.into()),
+            (None, Some(hex)) => kajo_client_ssh::Key::Seed(seed(hex)?),
+            _ => return Err("the ssh route needs key_file or key_seed, not both".into()),
+        },
+        host_key: text("host_key")?,
+        command: text("command")?,
+    })
+}
+
+/// The host's own list of its terminals, asked of the relay over `route`: one request,
+/// one answer, and the connection ends.
+#[cfg(feature = "ssh")]
+fn terminals(route: &kajo_client_ssh::Route) -> Result<Value, String> {
+    use kajo_client_core::protocol::{ACK, CAPS, ERR, frame, read_max};
+    use std::io::Write;
+    // SAFETY: signal() with a valid signal number and SIG_IGN.
+    unsafe { signal(SIGPIPE, SIG_IGN) };
+    let mut connection = kajo_client_ssh::connect(route, Duration::from_secs(10))?;
+    let hang_up = connection.hang_up.clone();
+    let asked = connection
+        .input
+        .write_all(&frame(CAPS, 0, br#"["list"]"#))
+        .map_err(|e| format!("could not ask the host: {e}"))
+        .and_then(|()| {
+            read_max(&mut connection.output, LIST_MAX)
+                .map_err(|e| format!("the host's answer could not be read: {e}"))
+        });
+    hang_up.hang_up();
+    match asked? {
+        (ACK, _, body) => {
+            serde_json::from_slice(&body).map_err(|e| format!("the host's list is not JSON: {e}"))
+        }
+        (ERR, _, why) => Err(format!(
+            "the host refused: {}",
+            String::from_utf8_lossy(&why)
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(256)
+                .collect::<String>()
+        )),
+        _ => Err("the host answered something else than its list".into()),
+    }
+}
+/// The most a host's list of terminals may take.
+#[cfg(feature = "ssh")]
+const LIST_MAX: usize = 256 * 1024;
+
 /// What an app asks before it has a route: see include/kajo_client.h.
 #[cfg(feature = "ssh")]
 fn ask(r: &Value) -> Result<Value, String> {
@@ -148,7 +208,8 @@ fn ask(r: &Value) -> Result<Value, String> {
             let key = kajo_client_ssh::host_key(text("address")?, Duration::from_secs(10))?;
             Ok(json!({"host_key": key.line, "fingerprint": key.fingerprint}))
         }
-        _ => Err("ask for public-key or host-key".into()),
+        Some("terminals") => Ok(json!({"list": terminals(&route(&r["ssh"])?)?})),
+        _ => Err("ask for public-key, host-key or terminals".into()),
     }
 }
 #[cfg(not(feature = "ssh"))]
@@ -177,24 +238,7 @@ fn open_ssh(r: &Value) -> Result<u64, String> {
     let handle = r["handle"].as_str().ok_or("the request needs a handle")?;
     // Before connecting: a handle that cannot be attached ends here, not after SSH.
     session::attachment(handle)?;
-    let ssh = &r["ssh"];
-    let text = |name: &str| {
-        ssh[name]
-            .as_str()
-            .map(String::from)
-            .ok_or_else(|| format!("the ssh route needs {name}"))
-    };
-    let route = kajo_client_ssh::Route {
-        address: text("address")?,
-        user: text("user")?,
-        key: match (ssh["key_file"].as_str(), ssh["key_seed"].as_str()) {
-            (Some(file), None) => kajo_client_ssh::Key::File(file.into()),
-            (None, Some(hex)) => kajo_client_ssh::Key::Seed(seed(hex)?),
-            _ => return Err("the ssh route needs key_file or key_seed, not both".into()),
-        },
-        host_key: text("host_key")?,
-        command: text("command")?,
-    };
+    let route = route(&r["ssh"])?;
     // SAFETY: signal() with a valid signal number and SIG_IGN.
     unsafe { signal(SIGPIPE, SIG_IGN) };
     let connection = kajo_client_ssh::connect(&route, Duration::from_secs(10))?;

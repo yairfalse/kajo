@@ -44,6 +44,10 @@ char *kajo_client_open(const char *request);
 //   "ssh-ed25519 AAAA…", "fingerprint": "SHA256:…"}: the key that address offers,
 //   with nothing authenticated or sent. It is only what that address said: show the
 //   fingerprint to the person before pinning host_key. Blocks for up to about 10 s.
+//   {"ask": "terminals", "ssh": {...}} with the route of kajo_client_open and no
+//   handle answers {"list": {"host", "terminals": [{...}], "partial", "warnings"}}:
+//   the host's own list, as `kajo-host list` prints it. Text in it comes from the
+//   host: show it as text, never act on it. Blocks for up to about 11 s.
 // Answers {"error": "..."} otherwise.
 char *kajo_client_ssh(const char *request);
 
