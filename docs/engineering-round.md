@@ -10,14 +10,15 @@ alternate between the builds, each in a fresh data folder.
 | Typing echo, Metal: median of 20 samples, 4 runs each | 2.38–2.68 ms | 2.58–2.68 ms |
 | Typing echo, Core Graphics: median of 20 samples, 4 runs each | 4.67–5.22 ms | 4.52–5.28 ms |
 | PTY ready, `kajo-tests --compare-kajo`: median of 5 launches (range) | 132.4 ms (122.7–148.1) | 137.9 ms (125.8–140.7) |
-| 1,040 KiB write until `tcdrain`, median | 13.4 ms | 12.3 ms |
+| 1,040 KiB write until `tcdrain`: median of 5 launches (range) | 13.4 ms (11.5–14.1) | 12.3 ms (11.4–13.3) |
 | Footprint after output | 166.6 MiB | 166.3 MiB |
 | Idle CPU, median | 0.02% of one core | 0.02% of one core |
 
-Each pair of ranges overlaps, so neither build is measurably faster or slower here. The
-demo screen (the one in "Kajo next to Ghostty" below), captured from each build's own
-window with `screencapture -l`, is identical pixel for pixel. Not measured: full
-screen, where upstream's main-thread stall fix applies, and input methods.
+Each pair of ranges overlaps: these runs show no difference larger than the spread from
+run to run, and they are too few to find a smaller one. The demo screen (the one in
+"Kajo next to Ghostty" below), captured from each build's own window with
+`screencapture -l`, is identical pixel for pixel. Not measured: full screen, where
+upstream's main-thread stall fix applies, and input methods.
 
 # A shell started before the window is drawn (macOS)
 
