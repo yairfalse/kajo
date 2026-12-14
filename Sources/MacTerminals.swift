@@ -31,6 +31,12 @@ final class MountedTerminal: LocalProcessTerminalView {
         super.mouseDown(with: event)
     }
 
+    /// Terminal output is untrusted, and the pointer is Kajo's: SwiftTerm would let a
+    /// program set or hide it (OSC 22). Answering no also tells programs that ask.
+    nonisolated override func supportsMousePointerShape(source: Terminal, shape: MousePointerShape) -> Bool {
+        false
+    }
+
     func enableFastRenderer() {
         guard ProcessInfo.processInfo.environment["KAJO_RENDERER"] != "cpu" else { return }
         do { try setUseMetal(true) }
