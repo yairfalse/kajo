@@ -31,6 +31,13 @@ final class MountedTerminal: LocalProcessTerminalView {
         super.mouseDown(with: event)
     }
 
+    /// Programs may set the pointer over their terminal (OSC 22), as in Ghostty, but not
+    /// hide it: SwiftTerm hides it over the whole view, and Kajo's find bar and palette
+    /// sit on top of that view.
+    nonisolated override func supportsMousePointerShape(source: Terminal, shape: MousePointerShape) -> Bool {
+        shape != .hidden && super.supportsMousePointerShape(source: source, shape: shape)
+    }
+
     func enableFastRenderer() {
         guard ProcessInfo.processInfo.environment["KAJO_RENDERER"] != "cpu" else { return }
         do { try setUseMetal(true) }

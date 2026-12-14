@@ -173,9 +173,9 @@ extension KajoApp {
                 exit(1)
             }
             print("PASS Kajo.app: both zsh and bash ran interactively on the live PTY.")
-            // A program may set the pointer over its terminal (OSC 22), as in Ghostty and kitty,
-            // and put it back: the pointing hand, then the usual pointer. The view takes a
-            // shape on its event queue, so each check waits for it.
+            // A program may set the pointer over its terminal (OSC 22), as in Ghostty, and put
+            // it back, but not hide it. SwiftTerm records the shape as it reads the sequence;
+            // the pointer on screen follows on its event queue. These checks read the record.
             view.send(txt: #"printf '\033]22;pointer\033\\%s_%s\n' KAJO OSC22_SET"# + "\r")
             guard await waitFor({ buffer().contains("KAJO_OSC22_SET") && view.currentMousePointerShape == .pointer }) else {
                 fputs("FAIL: A program could not set the pointer (OSC 22).\n", stderr)
@@ -188,7 +188,13 @@ extension KajoApp {
                 model.terminals.stopAll()
                 exit(1)
             }
-            print("PASS Kajo.app: a program can set the pointer and put it back (OSC 22).")
+            view.send(txt: #"printf '\033]22;none\033\\%s_%s\n' KAJO OSC22_HIDE"# + "\r")
+            guard await waitFor({ buffer().contains("KAJO_OSC22_HIDE") }), view.currentMousePointerShape == nil else {
+                fputs("FAIL: A program could hide the pointer (OSC 22).\n", stderr)
+                model.terminals.stopAll()
+                exit(1)
+            }
+            print("PASS Kajo.app: a program can set the pointer and put it back, but not hide it (OSC 22).")
             guard view.layer?.backgroundColor == InstrumentStyle.field.cgColor else {
                 fputs("FAIL: Kajo did not apply the terminal background.\n", stderr)
                 model.terminals.stopAll()
