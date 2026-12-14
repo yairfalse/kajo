@@ -12,6 +12,7 @@ let package = Package(
     dependencies: [
         // The fork's `kajo` branch: upstream b3066961 plus the curly underline fix
         // proposed as migueldeicaza/SwiftTerm#899. Go back to upstream once it is merged.
+        // Never rewrite or delete the fork's `kajo` branch: it keeps this commit fetchable.
         .package(url: "https://github.com/yairfalse/SwiftTerm.git",
                  revision: "9d0d48f2f68808958b79e40d7e3a7d425d583719", traits: [])
     ],
