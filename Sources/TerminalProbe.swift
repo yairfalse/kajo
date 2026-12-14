@@ -69,17 +69,20 @@ extension KajoApp {
     @MainActor
     static func useLaunchProbeData() {
         guard ProcessInfo.processInfo.environment["KAJO_DATA_DIR"] == nil else { return }
-        var template = Array((NSTemporaryDirectory() + "kajo-launch-probe.XXXXXX").utf8CString)
-        guard let made = mkdtemp(&template) else {
-            fputs("FAIL: The launch probe could not make its data folder.\n", stderr)
+        let data = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            .appendingPathComponent("kajo-launch-probe.\(UUID().uuidString)", isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: data, withIntermediateDirectories: false,
+                                                    attributes: [.posixPermissions: 0o700])
+        } catch {
+            fputs("FAIL: The launch probe could not make its data folder: \(error.localizedDescription)\n", stderr)
             exit(1)
         }
-        let path = String(cString: made)
-        guard setenv("KAJO_DATA_DIR", path, 1) == 0 else {
+        guard setenv("KAJO_DATA_DIR", data.path, 1) == 0 else {
             fputs("FAIL: The launch probe could not use its data folder.\n", stderr)
             exit(1)
         }
-        launchProbeData = URL(fileURLWithPath: path)
+        launchProbeData = data
     }
 
     /// When the kernel started this process, from `sysctl`.

@@ -60,8 +60,9 @@ main-thread samples at 1 ms, CPU only) gives these figures:
 
 No cheaper way to an earlier window turned up.
 
-With `zsh -dfi`, the shell's first output comes before the first frame, so it is in the
-first frame. With this Mac's login shell, its first output came 152.5–158.6 ms after
+With `zsh -dfi`, the shell's first output is parsed 41–113 ms before the first frame
+completes in the runs below, so that frame shows it unless its drawing had begun before
+then. With this Mac's login shell, its first output came 152.5–158.6 ms after
 the first frame in the four "before" runs below: the shell's startup files are the
 longest part of a launch, and a shell that starts sooner shows its output sooner.
 
