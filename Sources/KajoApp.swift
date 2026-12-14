@@ -13,18 +13,13 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var paletteObserver: AnyCancellable?
     /// When `main` began, for `--launch-probe`.
     static var mainStarted: Date?
+    private var launchBegan: Date?
 
-    func applicationDidFinishLaunching(_ notification: Notification) {
-        let began = Date()
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 580),
-                              styleMask: [.titled, .closable, .resizable, .miniaturizable, .fullSizeContentView],
-                              backing: .buffered, defer: false)
-        window.title = "Kajo"
-        window.appearance = NSAppearance(named: InstrumentStyle.chrome.dark ? .darkAqua : .aqua)
-        window.backgroundColor = InstrumentStyle.field
-        window.titlebarAppearsTransparent = true
-        window.titleVisibility = .hidden
-        window.delegate = self
+    /// Settings, the publication socket and the first shell come before AppKit finishes
+    /// launching and before the window exists. A login shell's startup files take longer
+    /// than all of that, so the shell starts as soon as the app object can host its view.
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        launchBegan = Date()
         // The launch probe takes the usual path; only its shell is the probes' own.
         let usualLaunch = probeMode == nil || probeMode == .launch
         if usualLaunch {
@@ -37,13 +32,25 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
             catch { model.status = "Terminal settings could not be loaded: \(error.localizedDescription)" }
         }
-        // The publication listener starts first: the first shell now starts before the
-        // window is drawn, and a `kajo` command in its startup files must find the socket.
+        // The publication listener starts first: the first shell starts before the
+        // window exists, and a `kajo` command in its startup files must find the socket.
         if usualLaunch || probeMode == .gitReview { model.start() }
         // With KAJO_PROBE_PERSONAL=1 the launch probe starts your own shell, as a launch does.
         let ownShell = probeMode == .launch && ProcessInfo.processInfo.environment["KAJO_PROBE_PERSONAL"] == "1"
         do { try model.terminals.openShell(probe: probeMode != nil && !ownShell) }
         catch { model.status = error.localizedDescription }
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 580),
+                              styleMask: [.titled, .closable, .resizable, .miniaturizable, .fullSizeContentView],
+                              backing: .buffered, defer: false)
+        window.title = "Kajo"
+        window.appearance = NSAppearance(named: InstrumentStyle.chrome.dark ? .darkAqua : .aqua)
+        window.backgroundColor = InstrumentStyle.field
+        window.titlebarAppearsTransparent = true
+        window.titleVisibility = .hidden
+        window.delegate = self
         // Native controls and the frame follow the terminal theme's lightness.
         paletteObserver = model.terminals.$palette.sink { [weak window] palette in
             window?.appearance = NSAppearance(named: palette.chrome.dark ? .darkAqua : .aqua)
@@ -75,7 +82,7 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         case .gitReview:
             runGitReviewProbe()
         case .typing: runTypingProbe()
-        case .launch: runLaunchProbe(began: began)
+        case .launch: runLaunchProbe(began: launchBegan ?? Date())
         case .terminal: runProbe(window)
         case nil:
             NSApplication.shared.activate(ignoringOtherApps: true)
