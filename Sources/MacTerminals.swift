@@ -31,10 +31,11 @@ final class MountedTerminal: LocalProcessTerminalView {
         super.mouseDown(with: event)
     }
 
-    /// Terminal output is untrusted, and the pointer is Kajo's: SwiftTerm would let a
-    /// program set or hide it (OSC 22). Answering no also tells programs that ask.
+    /// Programs may set the pointer over their terminal (OSC 22), as in Ghostty, but not
+    /// hide it: SwiftTerm hides it over the whole view, and Kajo's find bar and palette
+    /// sit on top of that view.
     nonisolated override func supportsMousePointerShape(source: Terminal, shape: MousePointerShape) -> Bool {
-        false
+        shape != .hidden && super.supportsMousePointerShape(source: source, shape: shape)
     }
 
     func enableFastRenderer() {
