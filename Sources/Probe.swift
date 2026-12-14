@@ -4,6 +4,7 @@
 enum Probe: String, CaseIterable {
     case terminal = "--terminal-probe"
     case typing = "--typing-probe"
+    case launch = "--launch-probe"
     case gitReview = "--git-review-probe"
     case workspace = "--workspace-probe"
     case repository = "--repository-probe"

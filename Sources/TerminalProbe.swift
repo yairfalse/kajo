@@ -1,10 +1,75 @@
 import AppKit
+import Combine
+import os
 import SwiftTerm
 
-/// `kajo --terminal-probe` and `--typing-probe`: real shells, splits, tabs, find,
-/// zoom, the palette and the Toimija agent-session jump, driven through the
+/// `kajo --terminal-probe`, `--typing-probe` and `--launch-probe`: real shells, splits,
+/// tabs, find, zoom, the palette and the Toimija agent-session jump, driven through the
 /// menu bar and the keyboard.
 extension KajoApp {
+    /// `--launch-probe`: times from the kernel starting this process to the first
+    /// terminal frame, and to the first frame completed after the main thread saw the
+    /// shell's first output, its prompt. The launch takes the usual path; the shell is
+    /// the probes' own `zsh -dfi`, so no startup file adds to it.
+    @MainActor
+    func runLaunchProbe(began: Date) {
+        let finished = Date()
+        NSApplication.shared.activate(ignoringOtherApps: true)
+        struct Marks { var firstFrame: Date?; var output: Date?; var promptFrame: Date? }
+        let marks = OSAllocatedUnfairLock(initialState: Marks())
+        TerminalView.onFramePresented = {
+            let now = Date()
+            marks.withLock { state in
+                if state.firstFrame == nil { state.firstFrame = now }
+                if let output = state.output, state.promptFrame == nil, now > output { state.promptFrame = now }
+            }
+        }
+        guard let session = model.terminals.active, let started = Self.processStart(),
+              let main = Self.mainStarted else {
+            fputs("FAIL: The launch probe has no shell or no start time.\n", stderr)
+            exit(1)
+        }
+        let outputSeen = session.$hasOutput.first { $0 }.sink { _ in
+            let now = Date()
+            marks.withLock { $0.output = now }
+        }
+        Task { @MainActor in
+            let deadline = ContinuousClock.now.advanced(by: .seconds(4))
+            while marks.withLock({ $0.promptFrame }) == nil && ContinuousClock.now < deadline {
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+            TerminalView.onFramePresented = nil
+            outputSeen.cancel()
+            let state = marks.withLock { $0 }
+            var status: Int32 = 0
+            if let firstFrame = state.firstFrame, let output = state.output, let promptFrame = state.promptFrame {
+                func ms(_ date: Date) -> Double { date.timeIntervalSince(started) * 1000 }
+                print(String(format: "Launch (%@): main %.1f ms, launch handling %.1f to %.1f ms, "
+                             + "first frame %.1f ms, shell output %.1f ms, prompt frame %.1f ms",
+                             session.terminal.isUsingMetalRenderer ? "Metal" : "Core Graphics",
+                             ms(main), ms(began), ms(finished), ms(firstFrame), ms(output), ms(promptFrame)))
+            } else {
+                let missing = state.firstFrame == nil ? "a terminal frame"
+                    : state.output == nil ? "the shell's output" : "a frame after the shell's output"
+                let screen = session.terminal.isOnScreen ? "" : " The window is off screen."
+                fputs("FAIL: No \(missing) within 4 seconds of launch.\(screen)\n", stderr)
+                status = 1
+            }
+            model.terminals.stopAll()
+            exit(status)
+        }
+    }
+
+    /// When the kernel started this process, from `sysctl`.
+    nonisolated static func processStart() -> Date? {
+        var info = kinfo_proc()
+        var size = MemoryLayout<kinfo_proc>.stride
+        var name: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid()]
+        guard sysctl(&name, u_int(name.count), &info, &size, nil, 0) == 0 else { return nil }
+        let start = info.kp_proc.p_un.__p_starttime
+        return Date(timeIntervalSince1970: TimeInterval(start.tv_sec) + TimeInterval(start.tv_usec) / 1_000_000)
+    }
+
     @MainActor
     func runTypingProbe() {
         NSApplication.shared.activate(ignoringOtherApps: true)

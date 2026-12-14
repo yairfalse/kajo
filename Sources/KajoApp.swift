@@ -11,8 +11,11 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var gitReviewProbe: Bool { probeMode == .gitReview }
     private var shortcutMonitor: Any?
     private var paletteObserver: AnyCancellable?
+    /// When `main` began, for `--launch-probe`.
+    static var mainStarted: Date?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        let began = Date()
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 580),
                               styleMask: [.titled, .closable, .resizable, .miniaturizable, .fullSizeContentView],
                               backing: .buffered, defer: false)
@@ -22,7 +25,9 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         window.titlebarAppearsTransparent = true
         window.titleVisibility = .hidden
         window.delegate = self
-        if probeMode == nil {
+        // The launch probe takes the usual path; only its shell is the probes' own.
+        let usualLaunch = probeMode == nil || probeMode == .launch
+        if usualLaunch {
             do {
                 let settings = try TerminalPreferences.load()
                 model.terminals.applyPreferences(settings)
@@ -34,7 +39,7 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         // The publication listener starts first: the first shell now starts before the
         // window is drawn, and a `kajo` command in its startup files must find the socket.
-        if probeMode == nil || probeMode == .gitReview { model.start() }
+        if usualLaunch || probeMode == .gitReview { model.start() }
         do { try model.terminals.openShell(probe: probeMode != nil) }
         catch { model.status = error.localizedDescription }
         // Native controls and the frame follow the terminal theme's lightness.
@@ -68,6 +73,7 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         case .gitReview:
             runGitReviewProbe()
         case .typing: runTypingProbe()
+        case .launch: runLaunchProbe(began: began)
         case .terminal: runProbe(window)
         case nil:
             NSApplication.shared.activate(ignoringOtherApps: true)
@@ -113,9 +119,11 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
 @MainActor
 func runKajo() {
+    KajoApp.mainStarted = Date()
     _ = try? LocalTransport.raiseOpenFileLimit()
     let app = NSApplication.shared
-    _ = app.setActivationPolicy(Probe.current == nil ? .regular : .accessory)
+    let usual = Probe.current == nil || Probe.current == .launch
+    _ = app.setActivationPolicy(usual ? .regular : .accessory)
     let delegate = KajoApp()
     app.mainMenu = mainMenu(delegate: delegate)
     app.delegate = delegate
