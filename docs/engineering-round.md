@@ -1,3 +1,25 @@
+# SwiftTerm at upstream's latest (macOS)
+
+Measured on 2026-12-14, macOS 27.2.1 on an M4 Pro, display at 2×. Before: SwiftTerm
+9d0d48f (upstream b3066961 plus the curly underline fix). After: e856a31 (upstream main
+at 00ff034 plus the same fix). Kajo's own code is the same in both builds. Runs
+alternate between the builds, each in a fresh data folder.
+
+| Measure | Before | After |
+| --- | ---: | ---: |
+| Typing echo, Metal: median of 20 samples, 4 runs each | 2.38–2.68 ms | 2.58–2.68 ms |
+| Typing echo, Core Graphics: median of 20 samples, 4 runs each | 4.67–5.22 ms | 4.52–5.28 ms |
+| PTY ready, `kajo-tests --compare-kajo`: median of 5 launches (range) | 132.4 ms (122.7–148.1) | 137.9 ms (125.8–140.7) |
+| 1,040 KiB write until `tcdrain`: median of 5 launches (range) | 13.4 ms (11.5–14.1) | 12.3 ms (11.4–13.3) |
+| Footprint after output | 166.6 MiB | 166.3 MiB |
+| Idle CPU, median | 0.02% of one core | 0.02% of one core |
+
+Each pair of ranges overlaps: these runs show no difference larger than the spread from
+run to run, and they are too few to find a smaller one. The demo screen (the one in
+"Kajo next to Ghostty" below), captured from each build's own window with
+`screencapture -l`, is identical pixel for pixel. Not measured: full screen, where
+upstream's main-thread stall fix applies, and input methods.
+
 # A shell started before the window is drawn (macOS)
 
 Measured on 2026-12-13, macOS 27.2.1 on an M4 Pro, against Ghostty 1.4.0, with

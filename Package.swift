@@ -10,11 +10,12 @@ let package = Package(
     platforms: [.macOS(.v14)],
     products: [.executable(name: "kajo-macos", targets: ["KajoApp"])],
     dependencies: [
-        // The fork's `kajo` branch: upstream b3066961 plus the curly underline fix
+        // The fork's `kajo-2` branch: upstream 00ff034 plus the curly underline fix
         // proposed as migueldeicaza/SwiftTerm#899. Go back to upstream once it is merged.
-        // Never rewrite or delete the fork's `kajo` branch: it keeps this commit fetchable.
+        // Never rewrite or delete the fork's `kajo` or `kajo-2` branches: they keep this
+        // commit and the one Kajo pinned before fetchable.
         .package(url: "https://github.com/yairfalse/SwiftTerm.git",
-                 revision: "9d0d48f2f68808958b79e40d7e3a7d425d583719", traits: [])
+                 revision: "e856a31311296e718320d43d38bb61c9f0608251", traits: [])
     ],
     targets: [
         .systemLibrary(name: "KajoCore", path: "include"),
