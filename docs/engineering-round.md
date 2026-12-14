@@ -1,3 +1,90 @@
+# Launch to the shell's first output on screen (macOS)
+
+Measured on 2026-12-14, macOS 27.2.1 on an M4 Pro, display at 2×, with `kajo
+--launch-probe`. It takes the usual launch path (settings, the publication socket, a
+regular app) in a new temporary data folder of its own, and prints, in milliseconds from the kernel's
+process start:
+
+- `main`;
+- the start and end of launch handling;
+- the shell starting;
+- the first terminal frame;
+- the shell's first output, once SwiftTerm has parsed it;
+- the first frame completed after that output (the output frame).
+
+A frame already being drawn when the output came can complete after it without showing
+it, so the output can appear up to one frame later than the output frame. A completed
+frame is drawn, not yet displayed.
+
+The shell is the probes' `zsh -dfi`, whose first output is its prompt. With
+`KAJO_PROBE_OWN_SHELL=1` it is your own login shell, whose startup files may print
+before the prompt. The probe fails if the launch did not bind the publication socket,
+or if the shell did not start before AppKit finished launching. `make test-terminal` runs
+it.
+
+The runs below, made before the probe had its own folder, used a fresh `KAJO_DATA_DIR` each. The first launch of a new build is slow
+while macOS checks it (975 ms to the output frame once) and is left out. Twice a run
+failed because the window was not visible; another window covering it is the likely
+cause, not confirmed.
+
+Where a launch went before this change, from temporary timing lines that are not kept
+(one run; two others were within a few ms), next to a bare AppKit app that only opens
+the same window:
+
+| Step | Kajo | Bare AppKit app (3 runs) |
+| --- | ---: | ---: |
+| Process start to `main` | 9.4 ms | 4.8–7.9 ms |
+| `NSApplication.shared` (and raising the open-file limit, under 1 ms) | 48 ms | 32–39 ms |
+| Kajo's model and main menu | 4 ms | – |
+| AppKit finishing launch (`willFinish` to `didFinishLaunching`) | 25 ms | 21–26 ms |
+| Creating the window | 21 ms | 23–30 ms |
+| Settings, socket, starting the shell | 8 ms | – |
+| Setting the SwiftUI content view | 21 ms | – |
+| Showing the window, loading commands | 4 ms | – |
+| To the first frame | 20 ms | – |
+
+A Time Profiler trace of one launch of the build with this change (`xctrace`, 155
+main-thread samples at 1 ms, CPU only) gives these figures:
+
+- **Setting the content view:** 23 of `applicationDidFinishLaunching`'s 45 samples.
+  Creating the `NSHostingView` before that took 1 sample.
+- **Inside setting the content view:** 22 of those 23 samples are `NSHostingView`
+  working out the window's minimum size from the view tree when it joins the window.
+  Kajo's view bodies appear in 3 samples, and the terminal view's mount in 2.
+- **Deferring that sizing:** switching `sizingOptions` off until after the first frame
+  did not move the first frame (alternating launches: 150.4–154.3 ms as is, five after a
+  cold first; 149.1–155.6 ms deferred, six). SwiftUI's layout does the work then instead.
+- **The first frame's Core Animation commit:** 23 samples over 57 ms, 25 ms of which
+  had no main-thread samples at all.
+- **Renderer:** the first frames are drawn with Core Graphics; Metal takes over after
+  them.
+
+No cheaper way to an earlier window turned up.
+
+With `zsh -dfi`, the shell's first output is parsed 41–113 ms before the first frame
+completes in the runs below, so that frame shows it unless its drawing had begun before
+then. With this Mac's login shell, its first output came 152.5–158.6 ms after
+the first frame in the four "before" runs below: the shell's startup files are the
+longest part of a launch, and a shell that starts sooner shows its output sooner.
+
+So settings, the socket and the first shell moved from `applicationDidFinishLaunching`
+to `applicationWillFinishLaunching`, in the same order. They now run before AppKit's
+finishing and the window. Below are alternating launches of the build before and after,
+five each. "Launch handling" now starts earlier, at `applicationWillFinishLaunching`, so
+it is not compared.
+
+| Shell | Measure | Before | After |
+| --- | --- | ---: | ---: |
+| `zsh -dfi` | Shell started | 112.7–143.9 ms | 68.4–107.1 ms |
+| `zsh -dfi` | Output frame (the first frame) | 162.8–192.0 ms | 157.3–206.9 ms |
+| Login shell | Shell started | 111.0–120.2 ms (4 runs) | 70.8–79.2 ms |
+| Login shell | Output frame | 323.8–328.9 ms (4 runs), median 326.4 | 284.0–295.8 ms and one 482.5 ms, median 292.9 |
+
+- **The login shell's slow run** took 480 ms to its first output, with the window up at
+  178 ms. That is the shell's own variation, which no launch order removes.
+- **With `zsh -dfi`,** the ranges overlap and the first frame does not move.
+- **These runs** used `KAJO_PROBE_PERSONAL=1`, the switch's earlier name.
+
 # SwiftTerm at upstream's latest (macOS)
 
 Measured on 2026-12-14, macOS 27.2.1 on an M4 Pro, display at 2×. Before: SwiftTerm

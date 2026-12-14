@@ -263,6 +263,7 @@ test-desktop: build .build/kajo-tests
 
 test-terminal: build
 	$(APP_EXECUTABLE) --terminal-probe
+	$(APP_EXECUTABLE) --launch-probe
 	$(APP_EXECUTABLE) --workspace-probe
 	$(APP_EXECUTABLE) --repository-probe
 	$(APP_EXECUTABLE) --shortcut-probe

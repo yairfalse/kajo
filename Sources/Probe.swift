@@ -1,9 +1,11 @@
 /// The self-tests `make test-terminal` runs against the real app, chosen by
 /// a single command-line argument. Each one opens hermetic shells, uses its
-/// own data directory where it writes, and exits with its result.
+/// own data directory where it writes, and exits with its result. The launch
+/// probe starts your own login shell instead with KAJO_PROBE_OWN_SHELL=1.
 enum Probe: String, CaseIterable {
     case terminal = "--terminal-probe"
     case typing = "--typing-probe"
+    case launch = "--launch-probe"
     case gitReview = "--git-review-probe"
     case workspace = "--workspace-probe"
     case repository = "--repository-probe"

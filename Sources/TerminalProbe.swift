@@ -1,10 +1,100 @@
 import AppKit
+import os
 import SwiftTerm
 
-/// `kajo --terminal-probe` and `--typing-probe`: real shells, splits, tabs, find,
-/// zoom, the palette and the Toimija agent-session jump, driven through the
+/// `kajo --terminal-probe`, `--typing-probe` and `--launch-probe`: real shells, splits,
+/// tabs, find, zoom, the palette and the Toimija agent-session jump, driven through the
 /// menu bar and the keyboard.
 extension KajoApp {
+    /// `--launch-probe`: times, from the kernel starting this process, the shell starting,
+    /// the first terminal frame, the shell's first output once SwiftTerm has parsed it, and
+    /// the first frame completed after that output (the output frame). A frame already being
+    /// drawn when the output came can complete after it without showing it, so the output
+    /// can appear up to one frame later than the output frame. The launch takes the usual
+    /// path in a new temporary data folder of its own, whatever KAJO_DATA_DIR says. The shell
+    /// is the probes' `zsh -dfi`, so no startup file adds to it, or with
+    /// KAJO_PROBE_OWN_SHELL=1 your own login shell, whose first output may come before its
+    /// prompt. It fails if the launch did not bind the publication socket, or if the
+    /// shell did not start before AppKit finished launching.
+    @MainActor
+    func runLaunchProbe(began: Date, appKitFinished: Date) {
+        let finished = Date()
+        NSApplication.shared.activate(ignoringOtherApps: true)
+        let frames = OSAllocatedUnfairLock(initialState: [Date]())
+        TerminalView.onFramePresented = {
+            let now = Date()
+            frames.withLock { if $0.count < 256 { $0.append(now) } }
+        }
+        guard let session = model.terminals.active, let started = Self.processStart(),
+              let main = Self.mainStarted else {
+            fputs("FAIL: The launch probe has no shell or no start time.\n", stderr)
+            exit(1)
+        }
+        Task { @MainActor in
+            @MainActor func outputFrame() -> Date? {
+                guard let output = session.firstOutputAt else { return nil }
+                return frames.withLock { $0.first { $0 > output } }
+            }
+            let deadline = ContinuousClock.now.advanced(by: .seconds(4))
+            while outputFrame() == nil && ContinuousClock.now < deadline {
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+            TerminalView.onFramePresented = nil
+            let firstFrame = frames.withLock { $0.first }
+            var status: Int32 = 1
+            // The usual launch binds the publication socket before the shell starts.
+            var socket = stat()
+            let socketPath = (ProcessInfo.processInfo.environment["KAJO_DATA_DIR"] ?? "") + "/socket"
+            if stat(socketPath, &socket) != 0 || socket.st_mode & S_IFMT != S_IFSOCK {
+                fputs("FAIL: The launch did not bind the publication socket.\n", stderr)
+            } else if let shell = session.processStartedAt, shell >= appKitFinished {
+                fputs("FAIL: The first shell started after AppKit finished launching.\n", stderr)
+            } else if let firstFrame, let shell = session.processStartedAt, let output = session.firstOutputAt,
+                      let shown = outputFrame() {
+                func ms(_ date: Date) -> Double { date.timeIntervalSince(started) * 1000 }
+                print(String(format: "Launch: main %.1f ms, launch handling %.1f to %.1f ms, shell started %.1f ms, "
+                             + "first frame %.1f ms, shell output %.1f ms, output frame %.1f ms",
+                             ms(main), ms(began), ms(finished), ms(shell), ms(firstFrame), ms(output), ms(shown)))
+                status = 0
+            } else {
+                let missing = session.processStartedAt == nil ? "The shell did not start"
+                    : firstFrame == nil ? "No terminal frame was drawn"
+                    : session.firstOutputAt == nil ? "The shell printed nothing"
+                    : "No frame was drawn after the shell's output"
+                let screen = session.terminal.isOnScreen ? "" : " The window is off screen."
+                fputs("FAIL: \(missing) within 4 seconds of launch.\(screen)\n", stderr)
+            }
+            model.terminals.stopAll()
+            if let data = Self.launchProbeData { try? FileManager.default.removeItem(at: data) }
+            exit(status)
+        }
+    }
+
+    /// Gives the launch probe a new temporary data folder before settings load. It never
+    /// takes KAJO_DATA_DIR's: a running Kajo there would answer for the socket it checks.
+    @MainActor
+    static func useLaunchProbeData() {
+        // A short name: the socket inside must fit macOS's 104-byte socket path.
+        var template = Array((NSTemporaryDirectory() + "kajo-launch.XXXXXX").utf8CString)
+        let made = template.withUnsafeMutableBufferPointer { mkdtemp($0.baseAddress!) != nil }
+        let path = template.withUnsafeBufferPointer { String(cString: $0.baseAddress!) }
+        guard made, setenv("KAJO_DATA_DIR", path, 1) == 0 else {
+            fputs("FAIL: The launch probe could not make or use its data folder.\n", stderr)
+            exit(1)
+        }
+        launchProbeData = URL(fileURLWithPath: path, isDirectory: true)
+    }
+
+    /// When the kernel started this process, from `sysctl`.
+    nonisolated static func processStart() -> Date? {
+        var info = kinfo_proc()
+        var size = MemoryLayout<kinfo_proc>.stride
+        var name: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid()]
+        guard sysctl(&name, u_int(name.count), &info, &size, nil, 0) == 0 else { return nil }
+        let start = info.kp_proc.p_un.__p_starttime
+        return Date(timeIntervalSince1970: TimeInterval(start.tv_sec) + TimeInterval(start.tv_usec) / 1_000_000)
+    }
+
     @MainActor
     func runTypingProbe() {
         NSApplication.shared.activate(ignoringOtherApps: true)
