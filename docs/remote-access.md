@@ -150,11 +150,16 @@ pinned keys do, on every path.
   - **One line per device** in `authorized_keys`, such as
     `restrict,command="kajo-host rpc --device <id>"`, so the host knows which device
     connected and applies its permissions.
-  - **Removing a device** removes its line and ends that device's running process:
-    `sshd` keeps an open session after its key is gone.
-  - **Before any port is opened,** Kajo reads the server's effective settings
-    (`sshd -T`) and refuses unless password and keyboard-interactive logins are off.
-    The restricted line limits the phone's key, not the machine's other logins.
+  - **Removing a device** removes its line, closes that device's SSH connection (its
+    `sshd` process, not only the command under it), and `kajo-host` refuses the
+    removed device on every request. `sshd` keeps an authenticated connection after
+    its key is gone, and that connection can open further sessions.
+  - **Before any port is opened,** Kajo checks that no account on the machine can log
+    in with a password or keyboard-interactive: the server's effective settings for
+    each account that can log in (`sshd -T -C user=…,addr=…`, which applies `Match`
+    rules), not only the global ones. It refuses otherwise, and checks again when
+    the settings change. The restricted line limits the phone's key, not the
+    machine's other logins. Whether that check can be made complete is open.
 - **Kajo asks the router to open the SSH port:** an IPv6 pinhole with PCP or UPnP
   IGD:2 (its IPv6 firewall service), an IPv4 mapping with PCP, NAT-PMP or UPnP where
   the home has a public IPv4. It renews them, and on Fedora also opens the port in
@@ -267,6 +272,9 @@ them.
     decided. But it is a listener of Kajo's own to keep safe, and `russh`'s server
     side has far less exposure than OpenSSH. The `russh` client alone brought 74
     crates (`client-ssh`).
+- **OpenSSH's settings:** whether Kajo can prove that no account accepts a password,
+  given `Match` rules by address, group and user. If it cannot, that argues for
+  Kajo's own server.
 - **The discovery key:** how devices learn a rotated one, and what a device that was
   offline during a rotation does.
 - **The DHT client:** its size and dependencies, IPv4-only reach from IPv6-only phones,
