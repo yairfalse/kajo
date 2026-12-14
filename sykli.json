@@ -405,6 +405,7 @@
         "Experiments/PersistentTerminal/client-core/src/wire.rs",
         "Experiments/PersistentTerminal/client-ssh/Cargo.toml",
         "Experiments/PersistentTerminal/client-ssh/src/lib.rs",
+        "Experiments/PersistentTerminal/client-ssh/src/tests.rs",
         "Experiments/PersistentTerminal/src/client.rs",
         "Experiments/PersistentTerminal/src/engine.rs",
         "Experiments/PersistentTerminal/src/io.rs",
@@ -476,6 +477,33 @@
       }
     },
     {
+      "name": "client-ssh",
+      "run": "cargo test --locked --manifest-path Experiments/PersistentTerminal/Cargo.toml -p kajo-client-ssh",
+      "inputs": [
+        "Experiments/PersistentTerminal/Cargo.lock",
+        "Experiments/PersistentTerminal/Cargo.toml",
+        "Experiments/PersistentTerminal/build.rs",
+        "Experiments/PersistentTerminal/client-binding/Cargo.toml",
+        "Experiments/PersistentTerminal/client-binding/src/lib.rs",
+        "Experiments/PersistentTerminal/client-binding/src/session.rs",
+        "Experiments/PersistentTerminal/client-binding/src/tests.rs",
+        "Experiments/PersistentTerminal/client-core/Cargo.toml",
+        "Experiments/PersistentTerminal/client-core/src/lib.rs",
+        "Experiments/PersistentTerminal/client-core/src/protocol.rs",
+        "Experiments/PersistentTerminal/client-core/src/submit.rs",
+        "Experiments/PersistentTerminal/client-core/src/view.rs",
+        "Experiments/PersistentTerminal/client-core/src/wire.rs",
+        "Experiments/PersistentTerminal/client-ssh/Cargo.toml",
+        "Experiments/PersistentTerminal/client-ssh/src/lib.rs",
+        "Experiments/PersistentTerminal/client-ssh/src/tests.rs",
+        "rust-toolchain.toml"
+      ],
+      "env": {
+        "CARGO_BUILD_BUILD_DIR": "${worktree_cache}/cargo-build",
+        "CARGO_TARGET_DIR": "${worktree_cache}/cargo-target"
+      }
+    },
+    {
       "name": "client-app",
       "run": "make client-app",
       "inputs": [
@@ -499,6 +527,7 @@
         "Experiments/PersistentTerminal/client-core/src/wire.rs",
         "Experiments/PersistentTerminal/client-ssh/Cargo.toml",
         "Experiments/PersistentTerminal/client-ssh/src/lib.rs",
+        "Experiments/PersistentTerminal/client-ssh/src/tests.rs",
         "Makefile",
         "rust-toolchain.toml"
       ],
@@ -531,6 +560,7 @@
         "Experiments/PersistentTerminal/client-core/src/wire.rs",
         "Experiments/PersistentTerminal/client-ssh/Cargo.toml",
         "Experiments/PersistentTerminal/client-ssh/src/lib.rs",
+        "Experiments/PersistentTerminal/client-ssh/src/tests.rs",
         "Experiments/PersistentTerminal/phone-app/Info.plist",
         "Experiments/PersistentTerminal/phone-app/main.swift",
         "Makefile",

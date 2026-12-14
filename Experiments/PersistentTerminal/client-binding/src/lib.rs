@@ -135,7 +135,7 @@ fn open_ssh(r: &Value) -> Result<u64, String> {
     let route = kajo_client_ssh::Route {
         address: text("address")?,
         user: text("user")?,
-        key_file: text("key_file")?.into(),
+        key: kajo_client_ssh::Key::File(text("key_file")?.into()),
         host_key: text("host_key")?,
         command: text("command")?,
     };

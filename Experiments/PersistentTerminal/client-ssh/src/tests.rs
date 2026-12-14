@@ -1,0 +1,174 @@
+//! The key a phone makes, the host key asked for before it is pinned, and IPv6: against
+//! OpenSSH's own sshd on `::1`.
+use super::*;
+use std::{
+    fs,
+    io::Read,
+    net::{TcpListener, TcpStream},
+    os::unix::fs::DirBuilderExt,
+    path::PathBuf,
+    process::{Child, Command, Stdio},
+    time::Instant,
+};
+
+/// RFC 8032, test 1.
+const SEED: [u8; 32] = [
+    0x9d, 0x61, 0xb1, 0x9d, 0xef, 0xfd, 0x5a, 0x60, 0xba, 0x84, 0x4a, 0xf4, 0x92, 0xec, 0x2c, 0xc4,
+    0x44, 0x49, 0xc5, 0x69, 0x7b, 0x32, 0x69, 0x19, 0x70, 0x3b, 0xac, 0x03, 0x1c, 0xae, 0x7f, 0x60,
+];
+const SEED_LINE: &str =
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINdamAGCsQq31Uv+08lkBzoO4XLz2qYjJa8CGmj3B1Ea";
+
+#[test]
+fn a_seed_gives_the_public_key_of_rfc_8032() {
+    assert_eq!(public_line(&SEED), SEED_LINE);
+}
+
+struct Sshd {
+    dir: PathBuf,
+    port: u16,
+    child: Child,
+    user: String,
+}
+impl Drop for Sshd {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// sshd as this user on `[::1]`, with its own host key, accepting only `authorized`.
+fn sshd(name: &str, authorized: &str) -> Sshd {
+    let dir = std::env::temp_dir().join(format!("kajo-ssh-{}-{name}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    let made = Command::new("ssh-keygen")
+        .args(["-q", "-t", "ed25519", "-N", "", "-C", "kajo-test", "-f"])
+        .arg(dir.join("host"))
+        .status()
+        .unwrap();
+    assert!(made.success());
+    fs::write(dir.join("authorized_keys"), format!("{authorized}\n")).unwrap();
+    let port = TcpListener::bind("[::1]:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let log = fs::File::create(dir.join("sshd.log")).unwrap();
+    let mut child = Command::new("/usr/sbin/sshd")
+        .args(["-D", "-e", "-f", "/dev/null", "-p", &port.to_string()])
+        .args([
+            "-o",
+            "PermitUserRC=no",
+            "-o",
+            "ListenAddress=::1",
+            "-o",
+            "PidFile=none",
+        ])
+        .args(["-o", "UsePAM=no", "-o", "StrictModes=no"])
+        .args([
+            "-o",
+            "PasswordAuthentication=no",
+            "-o",
+            "KbdInteractiveAuthentication=no",
+        ])
+        .arg("-o")
+        .arg(format!("HostKey={}", dir.join("host").display()))
+        .arg("-o")
+        .arg(format!(
+            "AuthorizedKeysFile={}",
+            dir.join("authorized_keys").display()
+        ))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(log)
+        .spawn()
+        .unwrap();
+    let up = Instant::now();
+    while TcpStream::connect(("::1", port)).is_err() {
+        if child.try_wait().unwrap().is_some() || up.elapsed() > Duration::from_secs(5) {
+            let _ = child.kill();
+            panic!(
+                "sshd did not start: {}",
+                fs::read_to_string(dir.join("sshd.log")).unwrap_or_default()
+            );
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let user = String::from_utf8(Command::new("id").arg("-un").output().unwrap().stdout).unwrap();
+    Sshd {
+        dir,
+        port,
+        child,
+        user: user.trim().to_owned(),
+    }
+}
+
+fn route(s: &Sshd, key: Key, host_key: String) -> Route {
+    Route {
+        address: format!("[::1]:{}", s.port),
+        user: s.user.clone(),
+        key,
+        host_key,
+        command: "printf KAJO_OK".into(),
+    }
+}
+
+#[test]
+fn over_ipv6_the_host_key_is_reported_and_a_seed_key_runs_the_command() {
+    let s = sshd("seed", SEED_LINE);
+    let reported = host_key(&format!("[::1]:{}", s.port), Duration::from_secs(5)).unwrap();
+    let on_disk = fs::read_to_string(s.dir.join("host.pub")).unwrap();
+    let mut parts = on_disk.split_whitespace();
+    assert_eq!(
+        reported.line,
+        format!("{} {}", parts.next().unwrap(), parts.next().unwrap())
+    );
+    // The fingerprint as OpenSSH prints it: `256 SHA256:… comment (ED25519)`.
+    let printed = Command::new("ssh-keygen")
+        .arg("-lf")
+        .arg(s.dir.join("host.pub"))
+        .output()
+        .unwrap();
+    let printed = String::from_utf8(printed.stdout).unwrap();
+    assert_eq!(
+        Some(reported.fingerprint.as_str()),
+        printed.split_whitespace().nth(1)
+    );
+
+    let mut connection = connect(
+        &route(&s, Key::Seed(SEED), reported.line),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let mut said = String::new();
+    connection.output.read_to_string(&mut said).unwrap();
+    assert_eq!(said, "KAJO_OK");
+}
+
+#[test]
+fn a_key_the_host_does_not_know_is_refused() {
+    let s = sshd("unknown", SEED_LINE);
+    let pinned = host_key(&format!("[::1]:{}", s.port), Duration::from_secs(5))
+        .unwrap()
+        .line;
+    let other = connect(
+        &route(&s, Key::Seed([7; 32]), pinned),
+        Duration::from_secs(5),
+    );
+    assert_eq!(other.err().as_deref(), Some("the host refused the key"));
+}
+
+#[test]
+fn a_host_that_is_not_there_says_so() {
+    let port = TcpListener::bind("[::1]:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let why = host_key(&format!("[::1]:{port}"), Duration::from_secs(5))
+        .err()
+        .unwrap();
+    assert!(why.starts_with("could not connect"), "{why}");
+}

@@ -1,7 +1,8 @@
 //! The connection a Kajo app uses to reach a host over SSH, in its own process
 //! (docs/platform-boundary.md, decision 2). It knows nothing of terminals: it checks the
-//! host's key against a pinned one, authenticates with one key file, runs one command
-//! on the host (the relay), and carries bytes both ways. No agent, no password, no
+//! host's key against a pinned one, authenticates with one key (a file, or the seed a
+//! phone keeps in its own key store), runs one command on the host (the relay), and
+//! carries bytes both ways. Before a host is pinned, [`host_key`] asks it for its key. No agent, no password, no
 //! other key; it requests no forwarding and refuses every channel the host opens.
 //!
 //! The app gets the command's output and input as a pair of pipes, so the binding
@@ -11,13 +12,17 @@
 use russh::{
     Channel, ChannelMsg, ChannelOpenFailure,
     client::{self, ChannelOpenHandle, Config, Handler, Msg, Session},
-    keys::{Algorithm, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate, load_secret_key},
+    keys::{
+        Algorithm, HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate,
+        load_secret_key,
+        ssh_key::private::{Ed25519Keypair, KeypairData},
+    },
 };
 use std::{
     io::{ErrorKind, PipeReader, PipeWriter, Read, Write},
     path::PathBuf,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -35,13 +40,87 @@ pub struct Route {
     /// `host:port`.
     pub address: String,
     pub user: String,
-    /// An unencrypted OpenSSH ed25519 private key.
-    pub key_file: PathBuf,
+    pub key: Key,
     /// The host's ed25519 public key as in a `.pub` file: `ssh-ed25519 AAAA… comment`.
     pub host_key: String,
     /// What the host's login shell runs (`$SHELL -c`): the relay, such as
     /// `kajo-host rpc`. The caller quotes anything it builds into it.
     pub command: String,
+}
+
+/// The key the app authenticates with.
+pub enum Key {
+    /// An unencrypted OpenSSH ed25519 private key.
+    File(PathBuf),
+    /// An ed25519 seed: 32 random bytes the app made and keeps in its platform's key
+    /// store. [`public_line`] gives the line a host authorizes.
+    Seed([u8; 32]),
+}
+
+fn from_seed(seed: &[u8; 32]) -> Result<PrivateKey, String> {
+    PrivateKey::new(KeypairData::Ed25519(Ed25519Keypair::from_seed(seed)), "")
+        .map_err(|e| format!("the seed does not make a key: {e}"))
+}
+
+/// The public key of `seed` as a host's `authorized_keys` takes it: `ssh-ed25519 AAAA…`.
+pub fn public_line(seed: &[u8; 32]) -> String {
+    let public = PublicKey::from(Ed25519Keypair::from_seed(seed).public);
+    public.to_openssh().expect("an ed25519 public key encodes")
+}
+
+/// A host's key, as it offered it.
+pub struct HostKey {
+    /// As in a `.pub` file, without a comment: what [`Route::host_key`] pins.
+    pub line: String,
+    /// `SHA256:…`, as `ssh-keygen -l` prints it, for a person to compare.
+    pub fingerprint: String,
+}
+
+/// Notes the key the host offers and goes no further.
+struct Asking(Arc<Mutex<Option<PublicKey>>>);
+impl Handler for Asking {
+    type Error = russh::Error;
+    async fn check_server_key(
+        &mut self,
+        offered: &PublicKeyOrCertificate,
+    ) -> Result<bool, Self::Error> {
+        if let PublicKeyOrCertificate::PublicKey { key, .. } = offered {
+            *self.0.lock().expect("the lock is not poisoned") = Some(key.clone());
+        }
+        Ok(false)
+    }
+}
+
+/// Asks the host at `address` for its key, within `timeout`, and ends the connection
+/// there: nothing is authenticated and nothing is sent. The answer is only what that
+/// address offered; a person confirms the fingerprint before the app pins it.
+pub fn host_key(address: &str, timeout: Duration) -> Result<HostKey, String> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    let offered = Arc::new(Mutex::new(None));
+    let handler = Asking(offered.clone());
+    let asked = runtime.block_on(async {
+        tokio::time::timeout(
+            timeout,
+            client::connect(Arc::new(Config::default()), address, handler),
+        )
+        .await
+    });
+    let key = offered.lock().expect("the lock is not poisoned").take();
+    match (key, asked) {
+        (Some(key), _) if key.algorithm() == Algorithm::Ed25519 => Ok(HostKey {
+            line: key
+                .to_openssh()
+                .map_err(|e| format!("the host's key does not encode: {e}"))?,
+            fingerprint: key.fingerprint(HashAlg::Sha256).to_string(),
+        }),
+        (Some(_), _) => Err("the host's key is not ed25519, the only kind this build knows".into()),
+        (None, Err(_)) => Err("the host did not answer in time".into()),
+        (None, Ok(Err(e))) => Err(format!("could not connect: {e}")),
+        (None, Ok(Ok(_))) => Err("the host offered no key".into()),
+    }
 }
 
 /// Accepts only the pinned key, and notes a refusal so the error can say so. Refuses
@@ -177,8 +256,11 @@ pub fn connect(route: &Route, timeout: Duration) -> Result<Connection, String> {
     if pinned.algorithm() != Algorithm::Ed25519 {
         return Err("the pinned host key is not ed25519, the only kind this build knows".into());
     }
-    let key = load_secret_key(&route.key_file, None)
-        .map_err(|e| format!("the key file could not be read: {e}"))?;
+    let key = match &route.key {
+        Key::File(file) => load_secret_key(file, None)
+            .map_err(|e| format!("the key file could not be read: {e}"))?,
+        Key::Seed(seed) => from_seed(seed)?,
+    };
     if key.algorithm() != Algorithm::Ed25519 {
         return Err("the key is not ed25519, the only kind this build knows".into());
     }
@@ -372,3 +454,6 @@ async fn run(
         .disconnect(russh::Disconnect::ByApplication, "", "")
         .await;
 }
+
+#[cfg(test)]
+mod tests;
