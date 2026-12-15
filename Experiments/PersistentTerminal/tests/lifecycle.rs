@@ -882,6 +882,29 @@ fn stop_ends_background_jobs_of_the_session_and_tells_viewers_it_ended() -> R<()
 }
 
 #[test]
+fn every_viewer_is_told_of_a_stop_before_the_owner_goes() -> R<()> {
+    // The owner exits right after a stop. Each viewer's end is written by a thread of
+    // its own, so the owner must wait for those writes: a viewer that only sees the
+    // connection close reports a lost host, not a stopped terminal.
+    let l = lab("ev")?;
+    for round in 0..12 {
+        let id = l.cli(&["create", "viewers", l.d.to_str().unwrap()])?;
+        let _cleanup = Cleanup(&l, &id);
+        let mut viewers = (0..8)
+            .map(|_| l.attach(&id, "observe"))
+            .collect::<R<Vec<_>>>()?;
+        assert!(l.cli(&["stop", &id])?.contains("reaped"));
+        for (n, viewer) in viewers.iter_mut().enumerate() {
+            viewer
+                .until(15)
+                .map_err(|e| format!("round {round}, viewer {n}: {e}"))?;
+        }
+        l.cli(&["remove", &id])?;
+    }
+    Ok(())
+}
+
+#[test]
 fn a_shell_that_exited_while_a_job_holds_the_terminal_can_still_be_stopped_and_removed() -> R<()> {
     let l = lab("ex")?;
     let id = l.cli(&["create", "exited", l.d.to_str().unwrap()])?;
