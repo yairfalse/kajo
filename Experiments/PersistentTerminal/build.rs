@@ -11,7 +11,7 @@ fn main() {
             let digest = match env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
                 Ok("aarch64") => "549e7781f81375a07ba811a78b472a82bd7f339464aead165da13077017e286e",
                 Ok("x86_64") => "1f5decc7f43865aed286b82d63a30b9cdc4afbdcf560d1a45b57ebb4e849f4af",
-                _ => panic!("no libghostty-vt is qualified for this Linux architecture"),
+                other => panic!("no libghostty-vt is qualified for Linux on {other:?}"),
             };
             ("sha256sum", &[][..], "libghostty-vt.so", digest)
         } else {
