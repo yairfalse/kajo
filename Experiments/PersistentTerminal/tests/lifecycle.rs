@@ -778,7 +778,7 @@ fn control_calls_are_answered_while_output_floods() -> R<()> {
         &token,
         b"echo $$ > shell; yes flood-flood-flood-flood-flood-flood\n",
     )?;
-    l.file("shell")?;
+    let shell = l.file("shell")?;
     thread::sleep(Duration::from_millis(300));
     // Every call gets a reply: an answer, or an explicit refusal that says nothing ran.
     // Four callers at once, as several windows and a CLI would be.
@@ -804,9 +804,19 @@ fn control_calls_are_answered_while_output_floods() -> R<()> {
         busy < 160,
         "{busy} of 1600 inspections were refused as busy"
     );
-    // The interrupt reaches the flooding program.
+    // The interrupt reaches the flooding program: the shell is left with no child.
+    let flooding = || {
+        Command::new("pgrep")
+            .args(["-P", shell.trim()])
+            .output()
+            .is_ok_and(|o| !o.stdout.is_empty())
+    };
+    assert!(flooding(), "the flood was not running before the interrupt");
     let (kind, _) = raw(&l, &id, 9, inc, &token, &[])?;
     assert_eq!(kind, 10);
+    // Only then is the next line typed: a terminal discards input that is pending when
+    // it handles the interrupt character, so a line typed at once can be lost.
+    wait_for("the flood to end", || !flooding())?;
     let (kind, _) = raw(&l, &id, 5, inc, &token, b"echo quiet > quiet\n")?;
     assert_eq!(kind, 10);
     l.file("quiet")?;
