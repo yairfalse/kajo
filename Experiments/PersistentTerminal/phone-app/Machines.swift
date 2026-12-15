@@ -305,15 +305,24 @@ final class AddMachineController: UIViewController, UITextFieldDelegate {
 
     /// The person compares the fingerprint with the machine's own before it is pinned.
     private func confirm(_ machine: Machine, fingerprint: String) {
+        // A machine already pinned with another key: said first, never replaced quietly.
+        let changed = Machine.all().contains {
+            $0.address == machine.address && $0.user == machine.user && $0.hostKey != machine.hostKey
+        }
         let alert = UIAlertController(
-            title: "Is this your machine?",
-            message: "\(machine.address) offers the key\n\n\(fingerprint)\n\n"
+            title: changed ? "This machine's key has changed" : "Is this your machine?",
+            message: (changed
+                ? "You pinned a different key for \(machine.address) before. A changed key can mean "
+                    + "someone is between you and the machine. Replace the pin only if you changed "
+                    + "the machine's key yourself.\n\nIt now offers\n\n"
+                : "\(machine.address) offers the key\n\n")
+                + "\(fingerprint)\n\n"
                 + "On the machine, ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub prints its own. "
                 + "Pin it only if they are the same.",
             preferredStyle: .alert)
         alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
         alert.addAction(
-            UIAlertAction(title: "Pin this key", style: .default) { _ in
+            UIAlertAction(title: changed ? "Replace the pin" : "Pin this key", style: changed ? .destructive : .default) { _ in
                 var machines = Machine.all().filter { $0.address != machine.address || $0.user != machine.user }
                 machines.append(machine)
                 Machine.save(machines)
@@ -564,7 +573,17 @@ final class WatchController: UIViewController, UITextViewDelegate {
 
     /// Leaving the app gives control back; the draft stays here, unsent.
     @objc private func giveControlBack() {
-        guard controller else { return }
+        // Something still waiting for control is dropped: a grant that comes after the
+        // person left must not send it.
+        let waited = waiting != nil || waitingKey != nil
+        if waited {
+            outcome.text = "Not sent: you left Kajo before control was granted."
+        }
+        waiting = nil
+        waitingKey = nil
+        refresh()
+        // Released also when control was only asked for: the grant may be on its way.
+        guard controller || waited else { return }
         try? shared.act(["act": "release"])
     }
 
@@ -581,7 +600,22 @@ final class WatchController: UIViewController, UITextViewDelegate {
     }
 
     @objc private func sendText() {
-        submit(draft.text ?? "", isReturn: false)
+        let text = draft.text ?? ""
+        // A line break in a draft is a Return in the terminal: said before it is sent.
+        let breaks = text.filter { $0 == "\n" || $0 == "\r" }.count
+        guard breaks > 0 else { return submit(text, isReturn: false) }
+        let alert = UIAlertController(
+            title: "This draft presses Return",
+            message: "It has \(breaks) line break\(breaks == 1 ? "" : "s"). Each one presses Return in the "
+                + "terminal, so a command in it runs as soon as it is sent.",
+            preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        alert.addAction(
+            UIAlertAction(title: "Send as it is", style: .destructive) { _ in
+                // The draft may have changed while the question was showing.
+                if self.draft.text == text { self.submit(text, isReturn: false) }
+            })
+        present(alert, animated: true)
     }
 
     @objc private func pressReturn() {
@@ -656,6 +690,10 @@ final class WatchController: UIViewController, UITextViewDelegate {
             status.text = "\(live == "live" ? "Live" : live) · \(controller ? "You have control" : "Read only")"
         case "role":
             controller = event["role"] as? String == "controller"
+            // Granted while the app is not in front: given straight back.
+            if controller, UIApplication.shared.applicationState != .active {
+                try? shared.act(["act": "release"])
+            }
             if controller, let next = waiting {
                 waiting = nil
                 write(next.text, isReturn: next.isReturn)
@@ -666,14 +704,16 @@ final class WatchController: UIViewController, UITextViewDelegate {
             }
             status.text = controller ? "Live · You have control" : "Live · Read only"
         case "refused":
+            let why = "\(event["why"] ?? "no reason given")"
+            let reason = why.contains("controller busy") ? "Another device has control." : "The host refused: \(why)."
             if waitingKey != nil {
                 waitingKey = nil
-                outcome.text = "Another device has control. The key was not sent."
+                outcome.text = "\(reason) The key was not sent."
             } else if waiting != nil {
                 waiting = nil
-                outcome.text = "Another device has control. Your draft was not sent."
+                outcome.text = "\(reason) Your draft was not sent."
             } else {
-                outcome.text = "The host refused: \(event["why"] ?? "no reason given")"
+                outcome.text = reason
             }
         case "receipt":
             guard let sent = sending else { break }
