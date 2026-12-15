@@ -45,3 +45,13 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 test control_calls_are_answered_while_output_floods ... FAILED
 Error: "missing quiet"
 test result: FAILED. 47 passed; 1 failed; 4 ignored; 0 measured; 0 filtered out
+
+## At 37cf4fb (the branch's later commits: a stricter process lookup in the new test, a
+## clearer build message), the same way, three runs on 2026-12-15:
+run 1: 128 passed, 0 failed
+run 2: 127 passed, 1 failed
+test stop_ends_background_jobs_of_the_session_and_tells_viewers_it_ended ... FAILED
+Error: "host unavailable, terminal outcome unknown"
+run 3: 128 passed, 0 failed
+## Then the lifecycle tests alone, in the foreground, twelve runs: 12 passed, 0 failed.
+## The cause of that one failure is unknown.
