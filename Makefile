@@ -82,7 +82,16 @@ PHONE_APP = .build/KajoPhone.app
 OBJC_RESERVED = release|retain|autorelease|retainCount|dealloc|finalize|copy|mutableCopy|zone|hash|description|debugDescription|class|superclass|self|isProxy
 PHONE_BINDING = $(CARGO_TARGET_DIR)/aarch64-apple-ios-sim/release/libkajo_client_binding.a
 .PHONY: phone-app
-phone-app:
+# The composer's decisions, on the build machine: no simulator and no host.
+.PHONY: phone-logic-test
+phone-logic-test:
+	@mkdir -p .build
+	xcrun swiftc -swift-version 5 -warnings-as-errors \
+		Experiments/PersistentTerminal/phone-app/Composing.swift \
+		Experiments/PersistentTerminal/phone-app/ComposingTests.swift -o .build/phone-logic-test
+	.build/phone-logic-test
+
+phone-app: phone-logic-test
 	@rm -rf $(PHONE_APP) $(PHONE_APP).new
 	@hits=$$(grep -nE 'func +($(OBJC_RESERVED)) *\( *\)|@objc *\( *($(OBJC_RESERVED)) *\)' \
 	  Experiments/PersistentTerminal/phone-app/*.swift \
@@ -97,6 +106,7 @@ phone-app:
 		-I Experiments/PersistentTerminal/client-binding/include \
 		Experiments/PersistentTerminal/phone-app/main.swift \
 		Experiments/PersistentTerminal/phone-app/Machines.swift \
+		Experiments/PersistentTerminal/phone-app/Composing.swift \
 		Experiments/PersistentTerminal/phone-app/Dictation.swift \
 		Experiments/PersistentTerminal/client-app/SelfTest.swift \
 		Experiments/PersistentTerminal/client-app/Screen.swift "$(PHONE_BINDING)" \

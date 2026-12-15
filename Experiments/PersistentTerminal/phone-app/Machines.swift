@@ -469,20 +469,8 @@ final class WatchController: UIViewController, UITextViewDelegate {
     private let send = UIButton(type: .system)
     private let enter = UIButton(type: .system)
     private let shared = Shared()
-    private var connected = false
-    private var controller = false
-    /// The submission whose receipt has not come: its id and what it was.
-    private var sending: (id: UInt64, text: String, isReturn: Bool)?
-    /// A submission waiting for control to be granted.
-    private var waiting: (text: String, isReturn: Bool)?
-    /// A key waiting for control to be granted.
-    private var waitingKey: (name: String, said: String)?
-    /// The keys a phone keyboard lacks: what the button shows, the binding's name, how
-    /// VoiceOver and the outcome line say it.
-    private static let keys: [(shows: String, name: String, said: String)] = [
-        ("⌃C", "interrupt", "Interrupt"), ("Tab", "tab", "Tab"), ("Esc", "escape", "Escape"),
-        ("←", "left", "Left"), ("↓", "down", "Down"), ("↑", "up", "Up"), ("→", "right", "Right"),
-    ]
+    /// Every decision about sending; this screen only shows what it says.
+    private var composing = Composing()
     private var keyButtons: [UIButton] = []
     private let mic = UIButton(type: .system)
     private let dictation = Dictation()
@@ -523,7 +511,7 @@ final class WatchController: UIViewController, UITextViewDelegate {
         let buttons = UIStackView(arrangedSubviews: [mic, send, enter])
         buttons.axis = .horizontal
         buttons.distribution = .fillEqually
-        keyButtons = WatchController.keys.enumerated().map { index, key in
+        keyButtons = Composing.keys.enumerated().map { index, key in
             let button = UIButton(type: .system)
             button.setTitle(key.shows, for: .normal)
             button.titleLabel?.font = Look.mono
@@ -580,29 +568,32 @@ final class WatchController: UIViewController, UITextViewDelegate {
     /// Leaving the app gives control back; the draft stays here, unsent.
     @objc private func giveControlBack() {
         dictation.stop()
-        // Something still waiting for control is dropped: a grant that comes after the
-        // person left must not send it.
-        let waited = waiting != nil || waitingKey != nil
-        if waited {
-            outcome.text = "Not sent: you left Kajo before control was granted."
-        }
-        waiting = nil
-        waitingKey = nil
+        composing.left(act: shared.act)
         refresh()
-        // Released also when control was only asked for: the grant may be on its way.
-        guard controller || waited else { return }
-        try? shared.act(["act": "release"])
     }
 
     private func refresh() {
-        let free = connected && sending == nil && waiting == nil && waitingKey == nil
-        send.isEnabled = free && !(draft.text ?? "").isEmpty
-        enter.isEnabled = free
-        // The host types nothing while a submission is outstanding, so neither do the keys.
-        keyButtons.forEach { $0.isEnabled = free }
+        status.text = composing.status
+        outcome.text = composing.outcome
+        send.isEnabled = composing.free && !(draft.text ?? "").isEmpty
+        enter.isEnabled = composing.free
+        keyButtons.forEach { $0.isEnabled = composing.free }
         // Speaking only fills the draft, so it needs no connection and no control.
         mic.setTitle(dictation.isListening ? "Stop ◼︎" : "Speak", for: .normal)
         mic.accessibilityLabel = dictation.isListening ? "Stop listening" : "Speak into the draft"
+    }
+
+    private static func freshID() -> UInt64 {
+        UInt64.random(in: 1...(1 << 53))
+    }
+
+    /// One thing to send. What is heard after it would land in the next draft unasked,
+    /// so listening stops.
+    private func ask(_ intent: Composing.Intent) {
+        guard composing.free else { return }
+        dictation.stop()
+        composing.ask(intent, id: WatchController.freshID(), act: shared.act)
+        refresh()
     }
 
     func textViewDidChange(_ textView: UITextView) {
@@ -612,8 +603,8 @@ final class WatchController: UIViewController, UITextViewDelegate {
     @objc private func sendText() {
         let text = draft.text ?? ""
         // A line break in a draft is a Return in the terminal: said before it is sent.
-        let breaks = text.filter { $0 == "\n" || $0 == "\r" }.count
-        guard breaks > 0 else { return submit(text, isReturn: false) }
+        let breaks = Composing.lineBreaks(in: text)
+        guard breaks > 0 else { return ask(.text(text)) }
         let alert = UIAlertController(
             title: "This draft presses Return",
             message: "It has \(breaks) line break\(breaks == 1 ? "" : "s"). Each one presses Return in the "
@@ -623,24 +614,24 @@ final class WatchController: UIViewController, UITextViewDelegate {
         alert.addAction(
             UIAlertAction(title: "Send as it is", style: .destructive) { _ in
                 // The draft may have changed while the question was showing.
-                if self.draft.text == text { self.submit(text, isReturn: false) }
+                if self.draft.text == text { self.ask(.text(text)) }
             })
         present(alert, animated: true)
     }
 
     @objc private func pressReturn() {
-        submit("\r", isReturn: true)
+        ask(.enter)
     }
 
     /// Speech goes into the draft and stays there: only Send or Return sends anything.
     @objc private func toggleMic() {
         if dictation.isListening {
             dictation.stop()
-            outcome.text = "Stopped listening. Read the draft before you send it."
+            composing.say("Stopped listening. Read the draft before you send it.")
             return refresh()
         }
         spokenAfter = draft.text ?? ""
-        outcome.text = "Listening on this phone only…"
+        composing.say("Listening on this phone only…")
         dictation.start(
             heard: { [weak self] text in
                 guard let self else { return }
@@ -650,149 +641,23 @@ final class WatchController: UIViewController, UITextViewDelegate {
             },
             ended: { [weak self] refusal in
                 guard let self else { return }
-                self.outcome.text = refusal?.why ?? "Stopped listening. Read the draft before you send it."
+                self.composing.say(refusal?.why ?? "Stopped listening. Read the draft before you send it.")
                 self.refresh()
             })
         refresh()
     }
 
     @objc private func pressKey(_ button: UIButton) {
-        let key = WatchController.keys[button.tag]
-        guard connected, sending == nil, waiting == nil, waitingKey == nil else { return }
-        if controller {
-            type(key.name, said: key.said)
-        } else {
-            waitingKey = (key.name, key.said)
-            outcome.text = "Asking for control…"
-            do {
-                try shared.act(["act": "control"])
-            } catch {
-                waitingKey = nil
-                outcome.text = "Not sent: \((error as? Failure)?.why ?? "\(error)")"
-            }
-        }
-        refresh()
-    }
-
-    /// A key has no receipt: the line says it was sent, never that it arrived.
-    private func type(_ name: String, said: String) {
-        do {
-            try shared.act(["act": "key", "key": name])
-            outcome.text = "\(said) key sent. Look at the terminal."
-        } catch {
-            outcome.text = "Not sent: \((error as? Failure)?.why ?? "\(error)")"
-        }
-    }
-
-    /// One submission: as the controller at once, otherwise once control is granted.
-    private func submit(_ text: String, isReturn: Bool) {
-        guard connected, sending == nil, waiting == nil, waitingKey == nil, !text.isEmpty else { return }
-        // What is heard after a send would land in the next draft unasked.
-        dictation.stop()
-        if controller {
-            write(text, isReturn: isReturn)
-        } else {
-            waiting = (text, isReturn)
-            outcome.text = "Asking for control…"
-            do {
-                try shared.act(["act": "control"])
-            } catch {
-                waiting = nil
-                outcome.text = "Not sent: \((error as? Failure)?.why ?? "\(error)")"
-            }
-        }
-        refresh()
-    }
-
-    private func write(_ text: String, isReturn: Bool) {
-        let id = UInt64.random(in: 1...(1 << 53))
-        do {
-            // An error here means it was not sent; after this only its receipt speaks.
-            try shared.act(["act": "submit", "id": id, "text": text])
-            sending = (id, text, isReturn)
-            outcome.text = "Sending…"
-        } catch {
-            outcome.text = "Not sent: \((error as? Failure)?.why ?? "\(error)")"
-        }
-        refresh()
+        let key = Composing.keys[button.tag]
+        ask(.key(name: key.name, said: key.said))
     }
 
     /// An event from the session thread, on the main thread.
     private func take(_ event: [String: Any]) {
-        switch event["event"] as? String {
-        case "screen":
-            connected = true
-            let live = event["status"] as? String ?? ""
-            status.text = "\(live == "live" ? "Live" : live) · \(controller ? "You have control" : "Read only")"
-        case "role":
-            controller = event["role"] as? String == "controller"
-            // Granted while the app is not in front: given straight back.
-            if controller, UIApplication.shared.applicationState != .active {
-                try? shared.act(["act": "release"])
-            }
-            if controller, let next = waiting {
-                waiting = nil
-                write(next.text, isReturn: next.isReturn)
-            }
-            if controller, let key = waitingKey {
-                waitingKey = nil
-                type(key.name, said: key.said)
-            }
-            status.text = controller ? "Live · You have control" : "Live · Read only"
-        case "refused":
-            let why = "\(event["why"] ?? "no reason given")"
-            let reason = why.contains("controller busy") ? "Another device has control." : "The host refused: \(why)."
-            if waitingKey != nil {
-                waitingKey = nil
-                outcome.text = "\(reason) The key was not sent."
-            } else if waiting != nil {
-                waiting = nil
-                outcome.text = "\(reason) Your draft was not sent."
-            } else {
-                outcome.text = reason
-            }
-        case "receipt":
-            guard let sent = sending else { break }
-            sending = nil
-            let what = sent.isReturn ? "The Return key" : "Your text"
-            switch event["state"] as? String {
-            case "written":
-                outcome.text = "\(what) reached the terminal."
-                if !sent.isReturn, draft.text == sent.text { draft.text = "" }
-            case "partly-written":
-                outcome.text =
-                    "Only \(event["written"] ?? "part") of \(event["of"] ?? "it") bytes were written. "
-                    + "Look at the command line; the rest is not sent again."
-            case "may-have-been-sent":
-                outcome.text =
-                    "May have been sent: \(sent.isReturn ? "Return" : "“\(sent.text)”"). "
-                    + "Look at the terminal; it is not sent again."
-                if !sent.isReturn, draft.text == sent.text { draft.text = "" }
-            case "busy":
-                outcome.text = "Not sent: another submission to this terminal is still outstanding."
-            case "duplicate":
-                outcome.text = "Not sent again. Look at the terminal."
-            default:
-                outcome.text = "Not sent: \(event["why"] ?? "the host refused it")."
-            }
-        case "disconnected":
-            connected = false
-            controller = false
-            waiting = nil
-            waitingKey = nil
-            status.text = "Disconnected: \(event["why"] ?? "the connection ended")"
-            if let sent = sending {
-                sending = nil
-                outcome.text =
-                    "May have been sent: \(sent.isReturn ? "Return" : "“\(sent.text)”"). It is not sent again."
-            } else if !(draft.text ?? "").isEmpty {
-                outcome.text = "Offline · Draft not sent."
-            }
-        case "failed":
-            status.text = "\(event["why"] ?? "Could not connect.")"
-        default:
-            break
-        }
+        let clear = composing.take(
+            event, draft: draft.text ?? "", inFront: UIApplication.shared.applicationState == .active,
+            id: WatchController.freshID(), act: shared.act)
+        if clear { draft.text = "" }
         refresh()
     }
 

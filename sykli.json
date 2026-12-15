@@ -561,6 +561,8 @@
         "Experiments/PersistentTerminal/client-ssh/Cargo.toml",
         "Experiments/PersistentTerminal/client-ssh/src/lib.rs",
         "Experiments/PersistentTerminal/client-ssh/src/tests.rs",
+        "Experiments/PersistentTerminal/phone-app/Composing.swift",
+        "Experiments/PersistentTerminal/phone-app/ComposingTests.swift",
         "Experiments/PersistentTerminal/phone-app/Dictation.swift",
         "Experiments/PersistentTerminal/phone-app/Info.plist",
         "Experiments/PersistentTerminal/phone-app/Machines.swift",
