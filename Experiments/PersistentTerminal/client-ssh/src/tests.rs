@@ -145,6 +145,9 @@ fn over_ipv6_the_host_key_is_reported_and_a_seed_key_runs_the_command() {
     let mut said = String::new();
     connection.output.read_to_string(&mut said).unwrap();
     assert_eq!(said, "KAJO_OK");
+    // The host's log says who it let in: the refusal test below reads the same log.
+    let log = fs::read_to_string(s.dir.join("sshd.log")).unwrap();
+    assert!(log.contains("Accepted publickey"), "{log}");
 }
 
 #[test]
@@ -158,6 +161,25 @@ fn a_key_the_host_does_not_know_is_refused() {
         Duration::from_secs(5),
     );
     assert_eq!(other.err().as_deref(), Some("the host refused the key"));
+}
+
+#[test]
+fn a_host_whose_key_is_not_the_pinned_one_is_refused_before_anything_is_sent() {
+    let s = sshd("other-host", SEED_LINE);
+    // A real ed25519 key, the phone's own, but not this host's: the right user key
+    // and an authorized line do not help.
+    let not_this_host = public_line(&SEED);
+    let refused = connect(
+        &route(&s, Key::Seed(SEED), not_this_host),
+        Duration::from_secs(5),
+    );
+    assert_eq!(
+        refused.err().as_deref(),
+        Some("the host's key is not the pinned one")
+    );
+    // Nothing was authenticated: the host never saw a key from this client.
+    let log = fs::read_to_string(s.dir.join("sshd.log")).unwrap();
+    assert!(!log.contains("Accepted publickey"), "{log}");
 }
 
 #[test]

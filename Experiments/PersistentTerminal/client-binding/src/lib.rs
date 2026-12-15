@@ -164,6 +164,16 @@ fn terminals(route: &kajo_client_ssh::Route) -> Result<Value, String> {
     unsafe { signal(SIGPIPE, SIG_IGN) };
     let mut connection = kajo_client_ssh::connect(route, Duration::from_secs(10))?;
     let hang_up = connection.hang_up.clone();
+    // A relay that stays silent is hung up on, which ends the read below.
+    let (answered, waiting) = std::sync::mpsc::channel::<()>();
+    let late = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (gave_up, cut) = (late.clone(), hang_up.clone());
+    std::thread::spawn(move || {
+        if waiting.recv_timeout(LIST_WAIT) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+            gave_up.store(true, std::sync::atomic::Ordering::SeqCst);
+            cut.hang_up();
+        }
+    });
     let asked = connection
         .input
         .write_all(&frame(CAPS, 0, br#"["list"]"#))
@@ -172,7 +182,11 @@ fn terminals(route: &kajo_client_ssh::Route) -> Result<Value, String> {
             read_max(&mut connection.output, LIST_MAX)
                 .map_err(|e| format!("the host's answer could not be read: {e}"))
         });
+    drop(answered);
     hang_up.hang_up();
+    if asked.is_err() && late.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err("the host did not answer in time".into());
+    }
     match asked? {
         (ACK, _, body) => {
             serde_json::from_slice(&body).map_err(|e| format!("the host's list is not JSON: {e}"))
@@ -188,6 +202,9 @@ fn terminals(route: &kajo_client_ssh::Route) -> Result<Value, String> {
         _ => Err("the host answered something else than its list".into()),
     }
 }
+/// How long a connected relay may take to answer with its list.
+#[cfg(feature = "ssh")]
+const LIST_WAIT: Duration = Duration::from_secs(5);
 /// The most a host's list of terminals may take.
 #[cfg(feature = "ssh")]
 const LIST_MAX: usize = 256 * 1024;

@@ -848,6 +848,21 @@ fn a_hosts_terminals_are_asked_over_ipv6_with_the_seed_key_and_a_refusal_is_said
     assert_eq!(v["list"]["partial"], false);
     let v = ask(json!({"ask": "terminals", "ssh": route(relay_answering(0, "no store"))}));
     assert_eq!(v["error"], "the host refused: no store");
+    // The host's words are shown without control characters and cut at 256.
+    let noisy = format!("no\tst\u{7f}ore{}", "x".repeat(300));
+    let v = ask(json!({"ask": "terminals", "ssh": route(relay_answering(0, &noisy))}));
+    let why = v["error"].as_str().unwrap();
+    assert!(why.starts_with("the host refused: nostorexxx"), "{v}");
+    assert_eq!(why.chars().count(), "the host refused: ".len() + 256);
+    // A relay that never answers is given up on: the app does not wait for ever.
+    let asked = std::time::Instant::now();
+    let v = ask(json!({"ask": "terminals", "ssh": route("sleep 30".into())}));
+    assert_eq!(v["error"], "the host did not answer in time");
+    assert!(
+        asked.elapsed() < Duration::from_secs(9),
+        "{:?}",
+        asked.elapsed()
+    );
     let v = ask(json!({"ask": "terminals", "ssh": route("true".into())}));
     assert!(
         v["error"]
