@@ -1,0 +1,88 @@
+# Live suite on Linux x86_64 with the qualified libghostty-vt
+#
+# Fedora Linux 45 (Workstation Edition), kernel 7.3.6-300.fc45.x86_64, 16 cores; rustc 1.97.1 (pinned).
+# Engine: libghostty-vt.so, SHA-256 1f5decc7f43865aed286b82d63a30b9cdc4afbdcf560d1a45b57ebb4e849f4af,
+# built from the pinned source archive (SHA-256 0bd41903…42ef, Ghostty 2f1c682) with Zig 0.17.0 x86_64
+# (archive SHA-256 1cbe9df9…2026, as ziglang.org's index lists it).
+# Commit d484a04. `make persistent-test`, five runs in a row on 2026-12-15, each started as a
+# background job over SSH (SIGINT and SIGQUIT ignored). Only the result lines are kept; paths are
+# left out.
+
+## Run 1: exit 0
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.00s
+test result: ok. 24 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 37 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 1.30s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 50 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out; finished in 42.61s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+## Run 2: exit 0
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.01s
+test result: ok. 24 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 37 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 1.31s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 50 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out; finished in 43.52s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+## Run 3: exit 0
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.00s
+test result: ok. 24 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 37 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 1.31s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 50 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out; finished in 43.26s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+## Run 4: exit 0
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.01s
+test result: ok. 24 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 37 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 1.31s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 50 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out; finished in 43.54s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+## Run 5: exit 0
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.00s
+test result: ok. 24 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 37 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 1.31s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 50 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out; finished in 44.10s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+## What failed on the way there, the same way
+
+At 6e3cd8f (four runs), every run:
+test control_calls_are_answered_while_output_floods ... FAILED
+Error: "missing quiet"
+Cause: the owner handed an ignored SIGINT on to the terminal's programs. Fixed in 67dd130.
+
+At 67dd130 (three runs): 128 passed, 0 failed each.
+
+At 37cf4fb (three runs): two passed; one failed
+test stop_ends_background_jobs_of_the_session_and_tells_viewers_it_ended ... FAILED
+Error: "host unavailable, terminal outcome unknown"
+Cause: the owner exited after a stop before a viewer's end was written. Fixed in d484a04.
+Its test, every_viewer_is_told_of_a_stop_before_the_owner_goes, run eight at a time for six
+rounds: 26 passed and 22 failed before the fix, 48 passed and 0 failed with it.
+
+## At acf7d8d (the branch's last change to the host: one bound for the waits after a stop,
+## and an end sent at attach waited for too), the same way, three runs on 2026-12-15:
+run 1: 129 passed, 0 failed
+run 2: 129 passed, 0 failed
+run 3: 129 passed, 0 failed
+every_viewer_is_told_of_a_stop_before_the_owner_goes, eight at a time for six rounds:
+48 passed, 0 failed.
