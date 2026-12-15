@@ -75,10 +75,17 @@ client-app:
 # rustup target add aarch64-apple-ios-sim. Ad hoc signed, which only the simulator takes;
 # the same import guard as the Mac app. Shipped nowhere.
 PHONE_APP = .build/KajoPhone.app
+# Names the Objective-C runtime calls on every object. An @objc method with one of them
+# replaces the runtime's own: `release` made the terminal screen spin forever when opened.
+OBJC_RESERVED = release|retain|autorelease|retainCount|dealloc|finalize|copy|mutableCopy|zone|hash|isEqual|description|debugDescription|class|superclass
 PHONE_BINDING = $(CARGO_TARGET_DIR)/aarch64-apple-ios-sim/release/libkajo_client_binding.a
 .PHONY: phone-app
 phone-app:
 	@rm -rf $(PHONE_APP) $(PHONE_APP).new
+	@hits=$$(grep -nE '@objc[^/]*func +($(OBJC_RESERVED))\(' Experiments/PersistentTerminal/phone-app/*.swift); rc=$$?; \
+	  test $$rc -le 1 || { echo "phone app: could not check its method names" >&2; exit 1; }; \
+	  test -z "$$hits" || { printf '%s\n' "$$hits" >&2; \
+	  echo "phone app: an @objc method takes a name the Objective-C runtime owns; the app would hang or crash" >&2; exit 1; }
 	IPHONEOS_DEPLOYMENT_TARGET=17.0 \
 	  $(CARGO) build --locked --release --manifest-path Experiments/PersistentTerminal/Cargo.toml -p kajo-client-binding --features ssh --target aarch64-apple-ios-sim
 	@mkdir -p $(PHONE_APP).new

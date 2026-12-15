@@ -531,7 +531,7 @@ final class WatchController: UIViewController, UITextViewDelegate {
             scale: UIScreen.main.scale)
         scroll.addSubview(terminal)
         NotificationCenter.default.addObserver(
-            self, selector: #selector(release), name: UIApplication.willResignActiveNotification, object: nil)
+            self, selector: #selector(giveControlBack), name: UIApplication.willResignActiveNotification, object: nil)
         refresh()
         watch(terminal.model)
     }
@@ -542,7 +542,7 @@ final class WatchController: UIViewController, UITextViewDelegate {
     }
 
     /// Leaving the app gives control back; the draft stays here, unsent.
-    @objc private func release() {
+    @objc private func giveControlBack() {
         guard controller else { return }
         try? shared.act(["act": "release"])
     }
