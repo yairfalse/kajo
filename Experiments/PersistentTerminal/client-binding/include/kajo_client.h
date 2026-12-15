@@ -54,8 +54,11 @@ char *kajo_client_open(const char *request);
 // Answers {"error": "..."} otherwise.
 char *kajo_client_ssh(const char *request);
 
-// {"act": "control"} | {"act": "release"} | {"act": "submit", "id": N, "text": "..."}.
+// {"act": "control"} | {"act": "release"} | {"act": "submit", "id": N, "text": "..."}
+// | {"act": "key", "key": "interrupt" | "tab" | "escape" | "up" | "down" | "left" | "right"}.
 // Answers {"ok": true} or {"error": "..."}; the outcome arrives later as an event.
+// A key needs control and has no receipt: ok means it was sent, and a host that did
+// not take it answers with a "refused" event. No other key name is sent.
 // Give each new submission a fresh random id. The same id again writes nothing: it
 // returns the earlier outcome with "repeat": true while the host still keeps it (its
 // last 64 receipts), and "duplicate" after that.

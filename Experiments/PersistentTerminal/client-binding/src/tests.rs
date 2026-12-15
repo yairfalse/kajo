@@ -4,8 +4,8 @@
 use super::*;
 use kajo_client_core::{
     protocol::{
-        self, ACK, ACQUIRE, CAPS, ERR, FEATURES, Outcome, PROFILE, RECEIPT, RELEASE, RENEW, ROWS,
-        Receipt, SUBMIT,
+        self, ACK, ACQUIRE, CAPS, ERR, FEATURES, INPUT, KEY, Outcome, PROFILE, RECEIPT, RELEASE,
+        RENEW, ROWS, Receipt, SUBMIT,
     },
     wire,
 };
@@ -168,6 +168,46 @@ fn bad_requests_get_an_error_and_never_crash() {
     kajo_client_close(s);
     kajo_client_close(s);
     assert_eq!(next(s)["error"], "no such session");
+}
+
+#[test]
+fn a_named_key_goes_as_typing_and_an_unknown_one_is_not_sent() {
+    let (s, mut relay) = session();
+    attached(s, &mut relay, b"controller", Some(b"receipt-v1"));
+    // Keys a phone keyboard lacks. Interrupt, Tab and Escape are single bytes; the
+    // arrows go by name, because the host knows which form the program asked for.
+    for (key, kind, bytes) in [
+        ("interrupt", INPUT, &b"\x03"[..]),
+        ("tab", INPUT, b"\t"),
+        ("escape", INPUT, b"\x1b"),
+        ("up", KEY, b"A"),
+        ("down", KEY, b"B"),
+        ("right", KEY, b"C"),
+        ("left", KEY, b"D"),
+    ] {
+        assert_eq!(
+            act(s, json!({"act": "key", "key": key})),
+            json!({"ok": true})
+        );
+        assert_eq!(expect(&mut relay, kind), bytes, "{key}");
+    }
+    // Nothing else is a key: no free bytes reach the terminal by this door.
+    for bad in [
+        json!("\u{3}"),
+        json!("ctrl-d"),
+        json!(""),
+        json!(3),
+        Value::Null,
+    ] {
+        assert_eq!(
+            act(s, json!({"act": "key", "key": bad})),
+            json!({"error": "unknown key: use interrupt, tab, escape, up, down, left or right"})
+        );
+    }
+    // The refused ones sent nothing: the next request is the one made now.
+    act(s, json!({"act": "release"}));
+    expect(&mut relay, RELEASE);
+    kajo_client_close(s);
 }
 
 #[test]

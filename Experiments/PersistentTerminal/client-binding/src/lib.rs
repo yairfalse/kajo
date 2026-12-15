@@ -255,7 +255,7 @@ fn open_ssh(_: &Value) -> Result<u64, String> {
     Err("this build has no ssh route".into())
 }
 
-/// `{"act": "control" | "release" | "submit", ...}` for an open session.
+/// `{"act": "control" | "release" | "submit" | "key", ...}` for an open session.
 ///
 /// # Safety
 /// `intent` is null or a NUL-terminated string that stays valid during the call.

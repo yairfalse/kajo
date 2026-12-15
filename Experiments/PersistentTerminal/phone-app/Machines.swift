@@ -466,6 +466,15 @@ final class WatchController: UIViewController, UITextViewDelegate {
     private var sending: (id: UInt64, text: String, isReturn: Bool)?
     /// A submission waiting for control to be granted.
     private var waiting: (text: String, isReturn: Bool)?
+    /// A key waiting for control to be granted.
+    private var waitingKey: (name: String, said: String)?
+    /// The keys a phone keyboard lacks: what the button shows, the binding's name, how
+    /// VoiceOver and the outcome line say it.
+    private static let keys: [(shows: String, name: String, said: String)] = [
+        ("⌃C", "interrupt", "Interrupt"), ("Tab", "tab", "Tab"), ("Esc", "escape", "Escape"),
+        ("←", "left", "Left"), ("↓", "down", "Down"), ("↑", "up", "Up"), ("→", "right", "Right"),
+    ]
+    private var keyButtons: [UIButton] = []
 
     init(machine: Machine, handle: String, name: String) {
         self.machine = machine
@@ -500,11 +509,23 @@ final class WatchController: UIViewController, UITextViewDelegate {
         let buttons = UIStackView(arrangedSubviews: [send, enter])
         buttons.axis = .horizontal
         buttons.distribution = .fillEqually
+        keyButtons = WatchController.keys.enumerated().map { index, key in
+            let button = UIButton(type: .system)
+            button.setTitle(key.shows, for: .normal)
+            button.titleLabel?.font = Look.mono
+            button.accessibilityLabel = "\(key.said) key"
+            button.tag = index
+            button.addTarget(self, action: #selector(pressKey(_:)), for: .touchUpInside)
+            return button
+        }
+        let keyRow = UIStackView(arrangedSubviews: keyButtons)
+        keyRow.axis = .horizontal
+        keyRow.distribution = .fillEqually
         let composer = UIStackView(arrangedSubviews: [
             Look.label(
                 "To \(title ?? "the terminal") on \(machine.address). Kept on this screen only.",
                 font: UIFont.preferredFont(forTextStyle: .footnote), color: Look.quiet),
-            draft, buttons, outcome,
+            keyRow, draft, buttons, outcome,
         ])
         composer.axis = .vertical
         composer.spacing = 8
@@ -548,9 +569,11 @@ final class WatchController: UIViewController, UITextViewDelegate {
     }
 
     private func refresh() {
-        let free = connected && sending == nil && waiting == nil
+        let free = connected && sending == nil && waiting == nil && waitingKey == nil
         send.isEnabled = free && !(draft.text ?? "").isEmpty
         enter.isEnabled = free
+        // The host types nothing while a submission is outstanding, so neither do the keys.
+        keyButtons.forEach { $0.isEnabled = free }
     }
 
     func textViewDidChange(_ textView: UITextView) {
@@ -565,9 +588,37 @@ final class WatchController: UIViewController, UITextViewDelegate {
         submit("\r", isReturn: true)
     }
 
+    @objc private func pressKey(_ button: UIButton) {
+        let key = WatchController.keys[button.tag]
+        guard connected, sending == nil, waiting == nil, waitingKey == nil else { return }
+        if controller {
+            type(key.name, said: key.said)
+        } else {
+            waitingKey = (key.name, key.said)
+            outcome.text = "Asking for control…"
+            do {
+                try shared.act(["act": "control"])
+            } catch {
+                waitingKey = nil
+                outcome.text = "Not sent: \((error as? Failure)?.why ?? "\(error)")"
+            }
+        }
+        refresh()
+    }
+
+    /// A key has no receipt: the line says it was sent, never that it arrived.
+    private func type(_ name: String, said: String) {
+        do {
+            try shared.act(["act": "key", "key": name])
+            outcome.text = "\(said) key sent. Look at the terminal."
+        } catch {
+            outcome.text = "Not sent: \((error as? Failure)?.why ?? "\(error)")"
+        }
+    }
+
     /// One submission: as the controller at once, otherwise once control is granted.
     private func submit(_ text: String, isReturn: Bool) {
-        guard connected, sending == nil, waiting == nil, !text.isEmpty else { return }
+        guard connected, sending == nil, waiting == nil, waitingKey == nil, !text.isEmpty else { return }
         if controller {
             write(text, isReturn: isReturn)
         } else {
@@ -609,9 +660,16 @@ final class WatchController: UIViewController, UITextViewDelegate {
                 waiting = nil
                 write(next.text, isReturn: next.isReturn)
             }
+            if controller, let key = waitingKey {
+                waitingKey = nil
+                type(key.name, said: key.said)
+            }
             status.text = controller ? "Live · You have control" : "Live · Read only"
         case "refused":
-            if waiting != nil {
+            if waitingKey != nil {
+                waitingKey = nil
+                outcome.text = "Another device has control. The key was not sent."
+            } else if waiting != nil {
                 waiting = nil
                 outcome.text = "Another device has control. Your draft was not sent."
             } else {
@@ -620,10 +678,10 @@ final class WatchController: UIViewController, UITextViewDelegate {
         case "receipt":
             guard let sent = sending else { break }
             sending = nil
-            let what = sent.isReturn ? "Return" : "Your text"
+            let what = sent.isReturn ? "The Return key" : "Your text"
             switch event["state"] as? String {
             case "written":
-                outcome.text = "\(what) was written to the terminal."
+                outcome.text = "\(what) reached the terminal."
                 if !sent.isReturn, draft.text == sent.text { draft.text = "" }
             case "partly-written":
                 outcome.text =
@@ -645,6 +703,7 @@ final class WatchController: UIViewController, UITextViewDelegate {
             connected = false
             controller = false
             waiting = nil
+            waitingKey = nil
             status.text = "Disconnected: \(event["why"] ?? "the connection ended")"
             if let sent = sending {
                 sending = nil

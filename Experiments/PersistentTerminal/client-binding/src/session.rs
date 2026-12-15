@@ -4,8 +4,8 @@
 //! into events.
 use kajo_client_core::{
     protocol::{
-        self, ACK, ACQUIRE, CAPS, ERR, FEATURES, PAGE, PROFILE, RECEIPT, RELEASE, RENEW, Receipt,
-        SUBMIT,
+        self, ACK, ACQUIRE, CAPS, ERR, FEATURES, INPUT, KEY, PAGE, PROFILE, RECEIPT, RELEASE,
+        RENEW, Receipt, SUBMIT,
     },
     submit::{Composer, Shown},
     view::{self, Replica, Status},
@@ -140,7 +140,7 @@ impl Session {
         Ok(session)
     }
 
-    /// `{"act": "control" | "release" | "submit", ...}`. Its outcome comes as an event.
+    /// `{"act": "control" | "release" | "submit" | "key", ...}`. Its outcome comes as an event.
     /// A submission answered with an error was not sent; once accepted, its receipt
     /// event is the only outcome, "may have been sent" included.
     pub fn act(&self, intent: &Value) -> Result<(), String> {
@@ -161,7 +161,19 @@ impl Session {
                 }
                 Ok(())
             }
-            _ => Err("unknown act: use control, release or submit".into()),
+            // The keys a phone keyboard lacks, by name: never free bytes. They take the
+            // typing path, so they have no receipt; a refusal comes as an event.
+            Some("key") => match intent["key"].as_str() {
+                Some("interrupt") => self.send(INPUT, &[3]),
+                Some("tab") => self.send(INPUT, b"\t"),
+                Some("escape") => self.send(INPUT, &[27]),
+                Some("up") => self.send(KEY, b"A"),
+                Some("down") => self.send(KEY, b"B"),
+                Some("right") => self.send(KEY, b"C"),
+                Some("left") => self.send(KEY, b"D"),
+                _ => Err("unknown key: use interrupt, tab, escape, up, down, left or right".into()),
+            },
+            _ => Err("unknown act: use control, release, submit or key".into()),
         }
     }
 
