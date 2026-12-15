@@ -4,7 +4,7 @@
 // kept in the Keychain; a machine lets it in once its public line is in that machine's
 // authorized_keys. Before a machine is saved, the app asks it for its key and the
 // person confirms the fingerprint; from then on only that key is accepted. A saved
-// machine lists its terminals, and one of them can be watched, read only.
+// machine lists its terminals; one of them is watched, and written to from a draft.
 //
 // Every decision is the binding's (address, keys, pinning, the list): this file draws,
 // stores and asks. Text that comes from a host is shown as text and nothing else.
@@ -409,31 +409,63 @@ final class TerminalsController: UITableViewController {
     }
 }
 
-/// One terminal, watched: the host's screen as it is, read only. Host columns are kept
-/// and panned, not resized (docs/mobile-companion.md).
-final class WatchController: UIViewController {
+/// What the session thread and the screen share: the open session, and whether the
+/// screen has gone.
+private final class Shared: @unchecked Sendable {
+    private let lock = NSLock()
+    private var session: Session?
+    private var gone = false
+
+    var isGone: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return gone
+    }
+
+    func leave() {
+        lock.lock()
+        gone = true
+        lock.unlock()
+    }
+
+    func open(_ session: Session?) {
+        lock.lock()
+        self.session = session
+        lock.unlock()
+    }
+
+    /// Acts on the open session; the binding takes calls from any thread.
+    func act(_ intent: [String: Any]) throws {
+        lock.lock()
+        let session = self.session
+        lock.unlock()
+        guard let session else { throw Failure(why: "Not connected.") }
+        try session.act(intent)
+    }
+}
+
+/// One terminal: the host's screen as it is, read only until the person writes
+/// (docs/mobile-companion.md). Writing is a local draft in a native editor, so the
+/// keyboard's dictation works as anywhere; Return in the editor, leaving or locking never
+/// sends. "Send text" writes the draft to the terminal's input and "Return" is a tap of
+/// its own: never both in one. Each is one submission with one receipt
+/// (docs/input-receipts.md), one at a time, and none is ever sent again.
+final class WatchController: UIViewController, UITextViewDelegate {
     private let machine: Machine
     private let handle: String
     private let status = Look.label("Connecting…", font: Look.mono, color: Look.quiet)
+    private let outcome = Look.label("", color: Look.quiet)
     private let scroll = UIScrollView()
-    private var terminal: TerminalView?
-    /// Set when the screen goes away; the watching thread ends and closes its session.
-    private let gone = Gone()
-
-    private final class Gone: @unchecked Sendable {
-        private let lock = NSLock()
-        private var value = false
-        var isSet: Bool {
-            lock.lock()
-            defer { lock.unlock() }
-            return value
-        }
-        func set() {
-            lock.lock()
-            value = true
-            lock.unlock()
-        }
-    }
+    private let draft = UITextView()
+    private let send = UIButton(type: .system)
+    private let enter = UIButton(type: .system)
+    private let shared = Shared()
+    private var connected = false
+    private var controller = false
+    /// The submission whose receipt has not come: its id and what it was.
+    private var sending: (id: UInt64, text: String, isReturn: Bool)?
+    /// A submission waiting for control to be granted.
+    private var waiting: (text: String, isReturn: Bool)?
 
     init(machine: Machine, handle: String, name: String) {
         self.machine = machine
@@ -448,10 +480,38 @@ final class WatchController: UIViewController {
         super.viewDidLoad()
         view.backgroundColor = Look.ground
         scroll.indicatorStyle = .white
-        status.translatesAutoresizingMaskIntoConstraints = false
-        scroll.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(status)
-        view.addSubview(scroll)
+        scroll.keyboardDismissMode = .interactive
+        draft.font = Look.body
+        draft.textColor = Look.text
+        draft.backgroundColor = Look.text.withAlphaComponent(0.08)
+        draft.layer.cornerRadius = 6
+        draft.isScrollEnabled = false
+        draft.autocapitalizationType = .none
+        draft.autocorrectionType = .no
+        draft.smartQuotesType = .no
+        draft.smartDashesType = .no
+        draft.delegate = self
+        draft.accessibilityLabel = "Draft for \(title ?? "the terminal") on \(machine.address)"
+        send.setTitle("Send text", for: .normal)
+        send.addTarget(self, action: #selector(sendText), for: .touchUpInside)
+        enter.setTitle("Return ⏎", for: .normal)
+        enter.accessibilityLabel = "Press Return in the terminal"
+        enter.addTarget(self, action: #selector(pressReturn), for: .touchUpInside)
+        let buttons = UIStackView(arrangedSubviews: [send, enter])
+        buttons.axis = .horizontal
+        buttons.distribution = .fillEqually
+        let composer = UIStackView(arrangedSubviews: [
+            Look.label(
+                "To \(title ?? "the terminal") on \(machine.address). Kept on this screen only.",
+                font: UIFont.preferredFont(forTextStyle: .footnote), color: Look.quiet),
+            draft, buttons, outcome,
+        ])
+        composer.axis = .vertical
+        composer.spacing = 8
+        for part in [status, scroll, composer] as [UIView] {
+            part.translatesAutoresizingMaskIntoConstraints = false
+            view.addSubview(part)
+        }
         NSLayoutConstraint.activate([
             status.leadingAnchor.constraint(equalTo: view.layoutMarginsGuide.leadingAnchor),
             status.trailingAnchor.constraint(equalTo: view.layoutMarginsGuide.trailingAnchor),
@@ -459,49 +519,174 @@ final class WatchController: UIViewController {
             scroll.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             scroll.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             scroll.topAnchor.constraint(equalTo: status.bottomAnchor, constant: 8),
-            scroll.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor),
+            scroll.bottomAnchor.constraint(equalTo: composer.topAnchor, constant: -8),
+            composer.leadingAnchor.constraint(equalTo: view.layoutMarginsGuide.leadingAnchor),
+            composer.trailingAnchor.constraint(equalTo: view.layoutMarginsGuide.trailingAnchor),
+            composer.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor, constant: -8),
+            draft.heightAnchor.constraint(greaterThanOrEqualToConstant: 40),
+            draft.heightAnchor.constraint(lessThanOrEqualToConstant: 120),
         ])
         let terminal = TerminalView(
             frame: CGRect(x: 0, y: 0, width: 10, height: 10), font: Look.mono as CTFont,
-            scale: view.window?.screen.scale ?? UIScreen.main.scale)
+            scale: UIScreen.main.scale)
         scroll.addSubview(terminal)
-        self.terminal = terminal
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(release), name: UIApplication.willResignActiveNotification, object: nil)
+        refresh()
         watch(terminal.model)
     }
 
     override func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
-        if isMovingFromParent { gone.set() }
+        if isMovingFromParent { shared.leave() }
     }
 
-    private func say(_ text: String) {
-        DispatchQueue.main.async { self.status.text = text }
+    /// Leaving the app gives control back; the draft stays here, unsent.
+    @objc private func release() {
+        guard controller else { return }
+        try? shared.act(["act": "release"])
     }
 
-    /// Attaches on a thread of its own and shows each screen as it arrives.
+    private func refresh() {
+        let free = connected && sending == nil && waiting == nil
+        send.isEnabled = free && !(draft.text ?? "").isEmpty
+        enter.isEnabled = free
+    }
+
+    func textViewDidChange(_ textView: UITextView) {
+        refresh()
+    }
+
+    @objc private func sendText() {
+        submit(draft.text ?? "", isReturn: false)
+    }
+
+    @objc private func pressReturn() {
+        submit("\r", isReturn: true)
+    }
+
+    /// One submission: as the controller at once, otherwise once control is granted.
+    private func submit(_ text: String, isReturn: Bool) {
+        guard connected, sending == nil, waiting == nil, !text.isEmpty else { return }
+        if controller {
+            write(text, isReturn: isReturn)
+        } else {
+            waiting = (text, isReturn)
+            outcome.text = "Asking for control…"
+            do {
+                try shared.act(["act": "control"])
+            } catch {
+                waiting = nil
+                outcome.text = "Not sent: \((error as? Failure)?.why ?? "\(error)")"
+            }
+        }
+        refresh()
+    }
+
+    private func write(_ text: String, isReturn: Bool) {
+        let id = UInt64.random(in: 1...(1 << 53))
+        do {
+            // An error here means it was not sent; after this only its receipt speaks.
+            try shared.act(["act": "submit", "id": id, "text": text])
+            sending = (id, text, isReturn)
+            outcome.text = "Sending…"
+        } catch {
+            outcome.text = "Not sent: \((error as? Failure)?.why ?? "\(error)")"
+        }
+        refresh()
+    }
+
+    /// An event from the session thread, on the main thread.
+    private func take(_ event: [String: Any]) {
+        switch event["event"] as? String {
+        case "screen":
+            connected = true
+            let live = event["status"] as? String ?? ""
+            status.text = "\(live == "live" ? "Live" : live) · \(controller ? "You have control" : "Read only")"
+        case "role":
+            controller = event["role"] as? String == "controller"
+            if controller, let next = waiting {
+                waiting = nil
+                write(next.text, isReturn: next.isReturn)
+            }
+            status.text = controller ? "Live · You have control" : "Live · Read only"
+        case "refused":
+            if waiting != nil {
+                waiting = nil
+                outcome.text = "Another device has control. Your draft was not sent."
+            } else {
+                outcome.text = "The host refused: \(event["why"] ?? "no reason given")"
+            }
+        case "receipt":
+            guard let sent = sending else { break }
+            sending = nil
+            let what = sent.isReturn ? "Return" : "Your text"
+            switch event["state"] as? String {
+            case "written":
+                outcome.text = "\(what) was written to the terminal."
+                if !sent.isReturn, draft.text == sent.text { draft.text = "" }
+            case "partly-written":
+                outcome.text =
+                    "Only \(event["written"] ?? "part") of \(event["of"] ?? "it") bytes were written. "
+                    + "Look at the command line; the rest is not sent again."
+            case "may-have-been-sent":
+                outcome.text =
+                    "May have been sent: \(sent.isReturn ? "Return" : "“\(sent.text)”"). "
+                    + "Look at the terminal; it is not sent again."
+                if !sent.isReturn, draft.text == sent.text { draft.text = "" }
+            case "busy":
+                outcome.text = "Not sent: another submission to this terminal is still outstanding."
+            case "duplicate":
+                outcome.text = "Not sent again. Look at the terminal."
+            default:
+                outcome.text = "Not sent: \(event["why"] ?? "the host refused it")."
+            }
+        case "disconnected":
+            connected = false
+            controller = false
+            waiting = nil
+            status.text = "Disconnected: \(event["why"] ?? "the connection ended")"
+            if let sent = sending {
+                sending = nil
+                outcome.text =
+                    "May have been sent: \(sent.isReturn ? "Return" : "“\(sent.text)”"). It is not sent again."
+            } else if !(draft.text ?? "").isEmpty {
+                outcome.text = "Offline · Draft not sent."
+            }
+        case "failed":
+            status.text = "\(event["why"] ?? "Could not connect.")"
+        default:
+            break
+        }
+        refresh()
+    }
+
+    /// Attaches on a thread of its own, shows each screen as it arrives and hands every
+    /// event to the main thread.
     private func watch(_ model: ScreenModel) {
-        let (machine, handle, gone) = (self.machine, self.handle, self.gone)
+        let (machine, handle, shared) = (self.machine, self.handle, self.shared)
         Thread.detachNewThread { [weak self] in
+            let tell = { (event: [String: Any]) in
+                DispatchQueue.main.async { self?.take(event) }
+            }
             let session: Session
             do {
                 session = try Session(handle: handle, route: ["ssh": try machine.route()])
             } catch {
-                self?.say((error as? Failure)?.why ?? "\(error)")
-                return
+                return tell(["event": "failed", "why": (error as? Failure)?.why ?? "\(error)"])
             }
-            while !gone.isSet {
+            shared.open(session)
+            defer { shared.open(nil) }
+            while !shared.isGone {
                 let event = session.next(500)
-                switch event["event"] as? String {
-                case "screen":
+                let kind = event["event"] as? String
+                if kind == "screen" {
                     model.show(event, decoded: session.decoded)
-                    let live = event["status"] as? String ?? ""
-                    self?.say(live == "live" ? "Live · Read only" : "\(live) · Read only")
-                case "disconnected":
-                    self?.say("Disconnected: \(event["why"] ?? "the connection ended")")
-                    return
-                default:
-                    break
+                    tell(["event": "screen", "status": event["status"] ?? ""])
+                } else if kind != "none" {
+                    tell(event)
                 }
+                if kind == "disconnected" { return }
             }
         }
     }
