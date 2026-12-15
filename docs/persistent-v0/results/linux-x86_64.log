@@ -78,3 +78,11 @@ Error: "host unavailable, terminal outcome unknown"
 Cause: the owner exited after a stop before a viewer's end was written. Fixed in d484a04.
 Its test, every_viewer_is_told_of_a_stop_before_the_owner_goes, run eight at a time for six
 rounds: 26 passed and 22 failed before the fix, 48 passed and 0 failed with it.
+
+## At acf7d8d (the branch's last change to the host: one bound for the waits after a stop,
+## and an end sent at attach waited for too), the same way, three runs on 2026-12-15:
+run 1: 129 passed, 0 failed
+run 2: 129 passed, 0 failed
+run 3: 129 passed, 0 failed
+every_viewer_is_told_of_a_stop_before_the_owner_goes, eight at a time for six rounds:
+48 passed, 0 failed.
