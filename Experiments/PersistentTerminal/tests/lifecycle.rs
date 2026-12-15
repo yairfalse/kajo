@@ -763,6 +763,49 @@ fn raw_token(l: &Lab, id: &str, inc: &str, key: &[u8; 32], ms: u32) -> R<[u8; 32
 }
 
 #[test]
+fn an_interrupt_reaches_a_program_though_the_host_was_started_ignoring_interrupts() -> R<()> {
+    use std::os::unix::process::CommandExt;
+    let l = lab("ig")?;
+    // As under nohup or as a background job of a script: the host inherits SIGINT and
+    // SIGQUIT ignored, and would hand that on to every program in its terminals.
+    let mut create = l.cmd();
+    create.args(["create", "ignoring", l.d.to_str().unwrap()]);
+    // SAFETY: signal() is async-signal-safe, with valid signals and SIG_IGN.
+    unsafe {
+        create.pre_exec(|| {
+            libc::signal(libc::SIGINT, libc::SIG_IGN);
+            libc::signal(libc::SIGQUIT, libc::SIG_IGN);
+            Ok(())
+        })
+    };
+    let made = create.output()?;
+    assert!(
+        made.status.success(),
+        "{}",
+        String::from_utf8_lossy(&made.stderr)
+    );
+    let id = String::from_utf8(made.stdout)?.trim().to_owned();
+    let _cleanup = Cleanup(&l, &id);
+    let inc = id.split(':').nth(2).unwrap();
+    let key = owner_key(&l, &id)?;
+    let token = raw_token(&l, &id, inc, &key, 5000)?;
+    raw(&l, &id, 5, inc, &token, b"echo $$ > shell; sleep 600\n")?;
+    let shell = l.file("shell")?;
+    let running = || {
+        Command::new("pgrep")
+            .args(["-P", shell.trim()])
+            .output()
+            .is_ok_and(|o| !o.stdout.is_empty())
+    };
+    wait_for("the program to start", running)?;
+    let (kind, _) = raw(&l, &id, 9, inc, &token, &[])?;
+    assert_eq!(kind, 10);
+    wait_for("the interrupt to end the program", || !running())?;
+    assert!(l.cli(&["stop", &id])?.contains("reaped"));
+    Ok(())
+}
+
+#[test]
 fn control_calls_are_answered_while_output_floods() -> R<()> {
     let l = lab("fl")?;
     let id = l.cli(&["create", "flood", l.d.to_str().unwrap()])?;
