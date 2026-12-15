@@ -230,6 +230,8 @@ struct Owner {
     /// Views that were sent their end: each connection's write signal and its wake-up,
     /// until the end is written.
     ending: Vec<(Receiver<()>, Arc<UnixStream>)>,
+    /// The call being served attached to an ended terminal and was sent its end.
+    ended_at_attach: bool,
     inc: [u8; 16],
     key: [u8; 32],
     lease: Option<([u8; 32], Instant)>,
@@ -608,6 +610,7 @@ impl Owner {
                 try_send(tx, frame(k, self.seq, &data));
                 if frames > 1 && self.eof {
                     try_send(tx, frame(END, self.seq, b"PTY ended"));
+                    self.ended_at_attach = true;
                 } else if frames > 1 {
                     self.views.push((r.op, tx.clone(), frames - 1, alive, None));
                 }
@@ -754,6 +757,7 @@ fn serve(dir: &Path) -> Result<()> {
         seq: 0,
         views: vec![],
         ending: vec![],
+        ended_at_attach: false,
         inc,
         key,
         lease: None,
@@ -820,12 +824,13 @@ fn serve(dir: &Path) -> Result<()> {
             match owner.call(r, &tx, &dir, alive, peer.as_ref()) {
                 Ok(true) => {
                     drop(tx);
-                    let _ = seen.recv_timeout(Duration::from_millis(900));
+                    // One bound for the stop's own answer and for the viewers' ends.
+                    let until = Instant::now() + Duration::from_millis(900);
+                    let _ = seen.recv_timeout(until.saturating_duration_since(Instant::now()));
                     // Every viewer's end is written by its own connection's thread. Wait
-                    // for those too, within the same bound: a viewer that only sees the
+                    // for those too, within that bound: a viewer that only sees the
                     // owner go reports a lost host, not a stopped terminal. A connection
                     // that has written everything and gone reads as disconnected.
-                    let until = Instant::now() + Duration::from_millis(900);
                     for (written, wake) in owner.ending.drain(..) {
                         // The view's queue is closed by now; wake its connection so it
                         // sees that once the end is written, and goes.
@@ -844,8 +849,14 @@ fn serve(dir: &Path) -> Result<()> {
                     break 'serve;
                 }
                 Ok(false) => {
-                    // A call that became a view: keep its connection's signal with it.
-                    if let Some(view) = owner
+                    if std::mem::take(&mut owner.ended_at_attach) {
+                        // An end sent at attach is waited for like any other. Forget
+                        // the connections that have gone since.
+                        owner.ending.retain(|(written, _)| {
+                            !matches!(written.try_recv(), Err(mpsc::TryRecvError::Disconnected))
+                        });
+                        owner.ending.push((seen, tx.signal.clone()));
+                    } else if let Some(view) = owner
                         .views
                         .last_mut()
                         .filter(|view| view.4.is_none() && Arc::ptr_eq(&view.3, &attached))
