@@ -210,6 +210,22 @@ fn in_pty(mut cmd: Command) -> io::Result<(Child, File)> {
         .stderr(Stdio::from(slave));
     unsafe {
         cmd.pre_exec(|| {
+            // A terminal's programs get the default signal handling, whatever this
+            // process inherited: started under nohup or as a background job it has
+            // SIGINT and SIGQUIT ignored, and an ignored signal survives exec, so the
+            // interrupt character would stop nothing in the terminal.
+            for signal in [
+                libc::SIGINT,
+                libc::SIGQUIT,
+                libc::SIGTERM,
+                libc::SIGHUP,
+                libc::SIGTSTP,
+                libc::SIGTTIN,
+                libc::SIGTTOU,
+                libc::SIGCHLD,
+            ] {
+                libc::signal(signal, libc::SIG_DFL);
+            }
             if setsid() < 0 || ioctl(0, SETTTY, 0) < 0 {
                 Err(io::Error::last_os_error())
             } else {

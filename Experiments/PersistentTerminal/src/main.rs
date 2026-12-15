@@ -104,6 +104,9 @@ enum E {
 /// delaying or losing an interrupt, a stop or an inspection.
 /// A request, where to answer it, and how to tell whether its caller is still there.
 struct Call(Req, Tx, Receiver<()>, Arc<AtomicBool>, Option<UnixStream>);
+/// A view: its operation, where its frames go, how many it still takes, whether its
+/// connection lives and, once known, the signal that connection gives after each write.
+type View = (u8, Tx, u32, Arc<AtomicBool>, Option<Receiver<()>>);
 const CALLS: usize = 64;
 const BUSY: &[u8] = b"owner busy; nothing was done; retry";
 fn try_send(tx: &Tx, b: Vec<u8>) {
@@ -223,7 +226,12 @@ struct Owner {
     eof: bool,
     stop_outcome: Option<&'static [u8]>,
     seq: u64,
-    views: Vec<(u8, Tx, u32, Arc<AtomicBool>)>,
+    views: Vec<View>,
+    /// Views that were sent their end: each connection's write signal and its wake-up,
+    /// until the end is written.
+    ending: Vec<(Receiver<()>, Arc<UnixStream>)>,
+    /// The call being served attached to an ended terminal and was sent its end.
+    ended_at_attach: bool,
     inc: [u8; 16],
     key: [u8; 32],
     lease: Option<([u8; 32], Instant)>,
@@ -256,14 +264,14 @@ impl Owner {
         } else if self
             .views
             .iter()
-            .any(|(op, _, _, alive)| *op == B && alive.load(Ordering::Acquire))
+            .any(|(op, _, _, alive, _)| *op == B && alive.load(Ordering::Acquire))
         {
             match self.render(k == RESIZE) {
                 Ok(v) => Some(Arc::new(frame(ROWS, self.seq, &v))),
                 // Tell viewers why their view ends; they may attach again later.
                 Err(e) => {
                     let why = Arc::new(frame(ERR, self.seq, e.to_string().as_bytes()));
-                    for (_, tx, _, _) in &self.views {
+                    for (_, tx, _, _, _) in &self.views {
                         let _ = tx.try_send(why.clone());
                     }
                     None
@@ -272,13 +280,20 @@ impl Owner {
         } else {
             None
         };
-        self.views.retain_mut(|(_, tx, remaining, alive)| {
+        self.views.retain_mut(|(_, tx, remaining, alive, written)| {
             if !alive.load(Ordering::Acquire) {
                 return false;
             }
             let x = b.as_ref();
             let keep = x.is_some_and(|p| match tx.try_send(p.clone()) {
-                Ok(()) => true,
+                Ok(()) => {
+                    if k == END
+                        && let Some(written) = written.take()
+                    {
+                        self.ending.push((written, tx.signal.clone()));
+                    }
+                    true
+                }
                 Err(mpsc::TrySendError::Full(_)) => {
                     self.overruns += 1;
                     false
@@ -595,8 +610,9 @@ impl Owner {
                 try_send(tx, frame(k, self.seq, &data));
                 if frames > 1 && self.eof {
                     try_send(tx, frame(END, self.seq, b"PTY ended"));
+                    self.ended_at_attach = true;
                 } else if frames > 1 {
-                    self.views.push((r.op, tx.clone(), frames - 1, alive));
+                    self.views.push((r.op, tx.clone(), frames - 1, alive, None));
                 }
             }
             INPUT => {
@@ -740,6 +756,8 @@ fn serve(dir: &Path) -> Result<()> {
         stop_outcome: None,
         seq: 0,
         views: vec![],
+        ending: vec![],
+        ended_at_attach: false,
         inc,
         key,
         lease: None,
@@ -802,10 +820,26 @@ fn serve(dir: &Path) -> Result<()> {
                     absorb(&mut owner, e)?;
                 }
             }
+            let attached = alive.clone();
             match owner.call(r, &tx, &dir, alive, peer.as_ref()) {
                 Ok(true) => {
                     drop(tx);
-                    let _ = seen.recv_timeout(Duration::from_millis(900));
+                    // One bound for the stop's own answer and for the viewers' ends.
+                    let until = Instant::now() + Duration::from_millis(900);
+                    let _ = seen.recv_timeout(until.saturating_duration_since(Instant::now()));
+                    // Every viewer's end is written by its own connection's thread. Wait
+                    // for those too, within that bound: a viewer that only sees the
+                    // owner go reports a lost host, not a stopped terminal. A connection
+                    // that has written everything and gone reads as disconnected.
+                    for (written, wake) in owner.ending.drain(..) {
+                        // The view's queue is closed by now; wake its connection so it
+                        // sees that once the end is written, and goes.
+                        let _ = (&*wake).write(&[1]);
+                        while written
+                            .recv_timeout(until.saturating_duration_since(Instant::now()))
+                            .is_ok()
+                        {}
+                    }
                     // Whoever queued behind the stop is told, not just disconnected.
                     while let Ok(Call(_, tx, seen, _, _)) = called.try_recv() {
                         try_send(&tx, frame(ERR, owner.seq, b"terminal stopped"));
@@ -814,7 +848,22 @@ fn serve(dir: &Path) -> Result<()> {
                     }
                     break 'serve;
                 }
-                Ok(false) => {}
+                Ok(false) => {
+                    if std::mem::take(&mut owner.ended_at_attach) {
+                        // An end sent at attach is waited for like any other. Forget
+                        // the connections that have gone since.
+                        owner.ending.retain(|(written, _)| {
+                            !matches!(written.try_recv(), Err(mpsc::TryRecvError::Disconnected))
+                        });
+                        owner.ending.push((seen, tx.signal.clone()));
+                    } else if let Some(view) = owner
+                        .views
+                        .last_mut()
+                        .filter(|view| view.4.is_none() && Arc::ptr_eq(&view.3, &attached))
+                    {
+                        view.4 = Some(seen);
+                    }
+                }
                 Err(e) => try_send(&tx, frame(ERR, owner.seq, e.to_string().as_bytes())),
             }
         }
