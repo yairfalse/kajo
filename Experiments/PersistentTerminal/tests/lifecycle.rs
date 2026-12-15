@@ -791,11 +791,17 @@ fn an_interrupt_reaches_a_program_though_the_host_was_started_ignoring_interrupt
     let token = raw_token(&l, &id, inc, &key, 5000)?;
     raw(&l, &id, 5, inc, &token, b"echo $$ > shell; sleep 600\n")?;
     let shell = l.file("shell")?;
+    // pgrep exits 0 with a child, 1 with none; anything else is no answer at all.
     let running = || {
-        Command::new("pgrep")
+        let found = Command::new("pgrep")
             .args(["-P", shell.trim()])
             .output()
-            .is_ok_and(|o| !o.stdout.is_empty())
+            .expect("pgrep runs");
+        match found.status.code() {
+            Some(0) => true,
+            Some(1) => false,
+            other => panic!("pgrep could not look: {other:?}"),
+        }
     };
     wait_for("the program to start", running)?;
     let (kind, _) = raw(&l, &id, 9, inc, &token, &[])?;
