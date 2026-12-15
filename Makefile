@@ -97,9 +97,10 @@ phone-app:
 		-I Experiments/PersistentTerminal/client-binding/include \
 		Experiments/PersistentTerminal/phone-app/main.swift \
 		Experiments/PersistentTerminal/phone-app/Machines.swift \
+		Experiments/PersistentTerminal/phone-app/Dictation.swift \
 		Experiments/PersistentTerminal/client-app/SelfTest.swift \
 		Experiments/PersistentTerminal/client-app/Screen.swift "$(PHONE_BINDING)" \
-		-framework UIKit -Xlinker -dead_strip -o $(PHONE_APP).new/KajoPhone
+		-framework UIKit -framework Speech -framework AVFoundation -Xlinker -dead_strip -o $(PHONE_APP).new/KajoPhone
 	cp Experiments/PersistentTerminal/phone-app/Info.plist $(PHONE_APP).new/Info.plist
 	@out=$$(nm -u $(PHONE_APP).new/KajoPhone); rc=$$?; \
 	  test $$rc = 0 -a -n "$$out" || { echo "phone app: could not read its imports" >&2; exit 1; }; \

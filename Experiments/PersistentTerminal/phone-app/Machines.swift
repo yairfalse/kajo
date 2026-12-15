@@ -484,6 +484,10 @@ final class WatchController: UIViewController, UITextViewDelegate {
         ("←", "left", "Left"), ("↓", "down", "Down"), ("↑", "up", "Up"), ("→", "right", "Right"),
     ]
     private var keyButtons: [UIButton] = []
+    private let mic = UIButton(type: .system)
+    private let dictation = Dictation()
+    /// The draft as it was when listening began: what is heard is added after it.
+    private var spokenAfter = ""
 
     init(machine: Machine, handle: String, name: String) {
         self.machine = machine
@@ -515,7 +519,8 @@ final class WatchController: UIViewController, UITextViewDelegate {
         enter.setTitle("Return ⏎", for: .normal)
         enter.accessibilityLabel = "Press Return in the terminal"
         enter.addTarget(self, action: #selector(pressReturn), for: .touchUpInside)
-        let buttons = UIStackView(arrangedSubviews: [send, enter])
+        mic.addTarget(self, action: #selector(toggleMic), for: .touchUpInside)
+        let buttons = UIStackView(arrangedSubviews: [mic, send, enter])
         buttons.axis = .horizontal
         buttons.distribution = .fillEqually
         keyButtons = WatchController.keys.enumerated().map { index, key in
@@ -568,11 +573,13 @@ final class WatchController: UIViewController, UITextViewDelegate {
 
     override func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
+        dictation.stop()
         if isMovingFromParent { shared.leave() }
     }
 
     /// Leaving the app gives control back; the draft stays here, unsent.
     @objc private func giveControlBack() {
+        dictation.stop()
         // Something still waiting for control is dropped: a grant that comes after the
         // person left must not send it.
         let waited = waiting != nil || waitingKey != nil
@@ -593,6 +600,9 @@ final class WatchController: UIViewController, UITextViewDelegate {
         enter.isEnabled = free
         // The host types nothing while a submission is outstanding, so neither do the keys.
         keyButtons.forEach { $0.isEnabled = free }
+        // Speaking only fills the draft, so it needs no connection and no control.
+        mic.setTitle(dictation.isListening ? "Stop ◼︎" : "Speak", for: .normal)
+        mic.accessibilityLabel = dictation.isListening ? "Stop listening" : "Speak into the draft"
     }
 
     func textViewDidChange(_ textView: UITextView) {
@@ -620,6 +630,30 @@ final class WatchController: UIViewController, UITextViewDelegate {
 
     @objc private func pressReturn() {
         submit("\r", isReturn: true)
+    }
+
+    /// Speech goes into the draft and stays there: only Send or Return sends anything.
+    @objc private func toggleMic() {
+        if dictation.isListening {
+            dictation.stop()
+            outcome.text = "Stopped listening. Read the draft before you send it."
+            return refresh()
+        }
+        spokenAfter = draft.text ?? ""
+        outcome.text = "Listening on this phone only…"
+        dictation.start(
+            heard: { [weak self] text in
+                guard let self else { return }
+                let gap = self.spokenAfter.isEmpty || self.spokenAfter.hasSuffix(" ") ? "" : " "
+                self.draft.text = self.spokenAfter + gap + text
+                self.refresh()
+            },
+            ended: { [weak self] refusal in
+                guard let self else { return }
+                self.outcome.text = refusal?.why ?? "Stopped listening. Read the draft before you send it."
+                self.refresh()
+            })
+        refresh()
     }
 
     @objc private func pressKey(_ button: UIButton) {
@@ -653,6 +687,8 @@ final class WatchController: UIViewController, UITextViewDelegate {
     /// One submission: as the controller at once, otherwise once control is granted.
     private func submit(_ text: String, isReturn: Bool) {
         guard connected, sending == nil, waiting == nil, waitingKey == nil, !text.isEmpty else { return }
+        // What is heard after a send would land in the next draft unasked.
+        dictation.stop()
         if controller {
             write(text, isReturn: isReturn)
         } else {

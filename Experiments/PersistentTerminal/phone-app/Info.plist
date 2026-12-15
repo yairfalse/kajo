@@ -16,6 +16,8 @@
   <key>UIRequiredDeviceCapabilities</key><array><string>arm64</string></array>
   <key>UILaunchScreen</key><dict/>
   <key>NSLocalNetworkUsageDescription</key><string>Kajo connects to machines you add on your own network.</string>
+  <key>NSMicrophoneUsageDescription</key><string>Kajo listens when you tap Speak, to turn what you say into a draft. The audio stays on this phone.</string>
+  <key>NSSpeechRecognitionUsageDescription</key><string>Kajo turns what you say into a draft on this phone only. Nothing is sent until you send it.</string>
   <key>UIApplicationSceneManifest</key>
   <dict>
     <key>UIApplicationSupportsMultipleScenes</key><false/>
