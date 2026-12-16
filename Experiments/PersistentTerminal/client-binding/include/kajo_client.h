@@ -50,8 +50,8 @@ char *kajo_client_open(const char *request);
 //   {"ask": "terminals", "ssh": {...}} with the route of kajo_client_open and no
 //   handle answers {"list": {"host", "terminals": [{...}], "partial", "warnings"}}:
 //   the host's own list, as `kajo-host list` prints it. Text in it comes from the
-//   host: show it as text, never act on it. Blocks for up to about 16 s: 10 to
-//   connect, then 5 for the answer.
+//   host: show it as text, never act on it. Blocks for up to about 17 s: 10 to
+//   connect, 5 for the answer, 2 to hang up.
 // Answers {"error": "..."} otherwise.
 char *kajo_client_ssh(const char *request);
 

@@ -334,7 +334,8 @@ final class AddMachineController: UIViewController, UITextFieldDelegate {
     private func confirm(_ machine: Machine, fingerprint: String) {
         // A machine already pinned with another key: said first, never replaced quietly.
         let changed = Machine.all().contains {
-            $0.address == machine.address && $0.user == machine.user && $0.hostKey != machine.hostKey
+            // Whatever the user name: the key is the machine's.
+            $0.address == machine.address && $0.hostKey != machine.hostKey
         }
         let alert = UIAlertController(
             title: changed ? "This machine's key has changed" : "Is this your machine?",
@@ -483,9 +484,10 @@ private final class Shared: @unchecked Sendable {
 
 /// One terminal: the host's screen as it is, read only until the person writes
 /// (docs/mobile-companion.md). Writing is a local draft in a native editor, so the
-/// keyboard's dictation works as anywhere; Return in the editor, leaving or locking never
-/// sends. "Send text" writes the draft to the terminal's input and "Return" is a tap of
-/// its own: never both in one. Each is one submission with one receipt
+/// keyboard's dictation works as anywhere, and Speak puts what is heard there too; Return
+/// in the editor, leaving or locking never sends. "Send text" writes the draft to the
+/// terminal's input and "Return" is a tap of its own: never both in one, so a draft with
+/// line breaks is not sent until they are taken out. Each is one submission with one receipt
 /// (docs/input-receipts.md), one at a time, and none is ever sent again.
 final class WatchController: UIViewController, UITextViewDelegate {
     private let machine: Machine
@@ -583,7 +585,8 @@ final class WatchController: UIViewController, UITextViewDelegate {
             scale: UIScreen.main.scale)
         scroll.addSubview(terminal)
         NotificationCenter.default.addObserver(
-            self, selector: #selector(giveControlBack), name: UIApplication.willResignActiveNotification, object: nil)
+            self, selector: #selector(giveControlBack), name: UIApplication.didEnterBackgroundNotification,
+            object: nil)
         refresh()
         watch(terminal.model)
     }
@@ -595,8 +598,13 @@ final class WatchController: UIViewController, UITextViewDelegate {
     }
 
     /// Leaving the app gives control back; the draft stays here, unsent.
+    /// Closing the app or locking the phone: control goes back and listening stops. A
+    /// system question over the app, or Control Center, is not leaving.
     @objc private func giveControlBack() {
-        dictation.stop()
+        if dictation.isListening {
+            dictation.stop()
+            composing.say("Stopped listening. Read the draft before you send it.")
+        }
         composing.left(act: shared.act)
         refresh()
     }
@@ -607,7 +615,9 @@ final class WatchController: UIViewController, UITextViewDelegate {
         send.isEnabled = composing.free && !(draft.text ?? "").isEmpty
         enter.isEnabled = composing.free
         keyButtons.forEach { $0.isEnabled = composing.free }
-        // Speaking only fills the draft, so it needs no connection and no control.
+        // Speaking only fills the draft, so it needs no connection and no control. Not
+        // while something is on its way: its text is still in the draft.
+        mic.isEnabled = dictation.isListening || (composing.sending == nil && composing.waiting == nil)
         mic.setTitle(dictation.isListening ? "Stop ◼︎" : "Speak", for: .normal)
         mic.accessibilityLabel = dictation.isListening ? "Stop listening" : "Speak into the draft"
     }
@@ -626,25 +636,25 @@ final class WatchController: UIViewController, UITextViewDelegate {
     }
 
     func textViewDidChange(_ textView: UITextView) {
+        // What is heard next would replace what was just typed: typing ends listening.
+        if dictation.isListening {
+            dictation.stop()
+            composing.say("Stopped listening: you typed. Read the draft before you send it.")
+        }
         refresh()
     }
 
     @objc private func sendText() {
         let text = draft.text ?? ""
-        // A line break in a draft is a Return in the terminal: said before it is sent.
         let breaks = Composing.lineBreaks(in: text)
         guard breaks > 0 else { return ask(.text(text)) }
+        // Not sent as it is: text and Return never go in one (docs/mobile-companion.md).
         let alert = UIAlertController(
-            title: "This draft presses Return",
-            message: "It has \(breaks) line break\(breaks == 1 ? "" : "s"). Each one presses Return in the "
-                + "terminal, so a command in it runs as soon as it is sent.",
+            title: "This draft has line breaks",
+            message: "It has \(breaks) line break\(breaks == 1 ? "" : "s"), and each would press Return in the "
+                + "terminal. Take them out and send it, then press Return yourself.",
             preferredStyle: .alert)
-        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
-        alert.addAction(
-            UIAlertAction(title: "Send as it is", style: .destructive) { _ in
-                // The draft may have changed while the question was showing.
-                if self.draft.text == text { self.ask(.text(text)) }
-            })
+        alert.addAction(UIAlertAction(title: "Edit the draft", style: .cancel))
         present(alert, animated: true)
     }
 
@@ -660,7 +670,10 @@ final class WatchController: UIViewController, UITextViewDelegate {
             return refresh()
         }
         spokenAfter = draft.text ?? ""
-        composing.say("Listening on this phone only…")
+        composing.say(
+            Dictation.hearsEnglishInstead
+                ? "Listening on this phone only, as English: it cannot recognize your language here…"
+                : "Listening on this phone only…")
         dictation.start(
             heard: { [weak self] text in
                 guard let self else { return }
@@ -684,7 +697,7 @@ final class WatchController: UIViewController, UITextViewDelegate {
     /// An event from the session thread, on the main thread.
     private func take(_ event: [String: Any]) {
         let clear = composing.take(
-            event, draft: draft.text ?? "", inFront: UIApplication.shared.applicationState == .active,
+            event, draft: draft.text ?? "", inFront: UIApplication.shared.applicationState != .background,
             id: WatchController.freshID(), act: shared.act)
         if clear { draft.text = "" }
         refresh()

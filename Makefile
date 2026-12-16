@@ -78,7 +78,8 @@ PHONE_APP = .build/KajoPhone.app
 # Names the Objective-C runtime calls on every object. An @objc method with one of them
 # replaces the runtime's own: `release` made the terminal screen spin forever when opened.
 # Refused for every method without arguments in the phone app's sources, @objc or not
-# (the attribute may sit on another line), and as an @objc(name).
+# (the attribute may sit on another line), as an @objc(name), and as an @objc property,
+# whose getter takes the same name.
 OBJC_RESERVED = release|retain|autorelease|retainCount|dealloc|finalize|copy|mutableCopy|zone|hash|description|debugDescription|class|superclass|self|isProxy
 PHONE_BINDING = $(CARGO_TARGET_DIR)/aarch64-apple-ios-sim/release/libkajo_client_binding.a
 .PHONY: phone-app
@@ -93,7 +94,7 @@ phone-logic-test:
 
 phone-app: phone-logic-test
 	@rm -rf $(PHONE_APP) $(PHONE_APP).new
-	@hits=$$(grep -nE 'func +($(OBJC_RESERVED)) *\( *\)|@objc *\( *($(OBJC_RESERVED)) *\)' \
+	@hits=$$(grep -nE 'func[[:space:]]+`?($(OBJC_RESERVED))`?[[:space:]]*\([[:space:]]*\)|@objc[[:space:]]*\([[:space:]]*($(OBJC_RESERVED))[[:space:]]*\)|@objc[^/]*var[[:space:]]+`?($(OBJC_RESERVED))`?[^A-Za-z0-9_]' \
 	  Experiments/PersistentTerminal/phone-app/*.swift \
 	  Experiments/PersistentTerminal/client-app/SelfTest.swift Experiments/PersistentTerminal/client-app/Screen.swift); rc=$$?; \
 	  test $$rc -le 1 || { echo "phone app: could not check its method names" >&2; exit 1; }; \

@@ -81,18 +81,21 @@ struct Composing {
         }
     }
 
-    /// The app left the foreground. Whatever waits for control is dropped, since a grant
-    /// that comes later must not send it, and control is given back, also when it was
-    /// only asked for: the grant may be on its way.
+    /// The app went to the background. Whatever waits for control is dropped, since a
+    /// grant that comes later must not send it, and control is given back, also when it
+    /// was only asked for: the grant may be on its way. From here the app counts itself
+    /// an observer, so the next send asks again whatever the host has answered by then.
     mutating func left(act: Act) {
         let waited = waiting != nil
         if waited { outcome = "Not sent: you left Kajo before control was granted." }
         waiting = nil
         guard controller || waited else { return }
         try? act(["act": "release"])
+        controller = false
+        if connected { status = "Live · Read only" }
     }
 
-    /// An event from the session. `inFront` is whether the app is the active one;
+    /// An event from the session. `inFront` is whether the app is on screen, not in the background;
     /// `id` is for a submission that was waiting for control. Answers whether the draft
     /// (`draft`, as it is now) is to be cleared.
     mutating func take(_ event: [String: Any], draft: String, inFront: Bool, id: UInt64, act: Act) -> Bool {
@@ -111,6 +114,8 @@ struct Composing {
                 if waiting != nil { outcome = "Not sent: you left Kajo before control was granted." }
                 waiting = nil
                 try? act(["act": "release"])
+                controller = false
+                status = "Live · Read only"
             } else if let next = waiting {
                 waiting = nil
                 send(next, id: id, act: act)

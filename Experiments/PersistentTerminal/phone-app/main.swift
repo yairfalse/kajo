@@ -121,9 +121,22 @@ final class Root: UIViewController {
     }
 }
 
+/// Lets the swipe from the edge go back only where there is somewhere to go back to
+/// and nothing is moving: on the first screen, or in the middle of a push, the gesture
+/// can leave the navigation stack unable to push again.
+final class PopGate: NSObject, UIGestureRecognizerDelegate {
+    weak var navigation: UINavigationController?
+
+    func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        guard let navigation else { return false }
+        return navigation.viewControllers.count > 1 && navigation.transitionCoordinator == nil
+    }
+}
+
 @objc(KajoSceneDelegate)
 final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     var window: UIWindow?
+    private let popGate = PopGate()
 
     func scene(
         _ scene: UIScene, willConnectTo session: UISceneSession, options: UIScene.ConnectionOptions
@@ -138,8 +151,9 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
             let navigation = UINavigationController(rootViewController: MachinesController())
             navigation.navigationBar.prefersLargeTitles = false
             // The screens bring their own plain back button (no glass), which would
-            // switch the swipe from the edge off; without a delegate it stays on.
-            navigation.interactivePopGestureRecognizer?.delegate = nil
+            // switch the swipe from the edge off; this gate keeps it, off the first screen.
+            popGate.navigation = navigation
+            navigation.interactivePopGestureRecognizer?.delegate = popGate
             window.rootViewController = navigation
         }
         window.makeKeyAndVisible()

@@ -237,6 +237,67 @@ enum PhoneLogicTests {
             }
         }
 
+        test("being told it is an observer sends nothing that waits") {
+            let b = Bench.live()
+            b.ask(.text("ls"))
+            b.take(["event": "role", "role": "observer"])
+            check(b.acts == ["control"], "\(b.acts)")
+            check(b.composing.status == "Live · Read only", b.composing.status)
+        }
+
+        test("after a grant that came while not in front, nothing waits and a later grant sends nothing") {
+            let b = Bench.live()
+            b.ask(.text("ls"))
+            b.granted(inFront: false)
+            check(b.composing.waiting == nil, "still waiting")
+            b.take(["event": "role", "role": "observer"])
+            check(b.composing.free, "buttons stay off")
+            b.granted()
+            check(b.acts == ["control", "release"], "\(b.acts)")
+        }
+
+        test("after giving control back the next send asks for it again") {
+            let b = Bench.live()
+            b.granted()
+            b.composing.left(act: b.act)
+            check(!b.composing.controller, "still the controller in its own eyes")
+            check(b.composing.status == "Live · Read only", b.composing.status)
+            b.ask(.key(name: "tab", said: "Tab"))
+            check(b.acts == ["release", "control"], "\(b.acts)")
+        }
+
+        test("an uncertain submission leaves a draft that changed meanwhile") {
+            let b = Bench.live()
+            b.granted()
+            b.draft = "ls"
+            b.ask(.text("ls"))
+            b.draft = "ls -la"
+            b.take(["event": "receipt", "state": "may-have-been-sent"])
+            check(b.draft == "ls -la", b.draft)
+        }
+
+        test("a receipt for nothing outstanding changes nothing that is said") {
+            let b = Bench.live()
+            b.granted()
+            b.ask(.key(name: "tab", said: "Tab"))
+            b.take(["event": "receipt", "state": "written"])
+            check(b.composing.outcome == "Tab key sent. Look at the terminal.", b.composing.outcome)
+        }
+
+        test("the status line says what the screen is and why a connection failed") {
+            let b = Bench()
+            check(b.composing.status == "Connecting…", b.composing.status)
+            b.take(["event": "screen", "status": "live"])
+            check(b.composing.status == "Live · Read only", b.composing.status)
+            b.granted()
+            b.take(["event": "screen", "status": "last-seen"])
+            check(b.composing.status == "last-seen · You have control", b.composing.status)
+            let c = Bench()
+            c.take(["event": "failed", "why": "the host refused the key"])
+            check(c.composing.status == "the host refused the key", c.composing.status)
+            check(!c.composing.free, "free without a connection")
+        }
+
         test("line breaks in a draft are counted, since each presses Return") {
             check(Composing.lineBreaks(in: "ls") == 0, "none")
             check(Composing.lineBreaks(in: "rm x\n") == 1, "one")
