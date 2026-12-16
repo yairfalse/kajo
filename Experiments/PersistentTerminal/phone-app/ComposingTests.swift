@@ -503,8 +503,12 @@ enum PhoneLogicTests {
             let done = DispatchSemaphore(value: 0)
             let began = Date()
             var result = false
+            // Taken on the waiting thread, when the wait ends: not after `meanwhile`,
+            // which would hide a wait that ended too early.
+            var took: TimeInterval = 0
             Thread.detachNewThread {
                 result = turn.waitToTryAgain()
+                took = Date().timeIntervalSince(began)
                 done.signal()
             }
             meanwhile()
@@ -512,7 +516,7 @@ enum PhoneLogicTests {
                 turn.leave()
                 return nil
             }
-            return (result, Date().timeIntervalSince(began))
+            return (result, took)
         }
 
         test("the session thread waits for the screen's word, then for the time it named") {
@@ -551,11 +555,11 @@ enum PhoneLogicTests {
             let kept = waited(turn, limit: 3) {
                 Thread.sleep(forTimeInterval: 0.1)
                 turn.hurry()
-                Thread.sleep(forTimeInterval: 0.1)
+                Thread.sleep(forTimeInterval: 0.3)
                 turn.decide(.infinity)
             }
             check(kept?.again == true && (kept?.took ?? 9) < 2, "\(String(describing: kept))")
-            check((kept?.took ?? 0) >= 0.18, "came back before the screen had decided: \(String(describing: kept))")
+            check((kept?.took ?? 0) >= 0.35, "came back before the screen had decided: \(String(describing: kept))")
             // Coming back does not overrule a "no": the screen's word is still waited for.
             let refused = Turn()
             let no = waited(refused, limit: 3) {
