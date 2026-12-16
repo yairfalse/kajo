@@ -590,6 +590,21 @@ enum PhoneLogicTests {
             check(Composing.lineBreaks(in: "a\r\nb\nc") == 3, "three")
         }
 
+        test("the last lines are the last written rows, in order, without the blank ones after them") {
+            let rows = ["$ make", "ok   ", "", "agent> go? (y/n)   ", "", ""]
+            check(Listing.tail(rows, most: 2) == ["ok", "agent> go? (y/n)"], "\(Listing.tail(rows, most: 2))")
+            check(Listing.tail(rows, most: 9) == ["$ make", "ok", "agent> go? (y/n)"], "all three")
+            check(Listing.tail(["", "   "], most: 3).isEmpty, "a blank screen has no last lines")
+            check(Listing.tail([], most: 3).isEmpty, "no screen has none")
+        }
+
+        test("the last lines are shown as plain text of a bounded length") {
+            let rows = ["a\u{1B}[31mb\u{202E}c", String(repeating: "x", count: 900)]
+            let tail = Listing.tail(rows, most: 3)
+            check(tail.first == "a[31mbc", "\(tail.first ?? "")")
+            check(tail.last?.count == 400, "\(tail.last?.count ?? 0)")
+        }
+
         print(failures == 0 ? "phone logic: all passed" : "phone logic: \(failures) failed")
         exit(failures == 0 ? 0 : 1)
     }

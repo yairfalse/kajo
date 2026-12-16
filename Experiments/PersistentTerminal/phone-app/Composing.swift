@@ -320,6 +320,17 @@ enum Listing {
         return String(String(String.UnicodeScalarView(kept)).prefix(most))
     }
 
+    /// The last written rows of a screen, at most `most`, to repeat at reading size
+    /// under a screen shown small: plain text, without the space a terminal pads with.
+    static func tail(_ rows: [String], most: Int) -> [String] {
+        let written = rows.map { plain($0, most: 400) }.map { row -> String in
+            var row = row
+            while row.last == " " { row.removeLast() }
+            return row
+        }.filter { !$0.isEmpty }
+        return Array(written.suffix(most))
+    }
+
     static func read(_ reply: [String: Any]) -> (rows: [Row], note: String) {
         if let why = reply["error"] { return ([], plain("\(why)", most: 300)) }
         guard let list = reply["list"] as? [String: Any], let listed = list["terminals"] as? [Any] else {
