@@ -363,7 +363,7 @@ final class AddMachineController: UIViewController, UITextFieldDelegate {
 /// A machine's terminals, as the machine lists them.
 final class TerminalsController: UITableViewController {
     private let machine: Machine
-    private var rows: [(handle: String, name: String, state: String)] = []
+    private var rows: [Listing.Row] = []
     private let note = Look.label("", color: Look.quiet)
 
     init(machine: Machine) {
@@ -406,20 +406,10 @@ final class TerminalsController: UITableViewController {
 
     private func show(_ reply: [String: Any]) {
         refreshControl?.endRefreshing()
-        let list = reply["list"] as? [String: Any]
-        let listed = list?["terminals"] as? [[String: Any]] ?? []
-        rows = listed.compactMap { row in
-            guard let handle = row["handle"] as? String else { return nil }
-            return (handle, row["name"] as? String ?? "(no name)", row["state"] as? String ?? "unknown")
-        }
-        if let why = reply["error"] {
-            note.text = "\(why)"
-        } else if list?["partial"] as? Bool == true {
-            note.text = "The machine could not read all of its terminals."
-        } else {
-            note.text = rows.isEmpty ? "This machine has no terminals." : ""
-        }
-        // An error or a partial list is said even when rows are shown.
+        let read = Listing.read(reply)
+        rows = read.rows
+        note.text = read.note
+        // An error, a partial list or a missing entry is said even when rows are shown.
         if rows.isEmpty {
             tableView.backgroundView = note
             tableView.tableHeaderView = nil
@@ -591,13 +581,20 @@ final class WatchController: UIViewController, UITextViewDelegate {
         watch(terminal.model)
     }
 
+    /// Going back starts here, before the screen slides away: what waits for control is
+    /// dropped now, so a grant that lands during the slide sends nothing. A swipe that
+    /// is let go again has still dropped it, and says so.
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        if isMovingFromParent { giveControlBack() }
+    }
+
     override func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
         dictation.stop()
         if isMovingFromParent { shared.leave() }
     }
 
-    /// Leaving the app gives control back; the draft stays here, unsent.
     /// Closing the app or locking the phone: control goes back and listening stops. A
     /// system question over the app, or Control Center, is not leaving.
     @objc private func giveControlBack() {
@@ -620,6 +617,9 @@ final class WatchController: UIViewController, UITextViewDelegate {
         mic.isEnabled = dictation.isListening || (composing.sending == nil && composing.waiting == nil)
         mic.setTitle(dictation.isListening ? "Stop ◼︎" : "Speak", for: .normal)
         mic.accessibilityLabel = dictation.isListening ? "Stop listening" : "Speak into the draft"
+        // A draft taller than its box scrolls, so all of it can be read before sending.
+        let tall = draft.sizeThatFits(CGSize(width: draft.bounds.width, height: .greatestFiniteMagnitude)).height
+        draft.isScrollEnabled = draft.bounds.width > 0 && tall > 120
     }
 
     private static func freshID() -> UInt64 {

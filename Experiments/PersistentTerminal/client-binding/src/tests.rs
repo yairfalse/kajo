@@ -740,8 +740,24 @@ impl Drop for Sshd {
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
+/// RFC 8032, test 1: a private key anyone can look up, for the arithmetic only.
 #[cfg(feature = "ssh")]
-const SEED: &str = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60";
+const RFC_SEED: &str = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60";
+/// This run's own key, from the system's random bytes: the only one a test server, which
+/// runs as this user and gives a shell, lets in.
+#[cfg(feature = "ssh")]
+fn secret() -> &'static str {
+    static MADE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    MADE.get_or_init(|| {
+        use std::io::Read;
+        let mut seed = [0u8; 32];
+        std::fs::File::open("/dev/urandom")
+            .unwrap()
+            .read_exact(&mut seed)
+            .unwrap();
+        seed.iter().map(|b| format!("{b:02x}")).collect()
+    })
+}
 #[cfg(feature = "ssh")]
 fn sshd(name: &str) -> Sshd {
     use std::{fs, net::TcpListener, net::TcpStream, process::Command, process::Stdio};
@@ -754,7 +770,12 @@ fn sshd(name: &str) -> Sshd {
         .status()
         .unwrap();
     assert!(made.success());
-    let line = ask(json!({"ask": "public-key", "key_seed": SEED}));
+    let line = ask(json!({"ask": "public-key", "key_seed": secret()}));
+    assert_ne!(
+        line,
+        ask(json!({"ask": "public-key", "key_seed": RFC_SEED})),
+        "a test server must not let in a key whose private half is public"
+    );
     fs::write(
         dir.join("authorized_keys"),
         format!("{}\n", line["public_key"].as_str().unwrap()),
@@ -839,7 +860,7 @@ fn a_hosts_terminals_are_asked_over_ipv6_with_the_seed_key_and_a_refusal_is_said
     )
     .unwrap();
     let route = |command: String| {
-        json!({"address": address, "user": user.trim(), "key_seed": SEED,
+        json!({"address": address, "user": user.trim(), "key_seed": secret(),
             "host_key": pinned["host_key"], "command": command})
     };
     let list = r#"{"host":"h","terminals":[{"name":"demo","state":"running"}],"partial":false,"warnings":[]}"#;

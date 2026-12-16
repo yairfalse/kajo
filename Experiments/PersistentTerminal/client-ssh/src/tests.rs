@@ -11,7 +11,8 @@ use std::{
     time::Instant,
 };
 
-/// RFC 8032, test 1.
+/// RFC 8032, test 1: a private key anyone can look up. It checks the arithmetic and is
+/// never authorized on a test server, which runs as this user and gives a shell.
 const SEED: [u8; 32] = [
     0x9d, 0x61, 0xb1, 0x9d, 0xef, 0xfd, 0x5a, 0x60, 0xba, 0x84, 0x4a, 0xf4, 0x92, 0xec, 0x2c, 0xc4,
     0x44, 0x49, 0xc5, 0x69, 0x7b, 0x32, 0x69, 0x19, 0x70, 0x3b, 0xac, 0x03, 0x1c, 0xae, 0x7f, 0x60,
@@ -38,8 +39,25 @@ impl Drop for Sshd {
     }
 }
 
+/// This run's own key, from the system's random bytes: the only one a test server lets in.
+fn secret() -> [u8; 32] {
+    static MADE: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+    *MADE.get_or_init(|| {
+        let mut seed = [0; 32];
+        fs::File::open("/dev/urandom")
+            .unwrap()
+            .read_exact(&mut seed)
+            .unwrap();
+        seed
+    })
+}
+
 /// sshd as this user on `[::1]`, with its own host key, accepting only `authorized`.
 fn sshd(name: &str, authorized: &str) -> Sshd {
+    assert!(
+        !authorized.contains(SEED_LINE),
+        "a test server must not let in a key whose private half is public"
+    );
     let dir = std::env::temp_dir().join(format!("kajo-ssh-{}-{name}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
@@ -117,7 +135,7 @@ fn route(s: &Sshd, key: Key, host_key: String) -> Route {
 
 #[test]
 fn over_ipv6_the_host_key_is_reported_and_a_seed_key_runs_the_command() {
-    let s = sshd("seed", SEED_LINE);
+    let s = sshd("seed", &public_line(&secret()));
     let reported = host_key(&format!("[::1]:{}", s.port), Duration::from_secs(5)).unwrap();
     let on_disk = fs::read_to_string(s.dir.join("host.pub")).unwrap();
     let mut parts = on_disk.split_whitespace();
@@ -138,7 +156,7 @@ fn over_ipv6_the_host_key_is_reported_and_a_seed_key_runs_the_command() {
     );
 
     let mut connection = connect(
-        &route(&s, Key::Seed(SEED), reported.line),
+        &route(&s, Key::Seed(secret()), reported.line),
         Duration::from_secs(5),
     )
     .unwrap();
@@ -152,7 +170,7 @@ fn over_ipv6_the_host_key_is_reported_and_a_seed_key_runs_the_command() {
 
 #[test]
 fn a_key_the_host_does_not_know_is_refused() {
-    let s = sshd("unknown", SEED_LINE);
+    let s = sshd("unknown", &public_line(&secret()));
     let pinned = host_key(&format!("[::1]:{}", s.port), Duration::from_secs(5))
         .unwrap()
         .line;
@@ -165,12 +183,12 @@ fn a_key_the_host_does_not_know_is_refused() {
 
 #[test]
 fn a_host_whose_key_is_not_the_pinned_one_is_refused_before_anything_is_sent() {
-    let s = sshd("other-host", SEED_LINE);
+    let s = sshd("other-host", &public_line(&secret()));
     // A real ed25519 key, the phone's own, but not this host's: the right user key
     // and an authorized line do not help.
     let not_this_host = public_line(&SEED);
     let refused = connect(
-        &route(&s, Key::Seed(SEED), not_this_host),
+        &route(&s, Key::Seed(secret()), not_this_host),
         Duration::from_secs(5),
     );
     assert_eq!(

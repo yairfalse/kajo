@@ -138,7 +138,7 @@ enum PhoneLogicTests {
                 b.composing.left(act: b.act)
                 check(b.acts == ["control", "release"], "\(intent): \(b.acts)")
                 check(
-                    b.composing.outcome == "Not sent: you left Kajo before control was granted.", b.composing.outcome)
+                    b.composing.outcome == "Not sent: you left before control was granted.", b.composing.outcome)
                 // The grant was already on its way and comes once the person is back.
                 b.granted()
                 check(!b.acts.contains { $0.hasPrefix("submit") || $0.hasPrefix("key") }, "\(intent): \(b.acts)")
@@ -150,7 +150,7 @@ enum PhoneLogicTests {
             b.ask(.text("ls"))
             b.granted(inFront: false)
             check(b.acts == ["control", "release"], "\(b.acts)")
-            check(b.composing.outcome == "Not sent: you left Kajo before control was granted.", b.composing.outcome)
+            check(b.composing.outcome == "Not sent: you left before control was granted.", b.composing.outcome)
         }
 
         test("leaving as the controller gives control back, and as an observer does nothing") {
@@ -296,6 +296,116 @@ enum PhoneLogicTests {
             c.take(["event": "failed", "why": "the host refused the key"])
             check(c.composing.status == "the host refused the key", c.composing.status)
             check(!c.composing.free, "free without a connection")
+        }
+
+        test("nothing is sent at a screen that is not live") {
+            for status in ["ended", "last-seen", "unavailable", "synchronizing", ""] {
+                let b = Bench()
+                b.take(["event": "screen", "status": status])
+                b.take(["event": "role", "role": "controller"])
+                check(!b.composing.free, "\(status): free")
+                b.ask(.text("ls"))
+                b.ask(.enter)
+                b.ask(.key(name: "interrupt", said: "Interrupt"))
+                check(b.acts.isEmpty, "\(status): \(b.acts)")
+            }
+            // A live screen that stops being live stops sending too.
+            let b = Bench.live()
+            b.granted()
+            b.take(["event": "screen", "status": "last-seen"])
+            b.ask(.enter)
+            check(b.acts.isEmpty, "\(b.acts)")
+            b.take(["event": "screen", "status": "live"])
+            b.ask(.enter)
+            check(b.acts == ["submit \"\\r\""], "\(b.acts)")
+        }
+
+        test("what waits for control is dropped when the screen stops being live") {
+            let b = Bench.live()
+            b.ask(.text("ls"))
+            b.take(["event": "screen", "status": "ended"])
+            check(b.composing.waiting == nil, "still waiting")
+            check(b.composing.outcome == "Not sent: the terminal is no longer live.", b.composing.outcome)
+            b.granted()
+            check(b.acts == ["control"], "\(b.acts)")
+        }
+
+        test("an uncertain outcome stays said when the connection then ends") {
+            for (draft, intent) in [("next command", Composing.Intent.enter), ("ls", .text("ls"))] {
+                let b = Bench.live()
+                b.granted()
+                b.draft = draft
+                b.ask(intent)
+                b.take(["event": "receipt", "state": "may-have-been-sent"])
+                let said = b.composing.outcome
+                check(said.hasPrefix("May have been sent"), said)
+                b.take(["event": "disconnected", "why": "the connection ended"])
+                check(b.composing.outcome == said, b.composing.outcome)
+            }
+            // A partly written one too.
+            let b = Bench.live()
+            b.granted()
+            b.draft = "make test"
+            b.ask(.text("make test"))
+            b.take(["event": "receipt", "state": "partly-written", "written": 3, "of": 9])
+            b.take(["event": "disconnected"])
+            check(b.composing.outcome.hasPrefix("Only 3 of 9 bytes were written."), b.composing.outcome)
+        }
+
+        test("leaving the screen drops what waits, like leaving the app") {
+            let b = Bench.live()
+            b.ask(.enter)
+            b.composing.left(act: b.act)
+            check(b.composing.outcome == "Not sent: you left before control was granted.", b.composing.outcome)
+            b.granted()
+            check(b.acts == ["control", "release"], "\(b.acts)")
+        }
+
+        test("a machine's list is shown as it is, with what is missing said") {
+            let whole = Listing.read(["list": ["terminals": [
+                ["handle": "a:b:c", "name": "build", "state": "running"],
+                ["handle": "a:b:d"],
+            ], "partial": false, "warnings": []]])
+            check(whole.rows.map(\.handle) == ["a:b:c", "a:b:d"], "\(whole.rows)")
+            check(whole.rows[1].name == "(no name)" && whole.rows[1].state == "unknown", "\(whole.rows[1])")
+            check(whole.note.isEmpty, whole.note)
+
+            let none = Listing.read(["list": ["terminals": [], "partial": false]])
+            check(none.rows.isEmpty && none.note == "This machine has no terminals.", none.note)
+
+            // No list is not an empty list.
+            for reply in [[:], ["list": "x"], ["list": ["partial": false]], ["list": ["terminals": "x"]]] as [[String: Any]] {
+                let read = Listing.read(reply)
+                check(read.rows.isEmpty, "\(read.rows)")
+                check(read.note == "The machine's answer was not a list of terminals.", "\(reply): \(read.note)")
+            }
+            let failed = Listing.read(["error": "the host refused the key"])
+            check(failed.note == "the host refused the key", failed.note)
+
+            // Entries the app cannot open are counted, not dropped quietly.
+            let holes = Listing.read(["list": ["terminals": [["handle": "a:b:c"], ["name": "lost"], "x"], "partial": false]])
+            check(holes.rows.count == 1, "\(holes.rows)")
+            check(holes.note == "2 terminals are not shown: the machine gave them no handle.", holes.note)
+
+            // A partial list says so, with the machine's own warnings.
+            let partial = Listing.read(["list": ["terminals": [["handle": "a:b:c"]], "partial": true,
+                "warnings": ["store unreadable: /x", "second"]]])
+            check(
+                partial.note == "The machine could not read all of its terminals.\nstore unreadable: /x\nsecond",
+                partial.note)
+        }
+
+        test("a machine's words are shown as plain bounded text") {
+            let long = String(repeating: "n", count: 500)
+            let read = Listing.read(["list": ["terminals": [
+                ["handle": "h", "name": "a\u{1b}[2J\nb\u{202e}c\u{7f}", "state": long]
+            ], "partial": true, "warnings": [long, "x\ny", 3] + Array(repeating: "w", count: 20)]])
+            check(read.rows[0].name == "a[2Jbc", read.rows[0].name)
+            check(read.rows[0].state.count == 80, "\(read.rows[0].state.count)")
+            let lines = read.note.split(separator: "\n").map(String.init)
+            check(lines.count == 1 + 5 + 1, "\(lines.count) lines")
+            check(lines[1].count == 200 && lines[2] == "xy", "\(lines[1].count), \(lines[2])")
+            check(lines.last == "and 18 more warnings", lines.last ?? "")
         }
 
         test("line breaks in a draft are counted, since each presses Return") {
