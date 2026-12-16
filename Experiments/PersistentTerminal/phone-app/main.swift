@@ -28,13 +28,23 @@ final class TerminalView: UIView, TerminalDisplay {
 
     required init?(coder: NSCoder) { nil }
 
+    /// Where a screen that zooms the view sets its size itself: told the size of each
+    /// newly sized screen, with its margin, in points.
+    var resized: ((CGSize) -> Void)?
+    private var told = CGSize.zero
+
     /// Takes the size of the last painted screen, with its margin, so the scroll view can
     /// reach every column and row the host has, then redraws.
     func fit() {
         if let painted = model.painted {
             let size = CGSize(
                 width: painted.width + 2 * TerminalView.margin, height: painted.height + 2 * TerminalView.margin)
-            if frame.size != size {
+            if let resized {
+                if told != size {
+                    told = size
+                    resized(size)
+                }
+            } else if frame.size != size {
                 frame.size = size
                 (superview as? UIScrollView)?.contentSize = size
             }
@@ -121,14 +131,15 @@ final class Root: UIViewController {
     }
 }
 
-/// Lets the swipe from the edge go back only where there is somewhere to go back to
-/// and nothing is moving: on the first screen, or in the middle of a push, the gesture
+/// Lets the swipe from the edge go back only where there is somewhere to go back to,
+/// the screen allows it (not over a draft) and nothing is moving: on the first screen, or in the middle of a push, the gesture
 /// can leave the navigation stack unable to push again.
 final class PopGate: NSObject, UIGestureRecognizerDelegate {
     weak var navigation: UINavigationController?
 
     func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
         guard let navigation else { return false }
+        guard (navigation.topViewController as? Page)?.swipesBack ?? true else { return false }
         return navigation.viewControllers.count > 1 && navigation.transitionCoordinator == nil
     }
 }
@@ -148,10 +159,11 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         if CommandLine.arguments.dropFirst().first == "--self-test" {
             window.rootViewController = Root()
         } else {
-            let navigation = UINavigationController(rootViewController: MachinesController())
-            navigation.navigationBar.prefersLargeTitles = false
-            // The screens bring their own plain back button (no glass), which would
-            // switch the swipe from the edge off; this gate keeps it, off the first screen.
+            let navigation = UINavigationController(rootViewController: HomeController())
+            // The screens bring their own index line and way back (Look.swift), so the
+            // system's bar, which is glass, is never shown. That would switch the swipe
+            // from the edge off; this gate keeps it, off the first screen.
+            navigation.setNavigationBarHidden(true, animated: false)
             popGate.navigation = navigation
             navigation.interactivePopGestureRecognizer?.delegate = popGate
             window.rootViewController = navigation

@@ -160,7 +160,7 @@ struct Composing {
                 send(next, id: id, act: act)
             }
         case "refused":
-            let why = "\(event["why"] ?? "no reason given")"
+            let why = Listing.said(event["why"], or: "no reason given")
             let reason =
                 why.contains("controller busy") ? "Another device has control." : "The host refused: \(why)."
             switch waiting {
@@ -180,12 +180,12 @@ struct Composing {
             case "partly-written":
                 unsettled = true
                 outcome =
-                    "Only \(event["written"] ?? "part") of \(event["of"] ?? "it") bytes were written. "
+                    "Only \(Listing.said(event["written"], or: "part")) of \(Listing.said(event["of"], or: "it")) bytes were written. "
                     + "Look at the command line; the rest is not sent again."
             case "may-have-been-sent":
                 unsettled = true
                 outcome =
-                    "May have been sent: \(sent.isReturn ? "Return" : "“\(sent.text)”"). "
+                    "May have been sent: \(sent.isReturn ? "Return" : "“\(Listing.quoted(sent.text))”"). "
                     + "Look at the terminal; it is not sent again."
                 clear = !sent.isReturn && draft == sent.text
             case "busy":
@@ -193,26 +193,26 @@ struct Composing {
             case "duplicate":
                 outcome = "Not sent again. Look at the terminal."
             default:
-                outcome = "Not sent: \(event["why"] ?? "the host refused it")."
+                outcome = "Not sent: \(Listing.said(event["why"], or: "the host refused it"))."
             }
         case "disconnected":
             connected = false
             controller = false
             waiting = nil
-            status = "Disconnected: \(event["why"] ?? "the connection ended")"
+            status = "Disconnected: \(Listing.said(event["why"], or: "the connection ended"))"
             // A terminal that ended has nothing more to show.
             if shown != "ended" { tryAgain() }
             if let sent = sending {
                 sending = nil
                 outcome =
-                    "May have been sent: \(sent.isReturn ? "Return" : "“\(sent.text)”"). It is not sent again."
+                    "May have been sent: \(sent.isReturn ? "Return" : "“\(Listing.quoted(sent.text))”"). It is not sent again."
                 unsettled = true
             } else if !draft.isEmpty, !unsettled {
                 // Never over an uncertain outcome: that one is the news.
                 outcome = "Offline · Draft not sent."
             }
         case "failed":
-            let why = "\(event["why"] ?? "Could not connect.")"
+            let why = Listing.said(event["why"], or: "Could not connect.")
             status = why
             // A machine that is not the pinned one, or that refuses this phone's key, is
             // a matter for the person: asking again would only ask the wrong machine again.
@@ -320,10 +320,47 @@ enum Listing {
         return String(String(String.UnicodeScalarView(kept)).prefix(most))
     }
 
-    static func read(_ reply: [String: Any]) -> (rows: [Row], note: String) {
-        if let why = reply["error"] { return ([], plain("\(why)", most: 300)) }
+    /// How long an offered key is on the screen before it can be pinned. The button that
+    /// asks for the key and the one that pins it share a place, so without this a fast
+    /// answer between two taps would pin a key nobody read.
+    static let compareTime: TimeInterval = 1.5
+
+    static func canPin(shown: Date?, now: Date) -> Bool {
+        guard let shown else { return false }
+        return now.timeIntervalSince(shown) >= compareTime
+    }
+
+    /// What a machine said, to show in a sentence: plain, on one line and of a bounded
+    /// length, since the machine chooses these words and the screen has to stay usable.
+    static func said(_ word: Any?, or fallback: String) -> String {
+        guard let word else { return fallback }
+        let text = plain("\(word)", most: 160)
+        return text.isEmpty ? fallback : text
+    }
+
+    /// A sent draft, repeated in a sentence: its start, and a mark where it was cut.
+    static func quoted(_ draft: String) -> String {
+        let text = plain(draft, most: 81)
+        return text.count > 80 ? String(text.prefix(80)) + "…" : text
+    }
+
+    /// The last written rows of a screen, at most `most`, to repeat at reading size
+    /// under a screen shown small: plain text, without the space a terminal pads with.
+    static func tail(_ rows: [String], most: Int) -> [String] {
+        let written = rows.map { plain($0, most: 400) }.map { row -> String in
+            var row = row
+            while row.last == " " { row.removeLast() }
+            return row
+        }.filter { !$0.isEmpty }
+        return Array(written.suffix(most))
+    }
+
+    /// `whole` only where the machine read all of its terminals, warned of nothing and
+    /// every entry is among the rows: only then is the number of rows a count.
+    static func read(_ reply: [String: Any]) -> (rows: [Row], note: String, whole: Bool) {
+        if let why = reply["error"] { return ([], plain("\(why)", most: 300), false) }
         guard let list = reply["list"] as? [String: Any], let listed = list["terminals"] as? [Any] else {
-            return ([], "The machine's answer was not a list of terminals.")
+            return ([], "The machine's answer was not a list of terminals.", false)
         }
         let rows: [Row] = listed.compactMap { entry in
             guard let entry = entry as? [String: Any], let handle = entry["handle"] as? String else { return nil }
@@ -349,7 +386,8 @@ enum Listing {
         if warnings.count > 100 {
             notes.append("and \(warnings.count - 100) more warning\(warnings.count == 101 ? "" : "s")")
         }
+        let whole = notes.isEmpty
         if listed.isEmpty, notes.isEmpty { notes.append("This machine has no terminals.") }
-        return (rows, notes.joined(separator: "\n"))
+        return (rows, notes.joined(separator: "\n"), whole)
     }
 }

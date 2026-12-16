@@ -266,6 +266,39 @@ enum PhoneLogicTests {
             check(b.acts == ["release", "control"], "\(b.acts)")
         }
 
+        test("a key cannot be pinned in the moment it appears, nor before it is shown") {
+            let shown = Date(timeIntervalSince1970: 1000)
+            check(!Listing.canPin(shown: nil, now: shown), "never shown")
+            check(!Listing.canPin(shown: shown, now: shown.addingTimeInterval(0.3)), "a double tap")
+            check(!Listing.canPin(shown: shown, now: shown.addingTimeInterval(-5)), "a clock set back")
+            check(Listing.canPin(shown: shown, now: shown.addingTimeInterval(Listing.compareTime)), "after the wait")
+        }
+
+        test("what the host says, and a long draft, are said plain and bounded") {
+            let long = String(repeating: "x", count: 5000)
+            let b = Bench.live()
+            b.ask(.key(name: "tab", said: "Tab"))
+            b.take(["event": "refused", "why": "no\u{1B}[31m\n" + long])
+            check(b.composing.outcome.count < 300, "refusal of \(b.composing.outcome.count)")
+            check(!b.composing.outcome.contains("\u{1B}") && !b.composing.outcome.contains("\n"), "refusal not plain")
+            b.granted()
+            b.draft = long
+            b.ask(.text(long))
+            b.take(["event": "receipt", "state": "may-have-been-sent"])
+            check(b.composing.outcome.count < 300, "uncertain of \(b.composing.outcome.count)")
+            check(b.composing.outcome.contains("…"), "a cut draft is marked as cut")
+            let c = Bench.live()
+            c.granted()
+            c.ask(.text(long))
+            c.take(["event": "disconnected", "why": long])
+            check(c.composing.outcome.count < 300, "lost of \(c.composing.outcome.count)")
+            check(c.composing.status.count < 300, "status of \(c.composing.status.count)")
+            let d = Bench.live()
+            d.take(["event": "failed", "why": "open: " + long])
+            check(d.composing.status.count < 300, "failure of \(d.composing.status.count)")
+            check(d.composing.status.hasPrefix("open:"), d.composing.status)
+        }
+
         test("an uncertain submission leaves a draft that changed meanwhile") {
             let b = Bench.live()
             b.granted()
@@ -588,6 +621,32 @@ enum PhoneLogicTests {
             check(Composing.lineBreaks(in: "ls") == 0, "none")
             check(Composing.lineBreaks(in: "rm x\n") == 1, "one")
             check(Composing.lineBreaks(in: "a\r\nb\nc") == 3, "three")
+        }
+
+        test("only a list the machine read in full, with every entry shown, counts as whole") {
+            let one: [String: Any] = ["handle": "a:b:c"]
+            check(Listing.read(["list": ["terminals": [one], "partial": false]]).whole, "a full list")
+            check(Listing.read(["list": ["terminals": [], "partial": false]]).whole, "an empty machine is whole too")
+            check(!Listing.read(["error": "the host refused the key"]).whole, "an error")
+            check(!Listing.read(["nothing": 1]).whole, "not a list")
+            check(!Listing.read(["list": ["terminals": [one], "partial": true]]).whole, "partial")
+            check(!Listing.read(["list": ["terminals": [one, ["name": "lost"]]]]).whole, "an entry not shown")
+            check(!Listing.read(["list": ["terminals": [one], "warnings": ["w"]]]).whole, "a warning")
+        }
+
+        test("the last lines are the last written rows, in order, without the blank ones after them") {
+            let rows = ["$ make", "ok   ", "", "agent> go? (y/n)   ", "", ""]
+            check(Listing.tail(rows, most: 2) == ["ok", "agent> go? (y/n)"], "\(Listing.tail(rows, most: 2))")
+            check(Listing.tail(rows, most: 9) == ["$ make", "ok", "agent> go? (y/n)"], "all three")
+            check(Listing.tail(["", "   "], most: 3).isEmpty, "a blank screen has no last lines")
+            check(Listing.tail([], most: 3).isEmpty, "no screen has none")
+        }
+
+        test("the last lines are shown as plain text of a bounded length") {
+            let rows = ["a\u{1B}[31mb\u{202E}c", String(repeating: "x", count: 900)]
+            let tail = Listing.tail(rows, most: 3)
+            check(tail.first == "a[31mbc", "\(tail.first ?? "")")
+            check(tail.last?.count == 400, "\(tail.last?.count ?? 0)")
         }
 
         print(failures == 0 ? "phone logic: all passed" : "phone logic: \(failures) failed")
