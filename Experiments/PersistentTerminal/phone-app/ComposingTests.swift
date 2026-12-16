@@ -425,6 +425,165 @@ enum PhoneLogicTests {
             check(said.count == 101 && said.last == "and 30 more warnings", "\(said.count): \(said.last ?? "")")
         }
 
+        test("a lost connection is tried again, slower each time, and a live screen starts the count over") {
+            let b = Bench.live()
+            check(b.composing.again == nil, "trying again while live")
+            var waits: [TimeInterval] = []
+            for _ in 0..<6 {
+                b.take(["event": "disconnected", "why": "the connection ended"])
+                waits.append(b.composing.again ?? -1)
+                b.composing.trying()
+                check(b.composing.status == "Reconnecting…", b.composing.status)
+                check(b.composing.again == nil, "a try under way still waits")
+            }
+            check(waits == [1, 2, 4, 8, 15, 15], "\(waits)")
+            b.take(["event": "screen", "status": "live"])
+            b.take(["event": "disconnected"])
+            check(b.composing.again == 1, "\(String(describing: b.composing.again))")
+        }
+
+        test("a connection that could not be made is tried again too") {
+            let b = Bench()
+            b.take(["event": "failed", "why": "open: could not connect: No route to host"])
+            check(b.composing.again == 1, "\(String(describing: b.composing.again))")
+            check(b.composing.status == "open: could not connect: No route to host", b.composing.status)
+        }
+
+        test("a machine that is not the pinned one, or refuses the key, is not tried again") {
+            for why in ["open: the host's key is not the pinned one", "open: the host refused the key"] {
+                let b = Bench()
+                b.take(["event": "failed", "why": why])
+                check(b.composing.again == nil, "\(why): tried again")
+                check(b.composing.status == why, b.composing.status)
+            }
+        }
+
+        test("a failure on the phone itself waits for the person to come back, then tries again") {
+            // The phone's key cannot be read while the phone is locked: no use asking on
+            // a timer, and no reason to give up for good.
+            let b = Bench.live()
+            b.take(["event": "disconnected"])
+            b.composing.trying()
+            b.take(["event": "failed", "why": "The phone's key could not be read (Keychain status -25308)."])
+            check(b.composing.again == .infinity, "\(String(describing: b.composing.again))")
+            // It does not count as a try: the next wait is not longer for it.
+            b.composing.trying()
+            b.take(["event": "failed", "why": "open: could not connect: timed out"])
+            check(b.composing.again == 2, "\(String(describing: b.composing.again))")
+        }
+
+        test("a terminal that ended is not attached to again") {
+            let b = Bench.live()
+            b.take(["event": "screen", "status": "ended"])
+            b.take(["event": "disconnected", "why": "stopped"])
+            check(b.composing.again == nil, "tried again after the end")
+        }
+
+        test("attaching again sends nothing: it observes, and the next send asks for control") {
+            let b = Bench.live()
+            b.granted()
+            b.draft = "deploy"
+            b.ask(.text("deploy"))
+            b.take(["event": "disconnected", "why": "the connection ended"])
+            let said = b.composing.outcome
+            b.composing.trying()
+            b.take(["event": "screen", "status": "live"])
+            b.take(["event": "role", "role": "observer"])
+            check(b.acts == ["submit \"deploy\""], "\(b.acts)")
+            check(b.composing.outcome == said, "the uncertain outcome was written over: \(b.composing.outcome)")
+            check(b.composing.status == "Live · Read only", b.composing.status)
+            check(b.draft == "deploy", "the draft of an uncertain send was cleared")
+            b.ask(.enter)
+            check(b.acts == ["submit \"deploy\"", "control"], "\(b.acts)")
+        }
+
+        /// Runs `waitToTryAgain` on a thread of its own; answers its result and the
+        /// seconds it took, or nil if it had not come back after `limit` seconds.
+        func waited(_ turn: Turn, limit: TimeInterval, meanwhile: () -> Void) -> (again: Bool, took: TimeInterval)? {
+            let done = DispatchSemaphore(value: 0)
+            let began = Date()
+            var result = false
+            // Taken on the waiting thread, when the wait ends: not after `meanwhile`,
+            // which would hide a wait that ended too early.
+            var took: TimeInterval = 0
+            Thread.detachNewThread {
+                result = turn.waitToTryAgain()
+                took = Date().timeIntervalSince(began)
+                done.signal()
+            }
+            meanwhile()
+            guard done.wait(timeout: .now() + limit) == .success else {
+                turn.leave()
+                return nil
+            }
+            return (result, took)
+        }
+
+        test("the session thread waits for the screen's word, then for the time it named") {
+            let turn = Turn()
+            let named = waited(turn, limit: 3) {
+                Thread.sleep(forTimeInterval: 0.2)
+                turn.decide(0.3)
+            }
+            check(named?.again == true, "\(String(describing: named))")
+            check((named?.took ?? 0) >= 0.45 && (named?.took ?? 9) < 2, "\(String(describing: named))")
+            let no = waited(turn, limit: 3) { turn.decide(nil) }
+            check(no?.again == false, "\(String(describing: no))")
+        }
+
+        test("coming back ends a wait at once, also one that would never end") {
+            let turn = Turn()
+            let long = waited(turn, limit: 3) {
+                turn.decide(15)
+                Thread.sleep(forTimeInterval: 0.2)
+                turn.hurry()
+            }
+            check(long?.again == true && (long?.took ?? 9) < 2, "\(String(describing: long))")
+            let forever = waited(turn, limit: 3) {
+                turn.decide(.infinity)
+                Thread.sleep(forTimeInterval: 0.2)
+                turn.hurry()
+            }
+            check(forever?.again == true && (forever?.took ?? 9) < 2, "\(String(describing: forever))")
+            // Without anyone coming back it does wait.
+            let still = waited(turn, limit: 0.6) { turn.decide(.infinity) }
+            check(still == nil, "an endless wait ended by itself: \(String(describing: still))")
+        }
+
+        test("coming back while the screen is still deciding is not lost") {
+            let turn = Turn()
+            let kept = waited(turn, limit: 3) {
+                Thread.sleep(forTimeInterval: 0.1)
+                turn.hurry()
+                Thread.sleep(forTimeInterval: 0.3)
+                turn.decide(.infinity)
+            }
+            check(kept?.again == true && (kept?.took ?? 9) < 2, "\(String(describing: kept))")
+            check((kept?.took ?? 0) >= 0.35, "came back before the screen had decided: \(String(describing: kept))")
+            // Coming back does not overrule a "no": the screen's word is still waited for.
+            let refused = Turn()
+            let no = waited(refused, limit: 3) {
+                refused.hurry()
+                Thread.sleep(forTimeInterval: 0.2)
+                refused.decide(nil)
+            }
+            check(no?.again == false, "\(String(describing: no))")
+            check((no?.took ?? 0) >= 0.18, "did not wait for the screen's word: \(String(describing: no))")
+        }
+
+        test("leaving the screen ends every wait and nothing is tried again") {
+            for wait in [nil, 15, TimeInterval.infinity] as [TimeInterval?] {
+                let turn = Turn()
+                let left = waited(turn, limit: 3) {
+                    if let wait { turn.decide(wait) }
+                    Thread.sleep(forTimeInterval: 0.2)
+                    turn.leave()
+                }
+                check(left?.again == false && (left?.took ?? 9) < 2, "\(String(describing: wait)): \(String(describing: left))")
+                check(turn.isGone, "not gone")
+            }
+        }
+
         test("line breaks in a draft are counted, since each presses Return") {
             check(Composing.lineBreaks(in: "ls") == 0, "none")
             check(Composing.lineBreaks(in: "rm x\n") == 1, "one")

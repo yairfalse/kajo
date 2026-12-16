@@ -35,6 +35,13 @@ struct Composing {
     /// What waits for control to be granted.
     private(set) var waiting: Intent?
     private(set) var status = "Connecting…"
+    /// After the connection was lost or could not be made: how many seconds to wait
+    /// before attaching again, or nil where it is not tried again; `.infinity` waits for
+    /// the person to come back to the app. Attaching again only observes: nothing waits
+    /// and nothing is ever sent again.
+    private(set) var again: TimeInterval?
+    /// Tries since the last live screen.
+    private var tries = 0
     /// The screen's state in the host's word, "Live" for the live one; nil until a
     /// screen has come, when the status line still says it is connecting.
     private var shown: String?
@@ -56,6 +63,18 @@ struct Composing {
 
     mutating func say(_ line: String) {
         outcome = line
+    }
+
+    /// A new attachment is being made.
+    mutating func trying() {
+        again = nil
+        status = "Reconnecting…"
+    }
+
+    /// The wait before the next try: a second, doubling to a quarter of a minute.
+    private mutating func tryAgain() {
+        again = [1, 2, 4, 8][safe: tries] ?? 15
+        tries += 1
     }
 
     /// The person asked for `intent`: sent at once as the controller, otherwise control
@@ -119,6 +138,7 @@ struct Composing {
             let live = event["status"] as? String ?? ""
             connected = live == "live"
             shown = connected ? "Live" : live
+            if connected { tries = 0 }
             sayRole()
             if !connected, waiting != nil {
                 waiting = nil
@@ -180,6 +200,8 @@ struct Composing {
             controller = false
             waiting = nil
             status = "Disconnected: \(event["why"] ?? "the connection ended")"
+            // A terminal that ended has nothing more to show.
+            if shown != "ended" { tryAgain() }
             if let sent = sending {
                 sending = nil
                 outcome =
@@ -190,7 +212,17 @@ struct Composing {
                 outcome = "Offline · Draft not sent."
             }
         case "failed":
-            status = "\(event["why"] ?? "Could not connect.")"
+            let why = "\(event["why"] ?? "Could not connect.")"
+            status = why
+            // A machine that is not the pinned one, or that refuses this phone's key, is
+            // a matter for the person: asking again would only ask the wrong machine again.
+            if !why.hasPrefix("open:") {
+                // A failure on the phone itself, before a machine was asked: its key
+                // cannot be read while the phone is locked. Tried when the person is back.
+                again = .infinity
+            } else if !why.contains("not the pinned one"), !why.contains("refused the key") {
+                tryAgain()
+            }
         default:
             break
         }
@@ -199,6 +231,72 @@ struct Composing {
 
     private static func why(_ error: Error) -> String {
         (error as? Failure)?.why ?? "\(error)"
+    }
+}
+
+/// Between a session thread and its screen: after a session ended, the thread waits here
+/// for the screen's word on whether to attach again, and for the time it named. Any
+/// thread may call any of it.
+final class Turn: @unchecked Sendable {
+    private let lock = NSCondition()
+    private var gone = false
+    /// `.some(nil)` is "do not try again", `.some(seconds)` the wait before the next
+    /// try, `.infinity` until the person is back; nil until the screen has decided.
+    private var decided: TimeInterval??
+    private var hurried = false
+
+    var isGone: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return gone
+    }
+
+    /// The screen is gone: every wait ends and nothing is tried again.
+    func leave() {
+        lock.lock()
+        gone = true
+        lock.broadcast()
+        lock.unlock()
+    }
+
+    /// The screen's word on whether to attach again, and after how long.
+    func decide(_ wait: TimeInterval?) {
+        lock.lock()
+        decided = .some(wait)
+        lock.broadcast()
+        lock.unlock()
+    }
+
+    /// The person is back: a wait under way, or the next one, ends at once.
+    func hurry() {
+        lock.lock()
+        hurried = true
+        lock.broadcast()
+        lock.unlock()
+    }
+
+    /// Called by the session thread once its session has ended: waits for the screen's
+    /// word, then for the time it named, and answers whether to attach again.
+    func waitToTryAgain() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        while decided == nil, !gone { lock.wait() }
+        guard !gone, let wait = decided ?? nil else {
+            decided = nil
+            return false
+        }
+        decided = nil
+        // A return to the front that came while the screen was still deciding counts.
+        let until = wait.isFinite ? Date().addingTimeInterval(wait) : Date.distantFuture
+        while !gone, !hurried, lock.wait(until: until) {}
+        hurried = false
+        return !gone
+    }
+}
+
+extension Array {
+    subscript(safe index: Int) -> Element? {
+        indices.contains(index) ? self[index] : nil
     }
 }
 

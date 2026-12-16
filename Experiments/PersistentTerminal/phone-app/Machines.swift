@@ -444,18 +444,13 @@ final class TerminalsController: UITableViewController {
 private final class Shared: @unchecked Sendable {
     private let lock = NSLock()
     private var session: Session?
-    private var gone = false
+    /// Whether and when the session thread attaches again.
+    let turn = Turn()
 
-    var isGone: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return gone
-    }
+    var isGone: Bool { turn.isGone }
 
     func leave() {
-        lock.lock()
-        gone = true
-        lock.unlock()
+        turn.leave()
     }
 
     func open(_ session: Session?) {
@@ -480,7 +475,8 @@ private final class Shared: @unchecked Sendable {
 /// in the editor, leaving or locking never sends. "Send text" writes the draft to the
 /// terminal's input and "Return" is a tap of its own: never both in one, so a draft with
 /// line breaks is not sent until they are taken out. Each is one submission with one receipt
-/// (docs/input-receipts.md), one at a time, and none is ever sent again.
+/// (docs/input-receipts.md), one at a time, and none is ever sent again. A lost
+/// connection is made again by itself, to observe only.
 final class WatchController: UIViewController, UITextViewDelegate {
     private let machine: Machine
     private let handle: String
@@ -579,8 +575,16 @@ final class WatchController: UIViewController, UITextViewDelegate {
         NotificationCenter.default.addObserver(
             self, selector: #selector(giveControlBack), name: UIApplication.didEnterBackgroundNotification,
             object: nil)
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(cameBack), name: UIApplication.willEnterForegroundNotification,
+            object: nil)
         refresh()
         watch(terminal.model)
+    }
+
+    /// However the screen goes, its session thread ends with it.
+    deinit {
+        shared.leave()
     }
 
     /// Going back starts here, before the screen slides away: what waits for control is
@@ -595,6 +599,11 @@ final class WatchController: UIViewController, UITextViewDelegate {
         super.viewDidDisappear(animated)
         dictation.stop()
         if isMovingFromParent { shared.leave() }
+    }
+
+    /// Back in front: a wait before the next try to connect ends now.
+    @objc private func cameBack() {
+        shared.turn.hurry()
     }
 
     /// Closing the app or locking the phone: control goes back and listening stops. A
@@ -702,6 +711,16 @@ final class WatchController: UIViewController, UITextViewDelegate {
             event, draft: draft.text ?? "", inFront: UIApplication.shared.applicationState != .background,
             id: WatchController.freshID(), act: shared.act)
         if clear { draft.text = "" }
+        // The session is over: its thread waits to hear whether to attach again.
+        if ["disconnected", "failed"].contains(event["event"] as? String ?? "") {
+            shared.turn.decide(composing.again)
+        }
+        refresh()
+    }
+
+    /// The session thread is about to attach again.
+    private func trying() {
+        composing.trying()
         refresh()
     }
 
@@ -713,25 +732,33 @@ final class WatchController: UIViewController, UITextViewDelegate {
             let tell = { (event: [String: Any]) in
                 DispatchQueue.main.async { self?.take(event) }
             }
-            let session: Session
-            do {
-                session = try Session(handle: handle, route: ["ssh": try machine.route()])
-            } catch {
-                return tell(["event": "failed", "why": (error as? Failure)?.why ?? "\(error)"])
-            }
-            shared.open(session)
-            defer { shared.open(nil) }
-            while !shared.isGone {
-                let event = session.next(500)
-                let kind = event["event"] as? String
-                if kind == "screen" {
-                    model.show(event, decoded: session.decoded)
-                    tell(["event": "screen", "status": event["status"] ?? ""])
-                } else if kind != "none" {
-                    tell(event)
+            // One attachment after another until the screen is left or it says to stop.
+            // Each is new: it observes, and nothing from the one before is sent again.
+            repeat {
+                autoreleasepool {
+                    let session: Session
+                    do {
+                        session = try Session(handle: handle, route: ["ssh": try machine.route()])
+                    } catch {
+                        return tell(["event": "failed", "why": (error as? Failure)?.why ?? "\(error)"])
+                    }
+                    shared.open(session)
+                    defer { shared.open(nil) }
+                    while !shared.isGone {
+                        let event = session.next(500)
+                        let kind = event["event"] as? String
+                        if kind == "screen" {
+                            model.show(event, decoded: session.decoded)
+                            tell(["event": "screen", "status": event["status"] ?? ""])
+                        } else if kind != "none" {
+                            tell(event)
+                        }
+                        if kind == "disconnected" { return }
+                    }
                 }
-                if kind == "disconnected" { return }
-            }
+                guard shared.turn.waitToTryAgain() else { return }
+                DispatchQueue.main.async { self?.trying() }
+            } while !shared.isGone
         }
     }
 }
