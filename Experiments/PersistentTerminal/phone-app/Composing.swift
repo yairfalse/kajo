@@ -1,0 +1,257 @@
+// What the terminal screen's composer decides, apart from any screen: when control is
+// asked for, what is sent, what is never sent, and what the person is told. Foundation
+// only, so ComposingTests.swift runs it on the build machine. `Failure` is the app's
+// (client-app/SelfTest.swift); the tests bring their own.
+import Foundation
+
+struct Composing {
+    /// Something the person asked to send.
+    enum Intent: Equatable {
+        case text(String)
+        case enter
+        /// A key by the binding's name, and how it is said.
+        case key(name: String, said: String)
+    }
+
+    /// The keys a phone keyboard lacks: what the button shows, the binding's name, how
+    /// VoiceOver and the outcome line say it.
+    static let keys: [(shows: String, name: String, said: String)] = [
+        ("⌃C", "interrupt", "Interrupt"), ("Tab", "tab", "Tab"), ("Esc", "escape", "Escape"),
+        ("←", "left", "Left"), ("↓", "down", "Down"), ("↑", "up", "Up"), ("→", "right", "Right"),
+    ]
+
+    /// An act for the session; throws with the reason when it was not sent.
+    typealias Act = ([String: Any]) throws -> Void
+
+    /// Whether the screen shown is the host's live one. Only then may anything be sent:
+    /// an ended, lost or not yet whole screen is not what a command would meet.
+    private(set) var connected = false
+    /// Whether the outcome line holds a submission's uncertain or partial outcome, which
+    /// a later disconnect must not write over.
+    private var unsettled = false
+    private(set) var controller = false
+    /// The submission whose receipt has not come.
+    private(set) var sending: (id: UInt64, text: String, isReturn: Bool)?
+    /// What waits for control to be granted.
+    private(set) var waiting: Intent?
+    private(set) var status = "Connecting…"
+    /// The screen's state in the host's word, "Live" for the live one; nil until a
+    /// screen has come, when the status line still says it is connecting.
+    private var shown: String?
+
+    private mutating func sayRole() {
+        guard let shown else { return }
+        status = "\(shown) · \(controller ? "You have control" : "Read only")"
+    }
+    private(set) var outcome = ""
+
+    /// Whether anything may be sent now. The host types nothing while a submission is
+    /// outstanding, so neither do the keys.
+    var free: Bool { connected && sending == nil && waiting == nil }
+
+    /// The line breaks in a draft: each is a Return in the terminal, said before sending.
+    static func lineBreaks(in draft: String) -> Int {
+        draft.unicodeScalars.filter { $0 == "\n" || $0 == "\r" }.count
+    }
+
+    mutating func say(_ line: String) {
+        outcome = line
+    }
+
+    /// The person asked for `intent`: sent at once as the controller, otherwise control
+    /// is asked for first. `id` is a fresh random number for a submission.
+    mutating func ask(_ intent: Intent, id: UInt64, act: Act) {
+        if case .text(let text) = intent, text.isEmpty { return }
+        guard free else { return }
+        unsettled = false
+        if controller { return send(intent, id: id, act: act) }
+        waiting = intent
+        outcome = "Asking for control…"
+        do {
+            try act(["act": "control"])
+        } catch {
+            waiting = nil
+            outcome = "Not sent: \(Composing.why(error))"
+        }
+    }
+
+    private mutating func send(_ intent: Intent, id: UInt64, act: Act) {
+        do {
+            switch intent {
+            case .key(let name, let said):
+                try act(["act": "key", "key": name])
+                // A key has no receipt: it was sent, nothing says it arrived.
+                outcome = "\(said) key sent. Look at the terminal."
+            case .text, .enter:
+                let text: String
+                if case .text(let draft) = intent { text = draft } else { text = "\r" }
+                // An error here means it was not sent; after this only its receipt speaks.
+                try act(["act": "submit", "id": id, "text": text])
+                sending = (id, text, intent == .enter)
+                outcome = "Sending…"
+            }
+        } catch {
+            outcome = "Not sent: \(Composing.why(error))"
+        }
+    }
+
+    /// The app went to the background, or the person left the screen. Whatever waits for control is dropped, since a
+    /// grant that comes later must not send it, and control is given back, also when it
+    /// was only asked for: the grant may be on its way. From here the app counts itself
+    /// an observer, so the next send asks again whatever the host has answered by then.
+    mutating func left(act: Act) {
+        let waited = waiting != nil
+        if waited { outcome = "Not sent: you left before control was granted." }
+        waiting = nil
+        guard controller || waited else { return }
+        try? act(["act": "release"])
+        controller = false
+        sayRole()
+    }
+
+    /// An event from the session. `inFront` is whether the app is on screen, not in the background;
+    /// `id` is for a submission that was waiting for control. Answers whether the draft
+    /// (`draft`, as it is now) is to be cleared.
+    mutating func take(_ event: [String: Any], draft: String, inFront: Bool, id: UInt64, act: Act) -> Bool {
+        var clear = false
+        switch event["event"] as? String {
+        case "screen":
+            let live = event["status"] as? String ?? ""
+            connected = live == "live"
+            shown = connected ? "Live" : live
+            sayRole()
+            if !connected, waiting != nil {
+                waiting = nil
+                outcome = "Not sent: the terminal is no longer live."
+            }
+        case "role":
+            controller = event["role"] as? String == "controller"
+            sayRole()
+            guard controller else { break }
+            if !inFront {
+                // Granted while the app is not in front: given straight back, nothing sent.
+                if waiting != nil { outcome = "Not sent: you left before control was granted." }
+                waiting = nil
+                try? act(["act": "release"])
+                controller = false
+                sayRole()
+            } else if let next = waiting {
+                waiting = nil
+                send(next, id: id, act: act)
+            }
+        case "refused":
+            let why = "\(event["why"] ?? "no reason given")"
+            let reason =
+                why.contains("controller busy") ? "Another device has control." : "The host refused: \(why)."
+            switch waiting {
+            case .key: outcome = "\(reason) The key was not sent."
+            case .text, .enter: outcome = "\(reason) Your draft was not sent."
+            case nil: outcome = reason
+            }
+            waiting = nil
+        case "receipt":
+            guard let sent = sending else { break }
+            sending = nil
+            let what = sent.isReturn ? "The Return key" : "Your text"
+            switch event["state"] as? String {
+            case "written":
+                outcome = "\(what) reached the terminal."
+                clear = !sent.isReturn && draft == sent.text
+            case "partly-written":
+                unsettled = true
+                outcome =
+                    "Only \(event["written"] ?? "part") of \(event["of"] ?? "it") bytes were written. "
+                    + "Look at the command line; the rest is not sent again."
+            case "may-have-been-sent":
+                unsettled = true
+                outcome =
+                    "May have been sent: \(sent.isReturn ? "Return" : "“\(sent.text)”"). "
+                    + "Look at the terminal; it is not sent again."
+                clear = !sent.isReturn && draft == sent.text
+            case "busy":
+                outcome = "Not sent: another submission to this terminal is still outstanding."
+            case "duplicate":
+                outcome = "Not sent again. Look at the terminal."
+            default:
+                outcome = "Not sent: \(event["why"] ?? "the host refused it")."
+            }
+        case "disconnected":
+            connected = false
+            controller = false
+            waiting = nil
+            status = "Disconnected: \(event["why"] ?? "the connection ended")"
+            if let sent = sending {
+                sending = nil
+                outcome =
+                    "May have been sent: \(sent.isReturn ? "Return" : "“\(sent.text)”"). It is not sent again."
+                unsettled = true
+            } else if !draft.isEmpty, !unsettled {
+                // Never over an uncertain outcome: that one is the news.
+                outcome = "Offline · Draft not sent."
+            }
+        case "failed":
+            status = "\(event["why"] ?? "Could not connect.")"
+        default:
+            break
+        }
+        return clear
+    }
+
+    private static func why(_ error: Error) -> String {
+        (error as? Failure)?.why ?? "\(error)"
+    }
+}
+
+/// A machine's answer to "which terminals?", read for the list screen. What the machine
+/// said is shown as plain bounded text, and what is missing is said: no list is not an
+/// empty list, and an entry that cannot be opened is counted, not dropped.
+enum Listing {
+    typealias Row = (handle: String, name: String, state: String)
+
+    /// Text from a machine as a label may show it: no control or direction characters,
+    /// and no longer than `most`.
+    static func plain(_ text: String, most: Int) -> String {
+        let kept = text.unicodeScalars.filter { scalar in
+            switch scalar.properties.generalCategory {
+            case .control, .format, .lineSeparator, .paragraphSeparator, .surrogate, .privateUse, .unassigned:
+                return false
+            default:
+                return true
+            }
+        }
+        return String(String(String.UnicodeScalarView(kept)).prefix(most))
+    }
+
+    static func read(_ reply: [String: Any]) -> (rows: [Row], note: String) {
+        if let why = reply["error"] { return ([], plain("\(why)", most: 300)) }
+        guard let list = reply["list"] as? [String: Any], let listed = list["terminals"] as? [Any] else {
+            return ([], "The machine's answer was not a list of terminals.")
+        }
+        let rows: [Row] = listed.compactMap { entry in
+            guard let entry = entry as? [String: Any], let handle = entry["handle"] as? String else { return nil }
+            return (
+                handle, plain(entry["name"] as? String ?? "(no name)", most: 80),
+                plain(entry["state"] as? String ?? "unknown", most: 80)
+            )
+        }
+        var notes: [String] = []
+        let missing = listed.count - rows.count
+        if missing > 0 {
+            notes.append(
+                "\(missing) terminal\(missing == 1 ? " is" : "s are") not shown: the machine gave "
+                    + "\(missing == 1 ? "it" : "them") no handle.")
+        }
+        if list["partial"] as? Bool == true {
+            notes.append("The machine could not read all of its terminals.")
+        }
+        // The machine's own warnings, with or without the partial mark.
+        let warnings = (list["warnings"] as? [Any] ?? []).map { plain("\($0)", most: 200) }
+        // All of them, so the reasons for a gap can be read; past a hundred, counted.
+        notes += warnings.prefix(100)
+        if warnings.count > 100 {
+            notes.append("and \(warnings.count - 100) more warning\(warnings.count == 101 ? "" : "s")")
+        }
+        if listed.isEmpty, notes.isEmpty { notes.append("This machine has no terminals.") }
+        return (rows, notes.joined(separator: "\n"))
+    }
+}

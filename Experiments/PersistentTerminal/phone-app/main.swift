@@ -5,7 +5,7 @@
 // Launched with the self-test's arguments (in the simulator: `xcrun simctl launch
 // --console … app.kajo.phone --self-test HANDLE TEXT --ssh …`), it runs the self-test on
 // a thread of its own, prints its report to standard error and exits with its code.
-// Launched without them, it shows an empty Kajo Ink screen saying so. It reaches a host
+// Launched without them, it shows the machines this phone knows (Machines.swift). It reaches a host
 // over SSH in its own process (`--ssh`): an iPhone app can start no program, and without
 // `--ssh` the self-test's other route, standard input and output, leads nowhere here.
 import KajoClient
@@ -121,16 +121,41 @@ final class Root: UIViewController {
     }
 }
 
+/// Lets the swipe from the edge go back only where there is somewhere to go back to
+/// and nothing is moving: on the first screen, or in the middle of a push, the gesture
+/// can leave the navigation stack unable to push again.
+final class PopGate: NSObject, UIGestureRecognizerDelegate {
+    weak var navigation: UINavigationController?
+
+    func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        guard let navigation else { return false }
+        return navigation.viewControllers.count > 1 && navigation.transitionCoordinator == nil
+    }
+}
+
 @objc(KajoSceneDelegate)
 final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     var window: UIWindow?
+    private let popGate = PopGate()
 
     func scene(
         _ scene: UIScene, willConnectTo session: UISceneSession, options: UIScene.ConnectionOptions
     ) {
         guard let scene = scene as? UIWindowScene else { return }
         let window = UIWindow(windowScene: scene)
-        window.rootViewController = Root()
+        window.overrideUserInterfaceStyle = .dark
+        window.tintColor = Look.signal
+        if CommandLine.arguments.dropFirst().first == "--self-test" {
+            window.rootViewController = Root()
+        } else {
+            let navigation = UINavigationController(rootViewController: MachinesController())
+            navigation.navigationBar.prefersLargeTitles = false
+            // The screens bring their own plain back button (no glass), which would
+            // switch the swipe from the edge off; this gate keeps it, off the first screen.
+            popGate.navigation = navigation
+            navigation.interactivePopGestureRecognizer?.delegate = popGate
+            window.rootViewController = navigation
+        }
         window.makeKeyAndVisible()
         self.window = window
     }

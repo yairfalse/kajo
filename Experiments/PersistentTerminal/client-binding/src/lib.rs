@@ -117,28 +117,146 @@ unsafe fn open(request: *const c_char) -> Result<u64, String> {
     Ok(id)
 }
 
-/// `{"handle", "ssh": {"address", "user", "key_file", "host_key", "command"}}`: the
-/// binding reaches the host itself, over SSH in its own process, and runs the relay
-/// there (docs/platform-boundary.md, decision 2).
+/// 64 hexadecimal digits as the 32 bytes of a key's seed.
 #[cfg(feature = "ssh")]
-fn open_ssh(r: &Value) -> Result<u64, String> {
-    let handle = r["handle"].as_str().ok_or("the request needs a handle")?;
-    // Before connecting: a handle that cannot be attached ends here, not after SSH.
-    session::attachment(handle)?;
-    let ssh = &r["ssh"];
+fn seed(hex: &str) -> Result<[u8; 32], String> {
+    let bad = || "the seed is not 64 hexadecimal digits".to_string();
+    if hex.len() != 64 || !hex.is_ascii() {
+        return Err(bad());
+    }
+    let mut seed = [0; 32];
+    for (byte, pair) in seed.iter_mut().zip(hex.as_bytes().chunks(2)) {
+        let pair = std::str::from_utf8(pair).map_err(|_| bad())?;
+        *byte = u8::from_str_radix(pair, 16).map_err(|_| bad())?;
+    }
+    Ok(seed)
+}
+
+/// The route in a request's `"ssh"`.
+#[cfg(feature = "ssh")]
+fn route(ssh: &Value) -> Result<kajo_client_ssh::Route, String> {
     let text = |name: &str| {
         ssh[name]
             .as_str()
             .map(String::from)
             .ok_or_else(|| format!("the ssh route needs {name}"))
     };
-    let route = kajo_client_ssh::Route {
+    Ok(kajo_client_ssh::Route {
         address: text("address")?,
         user: text("user")?,
-        key_file: text("key_file")?.into(),
+        key: match (ssh["key_file"].as_str(), ssh["key_seed"].as_str()) {
+            (Some(file), None) => kajo_client_ssh::Key::File(file.into()),
+            (None, Some(hex)) => kajo_client_ssh::Key::Seed(seed(hex)?),
+            _ => return Err("the ssh route needs key_file or key_seed, not both".into()),
+        },
         host_key: text("host_key")?,
         command: text("command")?,
+    })
+}
+
+/// The host's own list of its terminals, asked of the relay over `route`: one request,
+/// one answer, and the connection ends.
+#[cfg(feature = "ssh")]
+fn terminals(route: &kajo_client_ssh::Route) -> Result<Value, String> {
+    use kajo_client_core::protocol::{ACK, CAPS, ERR, frame, read_max};
+    use std::io::Write;
+    // SAFETY: signal() with a valid signal number and SIG_IGN.
+    unsafe { signal(SIGPIPE, SIG_IGN) };
+    let mut connection = kajo_client_ssh::connect(route, Duration::from_secs(10))?;
+    let hang_up = connection.hang_up.clone();
+    // A relay that stays silent is hung up on, which ends the read below.
+    let (answered, waiting) = std::sync::mpsc::channel::<()>();
+    let late = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (gave_up, cut) = (late.clone(), hang_up.clone());
+    std::thread::spawn(move || {
+        if waiting.recv_timeout(LIST_WAIT) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+            gave_up.store(true, std::sync::atomic::Ordering::SeqCst);
+            cut.hang_up();
+        }
+    });
+    let asked = connection
+        .input
+        .write_all(&frame(CAPS, 0, br#"["list"]"#))
+        .map_err(|e| format!("could not ask the host: {e}"))
+        .and_then(|()| {
+            read_max(&mut connection.output, LIST_MAX)
+                .map_err(|e| format!("the host's answer could not be read: {e}"))
+        });
+    drop(answered);
+    hang_up.hang_up();
+    if asked.is_err() && late.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err("the host did not answer in time".into());
+    }
+    match asked? {
+        (ACK, _, body) => {
+            serde_json::from_slice(&body).map_err(|e| format!("the host's list is not JSON: {e}"))
+        }
+        (ERR, _, why) => Err(format!(
+            "the host refused: {}",
+            String::from_utf8_lossy(&why)
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(256)
+                .collect::<String>()
+        )),
+        _ => Err("the host answered something else than its list".into()),
+    }
+}
+/// How long a connected relay may take to answer with its list.
+#[cfg(feature = "ssh")]
+const LIST_WAIT: Duration = Duration::from_secs(5);
+/// The most a host's list of terminals may take.
+#[cfg(feature = "ssh")]
+const LIST_MAX: usize = 256 * 1024;
+
+/// What an app asks before it has a route: see include/kajo_client.h.
+#[cfg(feature = "ssh")]
+fn ask(r: &Value) -> Result<Value, String> {
+    let text = |name: &str| {
+        r[name]
+            .as_str()
+            .ok_or_else(|| format!("the question needs {name}"))
     };
+    match r["ask"].as_str() {
+        Some("public-key") => Ok(json!({
+            "public_key": kajo_client_ssh::public_line(&seed(text("key_seed")?)?),
+        })),
+        Some("host-key") => {
+            let key = kajo_client_ssh::host_key(text("address")?, Duration::from_secs(10))?;
+            Ok(json!({"host_key": key.line, "fingerprint": key.fingerprint}))
+        }
+        Some("terminals") => Ok(json!({"list": terminals(&route(&r["ssh"])?)?})),
+        Some("address") => Ok(json!({"address": kajo_client_ssh::address(text("typed")?)?})),
+        _ => Err("ask for address, public-key, host-key or terminals".into()),
+    }
+}
+#[cfg(not(feature = "ssh"))]
+fn ask(_: &Value) -> Result<Value, String> {
+    Err("this build has no ssh route".into())
+}
+
+/// Answers a question about SSH keys. See include/kajo_client.h.
+///
+/// # Safety
+/// `request` is null or a NUL-terminated string that stays valid during the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kajo_client_ssh(request: *const c_char) -> *mut c_char {
+    // SAFETY: the caller's promise, passed on.
+    answer(match unsafe { read(request) }.and_then(|r| ask(&r)) {
+        Ok(v) => v,
+        Err(why) => json!({"error": why}),
+    })
+}
+
+/// `{"handle", "ssh": {"address", "user", "key_file" | "key_seed", "host_key",
+/// "command"}}`: the binding reaches the host itself, over SSH in its own process, and
+/// runs the relay there (docs/platform-boundary.md, decision 2).
+#[cfg(feature = "ssh")]
+fn open_ssh(r: &Value) -> Result<u64, String> {
+    let handle = r["handle"].as_str().ok_or("the request needs a handle")?;
+    // Before connecting: a handle that cannot be attached ends here, not after SSH.
+    session::attachment(handle)?;
+    let route = route(&r["ssh"])?;
     // SAFETY: signal() with a valid signal number and SIG_IGN.
     unsafe { signal(SIGPIPE, SIG_IGN) };
     let connection = kajo_client_ssh::connect(&route, Duration::from_secs(10))?;
@@ -154,7 +272,7 @@ fn open_ssh(_: &Value) -> Result<u64, String> {
     Err("this build has no ssh route".into())
 }
 
-/// `{"act": "control" | "release" | "submit", ...}` for an open session.
+/// `{"act": "control" | "release" | "submit" | "key", ...}` for an open session.
 ///
 /// # Safety
 /// `intent` is null or a NUL-terminated string that stays valid during the call.

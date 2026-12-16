@@ -75,19 +75,43 @@ client-app:
 # rustup target add aarch64-apple-ios-sim. Ad hoc signed, which only the simulator takes;
 # the same import guard as the Mac app. Shipped nowhere.
 PHONE_APP = .build/KajoPhone.app
+# Names the Objective-C runtime calls on every object. An @objc method with one of them
+# replaces the runtime's own: `release` made the terminal screen spin forever when opened.
+# Refused for every method without arguments in the phone app's sources, @objc or not
+# (the attribute may sit on another line), as an @objc(name), and as an @objc property,
+# whose getter takes the same name.
+OBJC_RESERVED = release|retain|autorelease|retainCount|dealloc|finalize|copy|mutableCopy|zone|hash|description|debugDescription|class|superclass|self|isProxy
 PHONE_BINDING = $(CARGO_TARGET_DIR)/aarch64-apple-ios-sim/release/libkajo_client_binding.a
 .PHONY: phone-app
-phone-app:
+# The composer's decisions, on the build machine: no simulator and no host.
+.PHONY: phone-logic-test
+phone-logic-test:
+	@mkdir -p .build
+	xcrun swiftc -swift-version 5 -warnings-as-errors \
+		Experiments/PersistentTerminal/phone-app/Composing.swift \
+		Experiments/PersistentTerminal/phone-app/ComposingTests.swift -o .build/phone-logic-test
+	.build/phone-logic-test
+
+phone-app: phone-logic-test
 	@rm -rf $(PHONE_APP) $(PHONE_APP).new
+	@hits=$$(grep -nE 'func[[:space:]]+`?($(OBJC_RESERVED))`?[[:space:]]*\([[:space:]]*\)|@objc[[:space:]]*\([[:space:]]*($(OBJC_RESERVED))[[:space:]]*\)|@objc[^/]*var[[:space:]]+`?($(OBJC_RESERVED))`?[^A-Za-z0-9_]' \
+	  Experiments/PersistentTerminal/phone-app/*.swift \
+	  Experiments/PersistentTerminal/client-app/SelfTest.swift Experiments/PersistentTerminal/client-app/Screen.swift); rc=$$?; \
+	  test $$rc -le 1 || { echo "phone app: could not check its method names" >&2; exit 1; }; \
+	  test -z "$$hits" || { printf '%s\n' "$$hits" >&2; \
+	  echo "phone app: a method takes a name the Objective-C runtime owns; as an @objc method the app would hang or crash" >&2; exit 1; }
 	IPHONEOS_DEPLOYMENT_TARGET=17.0 \
 	  $(CARGO) build --locked --release --manifest-path Experiments/PersistentTerminal/Cargo.toml -p kajo-client-binding --features ssh --target aarch64-apple-ios-sim
 	@mkdir -p $(PHONE_APP).new
 	xcrun --sdk iphonesimulator swiftc -target arm64-apple-ios17.0-simulator -swift-version 5 -warnings-as-errors -O \
 		-I Experiments/PersistentTerminal/client-binding/include \
 		Experiments/PersistentTerminal/phone-app/main.swift \
+		Experiments/PersistentTerminal/phone-app/Machines.swift \
+		Experiments/PersistentTerminal/phone-app/Composing.swift \
+		Experiments/PersistentTerminal/phone-app/Dictation.swift \
 		Experiments/PersistentTerminal/client-app/SelfTest.swift \
 		Experiments/PersistentTerminal/client-app/Screen.swift "$(PHONE_BINDING)" \
-		-framework UIKit -Xlinker -dead_strip -o $(PHONE_APP).new/KajoPhone
+		-framework UIKit -framework Speech -framework AVFoundation -Xlinker -dead_strip -o $(PHONE_APP).new/KajoPhone
 	cp Experiments/PersistentTerminal/phone-app/Info.plist $(PHONE_APP).new/Info.plist
 	@out=$$(nm -u $(PHONE_APP).new/KajoPhone); rc=$$?; \
 	  test $$rc = 0 -a -n "$$out" || { echo "phone app: could not read its imports" >&2; exit 1; }; \

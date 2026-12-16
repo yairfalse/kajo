@@ -24,7 +24,8 @@ extern "C" {
 // Or, in a build with the ssh feature, {"handle": "...", "ssh": {"address": "host:port",
 // "user", "key_file", "host_key", "command"}}: the library reaches the host itself
 // over SSH, in this process. It accepts only `host_key` (pinned, ed25519, as in a .pub
-// file), authenticates only with the unencrypted ed25519 key in `key_file`, forwards
+// file), authenticates only with the unencrypted ed25519 key in `key_file`, or with the
+// key of `key_seed` in its place (see kajo_client_ssh), forwards
 // nothing, and has the host's login shell run `command`: the relay, such as
 // "kajo-host rpc"; quote anything you build into it. This call then blocks for up to
 // about 11 s: keep it off the main thread. A cut connection is the end of the session,
@@ -34,9 +35,31 @@ extern "C" {
 // Ignores SIGPIPE for the process, so a vanished relay is an error, not a crash.
 // Answers {"session": N} or {"error": "..."}.
 char *kajo_client_open(const char *request);
+// In a build with the ssh feature, what an app asks before it has a route:
+//   {"ask": "address", "typed": "..."} answers {"address": "host:port" | "[v6]:port"}:
+//   what a person typed as a machine's address, with port 22 unless one is given. An
+//   IPv6 address with a port needs brackets.
+//   {"ask": "public-key", "key_seed": "<64 hex digits>"} answers {"public_key":
+//   "ssh-ed25519 AAAA…"}: the line a host puts in authorized_keys. The seed is 32 random
+//   bytes from the platform's secure generator, kept in the platform's key store; the
+//   library keeps nothing.
+//   {"ask": "host-key", "address": "host:port" | "[v6]:port"} answers {"host_key":
+//   "ssh-ed25519 AAAA…", "fingerprint": "SHA256:…"}: the key that address offers,
+//   with nothing authenticated or sent. It is only what that address said: show the
+//   fingerprint to the person before pinning host_key. Blocks for up to about 10 s.
+//   {"ask": "terminals", "ssh": {...}} with the route of kajo_client_open and no
+//   handle answers {"list": {"host", "terminals": [{...}], "partial", "warnings"}}:
+//   the host's own list, as `kajo-host list` prints it. Text in it comes from the
+//   host: show it as text, never act on it. Blocks for up to about 17 s: 10 to
+//   connect, 5 for the answer, 2 to hang up.
+// Answers {"error": "..."} otherwise.
+char *kajo_client_ssh(const char *request);
 
-// {"act": "control"} | {"act": "release"} | {"act": "submit", "id": N, "text": "..."}.
+// {"act": "control"} | {"act": "release"} | {"act": "submit", "id": N, "text": "..."}
+// | {"act": "key", "key": "interrupt" | "tab" | "escape" | "up" | "down" | "left" | "right"}.
 // Answers {"ok": true} or {"error": "..."}; the outcome arrives later as an event.
+// A key needs control and has no receipt: ok means it was sent, and a host that did
+// not take it answers with a "refused" event. No other key name is sent.
 // Give each new submission a fresh random id. The same id again writes nothing: it
 // returns the earlier outcome with "repeat": true while the host still keeps it (its
 // last 64 receipts), and "duplicate" after that.
