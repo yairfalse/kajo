@@ -704,7 +704,7 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
         ])
         prompt.setContentHuggingPriority(.required, for: .horizontal)
         prompt.setContentCompressionResistancePriority(.required, for: .horizontal)
-        to.text = "To \(called) on \(Listing.plain(machine.address, most: 80)). Kept on this screen only."
+        to.text = "To \(called) on \(Listing.plain(machine.address, most: 80)). Kept on this screen only: closing the app loses it."
         add(draftTitle)
         add(to)
         add(draftBox)
