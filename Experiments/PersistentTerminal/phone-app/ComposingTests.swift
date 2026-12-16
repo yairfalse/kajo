@@ -266,6 +266,31 @@ enum PhoneLogicTests {
             check(b.acts == ["release", "control"], "\(b.acts)")
         }
 
+        test("what the host says, and a long draft, are said plain and bounded") {
+            let long = String(repeating: "x", count: 5000)
+            let b = Bench.live()
+            b.ask(.key(name: "tab", said: "Tab"))
+            b.take(["event": "refused", "why": "no\u{1B}[31m\n" + long])
+            check(b.composing.outcome.count < 300, "refusal of \(b.composing.outcome.count)")
+            check(!b.composing.outcome.contains("\u{1B}") && !b.composing.outcome.contains("\n"), "refusal not plain")
+            b.granted()
+            b.draft = long
+            b.ask(.text(long))
+            b.take(["event": "receipt", "state": "may-have-been-sent"])
+            check(b.composing.outcome.count < 300, "uncertain of \(b.composing.outcome.count)")
+            check(b.composing.outcome.contains("…"), "a cut draft is marked as cut")
+            let c = Bench.live()
+            c.granted()
+            c.ask(.text(long))
+            c.take(["event": "disconnected", "why": long])
+            check(c.composing.outcome.count < 300, "lost of \(c.composing.outcome.count)")
+            check(c.composing.status.count < 300, "status of \(c.composing.status.count)")
+            let d = Bench.live()
+            d.take(["event": "failed", "why": "open: " + long])
+            check(d.composing.status.count < 300, "failure of \(d.composing.status.count)")
+            check(d.composing.status.hasPrefix("open:"), d.composing.status)
+        }
+
         test("an uncertain submission leaves a draft that changed meanwhile") {
             let b = Bench.live()
             b.granted()

@@ -160,7 +160,7 @@ struct Composing {
                 send(next, id: id, act: act)
             }
         case "refused":
-            let why = "\(event["why"] ?? "no reason given")"
+            let why = Listing.said(event["why"], or: "no reason given")
             let reason =
                 why.contains("controller busy") ? "Another device has control." : "The host refused: \(why)."
             switch waiting {
@@ -180,12 +180,12 @@ struct Composing {
             case "partly-written":
                 unsettled = true
                 outcome =
-                    "Only \(event["written"] ?? "part") of \(event["of"] ?? "it") bytes were written. "
+                    "Only \(Listing.said(event["written"], or: "part")) of \(Listing.said(event["of"], or: "it")) bytes were written. "
                     + "Look at the command line; the rest is not sent again."
             case "may-have-been-sent":
                 unsettled = true
                 outcome =
-                    "May have been sent: \(sent.isReturn ? "Return" : "“\(sent.text)”"). "
+                    "May have been sent: \(sent.isReturn ? "Return" : "“\(Listing.quoted(sent.text))”"). "
                     + "Look at the terminal; it is not sent again."
                 clear = !sent.isReturn && draft == sent.text
             case "busy":
@@ -193,26 +193,26 @@ struct Composing {
             case "duplicate":
                 outcome = "Not sent again. Look at the terminal."
             default:
-                outcome = "Not sent: \(event["why"] ?? "the host refused it")."
+                outcome = "Not sent: \(Listing.said(event["why"], or: "the host refused it"))."
             }
         case "disconnected":
             connected = false
             controller = false
             waiting = nil
-            status = "Disconnected: \(event["why"] ?? "the connection ended")"
+            status = "Disconnected: \(Listing.said(event["why"], or: "the connection ended"))"
             // A terminal that ended has nothing more to show.
             if shown != "ended" { tryAgain() }
             if let sent = sending {
                 sending = nil
                 outcome =
-                    "May have been sent: \(sent.isReturn ? "Return" : "“\(sent.text)”"). It is not sent again."
+                    "May have been sent: \(sent.isReturn ? "Return" : "“\(Listing.quoted(sent.text))”"). It is not sent again."
                 unsettled = true
             } else if !draft.isEmpty, !unsettled {
                 // Never over an uncertain outcome: that one is the news.
                 outcome = "Offline · Draft not sent."
             }
         case "failed":
-            let why = "\(event["why"] ?? "Could not connect.")"
+            let why = Listing.said(event["why"], or: "Could not connect.")
             status = why
             // A machine that is not the pinned one, or that refuses this phone's key, is
             // a matter for the person: asking again would only ask the wrong machine again.
@@ -318,6 +318,20 @@ enum Listing {
             }
         }
         return String(String(String.UnicodeScalarView(kept)).prefix(most))
+    }
+
+    /// What a machine said, to show in a sentence: plain, on one line and of a bounded
+    /// length, since the machine chooses these words and the screen has to stay usable.
+    static func said(_ word: Any?, or fallback: String) -> String {
+        guard let word else { return fallback }
+        let text = plain("\(word)", most: 160)
+        return text.isEmpty ? fallback : text
+    }
+
+    /// A sent draft, repeated in a sentence: its start, and a mark where it was cut.
+    static func quoted(_ draft: String) -> String {
+        let text = plain(draft, most: 81)
+        return text.count > 80 ? String(text.prefix(80)) + "…" : text
     }
 
     /// The last written rows of a screen, at most `most`, to repeat at reading size

@@ -433,6 +433,7 @@ final class TerminalsController: Page {
     private let again = Press("Ask again", .outline)
     private let forget = Press("Forget this machine", .outline)
     private let sure = Note("", edge: Look.signal, color: Look.text)
+    private let yes = Press("Yes, forget it", .outline)
     private var asked: Date?
     /// Whether the rows are all of the machine's terminals.
     private var whole = false
@@ -459,8 +460,10 @@ final class TerminalsController: Page {
         add(list)
         again.addTarget(self, action: #selector(load), for: .touchUpInside)
         forget.addTarget(self, action: #selector(forgetMachine), for: .touchUpInside)
-        sure.isHidden = true
+        yes.addTarget(self, action: #selector(forgetForGood), for: .touchUpInside)
         addAction(sure)
+        addAction(yes)
+        asking(false)
         addAction(Page.pair([forget, again]))
         say("")
     }
@@ -471,6 +474,8 @@ final class TerminalsController: Page {
     }
 
     @objc private func load() {
+        // A question left open is not left armed behind other work.
+        asking(false)
         again.isEnabled = false
         bar.set("Asking", machine.address)
         let machine = self.machine
@@ -502,16 +507,23 @@ final class TerminalsController: Page {
         say(read.note)
     }
 
-    /// Two taps, the second after the question is on the screen: this phone forgets the
-    /// machine and its pinned key. Nothing on the machine changes.
+    /// Two taps on two buttons: the first asks, and the answer is a button of its own
+    /// above it, so tapping the same place twice asks and then keeps the machine.
+    /// Forgetting drops the machine and its pinned key from this phone only.
     @objc private func forgetMachine() {
-        guard !sure.isHidden else {
-            sure.text = "Forget \(Listing.plain(machine.address, most: 80))? Its terminals keep running; "
-                + "to come back you add it and compare its key again."
-            sure.isHidden = false
-            forget.text = "Yes, forget it"
-            return
-        }
+        asking(sure.isHidden)
+    }
+
+    private func asking(_ on: Bool) {
+        sure.text = "Forget \(Listing.plain(machine.address, most: 80))? Its terminals keep running; "
+            + "to come back you add it and compare its key again."
+        sure.isHidden = !on
+        yes.isHidden = !on
+        forget.text = on ? "Keep it" : "Forget this machine"
+    }
+
+    @objc private func forgetForGood() {
+        guard !sure.isHidden else { return }
         Machine.save(Machine.all().filter { $0 != machine })
         navigationController?.popViewController(animated: true)
     }
