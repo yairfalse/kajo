@@ -555,6 +555,16 @@ enum PhoneLogicTests {
                 turn.decide(.infinity)
             }
             check(kept?.again == true && (kept?.took ?? 9) < 2, "\(String(describing: kept))")
+            check((kept?.took ?? 0) >= 0.18, "came back before the screen had decided: \(String(describing: kept))")
+            // Coming back does not overrule a "no": the screen's word is still waited for.
+            let refused = Turn()
+            let no = waited(refused, limit: 3) {
+                refused.hurry()
+                Thread.sleep(forTimeInterval: 0.2)
+                refused.decide(nil)
+            }
+            check(no?.again == false, "\(String(describing: no))")
+            check((no?.took ?? 0) >= 0.18, "did not wait for the screen's word: \(String(describing: no))")
         }
 
         test("leaving the screen ends every wait and nothing is tried again") {
