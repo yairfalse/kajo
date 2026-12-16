@@ -849,6 +849,16 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
         well.contentOffset = CGPoint(
             x: min(well.contentOffset.x, max(0, well.contentSize.width - well.bounds.width)),
             y: follows ? min(max(0, below - well.bounds.height), most) : min(well.contentOffset.y, most))
+        sharpen()
+    }
+
+    /// The screen is drawn again for the size it is shown at, so its type is as sharp
+    /// small or large as at its own size: a scaled picture of type is soft.
+    private func sharpen() {
+        let wanted = UIScreen.main.scale * well.zoomScale
+        guard abs(terminal.contentScaleFactor - wanted) > 0.001 else { return }
+        terminal.contentScaleFactor = wanted
+        terminal.setNeedsDisplay()
     }
 
     /// A change of what the screen holds moves into place instead of jumping.
