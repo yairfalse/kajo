@@ -298,6 +298,12 @@ enum PhoneLogicTests {
             b.take(["event": "screen", "status": "ended"])
             b.granted()
             check(b.composing.status == "ended · You have control", b.composing.status)
+            // Nor is a terminal not yet shown: the role can come before the first screen.
+            let early = Bench()
+            early.take(["event": "role", "role": "observer"])
+            check(early.composing.status == "Connecting…", early.composing.status)
+            early.take(["event": "screen", "status": "live"])
+            check(early.composing.status == "Live · Read only", early.composing.status)
             let c = Bench()
             c.take(["event": "failed", "why": "the host refused the key"])
             check(c.composing.status == "the host refused the key", c.composing.status)

@@ -35,8 +35,14 @@ struct Composing {
     /// What waits for control to be granted.
     private(set) var waiting: Intent?
     private(set) var status = "Connecting…"
-    /// The screen's state in the host's word, "Live" for the live one.
-    private var shown = "Live"
+    /// The screen's state in the host's word, "Live" for the live one; nil until a
+    /// screen has come, when the status line still says it is connecting.
+    private var shown: String?
+
+    private mutating func sayRole() {
+        guard let shown else { return }
+        status = "\(shown) · \(controller ? "You have control" : "Read only")"
+    }
     private(set) var outcome = ""
 
     /// Whether anything may be sent now. The host types nothing while a submission is
@@ -100,7 +106,7 @@ struct Composing {
         guard controller || waited else { return }
         try? act(["act": "release"])
         controller = false
-        if connected { status = "\(shown) · Read only" }
+        sayRole()
     }
 
     /// An event from the session. `inFront` is whether the app is on screen, not in the background;
@@ -113,14 +119,14 @@ struct Composing {
             let live = event["status"] as? String ?? ""
             connected = live == "live"
             shown = connected ? "Live" : live
-            status = "\(shown) · \(controller ? "You have control" : "Read only")"
+            sayRole()
             if !connected, waiting != nil {
                 waiting = nil
                 outcome = "Not sent: the terminal is no longer live."
             }
         case "role":
             controller = event["role"] as? String == "controller"
-            status = "\(shown) · \(controller ? "You have control" : "Read only")"
+            sayRole()
             guard controller else { break }
             if !inFront {
                 // Granted while the app is not in front: given straight back, nothing sent.
@@ -128,7 +134,7 @@ struct Composing {
                 waiting = nil
                 try? act(["act": "release"])
                 controller = false
-                status = "\(shown) · Read only"
+                sayRole()
             } else if let next = waiting {
                 waiting = nil
                 send(next, id: id, act: act)

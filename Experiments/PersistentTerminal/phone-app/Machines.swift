@@ -390,8 +390,7 @@ final class TerminalsController: UITableViewController {
     }
 
     @objc private func load() {
-        note.text = rows.isEmpty ? "Asking \(machine.address)…" : ""
-        tableView.backgroundView = rows.isEmpty ? note : nil
+        if rows.isEmpty { say("Asking \(machine.address)…") }
         let machine = self.machine
         DispatchQueue.global(qos: .userInitiated).async {
             let reply: [String: Any]
@@ -408,18 +407,21 @@ final class TerminalsController: UITableViewController {
         refreshControl?.endRefreshing()
         let read = Listing.read(reply)
         rows = read.rows
-        note.text = read.note
         // An error, a partial list or a missing entry is said even when rows are shown.
-        if rows.isEmpty {
-            tableView.backgroundView = note
-            tableView.tableHeaderView = nil
-        } else {
-            tableView.backgroundView = nil
-            note.frame.size = note.sizeThatFits(CGSize(width: tableView.bounds.width - 32, height: .infinity))
-            note.frame.size.height += note.text?.isEmpty == false ? 24 : 0
-            tableView.tableHeaderView = note.text?.isEmpty == false ? note : nil
-        }
+        say(read.note)
         tableView.reloadData()
+    }
+
+    /// The note above the rows, as tall as its text: it scrolls with the list, so a long
+    /// one can be read to its end with or without rows under it.
+    private func say(_ text: String) {
+        note.text = text
+        guard !text.isEmpty else { return tableView.tableHeaderView = nil }
+        let width = max(tableView.bounds.width, 64)
+        note.frame = CGRect(
+            x: 0, y: 0, width: width,
+            height: note.sizeThatFits(CGSize(width: width - 32, height: .greatestFiniteMagnitude)).height + 24)
+        tableView.tableHeaderView = note
     }
 
     override func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
