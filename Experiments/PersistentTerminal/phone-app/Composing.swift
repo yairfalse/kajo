@@ -35,6 +35,12 @@ struct Composing {
     /// What waits for control to be granted.
     private(set) var waiting: Intent?
     private(set) var status = "Connecting…"
+    /// After the connection was lost or could not be made: how many seconds to wait
+    /// before attaching again, or nil where it is not tried again. Attaching again only
+    /// observes: nothing waits and nothing is ever sent again.
+    private(set) var again: TimeInterval?
+    /// Tries since the last live screen.
+    private var tries = 0
     /// The screen's state in the host's word, "Live" for the live one; nil until a
     /// screen has come, when the status line still says it is connecting.
     private var shown: String?
@@ -56,6 +62,18 @@ struct Composing {
 
     mutating func say(_ line: String) {
         outcome = line
+    }
+
+    /// A new attachment is being made.
+    mutating func trying() {
+        again = nil
+        status = "Reconnecting…"
+    }
+
+    /// The wait before the next try: a second, doubling to a quarter of a minute.
+    private mutating func tryAgain() {
+        again = [1, 2, 4, 8][safe: tries] ?? 15
+        tries += 1
     }
 
     /// The person asked for `intent`: sent at once as the controller, otherwise control
@@ -119,6 +137,7 @@ struct Composing {
             let live = event["status"] as? String ?? ""
             connected = live == "live"
             shown = connected ? "Live" : live
+            if connected { tries = 0 }
             sayRole()
             if !connected, waiting != nil {
                 waiting = nil
@@ -180,6 +199,8 @@ struct Composing {
             controller = false
             waiting = nil
             status = "Disconnected: \(event["why"] ?? "the connection ended")"
+            // A terminal that ended has nothing more to show.
+            if shown != "ended" { tryAgain() }
             if let sent = sending {
                 sending = nil
                 outcome =
@@ -190,7 +211,15 @@ struct Composing {
                 outcome = "Offline · Draft not sent."
             }
         case "failed":
-            status = "\(event["why"] ?? "Could not connect.")"
+            let why = "\(event["why"] ?? "Could not connect.")"
+            status = why
+            // A machine that is not the pinned one, or that refuses this phone's key, is
+            // a matter for the person: asking again would only ask the wrong machine again.
+            // Only what came of asking a machine ("open: …") is tried again, not a failure
+            // on the phone itself, such as its key not being readable.
+            if why.hasPrefix("open:"), !why.contains("not the pinned one"), !why.contains("refused the key") {
+                tryAgain()
+            }
         default:
             break
         }
@@ -199,6 +228,12 @@ struct Composing {
 
     private static func why(_ error: Error) -> String {
         (error as? Failure)?.why ?? "\(error)"
+    }
+}
+
+extension Array {
+    subscript(safe index: Int) -> Element? {
+        indices.contains(index) ? self[index] : nil
     }
 }
 

@@ -425,6 +425,68 @@ enum PhoneLogicTests {
             check(said.count == 101 && said.last == "and 30 more warnings", "\(said.count): \(said.last ?? "")")
         }
 
+        test("a lost connection is tried again, slower each time, and a live screen starts the count over") {
+            let b = Bench.live()
+            check(b.composing.again == nil, "trying again while live")
+            var waits: [TimeInterval] = []
+            for _ in 0..<6 {
+                b.take(["event": "disconnected", "why": "the connection ended"])
+                waits.append(b.composing.again ?? -1)
+                b.composing.trying()
+                check(b.composing.status == "Reconnecting…", b.composing.status)
+                check(b.composing.again == nil, "a try under way still waits")
+            }
+            check(waits == [1, 2, 4, 8, 15, 15], "\(waits)")
+            b.take(["event": "screen", "status": "live"])
+            b.take(["event": "disconnected"])
+            check(b.composing.again == 1, "\(String(describing: b.composing.again))")
+        }
+
+        test("a connection that could not be made is tried again too") {
+            let b = Bench()
+            b.take(["event": "failed", "why": "open: could not connect: No route to host"])
+            check(b.composing.again == 1, "\(String(describing: b.composing.again))")
+            check(b.composing.status == "open: could not connect: No route to host", b.composing.status)
+        }
+
+        test("a machine that is not the pinned one, or refuses the key, is not tried again") {
+            // Nor is a failure on the phone itself, before anything was asked of a machine.
+            for why in [
+                "open: the host's key is not the pinned one", "open: the host refused the key",
+                "The phone's key could not be read (Keychain status -34018).",
+            ] {
+                let b = Bench()
+                b.take(["event": "failed", "why": why])
+                check(b.composing.again == nil, "\(why): tried again")
+                check(b.composing.status == why, b.composing.status)
+            }
+        }
+
+        test("a terminal that ended is not attached to again") {
+            let b = Bench.live()
+            b.take(["event": "screen", "status": "ended"])
+            b.take(["event": "disconnected", "why": "stopped"])
+            check(b.composing.again == nil, "tried again after the end")
+        }
+
+        test("attaching again sends nothing: it observes, and the next send asks for control") {
+            let b = Bench.live()
+            b.granted()
+            b.draft = "deploy"
+            b.ask(.text("deploy"))
+            b.take(["event": "disconnected", "why": "the connection ended"])
+            let said = b.composing.outcome
+            b.composing.trying()
+            b.take(["event": "screen", "status": "live"])
+            b.take(["event": "role", "role": "observer"])
+            check(b.acts == ["submit \"deploy\""], "\(b.acts)")
+            check(b.composing.outcome == said, "the uncertain outcome was written over: \(b.composing.outcome)")
+            check(b.composing.status == "Live · Read only", b.composing.status)
+            check(b.draft == "deploy", "the draft of an uncertain send was cleared")
+            b.ask(.enter)
+            check(b.acts == ["submit \"deploy\"", "control"], "\(b.acts)")
+        }
+
         test("line breaks in a draft are counted, since each presses Return") {
             check(Composing.lineBreaks(in: "ls") == 0, "none")
             check(Composing.lineBreaks(in: "rm x\n") == 1, "one")
