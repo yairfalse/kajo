@@ -123,7 +123,7 @@ struct LastTerminal: Codable {
 
 
 /// The first screen: where you were, and the machines this phone knows.
-final class HomeController: Page, UIContextMenuInteractionDelegate {
+final class HomeController: Page {
     private let list = UIStackView()
     private let add = Press("Add a machine", .outline)
     private var machines: [Machine] = []
@@ -197,14 +197,11 @@ final class HomeController: Page, UIContextMenuInteractionDelegate {
             let row = Row(machine.address, under: machine.user, machine: true)
             row.tag = at
             row.addTarget(self, action: #selector(openMachine(_:)), for: .touchUpInside)
-            row.addInteraction(UIContextMenuInteraction(delegate: self))
             list.addArrangedSubview(row)
         }
-        list.addArrangedSubview(
-            Note(
-                machines.isEmpty
-                    ? "No machines yet. Add one by its address to watch its terminals."
-                    : "Hold a machine to forget it. Its terminals keep running either way."))
+        if machines.isEmpty {
+            list.addArrangedSubview(Note("No machines yet. Add one by its address to watch its terminals."))
+        }
         index.set("Kajo / Phone", right: "\(machines.count) machine\(machines.count == 1 ? "" : "s") / 00")
         bar.set("Kajo", machines.isEmpty ? "no machines yet" : "\(machines.count) machine\(machines.count == 1 ? "" : "s")")
     }
@@ -222,21 +219,6 @@ final class HomeController: Page, UIContextMenuInteractionDelegate {
     @objc private func openMachine(_ row: UIControl) {
         guard machines.indices.contains(row.tag) else { return }
         navigationController?.pushViewController(TerminalsController(machine: machines[row.tag]), animated: true)
-    }
-
-    func contextMenuInteraction(
-        _ interaction: UIContextMenuInteraction, configurationForMenuAtLocation location: CGPoint
-    ) -> UIContextMenuConfiguration? {
-        guard let at = interaction.view?.tag, machines.indices.contains(at) else { return nil }
-        let machine = machines[at]
-        return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self] _ in
-            UIMenu(children: [
-                UIAction(title: "Forget \(machine.address)", attributes: .destructive) { [weak self] _ in
-                    Machine.save(Machine.all().filter { $0 != machine })
-                    self?.fill()
-                }
-            ])
-        }
     }
 }
 
@@ -313,13 +295,15 @@ final class AddMachineController: Page, UITextFieldDelegate {
         let second = Line()
         second.set("Is this your machine?", number: "02")
         add(second)
-        add(changed)
-        add(fingerprint)
         add(compare)
         ask.addTarget(self, action: #selector(askForKey), for: .touchUpInside)
         pin.addTarget(self, action: #selector(pinKey), for: .touchUpInside)
         replace.addTarget(self, action: #selector(pinKey), for: .touchUpInside)
         addAction(status)
+        // The key and a changed key's warning stay beside the button that pins it,
+        // whatever is scrolled or covered by the keyboard.
+        addAction(changed)
+        addAction(fingerprint)
         addAction(ask)
         addAction(pin)
         addAction(replace)
@@ -447,6 +431,8 @@ final class TerminalsController: Page {
     private let count = Line()
     private let note = Note("", edge: Look.quiet)
     private let again = Press("Ask again", .outline)
+    private let forget = Press("Forget this machine", .outline)
+    private let sure = Note("", edge: Look.signal, color: Look.text)
     private var asked: Date?
 
     override var name: String { "Terminals" }
@@ -470,7 +456,10 @@ final class TerminalsController: Page {
         list.spacing = 6
         add(list)
         again.addTarget(self, action: #selector(load), for: .touchUpInside)
-        addAction(again)
+        forget.addTarget(self, action: #selector(forgetMachine), for: .touchUpInside)
+        sure.isHidden = true
+        addAction(sure)
+        addAction(Page.pair([forget, again]))
         say("")
     }
 
@@ -510,15 +499,34 @@ final class TerminalsController: Page {
         say(read.note)
     }
 
+    /// Two taps, the second after the question is on the screen: this phone forgets the
+    /// machine and its pinned key. Nothing on the machine changes.
+    @objc private func forgetMachine() {
+        guard !sure.isHidden else {
+            sure.text = "Forget \(Listing.plain(machine.address, most: 80))? Its terminals keep running; "
+                + "to come back you add it and compare its key again."
+            sure.isHidden = false
+            forget.text = "Yes, forget it"
+            return
+        }
+        Machine.save(Machine.all().filter { $0 != machine })
+        navigationController?.popViewController(animated: true)
+    }
+
     /// The machine's note, above the rows and as tall as its text.
     private func say(_ text: String) {
         note.text = text
         show(note, !text.isEmpty)
-        count.set("Terminals", number: "01", right: asked == nil ? "" : "\(rows.count)")
+        // A count is a whole list's. With a note (the machine was not reached, or its
+        // list is partial or has entries that cannot be shown) only what is shown is said.
+        let whole = text.isEmpty
+        count.set("Terminals", number: "01", right: asked == nil ? "" : whole ? "\(rows.count)" : "\(rows.count) shown")
         if let asked {
             bar.set(
-                "List", "\(rows.count) terminal\(rows.count == 1 ? "" : "s") · asked \(Look.time(asked))",
-                attention: !text.isEmpty)
+                "List",
+                (whole ? "\(rows.count) terminal\(rows.count == 1 ? "" : "s")" : "\(rows.count) shown, not the whole list")
+                    + " · asked \(Look.time(asked))",
+                attention: !whole)
         }
     }
 
@@ -592,6 +600,7 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
     private let looking = Note("Looking does not take the keyboard.")
     private let rules = Note("Speak or type. Stopping speech never sends. Text and Return are two taps, never one.")
     private let draftTitle = Line()
+    private let to = Note("", color: Look.text)
     private let draftBox = UIView()
     private let draft = UITextView()
     private var keyRow = UIStackView()
@@ -619,6 +628,10 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
     private var lastLive: Date?
 
     override var name: String { "Terminal" }
+
+    /// Over a draft the swipe from the edge does nothing: it would leave the terminal
+    /// and lose the draft, where the way back on the screen only closes the draft.
+    override var swipesBack: Bool { !writing }
 
     init(machine: Machine, handle: String, name: String) {
         self.machine = machine
@@ -689,7 +702,9 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
         ])
         prompt.setContentHuggingPriority(.required, for: .horizontal)
         prompt.setContentCompressionResistancePriority(.required, for: .horizontal)
+        to.text = "To \(called) on \(Listing.plain(machine.address, most: 80))"
         add(draftTitle)
+        add(to)
         add(draftBox)
         keyButtons = Composing.keys.enumerated().map { at, key in
             let button = Press(key.shows, .key)
@@ -726,6 +741,8 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
         NotificationCenter.default.addObserver(
             self, selector: #selector(cameBack), name: UIApplication.willEnterForegroundNotification,
             object: nil)
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(bringDraftUp), name: UIResponder.keyboardDidShowNotification, object: nil)
         refresh()
         watch(terminal.model)
     }
@@ -756,12 +773,13 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
         well.maximumZoomScale = 1
         well.zoomScale = whole
         settle()
+        refresh()
     }
 
     /// The well is as tall as the screen in it, up to a share of the phone's height.
     private func settle() {
         guard painted.width > 0 else { return }
-        let tallest: CGFloat = writing ? 100 : max(160, view.bounds.height * 0.42)
+        let tallest: CGFloat = writing ? 88 : max(160, view.bounds.height * 0.42)
         wellHeight?.constant = min(painted.height * well.zoomScale, tallest)
         view.layoutIfNeeded()
         // Where the well is shorter than the screen, the cursor's row is the one kept in
@@ -769,9 +787,11 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
         let rows = CGFloat(max(grid?.rows ?? 1, 1))
         let below = (TerminalView.margin + (painted.height - 2 * TerminalView.margin) * CGFloat(cursorRow + 2) / rows) * well.zoomScale
         let most = max(0, well.contentSize.height - well.bounds.height)
+        // At reading size the person chose where to look: only kept inside the screen.
+        let whole = well.zoomScale <= well.minimumZoomScale + 0.01
         well.contentOffset = CGPoint(
             x: min(well.contentOffset.x, max(0, well.contentSize.width - well.bounds.width)),
-            y: min(max(0, below - well.bounds.height), most))
+            y: whole ? min(max(0, below - well.bounds.height), most) : min(well.contentOffset.y, most))
     }
 
     func viewForZooming(in scrollView: UIScrollView) -> UIView? {
@@ -815,6 +835,9 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
     /// The way back from the draft is the terminal; from the terminal, the screen before.
     override func wayBack() {
         guard writing else { return super.wayBack() }
+        // As leaving the screen does: what waits for control is dropped, control goes
+        // back and listening stops, so nothing lands in or leaves a draft out of sight.
+        giveControlBack()
         writing = false
         view.endEditing(true)
         wellWidth = 0
@@ -828,6 +851,11 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
         view.setNeedsLayout()
         refresh()
         draft.becomeFirstResponder()
+    }
+
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        refresh()
     }
 
     /// Going back starts here, before the screen slides away: what waits for control is
@@ -883,8 +911,8 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
         show(tailTitle, !writing && !tail.text.isEmpty)
         show(tail, !writing && !tail.text.isEmpty)
         show(stale, old)
-        show(looking, !writing && live)
-        for part in [draftTitle, draftBox, keyRow, hands, rules] as [UIView] { show(part, writing) }
+        show(looking, !writing && live && !composing.controller)
+        for part in [draftTitle, to, draftBox, keyRow, hands, rules] as [UIView] { show(part, writing) }
         show(write, !writing)
         show(retry, composing.again != nil)
         outcome.text = composing.outcome
@@ -934,16 +962,16 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
         refresh()
     }
 
-    /// The keyboard is coming up: the draft is brought into what is left of the screen.
-    func textViewDidBeginEditing(_ textView: UITextView) {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
-            guard let self, self.writing else { return }
-            self.scroll.scrollRectToVisible(
-                self.draftBox.convert(self.draftBox.bounds, to: self.scroll).insetBy(dx: 0, dy: -8), animated: true)
-        }
+    /// The keyboard is up, or the draft grew: the draft is brought into what is left of
+    /// the screen.
+    @objc private func bringDraftUp() {
+        guard writing else { return }
+        view.layoutIfNeeded()
+        scroll.scrollRectToVisible(draftBox.convert(draftBox.bounds, to: scroll).insetBy(dx: 0, dy: -8), animated: false)
     }
 
     func textViewDidChange(_ textView: UITextView) {
+        bringDraftUp()
         // What is heard next would replace what was just typed: typing ends listening.
         if dictation.isListening {
             dictation.stop()

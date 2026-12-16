@@ -391,6 +391,9 @@ class Page: UIViewController {
     /// What a later screen's way back calls this one.
     var name: String { "Kajo" }
 
+    /// Whether the swipe from the edge leaves this screen now (main.swift asks).
+    var swipesBack: Bool { true }
+
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = Look.ground

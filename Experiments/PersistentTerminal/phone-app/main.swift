@@ -131,14 +131,15 @@ final class Root: UIViewController {
     }
 }
 
-/// Lets the swipe from the edge go back only where there is somewhere to go back to
-/// and nothing is moving: on the first screen, or in the middle of a push, the gesture
+/// Lets the swipe from the edge go back only where there is somewhere to go back to,
+/// the screen allows it (not over a draft) and nothing is moving: on the first screen, or in the middle of a push, the gesture
 /// can leave the navigation stack unable to push again.
 final class PopGate: NSObject, UIGestureRecognizerDelegate {
     weak var navigation: UINavigationController?
 
     func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
         guard let navigation else { return false }
+        guard (navigation.topViewController as? Page)?.swipesBack ?? true else { return false }
         return navigation.viewControllers.count > 1 && navigation.transitionCoordinator == nil
     }
 }
