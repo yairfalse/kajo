@@ -497,6 +497,79 @@ enum PhoneLogicTests {
             check(b.acts == ["submit \"deploy\"", "control"], "\(b.acts)")
         }
 
+        /// Runs `waitToTryAgain` on a thread of its own; answers its result and the
+        /// seconds it took, or nil if it had not come back after `limit` seconds.
+        func waited(_ turn: Turn, limit: TimeInterval, meanwhile: () -> Void) -> (again: Bool, took: TimeInterval)? {
+            let done = DispatchSemaphore(value: 0)
+            let began = Date()
+            var result = false
+            Thread.detachNewThread {
+                result = turn.waitToTryAgain()
+                done.signal()
+            }
+            meanwhile()
+            guard done.wait(timeout: .now() + limit) == .success else {
+                turn.leave()
+                return nil
+            }
+            return (result, Date().timeIntervalSince(began))
+        }
+
+        test("the session thread waits for the screen's word, then for the time it named") {
+            let turn = Turn()
+            let named = waited(turn, limit: 3) {
+                Thread.sleep(forTimeInterval: 0.2)
+                turn.decide(0.3)
+            }
+            check(named?.again == true, "\(String(describing: named))")
+            check((named?.took ?? 0) >= 0.45 && (named?.took ?? 9) < 2, "\(String(describing: named))")
+            let no = waited(turn, limit: 3) { turn.decide(nil) }
+            check(no?.again == false, "\(String(describing: no))")
+        }
+
+        test("coming back ends a wait at once, also one that would never end") {
+            let turn = Turn()
+            let long = waited(turn, limit: 3) {
+                turn.decide(15)
+                Thread.sleep(forTimeInterval: 0.2)
+                turn.hurry()
+            }
+            check(long?.again == true && (long?.took ?? 9) < 2, "\(String(describing: long))")
+            let forever = waited(turn, limit: 3) {
+                turn.decide(.infinity)
+                Thread.sleep(forTimeInterval: 0.2)
+                turn.hurry()
+            }
+            check(forever?.again == true && (forever?.took ?? 9) < 2, "\(String(describing: forever))")
+            // Without anyone coming back it does wait.
+            let still = waited(turn, limit: 0.6) { turn.decide(.infinity) }
+            check(still == nil, "an endless wait ended by itself: \(String(describing: still))")
+        }
+
+        test("coming back while the screen is still deciding is not lost") {
+            let turn = Turn()
+            let kept = waited(turn, limit: 3) {
+                Thread.sleep(forTimeInterval: 0.1)
+                turn.hurry()
+                Thread.sleep(forTimeInterval: 0.1)
+                turn.decide(.infinity)
+            }
+            check(kept?.again == true && (kept?.took ?? 9) < 2, "\(String(describing: kept))")
+        }
+
+        test("leaving the screen ends every wait and nothing is tried again") {
+            for wait in [nil, 15, TimeInterval.infinity] as [TimeInterval?] {
+                let turn = Turn()
+                let left = waited(turn, limit: 3) {
+                    if let wait { turn.decide(wait) }
+                    Thread.sleep(forTimeInterval: 0.2)
+                    turn.leave()
+                }
+                check(left?.again == false && (left?.took ?? 9) < 2, "\(String(describing: wait)): \(String(describing: left))")
+                check(turn.isGone, "not gone")
+            }
+        }
+
         test("line breaks in a draft are counted, since each presses Return") {
             check(Composing.lineBreaks(in: "ls") == 0, "none")
             check(Composing.lineBreaks(in: "rm x\n") == 1, "one")

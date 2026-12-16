@@ -234,6 +234,66 @@ struct Composing {
     }
 }
 
+/// Between a session thread and its screen: after a session ended, the thread waits here
+/// for the screen's word on whether to attach again, and for the time it named. Any
+/// thread may call any of it.
+final class Turn: @unchecked Sendable {
+    private let lock = NSCondition()
+    private var gone = false
+    /// `.some(nil)` is "do not try again", `.some(seconds)` the wait before the next
+    /// try, `.infinity` until the person is back; nil until the screen has decided.
+    private var decided: TimeInterval??
+    private var hurried = false
+
+    var isGone: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return gone
+    }
+
+    /// The screen is gone: every wait ends and nothing is tried again.
+    func leave() {
+        lock.lock()
+        gone = true
+        lock.broadcast()
+        lock.unlock()
+    }
+
+    /// The screen's word on whether to attach again, and after how long.
+    func decide(_ wait: TimeInterval?) {
+        lock.lock()
+        decided = .some(wait)
+        lock.broadcast()
+        lock.unlock()
+    }
+
+    /// The person is back: a wait under way, or the next one, ends at once.
+    func hurry() {
+        lock.lock()
+        hurried = true
+        lock.broadcast()
+        lock.unlock()
+    }
+
+    /// Called by the session thread once its session has ended: waits for the screen's
+    /// word, then for the time it named, and answers whether to attach again.
+    func waitToTryAgain() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        while decided == nil, !gone { lock.wait() }
+        guard !gone, let wait = decided ?? nil else {
+            decided = nil
+            return false
+        }
+        decided = nil
+        // A return to the front that came while the screen was still deciding counts.
+        let until = wait.isFinite ? Date().addingTimeInterval(wait) : Date.distantFuture
+        while !gone, !hurried, lock.wait(until: until) {}
+        hurried = false
+        return !gone
+    }
+}
+
 extension Array {
     subscript(safe index: Int) -> Element? {
         indices.contains(index) ? self[index] : nil

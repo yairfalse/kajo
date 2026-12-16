@@ -442,25 +442,15 @@ final class TerminalsController: UITableViewController {
 /// What the session thread and the screen share: the open session, and whether the
 /// screen has gone.
 private final class Shared: @unchecked Sendable {
-    private let lock = NSCondition()
+    private let lock = NSLock()
     private var session: Session?
-    private var gone = false
-    /// What the screen decided after the session ended: `.some(nil)` is "do not try
-    /// again", `.some(seconds)` the wait before the next try; nil until it has decided.
-    private var decided: TimeInterval??
-    private var hurried = false
+    /// Whether and when the session thread attaches again.
+    let turn = Turn()
 
-    var isGone: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return gone
-    }
+    var isGone: Bool { turn.isGone }
 
     func leave() {
-        lock.lock()
-        gone = true
-        lock.broadcast()
-        lock.unlock()
+        turn.leave()
     }
 
     func open(_ session: Session?) {
@@ -476,37 +466,6 @@ private final class Shared: @unchecked Sendable {
         lock.unlock()
         guard let session else { throw Failure(why: "Not connected.") }
         try session.act(intent)
-    }
-
-    /// The screen's word on whether to attach again, and after how long.
-    func decide(_ wait: TimeInterval?) {
-        lock.lock()
-        decided = .some(wait)
-        lock.broadcast()
-        lock.unlock()
-    }
-
-    /// The person is back: a wait under way, or the next one, ends at once.
-    func hurry() {
-        lock.lock()
-        hurried = true
-        lock.broadcast()
-        lock.unlock()
-    }
-
-    /// Called by the session thread once its session has ended: waits for the screen's
-    /// word, then for the time it named, and answers whether to attach again.
-    func waitToTryAgain() -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        while decided == nil, !gone { lock.wait() }
-        guard !gone, let wait = decided ?? nil else { return false }
-        decided = nil
-        // A return to the front that came while the screen was still deciding counts.
-        let until = wait.isFinite ? Date().addingTimeInterval(wait) : Date.distantFuture
-        while !gone, !hurried, lock.wait(until: until) {}
-        hurried = false
-        return !gone
     }
 }
 
@@ -644,7 +603,7 @@ final class WatchController: UIViewController, UITextViewDelegate {
 
     /// Back in front: a wait before the next try to connect ends now.
     @objc private func cameBack() {
-        shared.hurry()
+        shared.turn.hurry()
     }
 
     /// Closing the app or locking the phone: control goes back and listening stops. A
@@ -754,7 +713,7 @@ final class WatchController: UIViewController, UITextViewDelegate {
         if clear { draft.text = "" }
         // The session is over: its thread waits to hear whether to attach again.
         if ["disconnected", "failed"].contains(event["event"] as? String ?? "") {
-            shared.decide(composing.again)
+            shared.turn.decide(composing.again)
         }
         refresh()
     }
@@ -797,7 +756,7 @@ final class WatchController: UIViewController, UITextViewDelegate {
                         if kind == "disconnected" { return }
                     }
                 }
-                guard shared.waitToTryAgain() else { return }
+                guard shared.turn.waitToTryAgain() else { return }
                 DispatchQueue.main.async { self?.trying() }
             } while !shared.isGone
         }
