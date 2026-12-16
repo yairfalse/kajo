@@ -125,18 +125,29 @@ struct LastTerminal: Codable {
 /// The first screen: where you were, and the machines this phone knows.
 final class HomeController: Page {
     private let list = UIStackView()
-    private let add = Press("Add a machine", .sun, icon: "plus")
+    private let add = Press("Add a machine", .sun, glyph: "+")
+
+    /// Home, as a shell writes it.
+    override var crumb: String { "~" }
     private var machines: [Machine] = []
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        add(Look.heading("Pick up the thread.", size: 30))
-        let plus = Press("Add a machine", .round, icon: "plus")
+        // The name as a prompt leaves it: typed, with the cursor after it.
+        let word = Look.label("kajo", font: Look.mono(34, .bold))
+        word.accessibilityTraits = .header
+        let banner = UIStackView(arrangedSubviews: [word, Cursor(width: 16, height: 30), UIView()])
+        banner.axis = .horizontal
+        banner.alignment = .center
+        banner.spacing = 6
+        add(banner)
+        add(Note("pick up the thread."))
+        let plus = Press("Add a machine", .round, glyph: "+")
         plus.addTarget(self, action: #selector(addMachine), for: .touchUpInside)
         beside(plus)
         list.axis = .vertical
-        list.spacing = 10
-        add(list)
+        list.spacing = 4
+        add(list, bleed: true)
         add.addTarget(self, action: #selector(addMachine), for: .touchUpInside)
         addAction(add)
     }
@@ -150,33 +161,42 @@ final class HomeController: Page {
     private func fill() {
         machines = Machine.all()
         list.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        func inset(_ part: UIView) -> UIView {
+            let held = UIView()
+            part.translatesAutoresizingMaskIntoConstraints = false
+            held.addSubview(part)
+            NSLayoutConstraint.activate([
+                part.topAnchor.constraint(equalTo: held.topAnchor), part.bottomAnchor.constraint(equalTo: held.bottomAnchor),
+                part.leadingAnchor.constraint(equalTo: held.leadingAnchor, constant: Look.margin),
+                part.trailingAnchor.constraint(equalTo: held.trailingAnchor, constant: -Look.margin),
+            ])
+            return held
+        }
         func section(_ name: String, right: String) {
             // A section starts after a wider gap.
             if let before = list.arrangedSubviews.last { list.setCustomSpacing(22, after: before) }
             let line = Line()
             line.set(name, right: right)
-            list.addArrangedSubview(line)
+            list.addArrangedSubview(inset(line))
         }
         if let (last, _) = LastTerminal.read() {
             section("Continue", right: Look.time(last.at))
-            let row = Row(last.name, under: last.address, icon: "terminal", mark: nil, first: true)
+            let row = Row(last.name, under: last.address, mark: nil)
             row.addTarget(self, action: #selector(openLast), for: .touchUpInside)
-            list.addArrangedSubview(Look.group([row]))
+            list.addArrangedSubview(row)
             let open = Press("Open terminal", .sun)
             open.addTarget(self, action: #selector(openLast), for: .touchUpInside)
-            list.addArrangedSubview(open)
+            list.addArrangedSubview(inset(open))
         }
         section("Machines", right: machines.isEmpty ? "" : "\(machines.count)")
-        let rows: [UIView] = machines.enumerated().map { at, machine in
-            let row = Row(machine.address, under: machine.user, icon: "server.rack", machine: true, first: at == 0)
+        for (at, machine) in machines.enumerated() {
+            let row = Row(machine.address, under: machine.user)
             row.tag = at
             row.addTarget(self, action: #selector(openMachine(_:)), for: .touchUpInside)
-            return row
+            list.addArrangedSubview(row)
         }
         if machines.isEmpty {
-            list.addArrangedSubview(Note("No machines yet. Add one by its address to watch its terminals."))
-        } else {
-            list.addArrangedSubview(Look.group(rows))
+            list.addArrangedSubview(inset(Note("no machines yet. add one by its address to watch its terminals.")))
         }
         // With no machine yet, adding one is the screen's one action.
         show(add, machines.isEmpty)
@@ -211,7 +231,7 @@ final class AddMachineController: Page, UITextFieldDelegate {
     private let changed = Note("", edge: Look.signal, color: Look.text)
     private let status = Note("")
     private let ask = Press("Ask the machine for its key", .sun)
-    private let pin = Press("Pin this key", .sun, icon: "checkmark.shield")
+    private let pin = Press("Pin this key", .sun)
     private let replace = Press("Replace the pin", .outline)
     private var authorized = ""
     /// The machine as asked, with the key it offered; nil until it has answered, and
@@ -235,7 +255,7 @@ final class AddMachineController: Page, UITextFieldDelegate {
         field.tintColor = Look.signal
         field.borderStyle = .none
         field.backgroundColor = Look.surface
-        field.layer.cornerRadius = 12
+        field.layer.cornerRadius = 6
         field.layer.cornerCurve = .continuous
         field.layer.borderWidth = 1
         field.layer.borderColor = Look.hair.cgColor
@@ -248,7 +268,7 @@ final class AddMachineController: Page, UITextFieldDelegate {
     /// A field under its label.
     private func labelled(_ label: String, _ field: UITextField) -> UIView {
         let title = UILabel()
-        title.attributedText = Look.small("  \(label)")
+        title.attributedText = Look.comment(label)
         title.isAccessibilityElement = false
         field.accessibilityLabel = label
         let stack = UIStackView(arrangedSubviews: [title, field])
@@ -259,7 +279,6 @@ final class AddMachineController: Page, UITextFieldDelegate {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        add(Look.heading("Add a machine", size: 30))
         for field in [address, user] {
             field.delegate = self
             field.addTarget(self, action: #selector(edited), for: .editingChanged)
@@ -271,7 +290,7 @@ final class AddMachineController: Page, UITextFieldDelegate {
         add(first)
         let boxed = UIView()
         boxed.backgroundColor = Look.surface
-        boxed.layer.cornerRadius = 12
+        boxed.layer.cornerRadius = 6
         boxed.layer.cornerCurve = .continuous
         boxed.layer.borderWidth = 1
         boxed.layer.borderColor = Look.hair.cgColor
@@ -285,7 +304,7 @@ final class AddMachineController: Page, UITextFieldDelegate {
         ])
         add(boxed)
         add(Note("Add this line to ~/.ssh/authorized_keys on the machine. The key was made on this phone and never leaves it."))
-        let copy = Press("Copy the line", .outline, icon: "doc.on.doc")
+        let copy = Press("Copy the line", .outline)
         copy.addTarget(self, action: #selector(copyLine), for: .touchUpInside)
         add(copy)
         let second = Line()
@@ -436,7 +455,7 @@ final class TerminalsController: Page {
     private let list = UIStackView()
     private let count = Line()
     private let note = Note("", edge: Look.quiet)
-    private let again = Press("Ask again", .outline, icon: "arrow.clockwise")
+    private let again = Press("Ask again", .outline, glyph: "↻")
     private let forget = Press("Forget this machine", .outline)
     private let sure = Note("", edge: Look.signal, color: Look.text)
     private let yes = Press("Yes, forget it", .outline)
@@ -445,6 +464,7 @@ final class TerminalsController: Page {
     private var whole = false
 
     override var name: String { "Terminals" }
+    override var crumb: String { Listing.plain(machine.address, most: 40) }
 
     init(machine: Machine) {
         self.machine = machine
@@ -455,12 +475,11 @@ final class TerminalsController: Page {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        head("Terminals", under: Listing.plain("\(machine.user)@\(machine.address)", most: 60))
         add(count)
         add(note)
         list.axis = .vertical
-        list.spacing = 6
-        add(list)
+        list.spacing = 0
+        add(list, bleed: true)
         again.addTarget(self, action: #selector(load), for: .touchUpInside)
         forget.addTarget(self, action: #selector(forgetMachine), for: .touchUpInside)
         yes.addTarget(self, action: #selector(forgetForGood), for: .touchUpInside)
@@ -500,7 +519,7 @@ final class TerminalsController: Page {
         rows = read.rows
         list.arrangedSubviews.forEach { $0.removeFromSuperview() }
         let lines: [UIView] = rows.enumerated().map { at, row in
-            let line = Row(row.name, under: row.state, icon: "terminal", first: at == 0)
+            let line = Row(row.name, under: row.state)
             line.tag = at
             line.addTarget(self, action: #selector(open(_:)), for: .touchUpInside)
             return line
@@ -538,7 +557,7 @@ final class TerminalsController: Page {
         show(note, !text.isEmpty)
         // A count is a whole list's. Where the machine was not reached, or its list is
         // partial or has entries that cannot be shown, only what is shown is said.
-        count.set("On this machine", right: asked == nil ? "" : whole ? "\(rows.count)" : "\(rows.count) shown")
+        count.set("Terminals of \(Listing.plain(machine.user, most: 24))", right: asked == nil ? "" : whole ? "\(rows.count)" : "\(rows.count) shown")
         if let asked {
             bar.set(
                 "List",
@@ -624,11 +643,11 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
     private var keyRow = UIStackView()
     private var hands = UIStackView()
     private let outcome = Note("", edge: Look.quiet)
-    private let write = Press("Write a follow-up", .sun, icon: "square.and.pencil")
-    private let send = Press("Send text", .go, icon: "arrow.up")
-    private let retry = Press("Try now", .outline, icon: "arrow.clockwise")
-    private let enter = Press("Return", .outline, icon: "return")
-    private let mic = Press("Speak", .outline, icon: "mic")
+    private let write = Press("Write a follow-up", .prompt)
+    private let send = Press("Send text", .go, glyph: "↑")
+    private let retry = Press("Try now", .outline, glyph: "↻")
+    private let enter = Press("Return", .outline, glyph: "⏎")
+    private let mic = Press("Speak", .outline, glyph: "●")
     private let shared = Shared()
     /// Every decision about sending; this screen only shows what it says.
     private var composing = Composing()
@@ -646,6 +665,7 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
     private var lastLive: Date?
 
     override var name: String { "Terminal" }
+    override var crumb: String { Listing.plain(called, most: 40) }
 
     /// Over a draft the swipe from the edge does nothing: it would leave the terminal
     /// and lose the draft, where the way back on the screen only closes the draft.
@@ -663,7 +683,6 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
     override func viewDidLoad() {
         super.viewDidLoad()
         LastTerminal.keep(machine, handle: handle, name: called)
-        head(called, under: Listing.plain(machine.address, most: 60))
         // A dot in the top bar: Paper and breathing while the screen is live.
         pulse.layer.cornerRadius = 4
         pulse.isAccessibilityElement = false
@@ -674,7 +693,7 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
         pulse.translatesAutoresizingMaskIntoConstraints = false
         holder.addSubview(pulse)
         NSLayoutConstraint.activate([
-            holder.widthAnchor.constraint(equalToConstant: 38), holder.heightAnchor.constraint(equalToConstant: 38),
+            holder.widthAnchor.constraint(equalToConstant: 12), holder.heightAnchor.constraint(equalToConstant: 38),
             pulse.centerXAnchor.constraint(equalTo: holder.centerXAnchor),
             pulse.centerYAnchor.constraint(equalTo: holder.centerYAnchor),
         ])
@@ -693,17 +712,16 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
         well.addGestureRecognizer(twice)
         wellHeight = well.heightAnchor.constraint(equalToConstant: 120)
         wellHeight?.isActive = true
-        add(Look.rule(), bleed: true)
         add(well, bleed: true)
         add(Look.rule(), bleed: true)
         add(stale)
 
         draftBox.backgroundColor = Look.surface
-        draftBox.layer.cornerRadius = 13
+        draftBox.layer.cornerRadius = 6
         draftBox.layer.cornerCurve = .continuous
         draftBox.layer.borderWidth = 1
         draftBox.layer.borderColor = Look.hair.cgColor
-        let prompt = Look.label("›", font: Look.mono(15), color: Look.quiet)
+        let prompt = Look.label("❯", font: Look.mono(15, .bold), color: Look.sun)
         prompt.isAccessibilityElement = false
         draft.font = Look.mono(15)
         draft.textColor = Look.text
@@ -734,7 +752,7 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
         ])
         prompt.setContentHuggingPriority(.required, for: .horizontal)
         prompt.setContentCompressionResistancePriority(.required, for: .horizontal)
-        to.text = "To \(called) on \(Listing.plain(machine.address, most: 80)). Kept on this screen only: closing the app loses it."
+        to.text = "# to \(called) on \(Listing.plain(machine.address, most: 80)). Kept on this screen only: closing the app loses it."
         add(draftTitle)
         add(to)
         add(draftBox)
@@ -955,7 +973,6 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
         // Seen once and not live now: what is shown is an old screen.
         let old = !live && grid != nil
         let size = grid.map { "\($0.columns) × \($0.rows)" } ?? ""
-        back(to: writing ? "Terminal" : backName)
         terminal.alpha = old ? 0.5 : 1
         pulse.backgroundColor = live ? Look.text : old ? Look.signal : Look.quiet
         if live, pulse.layer.animation(forKey: "live") == nil {
@@ -989,7 +1006,7 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
         // while something is on its way: its text is still in the draft.
         mic.isEnabled = dictation.isListening || (composing.sending == nil && composing.waiting == nil)
         mic.text = dictation.isListening ? "Stop" : "Speak"
-        mic.picture(dictation.isListening ? "stop.fill" : "mic")
+        mic.glyph = dictation.isListening ? "■" : "●"
         mic.said = dictation.isListening ? "Stop listening" : "Speak into the draft"
         // A draft taller than its box scrolls, so all of it can be read before sending.
         let tall = draft.sizeThatFits(CGSize(width: draft.bounds.width, height: .greatestFiniteMagnitude)).height
@@ -1005,13 +1022,6 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
         } else {
             bar.set("Wait", composing.status)
         }
-    }
-
-    /// What the way back calls the screen before this one.
-    private var backName: String {
-        guard let stack = navigationController?.viewControllers, let at = stack.firstIndex(of: self), at > 0
-        else { return "Kajo" }
-        return (stack[at - 1] as? Page)?.name ?? "Back"
     }
 
     private static func freshID() -> UInt64 {

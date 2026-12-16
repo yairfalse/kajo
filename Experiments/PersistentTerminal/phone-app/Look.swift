@@ -1,9 +1,9 @@
-// How Kajo's phone screens look (DESIGN.md's colours): Ink ground, Paper type, Sun for
-// the one action on a screen, Signal only as a mark beside words. The manner is a
-// developer tool's: lists grouped on a slightly raised surface, small system symbols,
-// a fixed bar on top, a status line at the bottom as an editor has one, and controls
-// that answer a touch. System fonts: sans for words a person reads and taps, mono for
-// what a machine wrote and for the status line. No glass and no gradients.
+// How Kajo's phone screens look (DESIGN.md's colours): the app is a terminal. Ink
+// ground, Paper type, and one face, the system's mono, for every word. A path on top
+// says where you are, as a prompt does; lists are lines with a gutter; labels are
+// comments; actions are keys; the one action of a screen is a Sun block; the cursor is
+// Signal's block and it blinks; a status line closes every screen, as tmux and vim
+// close theirs. No cards, glass, gradients or icons.
 //
 // Nothing here decides anything: these are the parts the screens in Machines.swift are
 // made of. Text from a host is shown as text and nothing else.
@@ -18,13 +18,13 @@ enum Look {
     static let onSun = UIColor(cgColor: RGB(0x17, 0x17, 0x17).cg)
     static let faint = UIColor(cgColor: RGB(0x3B, 0x38, 0x33).cg)
     static let bar = UIColor(cgColor: RGB(0x24, 0x22, 0x1F).cg)
-    /// What a group of rows, a field or a quiet button sits on, and what sits on that.
+    /// What a field or a key sits on, and what a touched line turns to.
     static let surface = UIColor(cgColor: RGB(0x22, 0x20, 0x1D).cg)
     static let raised = UIColor(cgColor: RGB(0x2E, 0x2B, 0x27).cg)
     /// A hairline: Paper, barely there.
-    static let hair = text.withAlphaComponent(0.09)
+    static let hair = text.withAlphaComponent(0.11)
     /// Space between a screen's edge and its words.
-    static let margin: CGFloat = 20
+    static let margin: CGFloat = 16
     /// The terminal's own font: never scaled, so a host's columns keep their width.
     static let terminal = UIFont.monospacedSystemFont(ofSize: 13, weight: .regular)
 
@@ -34,12 +34,7 @@ enum Look {
             for: .monospacedSystemFont(ofSize: size, weight: weight), maximumPointSize: size * 1.5)
     }
 
-    static func sans(_ size: CGFloat, _ weight: UIFont.Weight = .regular) -> UIFont {
-        UIFontMetrics(forTextStyle: .body).scaledFont(
-            for: .systemFont(ofSize: size, weight: weight), maximumPointSize: size * 1.5)
-    }
-
-    static func label(_ text: String, font: UIFont = sans(17), color: UIColor = Look.text) -> UILabel {
+    static func label(_ text: String, font: UIFont = mono(15), color: UIColor = Look.text) -> UILabel {
         let label = UILabel()
         label.text = text
         label.font = font
@@ -48,51 +43,17 @@ enum Look {
         return label
     }
 
-    /// A small quiet label over a group or a field.
-    static func small(_ text: String, color: UIColor = Look.quiet) -> NSAttributedString {
+    /// A comment, as a shell writes one: a quiet label over what follows.
+    static func comment(_ text: String, color: UIColor = Look.quiet) -> NSAttributedString {
         NSAttributedString(
-            string: text, attributes: [.font: sans(13, .medium), .kern: 0.1, .foregroundColor: color])
+            string: "# \(text.lowercased())", attributes: [.font: mono(12), .foregroundColor: color])
     }
 
-    /// A system symbol, drawn small and in one colour.
-    static func symbol(_ name: String, size: CGFloat = 15, weight: UIImage.SymbolWeight = .medium, color: UIColor = Look.text) -> UIImageView {
-        let view = UIImageView(
-            image: UIImage(systemName: name, withConfiguration: UIImage.SymbolConfiguration(pointSize: size, weight: weight)))
-        view.tintColor = color
-        view.contentMode = .center
-        view.isAccessibilityElement = false
-        view.setContentHuggingPriority(.required, for: .horizontal)
-        view.setContentCompressionResistancePriority(.required, for: .horizontal)
-        return view
-    }
-
-    /// Rows as one group: a raised surface with round corners and a hairline around it.
+    /// Lines one under another, with nothing between them: a terminal's list.
     static func group(_ parts: [UIView]) -> UIView {
         let stack = UIStackView(arrangedSubviews: parts)
         stack.axis = .vertical
-        stack.backgroundColor = surface
-        stack.layer.cornerRadius = 14
-        stack.layer.cornerCurve = .continuous
-        stack.layer.borderWidth = 1
-        stack.layer.borderColor = hair.cgColor
-        stack.clipsToBounds = true
         return stack
-    }
-
-    /// A heading: heavy and tight.
-    static func heading(_ text: String, size: CGFloat) -> UILabel {
-        let label = UILabel()
-        label.numberOfLines = 0
-        label.lineBreakMode = .byCharWrapping
-        label.accessibilityTraits = .header
-        title(label, text, size: size)
-        return label
-    }
-
-    static func title(_ label: UILabel, _ text: String, size: CGFloat) {
-        label.attributedText = NSAttributedString(
-            string: text,
-            attributes: [.font: sans(size, .bold), .kern: -0.025 * size, .foregroundColor: Look.text])
     }
 
     static func rule(_ color: UIColor = Look.hair) -> UIView {
@@ -119,8 +80,38 @@ enum Look {
     }
 }
 
-/// A group's label: quiet words on the left, a quieter word on the right; a Signal
-/// block may stand before the words.
+/// Signal's block where the next character would go. It blinks while it is on screen.
+final class Cursor: UIView {
+    init(width: CGFloat = 9, height: CGFloat = 18) {
+        super.init(frame: .zero)
+        backgroundColor = Look.signal
+        isAccessibilityElement = false
+        NSLayoutConstraint.activate([
+            widthAnchor.constraint(equalToConstant: width), heightAnchor.constraint(equalToConstant: height),
+        ])
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(blink), name: UIApplication.didBecomeActiveNotification, object: nil)
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        blink()
+    }
+
+    @objc private func blink() {
+        layer.removeAnimation(forKey: "blink")
+        guard window != nil, !UIAccessibility.isReduceMotionEnabled else { return }
+        let blink = CAKeyframeAnimation(keyPath: "opacity")
+        (blink.values, blink.keyTimes, blink.calculationMode) = ([1, 1, 0, 0], [0, 0.55, 0.55, 1], .discrete)
+        (blink.duration, blink.repeatCount) = (1.1, .infinity)
+        layer.add(blink, forKey: "blink")
+    }
+}
+
+/// A comment over what follows it: quiet words on the left, a quieter word on the
+/// right; a Signal block may stand before the words.
 final class Line: UIView {
     private let block = Look.block()
     private let left = UILabel()
@@ -139,10 +130,10 @@ final class Line: UIView {
         words.translatesAutoresizingMaskIntoConstraints = false
         addSubview(words)
         NSLayoutConstraint.activate([
-            words.topAnchor.constraint(equalTo: topAnchor, constant: 6),
+            words.topAnchor.constraint(equalTo: topAnchor, constant: 4),
             words.bottomAnchor.constraint(equalTo: bottomAnchor),
-            words.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4),
-            words.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
+            words.leadingAnchor.constraint(equalTo: leadingAnchor),
+            words.trailingAnchor.constraint(equalTo: trailingAnchor),
         ])
         block.isHidden = true
     }
@@ -150,7 +141,7 @@ final class Line: UIView {
     required init?(coder: NSCoder) { nil }
 
     func set(_ words: String, right: String = "", attention: Bool = false) {
-        left.attributedText = Look.small(words)
+        left.attributedText = Look.comment(words)
         left.accessibilityLabel = words
         left.accessibilityTraits = .header
         self.right.attributedText = NSAttributedString(
@@ -161,8 +152,8 @@ final class Line: UIView {
     }
 }
 
-/// Small mono words, with a rule down their left side when they are a note about the
-/// thing above them.
+/// Quiet words, with a rule down their left side when they are a note about the thing
+/// above them.
 final class Note: UIView {
     private let label = UILabel()
     private let edge = UIView()
@@ -175,12 +166,12 @@ final class Note: UIView {
     /// `anywhere` breaks a line at any character, for what a machine wrote: a key, a
     /// fingerprint, a terminal's row.
     init(
-        _ text: String = "", edge: UIColor? = nil, font: UIFont? = nil, color: UIColor = Look.quiet,
+        _ text: String = "", edge: UIColor? = nil, font: UIFont = Look.mono(13), color: UIColor = Look.quiet,
         anywhere: Bool = false
     ) {
         super.init(frame: .zero)
         label.text = text
-        label.font = font ?? (anywhere ? Look.mono(13) : Look.sans(15))
+        label.font = font
         label.textColor = color
         label.numberOfLines = 0
         label.lineBreakMode = anywhere ? .byCharWrapping : .byWordWrapping
@@ -194,7 +185,7 @@ final class Note: UIView {
             self.edge.topAnchor.constraint(equalTo: topAnchor),
             self.edge.bottomAnchor.constraint(equalTo: bottomAnchor),
             self.edge.widthAnchor.constraint(equalToConstant: 2),
-            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: edge == nil ? 0 : 14),
+            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: edge == nil ? 0 : 12),
             label.trailingAnchor.constraint(equalTo: trailingAnchor),
             label.topAnchor.constraint(equalTo: topAnchor), label.bottomAnchor.constraint(equalTo: bottomAnchor),
         ])
@@ -203,24 +194,27 @@ final class Note: UIView {
     required init?(coder: NSCoder) { nil }
 }
 
-/// Something to tap, drawn by Kajo: it gives a little under the finger.
+/// Something to tap, drawn by Kajo as a terminal would: a block or a key. It gives a
+/// little under the finger.
 final class Press: UIControl {
     enum Kind {
-        /// The one action of a screen: a Sun block, its symbol at the right.
+        /// The one action of a screen: a Sun block, a mark at its right.
         case sun
         /// The same, in a row with others: centred.
         case go
-        /// Any other action: a quiet block.
+        /// Any other action: a key with a hairline around it.
         case outline
         /// A key of the key row.
         case key
-        /// A symbol alone in a circle: the way back, or adding.
+        /// A command line to tap: a prompt, quiet words and the cursor.
+        case prompt
+        /// A mark alone: something small beside the path.
         case round
     }
 
     private let label = UILabel()
+    private let mark = UILabel()
     private let kind: Kind
-    private var picture: UIImageView?
 
     var text: String {
         didSet { show() }
@@ -231,55 +225,64 @@ final class Press: UIControl {
         didSet { show() }
     }
 
-    init(_ text: String, _ kind: Kind, icon: String? = nil) {
+    /// The mark beside the words: one or two characters, as a terminal has them.
+    var glyph: String? {
+        didSet { show() }
+    }
+
+    init(_ text: String, _ kind: Kind, glyph: String? = nil) {
         (self.text, self.kind) = (text, kind)
+        self.glyph = glyph ?? (kind == .sun ? "⏎" : kind == .prompt ? "❯" : nil)
         super.init(frame: .zero)
         isAccessibilityElement = true
         accessibilityTraits = .button
         let onSun = kind == .sun || kind == .go
-        let ink = onSun ? Look.onSun : Look.text
-        let name = icon ?? (kind == .sun ? "arrow.right" : nil)
-        if let name {
-            picture = Look.symbol(name, size: kind == .round ? 16 : 15, weight: .semibold, color: kind == .round ? Look.text : ink)
-        }
-        var height: CGFloat = 50
-        backgroundColor = onSun ? Look.sun : kind == .key ? Look.raised : Look.surface
-        layer.cornerRadius = 13
+        backgroundColor = onSun ? Look.sun : kind == .key || kind == .prompt ? Look.surface : .clear
+        layer.cornerRadius = 6
         layer.cornerCurve = .continuous
-        if !onSun {
+        if kind == .outline || kind == .key || kind == .prompt {
             layer.borderWidth = 1
             layer.borderColor = Look.hair.cgColor
         }
+        mark.setContentHuggingPriority(.required, for: .horizontal)
+        mark.setContentCompressionResistancePriority(.required, for: .horizontal)
+        mark.isAccessibilityElement = false
         label.isHidden = kind == .round
-        let content = UIStackView(arrangedSubviews: kind == .sun ? [label] : ([picture, label] as [UIView?]).compactMap { $0 })
+        var parts: [UIView] = kind == .sun ? [label] : [mark, label]
+        if kind == .prompt { parts.insert(Cursor(width: 8, height: 17), at: 1) }
+        let content = UIStackView(arrangedSubviews: parts)
         content.axis = .horizontal
         content.alignment = .center
-        content.spacing = 8
+        content.spacing = kind == .prompt ? 9 : 7
         content.isUserInteractionEnabled = false
         content.translatesAutoresizingMaskIntoConstraints = false
         addSubview(content)
+        var height: CGFloat = 46
         switch kind {
         case .sun:
-            height = 52
-            NSLayoutConstraint.activate([content.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 18)])
-            if let picture {
-                picture.translatesAutoresizingMaskIntoConstraints = false
-                addSubview(picture)
-                NSLayoutConstraint.activate([
-                    picture.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -18),
-                    picture.centerYAnchor.constraint(equalTo: centerYAnchor),
-                    content.trailingAnchor.constraint(lessThanOrEqualTo: picture.leadingAnchor, constant: -8),
-                ])
-            }
-        case .round:
-            height = 38
-            layer.cornerRadius = 19
+            height = 50
+            mark.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(mark)
             NSLayoutConstraint.activate([
-                widthAnchor.constraint(equalToConstant: 38), content.centerXAnchor.constraint(equalTo: centerXAnchor),
+                content.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
+                mark.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -14),
+                mark.centerYAnchor.constraint(equalTo: centerYAnchor),
+                content.trailingAnchor.constraint(lessThanOrEqualTo: mark.leadingAnchor, constant: -8),
+            ])
+        case .prompt:
+            height = 50
+            NSLayoutConstraint.activate([
+                content.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
+                content.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -12),
+            ])
+        case .round:
+            height = 40
+            NSLayoutConstraint.activate([
+                widthAnchor.constraint(greaterThanOrEqualToConstant: 40),
+                content.centerXAnchor.constraint(equalTo: centerXAnchor),
             ])
         case .outline, .key, .go:
-            height = kind == .key ? 42 : 50
-            layer.cornerRadius = kind == .key ? 9 : 13
+            height = kind == .key ? 40 : 46
             NSLayoutConstraint.activate([
                 content.centerXAnchor.constraint(equalTo: centerXAnchor),
                 content.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor, constant: 4),
@@ -303,18 +306,19 @@ final class Press: UIControl {
 
     private func show() {
         accessibilityLabel = said ?? text
-        label.text = text
+        // Keys keep their capitals (Tab, Esc); words are written as a shell writes them.
+        label.text = kind == .key ? text : text.lowercased()
+        mark.text = glyph
+        mark.isHidden = glyph == nil
+        let onSun = kind == .sun || kind == .go
         switch kind {
-        case .sun, .go: (label.font, label.textColor) = (Look.sans(16, .semibold), Look.onSun)
-        case .outline, .round: (label.font, label.textColor) = (Look.sans(15, .medium), Look.text)
+        case .sun, .go: (label.font, label.textColor) = (Look.mono(15, .bold), Look.onSun)
+        case .outline, .round: (label.font, label.textColor) = (Look.mono(14, .medium), Look.text)
         case .key: (label.font, label.textColor) = (Look.mono(14, .medium), Look.text)
+        case .prompt: (label.font, label.textColor) = (Look.mono(15), Look.quiet)
         }
-    }
-
-    /// The symbol shown, where it changes with what the button does.
-    func picture(_ name: String) {
-        picture?.image = UIImage(
-            systemName: name, withConfiguration: UIImage.SymbolConfiguration(pointSize: 15, weight: .semibold))
+        mark.font = Look.mono(kind == .round ? 20 : 15, .bold)
+        mark.textColor = onSun ? Look.onSun : kind == .prompt ? Look.sun : kind == .round ? Look.text : Look.quiet
     }
 
     /// A tap is felt as well as seen. Nothing depends on it.
@@ -326,11 +330,11 @@ final class Press: UIControl {
         accessibilityTraits = isEnabled ? .button : [.button, .notEnabled]
         let down = isHighlighted && isEnabled
         UIView.animate(
-            withDuration: down ? 0.08 : 0.3, delay: 0, usingSpringWithDamping: 0.6, initialSpringVelocity: 0,
+            withDuration: down ? 0.06 : 0.25, delay: 0, usingSpringWithDamping: 0.7, initialSpringVelocity: 0,
             options: [.allowUserInteraction, .beginFromCurrentState]
         ) {
-            self.alpha = !self.isEnabled ? 0.35 : down ? 0.8 : 1
-            self.transform = down ? CGAffineTransform(scaleX: 0.96, y: 0.96) : .identity
+            self.alpha = !self.isEnabled ? 0.35 : down ? 0.75 : 1
+            self.transform = down ? CGAffineTransform(scaleX: 0.97, y: 0.97) : .identity
         }
     }
 
@@ -343,48 +347,47 @@ final class Press: UIControl {
     }
 }
 
-/// A row of a group: a symbol on a small tile, a name, a quieter line under it and a
-/// mark at the right. A machine's address is set in mono, as the machine wrote it.
+/// A line of a list: a gutter, a name, a quieter word under it and a mark at the
+/// right. Under the finger the line lights and the gutter shows the prompt, as the
+/// chosen line of a terminal's list does.
 final class Row: UIControl {
-    init(_ name: String, under: String, icon: String, machine: Bool = false, mark: String? = "chevron.right", first: Bool = false) {
+    private let gutter = Look.label("❯", font: Look.mono(15, .bold), color: Look.sun)
+
+    init(_ name: String, under: String, mark: String? = "›") {
         super.init(frame: .zero)
-        let tile = Look.symbol(icon, size: 14, color: Look.text)
-        tile.backgroundColor = Look.raised
-        tile.layer.cornerRadius = 9
-        tile.layer.cornerCurve = .continuous
-        NSLayoutConstraint.activate([
-            tile.widthAnchor.constraint(equalToConstant: 34), tile.heightAnchor.constraint(equalToConstant: 34),
-        ])
-        let title = Look.label(name, font: machine ? Look.mono(15, .medium) : Look.sans(16, .medium))
+        gutter.alpha = 0
+        gutter.isAccessibilityElement = false
+        gutter.setContentHuggingPriority(.required, for: .horizontal)
+        gutter.setContentCompressionResistancePriority(.required, for: .horizontal)
+        let title = Look.label(name, font: Look.mono(16, .medium))
         title.lineBreakMode = .byCharWrapping
-        let detail = Look.label(under, font: Look.sans(13), color: Look.quiet)
+        let detail = Look.label(under, font: Look.mono(12), color: Look.quiet)
         detail.lineBreakMode = .byCharWrapping
         detail.isHidden = under.isEmpty
         let words = UIStackView(arrangedSubviews: [title, detail])
         words.axis = .vertical
         words.spacing = 2
-        var parts: [UIView] = [tile, words]
-        if let mark { parts.append(Look.symbol(mark, size: 12, weight: .semibold, color: Look.quiet)) }
+        var parts: [UIView] = [gutter, words]
+        if let mark {
+            let end = Look.label(mark, font: Look.mono(16), color: Look.quiet)
+            end.isAccessibilityElement = false
+            end.setContentHuggingPriority(.required, for: .horizontal)
+            end.setContentCompressionResistancePriority(.required, for: .horizontal)
+            parts.append(end)
+        }
         let row = UIStackView(arrangedSubviews: parts)
         row.axis = .horizontal
-        row.alignment = .center
-        row.spacing = 12
+        row.alignment = .firstBaseline
+        row.spacing = 8
         row.isUserInteractionEnabled = false
-        let over = Look.rule()
-        over.isHidden = first
-        for part in [row, over] as [UIView] {
-            part.translatesAutoresizingMaskIntoConstraints = false
-            addSubview(part)
-        }
+        row.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(row)
         NSLayoutConstraint.activate([
-            row.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
-            row.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -14),
-            row.topAnchor.constraint(equalTo: topAnchor, constant: 11),
-            row.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -11),
-            over.leadingAnchor.constraint(equalTo: words.leadingAnchor),
-            over.trailingAnchor.constraint(equalTo: trailingAnchor),
-            over.topAnchor.constraint(equalTo: topAnchor),
-            heightAnchor.constraint(greaterThanOrEqualToConstant: 58),
+            row.leadingAnchor.constraint(equalTo: leadingAnchor, constant: Look.margin),
+            row.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -Look.margin),
+            row.topAnchor.constraint(equalTo: topAnchor, constant: 9),
+            row.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -9),
+            heightAnchor.constraint(greaterThanOrEqualToConstant: 52),
         ])
         isAccessibilityElement = true
         accessibilityTraits = .button
@@ -395,8 +398,10 @@ final class Row: UIControl {
 
     override var isHighlighted: Bool {
         didSet {
-            UIView.animate(withDuration: isHighlighted ? 0.05 : 0.25) {
+            if isHighlighted { UISelectionFeedbackGenerator().selectionChanged() }
+            UIView.animate(withDuration: isHighlighted ? 0.04 : 0.3) {
                 self.backgroundColor = self.isHighlighted ? Look.raised : .clear
+                self.gutter.alpha = self.isHighlighted ? 1 : 0
             }
         }
     }
@@ -411,18 +416,9 @@ final class StatusLine: UIView {
 
     init() {
         super.init(frame: .zero)
-        backgroundColor = Look.ground
-        let top = Look.rule()
-        top.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(top)
-        NSLayoutConstraint.activate([
-            top.topAnchor.constraint(equalTo: topAnchor), top.leadingAnchor.constraint(equalTo: leadingAnchor),
-            top.trailingAnchor.constraint(equalTo: trailingAnchor),
-        ])
+        backgroundColor = Look.bar
         let plate = UIView()
         plate.backgroundColor = Look.text
-        plate.layer.cornerRadius = 5
-        plate.layer.cornerCurve = .continuous
         rest.lineBreakMode = .byTruncatingTail
         rest.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         for part in [plate, mode, block, rest] as [UIView] {
@@ -430,14 +426,13 @@ final class StatusLine: UIView {
             addSubview(part)
         }
         NSLayoutConstraint.activate([
-            heightAnchor.constraint(greaterThanOrEqualToConstant: 34),
-            plate.leadingAnchor.constraint(equalTo: leadingAnchor, constant: Look.margin),
-            plate.topAnchor.constraint(equalTo: mode.topAnchor, constant: -3),
-            plate.bottomAnchor.constraint(equalTo: mode.bottomAnchor, constant: 3),
-            mode.leadingAnchor.constraint(equalTo: plate.leadingAnchor, constant: 7),
-            mode.trailingAnchor.constraint(equalTo: plate.trailingAnchor, constant: -7),
-            mode.topAnchor.constraint(equalTo: topAnchor, constant: 10),
-            mode.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -8),
+            heightAnchor.constraint(greaterThanOrEqualToConstant: 28),
+            plate.leadingAnchor.constraint(equalTo: leadingAnchor), plate.topAnchor.constraint(equalTo: topAnchor),
+            plate.bottomAnchor.constraint(equalTo: bottomAnchor),
+            mode.leadingAnchor.constraint(equalTo: plate.leadingAnchor, constant: Look.margin),
+            mode.trailingAnchor.constraint(equalTo: plate.trailingAnchor, constant: -10),
+            mode.topAnchor.constraint(equalTo: topAnchor, constant: 7),
+            mode.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -7),
             block.leadingAnchor.constraint(equalTo: plate.trailingAnchor, constant: 10),
             block.centerYAnchor.constraint(equalTo: centerYAnchor),
             rest.centerYAnchor.constraint(equalTo: centerYAnchor),
@@ -457,9 +452,9 @@ final class StatusLine: UIView {
     func set(_ mode: String, _ rest: String, attention: Bool = false) {
         self.mode.attributedText = NSAttributedString(
             string: mode.uppercased(),
-            attributes: [.font: Look.mono(10, .bold), .kern: 0.6, .foregroundColor: Look.ground])
+            attributes: [.font: Look.mono(11, .bold), .kern: 0.4, .foregroundColor: Look.ground])
         self.rest.attributedText = NSAttributedString(
-            string: rest, attributes: [.font: Look.mono(11), .kern: 0.2, .foregroundColor: Look.quiet])
+            string: rest, attributes: [.font: Look.mono(11), .foregroundColor: Look.text])
         block.isHidden = !attention
         alone?.isActive = !attention
         beside?.isActive = attention
@@ -468,21 +463,23 @@ final class StatusLine: UIView {
     }
 }
 
-/// Every screen: a fixed bar on top with the way back, a name and one thing to do; the
-/// words in a scroll view; the actions under them; and the status line at the bottom,
-/// above the keyboard when it is up.
+/// Every screen: on top the path to it, as a prompt has one, which is also the way
+/// back; the words in a scroll view; the actions under them; and the status line at
+/// the bottom, above the keyboard when it is up.
 class Page: UIViewController {
     let bar = StatusLine()
     let scroll = UIScrollView()
     private let body = UIStackView()
     private let foot = UIStackView()
-    private let way = Press("Back", .round, icon: "chevron.left")
-    private let named = UILabel()
-    private let under = UILabel()
+    private let way = UIControl()
+    private let path = UILabel()
     private let side = UIStackView()
 
     /// What a later screen's way back calls this one.
     var name: String { "Kajo" }
+
+    /// This screen's part of the path on top.
+    var crumb: String { name.lowercased() }
 
     /// Whether the swipe from the edge leaves this screen now (main.swift asks).
     var swipesBack: Bool { true }
@@ -496,30 +493,24 @@ class Page: UIViewController {
         body.axis = .vertical
         body.spacing = 10
         foot.axis = .vertical
-        foot.spacing = 10
+        foot.spacing = 8
         way.addTarget(self, action: #selector(wayBack), for: .touchUpInside)
-        way.isHidden = true
-        named.font = Look.sans(16, .semibold)
-        named.textColor = Look.text
-        named.textAlignment = .center
-        named.lineBreakMode = .byTruncatingMiddle
-        under.font = Look.mono(11)
-        under.textColor = Look.quiet
-        under.textAlignment = .center
-        under.lineBreakMode = .byTruncatingMiddle
-        let names = UIStackView(arrangedSubviews: [named, under])
-        names.axis = .vertical
-        names.spacing = 1
-        names.isAccessibilityElement = true
-        names.accessibilityTraits = .header
+        way.addTarget(self, action: #selector(wayTouched), for: [.touchDown, .touchUpInside, .touchUpOutside, .touchCancel])
+        way.isAccessibilityElement = true
+        way.accessibilityTraits = .header
+        path.lineBreakMode = .byTruncatingHead
+        path.isUserInteractionEnabled = false
         side.axis = .horizontal
         side.spacing = 8
         side.alignment = .center
         let head = UIView()
+        let under = Look.rule()
         // The status line's ground runs on to the bottom edge of the phone.
         let ground = UIView()
-        ground.backgroundColor = Look.ground
-        for part in [way, names, side] as [UIView] {
+        ground.backgroundColor = Look.bar
+        path.translatesAutoresizingMaskIntoConstraints = false
+        way.addSubview(path)
+        for part in [way, side, under] as [UIView] {
             part.translatesAutoresizingMaskIntoConstraints = false
             head.addSubview(part)
         }
@@ -531,19 +522,22 @@ class Page: UIViewController {
         scroll.addSubview(body)
         let safe = view.safeAreaLayoutGuide
         NSLayoutConstraint.activate([
-            head.topAnchor.constraint(equalTo: safe.topAnchor, constant: 4),
-            head.leadingAnchor.constraint(equalTo: safe.leadingAnchor, constant: Look.margin),
-            head.trailingAnchor.constraint(equalTo: safe.trailingAnchor, constant: -Look.margin),
+            head.topAnchor.constraint(equalTo: safe.topAnchor),
+            head.leadingAnchor.constraint(equalTo: safe.leadingAnchor),
+            head.trailingAnchor.constraint(equalTo: safe.trailingAnchor),
             head.heightAnchor.constraint(equalToConstant: 44),
             way.leadingAnchor.constraint(equalTo: head.leadingAnchor),
-            way.centerYAnchor.constraint(equalTo: head.centerYAnchor),
-            side.trailingAnchor.constraint(equalTo: head.trailingAnchor),
+            way.topAnchor.constraint(equalTo: head.topAnchor), way.bottomAnchor.constraint(equalTo: head.bottomAnchor),
+            way.trailingAnchor.constraint(equalTo: side.leadingAnchor, constant: -8),
+            path.leadingAnchor.constraint(equalTo: way.leadingAnchor, constant: Look.margin),
+            path.trailingAnchor.constraint(lessThanOrEqualTo: way.trailingAnchor),
+            path.centerYAnchor.constraint(equalTo: way.centerYAnchor),
+            side.trailingAnchor.constraint(equalTo: head.trailingAnchor, constant: -Look.margin),
             side.centerYAnchor.constraint(equalTo: head.centerYAnchor),
-            names.centerXAnchor.constraint(equalTo: head.centerXAnchor),
-            names.centerYAnchor.constraint(equalTo: head.centerYAnchor),
-            names.leadingAnchor.constraint(greaterThanOrEqualTo: head.leadingAnchor, constant: 48),
-            names.trailingAnchor.constraint(lessThanOrEqualTo: side.leadingAnchor, constant: -8),
-            scroll.topAnchor.constraint(equalTo: head.bottomAnchor, constant: 6),
+            under.leadingAnchor.constraint(equalTo: head.leadingAnchor),
+            under.trailingAnchor.constraint(equalTo: head.trailingAnchor),
+            under.bottomAnchor.constraint(equalTo: head.bottomAnchor),
+            scroll.topAnchor.constraint(equalTo: head.bottomAnchor),
             ground.topAnchor.constraint(equalTo: bar.topAnchor),
             ground.bottomAnchor.constraint(equalTo: view.bottomAnchor),
             ground.leadingAnchor.constraint(equalTo: view.leadingAnchor),
@@ -551,7 +545,7 @@ class Page: UIViewController {
             scroll.leadingAnchor.constraint(equalTo: safe.leadingAnchor),
             scroll.trailingAnchor.constraint(equalTo: safe.trailingAnchor),
             scroll.bottomAnchor.constraint(equalTo: foot.topAnchor, constant: -8),
-            body.topAnchor.constraint(equalTo: scroll.contentLayoutGuide.topAnchor),
+            body.topAnchor.constraint(equalTo: scroll.contentLayoutGuide.topAnchor, constant: 12),
             body.bottomAnchor.constraint(equalTo: scroll.contentLayoutGuide.bottomAnchor, constant: -8),
             body.leadingAnchor.constraint(equalTo: scroll.frameLayoutGuide.leadingAnchor),
             body.trailingAnchor.constraint(equalTo: scroll.frameLayoutGuide.trailingAnchor),
@@ -564,29 +558,36 @@ class Page: UIViewController {
         ])
     }
 
+    @objc private func wayTouched() {
+        path.alpha = way.isTracking ? 0.5 : 1
+    }
+
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
         navigationController?.setNavigationBarHidden(true, animated: false)
-        if let stack = navigationController?.viewControllers, let at = stack.firstIndex(of: self), at > 0 {
-            back(to: (stack[at - 1] as? Page)?.name ?? "Back")
-        }
+        trace()
     }
 
-    /// Names the way back; the swipe from the edge stays (main.swift keeps its gesture).
-    func back(to name: String) {
-        way.said = "Back to \(name)"
-        way.isHidden = false
+    /// Writes the path: the screens before this one, quiet, then this one. With a
+    /// screen before it, the path is the way back and starts with its mark.
+    func trace() {
+        let stack = navigationController?.viewControllers ?? [self]
+        let before = stack.prefix { $0 !== self }.compactMap { ($0 as? Page)?.crumb }
+        let line = NSMutableAttributedString()
+        let (quiet, plain) = (
+            [NSAttributedString.Key.font: Look.mono(14), .foregroundColor: Look.quiet],
+            [NSAttributedString.Key.font: Look.mono(14, .bold), .foregroundColor: Look.text]
+        )
+        if !before.isEmpty { line.append(NSAttributedString(string: "‹ ", attributes: plain)) }
+        for part in before { line.append(NSAttributedString(string: "\(part) / ", attributes: quiet)) }
+        line.append(NSAttributedString(string: crumb, attributes: plain))
+        path.attributedText = line
+        way.isUserInteractionEnabled = !before.isEmpty
+        way.accessibilityTraits = before.isEmpty ? .header : [.header, .button]
+        way.accessibilityLabel = before.isEmpty ? crumb : "\(crumb). Back to \(before.last ?? "the screen before")"
     }
 
-    /// The name in the top bar, and a machine's word under it.
-    func head(_ name: String, under detail: String = "") {
-        named.text = name
-        under.text = detail
-        under.isHidden = detail.isEmpty
-        named.superview?.accessibilityLabel = detail.isEmpty ? name : "\(name), \(detail)"
-    }
-
-    /// Something at the right of the top bar.
+    /// Something at the right of the path.
     func beside(_ part: UIView) {
         side.addArrangedSubview(part)
     }
