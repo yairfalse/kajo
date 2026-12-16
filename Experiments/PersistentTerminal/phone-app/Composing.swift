@@ -35,6 +35,8 @@ struct Composing {
     /// What waits for control to be granted.
     private(set) var waiting: Intent?
     private(set) var status = "Connecting…"
+    /// The screen's state in the host's word, "Live" for the live one.
+    private var shown = "Live"
     private(set) var outcome = ""
 
     /// Whether anything may be sent now. The host types nothing while a submission is
@@ -98,7 +100,7 @@ struct Composing {
         guard controller || waited else { return }
         try? act(["act": "release"])
         controller = false
-        if connected { status = "Live · Read only" }
+        if connected { status = "\(shown) · Read only" }
     }
 
     /// An event from the session. `inFront` is whether the app is on screen, not in the background;
@@ -110,14 +112,15 @@ struct Composing {
         case "screen":
             let live = event["status"] as? String ?? ""
             connected = live == "live"
-            status = "\(connected ? "Live" : live) · \(controller ? "You have control" : "Read only")"
+            shown = connected ? "Live" : live
+            status = "\(shown) · \(controller ? "You have control" : "Read only")"
             if !connected, waiting != nil {
                 waiting = nil
                 outcome = "Not sent: the terminal is no longer live."
             }
         case "role":
             controller = event["role"] as? String == "controller"
-            status = controller ? "Live · You have control" : "Live · Read only"
+            status = "\(shown) · \(controller ? "You have control" : "Read only")"
             guard controller else { break }
             if !inFront {
                 // Granted while the app is not in front: given straight back, nothing sent.
@@ -125,7 +128,7 @@ struct Composing {
                 waiting = nil
                 try? act(["act": "release"])
                 controller = false
-                status = "Live · Read only"
+                status = "\(shown) · Read only"
             } else if let next = waiting {
                 waiting = nil
                 send(next, id: id, act: act)
@@ -237,9 +240,10 @@ enum Listing {
         }
         // The machine's own warnings, with or without the partial mark.
         let warnings = (list["warnings"] as? [Any] ?? []).map { plain("\($0)", most: 200) }
-        notes += warnings.prefix(5)
-        if warnings.count > 5 {
-            notes.append("and \(warnings.count - 5) more warning\(warnings.count == 6 ? "" : "s")")
+        // All of them, so the reasons for a gap can be read; past a hundred, counted.
+        notes += warnings.prefix(100)
+        if warnings.count > 100 {
+            notes.append("and \(warnings.count - 100) more warning\(warnings.count == 101 ? "" : "s")")
         }
         if listed.isEmpty, notes.isEmpty { notes.append("This machine has no terminals.") }
         return (rows, notes.joined(separator: "\n"))

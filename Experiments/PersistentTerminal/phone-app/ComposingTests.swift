@@ -292,6 +292,12 @@ enum PhoneLogicTests {
             b.granted()
             b.take(["event": "screen", "status": "last-seen"])
             check(b.composing.status == "last-seen · You have control", b.composing.status)
+            // A change of role does not call a past screen live.
+            b.take(["event": "role", "role": "observer"])
+            check(b.composing.status == "last-seen · Read only", b.composing.status)
+            b.take(["event": "screen", "status": "ended"])
+            b.granted()
+            check(b.composing.status == "ended · You have control", b.composing.status)
             let c = Bench()
             c.take(["event": "failed", "why": "the host refused the key"])
             check(c.composing.status == "the host refused the key", c.composing.status)
@@ -403,9 +409,14 @@ enum PhoneLogicTests {
             check(read.rows[0].name == "a[2Jbc", read.rows[0].name)
             check(read.rows[0].state.count == 80, "\(read.rows[0].state.count)")
             let lines = read.note.split(separator: "\n").map(String.init)
-            check(lines.count == 1 + 5 + 1, "\(lines.count) lines")
-            check(lines[1].count == 200 && lines[2] == "xy", "\(lines[1].count), \(lines[2])")
-            check(lines.last == "and 18 more warnings", lines.last ?? "")
+            // Every warning is kept, each as one bounded line.
+            check(lines.count == 1 + 23, "\(lines.count) lines")
+            check(lines[1].count == 200 && lines[2] == "xy" && lines[3] == "3", "\(lines[1].count), \(lines[2])")
+            check(lines.last == "w", lines.last ?? "")
+            // Past a hundred the rest is counted.
+            let many = Listing.read(["list": ["terminals": [], "warnings": Array(repeating: "w", count: 130)]])
+            let said = many.note.split(separator: "\n").map(String.init)
+            check(said.count == 101 && said.last == "and 30 more warnings", "\(said.count): \(said.last ?? "")")
         }
 
         test("line breaks in a draft are counted, since each presses Return") {
