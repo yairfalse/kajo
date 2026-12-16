@@ -178,14 +178,15 @@ final class HomeController: Page {
         var number = 0
         func section(_ name: String, right: String) {
             number += 1
-            if number > 1 { list.addArrangedSubview(Look.rule()) }
+            // A section starts after a wider gap: the rows above it end in their own rule.
+            if let before = list.arrangedSubviews.last { list.setCustomSpacing(26, after: before) }
             let line = Line()
             line.set(name, number: String(format: "%02d", number), right: right)
             list.addArrangedSubview(line)
         }
         if let (last, _) = LastTerminal.read() {
             section("Where you were", right: Look.time(last.at))
-            let row = Row(last.name, under: last.address, state: "")
+            let row = Row(last.name, under: last.address, state: "", ruled: false)
             row.addTarget(self, action: #selector(openLast), for: .touchUpInside)
             list.addArrangedSubview(row)
             let open = Press("Open terminal", .sun)
@@ -202,7 +203,6 @@ final class HomeController: Page {
         if machines.isEmpty {
             list.addArrangedSubview(Note("No machines yet. Add one by its address to watch its terminals."))
         }
-        index.set("Kajo / Phone", right: "\(machines.count) machine\(machines.count == 1 ? "" : "s") / 00")
         bar.set("Kajo", machines.isEmpty ? "no machines yet" : "\(machines.count) machine\(machines.count == 1 ? "" : "s")")
     }
 
@@ -274,7 +274,6 @@ final class AddMachineController: Page, UITextFieldDelegate {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        index.set("Kajo / Add a machine", right: "new / 01")
         add(Look.heading("Add a machine", size: 40))
         add(Look.rule(Look.text))
         for field in [address, user] {
@@ -461,7 +460,6 @@ final class TerminalsController: Page {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        index.set("Kajo / Machine", right: "\(Listing.plain(machine.user, most: 24)) / 01")
         let title = Look.heading(machine.address, size: 30)
         add(title)
         add(Look.rule(Look.text))
@@ -596,8 +594,9 @@ private final class Shared: @unchecked Sendable {
 
 /// One terminal: the host's screen as it is, read only until the person writes
 /// (docs/mobile-companion.md). The host's columns are never resized for the phone: the
-/// whole screen is shown small, a pinch or a double tap brings it to reading size, to be
-/// panned, and its last written lines are repeated under it as text.
+/// screen fills what the phone has at a size that can be read, with the cursor's row in
+/// view, to be panned sideways; a double tap shows all of it small, and a pinch sets
+/// any size between. Its last written lines are what VoiceOver reads of it.
 ///
 /// "Write a follow-up" turns the lower half into the draft. Writing is a local draft in
 /// a native editor, so the keyboard's dictation works as anywhere, and Speak puts what
@@ -610,8 +609,7 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
     private let machine: Machine
     private let handle: String
     private let called: String
-    private let heading = Look.heading("", size: 30)
-    private let strip = Line()
+    private let heading = Look.heading("", size: 24)
     private let well = UIScrollView()
     private let terminal = TerminalView(
         frame: CGRect(x: 0, y: 0, width: 10, height: 10), font: Look.terminal as CTFont, scale: UIScreen.main.scale)
@@ -619,12 +617,12 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
     /// The host's screen in points, as last painted.
     private var painted = CGSize.zero
     private var wellWidth: CGFloat = 0
-    private let caption = Line()
-    private let tailTitle = Line()
-    private let tail = Note("", edge: Look.quiet, font: Look.mono(14), color: Look.text, anywhere: true)
+    /// The room the well last had, and whether the person set the size or the place
+    /// themselves: until then the size is the reading one and the cursor's row is kept.
+    private var wellRoom: CGFloat = 0
+    private var sized = false
+    private var follows = true
     private let stale = Note("", edge: Look.signal, color: Look.text)
-    private let looking = Note("Looking does not take the keyboard.")
-    private let rules = Note("Speak or type. Stopping speech never sends. Text and Return are two taps, never one.")
     private let draftTitle = Line()
     private let to = Note("", color: Look.text)
     private let draftBox = UIView()
@@ -671,15 +669,17 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
     override func viewDidLoad() {
         super.viewDidLoad()
         LastTerminal.keep(machine, handle: handle, name: called)
-        Look.title(heading, called, size: 30)
+        Look.title(heading, called, size: 24)
         add(heading)
-        add(strip)
         well.backgroundColor = Look.ground
         well.indicatorStyle = .white
         well.delegate = self
         well.bouncesZoom = false
         well.addSubview(terminal)
+        well.isAccessibilityElement = true
         well.accessibilityLabel = "The terminal's screen"
+        well.pinchGestureRecognizer?.addTarget(self, action: #selector(handled(_:)))
+        well.panGestureRecognizer.addTarget(self, action: #selector(handled(_:)))
         let twice = UITapGestureRecognizer(target: self, action: #selector(closer(_:)))
         twice.numberOfTapsRequired = 2
         well.addGestureRecognizer(twice)
@@ -688,16 +688,11 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
         add(Look.rule(), bleed: true)
         add(well, bleed: true)
         add(Look.rule(), bleed: true)
-        add(caption)
-        tailTitle.set("Last lines, as text", number: "01")
-        add(tailTitle)
-        add(tail)
         add(stale)
-        add(looking)
 
-        draftBox.layer.borderWidth = 1
-        draftBox.layer.borderColor = Look.quiet.cgColor
-        draftBox.layer.cornerRadius = 2
+        draftBox.backgroundColor = Look.bar
+        draftBox.layer.cornerRadius = 12
+        draftBox.layer.cornerCurve = .continuous
         let prompt = Look.label("›", font: Look.mono(15), color: Look.quiet)
         prompt.isAccessibilityElement = false
         draft.font = Look.mono(15)
@@ -712,6 +707,7 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
         draft.smartDashesType = .no
         draft.delegate = self
         draft.accessibilityLabel = "Draft for \(called) on \(machine.address)"
+        draft.accessibilityHint = "Stopping speech never sends. Text and Return are two taps, never one."
         for part in [prompt, draft] as [UIView] {
             part.translatesAutoresizingMaskIntoConstraints = false
             draftBox.addSubview(part)
@@ -749,7 +745,6 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
         hands.spacing = 10
         mic.widthAnchor.constraint(equalTo: enter.widthAnchor).isActive = true
         send.widthAnchor.constraint(equalTo: enter.widthAnchor, multiplier: 1.3).isActive = true
-        add(rules)
 
         write.addTarget(self, action: #selector(startWriting), for: .touchUpInside)
         send.addTarget(self, action: #selector(sendText), for: .touchUpInside)
@@ -778,46 +773,61 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
         shared.leave()
     }
 
-    // The host's screen, small or at reading size.
+    // The host's screen, at reading size or whole.
 
-    /// The host painted a screen of another size: the well shows all of it again.
+    /// The host painted a screen of another size: it is sized for this phone again.
     private func fit(_ size: CGSize) {
         well.zoomScale = 1
         terminal.frame = CGRect(origin: .zero, size: size)
         well.contentSize = size
         painted = size
-        wellWidth = 0
+        (wellWidth, sized, follows) = (0, false, true)
         view.setNeedsLayout()
     }
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
-        guard painted.width > 0, well.bounds.width > 0, well.bounds.width != wellWidth else { return }
-        wellWidth = well.bounds.width
+        guard painted.width > 0, well.bounds.width > 0 else { return }
+        let room = max(writing ? 88 : 160, room(for: well))
+        guard well.bounds.width != wellWidth || abs(room - wellRoom) > 0.5 else { return }
+        (wellWidth, wellRoom) = (well.bounds.width, room)
         let whole = min(1, wellWidth / painted.width)
         well.minimumZoomScale = whole
         well.maximumZoomScale = 1
-        well.zoomScale = whole
+        // Over a draft the size stays what it was: only the room is smaller.
+        if !sized, !writing { well.zoomScale = reading }
+        well.zoomScale = min(1, max(whole, well.zoomScale))
         settle()
         refresh()
     }
 
-    /// The well is as tall as the screen in it, up to a share of the phone's height.
+    /// The size at which the host's rows fill the room: never smaller than the whole
+    /// screen, never larger than the terminal's own type.
+    private var reading: CGFloat {
+        min(1, max(well.minimumZoomScale, wellRoom / max(painted.height, 1)))
+    }
+
+    /// The well is as tall as the screen in it, up to the room there is.
     private func settle() {
-        guard painted.width > 0 else { return }
-        let tallest: CGFloat = writing ? 88 : max(160, view.bounds.height * 0.42)
-        wellHeight?.constant = min(painted.height * well.zoomScale, tallest)
+        guard painted.width > 0, wellRoom > 0 else { return }
+        wellHeight?.constant = min(painted.height * well.zoomScale, wellRoom)
         view.layoutIfNeeded()
         // Where the well is shorter than the screen, the cursor's row is the one kept in
         // view, with the rows above it: that is where the work is.
         let rows = CGFloat(max(grid?.rows ?? 1, 1))
         let below = (TerminalView.margin + (painted.height - 2 * TerminalView.margin) * CGFloat(cursorRow + 2) / rows) * well.zoomScale
         let most = max(0, well.contentSize.height - well.bounds.height)
-        // At reading size the person chose where to look: only kept inside the screen.
-        let whole = well.zoomScale <= well.minimumZoomScale + 0.01
+        // Once the person moved the screen, they chose where to look: only kept inside it.
         well.contentOffset = CGPoint(
             x: min(well.contentOffset.x, max(0, well.contentSize.width - well.bounds.width)),
-            y: whole ? min(max(0, below - well.bounds.height), most) : min(well.contentOffset.y, most))
+            y: follows ? min(max(0, below - well.bounds.height), most) : min(well.contentOffset.y, most))
+    }
+
+    /// A pinch or a pan by hand: the size and the place are the person's from here.
+    @objc private func handled(_ gesture: UIGestureRecognizer) {
+        guard gesture.state == .began else { return }
+        follows = false
+        if gesture is UIPinchGestureRecognizer { sized = true }
     }
 
     func viewForZooming(in scrollView: UIScrollView) -> UIView? {
@@ -830,16 +840,19 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
         refresh()
     }
 
-    /// A double tap: reading size, or the whole screen again.
+    /// A double tap: the whole screen, or reading size again where it was tapped.
     @objc private func closer(_ tap: UITapGestureRecognizer) {
         let whole = well.minimumZoomScale
         guard whole < 1 else { return }
+        sized = true
         if well.zoomScale > whole + 0.01 {
             well.setZoomScale(whole, animated: false)
+            follows = true
         } else {
-            let at = tap.location(in: terminal)
-            let size = CGSize(width: well.bounds.width, height: well.bounds.height)
+            let (at, scale) = (tap.location(in: terminal), max(reading, min(1, whole * 1.6)))
+            let size = CGSize(width: well.bounds.width / scale, height: well.bounds.height / scale)
             well.zoom(to: CGRect(x: at.x - size.width / 2, y: at.y - size.height / 2, width: size.width, height: size.height), animated: false)
+            follows = false
         }
         settle()
         refresh()
@@ -850,10 +863,10 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
         grid = (columns, rows)
         if cursorRow != self.cursorRow {
             self.cursorRow = cursorRow
-            if well.zoomScale <= well.minimumZoomScale + 0.01 { settle() }
+            if follows { settle() }
         }
         if live { lastLive = Date() }
-        tail.text = Listing.tail(lines, most: 3).joined(separator: "\n")
+        well.accessibilityValue = Listing.tail(lines, most: 3).joined(separator: "\n")
     }
 
     // Leaving and coming back.
@@ -866,14 +879,14 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
         giveControlBack()
         writing = false
         view.endEditing(true)
-        wellWidth = 0
+        follows = true
         view.setNeedsLayout()
         refresh()
     }
 
     @objc private func startWriting() {
         writing = true
-        wellWidth = 0
+        follows = true
         view.setNeedsLayout()
         refresh()
         draft.becomeFirstResponder()
@@ -919,26 +932,19 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
         // Seen once and not live now: what is shown is an old screen.
         let old = !live && grid != nil
         let size = grid.map { "\($0.columns) × \($0.rows)" } ?? ""
-        index.set("Kajo / \(writing ? "Write" : "Terminal")", right: "\(Listing.plain(machine.address, most: 28)) / 02")
         back(to: writing ? "Terminal" : backName)
-        strip.set(composing.status, right: size, attention: old)
         terminal.alpha = old ? 0.5 : 1
         let whole = well.zoomScale <= well.minimumZoomScale + 0.01
-        caption.set(
-            grid.map { "\($0.columns) columns, not resized" } ?? "Waiting for the screen",
-            right: well.minimumZoomScale < 1 ? (whole ? "pinch to zoom" : "double tap for all") : "")
+        // Why it is not live, in the machine's or the phone's own words, then what that
+        // means for the screen that is still shown.
         if let lastLive, old {
-            stale.text = "This is the screen as it was at \(Look.time(lastLive)); the program may have moved on."
+            stale.text = "\(composing.status)\nThis is the screen as it was at \(Look.time(lastLive)); the program may have moved on."
         } else {
-            stale.text = "This screen is not live; the program may have moved on."
+            stale.text = composing.status
         }
         show(heading, !writing)
-        show(caption, !writing)
-        show(tailTitle, !writing && !tail.text.isEmpty)
-        show(tail, !writing && !tail.text.isEmpty)
-        show(stale, old)
-        show(looking, !writing && live && !composing.controller)
-        for part in [draftTitle, to, draftBox, keyRow, hands, rules] as [UIView] { show(part, writing) }
+        show(stale, !live && !composing.status.isEmpty)
+        for part in [draftTitle, to, draftBox, keyRow, hands] as [UIView] { show(part, writing) }
         show(write, !writing)
         show(retry, composing.again != nil)
         outcome.text = composing.outcome
@@ -960,7 +966,8 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
         if live {
             bar.set(
                 composing.controller ? "Write" : "Live",
-                "\(size) · \(composing.controller ? "you have control" : "read only")")
+                "\(size) · \(composing.controller ? "you have control" : "read only")"
+                    + (well.minimumZoomScale < 1 && !writing ? (whole ? " · double tap to read" : " · double tap for all") : ""))
         } else if old {
             bar.set("Not live", lastLive.map { "last seen \(Look.time($0))" } ?? composing.status, attention: true)
         } else {

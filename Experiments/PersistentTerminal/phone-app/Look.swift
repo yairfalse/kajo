@@ -1,8 +1,9 @@
 // How Kajo's phone screens look (DESIGN.md): Ink ground, Paper type, Sun for the one
 // action on a screen, Signal only as a block beside words. The structure follows the
-// False Systems site and the terminal: a small index line on top, numbered sections,
-// ruled notes, and a status line at the bottom of every screen. System fonts, as
-// DESIGN.md asks of native controls. No glass, cards, pills or icons.
+// False Systems site and the terminal: numbered sections, ruled notes, and a status
+// line at the bottom of every screen. System fonts, as DESIGN.md asks of native
+// controls: sans for words a person reads and taps, mono only for what a machine
+// wrote, for labels and for the status line. No glass, cards or icons.
 //
 // Nothing here decides anything: these are the parts the screens in Machines.swift are
 // made of. Text from a host is shown as text and nothing else.
@@ -144,12 +145,12 @@ final class Note: UIView {
     /// `anywhere` breaks a line at any character, for what a machine wrote: a key, a
     /// fingerprint, a terminal's row.
     init(
-        _ text: String = "", edge: UIColor? = nil, font: UIFont = Look.mono(12), color: UIColor = Look.quiet,
+        _ text: String = "", edge: UIColor? = nil, font: UIFont? = nil, color: UIColor = Look.quiet,
         anywhere: Bool = false
     ) {
         super.init(frame: .zero)
         label.text = text
-        label.font = font
+        label.font = font ?? (anywhere ? Look.mono(13) : Look.sans(15))
         label.textColor = color
         label.numberOfLines = 0
         label.lineBreakMode = anywhere ? .byCharWrapping : .byWordWrapping
@@ -179,7 +180,7 @@ final class Press: UIControl {
         case sun
         /// The same, in a row with others: centred, without the arrow.
         case go
-        /// Any other action: an outline.
+        /// Any other action: a quiet block.
         case outline
         /// A key of the key row.
         case key
@@ -209,28 +210,23 @@ final class Press: UIControl {
         var height: CGFloat = 46
         switch kind {
         case .sun:
-            height = 52
+            height = 54
             backgroundColor = Look.sun
-            layer.cornerRadius = 2
-            let arrow = Look.label("→", font: Look.mono(15, .semibold), color: Look.onSun)
+            layer.cornerRadius = 12
+            let arrow = Look.label("→", font: Look.sans(18, .semibold), color: Look.onSun)
             arrow.translatesAutoresizingMaskIntoConstraints = false
             arrow.isAccessibilityElement = false
             addSubview(arrow)
             NSLayoutConstraint.activate([
-                label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
-                arrow.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16),
+                label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 18),
+                arrow.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -18),
                 arrow.centerYAnchor.constraint(equalTo: centerYAnchor),
                 label.trailingAnchor.constraint(lessThanOrEqualTo: arrow.leadingAnchor, constant: -8),
             ])
         case .outline, .key, .go:
-            height = kind == .key ? 44 : 46
-            if kind == .go {
-                backgroundColor = Look.sun
-            } else {
-                layer.borderWidth = 1
-                layer.borderColor = Look.quiet.cgColor
-            }
-            layer.cornerRadius = 2
+            height = kind == .key ? 44 : 50
+            backgroundColor = kind == .go ? Look.sun : Look.bar
+            layer.cornerRadius = kind == .key ? 8 : 12
             label.textAlignment = .center
             NSLayoutConstraint.activate([
                 label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 2),
@@ -243,6 +239,7 @@ final class Press: UIControl {
                 label.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor),
             ])
         }
+        layer.cornerCurve = .continuous
         label.adjustsFontSizeToFitWidth = true
         label.minimumScaleFactor = 0.7
         // As tall as its kind, taller only for larger text: never stretched to fill.
@@ -262,9 +259,10 @@ final class Press: UIControl {
         accessibilityLabel = said ?? text
         label.text = text
         switch kind {
-        case .sun, .go: (label.font, label.textColor) = (Look.mono(15, .semibold), Look.onSun)
-        case .outline, .key: (label.font, label.textColor) = (Look.mono(14, .medium), Look.text)
-        case .link: (label.font, label.textColor) = (Look.mono(13), Look.quiet)
+        case .sun, .go: (label.font, label.textColor) = (Look.sans(17, .semibold), Look.onSun)
+        case .outline: (label.font, label.textColor) = (Look.sans(16, .medium), Look.text)
+        case .key: (label.font, label.textColor) = (Look.mono(15, .medium), Look.text)
+        case .link: (label.font, label.textColor) = (Look.sans(16), Look.quiet)
         }
     }
 
@@ -282,33 +280,41 @@ final class Press: UIControl {
     }
 }
 
-/// A row to tap: a name, a mono line under it, and a state word at the right.
+/// A row to tap: a name, a quieter line under it, a mark at the right, and a hairline
+/// under it all. A machine's address is set in mono, as the machine wrote it.
 final class Row: UIControl {
-    init(_ name: String, under: String, state: String = "→", machine: Bool = false) {
+    init(_ name: String, under: String, state: String = "›", machine: Bool = false, ruled: Bool = true) {
         super.init(frame: .zero)
         let title = Look.label(name, font: machine ? Look.mono(16, .medium) : Look.sans(18, .medium))
         title.lineBreakMode = .byCharWrapping
-        let detail = Look.label(under, font: Look.mono(12), color: Look.quiet)
+        let detail = Look.label(under, font: machine ? Look.mono(13) : Look.sans(14), color: Look.quiet)
         detail.lineBreakMode = .byCharWrapping
         let words = UIStackView(arrangedSubviews: [title, detail])
         words.axis = .vertical
-        words.spacing = 2
-        let mark = UILabel()
-        mark.attributedText = Look.caps(state)
+        words.spacing = 3
+        let mark = Look.label(state, font: Look.sans(22), color: Look.quiet)
+        mark.isHidden = state.isEmpty
         mark.setContentCompressionResistancePriority(.required, for: .horizontal)
         mark.setContentHuggingPriority(.required, for: .horizontal)
         let row = UIStackView(arrangedSubviews: [words, mark])
         row.axis = .horizontal
-        row.alignment = .firstBaseline
+        row.alignment = .center
         row.spacing = 12
         row.isUserInteractionEnabled = false
-        row.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(row)
+        let under = Look.rule()
+        under.isHidden = !ruled
+        for part in [row, under] as [UIView] {
+            part.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(part)
+        }
         NSLayoutConstraint.activate([
             row.leadingAnchor.constraint(equalTo: leadingAnchor), row.trailingAnchor.constraint(equalTo: trailingAnchor),
-            row.topAnchor.constraint(equalTo: topAnchor, constant: 4),
-            row.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -4),
-            heightAnchor.constraint(greaterThanOrEqualToConstant: 44),
+            row.topAnchor.constraint(equalTo: topAnchor, constant: 10),
+            row.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -12),
+            under.leadingAnchor.constraint(equalTo: leadingAnchor),
+            under.trailingAnchor.constraint(equalTo: trailingAnchor),
+            under.bottomAnchor.constraint(equalTo: bottomAnchor),
+            heightAnchor.constraint(greaterThanOrEqualToConstant: 60),
         ])
         isAccessibilityElement = true
         accessibilityTraits = .button
@@ -378,10 +384,9 @@ final class StatusLine: UIView {
     }
 }
 
-/// Every screen: the index line on top, the words in a scroll view, the actions under
+/// Every screen: the way back on top, the words in a scroll view, the actions under
 /// them, and the status line at the bottom, above the keyboard when it is up.
 class Page: UIViewController {
-    let index = Line()
     let bar = StatusLine()
     let scroll = UIScrollView()
     private let body = UIStackView()
@@ -407,7 +412,10 @@ class Page: UIViewController {
         way.addTarget(self, action: #selector(wayBack), for: .touchUpInside)
         way.isHidden = true
         add(way)
-        for part in [index, scroll, foot, bar] as [UIView] {
+        // The status line's ground runs on to the bottom edge of the phone.
+        let under = UIView()
+        under.backgroundColor = Look.bar
+        for part in [scroll, foot, under, bar] as [UIView] {
             part.translatesAutoresizingMaskIntoConstraints = false
             view.addSubview(part)
         }
@@ -415,10 +423,11 @@ class Page: UIViewController {
         scroll.addSubview(body)
         let safe = view.safeAreaLayoutGuide
         NSLayoutConstraint.activate([
-            index.topAnchor.constraint(equalTo: safe.topAnchor, constant: 8),
-            index.leadingAnchor.constraint(equalTo: safe.leadingAnchor, constant: Look.margin),
-            index.trailingAnchor.constraint(equalTo: safe.trailingAnchor, constant: -Look.margin),
-            scroll.topAnchor.constraint(equalTo: index.bottomAnchor, constant: 4),
+            scroll.topAnchor.constraint(equalTo: safe.topAnchor, constant: 4),
+            under.topAnchor.constraint(equalTo: bar.topAnchor),
+            under.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            under.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            under.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             scroll.leadingAnchor.constraint(equalTo: safe.leadingAnchor),
             scroll.trailingAnchor.constraint(equalTo: safe.trailingAnchor),
             scroll.bottomAnchor.constraint(equalTo: foot.topAnchor, constant: -8),
@@ -445,7 +454,7 @@ class Page: UIViewController {
 
     /// Names the way back; the swipe from the edge stays (main.swift keeps its gesture).
     func back(to name: String) {
-        way.text = "← \(name)"
+        way.text = "‹ \(name)"
         way.said = "Back to \(name)"
         show(way, true)
     }
@@ -459,6 +468,12 @@ class Page: UIViewController {
         guard !bleed else { return body.addArrangedSubview(part) }
         let inset = Inset(part)
         body.addArrangedSubview(inset)
+    }
+
+    /// The height left for one part of the words when everything else keeps its own:
+    /// what a terminal's screen may fill.
+    func room(for part: UIView) -> CGFloat {
+        scroll.bounds.height - (body.bounds.height - part.bounds.height) - 8
     }
 
     func addAction(_ part: UIView) {
