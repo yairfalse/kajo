@@ -434,6 +434,8 @@ final class TerminalsController: Page {
     private let forget = Press("Forget this machine", .outline)
     private let sure = Note("", edge: Look.signal, color: Look.text)
     private var asked: Date?
+    /// Whether the rows are all of the machine's terminals.
+    private var whole = false
 
     override var name: String { "Terminals" }
 
@@ -496,6 +498,7 @@ final class TerminalsController: Page {
             list.addArrangedSubview(line)
         }
         // An error, a partial list or a missing entry is said even when rows are shown.
+        whole = read.whole
         say(read.note)
     }
 
@@ -517,9 +520,8 @@ final class TerminalsController: Page {
     private func say(_ text: String) {
         note.text = text
         show(note, !text.isEmpty)
-        // A count is a whole list's. With a note (the machine was not reached, or its
-        // list is partial or has entries that cannot be shown) only what is shown is said.
-        let whole = text.isEmpty
+        // A count is a whole list's. Where the machine was not reached, or its list is
+        // partial or has entries that cannot be shown, only what is shown is said.
         count.set("Terminals", number: "01", right: asked == nil ? "" : whole ? "\(rows.count)" : "\(rows.count) shown")
         if let asked {
             bar.set(
@@ -702,7 +704,7 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
         ])
         prompt.setContentHuggingPriority(.required, for: .horizontal)
         prompt.setContentCompressionResistancePriority(.required, for: .horizontal)
-        to.text = "To \(called) on \(Listing.plain(machine.address, most: 80))"
+        to.text = "To \(called) on \(Listing.plain(machine.address, most: 80)). Kept on this screen only."
         add(draftTitle)
         add(to)
         add(draftBox)

@@ -331,10 +331,12 @@ enum Listing {
         return Array(written.suffix(most))
     }
 
-    static func read(_ reply: [String: Any]) -> (rows: [Row], note: String) {
-        if let why = reply["error"] { return ([], plain("\(why)", most: 300)) }
+    /// `whole` only where the machine read all of its terminals, warned of nothing and
+    /// every entry is among the rows: only then is the number of rows a count.
+    static func read(_ reply: [String: Any]) -> (rows: [Row], note: String, whole: Bool) {
+        if let why = reply["error"] { return ([], plain("\(why)", most: 300), false) }
         guard let list = reply["list"] as? [String: Any], let listed = list["terminals"] as? [Any] else {
-            return ([], "The machine's answer was not a list of terminals.")
+            return ([], "The machine's answer was not a list of terminals.", false)
         }
         let rows: [Row] = listed.compactMap { entry in
             guard let entry = entry as? [String: Any], let handle = entry["handle"] as? String else { return nil }
@@ -360,7 +362,8 @@ enum Listing {
         if warnings.count > 100 {
             notes.append("and \(warnings.count - 100) more warning\(warnings.count == 101 ? "" : "s")")
         }
+        let whole = notes.isEmpty
         if listed.isEmpty, notes.isEmpty { notes.append("This machine has no terminals.") }
-        return (rows, notes.joined(separator: "\n"))
+        return (rows, notes.joined(separator: "\n"), whole)
     }
 }

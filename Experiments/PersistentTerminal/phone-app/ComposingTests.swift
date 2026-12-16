@@ -590,6 +590,17 @@ enum PhoneLogicTests {
             check(Composing.lineBreaks(in: "a\r\nb\nc") == 3, "three")
         }
 
+        test("only a list the machine read in full, with every entry shown, counts as whole") {
+            let one: [String: Any] = ["handle": "a:b:c"]
+            check(Listing.read(["list": ["terminals": [one], "partial": false]]).whole, "a full list")
+            check(Listing.read(["list": ["terminals": [], "partial": false]]).whole, "an empty machine is whole too")
+            check(!Listing.read(["error": "the host refused the key"]).whole, "an error")
+            check(!Listing.read(["nothing": 1]).whole, "not a list")
+            check(!Listing.read(["list": ["terminals": [one], "partial": true]]).whole, "partial")
+            check(!Listing.read(["list": ["terminals": [one, ["name": "lost"]]]]).whole, "an entry not shown")
+            check(!Listing.read(["list": ["terminals": [one], "warnings": ["w"]]]).whole, "a warning")
+        }
+
         test("the last lines are the last written rows, in order, without the blank ones after them") {
             let rows = ["$ make", "ok   ", "", "agent> go? (y/n)   ", "", ""]
             check(Listing.tail(rows, most: 2) == ["ok", "agent> go? (y/n)"], "\(Listing.tail(rows, most: 2))")
