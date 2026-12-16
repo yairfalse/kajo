@@ -266,6 +266,14 @@ enum PhoneLogicTests {
             check(b.acts == ["release", "control"], "\(b.acts)")
         }
 
+        test("a key cannot be pinned in the moment it appears, nor before it is shown") {
+            let shown = Date(timeIntervalSince1970: 1000)
+            check(!Listing.canPin(shown: nil, now: shown), "never shown")
+            check(!Listing.canPin(shown: shown, now: shown.addingTimeInterval(0.3)), "a double tap")
+            check(!Listing.canPin(shown: shown, now: shown.addingTimeInterval(-5)), "a clock set back")
+            check(Listing.canPin(shown: shown, now: shown.addingTimeInterval(Listing.compareTime)), "after the wait")
+        }
+
         test("what the host says, and a long draft, are said plain and bounded") {
             let long = String(repeating: "x", count: 5000)
             let b = Bench.live()

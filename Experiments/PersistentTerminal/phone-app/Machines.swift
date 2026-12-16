@@ -240,6 +240,8 @@ final class AddMachineController: Page, UITextFieldDelegate {
     /// The machine as asked, with the key it offered; nil until it has answered, and
     /// again as soon as the address or the user is changed.
     private var offered: Machine?
+    /// When the offered key came onto the screen.
+    private var shown: Date?
 
     override var name: String { "Add a machine" }
 
@@ -337,6 +339,9 @@ final class AddMachineController: Page, UITextFieldDelegate {
         show(pin, offered != nil && !isChanged)
         show(replace, isChanged)
         show(status, !status.text.isEmpty)
+        let ready = Listing.canPin(shown: shown, now: Date())
+        pin.isEnabled = ready
+        replace.isEnabled = ready
         if let offered {
             // A machine already pinned with another key: said first, never replaced quietly.
             changed.text =
@@ -357,6 +362,7 @@ final class AddMachineController: Page, UITextFieldDelegate {
     @objc private func edited() {
         guard offered != nil else { return }
         offered = nil
+        shown = nil
         status.text = "Changed: ask the machine for its key again."
         refresh()
     }
@@ -407,15 +413,21 @@ final class AddMachineController: Page, UITextFieldDelegate {
                 }
                 self.status.text = ""
                 self.fingerprint.text = Listing.plain(fingerprint, most: 120)
-                self.offered = Machine(address: address, user: user, hostKey: key)
+                let machine = Machine(address: address, user: user, hostKey: key)
+                self.offered = machine
+                self.shown = Date()
                 self.refresh()
+                // The buttons wake once there has been time to read: the wait is seen.
+                DispatchQueue.main.asyncAfter(deadline: .now() + Listing.compareTime + 0.05) {
+                    if self.offered == machine { self.refresh() }
+                }
             }
         }
     }
 
     /// The person has compared the fingerprint: the machine is saved with that key.
     @objc private func pinKey() {
-        guard let machine = offered else { return }
+        guard let machine = offered, Listing.canPin(shown: shown, now: Date()) else { return }
         var machines = Machine.all().filter { $0.address != machine.address || $0.user != machine.user }
         machines.append(machine)
         Machine.save(machines)

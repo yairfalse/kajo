@@ -320,6 +320,16 @@ enum Listing {
         return String(String(String.UnicodeScalarView(kept)).prefix(most))
     }
 
+    /// How long an offered key is on the screen before it can be pinned. The button that
+    /// asks for the key and the one that pins it share a place, so without this a fast
+    /// answer between two taps would pin a key nobody read.
+    static let compareTime: TimeInterval = 1.5
+
+    static func canPin(shown: Date?, now: Date) -> Bool {
+        guard let shown else { return false }
+        return now.timeIntervalSince(shown) >= compareTime
+    }
+
     /// What a machine said, to show in a sentence: plain, on one line and of a bounded
     /// length, since the machine chooses these words and the screen has to stay usable.
     static func said(_ word: Any?, or fallback: String) -> String {
