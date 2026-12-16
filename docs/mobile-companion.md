@@ -33,7 +33,7 @@ The reusable unit is a **session with explicit actions and outcomes**, not a scr
 | Desktop holds the writer | “Another device has control. Your draft was not sent.” Keep the draft; never steal or retry on release. |
 | Target accepts framed follow-up | “Submitted to agent.” Not “Agent acted on it.” For ordinary live typing, a PTY acknowledgement means only that the terminal accepted bytes. If the connection drops after submission but before confirmation, show “May have been sent”; reconnect to observe, never replay. |
 | Terminal ended, was replaced, or source link is absent | Keep the retained result readable. Disable sending to the old execution; choosing another target is deliberate. An unreachable host is not an exited shell. |
-| App locks mid-edit | Release authority where possible; the host lease expires otherwise. Foreground starts observing with a fresh snapshot. Keep unsent text distinct from anything possibly delivered. |
+| App locks mid-edit | Release authority where possible; the host lease expires otherwise. While the app is open and in front it keeps the control it was granted, and gives it back on leaving (the owner's decision, 16 December 2026). Foreground starts observing with a fresh snapshot. Keep unsent text distinct from anything possibly delivered. |
 
 ## Design acceptance, before a framework decision
 

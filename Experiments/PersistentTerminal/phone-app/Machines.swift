@@ -113,6 +113,26 @@ enum Look {
         return label
     }
 
+    /// A bar button without the system's glass behind it (DESIGN.md: no glass).
+    static func plain(_ item: UIBarButtonItem) -> UIBarButtonItem {
+        // Asked of the item itself, not with `#available`: that check links the dynamic
+        // loader, which the app's boundary refuses (docs/platform-boundary.md).
+        if item.responds(to: NSSelectorFromString("setHidesSharedBackground:")) {
+            item.setValue(true, forKey: "hidesSharedBackground")
+        }
+        return item
+    }
+
+    /// The way back, as a plain button: the system's own back button cannot be shown
+    /// without glass. The swipe from the edge stays (main.swift keeps its gesture).
+    static func back(_ screen: UIViewController, to title: String) {
+        screen.navigationItem.hidesBackButton = true
+        let item = UIBarButtonItem(
+            title: "‹ \(title)", style: .plain, target: screen, action: #selector(UIViewController.kajoGoBack))
+        item.accessibilityLabel = "Back to \(title)"
+        screen.navigationItem.leftBarButtonItem = plain(item)
+    }
+
     static func cell(_ title: String, _ detail: String) -> UITableViewCell {
         let cell = UITableViewCell(style: .subtitle, reuseIdentifier: nil)
         cell.backgroundColor = ground
@@ -126,6 +146,12 @@ enum Look {
     }
 }
 
+extension UIViewController {
+    @objc func kajoGoBack() {
+        navigationController?.popViewController(animated: true)
+    }
+}
+
 /// The machines this phone knows.
 final class MachinesController: UITableViewController {
     private var machines = Machine.all()
@@ -133,8 +159,8 @@ final class MachinesController: UITableViewController {
     init() {
         super.init(style: .plain)
         title = "Machines"
-        navigationItem.rightBarButtonItem = UIBarButtonItem(
-            barButtonSystemItem: .add, target: self, action: #selector(add))
+        navigationItem.rightBarButtonItem = Look.plain(
+            UIBarButtonItem(barButtonSystemItem: .add, target: self, action: #selector(add)))
         navigationItem.rightBarButtonItem?.accessibilityLabel = "Add a machine"
     }
 
@@ -212,6 +238,7 @@ final class AddMachineController: UIViewController, UITextFieldDelegate {
     override func viewDidLoad() {
         super.viewDidLoad()
         title = "Add a machine"
+        Look.back(self, to: "Machines")
         view.backgroundColor = Look.ground
         address.accessibilityLabel = "Address"
         user.accessibilityLabel = "User"
@@ -342,6 +369,7 @@ final class TerminalsController: UITableViewController {
         self.machine = machine
         super.init(style: .plain)
         title = machine.address
+        Look.back(self, to: "Machines")
         refreshControl = UIRefreshControl()
         refreshControl?.addTarget(self, action: #selector(load), for: .valueChanged)
     }
@@ -482,6 +510,7 @@ final class WatchController: UIViewController, UITextViewDelegate {
         self.handle = handle
         super.init(nibName: nil, bundle: nil)
         title = name
+        Look.back(self, to: "Terminals")
     }
 
     required init?(coder: NSCoder) { nil }

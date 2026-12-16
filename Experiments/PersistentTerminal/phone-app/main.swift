@@ -137,6 +137,9 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         } else {
             let navigation = UINavigationController(rootViewController: MachinesController())
             navigation.navigationBar.prefersLargeTitles = false
+            // The screens bring their own plain back button (no glass), which would
+            // switch the swipe from the edge off; without a delegate it stays on.
+            navigation.interactivePopGestureRecognizer?.delegate = nil
             window.rootViewController = navigation
         }
         window.makeKeyAndVisible()
