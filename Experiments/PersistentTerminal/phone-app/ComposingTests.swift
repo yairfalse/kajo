@@ -450,16 +450,26 @@ enum PhoneLogicTests {
         }
 
         test("a machine that is not the pinned one, or refuses the key, is not tried again") {
-            // Nor is a failure on the phone itself, before anything was asked of a machine.
-            for why in [
-                "open: the host's key is not the pinned one", "open: the host refused the key",
-                "The phone's key could not be read (Keychain status -34018).",
-            ] {
+            for why in ["open: the host's key is not the pinned one", "open: the host refused the key"] {
                 let b = Bench()
                 b.take(["event": "failed", "why": why])
                 check(b.composing.again == nil, "\(why): tried again")
                 check(b.composing.status == why, b.composing.status)
             }
+        }
+
+        test("a failure on the phone itself waits for the person to come back, then tries again") {
+            // The phone's key cannot be read while the phone is locked: no use asking on
+            // a timer, and no reason to give up for good.
+            let b = Bench.live()
+            b.take(["event": "disconnected"])
+            b.composing.trying()
+            b.take(["event": "failed", "why": "The phone's key could not be read (Keychain status -25308)."])
+            check(b.composing.again == .infinity, "\(String(describing: b.composing.again))")
+            // It does not count as a try: the next wait is not longer for it.
+            b.composing.trying()
+            b.take(["event": "failed", "why": "open: could not connect: timed out"])
+            check(b.composing.again == 2, "\(String(describing: b.composing.again))")
         }
 
         test("a terminal that ended is not attached to again") {

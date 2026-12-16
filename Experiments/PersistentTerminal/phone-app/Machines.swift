@@ -486,7 +486,7 @@ private final class Shared: @unchecked Sendable {
         lock.unlock()
     }
 
-    /// The person is back: a wait under way ends now.
+    /// The person is back: a wait under way, or the next one, ends at once.
     func hurry() {
         lock.lock()
         hurried = true
@@ -502,9 +502,10 @@ private final class Shared: @unchecked Sendable {
         while decided == nil, !gone { lock.wait() }
         guard !gone, let wait = decided ?? nil else { return false }
         decided = nil
-        hurried = false
-        let until = Date().addingTimeInterval(wait)
+        // A return to the front that came while the screen was still deciding counts.
+        let until = wait.isFinite ? Date().addingTimeInterval(wait) : Date.distantFuture
         while !gone, !hurried, lock.wait(until: until) {}
+        hurried = false
         return !gone
     }
 }

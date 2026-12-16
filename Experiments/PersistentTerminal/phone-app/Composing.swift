@@ -36,8 +36,9 @@ struct Composing {
     private(set) var waiting: Intent?
     private(set) var status = "Connecting…"
     /// After the connection was lost or could not be made: how many seconds to wait
-    /// before attaching again, or nil where it is not tried again. Attaching again only
-    /// observes: nothing waits and nothing is ever sent again.
+    /// before attaching again, or nil where it is not tried again; `.infinity` waits for
+    /// the person to come back to the app. Attaching again only observes: nothing waits
+    /// and nothing is ever sent again.
     private(set) var again: TimeInterval?
     /// Tries since the last live screen.
     private var tries = 0
@@ -215,9 +216,11 @@ struct Composing {
             status = why
             // A machine that is not the pinned one, or that refuses this phone's key, is
             // a matter for the person: asking again would only ask the wrong machine again.
-            // Only what came of asking a machine ("open: …") is tried again, not a failure
-            // on the phone itself, such as its key not being readable.
-            if why.hasPrefix("open:"), !why.contains("not the pinned one"), !why.contains("refused the key") {
+            if !why.hasPrefix("open:") {
+                // A failure on the phone itself, before a machine was asked: its key
+                // cannot be read while the phone is locked. Tried when the person is back.
+                again = .infinity
+            } else if !why.contains("not the pinned one"), !why.contains("refused the key") {
                 tryAgain()
             }
         default:
