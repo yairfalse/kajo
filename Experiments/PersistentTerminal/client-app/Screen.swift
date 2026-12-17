@@ -20,11 +20,10 @@ struct RGB: Hashable {
         (self.r, self.g, self.b) = (r, g, b)
     }
 
-    /// From "#rrggbb"; nil for anything else.
-    init?(hex: String) {
-        guard hex.count == 7, hex.first == "#", let v = UInt32(hex.dropFirst(), radix: 16)
-        else { return nil }
-        self.init(UInt8(v >> 16 & 0xFF), UInt8(v >> 8 & 0xFF), UInt8(v & 0xFF))
+    /// The compact binding uses -1 for the default; black is zero.
+    init?(packed: Int) {
+        guard (0...0xFFFFFF).contains(packed) else { return nil }
+        self.init(UInt8(packed >> 16), UInt8(packed >> 8 & 255), UInt8(packed & 255))
     }
 
     var hex: String { String(format: "#%02x%02x%02x", r, g, b) }
@@ -65,21 +64,43 @@ struct Run: Equatable {
         (self.x, self.text, self.span, self.flags, self.fg, self.bg) = (x, text, span, flags, fg, bg)
     }
 
-    /// A run as the binding sends it; nil for one it never would (a unit wider than two
-    /// cells, a column outside a screen's 4,096), so a broken binding cannot crash a paint.
-    init?(_ o: [String: Any]) {
-        guard let x = (o["x"] as? NSNumber)?.intValue, (0..<4096).contains(x),
-            let text = o["text"] as? String, !text.isEmpty
-        else { return nil }
-        let span = (o["span"] as? NSNumber)?.intValue
-        guard span.map({ (1...2).contains($0) }) ?? (text.unicodeScalars.count <= 4096) else {
-            return nil
+    /// Read the Foundation array in place instead of bridging every run
+    /// into a Swift dictionary. See kajo_client_next_compact in the C header.
+    static func row(_ fields: NSArray, columns: Int) -> [Run] {
+        // JSON booleans bridge to NSNumber too; intValue would also truncate fractions.
+        func integer(_ index: Int) -> Int? {
+            guard let n = fields[index] as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID()
+            else { return nil }
+            return Int(exactly: n)
         }
-        self.init(
-            x: x, text: text, span: span,
-            flags: (o["flags"] as? NSNumber)?.intValue ?? 0,
-            fg: (o["fg"] as? String).flatMap(RGB.init(hex:)),
-            bg: (o["bg"] as? String).flatMap(RGB.init(hex:)))
+        guard fields.count > 0, let step = integer(0),
+            step == 2 || step == 6, (fields.count - 1) % step == 0,
+            (fields.count - 1) / step <= columns
+        else { return [] }
+        var runs = [Run]()
+        runs.reserveCapacity((fields.count - 1) / step)
+        var end = 0
+        for i in stride(from: 1, to: fields.count, by: step) {
+            guard let x = integer(i), x >= end, x < columns,
+                let text = fields[i + 1] as? String, !text.isEmpty
+            else { return [] }
+            var run = Run(x: x, text: text)
+            if step == 6 {
+                guard let span = integer(i + 2), (0...2).contains(span),
+                    let flags = integer(i + 3), (0...65535).contains(flags),
+                    let fg = integer(i + 4), (-1...0xFFFFFF).contains(fg),
+                    let bg = integer(i + 5), (-1...0xFFFFFF).contains(bg)
+                else { return [] }
+                run.span = span == 0 ? nil : span
+                run.flags = flags
+                run.fg = RGB(packed: fg)
+                run.bg = RGB(packed: bg)
+            }
+            end = x + run.columns
+            guard end <= columns else { return [] }
+            runs.append(run)
+        }
+        return runs
     }
 
     /// Columns covered.
@@ -111,7 +132,7 @@ struct Screen: Equatable {
         // The binding sends at most 160 by 60; anything past 4,096 is no screen.
         columns = min(max((event["columns"] as? NSNumber)?.intValue ?? 0, 0), 4096)
         rows = min(max((event["rows"] as? NSNumber)?.intValue ?? 0, 0), 4096)
-        lines = (event["lines"] as? [[[String: Any]]] ?? []).map { $0.compactMap(Run.init) }
+        lines = (event["runs"] as? [NSArray] ?? []).map { Run.row($0, columns: columns) }
         let cursor = event["cursor"] as? [NSNumber] ?? []
         cursorX = cursor.first?.intValue ?? 0
         cursorY = cursor.dropFirst().first?.intValue ?? 0
@@ -408,8 +429,16 @@ final class Painter {
             units[key] = line
         }
         let width = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
+        // Allow one glyph's normal overhang, but keep a string passed off as a
+        // single grapheme inside the cells the host assigned it.
+        let clip = text.count > 1
+        if clip {
+            ctx.saveGState()
+            ctx.clip(to: CGRect(x: x, y: 0, width: CGFloat(columns) * cell.width, height: cell.height))
+        }
         ctx.textPosition = CGPoint(x: x + (CGFloat(columns) * cell.width - width) / 2, y: baseline)
         CTLineDraw(line, ctx)
+        if clip { ctx.restoreGState() }
     }
 
     private func decorate(_ run: Run, fg: RGB, in ctx: CGContext) {

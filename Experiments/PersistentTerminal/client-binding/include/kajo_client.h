@@ -92,6 +92,15 @@ char *kajo_client_act(uint64_t session, const char *intent);
 // is never dropped, and an outstanding submission is then "may-have-been-sent".
 char *kajo_client_next(uint64_t session, uint32_t timeout_ms);
 
+// Reads the same queue, consuming one event just like kajo_client_next.
+// Only screen events differ: "runs" replaces "lines". Each row is a flat
+// array starting with its stride. [2, x, text, ...] is plain narrow text;
+// [6, x, text, span, flags, fg, bg, ...] carries styles or unit graphemes.
+// A span of zero means one cell per Unicode scalar, 1 or 2 a single unit.
+// Colours are 0xRRGGBB integers, or -1 for the default. Empty row: [2].
+// The whole grid, including "text" and "widths", is present on every screen.
+char *kajo_client_next_compact(uint64_t session, uint32_t timeout_ms);
+
 // Ends the session and forgets its number. Never waits on the relay: closing the
 // request side ends the relay, which releases control. Closing twice does nothing.
 void kajo_client_close(uint64_t session);

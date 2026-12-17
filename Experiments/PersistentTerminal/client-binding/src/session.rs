@@ -78,6 +78,11 @@ pub struct Session {
     writer: Writer,
 }
 
+pub(crate) enum Lines {
+    Objects,
+    Compact,
+}
+
 impl Session {
     /// Attaches to `handle`, observing, through a relay that reads requests from
     /// `writer` and writes frames to `reader`.
@@ -233,6 +238,10 @@ impl Session {
 
     /// The next event, waiting up to `timeout`; `{"event": "none"}` if there is none.
     pub fn next(&self, timeout: Duration) -> Value {
+        self.next_with(timeout, Lines::Objects)
+    }
+
+    pub(crate) fn next_with(&self, timeout: Duration, lines: Lines) -> Value {
         let deadline = Instant::now() + timeout;
         let (m, cv) = &*self.shared;
         let mut st = lock(m);
@@ -252,7 +261,7 @@ impl Session {
                     let meta = grid.meta;
                     let rows = view::Rows::painted(grid);
                     drop(st);
-                    return screen(state, meta, rows);
+                    return screen(state, meta, rows, lines);
                 }
             }
             if let Some(why) = &st.gone {
@@ -415,7 +424,7 @@ fn write_frames(side: &WriteSide, frames: &[u8]) -> Result<(), String> {
 }
 
 /// The screen as `kajo terminal watch` prints it, with `"event": "screen"`.
-fn screen(state: view::Status, meta: [u16; 10], rows: view::Rows) -> Value {
+fn screen(state: view::Status, meta: [u16; 10], rows: view::Rows, lines: Lines) -> Value {
     let (status, sequence, why) = state.fields();
     let mut event = json!({
         "event": "screen",
@@ -432,12 +441,42 @@ fn screen(state: view::Status, meta: [u16; 10], rows: view::Rows) -> Value {
     // of Values back through json! would serialize it into a second tree.
     event["text"] = rows.text.into();
     event["widths"] = rows.widths.into();
-    event["lines"] = rows
-        .lines
-        .into_iter()
-        .map(|row| Value::Array(row.into_iter().map(run).collect()))
-        .collect();
+    let rows = rows.lines.into_iter();
+    match lines {
+        Lines::Objects => {
+            event["lines"] = rows
+                .map(|row| Value::Array(row.into_iter().map(run).collect()))
+                .collect()
+        }
+        Lines::Compact => event["runs"] = rows.map(compact_row).collect(),
+    }
     event
+}
+
+/// A row uses one stride throughout, including any plain runs between styles.
+fn compact_row(runs: Vec<view::Run>) -> Value {
+    let plain = runs
+        .iter()
+        .all(|r| r.span.is_none() && r.flags == 0 && r.fg.is_none() && r.bg.is_none());
+    let stride = if plain { 2 } else { 6 };
+    let mut row = Vec::with_capacity(1 + stride * runs.len());
+    row.push(stride.into());
+    for r in runs {
+        row.push(r.x.into());
+        row.push(r.text.into());
+        if !plain {
+            row.push(r.span.unwrap_or(0).into());
+            row.push(r.flags.into());
+            for color in [r.fg, r.bg] {
+                row.push(
+                    color
+                        .map_or(-1, |[r, g, b]| i32::from_be_bytes([0, r, g, b]))
+                        .into(),
+                );
+            }
+        }
+    }
+    Value::Array(row)
 }
 
 /// One run for painting: omit defaults.

@@ -61,7 +61,7 @@ final class Session {
     private(set) var decoded: Double = 0
 
     func next(_ milliseconds: UInt32) -> SessionEvent {
-        let p = kajo_client_next(id, milliseconds)
+        let p = kajo_client_next_compact(id, milliseconds)
         let start = DispatchTime.now().uptimeNanoseconds
         let event = SessionEvent(answer(p))
         decoded = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6

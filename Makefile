@@ -84,11 +84,12 @@ PHONE_APP = .build/KajoPhone.app
 OBJC_RESERVED = release|retain|autorelease|retainCount|dealloc|finalize|copy|mutableCopy|zone|hash|description|debugDescription|class|superclass|self|isProxy
 PHONE_BINDING = $(CARGO_TARGET_DIR)/aarch64-apple-ios-sim/release/libkajo_client_binding.a
 .PHONY: phone-app
-# The composer's decisions, on the build machine: no simulator and no host.
+# Screen decoding and the composer's decisions: no simulator and no host.
 .PHONY: phone-logic-test
 phone-logic-test:
 	@mkdir -p .build
 	xcrun swiftc -swift-version 5 -warnings-as-errors \
+		Experiments/PersistentTerminal/client-app/Screen.swift \
 		Experiments/PersistentTerminal/client-app/SessionEvent.swift \
 		Experiments/PersistentTerminal/phone-app/Composing.swift \
 		Experiments/PersistentTerminal/phone-app/ComposingTests.swift -o .build/phone-logic-test

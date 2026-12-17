@@ -1,6 +1,6 @@
 //! The narrow binding a native app uses to show a persistent terminal and send to it
-//! (docs/platform-boundary.md; the C declarations are in include/kajo_client.h). Five
-//! functions, open, act, next, close and free, take and return JSON. Every answer is an
+//! (docs/platform-boundary.md; the C declarations are in include/kajo_client.h).
+//! Both event readers consume the same queue. Every JSON answer is an
 //! owned string the app frees with `kajo_client_free`: the app never holds a file
 //! descriptor of ours, a pointer into our state, or a callback. Not a frozen ABI.
 //!
@@ -320,8 +320,18 @@ pub unsafe extern "C" fn kajo_client_act(session: u64, intent: *const c_char) ->
 /// The session's next event, waiting up to `timeout_ms`.
 #[unsafe(no_mangle)]
 pub extern "C" fn kajo_client_next(session: u64, timeout_ms: u32) -> *mut c_char {
+    next_event(session, timeout_ms, session::Lines::Objects)
+}
+
+/// Same queue and ownership as kajo_client_next, with flat screen rows.
+#[unsafe(no_mangle)]
+pub extern "C" fn kajo_client_next_compact(session: u64, timeout_ms: u32) -> *mut c_char {
+    next_event(session, timeout_ms, session::Lines::Compact)
+}
+
+fn next_event(session: u64, timeout_ms: u32, lines: session::Lines) -> *mut c_char {
     answer(match find(session) {
-        Ok(s) => s.next(Duration::from_millis(timeout_ms.into())),
+        Ok(s) => s.next_with(Duration::from_millis(timeout_ms.into()), lines),
         Err(why) => json!({"error": why}),
     })
 }

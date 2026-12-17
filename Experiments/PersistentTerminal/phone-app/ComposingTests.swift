@@ -1,7 +1,8 @@
-// The composer's decisions, run on the build machine by `make phone-logic-test`: no
+// Screen decoding and the composer's decisions, run by `make phone-logic-test`: no
 // simulator, no host. Each test's name says the behaviour; `acts` is what would have
 // gone to the session.
 import Foundation
+import CoreText
 
 struct Failure: Error {
     let why: String
@@ -57,6 +58,58 @@ func test(_ name: String, _ body: () -> Void) {
 @main
 enum PhoneLogicTests {
     static func main() {
+        test("plain runs keep scalar positions, gaps and empty rows") {
+            let screen = Screen(event: [
+                "columns": 4, "rows": 2, "runs": [[2, 0, "éλ", 3, "x"], [2]],
+            ])
+            check(screen.lines == [[Run(x: 0, text: "éλ"), Run(x: 3, text: "x")], []],
+                "a gap need not be padded with text")
+        }
+        test("several characters sent as one unit cannot paint neighbouring cells") {
+            let painter = Painter(font: CTFontCreateWithName("Menlo" as CFString, 16, nil), scale: 1)
+            let screen = Screen(event: [
+                "columns": 3, "rows": 1, "runs": [[6, 1, "WWW", 1, 0, -1, -1]],
+            ])
+            guard let image = painter.image(screen, role: .observer),
+                let data = image.dataProvider?.data
+            else { return check(false, "render the row") }
+            let pixels = data as Data
+            let width = image.width / 3
+            var ink = Set<Int>()
+            for y in 0..<image.height {
+                for x in 0..<image.width {
+                    let offset = y * image.bytesPerRow + x * 4
+                    if pixels[offset..<(offset + 4)] != pixels.prefix(4) { ink.insert(x / width) }
+                }
+            }
+            check(ink == [1], "only the middle cell has ink")
+        }
+        test("compact rows preserve one-cell graphemes and distinguish black from default") {
+            let accent = "e\u{301}"
+            let runs = Run.row([6, 0, accent, 1, 0, -1, 0, 1, "x", 0, 1, 0, -1], columns: 2)
+            check(runs == [
+                Run(x: 0, text: accent, span: 1, bg: RGB(0, 0, 0)),
+                Run(x: 1, text: "x", flags: 1, fg: RGB(0, 0, 0)),
+            ], "combining mark stays on the first cell")
+            let screen = Screen(event: [
+                "columns": 3, "rows": 1, "runs": [[6, 1, "界", 2, 0, 0x123456, -1]],
+            ])
+            check(screen.lines == [[Run(x: 1, text: "界", span: 2, fg: RGB(0x12, 0x34, 0x56))]],
+                "wide character at the edge preserves RGB channel order")
+        }
+        test("a malformed compact row cannot paint a partial or truncated run") {
+            let invalid: [NSArray] = [
+                [], [3, 0, "x", 0], [2, 0, "x", 1], [6, 0, "x", 0, 0, -1],
+                [2, false, "x"], [2, 1.5, "x"], [6, 0, "x", 3, 0, -1, -1],
+                [6, 0, "x", 0, 0, -2, -1], [6, 0, "x", 0, 0, -1, 0x1000000],
+                [2, 0, "ab", 1, "c"], [2, 1, "b", 0, "a"],
+                [2, 2, "ab"], [6, 2, "界", 2, 0, -1, -1],
+            ]
+            for row in invalid {
+                let screen = Screen(event: ["columns": 3, "rows": 1, "runs": [row]])
+                check(screen.lines == [[]], "reject \(row)")
+            }
+        }
         test("loss of the previous lease cannot answer a new control request") {
             for reason in ["lease-lost", "previous-control"] {
                 for leave in [false, true] {

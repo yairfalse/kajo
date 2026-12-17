@@ -111,6 +111,55 @@ fn attached(s: u64, relay: &mut UnixStream, role: &[u8], features: Option<&[u8]>
 }
 
 #[test]
+fn compact_screens_keep_the_same_snapshot_and_consume_the_same_queue() {
+    let (s, mut relay) = session();
+    attached(s, &mut relay, b"observer", Some(b"receipt-v1"));
+    let compact = || take(kajo_client_next_compact(s, 2000));
+    say(&mut relay, ROWS, 6, &first_screen());
+    let screen = compact();
+    assert_eq!(screen["sequence"], 6);
+    assert_eq!(screen["text"], json!(["ab", "cd"]));
+    assert_eq!(screen["widths"], json!(["00", "00"]));
+    assert!(screen.get("lines").is_none());
+    assert_eq!(
+        screen["runs"],
+        json!([
+            [2, 0, "ab"],
+            [6, 0, "c", 0, 0, -1, -1, 1, "d", 0, 1, 0xe83b18, -1]
+        ])
+    );
+    // A wide grapheme and its spacer, then a blank row. Black is not
+    // the default colour. A cursor-only update must still carry both rows.
+    let mut row = vec![1, 0, 1, 3, 0];
+    row.extend("界".as_bytes());
+    row.extend([0, 1, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0]);
+    let mut meta = [2, 2, 0, 0, 0, 1, 0, 0, 0, 0];
+    say(
+        &mut relay,
+        ROWS,
+        7,
+        &wire::delta(meta, &[(0, row), (1, vec![0; 14])]),
+    );
+    let original = next(s);
+    assert_eq!(original["lines"][0][0]["bg"], "#000000");
+    meta[3] = 1;
+    say(&mut relay, ROWS, 8, &wire::delta(meta, &[]));
+    let moved = compact();
+    assert_eq!(moved["runs"], json!([[6, 0, "界", 2, 256, -1, 0], [2]]));
+    assert_eq!(moved["cursor"], json!([0, 1]));
+    assert_eq!(moved["text"], original["text"]);
+    assert_eq!(moved["widths"], original["widths"]);
+    say(&mut relay, END, 9, &[]);
+    let ended = compact();
+    assert_eq!(ended["status"], "ended");
+    assert_eq!(ended["runs"], moved["runs"]);
+    drop(relay);
+    assert_eq!(compact(), ended);
+    assert_eq!(compact()["retry"], "stop");
+    kajo_client_close(s);
+}
+
+#[test]
 fn bad_requests_get_an_error_and_never_crash() {
     // SAFETY: null is allowed.
     assert_eq!(
