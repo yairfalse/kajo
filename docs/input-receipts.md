@@ -38,9 +38,9 @@ by existing display sanitizers. Untagged refusals are generic; never infer a
 lease transition from prose. A transient renewal failure does not itself
 revoke control. A confirmed lost lease returns the attachment to observing.
 For an owner without tags the relay bounds the lease by five seconds from
-the last grant or possible renewal. A rejected renewal after that point
+the last grant or possible renewal. A rejected or unsent renewal after that point
 returns to observing too. An unanswered renewal might have succeeded;
-an explicit refusal cannot extend that bound.
+an explicit refusal or a request that never left cannot extend that bound.
 
 The binding adds `reason: control-busy | lease-lost` to tagged refusal
 events and `retry: backoff | stop` to open errors. A local locked-key

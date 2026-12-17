@@ -2796,27 +2796,30 @@ mod signals {
 /// The owner and relay share a monotonic clock on the same host. A grant
 /// or renewal expires five seconds after the owner accepts it, no later
 /// than five seconds after we receive the ACK. A lost reply might have
-/// extended the lease; an explicit refusal never did, even without tags.
+/// extended the lease; a refused or unsent request never did.
 fn renewed(
     answer: std::result::Result<(u8, u64, Vec<u8>), Rpc>,
     last: &mut Instant,
     now: Instant,
 ) -> Result<()> {
-    match answer {
+    let expired = match answer {
         Ok((ACK, _, _)) => {
             *last = now;
             return Ok(());
         }
-        Ok((ERR, _, p))
-            if ControlRefusal::parse(&p) == ControlRefusal::Lost
-                || now.duration_since(*last) >= Duration::from_millis(LEASE_MS.into()) =>
-        {
-            return Err(bad(
-                &ControlRefusal::Lost.tag("control expired; take control again")
-            ));
+        Ok((ERR, _, p)) if ControlRefusal::parse(&p) == ControlRefusal::Lost => true,
+        Ok((ERR, _, _)) | Err(Rpc::NotSent(_)) => {
+            now.duration_since(*last) >= Duration::from_millis(LEASE_MS.into())
         }
-        Ok((ERR, _, _)) | Err(Rpc::NotSent(_)) => {}
-        Err(Rpc::Lost(_)) | Ok(_) => *last = now,
+        Err(Rpc::Lost(_)) | Ok(_) => {
+            *last = now;
+            false
+        }
+    };
+    if expired {
+        return Err(bad(
+            &ControlRefusal::Lost.tag("control expired; take control again")
+        ));
     }
     Err(bad("control not renewed yet; last grant unconfirmed"))
 }
@@ -2836,6 +2839,10 @@ mod renewal {
         assert!(!lease_is_gone(&why.to_string()));
         let why = renewed(refused(), &mut last, expiry).unwrap_err();
         assert!(lease_is_gone(&why.to_string()));
+        for now in [before, expiry] {
+            let why = renewed(Err(Rpc::NotSent(bad("offline"))), &mut last, now).unwrap_err();
+            assert_eq!(lease_is_gone(&why.to_string()), now == expiry);
+        }
 
         for reply in [Ok((ACK, 1, vec![])), Err(Rpc::Lost(bad("no reply")))] {
             let _ = renewed(reply, &mut last, before);
