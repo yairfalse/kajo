@@ -310,7 +310,9 @@ impl State {
         match self.core.frame(self.attachment, kind, seq, &p) {
             Event::Ignore | Event::Profile | Event::Legacy | Event::Page => {}
             Event::Features => {
-                self.control_replies = if self.core.controls() {
+                self.control_replies = if self.control_replies == ControlReplies::NoFeatures
+                    && self.core.acknowledged_role() == Some(Role::Controller)
+                {
                     ControlReplies::Previous
                 } else {
                     ControlReplies::Ready

@@ -233,6 +233,36 @@ fn a_prior_release_error_cannot_answer_a_later_control_request() {
 }
 
 #[test]
+fn an_unacknowledged_release_does_not_hide_the_next_control_answer() {
+    for grant in [false, true] {
+        let (s, mut relay) = session();
+        attached(s, &mut relay, b"observer", Some(b"receipt-v1"));
+        act(s, json!({"act":"control"}));
+        expect(&mut relay, ACQUIRE);
+        // The app left before the grant arrived. Older relays drop their
+        // token on RELEASE but skip the observer ACK if the owner fails.
+        act(s, json!({"act":"release"}));
+        expect(&mut relay, RELEASE);
+        say(&mut relay, ACK, 0, b"controller");
+        assert_eq!(next(s)["role"], "controller");
+        say(&mut relay, ERR, 0, b"release failed");
+        assert_eq!(next(s)["reason"], "previous-control");
+        act(s, json!({"act":"control"}));
+        expect(&mut relay, FEATURES);
+        expect(&mut relay, ACQUIRE);
+        say(&mut relay, FEATURES, 0, b"receipt-v1");
+        if grant {
+            say(&mut relay, ACK, 0, b"controller");
+            assert_eq!(next(s)["role"], "controller");
+        } else {
+            say(&mut relay, ERR, 0, b"new refusal");
+            assert_eq!(next(s), json!({"event":"refused","why":"new refusal"}));
+        }
+        kajo_client_close(s);
+    }
+}
+
+#[test]
 fn control_its_refusal_and_its_release_are_events() {
     let (s, mut relay) = session();
     attached(s, &mut relay, b"observer", Some(b"receipt-v1"));

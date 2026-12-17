@@ -66,6 +66,7 @@ pub struct Session {
     profile: bool,
     awaiting_features: bool,
     role: Option<Role>,
+    released: bool,
     closed: bool,
 }
 
@@ -78,6 +79,7 @@ impl Session {
         self.awaiting_features = false;
         self.closed = false;
         self.role = None;
+        self.released = false;
         self.generation
     }
 
@@ -87,8 +89,15 @@ impl Session {
         self.awaiting_features = true;
     }
 
+    /// What the relay last acknowledged, not permission to type or renew.
+    pub fn acknowledged_role(&self) -> Option<Role> {
+        self.role
+    }
+
     pub fn controls(&self) -> bool {
-        self.role == Some(Role::Controller) && matches!(self.replica.status(), Status::Live { .. })
+        !self.released
+            && self.role == Some(Role::Controller)
+            && matches!(self.replica.status(), Status::Live { .. })
     }
 
     pub fn intent(&mut self, intent: Intent<'_>) -> Result<(u8, Vec<u8>), Blocked> {
@@ -96,8 +105,21 @@ impl Session {
             return Err(Blocked::Closed);
         }
         match intent {
-            Intent::Control => Ok((ACQUIRE, vec![])),
-            Intent::Release => Ok((RELEASE, vec![])),
+            Intent::Control => {
+                // Older relays can drop the token without an observer ACK.
+                // A new grant must not look like a duplicate of the old one.
+                if self.released && self.role == Some(Role::Controller) {
+                    self.role = None;
+                }
+                self.released = false;
+                Ok((ACQUIRE, vec![]))
+            }
+            Intent::Release => {
+                // Still deliver an in-flight grant to settle a cancellation,
+                // but never use or renew it after giving control back.
+                self.released = true;
+                Ok((RELEASE, vec![]))
+            }
             Intent::Submit { id, text } => {
                 if matches!(self.replica.status(), Status::Ended { .. }) {
                     return Err(Blocked::Ended);
@@ -265,6 +287,34 @@ mod tests {
             s.lost(new, Reason::Transport, "closed"),
             Event::Lost(Reason::Final, _)
         ));
+    }
+
+    #[test]
+    fn release_stops_control_even_if_the_grant_is_still_on_its_way() {
+        for delayed in [false, true] {
+            let mut s = Session::default();
+            let g = attach(&mut s);
+            s.intent(Intent::Control).unwrap();
+            if delayed {
+                s.intent(Intent::Release).unwrap();
+            }
+            assert_eq!(
+                s.frame(g, ACK, 0, b"controller"),
+                Event::Role(Role::Controller)
+            );
+            if !delayed {
+                assert!(s.controls());
+                s.intent(Intent::Release).unwrap();
+            }
+            assert!(!s.controls());
+            s.intent(Intent::Control).unwrap();
+            assert!(!s.controls());
+            assert_eq!(
+                s.frame(g, ACK, 0, b"controller"),
+                Event::Role(Role::Controller)
+            );
+            assert!(s.controls());
+        }
     }
 
     #[test]

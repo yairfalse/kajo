@@ -73,6 +73,9 @@ a grant with another FEATURES question. The requests travel together.
 Its ordered reply separates generic errors about the previous grant
 (`previous-control`) from refusals of the new request. Those earlier errors
 cannot cancel a new send or consume a background cancellation.
+Release stops local use and renewal immediately. A grant already in flight
+still settles a cancellation. Even if an older relay drops its token without
+acknowledging observer status, the next request needs its own answer.
 
 END finalizes the screen immediately. An outstanding receipt can follow
 on the same link. The interactive client keeps reading it until the reply
