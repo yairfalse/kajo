@@ -21,6 +21,12 @@ final class GhostPane: NSView, NSTextInputClient {
     private(set) var drawn: UInt64 = 0
     private(set) var drawTime: UInt64 = 0
     private(set) var firstDraw: UInt64?
+    // Only the native probe supplies these monotonic timestamps. The first
+    // draw of a frame, not a later exposure, ends an echo measurement.
+    var traceReply: (returned: UInt64, decoded: UInt64, accepted: UInt64)?
+    private(set) var traceDraw: [UInt64] = []
+    private(set) var traceCount = 0
+    private(set) var traceRect = NSRect.zero
     private(set) var shape = 8
     private(set) var mouseMode = 0
     private var sentSize: [Int] = []
@@ -28,7 +34,6 @@ final class GhostPane: NSView, NSTextInputClient {
     private var font = InstrumentStyle.defaultFont()
     private var palette = CorePalette.fallback
     private var painter: Painter!
-    private var canvas: CGContext?
     private var painted: Screen?
     private var selected = NSRange(location: NSNotFound, length: 0)
     private var anchor: NSRange?
@@ -77,7 +82,9 @@ final class GhostPane: NSView, NSTextInputClient {
     }
 
     func accept(_ next: ScreenFrame, event: [String: Any]) {
-        let changed = (event["changed"] as? [NSNumber])?.isEmpty != true
+        let rows = event["changed"] as? [NSNumber]
+        let changed = rows?.isEmpty != true
+        let prior = cut?.screen
         cut = next
         if changed {
             mapped = nil
@@ -94,7 +101,16 @@ final class GhostPane: NSView, NSTextInputClient {
             window?.invalidateCursorRects(for: self)
         }
         session?.receivedOutput()
-        needsDisplay = true
+        // ScreenFrame validated the delta indices in increasing order.
+        // Include both cursor rows, even on a cursor-only hosted frame.
+        if let rows, let prior, !hasMarkedText() {
+            let first = min(prior.cursorY, next.screen.cursorY, rows.first?.intValue ?? prior.cursorY)
+            let last = max(prior.cursorY, next.screen.cursorY, rows.last?.intValue ?? prior.cursorY)
+            let h = painter.cell.height
+            setNeedsDisplay(NSRect(x: 0, y: CGFloat(first) * h, width: bounds.width, height: CGFloat(last - first + 1) * h))
+        } else {
+            needsDisplay = true
+        }
         if !next.screen.live {
             finish(nil, exitCode: (event["exit"] as? NSNumber)?.int32Value, reaped: event["reaped"] as? Bool == true)
             return
@@ -125,7 +141,6 @@ final class GhostPane: NSView, NSTextInputClient {
         let theme = Theme(ground: RGB(packed: Int(palette.background))!, text: RGB(packed: Int(palette.foreground))!,
                           cursor: RGB(packed: Int(palette.cursor))!)
         painter = Painter(font: font as CTFont, scale: scale ?? window?.backingScaleFactor ?? 2, theme: theme)
-        canvas = nil
         painted = nil
         needsDisplay = true
         resizeOwner()
@@ -180,31 +195,21 @@ final class GhostPane: NSView, NSTextInputClient {
     }
 
     override func draw(_ dirtyRect: NSRect) {
+        let begin = traceReply == nil ? 0 : DispatchTime.now().uptimeNanoseconds
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
         ctx.setFillColor(painter.theme.ground.cg)
-        ctx.fill(bounds)
+        ctx.fill(dirtyRect)
         guard let cut, !paintFailed else { return }
         var screen = cut.screen
         if session?.finished == true { screen.live = false }
-        let size = painter.size(of: screen)
-        if painted?.columns != screen.columns || painted?.rows != screen.rows {
-            canvas = painter.bitmap(size)
-            canvas?.translateBy(x: 0, y: size.height)
-            canvas?.scaleBy(x: 1, y: -1)
-            painted = nil
-        }
-        guard let canvas, painter.paint(screen, role: .controller, in: canvas, over: painted),
-              let image = canvas.makeImage() else {
+        let filled = traceReply == nil ? 0 : DispatchTime.now().uptimeNanoseconds
+        guard painter.paint(screen, role: .controller, in: ctx, over: painted, redrawing: dirtyRect) else {
             paintFailed = true
             finish("Unable to draw the terminal.")
             return
         }
         painted = screen
-        ctx.saveGState()
-        ctx.translateBy(x: 0, y: size.height)
-        ctx.scaleBy(x: 1, y: -1)
-        ctx.draw(image, in: CGRect(origin: .zero, size: size))
-        ctx.restoreGState()
+        let prepared = traceReply == nil ? 0 : DispatchTime.now().uptimeNanoseconds
         if selected.length > 0 {
             NSColor(rgb: palette.selection).withAlphaComponent(0.55).setFill()
             for rect in grid.rects(selected, painter.cell) { rect.fill() }
@@ -214,8 +219,14 @@ final class GhostPane: NSView, NSTextInputClient {
                 .font: font, .foregroundColor: NSColor(rgb: palette.foreground),
                 .backgroundColor: NSColor(rgb: palette.background), .underlineStyle: NSUnderlineStyle.single.rawValue])
         }
+        if traceReply != nil { traceCount += 1 }
+        guard drawn != cut.id else { return }
         drawn = cut.id
         drawTime = DispatchTime.now().uptimeNanoseconds
+        if let (reply, decoded, accepted) = traceReply {
+            traceDraw = [reply, decoded, accepted, begin, filled, prepared, drawTime]
+            traceRect = dirtyRect
+        }
         if firstDraw == nil { firstDraw = drawTime }
     }
 
@@ -305,7 +316,13 @@ final class GhostPane: NSView, NSTextInputClient {
         needsDisplay = true
     }
     func hasMarkedText() -> Bool { !marked.isEmpty }
-    func unmarkText() { marked = ""; needsDisplay = true }
+    func unmarkText() {
+        // Every text commit calls this, even ordinary typing. Painting the
+        // unchanged screen here can block the arriving PTY echo.
+        guard hasMarkedText() else { return }
+        marked = ""
+        needsDisplay = true
+    }
     func markedRange() -> NSRange {
         NSRange(location: marked.isEmpty ? NSNotFound : 0, length: marked.utf16.count)
     }

@@ -270,10 +270,12 @@ final class Painter {
 
     /// Paints `screen` with its top-left corner at the origin of a context whose y axis
     /// points down, as in a flipped NSView or a UIView.
-    /// Supply the last screen only for the same retained canvas. Restore
-    /// both cursor rows before drawing the new overlay, even on role changes.
+    /// With a retained canvas, restore both cursor rows before the overlay.
+    /// A view instead supplies the exposed rectangle: restore all rows in
+    /// it, even unchanged rows, because those pixels may have been cleared.
     @discardableResult
-    func paint(_ screen: Screen, role: Role, in ctx: CGContext, over previous: Screen? = nil) -> Bool {
+    func paint(_ screen: Screen, role: Role, in ctx: CGContext, over previous: Screen? = nil,
+               redrawing dirty: CGRect? = nil) -> Bool {
         painted = 0
         placed = 0
         var complete = true
@@ -282,11 +284,14 @@ final class Painter {
         var replacements = 0
         let sameSize = previous?.columns == screen.columns && previous?.rows == screen.rows
         for y in 0..<screen.rows {
+            if let dirty, CGFloat(y + 1) * cell.height <= dirty.minY || CGFloat(y) * cell.height >= dirty.maxY {
+                continue
+            }
             let runs = y < screen.lines.count ? screen.lines[y] : []
             if sameSize, let previous, y < previous.lines.count, previous.lines[y] == runs {
                 let restore = previous.live && previous.cursorVisible && previous.cursorY == y
                 let overlay = screen.live && screen.cursorVisible && screen.cursorY == y
-                if !restore && !overlay { continue }
+                if dirty == nil && !restore && !overlay { continue }
             } else {
                 replacements += 1
             }

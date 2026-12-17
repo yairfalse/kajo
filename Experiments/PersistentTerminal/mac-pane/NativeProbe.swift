@@ -41,7 +41,13 @@ extension KajoApp {
                 && String(decoding: terminal.getBufferAsData(), as: UTF8.self).contains("%")
         }
         print("SwiftTerm main to visible prompt check \(Int(Date().timeIntervalSince(start) * 1000)) ms")
-        let times = try await terminal.measureEcho()
+        terminal.send(txt: "PS1='K> '; unset RPROMPT; setopt COMBINING_CHARS; printf '\\033[2J\\033[H'\r")
+        try await wait("SwiftTerm clean prompt") {
+            let text = String(decoding: terminal.getBufferAsData(), as: UTF8.self)
+            return text.contains("K>") && !text.contains("PS1=")
+        }
+        print("reference-us: sample first-output frame (cumulative)")
+        let times = try await terminal.measureEcho(prompt: "K> ")
         print(String(format: "SwiftTerm echo n=20: median %.3f ms, p95 %.3f ms", times[10], times[18]))
         let before = DispatchTime.now().uptimeNanoseconds
         terminal.send(txt: "\u{15}seq 1 50000 && printf 'finished-%d\\n' 42\r")
@@ -79,6 +85,7 @@ extension KajoApp {
         print("Main to visible prompt check \(Int(Date().timeIntervalSince(start) * 1000)) ms; scale \(window.backingScaleFactor)")
         pane.text("PS1='K> '; unset RPROMPT; setopt COMBINING_CHARS; printf '\\033[2J\\033[H'\r")
         try await wait("clean prompt") { pane.content.contains("K>") && !pane.content.contains("PS1=") }
+        print("native-us: sample draws dirty-points [worker decode main-wait accept fill paint overlays] total")
         var times = [Double]()
         for count in 1...20 {
             try await Task.sleep(for: .milliseconds(240))
@@ -86,6 +93,7 @@ extension KajoApp {
             guard window.occlusionState.contains(.visible) && window.firstResponder === pane else {
                 throw KajoError("Echo \(count): visible \(window.occlusionState.contains(.visible)), focused \(window.firstResponder === pane), key \(window.isKeyWindow), mounted \(pane.window === window)")
             }
+            let draws = pane.traceCount
             let at = DispatchTime.now().uptimeNanoseconds
             pane.text("x")
             do {
@@ -93,6 +101,13 @@ extension KajoApp {
             } catch {
                 throw KajoError("Echo \(count): received \(pane.content.contains(marker)), drawn \(pane.drawn)/\(pane.cut?.id ?? 0), visible \(window.occlusionState.contains(.visible)), focused \(window.firstResponder === pane)")
             }
+            let stamps = [at] + pane.traceDraw
+            guard stamps.count == 8, stamps == stamps.sorted(), stamps.last == pane.drawTime,
+                  window.occlusionState.contains(.visible), window.firstResponder === pane else {
+                throw KajoError("Incomplete or obscured echo sample \(count)")
+            }
+            let intervals = zip(stamps, stamps.dropFirst()).map { ($1 - $0) / 1000 }
+            print("native-us \(count) \(pane.traceCount - draws) \(pane.traceRect.size) \(intervals) \(Int((pane.drawTime - at)/1000))")
             times.append(Double(pane.drawTime - at) / 1e6)
         }
         times.sort()
@@ -126,7 +141,7 @@ extension KajoApp {
             try await wait("new backing canvas") { pane.renderedScale == scale && pane.presented }
         }
         guard pane.find(draft, forward: true) else { throw KajoError("Scale change lost Unicode") }
-        print("PASS 1x and 2x canvas reconfiguration (software)")
+        print("PASS 1x and 2x painter reconfiguration (software)")
         let board = NSPasteboard.withUniqueName()
         defer { board.releaseGlobally() }
         pane.copySelection(to: board)
@@ -223,6 +238,13 @@ extension KajoApp {
         let idle = pane.drawn
         try await idleCPU()
         guard pane.drawn == idle else { throw KajoError("Unexpected output at idle") }
+        pane.displayIfNeeded()
+        let draws = pane.traceCount
+        pane.unmarkText()
+        pane.displayIfNeeded()
+        guard pane.traceCount == draws else { throw KajoError("No marked text, but unmark repainted the pane") }
+        print("PASS clearing absent marked text did not trigger a draw")
+        try checkRowRedraw()
         print("PASS no new frames during one idle second")
         pane.text("printf 'exit-%d\\n' 42; exit 7\r")
         try await wait("last rows and direct child cleanup") {
@@ -232,6 +254,36 @@ extension KajoApp {
             throw KajoError("Direct terminal lost its final state")
         }
         print("PASS final screen retained after direct exit")
+    }
+
+    private func checkRowRedraw() throws {
+        let painter = Painter(font: InstrumentStyle.defaultFont() as CTFont, scale: 2)
+        var screen = Screen()
+        screen.columns = 12
+        screen.rows = 4
+        screen.lines = ["exposed", "old", "new", "outside"].map { [Run(x: 0, text: $0)] }
+        screen.live = true
+        screen.cursorVisible = true
+        screen.cursorY = 1
+        let size = painter.size(of: screen)
+        guard let ctx = painter.bitmap(size) else { throw KajoError("No redraw bitmap") }
+        ctx.translateBy(x: 0, y: size.height)
+        ctx.scaleBy(x: 1, y: -1)
+        guard painter.paint(screen, role: .controller, in: ctx) else { throw KajoError("Missing initial rows") }
+        let old = screen
+        screen.cursorY = 2
+        screen.lines[2] = [Run(x: 0, text: "new!")]
+        // A single invalidation may include unchanged, newly exposed content.
+        let dirty = CGRect(x: 0, y: 0, width: size.width, height: 3 * painter.cell.height)
+        ctx.clip(to: dirty)
+        ctx.clear(dirty)
+        guard painter.paint(screen, role: .controller, in: ctx, over: old, redrawing: dirty),
+              painter.placed == 3, painter.painted == 1,
+              let partial = ctx.makeImage()?.dataProvider?.data,
+              let full = Painter(font: InstrumentStyle.defaultFont() as CTFont, scale: 2)
+                  .image(screen, role: .controller)?.dataProvider?.data,
+              CFEqual(partial, full) else { throw KajoError("Partial redraw differs from full paint") }
+        print("PASS exposed row, cursor move and edited row match a full paint")
     }
 
     private func idleCPU() async throws {
