@@ -454,6 +454,53 @@ Startup entries in the raw files are time to synthetic PTY readiness, two per pa
 
 ### Engine
 
+The experimental host uses **libghostty-vt**, not Ghostty.app or a full
+Ghostty surface. One headless interpreter processes PTY output even when
+no window is attached. It supplies cells, cursor, modes, history and reply
+bytes. Kajo owns the child, policy limits, palette, PTY writes, row encoding
+and native drawing. No viewer needs the library or a second VT parser.
+The [upstream license at the pin](https://github.com/ghostty-org/ghostty/blob/2f1c682bc2443198540ddf5eca5e863b65489fb5/LICENSE)
+is MIT; preserve its copyright and permission notice in any redistribution
+and check bundled third-party notices separately. This does not ship an engine.
+
+#### Qualification and rollback
+
+1. Keep the last known-good host, headers and exact libraries. Check the
+   archive and per-target digests below before use. Point `KAJO_VT_HEADERS`
+   at the directory containing `ghostty/vt.h` (the macOS slice's `Headers`
+   directory), and `KAJO_VT_LIB_DIR` at the matching library. From the repository
+   root, with both variables exported:
+
+   ```sh
+   manifest=Experiments/PersistentTerminal/Cargo.toml
+   cargo test --locked --manifest-path "$manifest" --bin kajo-host pinned_headers -- --ignored
+   cargo test --locked --manifest-path "$manifest" --bin kajo-host replay_host_projection -- --nocapture
+   ```
+
+   The first test compiles C assertions for the Rust adapter's selectors,
+   layouts and reply callback against the supplied headers. It is manual:
+   the live build needs a qualified library, not a header install or a new
+   binding generator. Audit function signatures and selector payload types
+   against the same headers; the compiler cannot check a C `void *` payload.
+2. Before changing the pin, capture the four `replay ` lines with the old
+   adapter. Compare them byte for byte with the candidate on each target.
+   They include full and dirty row frames (geometry, cursor, styles, widths,
+   graphemes), mode queries, replies and history. Investigate any difference.
+   For the initial extraction the old host at `47ad7b9` plus the replay test
+   and the extracted host produced identical lines on macOS and Linux arm64
+   (SHA-256 `c58990c1a6e51345db4ce45b38a6716354a3faf4f66620a2e423f5c4b8852b22`,
+   including line feeds). Linux x86_64 replay is pending.
+3. Qualify new artifacts separately for each architecture. Change the
+   revision, declarations, approved digests and provenance together under
+   review. Check that a separate directory with a wrong same-named library
+   fails `cargo check --locked --manifest-path "$manifest"` with
+   `unverified libghostty-vt`, then run the live gate below with the real
+   library. Never replace a library underneath an active owner. Roll back
+   by restoring the previously reviewed host and its matching artifact for
+   new sessions, then repeat the checks. Do not mix revisions.
+
+#### Pinned artifacts
+
 Use [Ghostty revision 2f1c682bc2443198540ddf5eca5e863b65489fb5](https://github.com/ghostty-org/ghostty/tree/2f1c682bc2443198540ddf5eca5e863b65489fb5), **not current tip**. The live contract forbids reuse: a cached pass cannot substitute for testing the provisioned engine. The FFI uses that C ABI, not GhosttyKit. Research source/build instructions: [native lab build notes](../../research/native-execution/lab/remote/README.md). macOS upstream asset ID 858711838, zip SHA-256 `8d2c07e67b16354f1af6a7c83501aa3c51d66dfe9564760b25e72119d67fe130`; use the universal macOS slice. The "tip" release has since moved on and that asset ID now returns 404. Ghostty's release workflow also keeps every tip build per commit; on 11 December 2026 both pinned files were fetched from `https://tip.files.ghostty.org/2f1c682bc2443198540ddf5eca5e863b65489fb5/ghostty-vt.xcframework.zip` and `…/libghostty-vt-source.tar.gz` and matched these digests, and the macOS slice matched the digest in `build.rs`. Verify the digest whatever the source; the address is not the identity. Linux source archive SHA-256 `0bd41903000c1bb53e34fcb776880b65a4be1df8f70c5f4c6ebce4a33b3c42ef`; Zig aarch64 Linux 0.17.0 archive `9e8d11661d4ae3bd57702a3832781e23ad151dde5798e16a5ccd503f65234ff8`. Build the extracted source with `zig build -j3 -Demit-lib-vt=true -Doptimize=ReleaseFast --prefix "$scratch/prefix"`. Check [actual linked artifact digests](../../Experiments/PersistentTerminal/build.rs); a different build, even from the same revision, is unqualified. Builds of this source are not bit-reproducible. On 11 December 2026 the build with `libghostty-vt.so` SHA-256 `549e7781f81375a07ba811a78b472a82bd7f339464aead165da13077017e286e` was qualified, and a second fresh build gave `21b82a58a60282bc21925a021df48e8401afb8705a2abbd921327a5f98b38d78`. So the qualified artifact itself must be kept: it is installed in a private directory on the qualifying guest and backed up outside the repository. If both copies are lost, Linux cannot be tested again until a new build is qualified. Missing/wrong engine is not a reason to bypass that check. Linux loads the shared object at run time: keep that directory trusted and stable. Additional CPU architectures need separately qualified artifacts. For x86_64 Linux, the build qualified on 15 December 2026 has `libghostty-vt.so` SHA-256 `1f5decc7f43865aed286b82d63a30b9cdc4afbdcf560d1a45b57ebb4e849f4af`: the same source archive, built with the Zig 0.17.0 x86_64 Linux archive (`1cbe9df9f27e6b78d14ccbca43b6703a404ef79ef1c463de901d7f088d4e2026`, as ziglang.org's index lists it) and `-j8`. It is kept the same way: in a private directory on the qualifying machine, with a copy outside the repository.
 
 ```sh

@@ -1,34 +1,9 @@
 //! Experimental native Kajo execution owner.
 mod client;
+mod engine;
 mod io;
 mod registry;
-#[allow(dead_code)]
-mod engine {
-    include!("engine.rs");
-    pub struct Replies {
-        pub buf: Vec<u8>,
-        pub omitted: u64,
-    }
-    unsafe extern "C" fn response(_: H, user: H, p: *const u8, n: usize) {
-        if user.is_null() || p.is_null() {
-            return;
-        }
-        let slot = unsafe { &mut *user.cast::<Replies>() };
-        if n > 8192 - slot.buf.len() {
-            slot.omitted = slot.omitted.saturating_add(1);
-            return;
-        }
-        slot.buf
-            .extend_from_slice(unsafe { std::slice::from_raw_parts(p, n) })
-    }
-    pub fn bind_replies(t: &mut Term, r: &mut Replies) {
-        unsafe {
-            ok(ghostty_terminal_set(t.0, 1, out(r)));
-            ok(ghostty_terminal_set(t.0, 2, response as *const c_void))
-        }
-    }
-}
-use engine::{Render, Term};
+use engine::Engine;
 use io::{bad, hex};
 use kajo_client_core::{protocol, submit, view, wire};
 use protocol::*;
@@ -217,9 +192,91 @@ fn connection(mut s: UnixStream, calls: SyncSender<Call>, q: SyncSender<E>) -> R
     }
     Ok(())
 }
+/// Kajo Ink's sixteen ANSI colours: the `KAJO` preset of rust/theme.rs, which a test
+/// keeps this copy equal to.
+const KAJO_ANSI: [u32; 16] = [
+    0x2A2825, 0xEE5232, 0x9DB868, 0xF4C300, 0x6F95E0, 0xC68AB8, 0x6FB5B0, 0xD8CFBE, 0x7A756B,
+    0xFF6E4A, 0xB5CF7F, 0xFFD83D, 0x93B1F0, 0xDDA6CF, 0x8FD0CA, 0xFFF8EA,
+];
+/// The palette the host resolves cell colours with, so every viewer shows Kajo's
+/// colours: Kajo Ink's sixteen, then the standard 6×6×6 cube and grey ramp.
+fn palette() -> [[u8; 3]; 256] {
+    const LEVELS: [u8; 6] = [0, 95, 135, 175, 215, 255];
+    let mut p = [[0; 3]; 256];
+    for (slot, c) in p.iter_mut().zip(KAJO_ANSI) {
+        *slot = [(c >> 16) as u8, (c >> 8) as u8, c as u8];
+    }
+    for i in 0..216 {
+        p[16 + i] = [LEVELS[i / 36], LEVELS[i / 6 % 6], LEVELS[i % 6]];
+    }
+    for i in 0..24 {
+        let v = 8 + 10 * i as u8;
+        p[232 + i] = [v, v, v];
+    }
+    p
+}
+
+fn terminal() -> Result<Engine> {
+    Engine::new(engine::Config {
+        cols: 80,
+        rows: 24,
+        cell_pixels: (9, 18),
+        palette: palette(),
+        scrollback_bytes: 512 * 1024,
+        continuation_bytes: 4096,
+        reply_bytes: 8192,
+    })
+}
+
+fn metadata(s: &engine::Screen) -> [u16; 10] {
+    [
+        s.cols,
+        s.rows,
+        s.x,
+        s.y,
+        s.alternate.into(),
+        s.visible.into(),
+        s.wrap.into(),
+        s.keyboard.into(),
+        s.history.min(u16::MAX as usize) as u16,
+        s.tracking,
+    ]
+}
+
+fn append_cell(row: &mut Vec<u8>, cell: engine::Cell<'_>) {
+    row.push(cell.width);
+    row.extend(cell.style.to_le_bytes());
+    row.extend((cell.text.len() as u16).to_le_bytes());
+    row.extend_from_slice(cell.text);
+    for color in [cell.foreground, cell.background] {
+        row.push(color.is_some().into());
+        if let Some(rgb) = color {
+            row.extend(rgb);
+        }
+    }
+}
+
+fn history(term: &Engine, start: u32, limit: u16) -> Result<(u32, Vec<String>)> {
+    let screen = term.screen()?;
+    let total = u32::from(metadata(&screen)[8]);
+    if limit == 0 || limit > 64 || start > total {
+        return Err(bad("invalid history range"));
+    }
+    let mut lines = vec![];
+    let mut bytes = 0usize;
+    for y in start..(start + u32::from(limit)).min(total) {
+        let row = term.history_line(y)?;
+        bytes += row.len();
+        if bytes > 256 * 1024 {
+            return Err(bad("request fewer history rows"));
+        }
+        lines.push(row);
+    }
+    Ok((total, lines))
+}
+
 struct Owner {
-    term: Term,
-    render: Render,
+    term: Engine,
     master: File,
     child: Child,
     status: Option<std::process::ExitStatus>,
@@ -236,7 +293,6 @@ struct Owner {
     key: [u8; 32],
     lease: Option<([u8; 32], Instant)>,
 
-    replies: Box<engine::Replies>,
     dropped: u64,
     overruns: u64,
     reply_miss: u64,
@@ -246,12 +302,19 @@ struct Owner {
     submitted: u64,
 }
 impl Owner {
+    fn write_replies(&mut self) {
+        let bytes = self.term.take_replies();
+        if !bytes.is_empty() && io::write_within(&self.master, &bytes, PTY_REPLY).is_err() {
+            self.reply_miss = self.reply_miss.saturating_add(1);
+        }
+    }
+
     fn render(&mut self, all: bool) -> Result<Vec<u8>> {
-        let rows = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.render.rows(&self.term, all)
-        }))
-        .map_err(|_| bad("cell outside supported projection limits"))?;
-        let b = wire::delta(self.term.meta(), &rows);
+        let rows = self
+            .term
+            .rows(all, append_cell)
+            .map_err(|_| bad("cell outside supported projection limits"))?;
+        let b = wire::delta(metadata(&self.term.screen()?), &rows);
         if b.len() > MAX {
             return Err(bad("projection exceeds frame limit"));
         }
@@ -505,9 +568,9 @@ impl Owner {
                 }
                 let start = u32::from_le_bytes(r.data[8..12].try_into().unwrap());
                 let limit = u16::from_le_bytes(r.data[12..].try_into().unwrap());
-                let lines = self.term.history(start, limit)?;
+                let (total, lines) = history(&self.term, start, limit)?;
                 let b = serde_json::to_vec(
-                    &serde_json::json!({"sequence":self.seq,"start":start,"total":self.term.meta()[8],"lines":lines}),
+                    &serde_json::json!({"sequence":self.seq,"start":start,"total":total,"lines":lines}),
                 )?;
                 try_send(tx, frame(ACK, self.seq, &b))
             }
@@ -518,18 +581,18 @@ impl Owner {
                 let [button, end, x0, x1, y0, y1]: [u8; 6] = r.data.try_into().unwrap();
                 let x = u16::from_le_bytes([x0, x1]);
                 let y = u16::from_le_bytes([y0, y1]);
-                let meta = self.term.meta();
+                let meta = self.term.screen()?;
                 if button > 127
                     || end > 1
                     || x == 0
                     || y == 0
-                    || x > meta[0]
-                    || y > meta[1]
-                    || meta[9] == 0
+                    || x > meta.cols
+                    || y > meta.rows
+                    || meta.tracking == 0
                 {
                     return Err(bad("pointer outside enabled terminal"));
                 }
-                let bytes = if self.term.mode(1006) {
+                let bytes = if self.term.sgr_mouse()? {
                     format!("\x1b[<{button};{x};{y}{}", if end == 1 { 'm' } else { 'M' })
                         .into_bytes()
                 } else {
@@ -549,13 +612,13 @@ impl Owner {
                 try_send(tx, frame(ACK, self.seq, b"written"))
             }
             KEY => {
-                let app = self.term.mode(1);
+                let app = self.term.application_cursor()?;
                 let bytes = match r.data.as_slice() {
                     [k @ (b'A' | b'B' | b'C' | b'D' | b'H' | b'F')] => {
                         vec![27, if app { b'O' } else { b'[' }, *k]
                     }
-                    b"paste-start" if self.term.paste() => b"\x1b[200~".to_vec(),
-                    b"paste-end" if self.term.paste() => b"\x1b[201~".to_vec(),
+                    b"paste-start" if self.term.paste()? => b"\x1b[200~".to_vec(),
+                    b"paste-end" if self.term.paste()? => b"\x1b[201~".to_vec(),
                     b"paste-start" | b"paste-end" => vec![],
                     _ => return Err(bad("unknown key")),
                 };
@@ -567,23 +630,23 @@ impl Owner {
                 try_send(tx, frame(ACK, self.seq, b"released"))
             }
             INSPECT => {
-                let m = self.term.meta();
+                let m = self.term.screen()?;
                 let msg = format!(
                     "incarnation={} pid={} seq={} cols={} rows={} history={} running={} eof={} clients={} owner_pid={} dropped={} bytes={} reply_drops={} paste={} overruns={} controller_active={} exit={} submitted={}",
                     hex(&self.inc),
                     self.child.id(),
                     self.seq,
-                    m[0],
-                    m[1],
-                    m[8],
+                    m.cols,
+                    m.rows,
+                    metadata(&m)[8],
                     self.status.is_none(),
                     self.eof,
                     self.views.len(),
                     std::process::id(),
                     self.dropped,
                     self.pty_bytes,
-                    self.reply_miss + self.replies.omitted,
-                    self.term.paste(),
+                    self.reply_miss.saturating_add(self.term.omitted_replies()),
+                    self.term.paste()?,
                     self.overruns,
                     self.lease.is_some(),
                     self.status
@@ -634,8 +697,13 @@ impl Owner {
                 if !(10..=160).contains(&c) || !(2..=60).contains(&rows) {
                     return Err(bad("size outside limits"));
                 }
+                let old = self.term.screen()?;
                 io::size(&self.master, c, rows)?;
-                self.term.resize(c, rows);
+                if let Err(e) = self.term.resize(c, rows) {
+                    io::size(&self.master, old.cols, old.rows)?;
+                    return Err(e);
+                }
+                self.write_replies();
                 self.event(RESIZE, &r.data);
                 try_send(tx, frame(ACK, self.seq, b"resized"))
             }
@@ -684,8 +752,7 @@ fn serve(dir: &Path) -> Result<()> {
     fs::set_permissions(dir.join("socket"), fs::Permissions::from_mode(0o600))?;
     io::create(&dir.join("writer"), hex(&key).as_bytes())?;
     // Verify the engine and policy before launching any process.
-    let term = Term::new();
-    let render = Render::new();
+    let term = terminal()?;
     let (mut child, master) = io::spawn(&dir)?;
     let mut read = match master.try_clone() {
         Ok(p) => p,
@@ -748,7 +815,6 @@ fn serve(dir: &Path) -> Result<()> {
     });
     let mut owner = Owner {
         term,
-        render,
         master,
         child,
         status: None,
@@ -761,10 +827,6 @@ fn serve(dir: &Path) -> Result<()> {
         inc,
         key,
         lease: None,
-        replies: Box::new(engine::Replies {
-            buf: Vec::new(),
-            omitted: 0,
-        }),
         dropped: 0,
         overruns: 0,
         reply_miss: 0,
@@ -772,7 +834,6 @@ fn serve(dir: &Path) -> Result<()> {
         ledger: Ledger::default(),
         submitted: 0,
     };
-    engine::bind_replies(&mut owner.term, &mut owner.replies);
 
     // One event from the terminal. Returns false when the owner should exit.
     fn absorb(owner: &mut Owner, e: E) -> Result<()> {
@@ -780,16 +841,7 @@ fn serve(dir: &Path) -> Result<()> {
             E::Bytes(v) => {
                 owner.term.feed(&v);
                 owner.pty_bytes += v.len() as u64;
-                if !owner.replies.buf.is_empty()
-                    && io::write_within(
-                        &owner.master,
-                        &std::mem::take(&mut owner.replies.buf),
-                        PTY_REPLY,
-                    )
-                    .is_err()
-                {
-                    owner.reply_miss += 1
-                }
+                owner.write_replies();
                 owner.event(VT, &v)
             }
             E::ReadFailure => return Err(bad("PTY read failure; outcome unknown")),
@@ -1007,10 +1059,82 @@ mod control_queue {
 }
 #[cfg(test)]
 mod vt_check {
+    use super::*;
+
+    #[test]
+    fn replay_host_projection() {
+        let mut t = terminal().unwrap();
+        t.resize(12, 3).unwrap();
+        let mut grid = wire::View::default();
+        for (i, bytes) in [
+            "\x1b[?1h\x1b[?1002h\x1b[?1006h\x1b[?2004h\x1b[1;31;48;2;3;4;5m界e\u{301}\x1b[0m\x1b[6n",
+            "\r\ntwo\r\nthree\r\nfour\r\nfive",
+            "\x1b[?1049h\x1b[?25lalt",
+            "\x1b[?1049l\x1b[?25h\x1b[?1l\x1b[?1002l\x1b[?1006l\x1b[?2004l",
+        ].into_iter().enumerate() {
+            t.feed(bytes.as_bytes());
+            let reply = t.take_replies();
+            let modes = (t.application_cursor().unwrap(), t.sgr_mouse().unwrap(), t.paste().unwrap());
+            let meta = metadata(&t.screen().unwrap());
+            let rows = t.rows(i == 0,append_cell).unwrap();
+            let frame = wire::delta(meta, &rows);
+            grid.apply(&frame).unwrap();
+            let history = history(&t,0,64).unwrap().1;
+            println!("replay {i}: {frame:?} {modes:?} {reply:?} {history:?}");
+            match i {
+                0 => {
+                    assert_eq!(meta, [12, 3, 3, 0, 0, 1, 0, 0, 0, 2]);
+                    assert_eq!(modes, (true, true, true));
+                    assert_eq!(reply, b"\x1b[1;4R");
+                    wire::read_cells(&rows[0].1, 12, |x, w, style, text, fg, bg| {
+                        if x == 0 {
+                            assert_eq!((w, text), (1, "界"));
+                            assert_eq!(style & 1, 1);
+                            assert_eq!(fg, Some([0xee, 0x52, 0x32]));
+                            assert_eq!(bg, Some([3, 4, 5]));
+                        }
+                    }).unwrap();
+                }
+                1 => assert_eq!(history, ["界e\u{301}", "two"]),
+                2 => assert_eq!(&meta[4..6], &[1, 0]),
+                _ => {
+                    assert_eq!(modes, (false, false, false));
+                    assert_eq!(meta, [12, 3, 4, 2, 0, 1, 0, 0, 2, 0]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn replies_follow_the_moved_engine_and_drop_only_whole_responses() {
+        let mut t = terminal().unwrap();
+        t.feed(b"\x1b[6n");
+        let mut moved = Box::new(t);
+        moved.feed(&b"\x1b[6n".repeat(1365));
+        assert_eq!(moved.take_replies(), b"\x1b[1;1R".repeat(1365));
+        assert_eq!(moved.omitted_replies(), 1);
+        assert!(moved.take_replies().is_empty());
+        moved.feed(b"\x1b[?2048h");
+        // The text host has no window-size callback for the initial query.
+        assert!(moved.take_replies().is_empty());
+        moved.resize(12, 3).unwrap();
+        assert_eq!(moved.take_replies(), b"\x1b[48;3;12;54;108t");
+    }
+
+    #[test]
+    fn invalid_history_requests_are_errors_not_empty_pages() {
+        let t = terminal().unwrap();
+        assert!(history(&t, 0, 0).is_err());
+        assert!(history(&t, 0, 65).is_err());
+        assert!(history(&t, 1, 1).is_err());
+        assert!(t.history_line(1).is_err());
+        assert!(history(&t, 0, 1).unwrap().1.is_empty());
+    }
+
     #[test]
     fn constructs_pinned_headless_engine() {
-        let t = super::Term::new();
-        assert_eq!(t.meta()[0], 80);
+        let t = terminal().unwrap();
+        assert_eq!(t.screen().unwrap().cols, 80);
     }
 }
 #[cfg(test)]
@@ -1018,11 +1142,14 @@ mod palette {
     use super::*;
     /// The foreground of each cell of the first row after `bytes`.
     fn foregrounds(bytes: &[u8]) -> Vec<Option<[u8; 3]>> {
-        let mut t = Term::new();
+        let mut t = terminal().unwrap();
         t.feed(bytes);
-        let rows = Render::new().rows(&t, true);
+        let rows = t.rows(true, append_cell).unwrap();
         let mut fg = vec![];
-        wire::read_cells(&rows[0].1, t.meta()[0], |_, _, _, _, f, _| fg.push(f)).unwrap();
+        wire::read_cells(&rows[0].1, t.screen().unwrap().cols, |_, _, _, _, f, _| {
+            fg.push(f)
+        })
+        .unwrap();
         fg
     }
     #[test]
@@ -1087,7 +1214,7 @@ mod palette {
                 None => named(t),
             })
             .collect();
-        assert_eq!(ansi, engine::KAJO_ANSI);
+        assert_eq!(ansi, KAJO_ANSI);
     }
 }
 #[cfg(test)]
@@ -1104,10 +1231,9 @@ mod display_contract {
     }
     #[test]
     fn wide_cluster_and_continuation_are_host_fields() {
-        let mut t = Term::new();
+        let mut t = terminal().unwrap();
         t.feed("界e\u{301}".as_bytes());
-        let mut render = Render::new();
-        let rows = render.rows(&t, true);
+        let rows = t.rows(true, append_cell).unwrap();
         let mut cells = vec![];
         wire::read_cells(&rows[0].1, 80, |x, w, _, s, _, _| {
             if x < 3 {
@@ -1121,23 +1247,23 @@ mod display_contract {
     }
     #[test]
     fn retained_text_has_no_phantom_space_after_a_wide_grapheme() {
-        let mut t = Term::new();
+        let mut t = terminal().unwrap();
         t.feed("界e\u{301}\r\n".as_bytes());
         for _ in 0..40 {
             t.feed(b"row\r\n");
         }
-        assert_eq!(t.history(0, 1).unwrap(), ["界e\u{301}"]);
+        assert_eq!(history(&t, 0, 1).unwrap().1, ["界e\u{301}"]);
     }
     #[test]
     fn incomplete_or_duplicate_rows_do_not_mutate_the_last_good_grid() {
-        let mut term = Term::new();
+        let mut term = terminal().unwrap();
         term.feed(b"stable");
-        let mut r = Render::new();
-        let rows = r.rows(&term, true);
+        let rows = term.rows(true, append_cell).unwrap();
         let mut v = wire::View::default();
-        v.apply(&wire::delta(term.meta(), &rows)).unwrap();
+        v.apply(&wire::delta(metadata(&term.screen().unwrap()), &rows))
+            .unwrap();
         let intact = v.clone();
-        let mut invalid = wire::delta(term.meta(), &rows[..1]);
+        let mut invalid = wire::delta(metadata(&term.screen().unwrap()), &rows[..1]);
         invalid.extend_from_within(20..);
         assert!(v.apply(&invalid).is_err());
         assert_eq!(v, intact);

@@ -1,41 +1,91 @@
-// Narrow handwritten ABI for the exact upstream revision in README.md.
+//! Headless VT interpreter. No process, socket, wire protocol or window ownership.
+use abi::*;
 use std::{
+    cell::RefCell,
     ffi::c_void,
+    io::{Error, ErrorKind, Result},
     ptr::{null, null_mut},
+    rc::Rc,
 };
-type H = *mut c_void;
-type R = i32;
-#[repr(C)]
-struct Buf {
-    ptr: *mut u8,
-    cap: usize,
-    len: usize,
+
+pub struct Config {
+    pub cols: u16,
+    pub rows: u16,
+    pub cell_pixels: (u32, u32),
+    pub palette: [[u8; 3]; 256],
+    pub scrollback_bytes: usize,
+    pub continuation_bytes: usize,
+    pub reply_bytes: usize,
 }
-unsafe extern "C" {
-    fn ghostty_terminal_new(a: *const c_void, out: *mut H, cols: u16, rows: u16) -> R;
-    fn ghostty_terminal_free(t: H);
-    fn ghostty_terminal_set(t: H, key: i32, value: *const c_void) -> R;
-    fn ghostty_terminal_get(t: H, key: i32, value: *mut c_void) -> R;
-    fn ghostty_terminal_vt_write(t: H, data: *const u8, len: usize);
-    fn ghostty_terminal_resize(t: H, c: u16, r: u16, cw: u32, ch: u32) -> R;
-    fn ghostty_render_state_new(a: *const c_void, s: *mut H) -> R;
-    fn ghostty_render_state_free(s: H);
-    fn ghostty_render_state_update(s: H, t: H) -> R;
-    fn ghostty_render_state_clean(s: H) -> R;
-    fn ghostty_render_state_get(s: H, key: i32, value: *mut c_void) -> R;
-    fn ghostty_render_state_row_iterator_new(a: *const c_void, s: *mut H) -> R;
-    fn ghostty_render_state_row_iterator_free(s: H);
-    fn ghostty_render_state_row_iterator_next(s: H) -> bool;
-    fn ghostty_render_state_row_iterator_next_dirty(s: H, y: *mut u16) -> bool;
-    fn ghostty_render_state_row_get(s: H, key: i32, value: *mut c_void) -> R;
-    fn ghostty_render_state_row_cells_new(a: *const c_void, s: *mut H) -> R;
-    fn ghostty_render_state_row_cells_free(s: H);
-    fn ghostty_render_state_row_cells_next(s: H) -> bool;
-    fn ghostty_render_state_row_cells_get(s: H, key: i32, value: *mut c_void) -> R;
+
+pub struct Screen {
+    pub cols: u16,
+    pub rows: u16,
+    pub x: u16,
+    pub y: u16,
+    pub alternate: bool,
+    pub visible: bool,
+    pub wrap: bool,
+    pub keyboard: u8,
+    pub history: usize,
+    pub tracking: u16,
 }
-#[track_caller]
-fn ok(r: R) {
-    assert_eq!(r, 0, "Ghostty C call failed");
+
+pub struct Cell<'a> {
+    pub width: u8,
+    pub style: u16,
+    pub text: &'a [u8],
+    pub foreground: Option<[u8; 3]>,
+    pub background: Option<[u8; 3]>,
+}
+
+struct Replies {
+    buf: Vec<u8>,
+    limit: usize,
+    omitted: u64,
+}
+
+// All four frees accept null, so the same path unwinds partial construction.
+// The terminal is single-threaded. Its synchronous WRITE_PTY callback may
+// run on resize too. Rc keeps the address stable through moves until free.
+pub struct Engine {
+    term: H,
+    state: H,
+    iter: H,
+    cells: H,
+    pixels: (u32, u32),
+    replies: Rc<RefCell<Replies>>,
+}
+impl Drop for Engine {
+    fn drop(&mut self) {
+        unsafe {
+            ghostty_render_state_row_cells_free(self.cells);
+            ghostty_render_state_row_iterator_free(self.iter);
+            ghostty_render_state_free(self.state);
+            ghostty_terminal_free(self.term);
+        }
+    }
+}
+
+unsafe extern "C" fn response(_: H, user: H, p: *const u8, n: usize) {
+    if user.is_null() || p.is_null() {
+        return;
+    }
+    // No borrow of the slot crosses a call into the terminal.
+    let mut slot = unsafe { &*user.cast::<RefCell<Replies>>() }.borrow_mut();
+    if n > slot.limit.saturating_sub(slot.buf.len()) {
+        slot.omitted = slot.omitted.saturating_add(1);
+        return;
+    }
+    slot.buf
+        .extend_from_slice(unsafe { std::slice::from_raw_parts(p, n) });
+}
+
+fn check(code: i32) -> Result<()> {
+    match code {
+        0 => Ok(()),
+        _ => Err(Error::other(format!("VT engine error {code}"))),
+    }
 }
 fn out<T>(v: &mut T) -> H {
     (v as *mut T).cast()
@@ -43,146 +93,202 @@ fn out<T>(v: &mut T) -> H {
 fn val<T>(v: &T) -> *const c_void {
     (v as *const T).cast()
 }
-const CONT: usize = 4096;
-pub const MAX: usize = 4 * 1024 * 1024;
-/// Kajo Ink's sixteen ANSI colours: the `KAJO` preset of rust/theme.rs, which a test
-/// keeps this copy equal to.
-pub const KAJO_ANSI: [u32; 16] = [
-    0x2A2825, 0xEE5232, 0x9DB868, 0xF4C300, 0x6F95E0, 0xC68AB8, 0x6FB5B0, 0xD8CFBE, 0x7A756B,
-    0xFF6E4A, 0xB5CF7F, 0xFFD83D, 0x93B1F0, 0xDDA6CF, 0x8FD0CA, 0xFFF8EA,
-];
-/// The palette the host resolves cell colours with, so every viewer shows Kajo's
-/// colours: Kajo Ink's sixteen, then the standard 6×6×6 cube and grey ramp.
-pub fn palette() -> [[u8; 3]; 256] {
-    const LEVELS: [u8; 6] = [0, 95, 135, 175, 215, 255];
-    let mut p = [[0; 3]; 256];
-    for (slot, c) in p.iter_mut().zip(KAJO_ANSI) {
-        *slot = [(c >> 16) as u8, (c >> 8) as u8, c as u8];
-    }
-    for i in 0..216 {
-        p[16 + i] = [LEVELS[i / 36], LEVELS[i / 6 % 6], LEVELS[i % 6]];
-    }
-    for i in 0..24 {
-        let v = 8 + 10 * i as u8;
-        p[232 + i] = [v, v, v];
-    }
-    p
-}
-pub struct Term(H);
-impl Drop for Term {
-    fn drop(&mut self) {
-        unsafe { ghostty_terminal_free(self.0) }
-    }
-}
-impl Term {
-    pub fn new() -> Self {
+
+impl Engine {
+    pub fn new(c: Config) -> Result<Self> {
+        let mut engine = Self {
+            term: null_mut(),
+            state: null_mut(),
+            iter: null_mut(),
+            cells: null_mut(),
+            pixels: c.cell_pixels,
+            replies: Rc::new(RefCell::new(Replies {
+                buf: Vec::new(),
+                limit: c.reply_bytes,
+                omitted: 0,
+            })),
+        };
         unsafe {
-            let mut h = null_mut();
-            ok(ghostty_terminal_new(null(), &mut h, 80, 24));
-            let rc = ghostty_terminal_set(h, 16, val(&0u64));
-            assert!(rc == 0 || rc == -8, "cannot disable image storage: {rc}");
-            // File and shared memory use bool. Temp-file medium uses a GhosttyString directory, not bool.
-            for k in [17, 18, 19] {
-                let rc = ghostty_terminal_set(h, k, null());
-                assert!(rc == 0 || rc == -8, "disable image medium {k}: {rc}");
+            check(ghostty_terminal_new(
+                null(),
+                &mut engine.term,
+                c.cols,
+                c.rows,
+            ))?;
+            let h = engine.term;
+            engine.disable_images()?;
+            check(ghostty_terminal_set(
+                h,
+                TERMINAL_OPT_CONTINUATION_MAX_BYTES,
+                val(&c.continuation_bytes),
+            ))?;
+            check(ghostty_terminal_set(
+                h,
+                TERMINAL_OPT_SCROLLBACK_MAX_BYTES,
+                val(&c.scrollback_bytes),
+            ))?;
+            check(ghostty_terminal_set(
+                h,
+                TERMINAL_OPT_COLOR_PALETTE,
+                c.palette.as_ptr().cast(),
+            ))?;
+            check(ghostty_terminal_set(
+                h,
+                TERMINAL_OPT_USERDATA,
+                Rc::as_ptr(&engine.replies).cast(),
+            ))?;
+            check(ghostty_terminal_set(
+                h,
+                TERMINAL_OPT_WRITE_PTY,
+                response as *const c_void,
+            ))?;
+            check(ghostty_render_state_new(null(), &mut engine.state))?;
+            check(ghostty_render_state_row_iterator_new(
+                null(),
+                &mut engine.iter,
+            ))?;
+            check(ghostty_render_state_row_cells_new(
+                null(),
+                &mut engine.cells,
+            ))?;
+        }
+        Ok(engine)
+    }
+
+    // No image storage or file/shared-memory access on this text-only engine.
+    // UNSUPPORTED is acceptable only for a build without Kitty graphics.
+    fn disable_images(&self) -> Result<()> {
+        fn setting(code: i32) -> Result<()> {
+            if code == UNSUPPORTED {
+                Ok(())
+            } else {
+                check(code)
             }
-            for k in [27, 29] {
+        }
+        unsafe {
+            let h = self.term;
+            setting(ghostty_terminal_set(
+                h,
+                TERMINAL_OPT_KITTY_IMAGE_STORAGE_LIMIT,
+                val(&0u64),
+            ))?;
+            for key in [
+                TERMINAL_OPT_KITTY_IMAGE_MEDIUM_FILE,
+                TERMINAL_OPT_KITTY_IMAGE_MEDIUM_TEMP_FILE,
+                TERMINAL_OPT_KITTY_IMAGE_MEDIUM_SHARED_MEM,
+            ] {
+                setting(ghostty_terminal_set(h, key, null()))?;
+            }
+            for key in [
+                TERMINAL_DATA_KITTY_IMAGE_MEDIUM_FILE,
+                TERMINAL_DATA_KITTY_IMAGE_MEDIUM_SHARED_MEM,
+            ] {
                 let mut enabled = false;
-                let rc = ghostty_terminal_get(h, k, out(&mut enabled));
-                assert!(
-                    rc == -8 || (rc == 0 && !enabled),
-                    "unsafe image medium {k}: {rc}"
-                );
+                setting(ghostty_terminal_get(h, key, out(&mut enabled)))?;
+                if enabled {
+                    return Err(Error::other("unsafe image medium"));
+                }
             }
-            #[repr(C)]
-            struct GhosttyString {
-                ptr: *const u8,
-                len: usize,
+            // Temporary files use a directory string, not a boolean.
+            let mut tmp = Str::default();
+            setting(ghostty_terminal_get(
+                h,
+                TERMINAL_DATA_KITTY_IMAGE_MEDIUM_TEMP_FILE,
+                out(&mut tmp),
+            ))?;
+            if tmp.len != 0 {
+                return Err(Error::other("unsafe temporary image directory"));
             }
-            let mut tmp = GhosttyString {
-                ptr: null(),
-                len: 0,
-            };
-            let rc = ghostty_terminal_get(h, 28, out(&mut tmp));
-            assert!(
-                rc == -8 || (rc == 0 && tmp.len == 0),
-                "unsafe temporary image directory"
-            );
-            ok(ghostty_terminal_set(h, 32, val(&CONT)));
-            ok(ghostty_terminal_set(h, 28, val(&(512 * 1024usize))));
-            // GHOSTTY_TERMINAL_OPT_COLOR_PALETTE: 256 GhosttyColorRgb, three bytes each.
-            let p = palette();
-            ok(ghostty_terminal_set(h, 15, p.as_ptr().cast()));
-            Self(h)
         }
+        Ok(())
     }
-    pub fn feed(&mut self, b: &[u8]) {
-        unsafe { ghostty_terminal_vt_write(self.0, b.as_ptr(), b.len()) }
+
+    pub fn feed(&mut self, bytes: &[u8]) {
+        unsafe { ghostty_terminal_vt_write(self.term, bytes.as_ptr(), bytes.len()) }
     }
-    pub fn resize(&mut self, c: u16, r: u16) {
-        unsafe { ok(ghostty_terminal_resize(self.0, c, r, 9, 18)) }
+    pub fn take_replies(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.replies.borrow_mut().buf)
     }
-    fn get<T: Default>(&self, k: i32) -> T {
+    pub fn omitted_replies(&self) -> u64 {
+        self.replies.borrow().omitted
+    }
+    pub fn resize(&mut self, cols: u16, rows: u16) -> Result<()> {
         unsafe {
-            let mut v = T::default();
-            ok(ghostty_terminal_get(self.0, k, out(&mut v)));
-            v
+            check(ghostty_terminal_resize(
+                self.term,
+                cols,
+                rows,
+                self.pixels.0,
+                self.pixels.1,
+            ))
         }
     }
-    pub fn meta(&self) -> [u16; 10] {
-        [
-            self.get(1),
-            self.get(2),
-            self.get(3),
-            self.get(4),
-            self.get::<i32>(6) as u16,
-            self.get::<bool>(7) as u16,
-            self.get::<bool>(5) as u16,
-            self.get::<u8>(8) as u16,
-            self.get::<usize>(15).min(u16::MAX as usize) as u16,
-            if self.mode(1003) {
+
+    fn mode(&self, mode: u16) -> Result<bool> {
+        let mut m = Mode { mode, value: false };
+        unsafe {
+            check(ghostty_terminal_get(
+                self.term,
+                TERMINAL_DATA_MODE,
+                out(&mut m),
+            ))?;
+        }
+        Ok(m.value)
+    }
+    pub fn paste(&self) -> Result<bool> {
+        self.mode(2004)
+    }
+    pub fn application_cursor(&self) -> Result<bool> {
+        self.mode(1)
+    }
+    pub fn sgr_mouse(&self) -> Result<bool> {
+        self.mode(1006)
+    }
+
+    pub fn screen(&self) -> Result<Screen> {
+        // Every untyped C out parameter is paired with its header type here.
+        macro_rules! read {
+            ($key:ident, $ty:ty) => {{
+                let mut value = <$ty>::default();
+                unsafe { check(ghostty_terminal_get(self.term, $key, out(&mut value)))? }
+                value
+            }};
+        }
+        Ok(Screen {
+            cols: read!(TERMINAL_DATA_COLS, u16),
+            rows: read!(TERMINAL_DATA_ROWS, u16),
+            x: read!(TERMINAL_DATA_CURSOR_X, u16),
+            y: read!(TERMINAL_DATA_CURSOR_Y, u16),
+            alternate: read!(TERMINAL_DATA_ACTIVE_SCREEN, i32) != 0,
+            visible: read!(TERMINAL_DATA_CURSOR_VISIBLE, bool),
+            wrap: read!(TERMINAL_DATA_CURSOR_PENDING_WRAP, bool),
+            keyboard: read!(TERMINAL_DATA_KITTY_KEYBOARD_FLAGS, u8),
+            history: read!(TERMINAL_DATA_SCROLLBACK_ROWS, usize),
+            tracking: if self.mode(1003)? {
                 3
-            } else if self.mode(1002) {
+            } else if self.mode(1002)? {
                 2
-            } else if self.mode(1000) {
+            } else if self.mode(1000)? {
                 1
             } else {
                 0
             },
-        ]
+        })
     }
-}
-// Rows carry complete UTF-8 graphemes and resolved foreground/background overrides,
-// not font glyphs or VT sequences. One length byte bounds a cell in this experiment.
-pub struct Render {
-    state: H,
-    iter: H,
-    cells: H,
-}
-impl Drop for Render {
-    fn drop(&mut self) {
+    pub fn rows(
+        &mut self,
+        all: bool,
+        mut append: impl FnMut(&mut Vec<u8>, Cell<'_>),
+    ) -> Result<Vec<(u16, Vec<u8>)>> {
         unsafe {
-            ghostty_render_state_row_cells_free(self.cells);
-            ghostty_render_state_row_iterator_free(self.iter);
-            ghostty_render_state_free(self.state)
-        }
-    }
-}
-impl Render {
-    pub fn new() -> Self {
-        unsafe {
-            let (mut state, mut iter, mut cells) = (null_mut(), null_mut(), null_mut());
-            ok(ghostty_render_state_new(null(), &mut state));
-            ok(ghostty_render_state_row_iterator_new(null(), &mut iter));
-            ok(ghostty_render_state_row_cells_new(null(), &mut cells));
-            Self { state, iter, cells }
-        }
-    }
-    pub fn rows(&mut self, t: &Term, all: bool) -> Vec<(u16, Vec<u8>)> {
-        unsafe {
-            ok(ghostty_render_state_update(self.state, t.0));
-            ok(ghostty_render_state_get(self.state, 4, out(&mut self.iter)));
+            check(ghostty_render_state_update(self.state, self.term))?;
+            check(ghostty_render_state_get(
+                self.state,
+                RENDER_STATE_DATA_ROW_ITERATOR,
+                out(&mut self.iter),
+            ))?;
             let mut result = Vec::new();
+            let mut text = [0u8; 4096];
             let mut y = 0;
             while if all {
                 ghostty_render_state_row_iterator_next(self.iter)
@@ -190,159 +296,301 @@ impl Render {
                 ghostty_render_state_row_iterator_next_dirty(self.iter, &mut y)
             } {
                 let mut row = Vec::new();
-                ok(ghostty_render_state_row_get(
+                check(ghostty_render_state_row_get(
                     self.iter,
-                    3,
+                    RENDER_STATE_ROW_DATA_CELLS,
                     out(&mut self.cells),
-                ));
+                ))?;
                 while ghostty_render_state_row_cells_next(self.cells) {
                     let mut raw = 0u64;
                     let mut width = 0i32;
-                    let mut style = [0u16; 8];
-                    ok(ghostty_render_state_row_cells_get(
+                    let mut style = Style::default();
+                    check(ghostty_render_state_row_cells_get(
                         self.cells,
-                        1,
+                        RENDER_STATE_ROW_CELLS_DATA_RAW,
                         out(&mut raw),
-                    ));
-                    ok(ghostty_cell_get(raw, 3, out(&mut width)));
-                    ok(ghostty_render_state_row_cells_get(
+                    ))?;
+                    check(ghostty_cell_get(raw, CELL_DATA_WIDE, out(&mut width)))?;
+                    check(ghostty_render_state_row_cells_get(
                         self.cells,
-                        2,
+                        RENDER_STATE_ROW_CELLS_DATA_STYLE,
                         out(&mut style),
-                    ));
-                    row.push(width as u8);
-                    row.extend(style[6].to_le_bytes());
-                    let mut text = [0u8; 4096];
+                    ))?;
+
                     let mut b = Buf {
                         ptr: text.as_mut_ptr(),
                         cap: text.len(),
                         len: 0,
                     };
-                    ok(ghostty_render_state_row_cells_get(
+                    check(ghostty_render_state_row_cells_get(
                         self.cells,
-                        9,
+                        RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_UTF8,
                         out(&mut b),
-                    ));
-                    row.extend((b.len as u16).to_le_bytes());
-                    row.extend_from_slice(&text[..b.len]);
-                    for k in [6, 5] {
+                    ))?;
+                    let color = |key| -> Result<Option<[u8; 3]>> {
                         let mut rgb = [0u8; 3];
-                        match ghostty_render_state_row_cells_get(self.cells, k, out(&mut rgb)) {
-                            0 => {
-                                row.push(1);
-                                row.extend_from_slice(&rgb)
+                        match ghostty_render_state_row_cells_get(self.cells, key, out(&mut rgb)) {
+                            NO_VALUE => Ok(None),
+                            code => {
+                                check(code)?;
+                                Ok(Some(rgb))
                             }
-                            -4 => row.push(0),
-                            v => panic!("color {v}"),
                         }
-                    }
+                    };
+                    append(
+                        &mut row,
+                        Cell {
+                            width: width as u8,
+                            style: style.flags,
+                            text: text
+                                .get(..b.len)
+                                .ok_or_else(|| Error::other("invalid grapheme length"))?,
+                            foreground: color(RENDER_STATE_ROW_CELLS_DATA_FG_COLOR)?,
+                            background: color(RENDER_STATE_ROW_CELLS_DATA_BG_COLOR)?,
+                        },
+                    );
                 }
                 result.push((y, row));
                 y += 1;
             }
-            ok(ghostty_render_state_clean(self.state));
-            result
+            check(ghostty_render_state_clean(self.state))?;
+            Ok(result)
         }
     }
-}
-impl Term {
-    pub fn paste(&self) -> bool {
-        self.mode(2004)
-    }
-    pub fn mode(&self, number: u16) -> bool {
-        #[repr(C)]
-        struct M {
-            mode: u16,
-            value: bool,
+    pub fn history_line(&self, y: u32) -> Result<String> {
+        // A grid lookup alone can cross from scrollback into the active screen.
+        let screen = self.screen()?;
+        if y as usize >= screen.history {
+            return Err(Error::new(ErrorKind::InvalidInput, "invalid history row"));
         }
-        let mut m = M {
-            mode: number,
-            value: false,
-        };
-        unsafe { ok(ghostty_terminal_get(self.0, 37, out(&mut m))) }
-        m.value
-    }
-}
-#[repr(C)]
-struct Point {
-    tag: i32,
-    pad: u32,
-    xy: u64,
-    reserved: u64,
-}
-#[repr(C)]
-struct GridRef {
-    node: H,
-    x: u16,
-    y: u16,
-}
-unsafe extern "C" {
-    fn ghostty_grid_ref_cell(r: *const GridRef, cell: *mut u64) -> i32;
-    fn ghostty_cell_get(cell: u64, key: i32, out: H) -> i32;
-    fn ghostty_terminal_grid_ref(t: H, p: Point, r: *mut GridRef) -> i32;
-    fn ghostty_grid_ref_graphemes(r: *const GridRef, buf: *mut u32, n: usize, w: *mut usize)
-    -> i32;
-}
-impl Term {
-    pub fn history(&self, start: u32, limit: u16) -> std::io::Result<Vec<String>> {
-        let m = self.meta();
-        if limit == 0 || limit > 64 || start > u32::from(m[8]) {
-            return Err(crate::io::bad("invalid history range"));
-        }
-        let mut lines = vec![];
-        let mut total = 0usize;
-        for y in start..(start + u32::from(limit)).min(u32::from(m[8])) {
-            let mut row = String::new();
-            for x in 0..m[0] {
-                let mut r = GridRef {
-                    node: null_mut(),
-                    x: 0,
-                    y: 0,
-                };
-                let p = Point {
-                    tag: 3,
-                    pad: 0,
-                    xy: u64::from(x) | (u64::from(y) << 32),
-                    reserved: 0,
-                };
-                unsafe {
-                    if ghostty_terminal_grid_ref(self.0, p, &mut r) != 0 {
-                        return Err(crate::io::bad("history reference unavailable"));
-                    }
-                    let mut raw = 0;
-                    let mut width = 0i32;
-                    if ghostty_grid_ref_cell(&r, &mut raw) != 0
-                        || ghostty_cell_get(raw, 3, out(&mut width)) != 0
-                    {
-                        return Err(crate::io::bad("history width unavailable"));
-                    }
-                    if width >= 2 {
-                        continue;
-                    }
-                    let mut cp = [0u32; 1024];
-                    let mut n = 0;
-                    if ghostty_grid_ref_graphemes(&r, cp.as_mut_ptr(), cp.len(), &mut n) != 0
-                        || n > cp.len()
-                    {
-                        return Err(crate::io::bad("history cell exceeds limit"));
-                    }
-                    if n == 0 {
-                        row.push(' ')
-                    } else {
-                        for c in &cp[..n] {
-                            let ch = char::from_u32(*c).unwrap_or(char::REPLACEMENT_CHARACTER);
-                            row.push(if ch.is_control() { ' ' } else { ch })
-                        }
+        let mut row = String::new();
+        let mut cp = [0u32; 1024];
+        for x in 0..screen.cols {
+            let mut r = GridRef::default();
+            let p = Point {
+                tag: POINT_TAG_HISTORY,
+                value: Coordinate { x, y, reserved: 0 },
+            };
+            unsafe {
+                if ghostty_terminal_grid_ref(self.term, p, &mut r) != 0 {
+                    return Err(Error::new(
+                        ErrorKind::InvalidData,
+                        "history reference unavailable",
+                    ));
+                }
+                let mut raw = 0;
+                let mut width = 0i32;
+                if ghostty_grid_ref_cell(&r, &mut raw) != 0
+                    || ghostty_cell_get(raw, CELL_DATA_WIDE, out(&mut width)) != 0
+                {
+                    return Err(Error::new(
+                        ErrorKind::InvalidData,
+                        "history width unavailable",
+                    ));
+                }
+                if width >= CELL_WIDE_SPACER_TAIL {
+                    continue;
+                }
+                let mut n = 0;
+                if ghostty_grid_ref_graphemes(&r, cp.as_mut_ptr(), cp.len(), &mut n) != 0
+                    || n > cp.len()
+                {
+                    return Err(Error::new(
+                        ErrorKind::InvalidData,
+                        "history cell exceeds limit",
+                    ));
+                }
+                if n == 0 {
+                    row.push(' ')
+                } else {
+                    for c in &cp[..n] {
+                        let ch = char::from_u32(*c).unwrap_or(char::REPLACEMENT_CHARACTER);
+                        row.push(if ch.is_control() { ' ' } else { ch })
                     }
                 }
             }
-            let row = row.trim_end().to_owned();
-            total += row.len();
-            if total > 256 * 1024 {
-                return Err(crate::io::bad("request fewer history rows"));
-            }
-            lines.push(row);
         }
-        Ok(lines)
+        row.truncate(row.trim_end().len());
+        Ok(row)
+    }
+}
+// Handwritten subset of ghostty/vt.h at 2f1c682. Only the adapter calls C.
+mod abi {
+    use super::*;
+    pub(super) type H = *mut c_void;
+    type R = i32;
+    // The qualification test checks these same selectors against the pinned C headers.
+    macro_rules! selectors {
+        ($($key:ident = $value:expr;)*) => {
+            $(pub(super) const $key: i32 = $value;)*
+            #[cfg(test)]
+            const SELECTORS: &[(&str, i32)] = &[$((stringify!($key), $key)),*];
+        };
+    }
+    selectors! {
+        TERMINAL_OPT_USERDATA = 1;
+        TERMINAL_OPT_WRITE_PTY = 2;
+        TERMINAL_OPT_COLOR_PALETTE = 15;
+        TERMINAL_OPT_KITTY_IMAGE_STORAGE_LIMIT = 16;
+        TERMINAL_OPT_KITTY_IMAGE_MEDIUM_FILE = 17;
+        TERMINAL_OPT_KITTY_IMAGE_MEDIUM_TEMP_FILE = 18;
+        TERMINAL_OPT_KITTY_IMAGE_MEDIUM_SHARED_MEM = 19;
+        TERMINAL_OPT_SCROLLBACK_MAX_BYTES = 28;
+        TERMINAL_OPT_CONTINUATION_MAX_BYTES = 32;
+        TERMINAL_DATA_COLS = 1;
+        TERMINAL_DATA_ROWS = 2;
+        TERMINAL_DATA_CURSOR_X = 3;
+        TERMINAL_DATA_CURSOR_Y = 4;
+        TERMINAL_DATA_CURSOR_PENDING_WRAP = 5;
+        TERMINAL_DATA_ACTIVE_SCREEN = 6;
+        TERMINAL_DATA_CURSOR_VISIBLE = 7;
+        TERMINAL_DATA_KITTY_KEYBOARD_FLAGS = 8;
+        TERMINAL_DATA_SCROLLBACK_ROWS = 15;
+        TERMINAL_DATA_KITTY_IMAGE_MEDIUM_FILE = 27;
+        TERMINAL_DATA_KITTY_IMAGE_MEDIUM_TEMP_FILE = 28;
+        TERMINAL_DATA_KITTY_IMAGE_MEDIUM_SHARED_MEM = 29;
+        TERMINAL_DATA_MODE = 37;
+        RENDER_STATE_DATA_ROW_ITERATOR = 4;
+        RENDER_STATE_ROW_DATA_CELLS = 3;
+        RENDER_STATE_ROW_CELLS_DATA_RAW = 1;
+        RENDER_STATE_ROW_CELLS_DATA_STYLE = 2;
+        RENDER_STATE_ROW_CELLS_DATA_BG_COLOR = 5;
+        RENDER_STATE_ROW_CELLS_DATA_FG_COLOR = 6;
+        RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_UTF8 = 9;
+        CELL_DATA_WIDE = 3;
+        CELL_WIDE_SPACER_TAIL = 2;
+        POINT_TAG_HISTORY = 3;
+        NO_VALUE = -4;
+        UNSUPPORTED = -8;
+    }
+
+    #[test]
+    #[ignore = "qualification requires the pinned C headers; see docs/persistent-v0/validation.md"]
+    fn pinned_headers() {
+        use std::{
+            io::Write,
+            mem::{align_of, offset_of, size_of},
+            process::{Command, Stdio},
+        };
+        let mut c = String::from("#include <stddef.h>\n#include <ghostty/vt.h>\n");
+        for (key, value) in SELECTORS {
+            c += &format!("_Static_assert(GHOSTTY_{key} == {value}, \"{key}\");\n");
+        }
+        macro_rules! layout {
+            ($rust:ty, $name:ident $(, $field:ident)*) => {
+                let name = stringify!($name);
+                c += &format!("_Static_assert(sizeof({name}) == {} && _Alignof({name}) == {}, \"{name}\");\n",
+                              size_of::<$rust>(), align_of::<$rust>());
+                $(
+                    let field = stringify!($field);
+                    c += &format!("_Static_assert(offsetof({name}, {field}) == {}, \"{name}.{field}\");\n",
+                                  offset_of!($rust, $field));
+                )*
+            }
+        }
+        layout!(Buf, GhosttyBuffer, ptr, cap, len);
+        layout!(Str, GhosttyString, ptr, len);
+        layout!(Mode, GhosttyTerminalModeConfig, mode, value);
+        layout!(Style, GhosttyStyle, flags, reserved);
+        layout!(Point, GhosttyPoint, tag, value);
+        layout!(Coordinate, GhosttyPointValue);
+        layout!(GridRef, GhosttyGridRef, node, x, y);
+        layout!([u8; 3], GhosttyColorRgb);
+        layout!(u64, GhosttyCell);
+        layout!(i32, GhosttyCellWide);
+        layout!(i32, GhosttyTerminalScreen);
+        layout!(i32, GhosttyResult);
+        c += &format!(
+            "_Static_assert(offsetof(GhosttyPointCoordinate, y) == {}, \"coordinate.y\");\n",
+            offset_of!(Coordinate, y)
+        );
+        c += "void reply(GhosttyTerminal, void *, const uint8_t *, size_t);\nGhosttyTerminalWritePtyFn callback = reply;\n";
+        let mut cc = Command::new("cc")
+            .args(["-std=c11", "-Werror", "-fsyntax-only", "-x", "c", "-I"])
+            .arg(std::env::var_os("KAJO_VT_HEADERS").expect("set KAJO_VT_HEADERS"))
+            .arg("-")
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        cc.stdin.take().unwrap().write_all(c.as_bytes()).unwrap();
+        assert!(cc.wait().unwrap().success());
+    }
+    #[repr(C)]
+    pub(super) struct Buf {
+        pub ptr: *mut u8,
+        pub cap: usize,
+        pub len: usize,
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    pub(super) struct Str {
+        ptr: *const u8,
+        pub len: usize,
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    pub(super) struct Style {
+        colors: [[u8; 4]; 3],
+        pub flags: u16,
+        reserved: u16,
+    }
+    #[repr(C)]
+    pub(super) struct Mode {
+        pub mode: u16,
+        pub value: bool,
+    }
+    #[repr(C, align(8))]
+    pub(super) struct Coordinate {
+        pub x: u16,
+        pub y: u32,
+        pub reserved: u64,
+    }
+    #[repr(C)]
+    pub(super) struct Point {
+        pub tag: i32,
+        pub value: Coordinate,
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    pub(super) struct GridRef {
+        node: H,
+        x: u16,
+        y: u16,
+    }
+    unsafe extern "C" {
+        pub(super) fn ghostty_terminal_new(
+            a: *const c_void,
+            out: *mut H,
+            cols: u16,
+            rows: u16,
+        ) -> R;
+        pub(super) fn ghostty_terminal_free(t: H);
+        pub(super) fn ghostty_terminal_set(t: H, key: i32, value: *const c_void) -> R;
+        pub(super) fn ghostty_terminal_get(t: H, key: i32, value: *mut c_void) -> R;
+        pub(super) fn ghostty_terminal_vt_write(t: H, data: *const u8, len: usize);
+        pub(super) fn ghostty_terminal_resize(t: H, c: u16, r: u16, cw: u32, ch: u32) -> R;
+        pub(super) fn ghostty_render_state_new(a: *const c_void, s: *mut H) -> R;
+        pub(super) fn ghostty_render_state_free(s: H);
+        pub(super) fn ghostty_render_state_update(s: H, t: H) -> R;
+        pub(super) fn ghostty_render_state_clean(s: H) -> R;
+        pub(super) fn ghostty_render_state_get(s: H, key: i32, value: *mut c_void) -> R;
+        pub(super) fn ghostty_render_state_row_iterator_new(a: *const c_void, s: *mut H) -> R;
+        pub(super) fn ghostty_render_state_row_iterator_free(s: H);
+        pub(super) fn ghostty_render_state_row_iterator_next(s: H) -> bool;
+        pub(super) fn ghostty_render_state_row_iterator_next_dirty(s: H, y: *mut u16) -> bool;
+        pub(super) fn ghostty_render_state_row_get(s: H, key: i32, value: *mut c_void) -> R;
+        pub(super) fn ghostty_render_state_row_cells_new(a: *const c_void, s: *mut H) -> R;
+        pub(super) fn ghostty_render_state_row_cells_free(s: H);
+        pub(super) fn ghostty_render_state_row_cells_next(s: H) -> bool;
+        pub(super) fn ghostty_render_state_row_cells_get(s: H, key: i32, value: *mut c_void) -> R;
+        pub(super) fn ghostty_grid_ref_cell(r: *const GridRef, cell: *mut u64) -> i32;
+        pub(super) fn ghostty_cell_get(cell: u64, key: i32, out: H) -> i32;
+        pub(super) fn ghostty_terminal_grid_ref(t: H, p: Point, r: *mut GridRef) -> i32;
+        pub(super) fn ghostty_grid_ref_graphemes(
+            r: *const GridRef,
+            buf: *mut u32,
+            n: usize,
+            w: *mut usize,
+        ) -> i32;
     }
 }
