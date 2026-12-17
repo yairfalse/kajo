@@ -60,10 +60,13 @@ final class Session {
     /// Milliseconds the last answer took to decode from JSON.
     private(set) var decoded: Double = 0
 
+    private var frame: ScreenFrame?
+
     func next(_ milliseconds: UInt32) -> SessionEvent {
-        let p = kajo_client_next_compact(id, milliseconds)
+        let p = kajo_client_next_changes(id, milliseconds, frame?.id ?? 0)
         let start = DispatchTime.now().uptimeNanoseconds
-        let event = SessionEvent(answer(p))
+        let event = SessionEvent(reading: answer(p), over: frame)
+        if let next = event.frame { frame = next }
         decoded = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
         return event
     }
@@ -89,12 +92,25 @@ final class ScreenModel {
     private(set) var paints: [Double] = []
     /// Guarded by `lock`: painted on the model's thread, read by a view's.
     private var canvas: CGContext?
+    private var paintedScreen: Screen?
     private let lock = NSLock()
     /// Called after each paint, on the painting thread.
     var changed: () -> Void = {}
 
+    private(set) var paintFailed = false
     var role = Role.observer {
-        didSet { paint() }
+        didSet {
+            if screen.live && !paintFailed { paintFailed = !paint(screen) }
+        }
+    }
+
+    /// The last good screen may stay visible, but never with a live cursor.
+    func retire() {
+        if screen.live {
+            screen.live = false
+            if !paintFailed { _ = paint(screen) }
+        }
+        paintFailed = false
     }
 
     init(font: CTFont, scale: CGFloat) {
@@ -117,26 +133,31 @@ final class ScreenModel {
         return canvas?.makeImage()
     }
 
-    func show(_ event: [String: Any], decoded: Double = 0) {
+    func show(_ event: SessionEvent, decoded: Double = 0) -> Bool {
         let start = DispatchTime.now().uptimeNanoseconds
-        rows = event["text"] as? [String] ?? []
-        sequence = (event["sequence"] as? NSNumber)?.intValue ?? -1
-        status = event["status"] as? String ?? ""
-        screen = Screen(event: event)
-        paint()
+        guard !paintFailed, let frame = event.frame, paint(frame.screen) else {
+            paintFailed = true
+            return false
+        }
+        rows = frame.text
+        sequence = (event.raw["sequence"] as? NSNumber)?.intValue ?? -1
+        status = event.screen.rawValue
+        screen = frame.screen
         paints.append(decoded + Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6)
+        return true
     }
 
-    private func paint() {
+    private func paint(_ screen: Screen) -> Bool {
         let size = painter.size(of: screen)
         let (w, h) = (Int(size.width * painter.scale), Int(size.height * painter.scale))
-        guard w > 0, h > 0 else { return }
+        guard w > 0, h > 0 else { return false }
         lock.lock()
         defer {
             lock.unlock()
             changed()
         }
         if canvas?.width != w || canvas?.height != h {
+            paintedScreen = nil
             canvas = CGContext(
                 data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0, space: Painter.space,
                 bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
@@ -144,8 +165,14 @@ final class ScreenModel {
             canvas?.translateBy(x: 0, y: size.height)
             canvas?.scaleBy(x: 1, y: -1)
         }
-        guard let canvas else { return }
-        painter.paint(screen, role: role, in: canvas)
+        guard let canvas, painter.paint(screen, role: role, in: canvas, over: paintedScreen) else {
+            // No reader can see the partially overwritten bitmap under this lock.
+            self.canvas = nil
+            paintedScreen = nil
+            return false
+        }
+        paintedScreen = screen
+        return true
     }
 
     /// Draws the last painted screen into a context whose y axis points down, the ground
@@ -207,6 +234,7 @@ func selfTest(
     var result: [String: Any] = [:]
     var roles: [String] = []
     var receipt: [String: Any]?
+    var accepted = false
     do {
         // The painter warms up before the connection, as an app would while connecting.
         let shown = display()
@@ -224,7 +252,9 @@ func selfTest(
                 let event = session.next(wait)
                 switch event.kind {
                 case .screen:
-                    view.show(event.raw, decoded: session.decoded)
+                    guard view.show(event, decoded: session.decoded) else {
+                        throw Failure(why: "Could not paint the screen")
+                    }
                     if let at = submittedAt, view.sequence > at.sequence {
                         let ms = Double(DispatchTime.now().uptimeNanoseconds - at.time) / 1e6
                         result["submit_to_screen_ms"] = rounded(ms)
@@ -234,6 +264,7 @@ func selfTest(
                     let role = event.controller ? "controller" : "observer"
                     roles.append(role)
                     view.role = role == "controller" ? .controller : .observer
+                    if view.paintFailed { throw Failure(why: "Could not paint the cursor") }
                 case .receipt: receipt = event.raw
                 case .refused, .disconnected, .failed:
                     throw Failure(why: "waiting for \(what): \(json(event.raw))")
@@ -258,6 +289,7 @@ func selfTest(
         try until("the screens already waiting", wait: 0) { event in event.kind == .none }
         submittedAt = (DispatchTime.now().uptimeNanoseconds, view.sequence)
         try session.act(.submit(UInt64.random(in: 1...(1 << 53)), text))
+        accepted = true
         try until("the receipt") { _ in receipt != nil }
         // Quiet for 1.5 s, as `kajo terminal watch --quiet 1500` waits.
         try until("a quiet screen", wait: 1500) { event in event.kind == .none }
@@ -283,11 +315,15 @@ func selfTest(
         }
         try session.act(.release)
         try until("release") { _ in roles.last == "observer" }
-        result["paint"] = measure(view)
+        result["paint"] = try measure(view)
     } catch let failure as Failure {
         result["error"] = failure.why
     } catch {
         result["error"] = "\(error)"
+    }
+    if accepted && receipt == nil {
+        // Local uncertainty, not a host acknowledgement or a count of bytes.
+        receipt = ["event": "receipt", "state": "may-have-been-sent", "source": "client"]
     }
     result["roles"] = roles
     result["receipt"] = receipt ?? [:]
@@ -325,7 +361,7 @@ func quantiles(_ samples: [Double]) -> [String: Double] {
 /// painted); the last screen from nothing; a dense screen, every cell a letter, from
 /// nothing; and one changed row, as when a key is typed (a letter added in process to the
 /// last screen), with how many rows each of those repaints had to draw.
-func measure(_ view: ScreenModel) -> [String: Any] {
+func measure(_ view: ScreenModel) throws -> [String: Any] {
     let painter = view.painter
     let screen = view.screen
     let size = painter.size(of: screen)
@@ -334,14 +370,21 @@ func measure(_ view: ScreenModel) -> [String: Any] {
             data: nil, width: Int(size.width * painter.scale), height: Int(size.height * painter.scale),
             bitsPerComponent: 8, bytesPerRow: 0, space: Painter.space,
             bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
-    else { return ["error": "no screen to measure"] }
+    else { throw Failure(why: "No screen to measure") }
     ctx.scaleBy(x: painter.scale, y: painter.scale)
     ctx.translateBy(x: 0, y: size.height)
     ctx.scaleBy(x: 1, y: -1)
+    func timed(_ next: Screen, over previous: Screen? = nil) throws -> Double {
+        let start = DispatchTime.now().uptimeNanoseconds
+        guard painter.paint(next, role: .controller, in: ctx, over: previous) else {
+            throw Failure(why: "Incomplete benchmark paint")
+        }
+        return Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
+    }
     var full: [Double] = []
     for _ in 0..<50 {
         painter.forget()
-        full.append(elapsed { painter.paint(screen, role: .controller, in: ctx) })
+        full.append(try timed(screen))
     }
     // Every cell a letter, in runs of eight with styles and colours mixed.
     var dense = screen
@@ -356,18 +399,19 @@ func measure(_ view: ScreenModel) -> [String: Any] {
     var heavy: [Double] = []
     for _ in 0..<50 {
         painter.forget()
-        heavy.append(elapsed { painter.paint(dense, role: .controller, in: ctx) })
+        heavy.append(try timed(dense))
     }
     // Back to the last screen, every row cached, before changing one.
     painter.forget()
-    painter.paint(screen, role: .controller, in: ctx)
+    _ = try timed(screen)
     // One changed row, as when a key is typed: a letter added in place to the last row 0.
     var typed = screen
     typed.lines[0] = screen.lines[0] + [Run(x: screen.columns - 1, text: "k")]
     var one: [Double] = []
     var painted: Set<Int> = []
     for i in 0..<200 {
-        one.append(elapsed { painter.paint(i % 2 == 0 ? typed : screen, role: .controller, in: ctx) })
+        let (before, after) = i % 2 == 0 ? (screen, typed) : (typed, screen)
+        one.append(try timed(after, over: before))
         painted.insert(painter.painted)
     }
     return [
@@ -412,7 +456,8 @@ func reconnect(handle: String, route: [String: Any], display: () -> TerminalDisp
         while Date() < end, role == nil || view.sequence < 0 {
             let event = session.next(500)
             switch event.kind {
-            case .screen: view.show(event.raw)
+            case .screen:
+                guard view.show(event) else { throw Failure(why: "Could not paint the screen") }
             case .role: role = event.controller ? "controller" : "observer"
             case .refused, .disconnected, .failed: return ["error": json(event.raw)]
             default: break

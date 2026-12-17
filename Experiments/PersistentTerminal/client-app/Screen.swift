@@ -50,6 +50,12 @@ struct Theme {
     var cursor = RGB(0xE8, 0x3B, 0x18)
 }
 
+// JSON booleans bridge to NSNumber too; intValue would also truncate fractions.
+private func integer(_ value: Any?) -> Int? {
+    guard let n = value as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() else { return nil }
+    return Int(exactly: n)
+}
+
 /// One run of a row, as the binding sends it (include/kajo_client.h).
 struct Run: Equatable {
     var x: Int
@@ -67,37 +73,35 @@ struct Run: Equatable {
     /// Read the Foundation array in place instead of bridging every run
     /// into a Swift dictionary. See kajo_client_next_compact in the C header.
     static func row(_ fields: NSArray, columns: Int) -> [Run] {
-        // JSON booleans bridge to NSNumber too; intValue would also truncate fractions.
-        func integer(_ index: Int) -> Int? {
-            guard let n = fields[index] as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID()
-            else { return nil }
-            return Int(exactly: n)
-        }
-        guard fields.count > 0, let step = integer(0),
+        checkedRow(fields, columns: columns) ?? []
+    }
+
+    static func checkedRow(_ fields: NSArray, columns: Int) -> [Run]? {
+        guard fields.count > 0, let step = integer(fields[0]),
             step == 2 || step == 6, (fields.count - 1) % step == 0,
             (fields.count - 1) / step <= columns
-        else { return [] }
+        else { return nil }
         var runs = [Run]()
         runs.reserveCapacity((fields.count - 1) / step)
         var end = 0
         for i in stride(from: 1, to: fields.count, by: step) {
-            guard let x = integer(i), x >= end, x < columns,
+            guard let x = integer(fields[i]), x >= end, x < columns,
                 let text = fields[i + 1] as? String, !text.isEmpty
-            else { return [] }
+            else { return nil }
             var run = Run(x: x, text: text)
             if step == 6 {
-                guard let span = integer(i + 2), (0...2).contains(span),
-                    let flags = integer(i + 3), (0...65535).contains(flags),
-                    let fg = integer(i + 4), (-1...0xFFFFFF).contains(fg),
-                    let bg = integer(i + 5), (-1...0xFFFFFF).contains(bg)
-                else { return [] }
+                guard let span = integer(fields[i + 2]), (0...2).contains(span),
+                    let flags = integer(fields[i + 3]), (0...65535).contains(flags),
+                    let fg = integer(fields[i + 4]), (-1...0xFFFFFF).contains(fg),
+                    let bg = integer(fields[i + 5]), (-1...0xFFFFFF).contains(bg)
+                else { return nil }
                 run.span = span == 0 ? nil : span
                 run.flags = flags
                 run.fg = RGB(packed: fg)
                 run.bg = RGB(packed: bg)
             }
             end = x + run.columns
-            guard end <= columns else { return [] }
+            guard end <= columns else { return nil }
             runs.append(run)
         }
         return runs
@@ -129,15 +133,69 @@ struct Screen: Equatable {
     init() {}
 
     init(event: [String: Any]) {
+        self.init(metadata: event)
+        lines = (event["runs"] as? [NSArray] ?? []).map { Run.row($0, columns: columns) }
+    }
+
+    fileprivate init(metadata event: [String: Any]) {
         // The binding sends at most 160 by 60; anything past 4,096 is no screen.
         columns = min(max((event["columns"] as? NSNumber)?.intValue ?? 0, 0), 4096)
         rows = min(max((event["rows"] as? NSNumber)?.intValue ?? 0, 0), 4096)
-        lines = (event["runs"] as? [NSArray] ?? []).map { Run.row($0, columns: columns) }
         let cursor = event["cursor"] as? [NSNumber] ?? []
         cursorX = cursor.first?.intValue ?? 0
         cursorY = cursor.dropFirst().first?.intValue ?? 0
         cursorVisible = event["cursor_visible"] as? Bool ?? false
         live = event["status"] as? String == "live"
+    }
+}
+
+/// One accepted native cut. A patch is relative to the frame this session
+/// supplied to the binding, never to the last paint or a host sequence.
+struct ScreenFrame {
+    let id: UInt64
+    let screen: Screen
+    let text: [String]
+
+    init?(_ event: [String: Any], over previous: ScreenFrame?) {
+        guard let number = event["frame"] as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+            let id = UInt64(exactly: number), id > 0,
+            let columns = integer(event["columns"]), (1...160).contains(columns),
+            let rows = integer(event["rows"]), (1...60).contains(rows),
+            let cursor = event["cursor"] as? [NSNumber], cursor.count == 2,
+            let x = integer(cursor[0]), (0..<columns).contains(x),
+            let y = integer(cursor[1]), (0..<rows).contains(y),
+            let fields = event["runs"] as? [NSArray], let strings = event["text"] as? [String],
+            fields.count == strings.count
+        else { return nil }
+
+        var next = Screen(metadata: event)
+        var text: [String]
+        let indices: [Int]
+        if let changes = event["changed"] {
+            guard let previous, previous.screen.columns == columns, previous.screen.rows == rows,
+                let list = changes as? [NSNumber], list.count <= rows
+            else { return nil }
+            indices = list.compactMap { integer($0) }
+            guard indices.count == list.count else { return nil }
+            next.lines = previous.screen.lines
+            text = previous.text
+        } else {
+            indices = Array(0..<rows)
+            next.lines = Array(repeating: [], count: rows)
+            text = Array(repeating: "", count: rows)
+        }
+        guard fields.count == indices.count else { return nil }
+        var last = -1
+        for (i, row) in indices.enumerated() {
+            guard row > last, row < rows,
+                let runs = Run.checkedRow(fields[i], columns: columns) else { return nil }
+            next.lines[row] = runs
+            text[row] = strings[i]
+            last = row
+        }
+        self.id = id
+        self.screen = next
+        self.text = text
     }
 }
 
@@ -156,6 +214,8 @@ final class Painter {
     let cell: CGSize
     /// Rows rasterized by the last `paint`; the others came from the cache.
     private(set) var painted = 0
+    /// Cached images still cost a copy when placed on the canvas.
+    private(set) var placed = 0
 
     /// Regular, bold, italic, bold italic: indexed by flags bits 0 and 1.
     private let fonts: [CTFont]
@@ -200,18 +260,33 @@ final class Painter {
 
     /// Paints `screen` with its top-left corner at the origin of a context whose y axis
     /// points down, as in a flipped NSView or a UIView.
-    func paint(_ screen: Screen, role: Role, in ctx: CGContext) {
+    /// Supply the last screen only for the same retained canvas. Restore
+    /// both cursor rows before drawing the new overlay, even on role changes.
+    @discardableResult
+    func paint(_ screen: Screen, role: Role, in ctx: CGContext, over previous: Screen? = nil) -> Bool {
         painted = 0
+        placed = 0
+        var complete = true
         let width = CGFloat(screen.columns) * cell.width
         for y in 0..<screen.rows {
             let runs = y < screen.lines.count ? screen.lines[y] : []
-            place(row(y, runs, screen.columns), at: CGRect(x: 0, y: CGFloat(y) * cell.height, width: width, height: cell.height), in: ctx)
+            if let previous, previous.columns == screen.columns, previous.rows == screen.rows,
+                !(previous.live && previous.cursorVisible && previous.cursorY == y),
+                !(screen.live && screen.cursorVisible && screen.cursorY == y),
+                y < previous.lines.count, previous.lines[y] == runs
+            { continue }
+            guard let image = row(y, runs, screen.columns) else {
+                complete = false
+                continue
+            }
+            placed += 1
+            place(image, at: CGRect(x: 0, y: CGFloat(y) * cell.height, width: width, height: cell.height), in: ctx)
         }
         if cache.count > screen.rows {
             cache = cache.filter { $0.key < screen.rows }
         }
         guard screen.live, screen.cursorVisible, screen.cursorY < screen.rows, screen.cursorX < screen.columns
-        else { return }
+        else { return complete }
         let runs = screen.cursorY < screen.lines.count ? screen.lines[screen.cursorY] : []
         let under = runs.first { $0.x <= screen.cursorX && screen.cursorX < $0.x + $0.columns }
         let span = under?.span ?? 1
@@ -244,8 +319,10 @@ final class Painter {
                     x: 0, text: text, span: under.span, flags: under.flags & 0x0723,
                     fg: theme.ground, bg: theme.cursor)
             }
-            place(draw([block], columns: span), at: rect, in: ctx)
+            guard let cursor = draw([block], columns: span) else { return false }
+            place(cursor, at: rect, in: ctx)
         }
+        return complete
     }
 
     /// The whole screen as one image, for checks and pictures.
@@ -254,7 +331,7 @@ final class Painter {
         guard let ctx = bitmap(size) else { return nil }
         ctx.translateBy(x: 0, y: size.height)
         ctx.scaleBy(x: 1, y: -1)
-        paint(screen, role: role, in: ctx)
+        guard paint(screen, role: role, in: ctx) else { return nil }
         return ctx.makeImage()
     }
 
@@ -289,9 +366,7 @@ final class Painter {
         return image
     }
 
-    /// Draws `image` into `rect`; nothing if there is no image (no memory for a bitmap).
-    private func place(_ image: CGImage?, at rect: CGRect, in ctx: CGContext) {
-        guard let image else { return }
+    private func place(_ image: CGImage, at rect: CGRect, in ctx: CGContext) {
         ctx.saveGState()
         ctx.translateBy(x: rect.minX, y: rect.maxY)
         ctx.scaleBy(x: 1, y: -1)

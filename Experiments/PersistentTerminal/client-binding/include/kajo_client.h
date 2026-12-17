@@ -101,6 +101,15 @@ char *kajo_client_next(uint64_t session, uint32_t timeout_ms);
 // The whole grid, including "text" and "widths", is present on every screen.
 char *kajo_client_next_compact(uint64_t session, uint32_t timeout_ms);
 
+// Same queue and ownership. For one serial viewer, pass 0 initially or to
+// request a full cut on the next screen. Otherwise pass the last accepted
+// screen's "frame" (opaque, local to this session, not the host sequence).
+// Every screen has a new frame and complete metadata. If "changed" is absent,
+// replace all rows as in next_compact. Otherwise it lists increasing zero-based
+// row numbers: text, widths and runs contain ONLY these rows, in that order.
+// An empty list updates metadata alone. A stale base gets a full cut.
+char *kajo_client_next_changes(uint64_t session, uint32_t timeout_ms, uint64_t base);
+
 // Ends the session and forgets its number. Never waits on the relay: closing the
 // request side ends the relay, which releases control. Closing twice does nothing.
 void kajo_client_close(uint64_t session);

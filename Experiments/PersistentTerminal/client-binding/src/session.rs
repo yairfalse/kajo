@@ -13,7 +13,7 @@ use std::{
     collections::VecDeque,
     io::{Read, Write},
     sync::{
-        Arc, Condvar, Mutex, MutexGuard, TryLockError,
+        Arc, Condvar, Mutex, MutexGuard, TryLockError, Weak,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -58,6 +58,7 @@ struct State {
     final_screen: bool,
     /// The screen changed since the app last read it.
     screen: bool,
+    delivery: Delivery,
     pending: VecDeque<Value>,
     /// Nothing more will arrive, and why.
     gone: Option<String>,
@@ -81,6 +82,48 @@ pub struct Session {
 pub(crate) enum Lines {
     Objects,
     Compact,
+    Changes(u64),
+}
+
+/// One reference per delivered row. Weak identities prevent address reuse
+/// without keeping old strings and runs alive while the viewer falls behind.
+#[derive(Default)]
+struct Delivery {
+    frame: u64,
+    previous: Vec<Weak<view::PaintedRow>>,
+}
+
+impl Delivery {
+    fn select(
+        &mut self,
+        base: u64,
+        rows: &mut Vec<Arc<view::PaintedRow>>,
+    ) -> (u64, Option<Vec<usize>>) {
+        let current: Vec<_> = rows.iter().map(Arc::downgrade).collect();
+        let previous = std::mem::replace(&mut self.previous, current);
+        let matched = base != 0 && base == self.frame && previous.len() == rows.len();
+        self.frame = self.frame.wrapping_add(1).max(1);
+        if !matched {
+            return (self.frame, None);
+        }
+        let changed: Vec<_> = self
+            .previous
+            .iter()
+            .zip(previous)
+            .enumerate()
+            .filter_map(|(y, (new, old))| (!new.ptr_eq(&old)).then_some(y))
+            .collect();
+        // A geometry change replaces every decoded row. Use a full cut for
+        // this and for dense updates that would carry every index.
+        if changed.len() == rows.len() {
+            return (self.frame, None);
+        }
+        for (i, &y) in changed.iter().enumerate() {
+            rows.swap(i, y);
+        }
+        rows.truncate(changed.len());
+        (self.frame, Some(changed))
+    }
 }
 
 impl Session {
@@ -258,9 +301,13 @@ impl Session {
                     // the next update while we build the much larger JSON tree.
                     let state = st.core.replica.status();
                     let meta = st.core.replica.grid().meta;
-                    let rows = st.core.replica.painted_rows();
+                    let mut rows = st.core.replica.painted_rows();
+                    let delivery = match lines {
+                        Lines::Changes(base) => Some(st.delivery.select(base, &mut rows)),
+                        _ => None,
+                    };
                     drop(st);
-                    return screen(state, meta, rows, lines);
+                    return screen(state, meta, rows, lines, delivery);
                 }
             }
             if let Some(why) = &st.gone {
@@ -428,6 +475,7 @@ fn screen(
     meta: [u16; 10],
     rows: Vec<Arc<view::PaintedRow>>,
     lines: Lines,
+    delivery: Option<(u64, Option<Vec<usize>>)>,
 ) -> Value {
     let (status, sequence, why) = state.fields();
     let mut event = json!({
@@ -441,6 +489,12 @@ fn screen(
         "alternate_screen": meta[4] == 1,
         "cursor_visible": meta[5] == 1,
     });
+    if let Some((frame, changed)) = delivery {
+        event["frame"] = frame.into();
+        if let Some(indices) = changed {
+            event["changed"] = indices.into();
+        }
+    }
     // The event owns its strings. The replica can keep the decoded runs.
     event["text"] = rows.iter().map(|r| Value::String(r.text.clone())).collect();
     event["widths"] = rows
@@ -454,9 +508,63 @@ fn screen(
                 .map(|row| Value::Array(row.iter().map(run).collect()))
                 .collect()
         }
-        Lines::Compact => event["runs"] = rows.map(compact_row).collect(),
+        Lines::Compact | Lines::Changes(_) => event["runs"] = rows.map(compact_row).collect(),
     }
     event
+}
+
+#[test]
+#[ignore = "release native bridge stage measurements"]
+fn native_bridge_stages() {
+    for step in [120, 8] {
+        let row = |letter: char| {
+            Arc::new(view::PaintedRow {
+                text: letter.to_string().repeat(120),
+                widths: "0".repeat(120),
+                runs: (0..120)
+                    .step_by(step)
+                    .map(|x| view::Run {
+                        x,
+                        text: letter.to_string().repeat(step),
+                        span: None,
+                        flags: if step == 120 { 0 } else { (x / 8) % 4 },
+                        fg: (step == 8).then_some([13, 15, x as u8]),
+                        bg: None,
+                    })
+                    .collect(),
+            })
+        };
+        let mut rows: Vec<_> = (0..40).map(|_| row('a')).collect();
+        for sparse in [false, true] {
+            let mut delivery = Delivery::default();
+            let edits = [row('b'), row('c')];
+            for i in 0..221 {
+                rows[5] = edits[i % 2].clone();
+                let start = Instant::now();
+                let mut cut = rows.clone();
+                let change = sparse.then(|| delivery.select(delivery.frame, &mut cut));
+                let event = screen(
+                    view::Status::Live { seq: i as u64 },
+                    [120, 40, 4, 5, 0, 1, 0, 0, 0, 0],
+                    cut,
+                    Lines::Compact,
+                    change,
+                );
+                let built = start.elapsed();
+                let start = Instant::now();
+                let json = std::ffi::CString::new(event.to_string()).unwrap();
+                let encoded = start.elapsed();
+                if i >= 20 {
+                    println!(
+                        "run_width={step},changed={sparse},{i},{},{},{}",
+                        built.as_nanos(),
+                        encoded.as_nanos(),
+                        json.as_bytes().len()
+                    );
+                }
+            }
+        }
+    }
 }
 
 /// A row uses one stride throughout, including any plain runs between styles.

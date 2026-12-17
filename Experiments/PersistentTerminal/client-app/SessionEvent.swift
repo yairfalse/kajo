@@ -30,6 +30,7 @@ struct SessionEvent {
         case busy = "control-busy", lost = "lease-lost", previous = "previous-control"
     }
     let raw: [String: Any]
+    private(set) var frame: ScreenFrame?
     let kind: Kind
     let screen: ScreenState
     let controller: Bool
@@ -40,6 +41,24 @@ struct SessionEvent {
     let reason: Refusal?
     let why: String?
     let retry: Retry
+
+    /// A broken display ends an existing attachment, not an attempt to open it.
+    static var displayLost: SessionEvent {
+        SessionEvent(["event": "disconnected", "retry": "backoff", "why": "Could not update the terminal screen."])
+    }
+
+    init(reading raw: [String: Any], over previous: ScreenFrame?) {
+        self.init(raw)
+        if kind == .failed {
+            self = .displayLost
+        } else if kind == .screen {
+            guard let next = ScreenFrame(raw, over: previous) else {
+                self = .displayLost
+                return
+            }
+            frame = next
+        }
+    }
 
     init(_ raw: [String: Any]) {
         self.raw = raw

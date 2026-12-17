@@ -31,6 +31,72 @@ fn act(s: u64, intent: Value) -> Value {
 fn next(s: u64) -> Value {
     take(kajo_client_next(s, 2000))
 }
+#[test]
+fn native_changes_use_the_last_delivered_cut_not_the_previous_host_sequence() {
+    let (s, mut relay) = session();
+    attached(s, &mut relay, b"observer", Some(b"receipt-v1"));
+    let changes = |base| take(kajo_client_next_changes(s, 2000, base));
+    say(&mut relay, ROWS, 6, &first_screen());
+    let first = changes(0);
+    assert_eq!(first["text"], json!(["ab", "cd"]));
+    assert!(first.get("changed").is_none());
+    let base = first["frame"].as_u64().unwrap();
+    say(&mut relay, ROWS, 7, &viewport("ef", "cd"));
+    let one = changes(base);
+    assert_eq!(one["changed"], json!([0]));
+    assert_eq!(one["text"], json!(["ef"]));
+    assert_eq!(one["widths"], json!(["00"]));
+    assert_eq!(one["runs"], json!([[2, 0, "ef"]]));
+    let mut meta = [2, 2, 1, 1, 0, 1, 0, 0, 0, 0];
+    say(&mut relay, ROWS, 8, &wire::delta(meta, &[]));
+    let cursor = changes(one["frame"].as_u64().unwrap());
+    assert_eq!(cursor["changed"], json!([]));
+    assert_eq!(cursor["runs"], json!([]));
+    assert_eq!(cursor["cursor"], json!([1, 1]));
+    // Skipped a delivered update: the old base cannot justify a delta.
+    say(&mut relay, ROWS, 9, &viewport("ef", "gh"));
+    let recovered = changes(base);
+    assert!(recovered.get("changed").is_none());
+    assert_eq!(recovered["text"], json!(["ef", "gh"]));
+    meta[1] = 3;
+    say(
+        &mut relay,
+        ROWS,
+        10,
+        &wire::delta(
+            meta,
+            &[(0, vec![0; 14]), (1, vec![0; 14]), (2, vec![0; 14])],
+        ),
+    );
+    let resized = changes(recovered["frame"].as_u64().unwrap());
+    assert!(resized.get("changed").is_none());
+    assert_eq!(resized["text"], json!(["", "", ""]));
+    // Two changes before the incremental reader polls again. Use the full
+    // reader as a deterministic barrier, not a sleep in the relay thread.
+    let restored = |ch| vec![0, 0, 0, 1, 0, ch, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    say(
+        &mut relay,
+        ROWS,
+        11,
+        &wire::delta(meta, &[(2, restored(b'x'))]),
+    );
+    assert_eq!(next(s)["text"], json!(["", "", "x"]));
+    say(
+        &mut relay,
+        ROWS,
+        12,
+        &wire::delta(meta, &[(1, restored(b'y'))]),
+    );
+    let both = changes(resized["frame"].as_u64().unwrap());
+    assert_eq!(both["changed"], json!([1, 2]));
+    assert_eq!(both["text"], json!(["y", "x"]));
+    say(&mut relay, END, 13, &[]);
+    let ended = changes(both["frame"].as_u64().unwrap());
+    assert_eq!(ended["status"], "ended");
+    assert_eq!(ended["changed"], json!([]));
+    kajo_client_close(s);
+}
+
 /// A session over a socket pair; the test plays the relay on the other end.
 fn session() -> (u64, UnixStream) {
     let (ours, relay) = UnixStream::pair().unwrap();
