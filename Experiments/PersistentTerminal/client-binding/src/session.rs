@@ -8,7 +8,7 @@ use kajo_client_core::{
         RENEW, Receipt, SUBMIT,
     },
     submit::{Composer, Shown},
-    view::{self, Replica, Status},
+    view::{self, Refused, Replica, Status},
 };
 use serde_json::{Value, json};
 use std::{
@@ -94,12 +94,12 @@ impl Session {
         session.send(CAPS, &attach)?;
         session.send(FEATURES, &[])?;
         let shared = session.shared.clone();
+        let writer = session.writer.clone();
         let spawned = |e: std::io::Error| format!("could not start a thread: {e}");
         thread::Builder::new()
             .spawn(move || {
                 loop {
                     let frame = protocol::read(&mut reader);
-                    let done = frame.is_err();
                     let (m, cv) = &*shared;
                     let mut st = lock(m);
                     if st.gone.is_some() {
@@ -107,7 +107,10 @@ impl Session {
                     }
                     st.take(frame);
                     cv.notify_all();
-                    if done {
+                    if st.gone.is_some() {
+                        // Fence requests (including renewals) already queued behind a
+                        // write. Never wait for another read or for the writer lock.
+                        writer.closing.store(true, Ordering::SeqCst);
                         break;
                     }
                 }
@@ -214,7 +217,11 @@ impl Session {
             }
             if st.screen {
                 st.screen = false;
-                return screen(&st.replica);
+                // A failed bootstrap has no image. Keep the native view's last
+                // screen in place and report the failure through disconnected.
+                if st.replica.first_sequence().is_some() {
+                    return screen(&st.replica);
+                }
             }
             if let Some(why) = &st.gone {
                 return json!({"event": "disconnected", "why": why});
@@ -311,16 +318,16 @@ impl State {
                 }
             }
             Ok((PAGE, _, _)) => {}
-            Ok((kind, seq, p)) => {
-                let before = self.replica.status();
-                let _ = self.replica.frame(attachment, kind, seq, &p);
-                if kind == ERR && seq == 0 && self.replica.status() == before {
-                    // An answer to a request, such as taking control; the view goes on.
+            Ok((kind, seq, p)) => match self.replica.frame(attachment, kind, seq, &p) {
+                Err(Refused::Lost(why)) => self.broken(&clean(why.as_bytes())),
+                // Command replies are independent of view updates. Even after
+                // END, the relay can still answer a request made before it.
+                Ok(()) | Err(Refused::Retired) if kind == ERR && seq == 0 => {
                     self.push(json!({"event": "refused", "why": clean(&p)}));
-                } else {
-                    self.screen = true;
                 }
-            }
+                Err(Refused::Retired) => {}
+                Ok(()) => self.screen = true,
+            },
             Err(_) => {
                 self.replica
                     .lost(attachment, "connection lost; execution outcome unknown");
@@ -343,6 +350,9 @@ impl State {
     /// The session cannot go on: the view is lost, an outstanding submission may have
     /// been sent, and nothing more will arrive.
     fn broken(&mut self, why: &str) {
+        if self.gone.is_some() {
+            return;
+        }
         self.replica.lost(self.attachment, why);
         self.screen = true;
         self.lose_submission(why);

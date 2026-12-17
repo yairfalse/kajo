@@ -2630,6 +2630,13 @@ fn answer(p: *mut c_char) -> R<serde_json::Value> {
     Ok(v)
 }
 fn bind(l: &Lab, id: &str) -> R<Bound> {
+    bind_through(l, id, std::convert::identity)
+}
+fn bind_through<T: std::os::fd::IntoRawFd>(
+    l: &Lab,
+    id: &str,
+    output: impl FnOnce(ChildStdout) -> T,
+) -> R<Bound> {
     use std::os::fd::IntoRawFd;
     let mut relay = l
         .cmd()
@@ -2638,7 +2645,7 @@ fn bind(l: &Lab, id: &str) -> R<Bound> {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()?;
-    let read_fd = relay.stdout.take().unwrap().into_raw_fd();
+    let read_fd = output(relay.stdout.take().unwrap()).into_raw_fd();
     let write_fd = relay.stdin.take().unwrap().into_raw_fd();
     let request = serde_json::json!({"handle": id, "read_fd": read_fd, "write_fd": write_fd});
     let opened = (|| -> R<u64> {
@@ -2748,6 +2755,72 @@ fn through_the_binding_an_app_sees_the_screen_watch_sees_at_the_same_sequence() 
     ] {
         assert_eq!(app[key], watched[key], "{key}: app {app} watch {watched}");
     }
+    Ok(())
+}
+
+#[test]
+fn through_the_binding_a_missing_update_recovers_observing_without_a_replay() -> R<()> {
+    use kajo_client_core::protocol::{self, RECEIPT, ROWS};
+    use serde_json::json;
+
+    let l = lab("bgap")?;
+    let id = l.cli(&["create", "gap", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    // Keep both directions open. Withhold the receipt and drop just one real
+    // update after the app has control. The next one must reveal the gap.
+    let (skip, requested) = std::sync::mpsc::channel();
+    let (input, mut output) = std::io::pipe()?;
+    let mut old = bind_through(&l, &id, |mut relay| {
+        thread::spawn(move || {
+            while let Ok((kind, seq, bytes)) = protocol::read(&mut relay) {
+                if kind == RECEIPT || (kind == ROWS && requested.try_recv().is_ok()) {
+                    continue;
+                }
+                if output
+                    .write_all(&protocol::frame(kind, seq, &bytes))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        input
+    })?;
+    assert_eq!(old.until("role")?["role"], "observer");
+    old.act(json!({"act":"control"}))?;
+    assert_eq!(old.until("role")?["role"], "controller");
+    let before = old.settled(200)?;
+    let text = "printf x >> executed; printf first; sleep 1; printf '\\nRE%s\\n' COVERED\n";
+    skip.send(())?;
+    old.act(json!({"act":"submit", "id":7, "text":text}))?;
+    assert_eq!(old.until("receipt")?["state"], "may-have-been-sent");
+    let stale = old.until("screen")?;
+    assert_eq!(stale["status"], "last-seen");
+    assert_eq!(stale["sequence"], before["sequence"]);
+    assert_eq!(stale["lines"], before["lines"]);
+    assert!(
+        old.until("disconnected")?["why"]
+            .as_str()
+            .unwrap()
+            .contains("update gap")
+    );
+    assert!(old.relay.as_mut().unwrap().try_wait()?.is_none());
+    assert!(old.act(json!({"act":"control"})).is_err());
+    drop(old);
+
+    let fresh = bind(&l, &id)?;
+    assert_eq!(fresh.until("role")?["role"], "observer");
+    let live = fresh.settled(1500)?;
+    assert_eq!(live["status"], "live");
+    assert!(
+        live["text"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row == "RECOVERED")
+    );
+    settles_to(&l, "executed", "x")?;
+    assert_eq!(submitted(&l, &id)?, text.len() as u64);
     Ok(())
 }
 
