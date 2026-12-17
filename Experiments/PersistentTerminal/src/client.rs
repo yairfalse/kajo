@@ -16,6 +16,9 @@ use std::{
     time::{Duration, Instant},
 };
 const LEASE_MS: u32 = 5000;
+#[cfg(target_os = "macos")]
+#[path = "pane.rs"]
+mod pane;
 struct RelayOutput<W> {
     writer: W,
     ended: bool,
@@ -932,6 +935,18 @@ fn paint(
     geo: (u16, u16),
     fresh: bool,
 ) -> Result<()> {
+    let out = paint_bytes(old, v, notice, geo, fresh)?;
+    let mut w = std::io::stdout().lock();
+    w.write_all(&out)?;
+    w.flush()
+}
+fn paint_bytes(
+    old: &wire::View,
+    v: &wire::View,
+    notice: &str,
+    geo: (u16, u16),
+    fresh: bool,
+) -> Result<Vec<u8>> {
     let mut out = b"\x1b[?2026h".to_vec();
     let (cols, rows) = geo;
     let all = fresh || old.meta[..2] != v.meta[..2];
@@ -980,7 +995,7 @@ fn paint(
                         write!(out, ";{code}").unwrap()
                     }
                 }
-                if flags >> 8 != 0 {
+                if flags & 0x0700 != 0 {
                     out.extend(b";4")
                 }
                 for (base, color) in [(38, fg), (48, bg)] {
@@ -1006,9 +1021,19 @@ fn paint(
         write!(out, "\x1b[{};{}H\x1b[?25h", v.meta[3] + 1, v.meta[2] + 1)?
     }
     out.extend(b"\x1b[?2026l");
-    let mut w = std::io::stdout().lock();
-    w.write_all(&out)?;
-    w.flush()
+    Ok(out)
+}
+#[test]
+fn a_soft_wrap_does_not_change_cli_underlining() {
+    let render = |hi| {
+        let grid = wire::View {
+            meta: [1, 1, 0, 0, 0, 1, 0, 0, 0, 0],
+            rows: vec![vec![0, 0, hi, 1, 0, b'x', 0, 0]],
+        };
+        paint_bytes(&wire::View::default(), &grid, "", (2, 2), true).unwrap()
+    };
+    assert_eq!(render(0x80), render(0));
+    assert_ne!(render(0x81), render(0x80));
 }
 #[derive(Default)]
 struct Keys {
@@ -1184,7 +1209,17 @@ fn link(
     tx: &mpsc::SyncSender<Tagged>,
     notify: &UnixStream,
 ) -> Result<Link> {
-    let mut child = start(alias)?;
+    link_child(start(alias)?, handle, policy, number, tx, notify)
+}
+
+fn link_child(
+    mut child: Child,
+    handle: &str,
+    policy: &str,
+    number: u64,
+    tx: &mpsc::SyncSender<Tagged>,
+    notify: &UnixStream,
+) -> Result<Link> {
     let mut reader = child.stdout.take().expect("piped output");
     let mut link = Link {
         w: child.stdin.take(),

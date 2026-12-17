@@ -78,8 +78,21 @@ struct Composing {
         message = line
     }
 
+    // A role repaint can fail on the main thread while next() is waiting.
+    // Stop input immediately. Still accept an in-flight receipt before the
+    // session thread reports disconnection and decides any uncertain send.
+    private var displayLost = false
+    mutating func lostDisplay() {
+        displayLost = true
+        connected = false
+        granted = false
+        waiting = nil
+        status = "Could not update the terminal screen."
+    }
+
     /// A new attachment is being made.
     mutating func trying() {
+        displayLost = false
         again = nil
         status = "Reconnecting…"
     }
@@ -147,6 +160,7 @@ struct Composing {
     /// `id` is for a submission that was waiting for control. Answers whether the draft
     /// (`draft`, as it is now) is to be cleared.
     mutating func take(_ event: SessionEvent, draft: String, inFront: Bool, id: UInt64, act: Act) -> Bool {
+        if displayLost && (event.kind == .role || event.kind == .screen) { return false }
         var clear = false
         switch event.kind {
         case .screen:

@@ -2,6 +2,57 @@
 
 Kajo embeds SwiftTerm on macOS and VTE GTK 4 on Linux. Both terminal hosts own the PTY, terminal state, and rendering. Kajo supplies the explicit shell or agent command and starting directory; workspace loading and Git inspection are separate from terminal I/O. SwiftTerm is pinned in `Package.swift` and `Package.resolved` and builds with the macOS Command Line Tools. For now it comes from the `kajo-2` branch of the fork yairfalse/SwiftTerm: upstream's main at 00ff034 plus the curly underline fix proposed upstream as migueldeicaza/SwiftTerm#899, and nothing else; it is the head of #899 at the time. The fork's `kajo` branch holds what Kajo pinned before (upstream b3066961 plus the same fix). These branches are the only thing that keeps the pinned commits fetchable, so they are never rewritten or deleted, even if #899 changes. Once #899 is merged, Kajo goes back to upstream. Upstream's newer SwiftTerm lets a program in the terminal set the mouse pointer over it (OSC 22), as Ghostty 1.4.0 does, and Kajo takes that (the owner's choice, 2026-12-14). A shape stays until the program sets another, leaves the alternate screen, the terminal is reset, or the pane's shell exits. Kajo refuses one shape, `none`, which would hide the pointer: SwiftTerm hides it over the whole terminal view, Kajo's find bar and palette included, which sit on top of it, and Ghostty has no such shape either. `--terminal-probe` checks that a program can set the pointer and put it back, but not hide it.
 
+## Opt-in AppKit pane (#100)
+
+On macOS, provision the pinned static VT archive as in
+[the host qualification notes](persistent-v0/validation.md). In a trusted checkout:
+
+```sh
+make mac-pane
+.build/kajo-mac-pane
+# Alternatively, explicitly take control of one same-machine hosted shell:
+.build/kajo-mac-pane --attach HANDLE
+```
+
+This is a development executable, not an installed app. Keep the matching
+`.build/kajo-host` beside it. The plain invocation starts a **direct** shell:
+Kajo spawns the child and owns the PTY and Ghostty VT state in-process. No
+helper, SSH, Ghostty.app or running service is required for that shell.
+Closing its pane closes the PTY. With `--attach`, only the first pane attaches
+to the existing execution; subsequent shells are direct. The relay uses the
+existing control lease. Closing that view detaches, not Stop. Reopen with
+the same handle to attach again. Don't replay input after an uncertain loss.
+Use the normal Kajo.app for SwiftTerm. No package or default changes.
+
+At the SwiftTerm pin in Package.swift, the public Mac view owns a terminal
+and its render loop. The redraw methods draw that state; they do not accept
+an external Kajo grid. Feeding it terminal bytes would introduce a second
+emulator. The opt-in pane instead applies checked ScreenFrame changes to
+the existing Core Text painter. AppKit owns marked text, selection, find,
+the clipboard and accessibility. An execution worker owns each direct
+engine; a hosted pane consumes a validated replica. Input wakes a blocking
+worker, not a per-frame timer. The worker bounds queued input and hands
+off one frame at a time; it never schedules a scroll's worth of redraws.
+
+Find and selection cover the visible grid. Copy joins soft-wrapped rows but
+keeps explicit line breaks. Use an execution created with this build. Older
+owners lack wrap information, so attachments across that boundary are refused.
+Keep the matching older client for existing executions. Shift at mouse-down selects locally
+until release, even if Shift changes. Paste is terminal input (newlines may
+run commands), text only, at most 8,186 UTF-8 bytes. The current
+profile caps the grid at 160 × 60. The direct engine reports focus and
+provides OSC 22 shapes (unmapped shapes use a visible I-beam); the hosted
+profile does not carry pointer shape or focus reporting. A hosted pane
+has no local child PID or child directory. This slice does not provide
+scrollback browsing (#97), remote path mapping, rich keyboard protocols
+or a renderer cutover. Agent panes keep SwiftTerm.
+
+Run `make test-mac-pane` with the window visible, zsh, Vim, less and fzf on
+PATH. It runs the SwiftTerm reference and native probes separately, without
+changing the general clipboard. The hosted probe creates and stops its own
+disposable execution. Run `make test-desktop test-terminal` separately to
+check the shipping app.
+
 ## Terminal settings
 
 Open **Terminal Settings** in the palette. See [configuration](configuration.md)

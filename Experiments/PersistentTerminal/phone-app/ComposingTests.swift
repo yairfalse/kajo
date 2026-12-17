@@ -58,6 +58,126 @@ func test(_ name: String, _ body: () -> Void) {
 @main
 enum PhoneLogicTests {
     static func main() {
+        test("native patches replace complete rows or leave the last cut intact") {
+            let first: [String: Any] = [
+                "frame": 1, "columns": 3, "rows": 2, "cursor": [0, 0],
+                "text": ["old", "abc"], "runs": [[2, 0, "old"], [2, 0, "abc"]],
+            ]
+            var patch: [String: Any] = [
+                "frame": 2, "columns": 3, "rows": 2, "cursor": [1, 0], "changed": [0],
+                "text": ["界"], "runs": [[6, 0, "界", 2, 0, 0, -1]],
+            ]
+            let base = ScreenFrame(first, over: nil)
+            let next = ScreenFrame(patch, over: base)
+            check(next?.text == ["界", "abc"] && next?.screen.lines[0].first?.span == 2, "wide replacement")
+            check(next?.screen.lines[1] == base?.screen.lines[1], "the untouched row remains")
+            check(ScreenFrame(patch, over: nil) == nil, "no patch at bootstrap")
+            patch["text"] = [String]()
+            patch["runs"] = [NSArray]()
+            patch["changed"] = [Int]()
+            patch["cursor"] = [2, 1]
+            let moved = ScreenFrame(patch, over: next)
+            check(moved?.text == next?.text && moved?.screen.cursorY == 1, "cursor only")
+            patch["text"] = ["ok", "bad"]
+            patch["runs"] = [[2, 0, "ok"], [2, 0, "bad"]]
+            for bad in [[0, 0], [1, 0], [0, 2], [-1, 0]] {
+                patch["changed"] = bad
+                check(ScreenFrame(patch, over: next) == nil, "invalid positions")
+            }
+            patch["changed"] = [0, 1]
+            patch["runs"] = [[2, 0, "ok"], [2, 2, "bad"]]
+            check(ScreenFrame(patch, over: next) == nil && next?.text == ["界", "abc"], "atomic rejection")
+        }
+        test("a retained canvas always matches a fresh full paint") {
+            let font = CTFontCreateWithName("Menlo" as CFString, 14, nil)
+            let painter = Painter(font: font, scale: 2)
+            let reference = Painter(font: font, scale: 2)
+            var screen = Screen(event: [
+                "columns": 4, "rows": 4, "cursor": [0, 0], "cursor_visible": true, "status": "live",
+                "runs": [[2, 0, "abcd"], [2], [6, 1, "界", 2, 1, 0, -1], [2]],
+            ])
+            let size = painter.size(of: screen)
+            guard let ctx = CGContext(data: nil, width: Int(size.width * 2), height: Int(size.height * 2),
+                bitsPerComponent: 8, bytesPerRow: 0, space: Painter.space,
+                bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
+            else { return check(false, "canvas") }
+            ctx.scaleBy(x: 2, y: 2)
+            ctx.translateBy(x: 0, y: size.height)
+            ctx.scaleBy(x: 1, y: -1)
+            var previous: Screen?
+            func compare(_ role: Role, _ expected: Int) {
+                painter.paint(screen, role: role, in: ctx, over: previous)
+                let actual = ctx.makeImage()?.dataProvider?.data
+                let full = reference.image(screen, role: role)?.dataProvider?.data
+                check(actual != nil && actual as Data? == full as Data?, "pixels match a full paint")
+                check(painter.placed == expected, "only damaged rows placed")
+                previous = screen
+            }
+            compare(.controller, 4)
+            screen.cursorX = 2
+            screen.cursorY = 2
+            compare(.controller, 2)
+            compare(.observer, 1)
+            screen.cursorVisible = false
+            compare(.observer, 1)
+            screen.lines[3] = [Run(x: 0, text: "e\u{301}", span: 1)]
+            compare(.observer, 1)
+            screen.cursorVisible = true
+            compare(.controller, 1)
+            screen.live = false
+            compare(.controller, 1)
+            compare(.controller, 0)
+        }
+        test("scrolling reuses matching rows without carrying cursor pixels or stale styles") {
+            let font = CTFontCreateWithName("Menlo" as CFString, 13, nil)
+            let painter = Painter(font: font, scale: 2)
+            let reference = Painter(font: font, scale: 2)
+            let a = [Run(x: 0, text: "same")]
+            let b = [Run(x: 0, text: "same", flags: 1)]
+            let c = [Run(x: 0, text: "界", span: 2), Run(x: 2, text: "e\u{301}", span: 1)]
+            let d = [Run(x: 1, text: "x", bg: RGB(80, 48, 120))]
+            let e = [Run(x: 0, text: "next")]
+            var screen = Screen()
+            screen.columns = 4
+            screen.rows = 6
+            screen.live = true
+            screen.cursorVisible = true
+            screen.cursorX = 1
+            let size = painter.size(of: screen)
+            guard let ctx = CGContext(data: nil, width: Int(size.width * 2), height: Int(size.height * 2),
+                bitsPerComponent: 8, bytesPerRow: 0, space: Painter.space,
+                bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
+            else { return check(false, "scroll canvas") }
+            ctx.scaleBy(x: 2, y: 2)
+            ctx.translateBy(x: 0, y: size.height)
+            ctx.scaleBy(x: 1, y: -1)
+            var previous: Screen?
+            func compare(_ lines: [[Run]], cursor: Int, role: Role, newRows: Int) {
+                screen.lines = lines
+                screen.cursorY = cursor
+                check(painter.paint(screen, role: role, in: ctx, over: previous), "scroll paint succeeded")
+                reference.forget()
+                let actual = ctx.makeImage()?.dataProvider?.data
+                let full = reference.image(screen, role: role)?.dataProvider?.data
+                check(actual != nil && actual as Data? == full as Data?, "scroll matches fresh pixels")
+                check(painter.painted == newRows, "expected \(newRows) rasterizations, got \(painter.painted)")
+                previous = screen
+            }
+            compare([a, b, c, d, [], a], cursor: 2, role: .controller, newRows: 6)
+            compare([b, c, d, [], a, e], cursor: 1, role: .observer, newRows: 1)
+            // Reverse, keeping the header and footer fixed. Reuse an image twice.
+            compare([b, a, c, d, d, e], cursor: 3, role: .controller, newRows: 0)
+            compare([b, e, a, c, d, d], cursor: 0, role: .controller, newRows: 0)
+            compare([a, c, d, d, [], b], cursor: 4, role: .observer, newRows: 1)
+            painter.forget()
+            previous = nil
+            compare([a, c, d, d, [], b], cursor: 4, role: .observer, newRows: 6)
+            // Equal as Swift strings, but the second row has two scalar cells.
+            let composed = [Run(x: 0, text: "é")]
+            let separate = [Run(x: 0, text: "e\u{301}")]
+            compare([composed, a, c, d, [], b], cursor: 4, role: .observer, newRows: 1)
+            compare([a, separate, c, d, [], b], cursor: 4, role: .observer, newRows: 1)
+        }
         test("plain runs keep scalar positions, gaps and empty rows") {
             let screen = Screen(event: [
                 "columns": 4, "rows": 2, "runs": [[2, 0, "éλ", 3, "x"], [2]],
@@ -355,6 +475,35 @@ enum PhoneLogicTests {
             check(b.composing.sending == nil, "waiting for a receipt that cannot come")
         }
 
+        test("a failed role repaint stops input immediately but still accepts a receipt") {
+            let b = Bench.live()
+            b.granted()
+            b.draft = "deploy"
+            b.ask(.text("deploy"))
+            b.composing.lostDisplay()
+            b.take(["event": "screen", "status": "live"])
+            b.granted()
+            b.take(["event": "receipt", "state": "written"])
+            b.ask(.enter)
+            check(!b.composing.free && !b.composing.controller && b.acts.count == 1, "input suspended")
+            check(b.draft.isEmpty && b.composing.sending == nil, "the real receipt still counts")
+            b.take(SessionEvent.displayLost.raw)
+            b.composing.trying()
+            b.take(["event": "screen", "status": "live"])
+            check(b.composing.free && !b.composing.controller, "a new attachment starts observing")
+        }
+        test("a rejected patch retires control and leaves an outstanding send uncertain") {
+            let b = Bench.live()
+            b.granted()
+            b.draft = "deploy"
+            b.ask(.text("deploy"))
+            let event = SessionEvent(reading: ["event": "screen", "changed": [0]], over: nil)
+            b.take(event.raw)
+            check(!b.composing.connected && !b.composing.controller, "no live control after display loss")
+            check(b.composing.sending == nil && b.composing.outcome.contains("May have been sent"),
+                "pending submission is uncertain")
+            check(b.composing.again != nil && b.acts.count == 1, "reattach without replay")
+        }
         test("a disconnect with a submission on its way says it may have been sent, once") {
             let b = Bench.live()
             b.granted()

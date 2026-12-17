@@ -109,7 +109,30 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProc
     let paneID: UInt64
     let sourceID: String
     let paneToken: String
-    let terminal = MountedTerminal(frame: NSRect(x: 0, y: 0, width: 560, height: 350))
+    private(set) lazy var terminal = MountedTerminal(frame: NSRect(x: 0, y: 0, width: 560, height: 350))
+#if KAJO_NATIVE
+    private(set) var native: GhostPane?
+#endif
+    var surface: NSView {
+#if KAJO_NATIVE
+        if let native { return native }
+#endif
+        return terminal
+    }
+
+    var shellPID: pid_t {
+#if KAJO_NATIVE
+        if let native { return native.pid }
+#endif
+        return terminal.process?.shellPid ?? 0
+    }
+
+    func selection() -> String? {
+#if KAJO_NATIVE
+        if let native { return native.selection }
+#endif
+        return terminal.getSelection()
+    }
     let title: String
     let startingDirectory: String
     let worktree: String?
@@ -154,6 +177,14 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProc
         self.executable = executable
         self.arguments = arguments
         super.init()
+#if KAJO_NATIVE
+        if !isAgent && (Probe.current == nil || Probe.current == .native) {
+            let view = GhostPane(session: self, attach: GhostPane.takeAttachment())
+            native = view
+            view.configure(preferences, palette)
+            return
+        }
+#endif
         terminal.font = InstrumentStyle.defaultFont()
         apply(preferences, palette: palette)
         terminal.terminalDelegate = boundary
@@ -200,6 +231,12 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProc
         environment["COLORTERM"] = "truecolor"
         environment["KAJO_ATTENTION_TOKEN"] = token
         environment["KAJO_PANE_TOKEN"] = paneToken
+#if KAJO_NATIVE
+        if let native {
+            native.start(executable, arguments, startingDirectory, environment)
+            return
+        }
+#endif
         terminal.startProcess(executable: executable, args: arguments,
                               environment: environment.map { "\($0.key)=\($0.value)" },
                               currentDirectory: startingDirectory)
@@ -217,11 +254,17 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProc
 
     func stop() {
         explicitlyStopped = true
+#if KAJO_NATIVE
+        if let native { native.worker.close(); return }
+#endif
         if started && !finished { terminal.terminate() }
     }
 
     @MainActor
     func apply(_ preferences: TerminalPreferences, palette: CorePalette, replacing previous: TerminalPreferences? = nil) {
+#if KAJO_NATIVE
+        if let native { native.configure(preferences, palette); return }
+#endif
         let baseline = previous ?? .defaults
         let themeChanged = preferences.theme != baseline.theme || preferences.colors != baseline.colors
         if previous == nil || themeChanged { palette.apply(to: terminal) }
@@ -246,7 +289,8 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProc
     }
 
     var childDirectory: String? {
-        guard let pid = terminal.process?.shellPid, pid > 0, !finished else { return nil }
+        let pid = shellPID
+        guard pid > 0, !finished else { return nil }
         var info = proc_vnodepathinfo()
         let size = Int32(MemoryLayout.size(ofValue: info))
         // Read the local process directory, not the directory reported by terminal output.
@@ -264,12 +308,22 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProc
     }
     func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) {}
     func processTerminated(source: TerminalView, exitCode: Int32?) {
+        ended(exitCode)
+    }
+
+#if KAJO_NATIVE
+    func receivedOutput() {
+        if !hasOutput { firstOutputAt = Date(); hasOutput = true }
+    }
+#endif
+
+    func ended(_ exitCode: Int32?, observed: Bool = true) {
         guard !finished else { return }
         finished = true
         pending = nil
         attentionReceipt = nil
         onFinished?()
-        if !explicitlyStopped {
+        if observed && !explicitlyStopped {
             onNaturalExit?(workspaceKey, exitCode.flatMap { UInt8(exactly: $0) })
         }
     }
@@ -282,8 +336,8 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProc
 
 struct TerminalSurface: NSViewRepresentable {
     let session: TerminalSession
-    func makeNSView(context: Context) -> MountedTerminal { session.terminal }
-    func updateNSView(_ view: MountedTerminal, context: Context) {}
+    func makeNSView(context: Context) -> NSView { session.surface }
+    func updateNSView(_ view: NSView, context: Context) {}
 }
 
 /// The terminals of the window, drawn from the core's deck: it decides
@@ -434,12 +488,20 @@ final class TerminalDeck: ObservableObject {
                 if let view = self.deck({ try DeckModel.finished(session.paneID) }) { self.show(view) }
             }
         }
-        session.terminal.shouldFocusOnMount = { [weak self, weak session] in
+        let shouldFocus = { [weak self, weak session] in
             self?.active === session
         }
-        session.terminal.onClick = { [weak self, weak session] in
+        let clicked = { [weak self, weak session] in
             guard let self, let session else { return }
             self.activate(session)
+        }
+#if KAJO_NATIVE
+        session.native?.shouldFocus = shouldFocus
+        session.native?.clicked = clicked
+#endif
+        if let view = session.surface as? MountedTerminal {
+            view.shouldFocusOnMount = shouldFocus
+            view.onClick = clicked
         }
         byPane[pane.id] = session
         // Clear the find match while `active` is still the pane it is in.
@@ -571,8 +633,8 @@ final class TerminalDeck: ObservableObject {
     func resizePane(_ amount: CGFloat) -> Bool {
         let panes = visiblePanes
         guard panes.count == 2,
-              let first = panes.first?.terminal,
-              let second = panes.last?.terminal else { return false }
+              let first = panes.first?.surface,
+              let second = panes.last?.surface else { return false }
         // Use the native divider that contains both terminals, not the inspector divider.
         var ancestor = first.superview
         while let view = ancestor {
@@ -600,12 +662,22 @@ final class TerminalDeck: ObservableObject {
 
     func find(forward: Bool) {
         guard findVisible else { showFind(); return }
-        guard !findQuery.isEmpty, let terminal = active?.terminal else { return }
+        guard !findQuery.isEmpty, let active else { return }
         guard findQuery.utf8.count <= 512 else {
             findStatus = "Use 512 UTF-8 bytes or fewer."
             return
         }
-        let found = forward ? terminal.findNext(findQuery) : terminal.findPrevious(findQuery)
+        let found: Bool
+#if KAJO_NATIVE
+        if let native = active.native {
+            found = native.find(findQuery, forward: forward)
+            selectedFindMatch = selectedFindMatch || found
+            findStatus = found ? "Match" : "No matches on screen"
+            return
+        }
+#endif
+        let terminal = active.terminal
+        found = forward ? terminal.findNext(findQuery) : terminal.findPrevious(findQuery)
         selectedFindMatch = selectedFindMatch || found
         findStatus = found ? "Match" : "No matches"
     }
@@ -620,7 +692,12 @@ final class TerminalDeck: ObservableObject {
     }
 
     private func clearFindMatch() {
-        if selectedFindMatch { active?.terminal.clearSearch() }
+        if selectedFindMatch {
+#if KAJO_NATIVE
+            active?.native?.clearSelection()
+#endif
+            (active?.surface as? MountedTerminal)?.clearSearch()
+        }
         selectedFindMatch = false
     }
 
@@ -629,7 +706,7 @@ final class TerminalDeck: ObservableObject {
         return sessions.first { session in
             session.isAgent && !session.finished && session.worktree == row.worktree
                 && session.launchedAt.map { $0 <= row.started_at } == true
-                && session.terminal.process.shellPid == row.pid
+                && session.shellPID == row.pid
         }
     }
 
@@ -647,9 +724,12 @@ final class TerminalDeck: ObservableObject {
         focus()
     }
 
-    func focus() { if let view = active?.terminal { view.window?.makeFirstResponder(view) } }
+    func focus() { if let view = active?.surface { view.window?.makeFirstResponder(view) } }
 
     func zoom(_ step: Int?) {
+#if KAJO_NATIVE
+        if let native = active?.native { native.zoom(step, preferences); return }
+#endif
         guard let terminal = active?.terminal else { return }
         let font = terminal.font
         let size = step.map { TerminalSession.clampedFontSize(font.pointSize + CGFloat($0)) }
@@ -671,7 +751,7 @@ final class TerminalDeck: ObservableObject {
 
     func attentionRoute(_ signal: AttentionSignal, receipt: String) throws -> (String, ContextSource) {
         guard let session = sessions.first(where: {
-            $0.token == signal.token && !$0.finished && ($0.terminal.process?.shellPid ?? 0) > 0
+            $0.token == signal.token && !$0.finished && $0.shellPID > 0
         }) else {
             throw KajoError("No open Kajo terminal matches this attention token.")
         }

@@ -329,6 +329,16 @@ pub extern "C" fn kajo_client_next_compact(session: u64, timeout_ms: u32) -> *mu
     next_event(session, timeout_ms, session::Lines::Compact)
 }
 
+/// As compact, with changed rows relative to the caller's last accepted frame.
+#[unsafe(no_mangle)]
+pub extern "C" fn kajo_client_next_changes(
+    session: u64,
+    timeout_ms: u32,
+    base: u64,
+) -> *mut c_char {
+    next_event(session, timeout_ms, session::Lines::Changes(base))
+}
+
 fn next_event(session: u64, timeout_ms: u32, lines: session::Lines) -> *mut c_char {
     answer(match find(session) {
         Ok(s) => s.next_with(Duration::from_millis(timeout_ms.into()), lines),

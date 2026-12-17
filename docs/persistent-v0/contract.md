@@ -26,13 +26,20 @@ The handle is three 128-bit random identifiers in hexadecimal separated by colon
 | stop | Pause the direct shell and await kernel confirmation so it cannot launch its next queued command. Force-stop the live PTY foreground group and every other process group found in the shell's session (background jobs included; the session is scanned until a pass finds nothing new, and a background job owned by another user is reported as not signalled rather than failing the stop, while such a job in the foreground still fails it; under Linux `hidepid=2` (not `hidepid=1`, which keeps process folders visible) another user's background job is not seen at all, so it is neither signalled nor reported; on macOS, a group refused because all its members have exited but are not yet reaped counts as ended), reap the direct child, send attached viewers an explicit end, and await the owner lifetime lock before reporting CLI success; for a graceful shutdown use the program’s own exit command; persist the stop fence. Cannot end a process that left the session (setsid, daemonised). Ends live memory/history. |
 | remove | Forget only confirmed stopped metadata; never stop implicitly. Explicit `remove HANDLE --lost` can forget an unconfirmed resource only if its owner lifetime lock is free. Does not signal a saved PID. |
 
-Sources: [catalogue and operations](../../Experiments/PersistentTerminal/src/registry.rs), [PTY and local authentication](../../Experiments/PersistentTerminal/src/io.rs), [state actor and lifecycle](../../Experiments/PersistentTerminal/src/main.rs), [Kajo CLI lookup](../../rust/cli.rs).
+Sources: [catalogue and operations](../../Experiments/PersistentTerminal/src/registry.rs), [PTY and local authentication](../../Experiments/PersistentTerminal/src/io.rs), [state actor and lifecycle](../../Experiments/PersistentTerminal/src/lib.rs), [Kajo CLI lookup](../../rust/cli.rs).
 
 ## Wire and rendering
 
 [Framing / opcodes](../../Experiments/PersistentTerminal/client-core/src/protocol.rs), [cell codec](../../Experiments/PersistentTerminal/client-core/src/wire.rs), [pinned engine adapter](../../Experiments/PersistentTerminal/src/engine.rs), [SSH, presenter and key decoding](../../Experiments/PersistentTerminal/src/client.rs) are the normative experimental encoding. Two distinct boundaries: the local owner accepts 55-byte request headers (magic, opcode, 16-byte incarnation, 32-byte capability, LE u16 length, at most 8192 payload bytes); the attachment/SSH stream uses a 17-byte header (KPT1, kind, LE u64 sequence, LE u32 length, at most 4 MiB). Capability keys never go in handles. The RPC envelope carries management arguments as data, not shell source.
 
-Negotiate exact `kajo.cells/1:rows,rgb,style,width,grapheme,history,key-v1,mouse-v1`. Capabilities beyond the cell profile are asked for separately with `FEATURES` (op 23), so peers that never ask are unchanged; `SUBMIT` is op 24 and `RECEIPT` frame kind 25. Ten LE u16 projection fields precede replacement rows: dimensions, cursor position, active screen, visibility, pending wrap, keyboard flags, history depth, mouse mode. Every row carries its index and byte length; each column has a host width tag, style flags, UTF-8 grapheme and optional RGB foreground/background. Full state on new geometry; incremental rows thereafter. Reject duplicate row indices, incomplete geometry changes, control text and missing/out-of-order sequences. Attributes are inline: no dynamic dictionary, generic compression, accumulated unbounded deltas, or persistent resumption cursor. These are choices to revisit against bandwidth and actual rich workloads.
+Negotiate exact `kajo.cells/1:rows,rgb,style,width,grapheme,history,key-v1,mouse-v1,wrap-v1`. Capabilities beyond the cell profile are asked for separately with `FEATURES` (op 23), so peers that never ask are unchanged; `SUBMIT` is op 24 and `RECEIPT` frame kind 25. Ten LE u16 projection fields precede replacement rows: dimensions, cursor position, active screen, visibility, pending wrap, keyboard flags, history depth, mouse mode. Every row carries its index and byte length; each column has a host width tag, style flags, UTF-8 grapheme and optional RGB foreground/background. Full state on new geometry; incremental rows thereafter. Reject duplicate row indices, incomplete geometry changes, control text and missing/out-of-order sequences. Attributes are inline: no dynamic dictionary, generic compression, accumulated unbounded deltas, or persistent resumption cursor. These are choices to revisit against bandwidth and actual rich workloads.
+
+At column zero, bit 15 of the style word marks a soft wrap **to the next row**.
+It travels with the row, including in deltas, and is not a paint attribute.
+This differs from the cursor's pending wrap: a full last column alone does
+not imply continuation. Owners, relays and clients must all agree on
+`wrap-v1`. Older executions keep running but require their matching tools;
+the new relay rejects an older owner before acquiring control.
 
 The owner coalesces adjacent PTY reads within a bounded 2 ms/256 KiB batch, never across a command fence. Observer queues are bounded; disconnect a slow observer rather than stalling the PTY. Reattach starts a fresh full cut. Only the host emulator answers terminal queries. The client interprets local gestures, translates supported keys/pointer events into typed requests; the host encodes mode-dependent keys, mouse and bracketed paste. Plain typed text travels as terminal input. A PTY write acknowledgment is not delivery to a foreground application. No client automatically retries uncertain input.
 
@@ -54,6 +61,16 @@ sequenceDiagram
   B->>O: explicitly acquire after release
   Note over B,O: Missing owner is unknown, never a restarted shell.
 ```
+
+The opt-in Mac pane sends a whole clipboard paste as one `KEY` request:
+ASCII `paste:` followed by at most 8,186 bytes of UTF-8 text with the
+same character restrictions as submission. Under a single control check
+the owner validates the text and samples bracketed-paste mode before
+writing the complete encoding (including both delimiters when enabled).
+This is typing, not a submission: partial delivery is possible and is
+never replayed. A host without this key refuses it; there is no fallback
+that sends the payload separately. An unbracketed shell can act on pasted
+newlines. The CLI's existing keys and the submission ledger do not change.
 
 ## Trust and failure boundaries
 

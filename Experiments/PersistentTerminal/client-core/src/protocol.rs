@@ -91,7 +91,8 @@ pub const CAPS: u8 = 19;
 pub const PAGE: u8 = 20;
 pub const KEY: u8 = 21;
 pub const MOUSE: u8 = 22;
-pub const PROFILE: &[u8] = b"kajo.cells/1:rows,rgb,style,width,grapheme,history,key-v1,mouse-v1";
+pub const PROFILE: &[u8] =
+    b"kajo.cells/1:rows,rgb,style,width,grapheme,history,key-v1,mouse-v1,wrap-v1";
 /// Asks which capabilities the peer carries (op), and answers with them (frame kind).
 pub const FEATURES: u8 = 23;
 /// Submits drafted text under a request id; answered by exactly one `RECEIPT`.

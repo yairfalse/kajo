@@ -605,6 +605,230 @@ impl Drop for Lab {
         let _ = fs::remove_dir_all(&self.d);
     }
 }
+fn local_shell(l: &Lab) -> R<kajo_host::Direct> {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.arg("-i")
+        .current_dir(&l.d)
+        .env_clear()
+        .env("PS1", "local> ")
+        .env("TERM", "xterm-256color")
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", &l.d)
+        .env("LANG", "C.UTF-8");
+    Ok(kajo_host::Direct::spawn(cmd)?)
+}
+
+fn local_frame(d: &mut kajo_host::Direct, marker: &str) -> R<kajo_client_core::wire::View> {
+    let start = Instant::now();
+    loop {
+        d.pump(Duration::from_millis(100))?;
+        let v = d.snapshot()?;
+        if kajo_client_core::view::text(&v)
+            .iter()
+            .any(|line| line.starts_with(marker))
+        {
+            return Ok(v);
+        }
+        if d.ended() || start.elapsed() > Duration::from_secs(5) {
+            return Err(format!("missing {marker}: {:?}", kajo_client_core::view::text(&v)).into());
+        }
+    }
+}
+
+fn send_local(d: &mut kajo_host::Direct, mut bytes: &[u8]) -> R<()> {
+    let start = Instant::now();
+    while !bytes.is_empty() {
+        let accepted = d.try_input(bytes)?;
+        bytes = &bytes[accepted..];
+        if !bytes.is_empty() {
+            if start.elapsed() > Duration::from_secs(5) {
+                return Err("local input stalled".into());
+            }
+            d.pump(Duration::from_millis(2))?;
+        }
+    }
+    Ok(())
+}
+
+fn check_hangup(l: &Lab, mut d: kajo_host::Direct) -> R<()> {
+    // Keep the shell executing builtins until HUP: dash can instead exit
+    // its prompt on a failed terminal read before evaluating the trap.
+    send_local(&mut d, b"trap 'echo hup > hung; exit' HUP; echo $$ > pid; printf '\\033[2J\\033[Hready'; while :; do :; done\n")?;
+    local_frame(&mut d, "ready")?;
+    let pid = l.file("pid")?.trim().parse::<i32>()?;
+    assert_eq!(pid as u32, d.pid());
+    assert!(!l.d.join("store").exists());
+    drop(d);
+    assert_eq!(l.file("hung")?.trim(), "hup");
+    assert_eq!(
+        unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) },
+        -1
+    );
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::ECHILD)
+    );
+    Ok(())
+}
+
+#[test]
+fn direct_and_persistent_agree_on_shell_and_full_screen_cells() -> R<()> {
+    let l = lab("directgrid")?;
+    let mut d = local_shell(&l)?;
+    let id = l.cli(&["create", "grid", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    let mut p = l.attach(&id, "control")?;
+    p.send(6, &[90, 0, 28, 0])?;
+    d.resize(90, 28)?;
+    // Block on reads at both cuts. Clear the shell prompt and differing command echo.
+    let script = "stty -echo; printf '\\033[2J\\033[Hshell %s' \"$(stty size)\"; read x; \
+                  printf '\\033[?1049h\\033[2J\\033[H\\033[?1h\\033[31mfull 界e\u{301}'; \
+                  read x; printf '\\033[?1049l'; exit\n";
+    for (i, (marker, input)) in [("shell 28 90", script), ("full 界e\u{301}", "\n")]
+        .into_iter()
+        .enumerate()
+    {
+        p.send(5, input.as_bytes())?;
+        send_local(&mut d, input.as_bytes())?;
+        let local = local_frame(&mut d, marker)?;
+        assert_eq!(&local.meta[..2], &[90, 28]);
+        assert_eq!(local.meta[4], i as u16);
+        // Reading an owned snapshot must not steal the painter's resize or
+        // alternate-screen damage. No output is pumped between these cuts.
+        let frame = d.present()?;
+        assert_eq!(frame.grid, &local);
+        assert_eq!(frame.repaint().count(), 28);
+        assert_eq!(d.present()?.repaint().count(), 0);
+        wait_for(marker, || cells_of(&l, &id).is_ok_and(|v| v == local))?;
+    }
+    send_local(&mut d, b"\n")?;
+    let start = Instant::now();
+    while !d.ended() {
+        d.pump(Duration::from_millis(50))?;
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+    assert!(d.try_input(b"no").is_err());
+    assert_eq!(d.snapshot()?.meta[4], 0);
+    Ok(())
+}
+
+#[test]
+fn direct_program_reads_the_terminal_reply_before_mode_encoded_input() -> R<()> {
+    let l = lab("directkeys")?;
+    let mut cmd = Command::new("/bin/sh");
+    // The program requests a cursor report and then reads the actual
+    // bytes from its controlling terminal, without echo or line editing.
+    let expected = b"\x1b[1;1R\x1bOA\x1b[200~x\x1b[201~\x1b[<0;2;3M";
+    cmd.current_dir(&l.d).arg("-c").arg(format!(
+        "stty raw -echo; printf '\\033[?1h\\033[?2004h\\033[?1002h\\033[?1006h\\033[6nready'; dd bs=1 count={} of=received 2>/dev/null; printf '\\033[Hdone'",
+        expected.len()));
+    let mut d = kajo_host::Direct::spawn(cmd)?;
+    local_frame(&mut d, "ready")?;
+    d.key(b"A")?;
+    assert!(d.paste_bytes(b"x\x1b[201~").is_err());
+    assert!(d.paste_bytes(b"\xc2\x9b201~").is_err());
+    let paste = d.paste_bytes(b"x")?;
+    send_local(&mut d, &paste)?;
+    d.mouse(0, false, 2, 3)?;
+    local_frame(&mut d, "done")?;
+    assert_eq!(fs::read(l.d.join("received"))?, expected);
+    Ok(())
+}
+
+#[test]
+#[ignore = "release measurement: shell start and input to decoded local rows, not display latency"]
+fn local_execution_metrics() -> R<()> {
+    let l = lab("directtime")?;
+    println!("metric,sample,us");
+    for n in 0..21 {
+        let start = Instant::now();
+        let mut d = local_shell(&l)?;
+        local_frame(&mut d, "local>")?;
+        let first = start.elapsed();
+        let echo = Instant::now();
+        send_local(&mut d, b"hello")?;
+        local_frame(&mut d, "local> hello")?;
+        println!(
+            "first_rows,{n},{}\necho_rows,{n},{}",
+            first.as_micros(),
+            echo.elapsed().as_micros()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn closing_one_of_several_concurrent_local_terminals_reaps_only_its_child() -> R<()> {
+    let l = lab("localpeers")?;
+    let count = 6;
+    let barrier = std::sync::Barrier::new(count);
+    thread::scope(|scope| {
+        for n in 0..count {
+            let barrier = &barrier;
+            let l = &l;
+            scope.spawn(move || {
+                if n == 0 {
+                    // This dedicated worker exits after the test. Its shell
+                    // must not inherit the desktop worker's signal mask.
+                    unsafe {
+                        let mut mask: libc::sigset_t = std::mem::zeroed();
+                        assert_eq!(libc::sigemptyset(&mut mask), 0);
+                        assert_eq!(libc::sigaddset(&mut mask, libc::SIGHUP), 0);
+                        assert_eq!(
+                            libc::pthread_sigmask(libc::SIG_BLOCK, &mask, std::ptr::null_mut()),
+                            0
+                        );
+                    }
+                }
+                barrier.wait();
+                let mut d = local_shell(l).unwrap();
+                if n == 0 {
+                    // A leaked master in a sibling prevents HUP. Do not let
+                    // the other terminals exit until the trap has run.
+                    for i in 1..count {
+                        l.file(&format!("live-{i}")).unwrap();
+                    }
+                    check_hangup(l, d).unwrap();
+                    fs::write(l.d.join("closed"), "closed").unwrap();
+                } else {
+                    let script = b"printf '\\033[2J\\033[Hready'; read a; \
+                                   printf '\\033[Hanswer:%s' \"$a\"\n";
+                    send_local(&mut d, script).unwrap();
+                    local_frame(&mut d, "ready").unwrap();
+                    fs::write(l.d.join(format!("live-{n}")), "live").unwrap();
+                    l.file("closed").unwrap();
+                    send_local(&mut d, format!("{n}\n").as_bytes()).unwrap();
+                    local_frame(&mut d, &format!("answer:{n}")).unwrap();
+                }
+            });
+        }
+    });
+    Ok(())
+}
+
+#[test]
+fn direct_paste_preserves_every_byte_while_the_program_echoes_it() -> R<()> {
+    let l = lab("directpaste")?;
+    let mut cmd = Command::new("/bin/sh");
+    cmd.current_dir(&l.d).arg("-c").arg(
+        "stty raw -echo; printf ready; dd bs=1 count=1 of=received 2>/dev/null; \
+              printf '\\033[6n'; head -c 262149 | tee -a received; printf '\\033[Hdone'",
+    );
+    let mut d = kajo_host::Direct::spawn(cmd)?;
+    local_frame(&mut d, "ready")?;
+    let bytes: Vec<_> = (0..32768)
+        .flat_map(|i| format!("{i:08x}").into_bytes())
+        .collect();
+    let paste = d.paste_bytes(&bytes)?;
+    send_local(&mut d, &paste)?;
+    local_frame(&mut d, "done")?;
+    let received = fs::read(l.d.join("received"))?;
+    assert_eq!(received.len(), bytes.len() + 6);
+    assert_eq!(&received[bytes.len()..], b"\x1b[1;6R");
+    assert!(received[..bytes.len()] == bytes);
+    Ok(())
+}
+
 fn resource(l: &Lab, id: &str) -> PathBuf {
     l.d.join("store").join(id.split(':').nth(1).unwrap())
 }
@@ -2545,13 +2769,18 @@ fn an_answer_lost_after_the_write_leaves_one_copy_and_a_resend_is_not_written() 
 
 #[test]
 fn a_receipt_still_comes_promptly_while_output_floods() -> R<()> {
-    // Straight to the owner: an attached view a test does not read would fall
-    // behind and be dropped, as the owner drops any slow viewer.
+    // Keep an unread observer attached. The writer speaks straight to the
+    // owner: the slow view must not delay or swallow its receipt.
     let l = lab("rf")?;
     let id = l.cli(&["create", "flood", l.d.to_str().unwrap()])?;
     let _cleanup = Cleanup(&l, &id);
+    let _stalled = l.attach(&id, "observe")?;
+    assert_eq!(observed(&l, &id, "clients")?, "1");
     let inc = id.split(':').nth(2).unwrap().to_owned();
     let token = raw_token(&l, &id, &inc, &owner_key(&l, &id)?, 5000)?;
+    // Include the whole interval under pressure: the observer may already
+    // have fallen behind by the time the first MiB reaches the owner.
+    let start = Instant::now();
     let (kind, why) = raw(&l, &id, 5, &inc, &token, b"echo on > flooding; exec yes\n")?;
     assert_eq!(kind, 10, "{why}");
     l.file("flooding")?;
@@ -2562,9 +2791,13 @@ fn a_receipt_still_comes_promptly_while_output_floods() -> R<()> {
     let t = Instant::now();
     let r = raw_receipt(&l, &id, &inc, &token, &submission(61, b"#flood\n"))?;
     let took = t.elapsed();
+    let total = start.elapsed();
     assert_eq!((r.id, r.outcome, r.written), (61, WRITTEN, 7), "{r:?}");
-    assert!(took < Duration::from_secs(2), "{took:?}");
-    println!("receipt under output flood after {} ms", took.as_millis());
+    assert!(total < Duration::from_secs(2), "{total:?}");
+    println!("receipt under output flood: {took:?} from submit, {total:?} from flood start");
+    wait_for("the stalled observer to be dropped", || {
+        observed(&l, &id, "clients").is_ok_and(|n| n == "0")
+    })?;
     // Keep yes running: Stop must not wait for the PTY queue to become idle.
     let stopped = l.cli(&["stop", &id])?;
     assert!(stopped.contains("reaped"), "{stopped}");
@@ -3573,7 +3806,8 @@ fn the_mac_app_paints_the_hosts_colours_joined_lines_and_its_cursor_in_kajo_ink(
     // one, paints within a 60 Hz frame.
     let paint = &report["paint"];
     assert_eq!(paint["one_row_painted"], serde_json::json!([1]), "{report}");
-    for screen in ["full_ms", "dense_ms"] {
+    assert_eq!(paint["scroll_painted"], serde_json::json!([1]), "{report}");
+    for screen in ["full_ms", "dense_ms", "scroll_ms"] {
         assert!(
             paint[screen]["p50"].as_f64().unwrap_or(f64::MAX) < 16.7,
             "{report}"
@@ -3582,12 +3816,15 @@ fn the_mac_app_paints_the_hosts_colours_joined_lines_and_its_cursor_in_kajo_ink(
     assert!(report["submit_to_screen_ms"].as_f64().is_some(), "{report}");
     println!(
         "painted in Kajo Ink: this screen p50 {} ms (p99 {}), a dense screen p50 {} ms (p99 {}), \
-         one changed row p50 {} ms (p99 {}), screens as they came p50 {} ms (max {}, {} screens), \
+         dense scroll p50 {} ms (p99 {}), one changed row p50 {} ms (p99 {}), \
+         screens as they came p50 {} ms (max {}, {} screens), \
          warm-up {} ms, submission to screen {} ms",
         paint["full_ms"]["p50"],
         paint["full_ms"]["p99"],
         paint["dense_ms"]["p50"],
         paint["dense_ms"]["p99"],
+        paint["scroll_ms"]["p50"],
+        paint["scroll_ms"]["p99"],
         paint["one_row_ms"]["p50"],
         paint["one_row_ms"]["p99"],
         paint["update_ms"]["p50"],
@@ -4509,11 +4746,17 @@ mod ssh_route {
             paper > 100 && signal > 10,
             "no text or cursor on screen: {paper} Paper, {signal} Signal"
         );
+        assert_eq!(
+            report["paint"]["scroll_painted"],
+            serde_json::json!([1]),
+            "{report}"
+        );
         println!(
-            "the phone app in the simulator: whole screen p50 {} ms, dense p50 {} ms, one row p50 {} ms, \
-             submission to screen {} ms, warm-up {} ms",
+            "the phone app in the simulator: whole screen p50 {} ms, dense p50 {} ms, \
+             dense scroll p50 {} ms, one row p50 {} ms, submission to screen {} ms, warm-up {} ms",
             report["paint"]["full_ms"]["p50"],
             report["paint"]["dense_ms"]["p50"],
+            report["paint"]["scroll_ms"]["p50"],
             report["paint"]["one_row_ms"]["p50"],
             report["submit_to_screen_ms"],
             report["warm_ms"]

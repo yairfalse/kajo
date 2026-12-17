@@ -252,6 +252,19 @@ mod tests {
     }
 
     #[test]
+    fn a_profile_without_row_wraps_cannot_supply_a_screen_or_control() {
+        let mut s = Session::default();
+        let g = s.attach();
+        let old = b"kajo.cells/1:rows,rgb,style,width,grapheme,history,key-v1,mouse-v1";
+        assert!(matches!(
+            s.frame(g, CAPS, 0, old),
+            Event::Lost(Reason::InvalidStream, _)
+        ));
+        assert_eq!(s.frame(g, ACK, 0, b"controller"), Event::Ignore);
+        assert!(!s.controls());
+    }
+
+    #[test]
     fn a_retired_attachment_cannot_grant_control_or_settle_a_new_send() {
         let mut s = Session::default();
         let old = attach(&mut s);

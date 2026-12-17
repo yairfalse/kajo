@@ -3,6 +3,10 @@
 /// own data directory where it writes, and exits with its result. The launch
 /// probe starts your own login shell instead with KAJO_PROBE_OWN_SHELL=1.
 enum Probe: String, CaseIterable {
+#if KAJO_NATIVE
+    case native = "--native-probe"
+    case reference = "--swiftterm-reference"
+#endif
     case terminal = "--terminal-probe"
     case typing = "--typing-probe"
     case launch = "--launch-probe"

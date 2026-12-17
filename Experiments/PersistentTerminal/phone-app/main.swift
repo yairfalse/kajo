@@ -82,23 +82,13 @@ final class TerminalView: UIView, TerminalDisplay {
 /// panned, not resized (docs/mobile-companion.md).
 @MainActor
 final class Root: UIViewController {
-    static var shared: Root?
-    /// A view the self-test made before the window was ready; shown when it is.
-    static var waiting: TerminalView?
-    let scroll = UIScrollView()
-
-    /// Shows `terminal` now, or as soon as the window has loaded.
-    static func present(_ terminal: TerminalView) {
-        if let root = shared {
-            root.show(terminal)
-        } else {
-            waiting = terminal
-        }
-    }
+    private let scroll = UIScrollView()
+    // Keep every test view alive on the main thread.
+    private var views: [TerminalView] = []
+    private var started = false
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        Root.shared = self
         view.backgroundColor = UIColor(cgColor: Theme().ground.cg)
         let label = UILabel()
         label.text = "Kajo · phone view · self-test"
@@ -117,9 +107,29 @@ final class Root: UIViewController {
             scroll.topAnchor.constraint(equalTo: label.bottomAnchor, constant: 12),
             scroll.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor),
         ])
-        if let terminal = Root.waiting {
-            Root.waiting = nil
-            show(terminal)
+    }
+
+    // The test can finish before a cold simulator has presented its window.
+    // Only the self-test installs this controller. Never submit twice on reappearance.
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        guard !started else { return }
+        started = true
+        let arguments = CommandLine.arguments
+        let font = UIFont.monospacedSystemFont(ofSize: 13, weight: .regular)
+        Thread.detachNewThread {
+            let code = runSelfTest(arguments, name: "KajoPhone", font: font as CTFont) {
+                DispatchQueue.main.sync {
+                    MainActor.assumeIsolated {
+                        let view = TerminalView(
+                            frame: CGRect(x: 0, y: 0, width: 800, height: 420), font: font as CTFont, scale: 2)
+                        self.views.append(view)
+                        self.show(view)
+                        return view
+                    }
+                }
+            }
+            exit(code)
         }
     }
 
@@ -182,34 +192,6 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
 }
 
 @objc(KajoAppDelegate)
-final class AppDelegate: UIResponder, UIApplicationDelegate {
-    /// Every view the self-test made, kept here so none is freed off the main thread.
-    var views: [TerminalView] = []
-
-    func application(
-        _ application: UIApplication,
-        didFinishLaunchingWithOptions options: [UIApplication.LaunchOptionsKey: Any]? = nil
-    ) -> Bool {
-        let arguments = CommandLine.arguments
-        if arguments.dropFirst().first == "--self-test" {
-            let font = UIFont.monospacedSystemFont(ofSize: 13, weight: .regular) as CTFont
-            Thread.detachNewThread {
-                let code = runSelfTest(arguments, name: "KajoPhone", font: font) {
-                    DispatchQueue.main.sync {
-                        MainActor.assumeIsolated {
-                            let view = TerminalView(
-                                frame: CGRect(x: 0, y: 0, width: 800, height: 420), font: font, scale: 2)
-                            self.views.append(view)
-                            Root.present(view)
-                            return view
-                        }
-                    }
-                }
-                exit(code)
-            }
-        }
-        return true
-    }
-}
+final class AppDelegate: UIResponder, UIApplicationDelegate {}
 
 UIApplicationMain(CommandLine.argc, CommandLine.unsafeArgv, nil, "KajoAppDelegate")

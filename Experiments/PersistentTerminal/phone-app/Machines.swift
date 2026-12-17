@@ -928,6 +928,19 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
     }
 
     private func refresh() {
+        let role: Role = composing.controller ? .controller : .observer
+        let model = terminal.model
+        if model.role != role {
+            let failed = drawing.withLock {
+                model.role = role
+                return model.paintFailed
+            }
+            if failed {
+                shared.open(nil)
+                composing.lostDisplay()
+            }
+            announceControl(composing.connected || composing.ended ? composing.status : "Control lost. Read only.")
+        }
         let live = composing.connected
         // Seen once and not live now: what is shown is an old screen.
         let old = !live && !composing.ended && grid != nil
@@ -935,12 +948,6 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
         index.set("Kajo / \(writing ? "Write" : "Terminal")", right: "\(Listing.plain(machine.address, most: 28)) / 02")
         back(to: writing ? "Terminal" : backName)
         strip.set(composing.status, right: size, attention: old)
-        let role: Role = composing.controller ? .controller : .observer
-        let model = terminal.model
-        if model.role != role {
-            drawing.withLock { model.role = role }
-            announceControl(live || composing.ended ? composing.status : "Control lost. Read only.")
-        }
         terminal.alpha = old ? 0.5 : 1
         let whole = well.zoomScale <= well.minimumZoomScale + 0.01
         caption.set(
@@ -1127,11 +1134,19 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
                     }
                     shared.open(session)
                     defer { shared.open(nil) }
+                    func disconnected(_ event: SessionEvent) {
+                        drawing.withLock { model.retire() }
+                        tell(event)
+                    }
                     while !shared.isGone {
+                        if drawing.withLock({ model.paintFailed }) { return disconnected(.displayLost) }
                         let event = session.next(500)
                         let kind = event.kind
+                        if kind == .disconnected || kind == .failed { return disconnected(event) }
                         if kind == .screen {
-                            drawing.withLock { model.show(event.raw, decoded: session.decoded) }
+                            guard drawing.withLock({ model.show(event, decoded: session.decoded) }) else {
+                                return disconnected(.displayLost)
+                            }
                             let (screen, lines) = (model.screen, model.rows)
                             DispatchQueue.main.async {
                                 self?.saw(
@@ -1142,7 +1157,6 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
                         } else if kind != .none {
                             tell(event)
                         }
-                        if kind == .disconnected || kind == .failed { return }
                     }
                 }
                 guard shared.turn.waitToTryAgain() else { return }
