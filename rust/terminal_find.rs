@@ -161,6 +161,12 @@ impl FindBar {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn probe_search(&self, query: &str) {
+        self.entry.set_text(query);
+        self.find(false);
+    }
+
     fn close(&self, restore_focus: bool) {
         let terminal = self.terminal.take();
         if let Some(terminal) = terminal.as_ref() {

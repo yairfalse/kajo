@@ -12,6 +12,10 @@ path = "validation/quantiles.rs"
 # docs/persistent-v0). xframe.rs needs X11 and snapshot-frame.rs the research engine,
 # so those two are only format-checked.
 [[example]]
+name = "launch"
+path = "validation/launch.rs"
+
+[[example]]
 name = "desktop"
 path = "validation/desktop.rs"
 
