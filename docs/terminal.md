@@ -35,8 +35,9 @@ worker, not a per-frame timer. The worker bounds queued input and hands
 off one frame at a time; it never schedules a scroll's worth of redraws.
 
 Find and selection cover the visible grid. Copy joins soft-wrapped rows but
-keeps explicit line breaks. Use an execution created with this build: older
-owners do not report soft wraps. Holding Shift at mouse-down selects locally
+keeps explicit line breaks. Use an execution created with this build. Older
+owners lack wrap information, so attachments across that boundary are refused.
+Keep the matching older client for existing executions. Shift at mouse-down selects locally
 until release, even if Shift changes. Paste is terminal input (newlines may
 run commands), text only, at most 8,186 UTF-8 bytes. The current
 profile caps the grid at 160 × 60. The direct engine reports focus and
