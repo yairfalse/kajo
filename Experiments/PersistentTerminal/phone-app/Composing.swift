@@ -57,7 +57,11 @@ struct Composing {
         status = "\(shown) · \(controller ? "You have control" : "Read only")"
     }
     private var message = ""
-    var outcome: String { unresolved ?? message }
+    private var dictationNote: String?
+    var outcome: String {
+        guard let unresolved else { return message }
+        return unresolved + (dictationNote.map { " " + $0 } ?? "")
+    }
 
     /// Whether anything may be sent now. The host types nothing while a submission is
     /// outstanding, so neither do the keys.
@@ -69,6 +73,7 @@ struct Composing {
     }
 
     mutating func say(_ line: String) {
+        dictationNote = line
         message = line
     }
 
@@ -90,6 +95,7 @@ struct Composing {
         if case .text(let text) = intent, text.isEmpty { return }
         guard free else { return }
         unresolved = nil
+        dictationNote = nil
         if controller { return send(intent, id: id, act: act) }
         waiting = intent
         message = "Asking for control…"

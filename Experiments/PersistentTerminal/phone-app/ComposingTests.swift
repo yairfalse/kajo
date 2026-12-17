@@ -441,6 +441,16 @@ enum PhoneLogicTests {
             check(b.acts == ["control"], "\(b.acts)")
         }
 
+        test("dictation and a previous send warning are both visible") {
+            let b = Bench.live()
+            b.granted()
+            b.ask(.enter)
+            b.take(["event": "receipt", "state": "may-have-been-sent"])
+            b.composing.say("Microphone unavailable.")
+            check(b.composing.outcome.contains("Microphone unavailable."), b.composing.outcome)
+            check(b.composing.outcome.contains("May have been sent"), b.composing.outcome)
+        }
+
         test("an uncertain outcome stays said when the connection then ends") {
             for (draft, intent) in [("next command", Composing.Intent.enter), ("ls", .text("ls"))] {
                 let b = Bench.live()

@@ -15,6 +15,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+const LEASE_MS: u32 = 5000;
 type Sink = Arc<Mutex<std::io::Stdout>>;
 fn emit(out: &Sink, k: u8, n: u64, b: &[u8]) -> Result<()> {
     send(&mut *out.lock().map_err(|_| bad("output closed"))?, k, n, b)
@@ -89,34 +90,34 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str) -> Result<()> {
 
     let result = (|| {
         if policy == "control" {
-            token = Some(lease(dir, inc, secret(dir)?, 5000)?);
+            token = Some(lease(dir, inc, secret(dir)?, LEASE_MS)?);
             emit(&out, ACK, 0, b"controller")?
         } else {
             emit(&out, ACK, 0, b"observer")?
         }
+        let mut last_renewal = Instant::now();
         loop {
             match rx.recv_timeout(Duration::from_secs(1)) {
                 Ok(Msg::Command(op, b)) => {
                     let action = (|| -> Result<()> {
                         match op {
                             ACQUIRE if policy != "observe" && token.is_none() => {
-                                token = Some(lease(dir, inc, secret(dir)?, 5000)?);
-
+                                token = Some(lease(dir, inc, secret(dir)?, LEASE_MS)?);
+                                last_renewal = Instant::now();
                                 emit(&out, ACK, 0, b"controller")?;
                             }
                             RENEW => {
-                                if let Some(t) = token
-                                    && let Err(e) = query(RENEW, t, vec![])
-                                {
-                                    if !lease_is_gone(&e.to_string()) {
-                                        // Busy or unreachable for a moment: the owner may
-                                        // still hold this lease. Keep it and say so.
-                                        return Err(bad("control not renewed yet; still held"));
-                                    }
-                                    token = None;
-                                    emit(&out, ACK, 0, b"observer")?;
-                                    return Err(bad(&ControlRefusal::Lost
-                                        .tag("control expired; take control again")));
+                                if let Some(key) = token {
+                                    let reply = rpc_frame(
+                                        dir,
+                                        Req {
+                                            op: RENEW,
+                                            key,
+                                            inc,
+                                            data: vec![],
+                                        },
+                                    );
+                                    renewed(reply, &mut last_renewal, Instant::now())?;
                                 }
                             }
                             PAGE => {
@@ -1509,6 +1510,16 @@ fn paint_history(start: u32, lines: &[String], geo: (u16, u16)) -> Result<()> {
     )?;
     out.flush()
 }
+fn command_notice(p: &[u8], last: Option<&submit::Shown>) -> String {
+    use submit::Shown::*;
+    match last {
+        Some(shown @ (MayHaveBeenSent { .. } | Partly { .. })) => {
+            format!("{} | {}", send_short(shown), clean(p))
+        }
+        _ => clean(p),
+    }
+}
+
 fn lost_notice(
     refusal: Option<&str>,
     keys_unconfirmed: bool,
@@ -1771,7 +1782,7 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
                         role = "observer".into();
                         send_when_known = false;
                     }
-                    notice = clean(&p);
+                    notice = command_notice(&p, last_outcome.as_ref());
                     page = None;
                     old = Some(Default::default());
                     redraw = true
@@ -2204,6 +2215,23 @@ mod final_frames {
             assert!(notice.contains("may have been sent"), "{notice}");
             let g = s.attach();
             s.frame(g, ERR, 0, b"refused");
+        }
+    }
+    #[test]
+    fn a_refusal_shows_a_previous_uncertain_or_partial_write() {
+        for shown in [
+            submit::Shown::MayHaveBeenSent { why: "lost".into() },
+            submit::Shown::Partly {
+                written: 1,
+                of: 2,
+                why: "cut".into(),
+            },
+        ] {
+            let line = command_notice(b"denied", Some(&shown));
+            assert!(
+                line.contains(&send_short(&shown)) && line.contains("denied"),
+                "{line}"
+            );
         }
     }
     #[test]
@@ -2765,14 +2793,59 @@ mod signals {
     }
 }
 
-/// Only the owner saying the lease is no longer current ends control. A busy owner or
-/// a failed connection does not: dropping the token then would leave the owner holding
-/// a lease nobody can use or release.
+/// The owner and relay share a monotonic clock on the same host. A grant
+/// or renewal expires five seconds after the owner accepts it, no later
+/// than five seconds after we receive the ACK. A lost reply might have
+/// extended the lease; an explicit refusal never did, even without tags.
+fn renewed(
+    answer: std::result::Result<(u8, u64, Vec<u8>), Rpc>,
+    last: &mut Instant,
+    now: Instant,
+) -> Result<()> {
+    match answer {
+        Ok((ACK, _, _)) => {
+            *last = now;
+            return Ok(());
+        }
+        Ok((ERR, _, p))
+            if ControlRefusal::parse(&p) == ControlRefusal::Lost
+                || now.duration_since(*last) >= Duration::from_millis(LEASE_MS.into()) =>
+        {
+            return Err(bad(
+                &ControlRefusal::Lost.tag("control expired; take control again")
+            ));
+        }
+        Ok((ERR, _, _)) | Err(Rpc::NotSent(_)) => {}
+        Err(Rpc::Lost(_)) | Ok(_) => *last = now,
+    }
+    Err(bad("control not renewed yet; last grant unconfirmed"))
+}
 fn lease_is_gone(error: &str) -> bool {
     ControlRefusal::parse(error.as_bytes()) == ControlRefusal::Lost
 }
 #[cfg(test)]
 mod renewal {
+    use super::*;
+    #[test]
+    fn an_untagged_refusal_cannot_keep_lapsed_control_forever() {
+        let mut last = Instant::now();
+        let expiry = last + Duration::from_secs(5);
+        let refused = || Ok((ERR, 0, b"any wording".to_vec()));
+        let before = expiry - Duration::from_millis(1);
+        let why = renewed(refused(), &mut last, before).unwrap_err();
+        assert!(!lease_is_gone(&why.to_string()));
+        let why = renewed(refused(), &mut last, expiry).unwrap_err();
+        assert!(lease_is_gone(&why.to_string()));
+
+        for reply in [Ok((ACK, 1, vec![])), Err(Rpc::Lost(bad("no reply")))] {
+            let _ = renewed(reply, &mut last, before);
+            let why = renewed(refused(), &mut last, expiry).unwrap_err();
+            assert!(!lease_is_gone(&why.to_string()));
+            let lost = ControlRefusal::Lost.tag("changed").into_bytes();
+            let why = renewed(Ok((ERR, 0, lost)), &mut last, expiry).unwrap_err();
+            assert!(lease_is_gone(&why.to_string()));
+        }
+    }
     #[test]
     fn only_the_owners_refusal_ends_control() {
         assert!(super::lease_is_gone(

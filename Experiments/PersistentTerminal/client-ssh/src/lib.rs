@@ -322,6 +322,25 @@ impl From<String> for ConnectError {
     }
 }
 
+fn relay_started(reply: Option<ChannelMsg>, early: &mut Vec<u8>) -> Result<bool, ConnectError> {
+    match reply {
+        Some(ChannelMsg::Success) => return Ok(true),
+        Some(ChannelMsg::Failure) => {
+            return Err(ConnectError::Configuration(
+                "the host refused to run the relay".into(),
+            ));
+        }
+        Some(ChannelMsg::Data { data }) => early.extend_from_slice(&data),
+        Some(ChannelMsg::Eof | ChannelMsg::Close) | None => {
+            return Err(ConnectError::Transport(
+                "the connection ended before the relay started".into(),
+            ));
+        }
+        Some(_) => {}
+    }
+    Ok(false)
+}
+
 pub fn connect_classified(route: &Route, timeout: Duration) -> Result<Connection, ConnectError> {
     let pinned = PublicKey::from_openssh(route.host_key.trim()).map_err(|e| {
         ConnectError::Configuration(format!("the pinned host key is not a public key: {e}"))
@@ -437,20 +456,8 @@ async fn run(
         // Its first answer says whether the host runs it; output may come first.
         let mut early = Vec::new();
         loop {
-            match channel.wait().await {
-                Some(ChannelMsg::Success) => break,
-                Some(ChannelMsg::Failure) => {
-                    return Err(ConnectError::Transport(
-                        "the host refused to run the relay".into(),
-                    ));
-                }
-                Some(ChannelMsg::Data { data }) => early.extend_from_slice(&data),
-                Some(ChannelMsg::Eof | ChannelMsg::Close) | None => {
-                    return Err(ConnectError::Transport(
-                        "the connection ended before the relay started".into(),
-                    ));
-                }
-                Some(_) => {}
+            if relay_started(channel.wait().await, &mut early)? {
+                break;
             }
         }
         Ok((session, channel, early))

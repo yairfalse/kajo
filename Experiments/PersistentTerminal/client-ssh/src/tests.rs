@@ -169,6 +169,14 @@ fn over_ipv6_the_host_key_is_reported_and_a_seed_key_runs_the_command() {
 }
 
 #[test]
+fn a_refusal_to_run_the_relay_is_not_a_transport_failure() {
+    assert!(matches!(
+        relay_started(Some(ChannelMsg::Failure), &mut Vec::new()),
+        Err(ConnectError::Configuration(_))
+    ));
+}
+
+#[test]
 fn a_key_the_host_does_not_know_is_refused() {
     let s = sshd("unknown", &public_line(&secret()));
     let pinned = host_key(&format!("[::1]:{}", s.port), Duration::from_secs(5))
