@@ -78,9 +78,9 @@ impl Ledger {
         self.receipts.push_back(r);
     }
 }
-/// The emulator's own answers to terminal queries are best effort and must never hold
-/// the owner: one attempt, counted as missed if the program is not reading.
-const PTY_REPLY: Duration = Duration::ZERO;
+const REPLY_PENDING: &str = "terminal reply pending; no input written";
+const REPLY_FAILED: &str = "terminal reply failed; input disabled";
+const RETRY_MIN: Duration = Duration::from_millis(5);
 #[derive(Clone)]
 struct Tx {
     queue: SyncSender<Packet>,
@@ -301,7 +301,8 @@ struct Owner {
     replies: Box<engine::Replies>,
     dropped: u64,
     overruns: u64,
-    reply_miss: u64,
+    reply_failed: bool,
+    retry_delay: Duration,
     pty_bytes: u64,
     ledger: Ledger,
     /// Bytes written to the terminal for submissions, for `inspect`.
@@ -337,7 +338,8 @@ fn new_owner(
         }),
         dropped: 0,
         overruns: 0,
-        reply_miss: 0,
+        reply_failed: false,
+        retry_delay: RETRY_MIN,
         pty_bytes: 0,
         ledger: Ledger::default(),
         submitted: 0,
@@ -410,31 +412,61 @@ impl Owner {
             keep && *remaining > 0 && k != END
         });
     }
+    /// The callback appends only whole reports to this bounded buffer. The
+    /// driver may accept any prefix, even just ESC [. Keep the exact suffix
+    /// ahead of later replies and never wait here for the child to read.
+    fn flush_replies(&mut self) {
+        let replies = &mut self.replies;
+        if replies.buf.is_empty() {
+            return;
+        }
+        if !self.eof && self.stop_outcome.is_none() && !self.reply_failed {
+            let (done, error) = io::write_counted(&self.master, &replies.buf, Duration::ZERO);
+            replies.buf.drain(..done);
+            if error.is_none() {
+                self.retry_delay = if done > 0 {
+                    RETRY_MIN
+                } else {
+                    (self.retry_delay * 2).min(Duration::from_millis(250))
+                };
+                return;
+            }
+            // After a hard error we cannot safely resume input behind a
+            // possibly incomplete control sequence. Inspection and Stop stay live.
+            self.reply_failed = true;
+        }
+        replies.buf.clear();
+        replies.omitted = replies.omitted.saturating_add(1);
+    }
+
+    fn before_input(&mut self) -> std::result::Result<(), &'static str> {
+        self.flush_replies();
+        if self.reply_failed {
+            Err(REPLY_FAILED)
+        } else if !self.replies.buf.is_empty() {
+            Err(REPLY_PENDING)
+        } else {
+            Ok(())
+        }
+    }
+
     // Apply a terminal event, including any output produced during Stop.
     fn absorb(&mut self, e: E) -> Result<()> {
         match e {
             E::Bytes(v) => {
                 self.term.feed(&v);
                 self.pty_bytes += v.len() as u64;
-                if !self.replies.buf.is_empty()
-                    && io::write_within(
-                        &self.master,
-                        &std::mem::take(&mut self.replies.buf),
-                        PTY_REPLY,
-                    )
-                    .is_err()
-                {
-                    self.reply_miss += 1
-                }
+                self.flush_replies();
                 self.event(VT, &v)
             }
             E::ReadFailure => return Err(bad("PTY read failure; outcome unknown")),
             E::Eof => {
                 self.eof = true;
+                self.flush_replies();
                 self.event(END, b"PTY stream ended, not an observed exit code");
                 self.reap()?;
             }
-            E::Wake => {}
+            E::Wake => self.flush_replies(),
         }
         Ok(())
     }
@@ -464,6 +496,7 @@ impl Owner {
             REAPED
         };
         self.stop_outcome = Some(reply);
+        self.flush_replies();
         Ok(reply)
     }
 
@@ -567,6 +600,8 @@ impl Owner {
                 0,
                 "the owner could not check that the caller is still there; nothing was written",
             )
+        } else if let Err(why) = self.before_input() {
+            answer(Outcome::Refused, 0, why)
         } else if !caller.load(Ordering::Acquire) || peer.is_some_and(io::peer_closed) {
             // The caller gave up waiting (a relay says "may have been sent" after its
             // patience) and may already be submitting the next one: never write this
@@ -637,8 +672,13 @@ impl Owner {
             ));
         }
         self.reap()?;
-        if self.status.is_some() && matches!(r.op, INPUT | KEY | MOUSE | SIZE | INTERRUPT) {
+        if (self.status.is_some() || self.eof)
+            && matches!(r.op, INPUT | KEY | MOUSE | SIZE | INTERRUPT)
+        {
             return Err(bad("child ended"));
+        }
+        if matches!(r.op, INPUT | KEY | MOUSE | INTERRUPT) {
+            self.before_input().map_err(bad)?;
         }
         match r.op {
             ACQUIRE => {
@@ -752,7 +792,7 @@ impl Owner {
                     std::process::id(),
                     self.dropped,
                     self.pty_bytes,
-                    self.reply_miss + self.replies.omitted,
+                    self.replies.omitted,
                     self.term.paste(),
                     self.overruns,
                     self.lease.is_some(),
@@ -806,6 +846,7 @@ impl Owner {
                 }
                 io::size(&self.master, c, rows)?;
                 self.term.resize(c, rows);
+                self.flush_replies();
                 self.event(RESIZE, &r.data);
                 try_send(tx, frame(ACK, self.seq, b"resized"))
             }
@@ -972,10 +1013,14 @@ fn serve(dir: &Path) -> Result<()> {
                 Err(e) => try_send(&tx, frame(ERR, owner.seq, e.to_string().as_bytes())),
             }
         }
-        match pending
-            .take()
-            .map_or_else(|| rx.recv_timeout(Duration::from_secs(10)), Ok)
-        {
+        // A program can silently start reading again. Retry only while
+        // there is a suffix, still waking immediately for calls and output.
+        let wait = if owner.replies.buf.is_empty() {
+            Duration::from_secs(10)
+        } else {
+            owner.retry_delay
+        };
+        match pending.take().map_or_else(|| rx.recv_timeout(wait), Ok) {
             Ok(E::Bytes(mut v)) => {
                 let deadline = Instant::now() + Duration::from_millis(2);
                 while v.len() < 256 * 1024 && Instant::now() < deadline {
@@ -994,6 +1039,7 @@ fn serve(dir: &Path) -> Result<()> {
             }
             Ok(e) => owner.absorb(e)?,
             Err(mpsc::RecvTimeoutError::Timeout) => {
+                owner.flush_replies();
                 owner.reap()?;
             }
             Err(_) => break,

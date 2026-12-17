@@ -1546,6 +1546,128 @@ fn view_terminals_wide(l: &Lab, watched: &str, viewer: &str, cols: u8) -> R<(Pee
     })?;
     Ok((w, v))
 }
+#[test]
+fn a_silent_child_receives_the_resize_report_without_further_output() -> R<()> {
+    let l = lab("rsz")?;
+    let id = l.cli(&["create", "resize", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    let mut writer = l.attach(&id, "control")?;
+    let expected = "\x1b[48;28;90;504;810t";
+    let command = format!(
+        "stty raw -echo; printf '\\033[?2048h\\033[2J\\033[Hwaiting'; dd bs=1 count={} of=reply 2>/dev/null && mv reply received\n",
+        expected.len()
+    );
+    writer.send(5, command.as_bytes())?;
+    wait_for("the host to parse mode 2048", || {
+        host_text(&l, &id).is_ok_and(|lines| lines[0] == "waiting")
+    })?;
+    writer.send(6, &[90, 0, 28, 0])?;
+    assert_eq!(l.file("received")?, expected);
+    Ok(())
+}
+
+fn pause_reader(l: &Lab, id: &str, inc: &str, token: &[u8; 32], count: usize) -> R<u64> {
+    // Make just 512 bytes of room for the reports, independent of PTY
+    // capacity. Synchronize by file, not by sending more terminal input.
+    let command = b"stty raw -echo; echo ready > ready; \
+        while [ ! -f ask ]; do sleep 0.02; done; \
+        dd bs=1 count=512 of=prefix 2>/dev/null; cat queries; \
+        while [ ! -f drain ]; do sleep 0.02; done; \
+        dd bs=1 count=$(cat count) of=tail 2>/dev/null && mv tail received; \
+        dd bs=1 count=1 of=next 2>/dev/null\n";
+    let (kind, why) = raw(
+        l,
+        id,
+        kajo_client_core::protocol::INPUT,
+        inc,
+        token,
+        command,
+    )?;
+    assert_eq!(kind, 10, "{why}");
+    l.file("ready")?;
+    let (_, filled) =
+        fill_until_short(|n, text| raw_receipt(l, id, inc, token, &submission(n, text)))?;
+    assert!(filled >= 512);
+    let queries = format!(
+        "\x1b[?2048h\x1b[?1000h\x1b[2J\x1b[H{}waiting",
+        "\x1b[6n".repeat(count)
+    );
+    fs::write(l.d.join("queries"), queries)?;
+    fs::write(l.d.join("ask"), "")?;
+    wait_for("the host to parse the queries", || {
+        host_text(l, id).is_ok_and(|lines| lines[0] == "waiting")
+    })?;
+    Ok(filled)
+}
+
+#[test]
+fn stop_does_not_wait_for_an_overflowing_terminal_reply_queue() -> R<()> {
+    let l = lab("ovr")?;
+    let id = l.cli(&["create", "overflow", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    let inc = id.split(':').nth(2).unwrap();
+    let token = raw_token(&l, &id, inc, &owner_key(&l, &id)?, 5000)?;
+    pause_reader(&l, &id, inc, &token, 16384)?;
+    assert!(observed(&l, &id, "reply_drops")?.parse::<u64>()? > 0);
+    refused(raw(&l, &id, 5, inc, &token, b"x")?, "terminal reply");
+    assert!(l.cli(&["stop", &id])?.contains("reaped"));
+    Ok(())
+}
+
+#[test]
+fn a_paused_reader_gets_whole_terminal_replies_before_later_input() -> R<()> {
+    use kajo_client_core::protocol::{INPUT, INTERRUPT, KEY, MOUSE};
+    let l = lab("dsr")?;
+    let id = l.cli(&["create", "replies", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    let inc = id.split(':').nth(2).unwrap();
+    let token = raw_token(&l, &id, inc, &owner_key(&l, &id)?, 5000)?;
+    let filled = pause_reader(&l, &id, inc, &token, 1360)?;
+    // A distinguishable report from a later event must follow the pending suffix.
+    let (kind, why) = raw(&l, &id, 6, inc, &token, &[90, 0, 28, 0])?;
+    assert_eq!(kind, 10, "{why}");
+    let reports = "\x1b[1;1R".repeat(1360) + "\x1b[48;28;90;504;810t";
+    assert_eq!(observed(&l, &id, "reply_drops")?, "0");
+    let request = submission(1, b"A");
+    let receipt = || raw_receipt(&l, &id, inc, &token, &request);
+    let r = receipt()?;
+    assert_eq!((r.outcome, r.written), (REFUSED, 0), "{r:?}");
+    assert!(r.why.contains("terminal reply"), "{r:?}");
+    for (op, data) in [
+        (INPUT, &b"x"[..]),
+        (KEY, b"A"),
+        (MOUSE, &[0, 0, 1, 0, 1, 0]),
+        (INTERRUPT, &[]),
+    ] {
+        refused(raw(&l, &id, op, inc, &token, data)?, "terminal reply");
+    }
+    assert_eq!(submitted(&l, &id)?, filled);
+
+    // Nothing else is printed or sent to the owner until every reply arrives.
+    let padding = filled as usize - 512;
+    fs::write(l.d.join("count"), (padding + reports.len()).to_string())?;
+    fs::write(l.d.join("drain"), "")?;
+    let received = l.file("received")?;
+    assert_eq!(received.len(), padding + reports.len());
+    for (offset, (got, expected)) in received
+        .bytes()
+        .skip(padding)
+        .zip(reports.bytes())
+        .enumerate()
+    {
+        assert_eq!(got, expected, "terminal reply byte {offset}");
+    }
+    let repeat = receipt()?;
+    assert_eq!(
+        (repeat.repeat, repeat.outcome, repeat.written),
+        (true, REFUSED, 0)
+    );
+    let fresh = raw_receipt(&l, &id, inc, &token, &submission(2, b"B"))?;
+    assert_eq!((fresh.outcome, fresh.written), (WRITTEN, 1));
+    assert_eq!(l.file("next")?, "B");
+    Ok(())
+}
+
 fn host_text(l: &Lab, id: &str) -> R<Vec<String>> {
     Ok(kajo_client_core::view::text(&cells_of(l, id)?))
 }
