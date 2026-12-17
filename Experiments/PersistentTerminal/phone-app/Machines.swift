@@ -157,7 +157,12 @@ final class HomeController: Page {
             second.trailingAnchor.constraint(lessThanOrEqualTo: opening.trailingAnchor),
             second.bottomAnchor.constraint(equalTo: opening.bottomAnchor, constant: -2),
         ])
+        // The second line in Signal, as Kajo's card sets its second line apart.
+        second.attributedText = NSAttributedString(
+            string: "the thread.",
+            attributes: [.font: Look.sans(50, .semibold), .kern: -0.05 * 50, .foregroundColor: Look.signal])
         add(opening)
+        add(Plate())
         add(Look.rule(Look.text))
         list.axis = .vertical
         list.spacing = 11
@@ -662,6 +667,9 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
 
     override var name: String { "Terminal" }
 
+    /// A terminal is on Ink.
+    override var onPaper: Bool { false }
+
     /// Over a draft the swipe from the edge does nothing: it would leave the terminal
     /// and lose the draft, where the way back on the screen only closes the draft.
     override var swipesBack: Bool { !writing }
@@ -710,7 +718,7 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
         add(looking)
 
         draftBox.layer.borderWidth = 1
-        draftBox.layer.borderColor = Look.quiet.cgColor
+        draftBox.layer.borderColor = Look.quiet.resolvedColor(with: UITraitCollection(userInterfaceStyle: .dark)).cgColor
         draftBox.layer.cornerRadius = 2
         let prompt = Look.label("›", font: Look.mono(15), color: Look.quiet)
         prompt.isAccessibilityElement = false

@@ -564,6 +564,7 @@
         "Experiments/PersistentTerminal/phone-app/Composing.swift",
         "Experiments/PersistentTerminal/phone-app/ComposingTests.swift",
         "Experiments/PersistentTerminal/phone-app/Dictation.swift",
+        "assets/branding/kajo-512.png",
         "Experiments/PersistentTerminal/phone-app/fonts/Geist-Variable.ttf",
         "Experiments/PersistentTerminal/phone-app/fonts/GeistMono-Variable.ttf",
         "Experiments/PersistentTerminal/phone-app/Info.plist",

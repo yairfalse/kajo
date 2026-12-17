@@ -10,14 +10,23 @@
 import UIKit
 
 enum Look {
-    static let ground = UIColor(cgColor: Theme().ground.cg)
-    static let text = UIColor(cgColor: Theme().text.cg)
+    /// A colour for a screen on Ink and one for a screen on Paper: a Page says which
+    /// it is, and every part on it follows.
+    private static func pair(_ ink: RGB, _ paper: RGB) -> UIColor {
+        UIColor { UIColor(cgColor: ($0.userInterfaceStyle == .light ? paper : ink).cg) }
+    }
+
+    /// DESIGN.md's two grounds, whatever the screen: the artwork's panel is always Ink.
+    static let ink = UIColor(cgColor: Theme().ground.cg)
+    static let paper = UIColor(cgColor: Theme().text.cg)
+    static let ground = pair(Theme().ground, Theme().text)
+    static let text = pair(Theme().text, RGB(0x17, 0x17, 0x17))
     static let signal = UIColor(cgColor: Theme().cursor.cg)
-    static let quiet = UIColor(cgColor: RGB(0xA4, 0x9E, 0x91).cg)
+    static let quiet = pair(RGB(0xA4, 0x9E, 0x91), RGB(0x6B, 0x66, 0x5C))
     static let sun = UIColor(cgColor: RGB(0xF4, 0xC3, 0x00).cg)
     static let onSun = UIColor(cgColor: RGB(0x17, 0x17, 0x17).cg)
-    static let faint = UIColor(cgColor: RGB(0x3B, 0x38, 0x33).cg)
-    static let bar = UIColor(cgColor: RGB(0x24, 0x22, 0x1F).cg)
+    static let faint = pair(RGB(0x3B, 0x38, 0x33), RGB(0xD2, 0xC7, 0xB1))
+    static let bar = pair(RGB(0x24, 0x22, 0x1F), RGB(0xE3, 0xD8, 0xC2))
     /// The ground under a terminal's screen: a shade under the rest.
     static let well = UIColor(cgColor: RGB(0x11, 0x10, 0x0F).cg)
     /// Space between a screen's edge and its words.
@@ -245,7 +254,6 @@ final class Press: UIControl {
                 backgroundColor = Look.sun
             } else {
                 layer.borderWidth = 1
-                layer.borderColor = Look.quiet.cgColor
             }
             layer.cornerRadius = 2
             label.textAlignment = .center
@@ -283,6 +291,12 @@ final class Press: UIControl {
         case .outline, .key: (label.font, label.textColor) = (Look.mono(14, .medium), Look.text)
         case .link: (label.font, label.textColor) = (Look.mono(13), Look.quiet)
         }
+    }
+
+    /// A layer's colour does not follow the screen's ground by itself.
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        if layer.borderWidth > 0 { layer.borderColor = Look.quiet.resolvedColor(with: traitCollection).cgColor }
     }
 
     private func dim() {
@@ -415,11 +429,17 @@ class Page: UIViewController {
     /// Whether the swipe from the edge leaves this screen now (main.swift asks).
     var swipesBack: Bool { true }
 
+    /// Whether this screen is set on Paper, as the pages around the work are; a
+    /// terminal's is on Ink.
+    var onPaper: Bool { true }
+
+    override var preferredStatusBarStyle: UIStatusBarStyle { onPaper ? .darkContent : .lightContent }
+
     override func viewDidLoad() {
         super.viewDidLoad()
+        overrideUserInterfaceStyle = onPaper ? .light : .dark
         view.backgroundColor = Look.ground
         scroll.keyboardDismissMode = .interactive
-        scroll.indicatorStyle = .white
         scroll.alwaysBounceVertical = true
         body.axis = .vertical
         body.spacing = 11
@@ -563,4 +583,41 @@ final class Span: UIView {
         part.frame = CGRect(
             x: bounds.width * shown.0, y: 0, width: bounds.width * max(0.02, shown.1 - shown.0), height: bounds.height)
     }
+}
+
+/// The Speaking Machine on its Ink panel, as Kajo's card shows it: the artwork whole
+/// and unchanged, a word in each far corner.
+final class Plate: UIView {
+    init() {
+        super.init(frame: .zero)
+        backgroundColor = Look.ink
+        let art = UIImageView(image: UIImage(named: "kajo-512"))
+        art.contentMode = .scaleAspectFit
+        art.isAccessibilityElement = true
+        art.accessibilityLabel = "Kajo, the Speaking Machine"
+        let (name, line) = (UILabel(), UILabel())
+        let caps = { (text: String) in
+            NSAttributedString(
+                string: text.uppercased(), attributes: [.font: Look.mono(10), .kern: 0.8, .foregroundColor: Look.paper])
+        }
+        name.attributedText = caps("Kajo")
+        line.attributedText = caps("The Speaking Machine")
+        for part in [art, name, line] as [UIView] {
+            part.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(part)
+        }
+        name.isAccessibilityElement = false
+        line.isAccessibilityElement = false
+        NSLayoutConstraint.activate([
+            heightAnchor.constraint(equalToConstant: 190),
+            art.centerXAnchor.constraint(equalTo: centerXAnchor), art.centerYAnchor.constraint(equalTo: centerYAnchor),
+            art.heightAnchor.constraint(equalToConstant: 150), art.widthAnchor.constraint(equalToConstant: 150),
+            name.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
+            name.topAnchor.constraint(equalTo: topAnchor, constant: 10),
+            line.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
+            line.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -10),
+        ])
+    }
+
+    required init?(coder: NSCoder) { nil }
 }
