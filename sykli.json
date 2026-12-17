@@ -250,6 +250,9 @@
       "run": "make typecheck-swift",
       "inputs": [
         "Experiments/PersistentTerminal/client-app/Screen.swift",
+        "Experiments/PersistentTerminal/client-app/SelfTest.swift",
+        "Experiments/PersistentTerminal/client-app/SessionEvent.swift",
+        "Experiments/PersistentTerminal/client-app/main.swift",
         "Experiments/PersistentTerminal/mac-pane/GhostPane.swift",
         "Experiments/PersistentTerminal/mac-pane/GridText.swift",
         "Experiments/PersistentTerminal/mac-pane/NativeProbe.swift",
