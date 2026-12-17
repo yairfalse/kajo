@@ -25,6 +25,21 @@ pub enum Status {
     Unavailable { why: String },
 }
 
+impl Status {
+    /// The common screen fields for watch and native clients. The caller
+    /// sanitizes the diagnostic for its display.
+    pub fn fields(&self) -> (&'static str, Option<u64>, Option<&str>) {
+        match self {
+            Self::Disconnected => ("disconnected", None, None),
+            Self::Synchronizing => ("synchronizing", None, None),
+            Self::Live { seq } => ("live", Some(*seq), None),
+            Self::Ended { seq } => ("ended", Some(*seq), None),
+            Self::LastSeen { seq, why } => ("last-seen", Some(*seq), Some(why)),
+            Self::Unavailable { why } => ("unavailable", None, Some(why)),
+        }
+    }
+}
+
 /// Why a frame was not applied. The grid is unchanged in every case.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refused {
@@ -175,33 +190,12 @@ impl Replica {
 /// The grid as text, one string per row: wide characters once, their spacer cells
 /// skipped, empty cells as spaces. For checks and accessibility, not for painting.
 pub fn text(grid: &wire::View) -> Vec<String> {
-    grid.rows
-        .iter()
-        .map(|row| {
-            let mut line = String::new();
-            let _ = wire::read_cells(row, grid.meta[0], |_, width, _, g, _, _| {
-                // Ghostty cell widths: 0 narrow, 1 wide, 2 spacer tail, 3 spacer head.
-                if width < 2 {
-                    line.push_str(if g.is_empty() { " " } else { g });
-                }
-            });
-            line.trim_end().to_owned()
-        })
-        .collect()
+    Rows::collect::<true, false, false>(grid).text
 }
 
 /// Each row's cell widths as digits (0 narrow, 1 wide, 2 spacer tail, 3 spacer head).
 pub fn widths(grid: &wire::View) -> Vec<String> {
-    grid.rows
-        .iter()
-        .map(|row| {
-            let mut w = String::new();
-            let _ = wire::read_cells(row, grid.meta[0], |_, width, _, _, _, _| {
-                w.push(char::from(b'0' + width.min(9)))
-            });
-            w
-        })
-        .collect()
+    Rows::collect::<false, true, false>(grid).widths
 }
 
 /// A stretch of one row's cells that look alike, for painting: same flags and colours.
@@ -227,26 +221,59 @@ pub struct Run {
 /// Each row as runs, left to right. Cells that show nothing (empty, unstyled, on the
 /// default background) and the spacer cells of wide characters have no run.
 pub fn runs(grid: &wire::View) -> Vec<Vec<Run>> {
-    grid.rows
-        .iter()
-        .map(|row| {
+    Rows::collect::<false, false, true>(grid).lines
+}
+
+/// Presentations of the same validated grid, decoded together. Watch needs
+/// text and widths; the native binding also needs styled runs.
+#[derive(Default)]
+pub struct Rows {
+    pub text: Vec<String>,
+    pub widths: Vec<String>,
+    pub lines: Vec<Vec<Run>>,
+}
+
+impl Rows {
+    pub fn plain(grid: &wire::View) -> Self {
+        Self::collect::<true, true, false>(grid)
+    }
+
+    pub fn painted(grid: &wire::View) -> Self {
+        Self::collect::<true, true, true>(grid)
+    }
+
+    fn collect<const TEXT: bool, const WIDTHS: bool, const PAINT: bool>(grid: &wire::View) -> Self {
+        let cols = grid.meta[0];
+        let mut rows = Self::default();
+        for row in &grid.rows {
+            let mut line = String::with_capacity(if TEXT { cols.into() } else { 0 });
+            let mut widths = String::with_capacity(if WIDTHS { cols.into() } else { 0 });
             let mut runs: Vec<Run> = Vec::new();
-            let _ = wire::read_cells(row, grid.meta[0], |x, width, flags, g, fg, bg| {
-                // Ghostty cell widths: 0 narrow, 1 wide, 2 spacer tail, 3 spacer head.
-                if width >= 2 || (g.is_empty() && flags == 0 && bg.is_none()) {
-                    return;
+            let mut adjacent = false;
+            let _ = wire::read_cells(row, cols, |x, width, flags, g, fg, bg| {
+                if WIDTHS {
+                    widths.push(char::from(b'0' + width));
                 }
                 let text = if g.is_empty() { " " } else { g };
-                let unit = width == 1 || text.chars().count() > 1;
-                if !unit
+                if TEXT && width < 2 {
+                    line.push_str(text);
+                }
+                if !PAINT || width >= 2 || (g.is_empty() && flags == 0 && bg.is_none()) {
+                    adjacent = false;
+                    return;
+                }
+                // read_cells visits consecutive columns. Skips and indivisible
+                // graphemes break a run; never rescan its growing UTF-8 text.
+                let unit = width == 1 || text.chars().nth(1).is_some();
+                if adjacent
+                    && !unit
                     && let Some(last) = runs.last_mut()
-                    && last.span.is_none()
                     && (last.flags, last.fg, last.bg) == (flags, fg, bg)
-                    && usize::from(last.x) + last.text.chars().count() == usize::from(x)
                 {
                     last.text.push_str(text);
                     return;
                 }
+                adjacent = !unit;
                 runs.push(Run {
                     x,
                     text: text.to_owned(),
@@ -256,9 +283,19 @@ pub fn runs(grid: &wire::View) -> Vec<Vec<Run>> {
                     bg,
                 });
             });
-            runs
-        })
-        .collect()
+            if TEXT {
+                line.truncate(line.trim_end().len());
+                rows.text.push(line);
+            }
+            if WIDTHS {
+                rows.widths.push(widths);
+            }
+            if PAINT {
+                rows.lines.push(runs);
+            }
+        }
+        rows
+    }
 }
 
 #[cfg(test)]
@@ -530,6 +567,38 @@ mod tests {
         v.apply(&wire::delta([cols, 1, 0, 0, 0, 0, 0, 0, 0, 0], &[(0, row)]))
             .unwrap();
         v
+    }
+
+    #[test]
+    fn run_boundaries_follow_cells_not_utf8_bytes_or_invisible_gaps() {
+        let grid = styled(&[
+            (0, 0, "é", None, None),
+            (0, 0, "λ", None, None),
+            (0, 0, "", None, None),
+            (0, 0, "x", None, None),
+            (0, 0, "e\u{301}", None, None),
+            (0, 0, "z", None, None),
+            (3, 0, "", None, None),
+            (0, 0, "q", None, None),
+            (0, 0, "", None, None),
+        ]);
+        assert_eq!(text(&grid), ["éλ xe\u{301}zq"]);
+        assert_eq!(widths(&grid), ["000000300"]);
+        let lines = runs(&grid);
+        let positions: Vec<_> = lines[0]
+            .iter()
+            .map(|r| (r.x, r.text.as_str(), r.span))
+            .collect();
+        assert_eq!(
+            positions,
+            [
+                (0, "éλ", None),
+                (3, "x", None),
+                (4, "e\u{301}", Some(1)),
+                (5, "z", None),
+                (7, "q", None),
+            ]
+        );
     }
 
     #[test]

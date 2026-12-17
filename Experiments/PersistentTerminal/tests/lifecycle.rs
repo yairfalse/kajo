@@ -1740,19 +1740,20 @@ fn view_knows_about_receipts(l: &Lab, viewer: &str, v: &mut Peer) -> R<()> {
     })
 }
 
-#[test]
-fn the_view_paints_end_before_a_delayed_exit_receipt_and_then_shows_both() -> R<()> {
+/// Submit the line through the interactive viewer, but leave its real
+/// receipt with the test so it can choose when the viewer gets it.
+fn view_with_held_receipt(
+    l: &Lab,
+    watched: &str,
+    viewer: &str,
+    line: &[u8],
+) -> R<(Peer, std::os::unix::net::UnixStream, Vec<u8>)> {
     use kajo_client_core::protocol::{Req, frame, read};
     use std::os::unix::net::{UnixListener, UnixStream};
 
-    let l = lab("late")?;
     let dir = l.d.display().to_string();
-    let watched = l.cli(&["create", "watched", &dir])?;
-    let _watched = Cleanup(&l, &watched);
-    let viewer = l.cli(&["create", "viewer", &dir])?;
-    let _viewer = Cleanup(&l, &viewer);
-    let (mut w, mut v) = view_terminals_wide(&l, &watched, &viewer, 100)?;
-    watched_and_free(&l, &watched, &mut w)?;
+    let (mut w, mut v) = view_terminals_wide(l, watched, viewer, 100)?;
+    watched_and_free(l, watched, &mut w)?;
     type_in_view(
         &mut v,
         format!(
@@ -1761,12 +1762,12 @@ fn the_view_paints_end_before_a_delayed_exit_receipt_and_then_shows_both() -> R<
         )
         .as_bytes(),
     )?;
-    status_reads(&l, &viewer, "controller  |", Duration::from_secs(8))?;
-    view_knows_about_receipts(&l, &viewer, &mut v)?;
+    status_reads(l, viewer, "controller  |", Duration::from_secs(8))?;
+    view_knows_about_receipts(l, viewer, &mut v)?;
 
     // Leave the real view stream alone. Interpose only on new RPCs in
     // this lab until the submission arrives, forwarding any renewals.
-    let socket = resource(&l, &watched).join("socket");
+    let socket = resource(l, watched).join("socket");
     let owner = socket.with_file_name("owner");
     let delay = socket.with_file_name("delay");
     let listener = UnixListener::bind(&delay)?;
@@ -1774,7 +1775,7 @@ fn the_view_paints_end_before_a_delayed_exit_receipt_and_then_shows_both() -> R<
     fs::rename(&socket, &owner)?;
     let intercept = || -> R<(UnixStream, Req)> {
         fs::rename(&delay, &socket)?;
-        type_in_view(&mut v, b"exit\r")?;
+        type_in_view(&mut v, line)?;
         let start = Instant::now();
         while start.elapsed() < Duration::from_secs(5) {
             let (mut caller, _) = match listener.accept() {
@@ -1796,16 +1797,28 @@ fn the_view_paints_end_before_a_delayed_exit_receipt_and_then_shows_both() -> R<
             let (kind, seq, body) = read(&mut upstream)?;
             caller.write_all(&frame(kind, seq, &body))?;
         }
-        Err("the view did not submit exit".into())
+        Err("the view did not submit the line".into())
     }();
     fs::rename(&owner, &socket)?;
-    let (mut caller, request) = intercept?;
+    let (caller, request) = intercept?;
     let mut upstream = UnixStream::connect(socket)?;
     upstream.set_read_timeout(Some(Duration::from_secs(3)))?;
     request.write(&mut upstream)?;
     let (kind, seq, body) = read(&mut upstream)?;
     assert_eq!(kind, RECEIPT);
-    assert_eq!(receipt(&body)?.written, 5);
+    assert_eq!(receipt(&body)?.written as usize, line.len());
+    Ok((v, caller, frame(kind, seq, &body)))
+}
+
+#[test]
+fn the_view_paints_end_before_a_delayed_exit_receipt_and_then_shows_both() -> R<()> {
+    let l = lab("late")?;
+    let dir = l.d.display().to_string();
+    let watched = l.cli(&["create", "watched", &dir])?;
+    let _watched = Cleanup(&l, &watched);
+    let viewer = l.cli(&["create", "viewer", &dir])?;
+    let _viewer = Cleanup(&l, &viewer);
+    let (_v, mut caller, answer) = view_with_held_receipt(&l, &watched, &viewer, b"exit\r")?;
     // Release the receipt as soon as the real view paints END. There is
     // no minimum sleep competing with the owner's RPC deadline.
     status_reads(
@@ -1814,7 +1827,7 @@ fn the_view_paints_end_before_a_delayed_exit_receipt_and_then_shows_both() -> R<
         "Terminal stream ended | Awaiting receipt",
         Duration::from_secs(2),
     )?;
-    caller.write_all(&frame(kind, seq, &body))?;
+    caller.write_all(&answer)?;
     status_reads(
         &l,
         &viewer,
@@ -1822,6 +1835,48 @@ fn the_view_paints_end_before_a_delayed_exit_receipt_and_then_shows_both() -> R<
         Duration::from_secs(5),
     )?;
     assert_eq!(submitted(&l, &watched)?, 5);
+    Ok(())
+}
+
+#[test]
+fn leaving_history_restores_the_live_grid_draft_and_delayed_receipt() -> R<()> {
+    let l = lab("hist")?;
+    let dir = l.d.display().to_string();
+    let watched = l.cli(&["create", "watched", &dir])?;
+    let _watched = Cleanup(&l, &watched);
+    let viewer = l.cli(&["create", "viewer", &dir])?;
+    let _viewer = Cleanup(&l, &viewer);
+    let line = b"until test -f go; do sleep 0.05; done; echo result-$((6*7))\r";
+    let (mut v, mut caller, answer) = view_with_held_receipt(&l, &watched, &viewer, line)?;
+    type_in_view(&mut v, b"\x1dsnext\x1dh")?;
+    status_reads(&l, &viewer, "History from row", Duration::from_secs(2))?;
+    let cut = observed(&l, &viewer, "seq")?;
+    caller.write_all(&answer)?;
+    // Neither the receipt nor fresh shell output should repaint a frozen
+    // page. Give the viewer time to consume both, then explicitly refresh.
+    fs::write(l.d.join("go"), b"")?;
+    wait_for("shell output behind history", || {
+        rows_reading(&l, &watched, "result-42").is_ok_and(|n| n == 1)
+    })?;
+    thread::sleep(Duration::from_millis(150));
+    assert_eq!(
+        observed(&l, &viewer, "seq")?,
+        cut,
+        "repainted unchanged history"
+    );
+    type_in_view(&mut v, b"R")?;
+    wait_for("explicit history refresh", || {
+        observed(&l, &viewer, "seq").is_ok_and(|seq| seq != cut)
+    })?;
+    type_in_view(&mut v, b"q")?;
+    status_reads(
+        &l,
+        &viewer,
+        &format!("Send: next_  (last: written, {} bytes)", line.len()),
+        Duration::from_secs(5),
+    )?;
+    view_shows(&l, &watched, &viewer, "result-42")?;
+    assert_eq!(submitted(&l, &watched)?, line.len() as u64);
     Ok(())
 }
 

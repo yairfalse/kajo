@@ -6,7 +6,7 @@ use kajo_client_core::{
     protocol::{self, CAPS, ControlRefusal, FEATURES, INPUT, KEY, RENEW},
     session::{Event, Intent, Reason, Role, Session as Core},
     submit::Shown,
-    view::{self, Replica, Status},
+    view,
 };
 use serde_json::{Value, json};
 use std::{
@@ -245,7 +245,14 @@ impl Session {
                 // A failed bootstrap has no image. Keep the native view's last
                 // screen in place and report the failure through disconnected.
                 if st.core.replica.first_sequence().is_some() {
-                    return screen(&st.core.replica);
+                    // Snapshot one sequence under the lock. The relay can apply
+                    // the next update while we build the much larger JSON tree.
+                    let state = st.core.replica.status();
+                    let grid = st.core.replica.grid();
+                    let meta = grid.meta;
+                    let rows = view::Rows::painted(grid);
+                    drop(st);
+                    return screen(state, meta, rows);
                 }
             }
             if let Some(why) = &st.gone {
@@ -408,39 +415,35 @@ fn write_frames(side: &WriteSide, frames: &[u8]) -> Result<(), String> {
 }
 
 /// The screen as `kajo terminal watch` prints it, with `"event": "screen"`.
-fn screen(r: &Replica) -> Value {
-    let g = r.grid();
-    let (status, sequence, why) = match r.status() {
-        Status::Disconnected => ("disconnected", None, None),
-        Status::Synchronizing => ("synchronizing", None, None),
-        Status::Live { seq } => ("live", Some(seq), None),
-        Status::Ended { seq } => ("ended", Some(seq), None),
-        Status::LastSeen { seq, why } => ("last-seen", Some(seq), Some(why)),
-        Status::Unavailable { why } => ("unavailable", None, Some(why)),
-    };
-    json!({
+fn screen(state: view::Status, meta: [u16; 10], rows: view::Rows) -> Value {
+    let (status, sequence, why) = state.fields();
+    let mut event = json!({
         "event": "screen",
         "status": status,
         "sequence": sequence,
         "why": why.map(|w| clean(w.as_bytes())),
-        "columns": g.meta[0],
-        "rows": g.meta[1],
-        "cursor": [g.meta[2], g.meta[3]],
-        "alternate_screen": g.meta[4] == 1,
-        "cursor_visible": g.meta[5] == 1,
-        "text": view::text(g),
-        "widths": view::widths(g),
-        "lines": view::runs(g)
-            .iter()
-            .map(|row| row.iter().map(run).collect())
-            .collect::<Vec<Vec<Value>>>(),
-    })
+        "columns": meta[0],
+        "rows": meta[1],
+        "cursor": [meta[2], meta[3]],
+        "alternate_screen": meta[4] == 1,
+        "cursor_visible": meta[5] == 1,
+    });
+    // Move the owned strings and run objects into the event. Feeding a tree
+    // of Values back through json! would serialize it into a second tree.
+    event["text"] = rows.text.into();
+    event["widths"] = rows.widths.into();
+    event["lines"] = rows
+        .lines
+        .into_iter()
+        .map(|row| Value::Array(row.into_iter().map(run).collect()))
+        .collect();
+    event
 }
 
-/// One run for painting: `x` and `text` always; `span`, `flags`, `fg` and `bg` only when
-/// they say something (a unit grapheme, a style, a colour override).
-fn run(r: &view::Run) -> Value {
-    let mut o = json!({"x": r.x, "text": r.text});
+/// One run for painting: omit defaults.
+fn run(r: view::Run) -> Value {
+    let mut o = json!({"x": r.x});
+    o["text"] = Value::String(r.text);
     if let Some(span) = r.span {
         o["span"] = json!(span);
     }
@@ -449,7 +452,7 @@ fn run(r: &view::Run) -> Value {
     }
     for (key, color) in [("fg", r.fg), ("bg", r.bg)] {
         if let Some([red, green, blue]) = color {
-            o[key] = json!(format!("#{red:02x}{green:02x}{blue:02x}"));
+            o[key] = Value::String(format!("#{red:02x}{green:02x}{blue:02x}"));
         }
     }
     o

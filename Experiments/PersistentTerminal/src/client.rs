@@ -819,15 +819,10 @@ pub(super) fn watch(
 }
 pub(super) fn watch_json(replica: &view::Replica) -> String {
     let g = replica.grid();
-    let (status, seq, why) = match replica.status() {
-        view::Status::Disconnected => ("disconnected", None, None),
-        view::Status::Synchronizing => ("synchronizing", None, None),
-        view::Status::Live { seq } => ("live", Some(seq), None),
-        view::Status::Ended { seq } => ("ended", Some(seq), None),
-        view::Status::LastSeen { seq, why } => ("last-seen", Some(seq), Some(why)),
-        view::Status::Unavailable { why } => ("unavailable", None, Some(why)),
-    };
-    serde_json::json!({
+    let state = replica.status();
+    let (status, seq, why) = state.fields();
+    let rows = view::Rows::plain(g);
+    let mut screen = serde_json::json!({
         "status": status,
         "sequence": seq,
         // The reason can be the host's own text. JSON escapes only C0 controls, so
@@ -843,10 +838,10 @@ pub(super) fn watch_json(replica: &view::Replica) -> String {
         "cursor_visible": g.meta[5] == 1,
         "history_rows": g.meta[8],
         "mouse": g.meta[9],
-        "text": view::text(g),
-        "widths": view::widths(g),
-    })
-    .to_string()
+    });
+    screen["text"] = rows.text.into();
+    screen["widths"] = rows.widths.into();
+    screen.to_string()
 }
 pub(super) fn management_output<'a>(operation: &str, b: &'a [u8]) -> Result<(&'a str, bool)> {
     let out = std::str::from_utf8(b)
@@ -1707,6 +1702,7 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
         let mut old = None;
         // A draft or a send's outcome changed with the last keys: draw the status line.
         let mut redraw = std::mem::take(&mut status_changed);
+        let mut new_page = false;
         if let Phase::Waiting { at, delay } = phase
             && Instant::now() >= at
         {
@@ -1811,7 +1807,9 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
                 Phase::Waiting { .. } => continue,
                 Phase::Live => {}
             }
-            if k == ROWS {
+            // History hides live changes. On return we repaint the whole
+            // grid, so no old grid is needed for a cell-by-cell diff.
+            if k == ROWS && page.is_none() {
                 old.get_or_insert_with(|| session.replica.grid().clone());
             }
             match session.frame(attachment, k, n, &p) {
@@ -1842,7 +1840,7 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
                 }
                 Event::Page => {
                     page = Some(read_page(&p)?);
-                    redraw = true;
+                    new_page = true;
                 }
                 // A relay older than receipts refuses the question about them as an
                 // unknown operation: Send stays off, and that is no news to show.
@@ -2028,30 +2026,35 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
                 continue;
             }
         }
-        if redraw || changed {
-            if let Some((start, _, lines)) = &page {
+        // Returning from history and ordinary updates show the same draft,
+        // including a receipt that arrived while the history was visible.
+        let paint_view = |fresh| {
+            let status = draft.as_deref().map(|d| {
+                draft_line(
+                    d,
+                    matches!(phase, Phase::Live) && !ended,
+                    held_note(send_when_known, draft_note)
+                        .map(String::from)
+                        .or_else(|| last_outcome.as_ref().map(send_short))
+                        .as_deref(),
+                    geo.0,
+                )
+            });
+            let grid = session.replica.grid();
+            paint(
+                old.as_ref().unwrap_or(grid),
+                grid,
+                status.as_deref().unwrap_or(&notice),
+                geo,
+                fresh,
+            )
+        };
+        if let Some((start, _, lines)) = &page {
+            if new_page || changed {
                 paint_history(*start, lines, geo)?;
-            } else {
-                let status = match &draft {
-                    Some(d) => draft_line(
-                        d,
-                        matches!(phase, Phase::Live) && !ended,
-                        held_note(send_when_known, draft_note)
-                            .map(String::from)
-                            .or_else(|| last_outcome.as_ref().map(send_short))
-                            .as_deref(),
-                        geo.0,
-                    ),
-                    None => notice.clone(),
-                };
-                paint(
-                    old.as_ref().unwrap_or(session.replica.grid()),
-                    session.replica.grid(),
-                    &status,
-                    geo,
-                    changed,
-                )?;
             }
+        } else if redraw || changed {
+            paint_view(changed)?;
         }
         let mut bytes = [0; 4096];
         let Some((n, timeout)) = terminal_input(
@@ -2070,25 +2073,7 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
                 let (s, t) = match bytes[0] {
                     b'q' | 27 => {
                         page = None;
-                        let status = match &draft {
-                            Some(d) => draft_line(
-                                d,
-                                matches!(phase, Phase::Live) && !ended,
-                                held_note(send_when_known, draft_note)
-                                    .map(String::from)
-                                    .or_else(|| last_outcome.as_ref().map(send_short))
-                                    .as_deref(),
-                                geo.0,
-                            ),
-                            None => notice.clone(),
-                        };
-                        paint(
-                            &Default::default(),
-                            session.replica.grid(),
-                            &status,
-                            geo,
-                            true,
-                        )?;
+                        paint_view(true)?;
                         continue;
                     }
                     b'[' => (start.saturating_sub(limit as u32), *cut),
