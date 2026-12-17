@@ -220,10 +220,68 @@ pub(super) fn read_pty(mut reader: &File, b: &mut [u8], timeout_ms: i32) -> Resu
     Ok(None)
 }
 
+/// A complete validated viewport borrowed until the next worker operation.
+/// A new painter must paint the entire grid. A continuing painter may use
+/// repaint() if it presented the previous frame, including its cursor.
+pub struct Presentation<'a> {
+    pub grid: &'a super::wire::View,
+    damage: u64,
+}
+
+impl Presentation<'_> {
+    pub fn repaint(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..self.grid.rows.len()).filter(|y| self.damage & (1u64 << y) != 0)
+    }
+}
+
+#[derive(Default)]
+struct Surface {
+    grid: super::wire::View,
+    damage: u64,
+    valid: bool,
+}
+
+impl Surface {
+    fn refresh(&mut self, term: &mut Engine) -> Result<()> {
+        let old = self.grid.meta;
+        let meta = super::metadata(&term.screen()?);
+        // Extracting rows consumes the engine's dirty flags. On any failure
+        // rebuild from a full cut, never apply a delta to a stale base.
+        let full = !std::mem::take(&mut self.valid) || old[..2] != meta[..2] || old[4] != meta[4];
+        let rows = term.rows(full, super::row_capacity(meta[0]), super::append_cell)?;
+        if full && rows.len() != usize::from(meta[1]) {
+            return Err(bad("incomplete viewport"));
+        }
+        let changed = self.grid.apply_rows(meta, rows).map_err(bad)?;
+        if full {
+            self.damage = (1u64 << meta[1]) - 1;
+        } else {
+            self.damage |= changed;
+            if old[2..6] != meta[2..6] {
+                for m in [old, meta] {
+                    if m[5] != 0 {
+                        self.damage |= 1u64 << m[3];
+                    }
+                }
+            }
+        }
+        self.valid = true;
+        Ok(())
+    }
+
+    fn present(&mut self) -> Presentation<'_> {
+        Presentation {
+            grid: &self.grid,
+            damage: std::mem::take(&mut self.damage),
+        }
+    }
+}
+
 /// A local terminal owned by one desktop worker. Construct, pump, write and
 /// drop it on that worker, never on a UI thread. There is no detached owner.
 /// Give this worker sole responsibility for waiting on its child.
 pub struct Direct {
+    surface: Surface,
     // Taken only on drop, to close the master before waiting for the child.
     inner: Option<Execution>,
     // Keep reports behind a partial input, without owning a second copy.
@@ -234,6 +292,7 @@ impl Direct {
     pub fn spawn(cmd: Command) -> Result<Self> {
         Ok(Self {
             inner: Some(Execution::spawn(cmd)?),
+            surface: Surface::default(),
             remaining: 0,
         })
     }
@@ -351,18 +410,24 @@ impl Direct {
     pub fn mouse(&mut self, button: u8, release: bool, x: u16, y: u16) -> Result<()> {
         self.idle()?.mouse(button, release.into(), x, y)
     }
-    /// In-process cell rows; no delta packet, socket, or second emulator.
-    pub fn snapshot(&mut self) -> Result<super::wire::View> {
+    fn refresh(&mut self) -> Result<()> {
         let e = self.inner.as_mut().unwrap();
         if e.retired {
             return Err(bad("terminal unavailable"));
         }
-        let rows = e.term.rows(true, super::append_cell)?;
-        let meta = super::metadata(&e.term.screen()?);
-        Ok(super::wire::View {
-            meta,
-            rows: rows.into_iter().map(|(_, cells)| cells).collect(),
-        })
+        self.surface.refresh(&mut e.term)
+    }
+
+    /// One local painter consumes accumulated damage; no packet or grid copy.
+    pub fn present(&mut self) -> Result<Presentation<'_>> {
+        self.refresh()?;
+        Ok(self.surface.present())
+    }
+
+    /// Independent owned snapshot. Reading it never consumes paint damage.
+    pub fn snapshot(&mut self) -> Result<super::wire::View> {
+        self.refresh()?;
+        Ok(self.surface.grid.clone())
     }
 }
 impl Drop for Direct {
@@ -389,6 +454,175 @@ impl Drop for Direct {
             let _ = child.try_wait();
         }
     }
+}
+
+#[test]
+#[ignore = "release stage timings, not presentation latency"]
+fn projection_stages() -> Result<()> {
+    use super::{append_cell, metadata, row_capacity, view, wire};
+    use std::{hint::black_box, time::Instant};
+    println!(
+        "work,frame,feed_ns,full_ns,incremental_ns,repaint,host_extract_ns,host_rows,wire_bytes,encode_ns,apply_ns,painted_ns,cached_ns"
+    );
+    for work in ["typing", "cursor", "scroll"] {
+        let (mut reference, mut local, mut host) = (terminal()?, terminal()?, terminal()?);
+        let mut surface = Surface::default();
+        let mut replica = view::Replica::default();
+        let generation = replica.attach();
+        let lines: Vec<_> = (0..41)
+            .map(|i| format!("{i:02}{}\r\n", "abcdefghij".repeat(11)))
+            .collect();
+        for t in [&mut reference, &mut local, &mut host] {
+            t.resize(120, 40)?;
+            t.feed(lines[..40].concat().as_bytes());
+        }
+        surface.refresh(&mut local)?;
+        surface.present();
+        let rows = host.rows(true, row_capacity(120), append_cell)?;
+        replica
+            .frame(
+                generation,
+                super::ROWS,
+                0,
+                &wire::delta(metadata(&host.screen()?), &rows),
+            )
+            .unwrap();
+        for i in 0..221 {
+            let bytes = match work {
+                "typing" => ["\x1b[9;5Ha", "\x1b[9;5Hb"][i % 2],
+                "cursor" => ["\x1b[4;1H", "\x1b[31;6H"][i % 2],
+                _ => &lines[i % lines.len()],
+            }
+            .as_bytes();
+            reference.feed(bytes);
+            let start = Instant::now();
+            let meta = metadata(&reference.screen()?);
+            let rows = reference.rows(true, row_capacity(meta[0]), append_cell)?;
+            let full = start.elapsed();
+
+            local.feed(bytes);
+            let start = Instant::now();
+            surface.refresh(&mut local)?;
+            let frame = surface.present();
+            let incremental = start.elapsed();
+            assert_eq!(frame.grid.meta, meta);
+            assert!(
+                rows.iter()
+                    .all(|(y, row)| &frame.grid.rows[usize::from(*y)] == row)
+            );
+
+            let start = Instant::now();
+            host.feed(bytes);
+            let feed = start.elapsed();
+            let start = Instant::now();
+            let meta = metadata(&host.screen()?);
+            let rows = host.rows(false, row_capacity(meta[0]), append_cell)?;
+            let extract = start.elapsed();
+            let start = Instant::now();
+            let p = wire::delta(meta, &rows);
+            let encode = start.elapsed();
+            let start = Instant::now();
+            replica
+                .frame(generation, super::ROWS, i as u64 + 1, &p)
+                .unwrap();
+            let apply = start.elapsed();
+            assert_eq!(replica.grid(), frame.grid);
+            let start = Instant::now();
+            let all = black_box(view::Rows::painted(replica.grid()));
+            let painted = start.elapsed();
+            let start = Instant::now();
+            let cached = black_box(replica.painted_rows());
+            let reuse = start.elapsed();
+            assert_eq!(all.text.len(), cached.len());
+            for (y, row) in cached.iter().enumerate() {
+                assert_eq!(row.text, all.text[y]);
+                assert_eq!(row.widths, all.widths[y]);
+                assert_eq!(row.runs, all.lines[y]);
+            }
+            if i >= 20 {
+                println!(
+                    "{work},{i},{},{},{},{},{},{},{},{},{},{},{}",
+                    feed.as_nanos(),
+                    full.as_nanos(),
+                    incremental.as_nanos(),
+                    frame.repaint().count(),
+                    extract.as_nanos(),
+                    rows.len(),
+                    p.len(),
+                    encode.as_nanos(),
+                    apply.as_nanos(),
+                    painted.as_nanos(),
+                    reuse.as_nanos()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn changed_rows_match_independent_full_extraction_at_every_cut() -> Result<()> {
+    use super::{append_cell, metadata, wire};
+    let (mut t, mut reference) = (terminal()?, terminal()?);
+    let mut surface = Surface::default();
+    let mut painted = wire::View::default();
+    for (i, bytes) in [
+        "",
+        "\x1b[9;5Ha",
+        "\x1b[9;5Hb",
+        "\x1b[15;3H",
+        "\x1b[?25l",
+        "\x1b[?25h\x1b[31;1m界e\u{301}\x1b[0m",
+        "\x1b[?1049h\x1b[2J\x1b[Halt",
+        "\x1b[?1049l",
+        "resize",
+        "abcdef",
+        "\x1b[31mred\x1b[0m\x1b[5;1H",
+        "\x1b]4;1;rgb:00/00/ff\x07",
+        "\x1b]104\x07",
+        "\x1b[2J",
+        "\x1bc",
+    ]
+    .iter()
+    .enumerate()
+    {
+        for engine in [&mut t, &mut reference] {
+            if *bytes == "resize" {
+                engine.resize(91, 28)?;
+            } else {
+                engine.feed(bytes.as_bytes())
+            }
+        }
+        let expected = reference.rows(true, 0, append_cell)?;
+        let meta = metadata(&reference.screen()?);
+        let mut full = wire::View::default();
+        full.apply(&wire::delta(meta, &expected)).unwrap();
+        surface.refresh(&mut t)?;
+        // Skip painting this cut; the cursor moves next.
+        if i == 2 {
+            continue;
+        }
+        let frame = surface.present();
+        let changed: Vec<_> = frame.repaint().collect();
+        match i {
+            0 => assert_eq!(changed.len(), 24),
+            1 => assert_eq!(changed, [0, 8]),
+            3 => assert_eq!(changed, [8, 14]),
+            4 => assert_eq!(changed, [14]),
+            8 => assert_eq!(changed.len(), 28),
+            _ => (),
+        }
+        painted.meta = frame.grid.meta;
+        painted.rows.resize(usize::from(meta[1]), Vec::new());
+        for y in changed {
+            painted.rows[y] = frame.grid.rows[y].clone();
+        }
+        assert!(painted == full, "incomplete repaint at {i}");
+        assert!(frame.grid == &full, "stale grid at {i}");
+        surface.refresh(&mut t)?;
+        assert_eq!(surface.present().repaint().count(), 0, "idle at {i}");
+    }
+    Ok(())
 }
 
 #[test]

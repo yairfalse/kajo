@@ -307,6 +307,7 @@ impl Engine {
     pub fn rows(
         &mut self,
         all: bool,
+        row_capacity: usize,
         mut append: impl FnMut(&mut Vec<u8>, Cell<'_>),
     ) -> Result<Vec<(u16, Vec<u8>)>> {
         unsafe {
@@ -324,7 +325,7 @@ impl Engine {
             } else {
                 ghostty_render_state_row_iterator_next_dirty(self.iter, &mut y)
             } {
-                let mut row = Vec::new();
+                let mut row = Vec::with_capacity(row_capacity);
                 check(ghostty_render_state_row_get(
                     self.iter,
                     RENDER_STATE_ROW_DATA_CELLS,

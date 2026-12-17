@@ -257,9 +257,8 @@ impl Session {
                     // Snapshot one sequence under the lock. The relay can apply
                     // the next update while we build the much larger JSON tree.
                     let state = st.core.replica.status();
-                    let grid = st.core.replica.grid();
-                    let meta = grid.meta;
-                    let rows = view::Rows::painted(grid);
+                    let meta = st.core.replica.grid().meta;
+                    let rows = st.core.replica.painted_rows();
                     drop(st);
                     return screen(state, meta, rows, lines);
                 }
@@ -424,7 +423,12 @@ fn write_frames(side: &WriteSide, frames: &[u8]) -> Result<(), String> {
 }
 
 /// The screen as `kajo terminal watch` prints it, with `"event": "screen"`.
-fn screen(state: view::Status, meta: [u16; 10], rows: view::Rows, lines: Lines) -> Value {
+fn screen(
+    state: view::Status,
+    meta: [u16; 10],
+    rows: Vec<Arc<view::PaintedRow>>,
+    lines: Lines,
+) -> Value {
     let (status, sequence, why) = state.fields();
     let mut event = json!({
         "event": "screen",
@@ -437,15 +441,17 @@ fn screen(state: view::Status, meta: [u16; 10], rows: view::Rows, lines: Lines) 
         "alternate_screen": meta[4] == 1,
         "cursor_visible": meta[5] == 1,
     });
-    // Move the owned strings and run objects into the event. Feeding a tree
-    // of Values back through json! would serialize it into a second tree.
-    event["text"] = rows.text.into();
-    event["widths"] = rows.widths.into();
-    let rows = rows.lines.into_iter();
+    // The event owns its strings. The replica can keep the decoded runs.
+    event["text"] = rows.iter().map(|r| Value::String(r.text.clone())).collect();
+    event["widths"] = rows
+        .iter()
+        .map(|r| Value::String(r.widths.clone()))
+        .collect();
+    let rows = rows.iter().map(|r| r.runs.as_slice());
     match lines {
         Lines::Objects => {
             event["lines"] = rows
-                .map(|row| Value::Array(row.into_iter().map(run).collect()))
+                .map(|row| Value::Array(row.iter().map(run).collect()))
                 .collect()
         }
         Lines::Compact => event["runs"] = rows.map(compact_row).collect(),
@@ -454,7 +460,7 @@ fn screen(state: view::Status, meta: [u16; 10], rows: view::Rows, lines: Lines) 
 }
 
 /// A row uses one stride throughout, including any plain runs between styles.
-fn compact_row(runs: Vec<view::Run>) -> Value {
+fn compact_row(runs: &[view::Run]) -> Value {
     let plain = runs
         .iter()
         .all(|r| r.span.is_none() && r.flags == 0 && r.fg.is_none() && r.bg.is_none());
@@ -463,7 +469,7 @@ fn compact_row(runs: Vec<view::Run>) -> Value {
     row.push(stride.into());
     for r in runs {
         row.push(r.x.into());
-        row.push(r.text.into());
+        row.push(r.text.clone().into());
         if !plain {
             row.push(r.span.unwrap_or(0).into());
             row.push(r.flags.into());
@@ -480,9 +486,9 @@ fn compact_row(runs: Vec<view::Run>) -> Value {
 }
 
 /// One run for painting: omit defaults.
-fn run(r: view::Run) -> Value {
+fn run(r: &view::Run) -> Value {
     let mut o = json!({"x": r.x});
-    o["text"] = Value::String(r.text);
+    o["text"] = Value::String(r.text.clone());
     if let Some(span) = r.span {
         o["span"] = json!(span);
     }

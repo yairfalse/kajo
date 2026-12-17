@@ -693,6 +693,12 @@ fn direct_and_persistent_agree_on_shell_and_full_screen_cells() -> R<()> {
         let local = local_frame(&mut d, marker)?;
         assert_eq!(&local.meta[..2], &[90, 28]);
         assert_eq!(local.meta[4], i as u16);
+        // Reading an owned snapshot must not steal the painter's resize or
+        // alternate-screen damage. No output is pumped between these cuts.
+        let frame = d.present()?;
+        assert_eq!(frame.grid, &local);
+        assert_eq!(frame.repaint().count(), 28);
+        assert_eq!(d.present()?.repaint().count(), 0);
         wait_for(marker, || cells_of(&l, &id).is_ok_and(|v| v == local))?;
     }
     send_local(&mut d, b"\n")?;
@@ -2763,11 +2769,13 @@ fn an_answer_lost_after_the_write_leaves_one_copy_and_a_resend_is_not_written() 
 
 #[test]
 fn a_receipt_still_comes_promptly_while_output_floods() -> R<()> {
-    // Straight to the owner: an attached view a test does not read would fall
-    // behind and be dropped, as the owner drops any slow viewer.
+    // Keep an unread observer attached. The writer speaks straight to the
+    // owner: the slow view must not delay or swallow its receipt.
     let l = lab("rf")?;
     let id = l.cli(&["create", "flood", l.d.to_str().unwrap()])?;
     let _cleanup = Cleanup(&l, &id);
+    let _stalled = l.attach(&id, "observe")?;
+    assert_eq!(observed(&l, &id, "clients")?, "1");
     let inc = id.split(':').nth(2).unwrap().to_owned();
     let token = raw_token(&l, &id, &inc, &owner_key(&l, &id)?, 5000)?;
     let (kind, why) = raw(&l, &id, 5, &inc, &token, b"echo on > flooding; exec yes\n")?;
@@ -2783,6 +2791,9 @@ fn a_receipt_still_comes_promptly_while_output_floods() -> R<()> {
     assert_eq!((r.id, r.outcome, r.written), (61, WRITTEN, 7), "{r:?}");
     assert!(took < Duration::from_secs(2), "{took:?}");
     println!("receipt under output flood after {} ms", took.as_millis());
+    wait_for("the stalled observer to be dropped", || {
+        observed(&l, &id, "clients").is_ok_and(|n| n == "0")
+    })?;
     // Keep yes running: Stop must not wait for the PTY queue to become idle.
     let stopped = l.cli(&["stop", &id])?;
     assert!(stopped.contains("reaped"), "{stopped}");

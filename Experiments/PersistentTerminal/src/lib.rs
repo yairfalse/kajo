@@ -2,10 +2,10 @@
 mod client;
 mod engine;
 mod execution;
-pub use execution::Direct;
 use execution::Execution;
 #[cfg(test)]
 use execution::resize_requires_retirement;
+pub use execution::{Direct, Presentation};
 mod io;
 mod registry;
 use engine::Engine;
@@ -317,7 +317,21 @@ fn metadata(s: &engine::Screen) -> [u16; 10] {
     ]
 }
 
+// Width, style, text length, two colour tags and a plain ASCII glyph.
+// Styled and multibyte cells can still grow the buffer.
+fn row_capacity(columns: u16) -> usize {
+    usize::from(columns) * 8
+}
+
 fn append_cell(row: &mut Vec<u8>, cell: engine::Cell<'_>) {
+    // Most cells are blank or one byte without colour overrides. Append
+    // the whole encoding at once instead of growing the row field by field.
+    let [lo, hi] = cell.style.to_le_bytes();
+    match (cell.text, cell.foreground, cell.background) {
+        ([], None, None) => return row.extend_from_slice(&[cell.width, lo, hi, 0, 0, 0, 0]),
+        ([c], None, None) => return row.extend_from_slice(&[cell.width, lo, hi, 1, 0, *c, 0, 0]),
+        _ => (),
+    }
     row.push(cell.width);
     row.extend(cell.style.to_le_bytes());
     row.extend((cell.text.len() as u16).to_le_bytes());
@@ -393,12 +407,13 @@ fn new_owner(exec: Execution, inc: [u8; 16], key: [u8; 32]) -> Owner {
 
 impl Owner {
     fn render(&mut self, all: bool) -> Result<Vec<u8>> {
+        let meta = metadata(&self.exec.term.screen()?);
         let rows = self
             .exec
             .term
-            .rows(all, append_cell)
+            .rows(all, row_capacity(meta[0]), append_cell)
             .map_err(|_| bad("cell outside supported projection limits"))?;
-        let b = wire::delta(metadata(&self.exec.term.screen()?), &rows);
+        let b = wire::delta(meta, &rows);
         if b.len() > MAX {
             return Err(bad("projection exceeds frame limit"));
         }
@@ -1218,7 +1233,7 @@ mod vt_check {
             let reply = t.take_replies();
             let modes = (t.application_cursor().unwrap(), t.sgr_mouse().unwrap(), t.paste().unwrap());
             let meta = metadata(&t.screen().unwrap());
-            let rows = t.rows(i == 0, append_cell).unwrap();
+            let rows = t.rows(i == 0, row_capacity(meta[0]), append_cell).unwrap();
             let frame = wire::delta(meta, &rows);
             grid.apply(&frame).unwrap();
             let history = history(&t, 0, 64).unwrap().1;
@@ -1332,7 +1347,7 @@ mod palette {
     fn foregrounds(bytes: &[u8]) -> Vec<Option<[u8; 3]>> {
         let mut t = terminal().unwrap();
         t.feed(bytes);
-        let rows = t.rows(true, append_cell).unwrap();
+        let rows = t.rows(true, 0, append_cell).unwrap();
         let mut fg = vec![];
         wire::read_cells(&rows[0].1, t.screen().unwrap().cols, |_, _, _, _, f, _| {
             fg.push(f)
@@ -1421,7 +1436,7 @@ mod display_contract {
     fn wide_cluster_and_continuation_are_host_fields() {
         let mut t = terminal().unwrap();
         t.feed("界e\u{301}".as_bytes());
-        let rows = t.rows(true, append_cell).unwrap();
+        let rows = t.rows(true, 0, append_cell).unwrap();
         let mut cells = vec![];
         wire::read_cells(&rows[0].1, 80, |x, w, _, s, _, _| {
             if x < 3 {
@@ -1446,7 +1461,7 @@ mod display_contract {
     fn incomplete_or_duplicate_rows_do_not_mutate_the_last_good_grid() {
         let mut term = terminal().unwrap();
         term.feed(b"stable");
-        let rows = term.rows(true, append_cell).unwrap();
+        let rows = term.rows(true, 0, append_cell).unwrap();
         let mut v = wire::View::default();
         v.apply(&wire::delta(metadata(&term.screen().unwrap()), &rows))
             .unwrap();

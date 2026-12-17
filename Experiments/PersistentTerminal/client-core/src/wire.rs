@@ -5,6 +5,10 @@ pub struct View {
 }
 impl View {
     pub fn apply(&mut self, p: &[u8]) -> Result<(), &'static str> {
+        self.apply_tracked(p).map(|_| ())
+    }
+
+    pub(crate) fn apply_tracked(&mut self, p: &[u8]) -> Result<u64, &'static str> {
         if p.len() < 20 {
             return Err("metadata");
         }
@@ -12,44 +16,73 @@ impl View {
         for (i, c) in p[..20].chunks_exact(2).enumerate() {
             m[i] = u16::from_le_bytes(c.try_into().unwrap())
         }
+        let mut data = &p[20..];
+        let mut updates = Vec::new();
+        while !data.is_empty() {
+            if data.len() < 6 {
+                return Err("row header");
+            }
+            let y = u16::from_le_bytes(data[..2].try_into().unwrap());
+            let n = u32::from_le_bytes(data[2..6].try_into().unwrap()) as usize;
+            if updates.len() >= 60 || n > data.len() - 6 {
+                return Err("row bounds or duplicate");
+            }
+            updates.push((y, &data[6..6 + n]));
+            data = &data[6 + n..];
+        }
+        self.commit(m, updates)
+    }
+
+    /// Apply in-memory rows without a packet round trip. Bit y marks changed
+    /// cell contents; a painter also needs to account for the cursor.
+    pub fn apply_rows(
+        &mut self,
+        m: [u16; 10],
+        rows: Vec<(u16, Vec<u8>)>,
+    ) -> Result<u64, &'static str> {
+        self.commit(m, rows)
+    }
+
+    // Both borrowed packet slices and owned local rows must pass the same
+    // checks before touching a single byte of the last good viewport.
+    fn commit<T: AsRef<[u8]> + Into<Vec<u8>>>(
+        &mut self,
+        m: [u16; 10],
+        updates: Vec<(u16, T)>,
+    ) -> Result<u64, &'static str> {
         if m[2] >= m[0] || m[3] >= m[1] || m[4] > 1 || m[5] > 1 || m[6] > 1 || m[9] > 3 {
             return Err("cursor");
         }
         if !(1..=160).contains(&m[0]) || !(1..=60).contains(&m[1]) {
             return Err("dimensions");
         }
-        // Validate the whole update before changing a previously usable view.
-        let mut data = &p[20..];
-        let mut updates = Vec::new();
-        let mut seen = [false; 60];
-        while !data.is_empty() {
-            if data.len() < 6 {
-                return Err("row header");
-            }
-            let y = u16::from_le_bytes(data[..2].try_into().unwrap()) as usize;
-            let n = u32::from_le_bytes(data[2..6].try_into().unwrap()) as usize;
-            if y >= m[1] as usize || seen[y] || n > data.len() - 6 {
+        let reset = self.meta[..2] != m[..2];
+        let mut seen = 0u64;
+        for (y, r) in &updates {
+            if *y >= m[1] || seen & (1u64 << y) != 0 {
                 return Err("row bounds or duplicate");
             }
-            seen[y] = true;
-            let row = &data[6..6 + n];
-            read_cells(row, m[0], |_, _, _, _, _, _| {})?;
-            updates.push((y, row));
-            data = &data[6 + n..];
+            seen |= 1u64 << y;
+            read_cells(r.as_ref(), m[0], |_, _, _, _, _, _| {})?;
         }
-        if self.meta[..2] != m[..2] && !seen[..m[1] as usize].iter().all(|&x| x) {
+        if reset && updates.len() != usize::from(m[1]) {
             return Err("incomplete geometry change");
         }
         self.meta = m;
-        self.rows.resize(m[1] as usize, Vec::new());
+        self.rows.resize_with(m[1] as usize, Vec::new);
+        let mut changed = 0;
         for (y, r) in updates {
-            self.rows[y] = r.to_vec()
+            let old = &mut self.rows[usize::from(y)];
+            if reset || old.as_slice() != r.as_ref() {
+                *old = r.into();
+                changed |= 1u64 << y;
+            }
         }
-        Ok(())
+        Ok(changed)
     }
 }
 pub fn delta(m: [u16; 10], rows: &[(u16, Vec<u8>)]) -> Vec<u8> {
-    let mut p = Vec::new();
+    let mut p = Vec::with_capacity(20 + rows.iter().map(|(_, r)| 6 + r.len()).sum::<usize>());
     for n in m {
         p.extend(n.to_le_bytes())
     }
@@ -59,6 +92,32 @@ pub fn delta(m: [u16; 10], rows: &[(u16, Vec<u8>)]) -> Vec<u8> {
         p.extend(row)
     }
     p
+}
+
+#[test]
+fn local_and_packet_rows_reject_bad_bytes_without_partial_repaint() {
+    let meta = [1, 2, 0, 0, 0, 1, 0, 0, 0, 0];
+    let cell = |b| vec![0, 1, 0, 1, 0, b, 0, 0];
+    let mut before = View::default();
+    before
+        .apply_rows(meta, vec![(0, cell(b'a')), (1, cell(b'b'))])
+        .unwrap();
+    let mut grid = before.clone();
+    for b in 0..=u8::MAX {
+        let rows = vec![(0, cell(b'c')), (1, cell(b))];
+        let valid = (0x20..=0x7e).contains(&b);
+        assert_eq!(grid.apply_rows(meta, rows.clone()).is_ok(), valid);
+        if valid {
+            assert_eq!(grid.rows[1], cell(b));
+            grid = before.clone();
+        }
+        assert_eq!(grid, before);
+        assert_eq!(grid.apply(&delta(meta, &rows)).is_ok(), valid);
+        if valid {
+            grid = before.clone();
+        }
+        assert_eq!(grid, before);
+    }
 }
 pub fn read_cells<'a>(
     mut p: &'a [u8],
@@ -76,6 +135,16 @@ pub fn read_cells<'a>(
         let rest = &p[5..];
         if n > 4096 || n > rest.len() {
             return Err("grapheme length");
+        }
+        // Most terminal cells contain one printable ASCII byte and two
+        // absent colour tags. The two tag bytes are part of the match.
+        if n == 1
+            && let [0x20..=0x7e, 0, 0, tail @ ..] = rest
+        {
+            let glyph = std::str::from_utf8(&rest[..1]).map_err(|_| "invalid text")?;
+            cb(x, width, flags, glyph, None, None);
+            p = tail;
+            continue;
         }
         let s = std::str::from_utf8(&rest[..n]).map_err(|_| "invalid text")?;
         p = &rest[n..];

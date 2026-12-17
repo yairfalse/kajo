@@ -10,11 +10,17 @@ The [Rust execution core](../Experiments/PersistentTerminal/src/execution.rs) gi
 
 For an ordinary shell a desktop worker can pass a configured `Command` (including working directory, environment and `TERM`) to `kajo_host::Direct::spawn`. No catalogue, service, socket or SSH helper starts. Call `pump` with a bounded wait, take a `snapshot` on change and drain to `ended()` even when `status()` already reports child exit. A snapshot is an in-process cell grid, not a rendered frame. Input may wait for a busy PTY; never run the worker on the UI thread. Dropping it closes the master first and reaps the direct child, with a kill fallback after 250 ms. This is not a request to stop every background job.
 
+For one continuing painter, `Direct::present` borrows the complete grid. Draw it all on first use or after discarding a presentation. Otherwise `repaint()` gives the rows changed since the previous presentation, including old and new visible cursor positions. Read metadata every time. Owned snapshots do not consume pending changes. A resize, screen switch or recovery after a failed projection starts with a full grid.
+
+The native binding still delivers complete screens. It reuses decoded rows until a validated update changes their cells, then constructs the event outside the replica lock. A new attachment replaces the cache with its first complete viewport. The CLI does not need the painting cache.
+
 For raw input, `try_input` returns how many bytes reached the PTY, not how many the program consumed. Encode a whole paste with `paste_bytes` before the first write. On a short write (including zero), pump output and resume with the exact unwritten suffix. Once a prefix has entered the PTY, generated replies wait behind the suffix; unrelated keys, mouse events and resizes must wait too. On timeout, keep the suffix for explicit continuation or close the worker. Never restart the paste.
 
 The worker must be the only waiter for its child. Check `status()` separately after EOF if the worker remains alive. On Linux the library passes the verified VT link input to Cargo consumers, but the final executable must still arrange runtime lookup of the qualified `libghostty-vt.so.1` in its trusted directory. Linux PTY creation uses `TIOCGPTPEER` (kernel 4.13 or newer).
 
 Neither desktop default changes. Run `make persistent-test` with the qualified VT artifact for real-shell parity and lifecycle checks. The ignored `local_execution_metrics` test measures first prompt and echoed text through a decoded snapshot in a release build, **not** keyboard-to-display latency.
+
+With `KAJO_VT_LIB_DIR` set, run `cargo test --locked --release --manifest-path Experiments/PersistentTerminal/Cargo.toml --lib projection_stages -- --ignored --nocapture` for paired timings. Three engines receive identical typing, cursor moves and scrolling at 120 × 40. Compare full extraction with validated incremental projection, and full decoding with cached row preparation. The test checks the grids, widths, text and styled runs after every update. These stages exclude JSON, transport and drawing.
 
 ## What survives what?
 
