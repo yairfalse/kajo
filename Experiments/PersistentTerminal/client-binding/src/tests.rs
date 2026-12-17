@@ -214,6 +214,25 @@ fn a_named_key_goes_as_typing_and_an_unknown_one_is_not_sent() {
 }
 
 #[test]
+fn a_prior_release_error_cannot_answer_a_later_control_request() {
+    let (s, mut relay) = session();
+    attached(s, &mut relay, b"controller", Some(b"receipt-v1"));
+    act(s, json!({"act":"release"}));
+    expect(&mut relay, RELEASE);
+    say(&mut relay, ACK, 0, b"observer");
+    assert_eq!(next(s)["role"], "observer");
+    act(s, json!({"act":"control"}));
+    say(&mut relay, ERR, 0, b"diagnostic from old grant");
+    assert_eq!(next(s)["reason"], "previous-control");
+    expect(&mut relay, FEATURES);
+    expect(&mut relay, ACQUIRE);
+    say(&mut relay, FEATURES, 0, b"receipt-v1");
+    say(&mut relay, ERR, 0, b"new refusal");
+    assert_eq!(next(s), json!({"event":"refused","why":"new refusal"}));
+    kajo_client_close(s);
+}
+
+#[test]
 fn control_its_refusal_and_its_release_are_events() {
     let (s, mut relay) = session();
     attached(s, &mut relay, b"observer", Some(b"receipt-v1"));
@@ -368,7 +387,24 @@ fn a_command_refusal_keeps_the_view_live_and_a_valid_end_stays_final() {
     drop(relay);
     let final_screen = next(s);
     assert_eq!(final_screen, ended);
-    assert_eq!(next(s)["event"], "disconnected");
+    let closed = next(s);
+    assert_eq!(closed["event"], "disconnected");
+    assert_eq!(closed["retry"], "stop");
+    assert_eq!(closed["why"], "terminal stream ended");
+    kajo_client_close(s);
+}
+
+#[test]
+fn a_relay_that_keeps_an_expired_token_requires_a_fresh_attachment() {
+    let (s, mut relay) = session();
+    attached(s, &mut relay, b"controller", Some(b"receipt-v1"));
+    // Older relays forward the owner's lease error but never acknowledge
+    // becoming an observer, so ACQUIRE on this link would always be refused.
+    say(&mut relay, ERR, 0, b"\x1f\x02expired");
+    assert_eq!(next(s)["status"], "last-seen");
+    let closed = next(s);
+    assert_eq!(closed["event"], "disconnected");
+    assert_eq!(closed["retry"], "backoff");
     kajo_client_close(s);
 }
 

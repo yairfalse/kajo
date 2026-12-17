@@ -26,7 +26,9 @@ struct SessionEvent {
         case written, partly = "partly-written", uncertain = "may-have-been-sent"
         case refused, busy, duplicate
     }
-    enum Refusal: String { case busy = "control-busy", lost = "lease-lost" }
+    enum Refusal: String {
+        case busy = "control-busy", lost = "lease-lost", previous = "previous-control"
+    }
     let raw: [String: Any]
     let kind: Kind
     let screen: ScreenState

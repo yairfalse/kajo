@@ -39,9 +39,21 @@ struct WriteSide {
 }
 type Writer = Arc<WriteSide>;
 
+/// A relay may send a diagnostic *after* its observer ACK. Once control
+/// has been held, use the next FEATURES reply as an ordering boundary.
+#[derive(Default, PartialEq)]
+enum ControlReplies {
+    #[default]
+    NoFeatures,
+    Ready,
+    Previous,
+    Separating,
+}
+
 #[derive(Default)]
 struct State {
     core: Core,
+    control_replies: ControlReplies,
     attachment: u64,
     final_screen: bool,
     /// The screen changed since the app last read it.
@@ -86,7 +98,7 @@ impl Session {
             }),
         };
         session.send(CAPS, &attach)?;
-        session.send(FEATURES, &[])?;
+        session.send(FEATURES, protocol::REPEAT_TOTAL_V1)?;
         let shared = session.shared.clone();
         let writer = session.writer.clone();
         let spawned = |e: std::io::Error| format!("could not start a thread: {e}");
@@ -148,10 +160,20 @@ impl Session {
                 } else {
                     Intent::Release
                 };
-                let (kind, data) = lock(&self.shared.0)
-                    .core
-                    .intent(intent)
-                    .map_err(|why| why.detail())?;
+                let mut st = lock(&self.shared.0);
+                let (kind, data) = st.core.intent(intent).map_err(|why| why.detail())?;
+                let separate =
+                    kind == protocol::ACQUIRE && st.control_replies == ControlReplies::Previous;
+                if separate {
+                    st.control_replies = ControlReplies::Separating;
+                }
+                drop(st);
+                if separate {
+                    // Keep both requests on one write; do not wait for the round trip.
+                    let mut frames = protocol::frame(FEATURES, 0, protocol::REPEAT_TOTAL_V1);
+                    frames.extend(protocol::frame(kind, 0, &data));
+                    return self.send_frames(&frames);
+                }
                 self.send(kind, &data)
             }
             Some("submit") => {
@@ -266,7 +288,11 @@ impl Session {
         if data.len() > protocol::MAX {
             return Err("a request too large to send".into());
         }
-        write(&self.writer, kind, data).inspect_err(|why| {
+        self.send_frames(&protocol::frame(kind, 0, data))
+    }
+
+    fn send_frames(&self, frames: &[u8]) -> Result<(), String> {
+        write_frames(&self.writer, frames).inspect_err(|why| {
             lock(&self.shared.0).broken(why);
             self.shared.1.notify_all();
         })
@@ -282,9 +308,19 @@ impl State {
         };
         let sending = self.core.composer.shown() == &Shown::Sending;
         match self.core.frame(self.attachment, kind, seq, &p) {
-            Event::Ignore | Event::Profile | Event::Features | Event::Legacy | Event::Page => {}
+            Event::Ignore | Event::Profile | Event::Legacy | Event::Page => {}
+            Event::Features => {
+                self.control_replies = if self.core.controls() {
+                    ControlReplies::Previous
+                } else {
+                    ControlReplies::Ready
+                };
+            }
             Event::Role(role) => {
                 let role = if role == Role::Controller {
+                    if self.control_replies != ControlReplies::NoFeatures {
+                        self.control_replies = ControlReplies::Previous;
+                    }
                     "controller"
                 } else {
                     "observer"
@@ -298,6 +334,14 @@ impl State {
                 match code {
                     ControlRefusal::Busy => event["reason"] = json!("control-busy"),
                     ControlRefusal::Lost => event["reason"] = json!("lease-lost"),
+                    ControlRefusal::Other
+                        if matches!(
+                            self.control_replies,
+                            ControlReplies::Previous | ControlReplies::Separating
+                        ) =>
+                    {
+                        event["reason"] = json!("previous-control");
+                    }
                     ControlRefusal::Other => {}
                 }
                 self.push(event);
@@ -318,8 +362,15 @@ impl State {
         if sending {
             self.push(receipt(self.core.composer.shown(), None));
         }
-        self.gone = Some(why.into());
         self.final_screen = reason == Reason::Final;
+        self.gone = Some(
+            if self.final_screen {
+                "terminal stream ended"
+            } else {
+                why
+            }
+            .into(),
+        );
     }
 
     fn push(&mut self, e: Value) {
@@ -338,14 +389,16 @@ fn write(side: &WriteSide, kind: u8, data: &[u8]) -> Result<(), String> {
     if data.len() > protocol::MAX {
         return Err("a request too large to send".into());
     }
+    write_frames(side, &protocol::frame(kind, 0, data))
+}
+
+fn write_frames(side: &WriteSide, frames: &[u8]) -> Result<(), String> {
     let mut guard = lock(&side.w);
     if side.closing.load(Ordering::SeqCst) {
         guard.take();
     }
     let w = guard.as_mut().ok_or("the session is closed")?;
-    let written = w
-        .write_all(&protocol::frame(kind, 0, data))
-        .and_then(|_| w.flush());
+    let written = w.write_all(frames).and_then(|_| w.flush());
     if side.closing.load(Ordering::SeqCst) {
         guard.take();
     }

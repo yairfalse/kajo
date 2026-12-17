@@ -100,6 +100,9 @@ pub const SUBMIT: u8 = 24;
 pub const RECEIPT: u8 = 25;
 /// The capability that `SUBMIT` and `RECEIPT` are carried end to end.
 pub const RECEIPT_V1: &[u8] = b"receipt-v1";
+/// In a FEATURES request: this client can consume a historical receipt
+/// even if this use of the same ID has a different byte count.
+pub const REPEAT_TOTAL_V1: &[u8] = b"repeat-total-v1";
 /// The most text one submission carries: a request's 8 KiB less the request id.
 pub const SUBMIT_MAX: usize = 8192 - 8;
 

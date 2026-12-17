@@ -930,7 +930,7 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
     private func refresh() {
         let live = composing.connected
         // Seen once and not live now: what is shown is an old screen.
-        let old = !live && grid != nil
+        let old = !live && !composing.ended && grid != nil
         let size = grid.map { "\($0.columns) × \($0.rows)" } ?? ""
         index.set("Kajo / \(writing ? "Write" : "Terminal")", right: "\(Listing.plain(machine.address, most: 28)) / 02")
         back(to: writing ? "Terminal" : backName)
@@ -939,7 +939,7 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
         let model = terminal.model
         if model.role != role {
             drawing.withLock { model.role = role }
-            announceControl(live ? composing.status : "Control lost. Read only.")
+            announceControl(live || composing.ended ? composing.status : "Control lost. Read only.")
         }
         terminal.alpha = old ? 0.5 : 1
         let whole = well.zoomScale <= well.minimumZoomScale + 0.01
@@ -980,6 +980,8 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
             bar.set(
                 composing.controller ? "Write" : "Live",
                 "\(size) · \(composing.controller ? "you have control" : "read only")")
+        } else if composing.ended {
+            bar.set("Ended", "Final screen · read only")
         } else if old {
             bar.set("Not live", lastLive.map { "last seen \(Look.time($0))" } ?? composing.status, attention: true)
         } else {
@@ -1248,6 +1250,12 @@ extension WatchController {
         let grant = "Live · You have control", release = "Live · Read only"
         guard announcements == [grant, release, grant, "Control lost. Read only.", grant, release] else {
             throw Failure(why: "Unexpected control announcements: \(announcements)")
+        }
+        fputs("watch: final\n", stderr)
+        try await wait("terminal end") { composing.status == "ended · Read only" }
+        guard bar.accessibilityLabel == "Ended. Final screen · read only",
+              terminal.alpha == 1, !composing.free, composing.again == nil else {
+            throw Failure(why: "Final screen: \(bar.accessibilityLabel ?? "missing"), alpha \(terminal.alpha)")
         }
     }
 }

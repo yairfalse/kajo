@@ -50,11 +50,12 @@ struct Composing {
     private var tries = 0
     /// The screen's state in the host's word, "Live" for the live one; nil until a
     /// screen has come, when the status line still says it is connecting.
-    private var shown: String?
+    private var shown: SessionEvent.ScreenState?
+    var ended: Bool { shown == .ended }
 
     private mutating func sayRole() {
         guard let shown else { return }
-        status = "\(shown) · \(controller ? "You have control" : "Read only")"
+        status = "\(shown == .live ? "Live" : shown.rawValue) · \(controller ? "You have control" : "Read only")"
     }
     private var message = ""
     private var dictationNote: String?
@@ -149,9 +150,8 @@ struct Composing {
         var clear = false
         switch event.kind {
         case .screen:
-            let live = event.screen.rawValue
             connected = event.screen == .live
-            shown = connected ? "Live" : live
+            shown = event.screen
             if connected { tries = 0 }
             sayRole()
             if !connected, waiting != nil {
@@ -178,9 +178,16 @@ struct Composing {
                 send(next, id: id, act: act)
             }
         case .refused:
+            if event.reason == .previous && (waiting != nil || cancelledRequest) { break }
             if event.reason == .lost {
+                // This reports the previous grant. A newer control request
+                // (even a cancelled one) still needs its own answer.
                 granted = false
                 sayRole()
+                if waiting == nil && !cancelledRequest && sending == nil {
+                    message = "Control expired. Ask for control again."
+                }
+                break
             }
             if cancelledRequest {
                 cancelledRequest = false
@@ -199,12 +206,22 @@ struct Composing {
             guard let sent = sending else { break }
             sending = nil
             let what = sent.isReturn ? "The Return key" : "Your text"
-            if event.repeated && event.receipt == .duplicate {
-                message = "Not sent again. The earlier outcome is no longer available. Look at the terminal."
-                return false
-            }
             if event.repeated {
-                message = "Not sent again. This receipt is for an earlier submission."
+                let earlier = "Not sent again. The earlier submission"
+                switch event.receipt {
+                case .written:
+                    message = "\(earlier) wrote \(Listing.said(event.written, or: "all")) bytes."
+                case .partly:
+                    unresolved = "\(earlier) wrote only \(Listing.said(event.written, or: "part")) of \(Listing.said(event.total, or: "it")) bytes. Check the command line."
+                case .uncertain:
+                    unresolved = "\(earlier) may have been sent. Look at the terminal."
+                case .busy:
+                    message = "\(earlier) was not written: terminal busy."
+                case .refused:
+                    message = "\(earlier) was refused: \(Listing.said(event.why, or: "no reason given"))."
+                case .duplicate:
+                    message = "Not sent again. The earlier outcome is no longer available. Look at the terminal."
+                }
                 return false
             }
             switch event.receipt {
@@ -232,14 +249,18 @@ struct Composing {
             cancelledRequest = false
             granted = false
             waiting = nil
-            status = "Disconnected: \(Listing.said(event.why, or: "the connection ended"))"
-            // A terminal that ended has nothing more to show.
-            if shown != "ended", event.retry == .backoff { tryAgain() }
+            if ended {
+                sayRole()
+                again = nil
+            } else {
+                status = "Disconnected: \(Listing.said(event.why, or: "the connection ended"))"
+                if event.retry == .backoff { tryAgain() }
+            }
             if let sent = sending {
                 sending = nil
                 unresolved =
                     "May have been sent: \(sent.isReturn ? "Return" : "“\(Listing.quoted(sent.text))”"). It is not sent again."
-            } else if !draft.isEmpty, unresolved == nil {
+            } else if !ended, !draft.isEmpty, unresolved == nil {
                 // Never over an uncertain outcome: that one is the news.
                 message = "Offline · Draft not sent."
             }

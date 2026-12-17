@@ -57,6 +57,39 @@ func test(_ name: String, _ body: () -> Void) {
 @main
 enum PhoneLogicTests {
     static func main() {
+        test("loss of the previous lease cannot answer a new control request") {
+            for reason in ["lease-lost", "previous-control"] {
+                for leave in [false, true] {
+                    let b = Bench.live()
+                    b.granted()
+                    b.take(["event": "role", "role": "observer"])
+                    b.ask(.text("pwd"))
+                    if leave { b.composing.left(act: b.act) }
+                    b.take(["event": "refused", "reason": reason, "why": "expired"])
+                    if leave { b.ask(.enter) }
+                    b.granted()
+                    let expected = leave ? ["control", "release"] : ["control", "submit \"pwd\""]
+                    check(b.acts == expected, "\(b.acts)")
+                    check(b.composing.controller != leave, b.composing.status)
+                }
+            }
+        }
+
+        test("a historical receipt identifies the earlier outcome and keeps the new draft") {
+            for (state, words) in [("partly-written", "2 of 6"), ("written", "6 bytes"),
+                                   ("refused", "denied"), ("busy", "busy")] {
+                let b = Bench.live()
+                b.granted()
+                b.draft = "later"
+                b.ask(.text(b.draft))
+                b.take(["event": "receipt", "state": state, "repeat": true,
+                        "written": state == "written" ? 6 : 2, "of": 6, "why": "denied"])
+                check(b.draft == "later", b.draft)
+                check(b.composing.outcome.contains(words), b.composing.outcome)
+                check(b.composing.outcome.contains("earlier"), b.composing.outcome)
+            }
+        }
+
         test("a repeated success never clears a new draft") {
             let b = Bench.live()
             b.draft = "new"
@@ -586,6 +619,14 @@ enum PhoneLogicTests {
             b.take(["event": "screen", "status": "ended"])
             b.take(["event": "disconnected", "why": "stopped"])
             check(b.composing.again == nil, "tried again after the end")
+            check(b.composing.status == "ended · Read only", b.composing.status)
+            let c = Bench.live()
+            c.granted()
+            c.ask(.enter)
+            c.take(["event": "screen", "status": "ended"])
+            c.take(["event": "disconnected", "retry": "stop"])
+            check(c.composing.status == "ended · Read only", c.composing.status)
+            check(c.composing.outcome.contains("May have been sent"), c.composing.outcome)
         }
 
         test("attaching again sends nothing: it observes, and the next send asks for control") {

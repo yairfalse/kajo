@@ -182,8 +182,15 @@ impl Session {
                 Err(Refused::Lost(why)) => self.lost(generation, Reason::InvalidStream, &why),
                 _ if kind == ERR && seq == 0 => {
                     let code = ControlRefusal::parse(p);
-                    if code == ControlRefusal::Lost {
-                        self.role = Some(Role::Observer);
+                    if code == ControlRefusal::Lost && self.controls() {
+                        // A relay that retired its token first acknowledged
+                        // "observer". Without that ACK it may still reject
+                        // every ACQUIRE. Reattach rather than reusing it.
+                        return self.lost(
+                            generation,
+                            Reason::InvalidStream,
+                            "relay did not confirm release of expired control",
+                        );
                     }
                     Event::Refusal(code)
                 }
@@ -267,13 +274,24 @@ mod tests {
         s.frame(g, ACK, 0, b"controller");
         s.frame(g, ERR, 0, b"current controller lease required");
         assert!(s.controls());
-        s.frame(
-            g,
-            ERR,
-            0,
-            ControlRefusal::Lost.tag("other words").as_bytes(),
+        let lost = ControlRefusal::Lost.tag("other words");
+        assert!(matches!(
+            s.frame(g, ERR, 0, lost.as_bytes()),
+            Event::Lost(Reason::InvalidStream, _)
+        ));
+        assert!(!s.controls());
+        assert!(matches!(s.replica.status(), Status::LastSeen { .. }));
+        assert!(matches!(s.intent(Intent::Control), Err(Blocked::Closed)));
+
+        let g = attach(&mut s);
+        s.frame(g, ACK, 0, b"controller");
+        assert_eq!(s.frame(g, ACK, 0, b"observer"), Event::Role(Role::Observer));
+        assert_eq!(
+            s.frame(g, ERR, 0, lost.as_bytes()),
+            Event::Refusal(ControlRefusal::Lost)
         );
         assert!(!s.controls());
         assert!(matches!(s.replica.status(), Status::Live { .. }));
+        assert_eq!(s.intent(Intent::Control), Ok((ACQUIRE, vec![])));
     }
 }

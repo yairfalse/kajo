@@ -1741,6 +1741,91 @@ fn view_knows_about_receipts(l: &Lab, viewer: &str, v: &mut Peer) -> R<()> {
 }
 
 #[test]
+fn the_view_paints_end_before_a_delayed_exit_receipt_and_then_shows_both() -> R<()> {
+    use kajo_client_core::protocol::{Req, frame, read};
+    use std::os::unix::net::{UnixListener, UnixStream};
+
+    let l = lab("late")?;
+    let dir = l.d.display().to_string();
+    let watched = l.cli(&["create", "watched", &dir])?;
+    let _watched = Cleanup(&l, &watched);
+    let viewer = l.cli(&["create", "viewer", &dir])?;
+    let _viewer = Cleanup(&l, &viewer);
+    let (mut w, mut v) = view_terminals_wide(&l, &watched, &viewer, 100)?;
+    watched_and_free(&l, &watched, &mut w)?;
+    type_in_view(
+        &mut v,
+        format!(
+            "KAJO_HOST_HOME='{dir}/store' '{}' attach {watched} --control\n",
+            l.bin
+        )
+        .as_bytes(),
+    )?;
+    status_reads(&l, &viewer, "controller  |", Duration::from_secs(8))?;
+    view_knows_about_receipts(&l, &viewer, &mut v)?;
+
+    // Leave the real view stream alone. Interpose only on new RPCs in
+    // this lab until the submission arrives, forwarding any renewals.
+    let socket = resource(&l, &watched).join("socket");
+    let owner = socket.with_file_name("owner");
+    let delay = socket.with_file_name("delay");
+    let listener = UnixListener::bind(&delay)?;
+    listener.set_nonblocking(true)?;
+    fs::rename(&socket, &owner)?;
+    let intercept = || -> R<(UnixStream, Req)> {
+        fs::rename(&delay, &socket)?;
+        type_in_view(&mut v, b"exit\r")?;
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(5) {
+            let (mut caller, _) = match listener.accept() {
+                Ok(pair) => pair,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            };
+            caller.set_read_timeout(Some(Duration::from_secs(2)))?;
+            let request = Req::read(&mut caller)?;
+            if request.op == SUBMIT {
+                return Ok((caller, request));
+            }
+            let mut upstream = UnixStream::connect(&owner)?;
+            upstream.set_read_timeout(Some(Duration::from_secs(2)))?;
+            request.write(&mut upstream)?;
+            let (kind, seq, body) = read(&mut upstream)?;
+            caller.write_all(&frame(kind, seq, &body))?;
+        }
+        Err("the view did not submit exit".into())
+    }();
+    fs::rename(&owner, &socket)?;
+    let (mut caller, request) = intercept?;
+    let mut upstream = UnixStream::connect(socket)?;
+    upstream.set_read_timeout(Some(Duration::from_secs(3)))?;
+    request.write(&mut upstream)?;
+    let (kind, seq, body) = read(&mut upstream)?;
+    assert_eq!(kind, RECEIPT);
+    assert_eq!(receipt(&body)?.written, 5);
+    // Release the receipt as soon as the real view paints END. There is
+    // no minimum sleep competing with the owner's RPC deadline.
+    status_reads(
+        &l,
+        &viewer,
+        "Terminal stream ended | Awaiting receipt",
+        Duration::from_secs(2),
+    )?;
+    caller.write_all(&frame(kind, seq, &body))?;
+    status_reads(
+        &l,
+        &viewer,
+        "Terminal stream ended | Sent: written, 5 bytes",
+        Duration::from_secs(5),
+    )?;
+    assert_eq!(submitted(&l, &watched)?, 5);
+    Ok(())
+}
+
+#[test]
 fn in_the_view_a_line_is_sent_once_with_its_receipt_and_only_with_control() -> R<()> {
     let l = lab("vd")?;
     let dir = l.d.display().to_string();
@@ -2193,6 +2278,8 @@ fn an_answer_lost_after_the_write_leaves_one_copy_and_a_resend_is_not_written() 
     })?;
     // A new attachment resends the same request: it is not written again.
     let mut p = l.attach(&id, "control")?;
+    p.send(FEATURES, b"repeat-total-v1")?;
+    assert_eq!(p.until(FEATURES)?, b"receipt-v1");
     p.send(SUBMIT, &submission(51, text))?;
     let r = next_receipt(&mut p)?;
     assert_eq!((r.id, r.outcome, r.repeat), (51, WRITTEN, true), "{r:?}");
@@ -2249,6 +2336,24 @@ fn submissions_sent_one_after_another_are_never_busy() -> R<()> {
     }
     // 70 later receipts: the first one's is no longer kept, its id still is.
     let written = submitted(&l, &id)?;
+    // Older apps also mistake same-length repeated success for a fresh write.
+    p.send(SUBMIT, &submission(169, b"#ab\n"))?;
+    let same = next_receipt(&mut p)?;
+    assert_eq!(
+        (same.id, same.total, same.repeat, same.outcome, same.written),
+        (169, 4, true, 4, 0),
+        "{same:?}"
+    );
+    // This peer sent an empty FEATURES probe. Its receipt-v1 decoder only
+    // retires a pending submission when the reply matches its current length.
+    let changed = b"#different length\n";
+    p.send(SUBMIT, &submission(169, changed))?;
+    let old = next_receipt(&mut p)?;
+    assert_eq!(
+        (old.id, old.total, old.repeat, old.outcome, old.written),
+        (169, changed.len() as u32, true, 4, 0),
+        "{old:?}"
+    );
     p.send(SUBMIT, &submission(100, b"#0\n"))?;
     let r = next_receipt(&mut p)?;
     assert_eq!(
@@ -4217,13 +4322,15 @@ mod ssh_route {
                 return Err("terminal output changed during the cursor probe".into());
             }
             proxy.cut_connections();
+            phase("watch: final")?;
+            assert_eq!(desk.settled(100)?["cursor_visible"], false);
+            l.cli(&["stop", &id])?;
             phase("watch: passed")?;
             wait_for("the watch probe to exit", || {
                 matches!(launch.try_wait(), Ok(Some(_)))
             })?;
-            assert_eq!(desk.settled(100)?["cursor_visible"], false);
             println!(
-                "watch: busy, grant, release, loss, reattach and hidden cursor matched control and announcements"
+                "watch: busy, grant, release, loss, reattach, hidden cursor and final screen matched control and announcements"
             );
             Ok(())
         })();

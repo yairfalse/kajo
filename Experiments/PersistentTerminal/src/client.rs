@@ -46,10 +46,11 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str) -> Result<()> {
     emit(&out, k, seq, &p)?;
     enum Msg {
         Command(u8, Vec<u8>),
+        ViewEnded,
         Done,
         Lost,
         /// The outstanding submission has its receipt.
-        Submitted,
+        Submitted(u64, Vec<u8>),
     }
     let (tx, rx) = mpsc::sync_channel(8);
     // Read the view from now on, so the owner never waits on it.
@@ -58,7 +59,7 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str) -> Result<()> {
         let out = out.clone();
         thread::spawn(move || {
             let done = relay_view(&mut view, &out);
-            let _ = tx.send(if done { Msg::Done } else { Msg::Lost });
+            let _ = tx.send(if done { Msg::ViewEnded } else { Msg::Lost });
         });
     }
     // Once the owner has seen its PTY end, this view gets an end too (right behind the
@@ -70,7 +71,7 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str) -> Result<()> {
     if ended {
         match rx.recv() {
             // Hand the end on to the loop below, which finishes after acknowledging.
-            Ok(Msg::Done) => tx.send(Msg::Done).map_err(|_| bad("relay closed"))?,
+            Ok(Msg::ViewEnded) => tx.send(Msg::ViewEnded).map_err(|_| bad("relay closed"))?,
             _ => return Err(bad("host unavailable, terminal outcome unknown")),
         }
     }
@@ -87,6 +88,8 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str) -> Result<()> {
     let mut token = None;
     // One submission outstanding per attachment (docs/input-receipts.md, decision 3).
     let mut outstanding = false;
+    let mut repeat_totals = false;
+    let mut view_ended = false;
 
     let result = (|| {
         if policy == "control" {
@@ -98,6 +101,7 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str) -> Result<()> {
         let mut last_renewal = Instant::now();
         loop {
             match rx.recv_timeout(Duration::from_secs(1)) {
+                Ok(Msg::Command(..)) if view_ended => continue,
                 Ok(Msg::Command(op, b)) => {
                     let action = (|| -> Result<()> {
                         match op {
@@ -130,6 +134,7 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str) -> Result<()> {
                                 reply.transpose()?;
                             }
                             FEATURES => {
+                                repeat_totals = b == REPEAT_TOTAL_V1;
                                 // Carry receipts only when the owner offers them.
                                 let offered = query(FEATURES, [0; 32], vec![])
                                     .is_ok_and(|f| f.as_slice() == RECEIPT_V1);
@@ -156,8 +161,7 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str) -> Result<()> {
                                         // On its own thread: renewals and other control
                                         // keep flowing while the owner writes.
                                         outstanding = true;
-                                        let (out, done, dir) =
-                                            (out.clone(), submitted.clone(), dir.to_path_buf());
+                                        let (done, dir) = (submitted.clone(), dir.to_path_buf());
                                         thread::spawn(move || {
                                             let answer = rpc_frame(
                                                 &dir,
@@ -168,12 +172,9 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str) -> Result<()> {
                                                     data: b,
                                                 },
                                             );
-                                            let (seq, receipt) = receipt_from(id, total, answer);
-                                            // Clear the outstanding mark before the client
-                                            // can see the receipt: the queue is in order,
-                                            // so its next submission comes after it.
-                                            let _ = done.send(Msg::Submitted);
-                                            let _ = emit(&out, RECEIPT, seq, &receipt);
+                                            let (seq, receipt) =
+                                                receipt_from(id, total, repeat_totals, answer);
+                                            let _ = done.send(Msg::Submitted(seq, receipt));
                                         });
                                     }
                                 }
@@ -204,7 +205,16 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str) -> Result<()> {
                         emit(&out, ERR, 0, e.to_string().as_bytes())?
                     }
                 }
-                Ok(Msg::Submitted) => outstanding = false,
+                Ok(Msg::Submitted(seq, receipt)) => {
+                    outstanding = false;
+                    emit(&out, RECEIPT, seq, &receipt)?;
+                    if view_ended {
+                        return Ok(());
+                    }
+                }
+                // END completes the viewport, not the independent owner RPC.
+                Ok(Msg::ViewEnded) if outstanding => view_ended = true,
+                Ok(Msg::ViewEnded) => return Ok(()),
                 Ok(Msg::Lost) => return Err(bad("host unavailable, terminal outcome unknown")),
                 Ok(Msg::Done) | Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -254,13 +264,31 @@ fn relay_receipt(id: u64, total: u32, outcome: Outcome, why: &str) -> Vec<u8> {
 fn receipt_from(
     id: u64,
     total: u32,
+    repeat_totals: bool,
     answer: std::result::Result<(u8, u64, Vec<u8>), Rpc>,
 ) -> (u64, Vec<u8>) {
     match answer {
         Ok((RECEIPT, seq, p))
-            if Receipt::decode(&p)
-                .is_some_and(|r| r.id == id && (r.repeat || r.total == total)) =>
+            if let Some(r) = Receipt::decode(&p)
+                && r.id == id
+                && (r.repeat || r.total == total) =>
         {
+            if !repeat_totals && r.repeat && r.outcome != Outcome::Duplicate {
+                // Older clients ignore a different length or treat an
+                // equal-length historical success as a new write.
+                return (
+                    seq,
+                    Receipt {
+                        id,
+                        total,
+                        outcome: Outcome::Duplicate,
+                        written: 0,
+                        repeat: true,
+                        why: "earlier outcome unavailable to this client".into(),
+                    }
+                    .encode(),
+                );
+            }
             (seq, p)
         }
         Ok((ERR, _, p)) => (0, relay_receipt(id, total, Outcome::Refused, &clean(&p))),
@@ -562,7 +590,7 @@ fn submit_once(
         match session.frame(generation, kind, seq, &p) {
             Event::Role(_) if session.controls() && !asked => {
                 session.asking_features();
-                if send(w, FEATURES, 0, &[]).is_err() {
+                if send(w, FEATURES, 0, REPEAT_TOTAL_V1).is_err() {
                     return (session.composer, None, Some("the connection ended".into()));
                 }
                 asked = true;
@@ -1220,10 +1248,12 @@ const DRAFT_MIN: usize = 8;
 fn send_short(shown: &submit::Shown) -> String {
     use submit::Shown::*;
     match shown {
-        Repeated(earlier) if matches!(**earlier, Duplicate { .. }) => {
-            "last: earlier outcome unknown".into()
-        }
-        Repeated(_) => "last: earlier receipt, not resent".into(),
+        Repeated(earlier) => match **earlier {
+            Partly { written, of, .. } => format!("earlier: partly written, {written} of {of}"),
+            MayHaveBeenSent { .. } => "earlier: may have been sent".into(),
+            Duplicate { .. } => "last: earlier outcome unknown".into(),
+            _ => "last: earlier receipt, not resent".into(),
+        },
         Draft => "last: nothing sent".into(),
         Sending => "last: awaiting its receipt".into(),
         Written { bytes } => format!("last: written, {bytes} bytes"),
@@ -1510,10 +1540,34 @@ fn paint_history(start: u32, lines: &[String], geo: (u16, u16)) -> Result<()> {
     )?;
     out.flush()
 }
-fn command_notice(p: &[u8], last: Option<&submit::Shown>) -> String {
+fn final_notice(shown: &submit::Shown, keys_unconfirmed: bool) -> String {
     use submit::Shown::*;
+    let mut line = String::from("Terminal stream ended");
+    if keys_unconfirmed {
+        line.push_str("; last keys unconfirmed");
+    }
+    match shown {
+        Draft => {}
+        Sending => line.push_str(" | Awaiting receipt"),
+        other => {
+            line.push_str(" | ");
+            line.push_str(&send_said(other));
+        }
+    }
+    line.push_str(" | Ctrl-] d detach");
+    line
+}
+fn unresolved(shown: &submit::Shown) -> bool {
+    use submit::Shown::*;
+    match shown {
+        Partly { .. } | MayHaveBeenSent { .. } => true,
+        Repeated(earlier) => unresolved(earlier),
+        _ => false,
+    }
+}
+fn command_notice(p: &[u8], last: Option<&submit::Shown>) -> String {
     match last {
-        Some(shown @ (MayHaveBeenSent { .. } | Partly { .. })) => {
+        Some(shown) if unresolved(shown) => {
             format!("{} | {}", send_short(shown), clean(p))
         }
         _ => clean(p),
@@ -1530,6 +1584,7 @@ fn lost_notice(
         Some(MayHaveBeenSent { .. }) =>
             "Connection lost, reconnecting; your send may have been sent, not resent | Ctrl-] d detach".into(),
         Some(shown @ Partly { .. }) => format!("{} | reconnecting | Ctrl-] d detach", send_said(shown)),
+        Some(shown) if unresolved(shown) => format!("{} | reconnecting | Ctrl-] d detach", send_short(shown)),
         _ if let Some(why) = refusal => format!(
             "Reattaching refused{}, retrying: {why} | Ctrl-] d detach",
             if keys_unconfirmed { " (last keys unconfirmed)" } else { "" }
@@ -1541,7 +1596,7 @@ fn lost_notice(
 
 fn probe_features(link: &mut Link, session: &mut Session) -> Result<()> {
     session.asking_features();
-    send(link.writer(), FEATURES, 0, &[])
+    send(link.writer(), FEATURES, 0, REPEAT_TOTAL_V1)
 }
 
 /// The attached view. After a lost connection it reattaches on its own, always as an
@@ -1670,7 +1725,8 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
             matches!(phase, Phase::Reattaching { since, .. } if since.elapsed() > REATTACH_LIMIT);
         // The host's reason when it refused a reattachment; shown while retrying.
         let mut refusal = None;
-        for _ in 0..if ended || lost { 0 } else { 8 } {
+        let finished = ended && session.composer.shown() != &submit::Shown::Sending;
+        for _ in 0..if finished || lost { 0 } else { 8 } {
             let (from, msg) = match rx.try_recv() {
                 Ok(m) => m,
                 Err(_) => break,
@@ -1683,6 +1739,15 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
                 lost = true;
                 break;
             };
+            // The final screen is immutable. Only the matching receipt or
+            // actual EOF can settle the send. Keep polling the keyboard too.
+            if ended {
+                if k == RECEIPT && session.frame(attachment, k, n, &p) == Event::Receipt {
+                    redraw = true;
+                    break;
+                }
+                continue;
+            }
             match phase {
                 Phase::Reattaching {
                     since,
@@ -1850,38 +1915,39 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
             write_failed = send(l.writer(), RENEW, 0, &[]).is_err();
             heartbeat = Instant::now();
         }
-        if (write_failed || ended) && !was_ended && !lost {
-            // The read half may still carry final rows or the receipt of a
-            // pending send. END alone is neither a receipt nor permission to retry.
+        if write_failed && !ended && !lost {
             ended = drain_end(&rx, number, &mut session, attachment)?;
-            if std::mem::take(&mut send_when_known) {
-                draft_note = Some("not sent; Enter again");
-            }
-            if ended {
+            lost = !ended;
+        }
+        if ended {
+            if lost {
                 session.lost(
                     attachment,
-                    Reason::Final,
-                    "the terminal ended before its receipt",
+                    Reason::Transport,
+                    "the connection ended before a receipt",
                 );
+                lost = false; // EOF after END never schedules reattachment.
+                redraw = true;
+            }
+            if !was_ended {
+                if std::mem::take(&mut send_when_known) {
+                    draft_note = Some("not sent; Enter again");
+                }
                 page = None;
                 old = Some(Default::default());
-                notice = match session.composer.shown() {
-                    submit::Shown::Draft if write_failed => {
-                        "Terminal stream ended; last delivery unconfirmed | Ctrl-] d detach".into()
-                    }
-                    submit::Shown::Draft => "Terminal stream ended | Ctrl-] d detach".into(),
-                    shown => format!(
-                        "Terminal stream ended | {} | Ctrl-] d detach",
-                        send_said(shown)
-                    ),
-                };
                 redraw = true;
-            } else {
-                lost = true;
             }
-            if matches!(last_outcome, Some(submit::Shown::Sending)) {
+            if matches!(last_outcome, Some(submit::Shown::Sending))
+                && session.composer.shown() != &submit::Shown::Sending
+            {
                 last_outcome = Some(session.composer.shown().clone());
                 draft_note = None;
+            }
+            if redraw {
+                notice = final_notice(
+                    last_outcome.as_ref().unwrap_or(&submit::Shown::Draft),
+                    keys_unconfirmed,
+                );
             }
         }
         if lost {
@@ -1978,8 +2044,12 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
             }
         }
         let mut bytes = [0; 4096];
-        let Some((n, timeout)) =
-            terminal_input(&mut wake, ended, !keys.pending.is_empty(), &mut bytes)?
+        let Some((n, timeout)) = terminal_input(
+            &mut wake,
+            ended && session.composer.shown() != &submit::Shown::Sending,
+            !keys.pending.is_empty(),
+            &mut bytes,
+        )?
         else {
             return done(link, phase);
         };
@@ -2066,10 +2136,11 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
                         Edit::Cancel => {
                             draft = None;
                             paste = Paste::default();
-                            // An outcome already shown in the draft gives way to the
-                            // keys; one still awaited stays. The role is drawn again only
-                            // while live: after a loss or an end, the notice says so.
-                            if session.composer.shown() != &submit::Shown::Sending {
+                            // Cancelling a new draft cannot settle an older send.
+                            if last_outcome
+                                .as_ref()
+                                .is_some_and(|s| *s != submit::Shown::Sending && !unresolved(s))
+                            {
                                 last_outcome = None;
                             }
                             if live && !ended {
@@ -2130,6 +2201,7 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
                     write_failed = send(l.writer(), kind, 0, &data).is_err();
                 } else if session.controls() {
                     write_failed = send(l.writer(), op, 0, b).is_err();
+                    keys_unconfirmed |= write_failed;
                 }
             }
             Ok(())
@@ -2170,7 +2242,9 @@ fn drain_end(
 ) -> Result<bool> {
     let deadline = Instant::now() + Duration::from_secs(2);
     let mut ended = matches!(session.replica.status(), view::Status::Ended { .. });
-    while !ended || session.composer.shown() == &submit::Shown::Sending {
+    // Stop at END. The interactive loop handles any later receipt while
+    // the final screen is already visible and detach remains responsive.
+    while !ended {
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
             break;
         };
@@ -2288,6 +2362,66 @@ mod final_frames {
         }
     }
     #[test]
+    fn an_earlier_receipt_does_not_confirm_a_later_failed_key_write() {
+        let line = final_notice(&submit::Shown::Written { bytes: 3 }, true);
+        assert!(
+            line.contains("unconfirmed") && line.contains("3 bytes"),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn historical_partial_counts_survive_a_new_draft_and_control_errors() {
+        let previous = submit::Shown::Repeated(Box::new(submit::Shown::Partly {
+            written: 2,
+            of: 6,
+            why: "stalled".into(),
+        }));
+        for line in [
+            send_short(&previous),
+            command_notice(b"denied", Some(&previous)),
+            lost_notice(None, true, Some(&previous)),
+        ] {
+            assert!(
+                line.contains("2 of 6") && line.contains("earlier"),
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn end_stops_the_screen_drain_without_blocking_on_an_outstanding_receipt() {
+        let (mut s, g) = live_at(7);
+        s.frame(g, ACK, 0, b"controller");
+        s.frame(g, FEATURES, 0, RECEIPT_V1);
+        s.intent(Intent::Submit {
+            id: 7,
+            text: b"xyz",
+        })
+        .unwrap();
+        let receipt = Receipt {
+            id: 7,
+            outcome: Outcome::Written,
+            written: 3,
+            total: 3,
+            repeat: false,
+            why: String::new(),
+        }
+        .encode();
+        let (tx, rx) = mpsc::channel();
+        tx.send((3, Ok((END, 8, vec![])))).unwrap();
+        // Even a ready receipt belongs to the interactive loop after END.
+        // This checks the boundary without a wall-clock deadline.
+        tx.send((3, Ok((RECEIPT, 8, receipt)))).unwrap();
+        assert!(drain_end(&rx, 3, &mut s, g).unwrap());
+        assert_eq!(s.composer.shown(), &submit::Shown::Sending);
+        let (kind, seq, bytes) = rx.try_recv().unwrap().1.unwrap();
+        assert_eq!(s.frame(g, kind, seq, &bytes), Event::Receipt);
+        assert_eq!(s.composer.shown(), &submit::Shown::Written { bytes: 3 });
+        assert_eq!(s.replica.status(), view::Status::Ended { seq: 8 });
+    }
+
+    #[test]
     fn closed_input_keeps_final_rows_and_requires_explicit_end() {
         let (tx, rx) = mpsc::channel();
         let update = wire::delta([1, 1, 0, 0, 0, 0, 0, 0, 0, 0], &[(0, row(b'X'))]);
@@ -2368,8 +2502,11 @@ mod relay_receipts {
     fn the_owners_receipt_passes_unchanged_and_everything_else_is_said_plainly() {
         // The owner's own receipt for this submission, with its sequence.
         let r = owner(Outcome::Written, 5);
-        assert_eq!(receipt_from(7, 5, Ok((RECEIPT, 42, r.clone()))), (42, r));
-        let outcome = |answer| Receipt::decode(&receipt_from(7, 5, answer).1).unwrap();
+        assert_eq!(
+            receipt_from(7, 5, false, Ok((RECEIPT, 42, r.clone()))),
+            (42, r)
+        );
+        let outcome = |answer| Receipt::decode(&receipt_from(7, 5, false, answer).1).unwrap();
         // The owner refused the request before taking it (a full queue, say).
         let r = outcome(Ok((
             ERR,
