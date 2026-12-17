@@ -114,6 +114,7 @@ phone-app: phone-logic-test
 		Experiments/PersistentTerminal/client-app/Screen.swift "$(PHONE_BINDING)" \
 		-framework UIKit -framework Speech -framework AVFoundation -Xlinker -dead_strip -o $(PHONE_APP).new/KajoPhone
 	cp Experiments/PersistentTerminal/phone-app/Info.plist $(PHONE_APP).new/Info.plist
+	cp Experiments/PersistentTerminal/phone-app/fonts/*.ttf $(PHONE_APP).new/
 	@out=$$(nm -u $(PHONE_APP).new/KajoPhone); rc=$$?; \
 	  test $$rc = 0 -a -n "$$out" || { echo "phone app: could not read its imports" >&2; exit 1; }; \
 	  hits=$$(printf '%s\n' "$$out" | grep -E '$(CLIENT_APP_REFUSED)'); grc=$$?; \
