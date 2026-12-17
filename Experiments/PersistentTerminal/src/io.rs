@@ -1,5 +1,7 @@
 // UNIX-only research boundary. No TCP listener and no shell command from metadata.
-use std::ffi::{c_ulong, c_void};
+use std::ffi::c_ulong;
+#[cfg(target_os = "linux")]
+use std::ffi::c_void;
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
@@ -21,14 +23,9 @@ struct Win {
     x: u16,
     y: u16,
 }
-#[cfg(target_os = "linux")]
-#[link(name = "util")]
-unsafe extern "C" {}
 unsafe extern "C" {
-    fn openpty(m: *mut i32, s: *mut i32, name: *mut i8, t: *const c_void, w: *const Win) -> i32;
     fn setsid() -> i32;
     fn ioctl(fd: i32, req: c_ulong, ...) -> i32;
-    fn fcntl(fd: i32, cmd: i32, ...) -> i32;
     fn geteuid() -> u32;
     fn tcgetpgrp(fd: i32) -> i32;
     fn kill(pid: i32, sig: i32) -> i32;
@@ -186,34 +183,46 @@ pub fn shell(dir: &Path) -> io::Result<Command> {
     }
     Ok(cmd)
 }
+// openpty followed by fcntl leaves a window where an unrelated plugin
+// launch can inherit the master or slave across exec and suppress EOF/HUP.
+fn open_pair() -> io::Result<(File, File)> {
+    let master = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOCTTY | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open("/dev/ptmx")?;
+    let fd = master.as_raw_fd();
+    // SAFETY: fd is a live PTY master, borrowed until its peer is open.
+    if unsafe { libc::grantpt(fd) < 0 || libc::unlockpt(fd) < 0 } {
+        return Err(io::Error::last_os_error());
+    }
+    let flags = libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC;
+    #[cfg(target_os = "linux")]
+    let peer = unsafe { libc::ioctl(fd, libc::TIOCGPTPEER, flags) };
+    #[cfg(target_os = "macos")]
+    let peer = {
+        // Darwin sys/ttycom.h: TIOCPTYGNAME = _IOC(IOC_OUT, 't', 83, 128).
+        // Unlike ptsname(), the buffer isn't shared with another thread.
+        const TIOCPTYGNAME: c_ulong = 0x40807453;
+        let mut path = [0i8; 129];
+        if unsafe { ioctl(fd, TIOCPTYGNAME, path.as_mut_ptr()) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        unsafe { libc::open(path.as_ptr(), flags) }
+    };
+    if peer < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: either open returned a new descriptor owned by this scope.
+    let slave = unsafe { File::from_raw_fd(peer) };
+    size(&master, 80, 24)?;
+    Ok((master, slave))
+}
+
 /// Starts `cmd` as the leader of a new session whose controlling terminal is a new
 /// PTY, and returns it with the PTY's master side.
 pub fn in_pty(mut cmd: Command) -> io::Result<(Child, File)> {
-    // openpty cannot atomically set CLOEXEC on both descriptors. No other
-    // local terminal may fork between allocation and setting those flags.
-    static LAUNCH: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _launch = LAUNCH.lock().map_err(|_| bad("PTY launch interrupted"))?;
-    let (mut m, mut s) = (-1, -1);
-    let w = Win {
-        row: 24,
-        col: 80,
-        x: 720,
-        y: 432,
-    };
-    if unsafe { openpty(&mut m, &mut s, std::ptr::null_mut(), std::ptr::null(), &w) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let (master, slave) = unsafe { (File::from_raw_fd(m), File::from_raw_fd(s)) };
-    for fd in [m, s] {
-        if unsafe { fcntl(fd, 2, 1) } < 0 {
-            return Err(io::Error::last_os_error());
-        }
-    }
-    // Set flags before spawning, so setup failure cannot strand a child.
-    let flags = unsafe { libc::fcntl(m, libc::F_GETFL) };
-    if flags < 0 || unsafe { libc::fcntl(m, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
+    let (master, slave) = open_pair()?;
     cmd.stdin(Stdio::from(slave.try_clone()?))
         .stdout(Stdio::from(slave.try_clone()?))
         .stderr(Stdio::from(slave));

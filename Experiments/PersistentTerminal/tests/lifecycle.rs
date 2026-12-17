@@ -666,7 +666,9 @@ fn direct_and_persistent_agree_on_shell_and_full_screen_cells() -> R<()> {
     p.send(6, &[90, 0, 28, 0])?;
     d.resize(90, 28)?;
     // Block on reads at both cuts. Clear the shell prompt and differing command echo.
-    let script = "stty -echo; printf '\\033[2J\\033[Hshell '; stty size; read x; printf '\\033[?1049h\\033[2J\\033[H\\033[31mfull 界e\u{301}\\033[0m\\033[?1h'; read x; printf '\\033[?1049l'; exit\n";
+    let script = "stty -echo; printf '\\033[2J\\033[Hshell %s' \"$(stty size)\"; read x; \
+                  printf '\\033[?1049h\\033[2J\\033[H\\033[?1h\\033[31mfull 界e\u{301}'; \
+                  read x; printf '\\033[?1049l'; exit\n";
     for (i, (marker, input)) in [("shell 28 90", script), ("full 界e\u{301}", "\n")]
         .into_iter()
         .enumerate()

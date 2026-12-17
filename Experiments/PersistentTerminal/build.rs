@@ -28,9 +28,21 @@ fn main() {
             .expect("provision the verified v0 test library");
         println!("cargo:rerun-if-changed={}", dir.join(file).display());
         println!("cargo:rerun-if-changed={}", lib.display());
+        // rustc-link-arg does not propagate from an rlib to its consumers.
+        // Give the linker a digest-specific name, not a generic -lghostty-vt
+        // that could resolve another installation. Check the exact link input.
+        let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+        let unique = format!("libghostty-vt-{digest}.so");
+        let link_input = if linux {
+            let copy = out.join(&unique);
+            std::fs::copy(&lib, &copy).expect("stage libghostty-vt for linking");
+            copy
+        } else {
+            lib
+        };
         let output = Command::new(program)
             .args(args)
-            .arg(&lib)
+            .arg(&link_input)
             .output()
             .expect("verify libghostty-vt SHA-256");
         assert!(
@@ -42,12 +54,11 @@ fn main() {
             "unverified libghostty-vt; do not substitute a different ABI"
         );
         if !linux {
+            println!("cargo:rustc-link-search=native={}", dir.display());
             println!("cargo:rustc-link-lib=static=ghostty-vt");
         } else {
-            println!("cargo:rustc-link-arg={}", lib.display());
-        }
-        println!("cargo:rustc-link-search=native={}", dir.display());
-        if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
+            println!("cargo:rustc-link-search=native={}", out.display());
+            println!("cargo:rustc-link-lib=dylib:+verbatim={unique}");
             println!("cargo:rustc-link-arg=-Wl,-rpath,{}", dir.display());
         }
     }

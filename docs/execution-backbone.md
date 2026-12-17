@@ -10,6 +10,8 @@ The [Rust execution core](../Experiments/PersistentTerminal/src/execution.rs) gi
 
 For an ordinary shell a desktop worker can pass a configured `Command` (including working directory, environment and `TERM`) to `kajo_host::Direct::spawn`. No catalogue, service, socket or SSH helper starts. Call `pump` with a bounded wait, take a `snapshot` on change and drain to `ended()` even when `status()` already reports child exit. A snapshot is an in-process cell grid, not a rendered frame. Input may wait for a busy PTY; never run the worker on the UI thread. Dropping it closes the master first and reaps the direct child, with a kill fallback after 250 ms. This is not a request to stop every background job.
 
+The worker must be the only waiter for its child. Check `status()` separately after EOF if the worker remains alive. On Linux the library passes the verified VT link input to Cargo consumers, but the final executable must still arrange runtime lookup of the qualified `libghostty-vt.so.1` in its trusted directory. Linux PTY creation uses `TIOCGPTPEER` (kernel 4.13 or newer).
+
 Neither desktop default changes. Run `make persistent-test` with the qualified VT artifact for real-shell parity and lifecycle checks. The ignored `local_execution_metrics` test measures first prompt and echoed text through a decoded snapshot in a release build, **not** keyboard-to-display latency.
 
 ## What survives what?

@@ -243,6 +243,9 @@ impl Direct {
     /// Drain through EOF even if the child has already exited.
     pub fn pump(&mut self, timeout: Duration) -> Result<bool> {
         let e = self.inner.as_mut().unwrap();
+        // A descendant can keep the PTY open after the shell exits.
+        // Reap the leader independently, without discarding final output.
+        e.reap()?;
         if e.retired {
             return Err(bad("terminal unavailable"));
         }
@@ -325,7 +328,29 @@ impl Drop for Direct {
                 Ok(None) => std::thread::sleep(Duration::from_millis(5)),
             }
         }
-        let _ = child.kill();
-        let _ = child.wait();
+        if child.kill().is_ok() {
+            let _ = child.wait();
+        } else {
+            // A failed signal is not evidence that a blocking wait can finish.
+            let _ = child.try_wait();
+        }
     }
+}
+
+#[test]
+fn pumping_reaps_the_shell_without_a_status_request_and_keeps_final_output() -> Result<()> {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(["-c", "printf final; exit 23"]);
+    let mut d = Direct::spawn(cmd)?;
+    let until = std::time::Instant::now() + Duration::from_secs(3);
+    while !d.ended() || d.inner.as_ref().unwrap().status.is_none() {
+        assert!(std::time::Instant::now() < until, "missing exit or PTY end");
+        d.pump(Duration::from_millis(10))?;
+        if d.ended() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    assert_eq!(d.status()?.unwrap().code(), Some(23));
+    assert_eq!(super::view::text(&d.snapshot()?)[0], "final");
+    Ok(())
 }

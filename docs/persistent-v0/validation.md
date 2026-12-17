@@ -473,8 +473,8 @@ and check bundled third-party notices separately. This does not ship an engine.
 
    ```sh
    manifest=Experiments/PersistentTerminal/Cargo.toml
-   cargo test --locked --manifest-path "$manifest" --bin kajo-host pinned_headers -- --ignored
-   cargo test --locked --manifest-path "$manifest" --bin kajo-host replay_host_projection -- --nocapture
+   cargo test --locked --manifest-path "$manifest" --lib pinned_headers -- --ignored
+   cargo test --locked --manifest-path "$manifest" --lib replay_host_projection -- --nocapture
    ```
 
    The first test compiles C assertions for the Rust adapter's selectors,
