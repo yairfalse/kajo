@@ -96,15 +96,17 @@ impl Execution {
         self.term.abandon_replies();
     }
 
-    pub(super) fn before_input(&mut self) -> std::result::Result<(), &'static str> {
+    fn input_ready(&mut self) -> std::result::Result<bool, &'static str> {
         self.flush_replies();
         if self.reply_failed {
             Err(REPLY_FAILED)
-        } else if !self.term.pending_replies().is_empty() {
-            Err(REPLY_PENDING)
         } else {
-            Ok(())
+            Ok(self.term.pending_replies().is_empty())
         }
+    }
+
+    pub(super) fn before_input(&mut self) -> std::result::Result<(), &'static str> {
+        self.input_ready()?.then_some(()).ok_or(REPLY_PENDING)
     }
 
     pub fn input(&mut self, bytes: &[u8]) -> Result<()> {
@@ -287,8 +289,21 @@ impl Direct {
     pub fn resize(&mut self, cols: u16, rows: u16) -> Result<()> {
         self.live()?.resize(cols, rows)
     }
-    pub fn input(&mut self, bytes: &[u8]) -> Result<()> {
-        self.live()?.input(bytes)
+    /// One nonblocking input attempt. Advance only by the returned count.
+    /// On a short write (including zero), pump output and retry just the
+    /// suffix before sending any further input. Never replay a prefix.
+    pub fn try_input(&mut self, bytes: &[u8]) -> Result<usize> {
+        use std::io::{ErrorKind, Write};
+        let e = self.live()?;
+        if !e.input_ready().map_err(bad)? {
+            return Ok(0);
+        }
+        match (&e.master).write(bytes) {
+            Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
+                Ok(0)
+            }
+            result => result,
+        }
     }
     /// A cursor key (A/B/C/D/H/F) or a paste-start/paste-end boundary.
     pub fn key(&mut self, key: &[u8]) -> Result<()> {

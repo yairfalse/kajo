@@ -244,7 +244,14 @@ pub fn in_pty(mut cmd: Command) -> io::Result<(Child, File)> {
             ] {
                 libc::signal(signal, libc::SIG_DFL);
             }
-            if setsid() < 0 || ioctl(0, SETTTY, 0) < 0 {
+            // A desktop worker can also have blocked these signals. A
+            // disposition reset alone leaves that mask in place across exec.
+            let mut empty: libc::sigset_t = std::mem::zeroed();
+            if libc::sigemptyset(&mut empty) < 0
+                || libc::sigprocmask(libc::SIG_SETMASK, &empty, std::ptr::null_mut()) < 0
+                || setsid() < 0
+                || ioctl(0, SETTTY, 0) < 0
+            {
                 Err(io::Error::last_os_error())
             } else {
                 Ok(())

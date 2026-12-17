@@ -635,10 +635,25 @@ fn local_frame(d: &mut kajo_host::Direct, marker: &str) -> R<kajo_client_core::w
     }
 }
 
+fn send_local(d: &mut kajo_host::Direct, mut bytes: &[u8]) -> R<()> {
+    let start = Instant::now();
+    while !bytes.is_empty() {
+        let accepted = d.try_input(bytes)?;
+        bytes = &bytes[accepted..];
+        if !bytes.is_empty() {
+            if start.elapsed() > Duration::from_secs(5) {
+                return Err("local input stalled".into());
+            }
+            d.pump(Duration::from_millis(2))?;
+        }
+    }
+    Ok(())
+}
+
 fn check_hangup(l: &Lab, mut d: kajo_host::Direct) -> R<()> {
     // Keep the shell executing builtins until HUP: dash can instead exit
     // its prompt on a failed terminal read before evaluating the trap.
-    d.input(b"trap 'echo hup > hung; exit' HUP; echo $$ > pid; printf '\\033[2J\\033[Hready'; while :; do :; done\n")?;
+    send_local(&mut d, b"trap 'echo hup > hung; exit' HUP; echo $$ > pid; printf '\\033[2J\\033[Hready'; while :; do :; done\n")?;
     local_frame(&mut d, "ready")?;
     let pid = l.file("pid")?.trim().parse::<i32>()?;
     assert_eq!(pid as u32, d.pid());
@@ -674,19 +689,19 @@ fn direct_and_persistent_agree_on_shell_and_full_screen_cells() -> R<()> {
         .enumerate()
     {
         p.send(5, input.as_bytes())?;
-        d.input(input.as_bytes())?;
+        send_local(&mut d, input.as_bytes())?;
         let local = local_frame(&mut d, marker)?;
         assert_eq!(&local.meta[..2], &[90, 28]);
         assert_eq!(local.meta[4], i as u16);
         wait_for(marker, || cells_of(&l, &id).is_ok_and(|v| v == local))?;
     }
-    d.input(b"\n")?;
+    send_local(&mut d, b"\n")?;
     let start = Instant::now();
     while !d.ended() {
         d.pump(Duration::from_millis(50))?;
         assert!(start.elapsed() < Duration::from_secs(5));
     }
-    assert!(d.input(b"no").is_err());
+    assert!(d.try_input(b"no").is_err());
     assert_eq!(d.snapshot()?.meta[4], 0);
     Ok(())
 }
@@ -705,7 +720,7 @@ fn direct_program_reads_the_terminal_reply_before_mode_encoded_input() -> R<()> 
     local_frame(&mut d, "ready")?;
     d.key(b"A")?;
     d.key(b"paste-start")?;
-    d.input(b"x")?;
+    send_local(&mut d, b"x")?;
     d.key(b"paste-end")?;
     d.mouse(0, false, 2, 3)?;
     local_frame(&mut d, "done")?;
@@ -724,7 +739,7 @@ fn local_execution_metrics() -> R<()> {
         local_frame(&mut d, "local>")?;
         let first = start.elapsed();
         let echo = Instant::now();
-        d.input(b"hello")?;
+        send_local(&mut d, b"hello")?;
         local_frame(&mut d, "local> hello")?;
         println!(
             "first_rows,{n},{}\necho_rows,{n},{}",
@@ -745,6 +760,19 @@ fn closing_one_of_several_concurrent_local_terminals_reaps_only_its_child() -> R
             let barrier = &barrier;
             let l = &l;
             scope.spawn(move || {
+                if n == 0 {
+                    // This dedicated worker exits after the test. Its shell
+                    // must not inherit the desktop worker's signal mask.
+                    unsafe {
+                        let mut mask: libc::sigset_t = std::mem::zeroed();
+                        assert_eq!(libc::sigemptyset(&mut mask), 0);
+                        assert_eq!(libc::sigaddset(&mut mask, libc::SIGHUP), 0);
+                        assert_eq!(
+                            libc::pthread_sigmask(libc::SIG_BLOCK, &mask, std::ptr::null_mut()),
+                            0
+                        );
+                    }
+                }
                 barrier.wait();
                 let mut d = local_shell(l).unwrap();
                 if n == 0 {
@@ -758,16 +786,34 @@ fn closing_one_of_several_concurrent_local_terminals_reaps_only_its_child() -> R
                 } else {
                     let script = b"printf '\\033[2J\\033[Hready'; read a; \
                                    printf '\\033[Hanswer:%s' \"$a\"\n";
-                    d.input(script).unwrap();
+                    send_local(&mut d, script).unwrap();
                     local_frame(&mut d, "ready").unwrap();
                     fs::write(l.d.join(format!("live-{n}")), "live").unwrap();
                     l.file("closed").unwrap();
-                    d.input(format!("{n}\n").as_bytes()).unwrap();
+                    send_local(&mut d, format!("{n}\n").as_bytes()).unwrap();
                     local_frame(&mut d, &format!("answer:{n}")).unwrap();
                 }
             });
         }
     });
+    Ok(())
+}
+
+#[test]
+fn direct_paste_preserves_every_byte_while_the_program_echoes_it() -> R<()> {
+    let l = lab("directpaste")?;
+    let mut cmd = Command::new("/bin/sh");
+    cmd.current_dir(&l.d)
+        .arg("-c")
+        .arg("stty raw -echo; printf ready; head -c 262144 | tee received; printf '\\033[Hdone'");
+    let mut d = kajo_host::Direct::spawn(cmd)?;
+    local_frame(&mut d, "ready")?;
+    let bytes = b"abcdefghij123456".repeat(16384);
+    send_local(&mut d, &bytes)?;
+    local_frame(&mut d, "done")?;
+    let received = fs::read(l.d.join("received"))?;
+    assert_eq!(received.len(), bytes.len());
+    assert!(received == bytes);
     Ok(())
 }
 
