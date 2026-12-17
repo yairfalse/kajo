@@ -4,8 +4,8 @@
 use super::*;
 use kajo_client_core::{
     protocol::{
-        self, ACK, ACQUIRE, CAPS, ERR, FEATURES, INPUT, KEY, Outcome, PROFILE, RECEIPT, RELEASE,
-        RENEW, ROWS, Receipt, SUBMIT,
+        self, ACK, ACQUIRE, CAPS, END, ERR, FEATURES, INPUT, KEY, Outcome, PROFILE, RECEIPT,
+        RELEASE, RENEW, ROWS, Receipt, SUBMIT,
     },
     wire,
 };
@@ -57,6 +57,9 @@ fn say(relay: &mut UnixStream, kind: u8, seq: u64, p: &[u8]) {
 }
 /// A 2x2 screen whose two rows read `ab` and `cd`, the `d` bold and Signal red.
 fn first_screen() -> Vec<u8> {
+    viewport("ab", "cd")
+}
+fn viewport(top: &str, bottom: &str) -> Vec<u8> {
     let row = |t: &str| {
         let mut r = vec![];
         for ch in t.chars() {
@@ -70,7 +73,7 @@ fn first_screen() -> Vec<u8> {
     };
     wire::delta(
         [2, 2, 0, 0, 0, 0, 0, 0, 0, 0],
-        &[(0, row("ab")), (1, row("cd"))],
+        &[(0, row(top)), (1, row(bottom))],
     )
 }
 /// The attach request and the features question; then, as a real relay sends them,
@@ -234,6 +237,138 @@ fn control_its_refusal_and_its_release_are_events() {
     assert_eq!(next(s)["status"], "last-seen");
     assert_eq!(next(s)["event"], "disconnected");
     assert!(act(s, json!({"act": "control"}))["error"].is_string());
+    kajo_client_close(s);
+}
+
+#[test]
+fn a_gap_on_an_open_relay_disconnects_once_and_a_fresh_view_observes_without_replay() {
+    let (s, mut relay) = session();
+    attached(s, &mut relay, b"controller", Some(b"receipt-v1"));
+    let submit = json!({"act": "submit", "id": 7, "text": "ls\n"});
+    assert_eq!(act(s, submit.clone()), json!({"ok": true}));
+    expect(&mut relay, SUBMIT);
+    // No EOF. Even a complete replacement cannot cover the missing sequence 6.
+    say(&mut relay, ROWS, 7, &viewport("xy", "zz"));
+    let outcome = next(s);
+    assert_eq!(outcome["state"], "may-have-been-sent", "{outcome}");
+    let stale = next(s);
+    assert_eq!(stale["status"], "last-seen");
+    assert_eq!(stale["sequence"], 5);
+    assert_eq!(stale["text"], json!(["ab", "cd"]));
+    let end = next(s);
+    assert_eq!(end["event"], "disconnected");
+    assert_eq!(end["why"], stale["why"]);
+    for intent in [
+        submit,
+        json!({"act":"control"}),
+        json!({"act":"key","key":"up"}),
+    ] {
+        assert!(act(s, intent)["error"].is_string());
+    }
+
+    // Late control, a matching receipt and the missing row cannot revive this view.
+    say(&mut relay, ACK, 0, b"observer");
+    say(&mut relay, RECEIPT, 8, &written(7, 3, false));
+    say(&mut relay, ROWS, 6, &viewport("no", "pe"));
+    let (fresh, mut other) = session();
+    assert_eq!(expect(&mut other, CAPS), br#"["attach","h","interactive"]"#);
+    expect(&mut other, FEATURES);
+    say(&mut other, CAPS, 0, PROFILE);
+    say(&mut other, ACK, 0, b"observer");
+    assert_eq!(next(fresh)["role"], "observer");
+    assert_eq!(take(kajo_client_next(fresh, 0))["event"], "none");
+    say(&mut other, ROWS, 40, &viewport("xy", "zz"));
+    let live = next(fresh);
+    assert_eq!(live["status"], "live");
+    assert_eq!(live["sequence"], 40);
+    assert_eq!(live["text"], json!(["xy", "zz"]));
+    // Leave both sockets open across a renewal interval, then check both directions.
+    relay
+        .set_read_timeout(Some(Duration::from_millis(2500)))
+        .unwrap();
+    other
+        .set_read_timeout(Some(Duration::from_millis(100)))
+        .unwrap();
+    for socket in [&mut relay, &mut other] {
+        let err = std::io::Read::read(socket, &mut [0]).unwrap_err();
+        assert!(matches!(
+            err.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+        ));
+    }
+    assert_eq!(next(s), end);
+    assert_eq!(take(kajo_client_next(fresh, 0))["event"], "none");
+    kajo_client_close(s);
+    kajo_client_close(fresh);
+}
+
+#[test]
+fn a_failed_reattach_does_not_replace_the_last_screen_with_an_empty_grid() {
+    let (s, mut relay) = session();
+    expect(&mut relay, CAPS);
+    expect(&mut relay, FEATURES);
+    say(&mut relay, CAPS, 0, PROFILE);
+    say(&mut relay, ROWS, 40, &[]);
+    let e = next(s);
+    assert_eq!(e["event"], "disconnected", "{e}");
+    assert!(
+        e["why"]
+            .as_str()
+            .unwrap()
+            .contains("invalid initial viewport")
+    );
+    kajo_client_close(s);
+}
+
+#[test]
+fn a_gap_at_end_does_not_claim_a_final_screen() {
+    let (s, mut relay) = session();
+    attached(s, &mut relay, b"observer", Some(b"receipt-v1"));
+    say(&mut relay, END, 7, &[]);
+    let stale = next(s);
+    assert_eq!(stale["status"], "last-seen");
+    assert_eq!(stale["sequence"], 5);
+    assert_eq!(next(s)["event"], "disconnected");
+    kajo_client_close(s);
+}
+
+#[test]
+fn a_malformed_second_row_never_paints_the_first_or_waits_for_eof() {
+    let (s, mut relay) = session();
+    attached(s, &mut relay, b"observer", Some(b"receipt-v1"));
+    let mut invalid = viewport("xy", "zz");
+    invalid.pop();
+    say(&mut relay, ROWS, 6, &invalid);
+    let stale = next(s);
+    assert_eq!(stale["status"], "last-seen");
+    assert_eq!(stale["text"], json!(["ab", "cd"]));
+    assert_eq!(next(s)["event"], "disconnected");
+    kajo_client_close(s);
+}
+
+#[test]
+fn a_command_refusal_keeps_the_view_live_and_a_valid_end_stays_final() {
+    let (s, mut relay) = session();
+    attached(s, &mut relay, b"observer", Some(b"receipt-v1"));
+    act(s, json!({"act":"control"}));
+    expect(&mut relay, ACQUIRE);
+    say(&mut relay, ERR, 0, b"controller busy");
+    assert_eq!(next(s)["event"], "refused");
+    say(&mut relay, ROWS, 6, &viewport("xy", "zz"));
+    assert_eq!(next(s)["status"], "live");
+    say(&mut relay, END, 7, &[]);
+    let ended = next(s);
+    assert_eq!(ended["status"], "ended");
+    // The view and command replies travel independently. A retired row
+    // cannot repaint, but an answer to a command can still follow END.
+    say(&mut relay, ROWS, 8, &first_screen());
+    say(&mut relay, ERR, 0, b"child ended");
+    assert_eq!(next(s), json!({"event": "refused", "why": "child ended"}));
+    assert_eq!(take(kajo_client_next(s, 0))["event"], "none");
+    drop(relay);
+    let final_screen = next(s);
+    assert_eq!(final_screen, ended);
+    assert_eq!(next(s)["event"], "disconnected");
     kajo_client_close(s);
 }
 
