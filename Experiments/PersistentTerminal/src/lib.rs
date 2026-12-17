@@ -1,6 +1,11 @@
 //! Experimental native Kajo execution owner.
 mod client;
 mod engine;
+mod execution;
+pub use execution::Direct;
+use execution::Execution;
+#[cfg(test)]
+use execution::resize_requires_retirement;
 mod io;
 mod registry;
 use engine::Engine;
@@ -8,14 +13,13 @@ use io::{bad, hex};
 use kajo_client_core::{protocol, submit, view, wire};
 use protocol::*;
 use std::{
-    fs::{self, File},
+    fs,
     io::{Read, Result, Write},
     os::unix::{
         fs::PermissionsExt,
         net::{UnixListener, UnixStream},
     },
     path::Path,
-    process::Child,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -345,29 +349,8 @@ fn history(term: &Engine, start: u32, limit: u16) -> Result<(u32, Vec<String>)> 
     Ok((total, lines))
 }
 
-// A failed resize need not be atomic. Never forward a report for the
-// rejected size or continue serving mismatched PTY and VT grids.
-fn resize_requires_retirement(
-    term: &mut Engine,
-    old: &engine::Screen,
-    pending_before_resize: usize,
-    rollback: Result<()>,
-) -> bool {
-    // A previous reply may already be partly in the PTY. Only discard
-    // bytes appended by the rejected resize, never that earlier suffix.
-    term.truncate_replies(pending_before_resize);
-    rollback.is_err()
-        || !term
-            .screen()
-            .is_ok_and(|s| (s.cols, s.rows) == (old.cols, old.rows))
-}
-
 struct Owner {
-    term: Engine,
-    master: File,
-    child: Child,
-    status: Option<std::process::ExitStatus>,
-    eof: bool,
+    exec: Execution,
     reader_failed: Arc<AtomicBool>,
     stop_outcome: Option<&'static [u8]>,
     seq: u64,
@@ -383,20 +366,14 @@ struct Owner {
 
     dropped: u64,
     overruns: u64,
-    reply_failed: bool,
-    retry_delay: Duration,
     pty_bytes: u64,
     ledger: Ledger,
     /// Bytes written to the terminal for submissions, for `inspect`.
     submitted: u64,
 }
-fn new_owner(term: Engine, master: File, child: Child, inc: [u8; 16], key: [u8; 32]) -> Owner {
+fn new_owner(exec: Execution, inc: [u8; 16], key: [u8; 32]) -> Owner {
     Owner {
-        term,
-        master,
-        child,
-        status: None,
-        eof: false,
+        exec,
         reader_failed: Arc::new(AtomicBool::new(false)),
         stop_outcome: None,
         seq: 0,
@@ -408,8 +385,6 @@ fn new_owner(term: Engine, master: File, child: Child, inc: [u8; 16], key: [u8; 
         lease: None,
         dropped: 0,
         overruns: 0,
-        reply_failed: false,
-        retry_delay: RETRY_MIN,
         pty_bytes: 0,
         ledger: Ledger::default(),
         submitted: 0,
@@ -419,10 +394,11 @@ fn new_owner(term: Engine, master: File, child: Child, inc: [u8; 16], key: [u8; 
 impl Owner {
     fn render(&mut self, all: bool) -> Result<Vec<u8>> {
         let rows = self
+            .exec
             .term
             .rows(all, append_cell)
             .map_err(|_| bad("cell outside supported projection limits"))?;
-        let b = wire::delta(metadata(&self.term.screen()?), &rows);
+        let b = wire::delta(metadata(&self.exec.term.screen()?), &rows);
         if b.len() > MAX {
             return Err(bad("projection exceeds frame limit"));
         }
@@ -480,69 +456,24 @@ impl Owner {
             keep && *remaining > 0 && k != END
         });
     }
-    /// The callback appends only whole reports to this bounded buffer. The
-    /// driver may accept any prefix, even just ESC [. Keep the exact suffix
-    /// ahead of later replies and never wait here for the child to read.
-    fn flush_replies(&mut self) {
-        if self.term.pending_replies().is_empty() {
-            return;
-        }
-        if !self.eof && self.stop_outcome.is_none() && !self.reply_failed {
-            let (done, error) =
-                io::write_counted(&self.master, &self.term.pending_replies(), Duration::ZERO);
-            self.term.consume_replies(done);
-            if error.is_none() {
-                self.retry_delay = if done > 0 {
-                    RETRY_MIN
-                } else {
-                    (self.retry_delay * 2).min(Duration::from_millis(250))
-                };
-                return;
-            }
-            // After a hard error we cannot safely resume input behind a
-            // possibly incomplete control sequence. Inspection and Stop stay live.
-            self.reply_failed = true;
-        }
-        self.term.abandon_replies();
-    }
-
-    fn before_input(&mut self) -> std::result::Result<(), &'static str> {
-        self.flush_replies();
-        if self.reply_failed {
-            Err(REPLY_FAILED)
-        } else if !self.term.pending_replies().is_empty() {
-            Err(REPLY_PENDING)
-        } else {
-            Ok(())
-        }
-    }
-
     // Apply a terminal event, including any output produced during Stop.
     fn absorb(&mut self, e: E) -> Result<()> {
         match e {
             E::Bytes(v) => {
-                self.term.feed(&v);
+                self.exec.feed(&v);
                 self.pty_bytes += v.len() as u64;
-                self.flush_replies();
                 self.event(VT, &v)
             }
             E::ReadFailure => return Err(bad("PTY read failure; outcome unknown")),
             E::Eof => {
-                self.eof = true;
+                self.exec.end();
                 // The session leader can outlive its last open PTY descriptor.
                 // Retire the lease before publishing END, not on child exit.
                 self.lease = None;
-                self.flush_replies();
                 self.event(END, b"PTY stream ended, not an observed exit code");
-                self.reap()?;
+                self.exec.reap()?;
             }
-            E::Wake => self.flush_replies(),
-        }
-        Ok(())
-    }
-    fn reap(&mut self) -> Result<()> {
-        if self.status.is_none() {
-            self.status = self.child.try_wait()?
+            E::Wake => self.exec.flush_replies(),
         }
         Ok(())
     }
@@ -552,21 +483,22 @@ impl Owner {
         if let Some(reply) = self.stop_outcome {
             return Ok(reply);
         }
-        let reply: &'static [u8] = if self.status.is_some() {
+        let reply: &'static [u8] = if self.exec.status.is_some() {
             // The PID can already have been reused. Only consult the PTY:
             // the reader may not have queued EOF after the last slave closed.
-            if self.eof || io::pty_hung_up(&self.master)? {
+            if self.exec.eof || io::pty_hung_up(&self.exec.master)? {
                 REAPED
             } else {
                 b"stopped; shell had exited; processes still holding the terminal were not signalled"
             }
-        } else if io::stop_groups(&self.master, &self.child)? > 0 {
+        } else if io::stop_groups(&self.exec.master, &self.exec.child)? > 0 {
             b"stopped; direct child reaped; background jobs owned by another user were not signalled"
         } else {
             REAPED
         };
         self.stop_outcome = Some(reply);
-        self.flush_replies();
+        self.exec.retired = true;
+        self.exec.flush_replies();
         Ok(reply)
     }
 
@@ -578,8 +510,8 @@ impl Owner {
         self.lease = None;
         let until = Instant::now() + Duration::from_secs(1);
         loop {
-            self.reap()?;
-            if self.status.is_some() {
+            self.exec.reap()?;
+            if self.exec.status.is_some() {
                 // Exit can race a last batch of bytes, EOF or a fatal reader
                 // error. Check that backlog before confirming the stop.
                 for event in queued_at_stop(events) {
@@ -654,11 +586,11 @@ impl Owner {
         {
             self.lease = None;
         }
-        let receipt = if self.eof {
+        let receipt = if self.exec.eof {
             answer(Outcome::Refused, 0, "terminal stream ended")
         } else if !self.lease.as_ref().is_some_and(|x| io::same(&x.0, &r.key)) {
             answer(Outcome::Refused, 0, "current controller lease required")
-        } else if self.reap().is_err() || self.status.is_some() {
+        } else if self.exec.reap().is_err() || self.exec.status.is_some() {
             answer(Outcome::Refused, 0, "the terminal has ended")
         } else if text.is_empty() {
             answer(Outcome::Refused, 0, "empty submission")
@@ -672,7 +604,7 @@ impl Owner {
                 0,
                 "the owner could not check that the caller is still there; nothing was written",
             )
-        } else if let Err(why) = self.before_input() {
+        } else if let Err(why) = self.exec.before_input() {
             answer(Outcome::Refused, 0, why)
         } else if !caller.load(Ordering::Acquire) || peer.is_some_and(io::peer_closed) {
             // The caller gave up waiting (a relay says "may have been sent" after its
@@ -685,7 +617,7 @@ impl Owner {
                 "the caller is gone; nothing was written",
             )
         } else {
-            let (done, error) = io::write_counted(&self.master, text, PTY_WRITE);
+            let (done, error) = io::write_counted(&self.exec.master, text, PTY_WRITE);
             self.submitted += done as u64;
             let why = match &error {
                 Some(e) => format!("{done} of {total} bytes reached the terminal, then: {e}"),
@@ -743,27 +675,24 @@ impl Owner {
                 &ControlRefusal::Lost.tag("current controller lease required")
             ));
         }
-        self.reap()?;
-        if (self.status.is_some() || self.eof)
+        self.exec.reap()?;
+        if (self.exec.status.is_some() || self.exec.eof)
             && matches!(r.op, INPUT | KEY | MOUSE | SIZE | INTERRUPT)
         {
             return Err(bad("child ended"));
-        }
-        if matches!(r.op, INPUT | KEY | MOUSE | INTERRUPT) {
-            self.before_input().map_err(bad)?;
         }
         match r.op {
             ACQUIRE => {
                 if self.stop_outcome.is_some() {
                     return Err(bad("terminal stopping"));
                 }
-                if self.eof {
+                if self.exec.eof {
                     return Err(bad("terminal stream ended"));
                 }
                 if self.lease.is_some() {
                     return Err(bad(&ControlRefusal::Busy.tag("controller busy")));
                 }
-                if self.status.is_some() {
+                if self.exec.status.is_some() {
                     return Err(bad("child ended"));
                 }
                 let ttl = u32::from_le_bytes(r.data.try_into().map_err(|_| bad("lease duration"))?);
@@ -790,7 +719,7 @@ impl Owner {
                 }
                 let start = u32::from_le_bytes(r.data[8..12].try_into().unwrap());
                 let limit = u16::from_le_bytes(r.data[12..].try_into().unwrap());
-                let (total, lines) = history(&self.term, start, limit)?;
+                let (total, lines) = history(&self.exec.term, start, limit)?;
                 let b = serde_json::to_vec(
                     &serde_json::json!({"sequence":self.seq,"start":start,"total":total,"lines":lines}),
                 )?;
@@ -803,48 +732,11 @@ impl Owner {
                 let [button, end, x0, x1, y0, y1]: [u8; 6] = r.data.try_into().unwrap();
                 let x = u16::from_le_bytes([x0, x1]);
                 let y = u16::from_le_bytes([y0, y1]);
-                let meta = self.term.screen()?;
-                if button > 127
-                    || end > 1
-                    || x == 0
-                    || y == 0
-                    || x > meta.cols
-                    || y > meta.rows
-                    || meta.tracking == 0
-                {
-                    return Err(bad("pointer outside enabled terminal"));
-                }
-                let bytes = if self.term.sgr_mouse()? {
-                    format!("\x1b[<{button};{x};{y}{}", if end == 1 { 'm' } else { 'M' })
-                        .into_bytes()
-                } else {
-                    if x > 223 || y > 223 {
-                        return Err(bad("pointer outside classic mouse range"));
-                    }
-                    vec![
-                        27,
-                        b'[',
-                        b'M',
-                        32 + if end == 1 { (button & 28) | 3 } else { button },
-                        32 + x as u8,
-                        32 + y as u8,
-                    ]
-                };
-                io::write_within(&self.master, &bytes, PTY_WRITE)?;
+                self.exec.mouse(button, end, x, y)?;
                 try_send(tx, frame(ACK, self.seq, b"written"))
             }
             KEY => {
-                let app = self.term.application_cursor()?;
-                let bytes = match r.data.as_slice() {
-                    [k @ (b'A' | b'B' | b'C' | b'D' | b'H' | b'F')] => {
-                        vec![27, if app { b'O' } else { b'[' }, *k]
-                    }
-                    b"paste-start" if self.term.paste()? => b"\x1b[200~".to_vec(),
-                    b"paste-end" if self.term.paste()? => b"\x1b[201~".to_vec(),
-                    b"paste-start" | b"paste-end" => vec![],
-                    _ => return Err(bad("unknown key")),
-                };
-                io::write_within(&self.master, &bytes, PTY_WRITE)?;
+                self.exec.key(&r.data)?;
                 try_send(tx, frame(ACK, self.seq, b"written"))
             }
             RELEASE => {
@@ -852,26 +744,27 @@ impl Owner {
                 try_send(tx, frame(ACK, self.seq, b"released"))
             }
             INSPECT => {
-                let m = self.term.screen()?;
+                let m = self.exec.term.screen()?;
                 let msg = format!(
                     "incarnation={} pid={} seq={} cols={} rows={} history={} running={} eof={} clients={} owner_pid={} dropped={} bytes={} reply_drops={} paste={} overruns={} controller_active={} exit={} submitted={}",
                     hex(&self.inc),
-                    self.child.id(),
+                    self.exec.child.id(),
                     self.seq,
                     m.cols,
                     m.rows,
                     metadata(&m)[8],
-                    self.status.is_none(),
-                    self.eof,
+                    self.exec.status.is_none(),
+                    self.exec.eof,
                     self.views.len(),
                     std::process::id(),
                     self.dropped,
                     self.pty_bytes,
-                    self.term.omitted_replies(),
-                    self.term.paste()?,
+                    self.exec.term.omitted_replies(),
+                    self.exec.term.paste()?,
                     self.overruns,
                     self.lease.is_some(),
-                    self.status
+                    self.exec
+                        .status
                         .map(|s| s.to_string().replace(' ', "_"))
                         .unwrap_or_else(|| "unknown".into()),
                     self.submitted
@@ -893,7 +786,7 @@ impl Owner {
                 }
                 let (k, data) = (ROWS, self.render(true)?);
                 try_send(tx, frame(k, self.seq, &data));
-                if frames > 1 && self.eof {
+                if frames > 1 && self.exec.eof {
                     try_send(tx, frame(END, self.seq, b"PTY ended"));
                     self.ended_at_attach = true;
                 } else if frames > 1 {
@@ -904,7 +797,7 @@ impl Owner {
                 if r.data.is_empty() {
                     return Err(bad("empty input"));
                 }
-                io::write_within(&self.master, &r.data, PTY_WRITE)?;
+                self.exec.input(&r.data)?;
                 try_send(
                     tx,
                     frame(ACK, self.seq, b"accepted by PTY; app delivery unconfirmed"),
@@ -916,15 +809,8 @@ impl Owner {
                 }
                 let c = u16::from_le_bytes(r.data[..2].try_into().unwrap());
                 let rows = u16::from_le_bytes(r.data[2..].try_into().unwrap());
-                if !(10..=160).contains(&c) || !(2..=60).contains(&rows) {
-                    return Err(bad("size outside limits"));
-                }
-                let old = self.term.screen()?;
-                io::size(&self.master, c, rows)?;
-                let pending = self.term.pending_replies().len();
-                if let Err(e) = self.term.resize(c, rows) {
-                    let rollback = io::size(&self.master, old.cols, old.rows);
-                    if !resize_requires_retirement(&mut self.term, &old, pending, rollback) {
+                if let Err(e) = self.exec.resize(c, rows) {
+                    if !self.exec.retired {
                         return Err(e);
                     }
                     try_send(
@@ -933,13 +819,12 @@ impl Owner {
                     );
                     return Ok(Action::Retire);
                 }
-                self.flush_replies();
                 self.event(RESIZE, &r.data);
                 try_send(tx, frame(ACK, self.seq, b"resized"))
             }
             STOP => return self.begin_stop().map(Action::Stop),
             INTERRUPT => {
-                io::write_within(&self.master, &[3], PTY_WRITE)?;
+                self.exec.input(&[3])?;
                 try_send(
                     tx,
                     frame(
@@ -970,63 +855,32 @@ fn serve(dir: &Path) -> Result<()> {
     let listener = UnixListener::bind(dir.join("socket"))?;
     fs::set_permissions(dir.join("socket"), fs::Permissions::from_mode(0o600))?;
     io::create(&dir.join("writer"), hex(&key).as_bytes())?;
-    // Verify the engine and policy before launching any process.
-    let term = terminal()?;
-    let (mut child, master) = io::spawn(&dir)?;
-    let mut read = match master.try_clone() {
+    let mut exec = Execution::spawn(io::shell(&dir)?)?;
+    let read = match exec.master.try_clone() {
         Ok(p) => p,
         Err(e) => {
-            child.kill().ok();
-            child.wait().ok();
+            let _ = exec.child.kill();
+            let _ = exec.child.wait();
             return Err(e);
         }
     };
-    use std::os::fd::AsRawFd;
-    let fd = master.as_raw_fd();
-    if unsafe {
-        libc::fcntl(
-            fd,
-            libc::F_SETFL,
-            libc::fcntl(fd, libc::F_GETFL) | libc::O_NONBLOCK,
-        )
-    } < 0
-    {
-        let e = std::io::Error::last_os_error();
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(e);
-    }
     let (q, rx) = mpsc::sync_channel(EVENTS);
     let (calls, called) = mpsc::sync_channel(CALLS);
     let calls = Arc::new(Mutex::new(Ok(calls)));
     listen(listener, calls.clone(), q.clone());
-    let mut owner = new_owner(term, master, child, inc, key);
+    let mut owner = new_owner(exec, inc, key);
     let failed = owner.reader_failed.clone();
     thread::spawn(move || {
         let mut b = [0; 8192];
         loop {
-            match read.read(&mut b) {
-                Ok(0) => break,
-                Ok(n) => {
+            match execution::read_pty(&read, &mut b, -1) {
+                Ok(Some(0)) => break,
+                Ok(Some(n)) => {
                     if q.send(E::Bytes(b[..n].to_vec())).is_err() {
                         return;
                     }
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    let mut p = libc::pollfd {
-                        fd: read.as_raw_fd(),
-                        events: libc::POLLIN,
-                        revents: 0,
-                    };
-                    if unsafe { libc::poll(&mut p, 1, -1) } < 0
-                        && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
-                    {
-                        let _ = q.send(reader_failure(&failed));
-                        return;
-                    }
-                }
-                Err(e) if cfg!(target_os = "linux") && e.raw_os_error() == Some(libc::EIO) => break,
+                Ok(None) => continue,
                 Err(_) => {
                     let _ = q.send(reader_failure(&failed));
                     return;
@@ -1085,7 +939,7 @@ fn run_owner(
                         try_send(&tx, frame(ERR, owner.seq, e.to_string().as_bytes()));
                         continue;
                     }
-                    if !owner.eof {
+                    if !owner.exec.eof {
                         owner.event(END, b"stopped");
                     }
                     try_send(&tx, frame(ACK, owner.seq, reply));
@@ -1126,10 +980,10 @@ fn run_owner(
         }
         // A program can silently start reading again. Retry only while
         // there is a suffix, still waking immediately for calls and output.
-        let wait = if owner.term.pending_replies().is_empty() {
+        let wait = if owner.exec.term.pending_replies().is_empty() {
             Duration::from_secs(10)
         } else {
-            owner.retry_delay
+            owner.exec.retry_delay
         };
         match pending.take().map_or_else(|| rx.recv_timeout(wait), Ok) {
             Ok(E::Bytes(mut v)) => {
@@ -1150,8 +1004,8 @@ fn run_owner(
             }
             Ok(e) => owner.absorb(e)?,
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                owner.flush_replies();
-                owner.reap()?;
+                owner.exec.flush_replies();
+                owner.exec.reap()?;
             }
             Err(_) => break,
         }
@@ -1204,11 +1058,8 @@ fn lease(dir: &Path, inc: [u8; 16], key: [u8; 32], ms: u32) -> Result<[u8; 32]> 
     .map_err(|_| bad("lease response"))
 }
 
-fn main() {
-    if let Err(e) = registry::entry() {
-        eprintln!("kajo terminal: {e}");
-        std::process::exit(1)
-    }
+pub fn run_host() -> Result<()> {
+    registry::entry()
 }
 #[test]
 fn stop_does_not_follow_a_producer_that_keeps_refilling_the_queue() {

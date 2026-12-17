@@ -161,7 +161,7 @@ fn optional(dir: &Path, k: &str, limit: usize) -> io::Result<Option<String>> {
         Err(e) => Err(e),
     }
 }
-pub fn spawn(dir: &Path) -> io::Result<(Child, File)> {
+pub fn shell(dir: &Path) -> io::Result<Command> {
     let cwd = PathBuf::from(optional(dir, "cwd", 4096)?.ok_or_else(|| bad("missing cwd"))?);
     let home = std::env::var_os("HOME").ok_or_else(|| bad("no host home"))?;
     let shell = std::env::var_os("SHELL").unwrap_or_else(|| "/bin/sh".into());
@@ -184,11 +184,15 @@ pub fn spawn(dir: &Path) -> io::Result<(Child, File)> {
             cmd.env(k, v);
         }
     }
-    in_pty(cmd)
+    Ok(cmd)
 }
 /// Starts `cmd` as the leader of a new session whose controlling terminal is a new
 /// PTY, and returns it with the PTY's master side.
-fn in_pty(mut cmd: Command) -> io::Result<(Child, File)> {
+pub fn in_pty(mut cmd: Command) -> io::Result<(Child, File)> {
+    // openpty cannot atomically set CLOEXEC on both descriptors. No other
+    // local terminal may fork between allocation and setting those flags.
+    static LAUNCH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _launch = LAUNCH.lock().map_err(|_| bad("PTY launch interrupted"))?;
     let (mut m, mut s) = (-1, -1);
     let w = Win {
         row: 24,
@@ -204,6 +208,11 @@ fn in_pty(mut cmd: Command) -> io::Result<(Child, File)> {
         if unsafe { fcntl(fd, 2, 1) } < 0 {
             return Err(io::Error::last_os_error());
         }
+    }
+    // Set flags before spawning, so setup failure cannot strand a child.
+    let flags = unsafe { libc::fcntl(m, libc::F_GETFL) };
+    if flags < 0 || unsafe { libc::fcntl(m, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(io::Error::last_os_error());
     }
     cmd.stdin(Stdio::from(slave.try_clone()?))
         .stdout(Stdio::from(slave.try_clone()?))
@@ -497,8 +506,11 @@ mod stopping {
         let mut cmd = Command::new("/bin/sleep");
         cmd.arg("10");
         let (child, master) = in_pty(cmd).unwrap();
-        let mut owner =
-            crate::new_owner(crate::terminal().unwrap(), master, child, [0; 16], [0; 32]);
+        let mut owner = crate::new_owner(
+            crate::Execution::new(crate::terminal().unwrap(), master, child),
+            [0; 16],
+            [0; 32],
+        );
         let token = [1; 32];
         owner.lease = Some((token, Instant::now() + std::time::Duration::from_secs(5)));
         let warning = b"stopped; direct child reaped; background jobs owned by another user were not signalled";
@@ -526,9 +538,9 @@ mod stopping {
             signal: Arc::new(signal),
         };
         let grant = owner.call(acquire, &tx, alive, None);
-        owner.child.kill().unwrap();
-        owner.child.wait().unwrap();
-        owner.reap().unwrap();
+        owner.exec.child.kill().unwrap();
+        owner.exec.child.wait().unwrap();
+        owner.exec.reap().unwrap();
         assert_eq!(owner.begin_stop().unwrap(), warning);
         assert_eq!((receipt.outcome, owner.submitted), (Outcome::Refused, 0));
         assert!(owner.lease.is_none());
@@ -540,9 +552,12 @@ mod stopping {
         cmd.arg(output);
         let (mut child, master) = in_pty(cmd).unwrap();
         assert!(child.wait().unwrap().success());
-        let mut owner =
-            crate::new_owner(crate::terminal().unwrap(), master, child, [0; 16], [0; 32]);
-        owner.reap().unwrap();
+        let mut owner = crate::new_owner(
+            crate::Execution::new(crate::terminal().unwrap(), master, child),
+            [0; 16],
+            [0; 32],
+        );
+        owner.exec.reap().unwrap();
         owner
     }
 
@@ -560,7 +575,8 @@ mod stopping {
         let mut cmd = Command::new("/bin/sleep");
         cmd.arg("10");
         let (child, master) = in_pty(cmd).unwrap();
-        let mut owner = crate::new_owner(term, master, child, [0; 16], [0; 32]);
+        let mut owner =
+            crate::new_owner(crate::Execution::new(term, master, child), [0; 16], [0; 32]);
         let key = [1; 32];
         owner.lease = Some((key, Instant::now() + std::time::Duration::from_secs(5)));
         let (sender, called) = mpsc::sync_channel(2);
@@ -608,9 +624,9 @@ mod stopping {
             ws_xpixel: 0,
             ws_ypixel: 0,
         };
-        let rc = unsafe { libc::ioctl(owner.master.as_raw_fd(), libc::TIOCGWINSZ, &mut size) };
-        let _ = owner.child.kill();
-        owner.child.wait().unwrap();
+        let rc = unsafe { libc::ioctl(owner.exec.master.as_raw_fd(), libc::TIOCGWINSZ, &mut size) };
+        let _ = owner.exec.child.kill();
+        owner.exec.child.wait().unwrap();
         result.unwrap();
         assert!(!dir.join("ended").try_exists().unwrap());
         fs::remove_dir(dir).unwrap();
@@ -630,13 +646,13 @@ mod stopping {
     fn a_hard_reply_error_fences_input_even_after_the_buffer_is_cleared() {
         let mut owner = exited_owner("");
         // A read-only descriptor forces a hard error instead of backpressure.
-        let master = std::mem::replace(&mut owner.master, File::open("/dev/null").unwrap());
+        let master = std::mem::replace(&mut owner.exec.master, File::open("/dev/null").unwrap());
         owner.absorb(crate::E::Bytes(b"\x1b[6n".to_vec())).unwrap();
-        assert!(owner.term.pending_replies().is_empty());
-        assert_eq!(owner.term.omitted_replies(), 1);
-        assert_eq!(owner.before_input(), Err(crate::REPLY_FAILED));
-        owner.master = master;
-        assert_eq!(owner.before_input(), Err(crate::REPLY_FAILED));
+        assert!(owner.exec.term.pending_replies().is_empty());
+        assert_eq!(owner.exec.term.omitted_replies(), 1);
+        assert_eq!(owner.exec.before_input(), Err(crate::REPLY_FAILED));
+        owner.exec.master = master;
+        assert_eq!(owner.exec.before_input(), Err(crate::REPLY_FAILED));
         assert_eq!(owner.begin_stop().unwrap(), crate::REAPED);
     }
 

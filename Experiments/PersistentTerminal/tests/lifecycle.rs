@@ -605,6 +605,170 @@ impl Drop for Lab {
         let _ = fs::remove_dir_all(&self.d);
     }
 }
+fn local_shell(l: &Lab) -> R<kajo_host::Direct> {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.arg("-i")
+        .current_dir(&l.d)
+        .env_clear()
+        .env("PS1", "local> ")
+        .env("TERM", "xterm-256color")
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", &l.d)
+        .env("LANG", "C.UTF-8");
+    Ok(kajo_host::Direct::spawn(cmd)?)
+}
+
+fn local_frame(d: &mut kajo_host::Direct, marker: &str) -> R<kajo_client_core::wire::View> {
+    let start = Instant::now();
+    loop {
+        d.pump(Duration::from_millis(100))?;
+        let v = d.snapshot()?;
+        if kajo_client_core::view::text(&v)
+            .iter()
+            .any(|line| line.starts_with(marker))
+        {
+            return Ok(v);
+        }
+        if d.ended() || start.elapsed() > Duration::from_secs(5) {
+            return Err(format!("missing {marker}: {:?}", kajo_client_core::view::text(&v)).into());
+        }
+    }
+}
+
+fn check_hangup(l: &Lab, mut d: kajo_host::Direct) -> R<()> {
+    // Keep the shell executing builtins until HUP: dash can instead exit
+    // its prompt on a failed terminal read before evaluating the trap.
+    d.input(b"trap 'echo hup > hung; exit' HUP; echo $$ > pid; printf '\\033[2J\\033[Hready'; while :; do :; done\n")?;
+    local_frame(&mut d, "ready")?;
+    let pid = l.file("pid")?.trim().parse::<i32>()?;
+    assert_eq!(pid as u32, d.pid());
+    assert!(!l.d.join("store").exists());
+    drop(d);
+    assert_eq!(l.file("hung")?.trim(), "hup");
+    assert_eq!(
+        unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) },
+        -1
+    );
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::ECHILD)
+    );
+    Ok(())
+}
+
+#[test]
+fn direct_and_persistent_agree_on_shell_and_full_screen_cells() -> R<()> {
+    let l = lab("directgrid")?;
+    let mut d = local_shell(&l)?;
+    let id = l.cli(&["create", "grid", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    let mut p = l.attach(&id, "control")?;
+    p.send(6, &[90, 0, 28, 0])?;
+    d.resize(90, 28)?;
+    // Block on reads at both cuts. Clear the shell prompt and differing command echo.
+    let script = "stty -echo; printf '\\033[2J\\033[Hshell '; stty size; read x; printf '\\033[?1049h\\033[2J\\033[H\\033[31mfull 界e\u{301}\\033[0m\\033[?1h'; read x; printf '\\033[?1049l'; exit\n";
+    for (i, (marker, input)) in [("shell 28 90", script), ("full 界e\u{301}", "\n")]
+        .into_iter()
+        .enumerate()
+    {
+        p.send(5, input.as_bytes())?;
+        d.input(input.as_bytes())?;
+        let local = local_frame(&mut d, marker)?;
+        assert_eq!(&local.meta[..2], &[90, 28]);
+        assert_eq!(local.meta[4], i as u16);
+        wait_for(marker, || cells_of(&l, &id).is_ok_and(|v| v == local))?;
+    }
+    d.input(b"\n")?;
+    let start = Instant::now();
+    while !d.ended() {
+        d.pump(Duration::from_millis(50))?;
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+    assert!(d.input(b"no").is_err());
+    assert_eq!(d.snapshot()?.meta[4], 0);
+    Ok(())
+}
+
+#[test]
+fn direct_program_reads_the_terminal_reply_before_mode_encoded_input() -> R<()> {
+    let l = lab("directkeys")?;
+    let mut cmd = Command::new("/bin/sh");
+    // The program requests a cursor report and then reads the actual
+    // bytes from its controlling terminal, without echo or line editing.
+    let expected = b"\x1b[1;1R\x1bOA\x1b[200~x\x1b[201~\x1b[<0;2;3M";
+    cmd.current_dir(&l.d).arg("-c").arg(format!(
+        "stty raw -echo; printf '\\033[?1h\\033[?2004h\\033[?1002h\\033[?1006h\\033[6nready'; dd bs=1 count={} of=received 2>/dev/null; printf '\\033[Hdone'",
+        expected.len()));
+    let mut d = kajo_host::Direct::spawn(cmd)?;
+    local_frame(&mut d, "ready")?;
+    d.key(b"A")?;
+    d.key(b"paste-start")?;
+    d.input(b"x")?;
+    d.key(b"paste-end")?;
+    d.mouse(0, false, 2, 3)?;
+    local_frame(&mut d, "done")?;
+    assert_eq!(fs::read(l.d.join("received"))?, expected);
+    Ok(())
+}
+
+#[test]
+#[ignore = "release measurement: shell start and input to decoded local rows, not display latency"]
+fn local_execution_metrics() -> R<()> {
+    let l = lab("directtime")?;
+    println!("metric,sample,us");
+    for n in 0..21 {
+        let start = Instant::now();
+        let mut d = local_shell(&l)?;
+        local_frame(&mut d, "local>")?;
+        let first = start.elapsed();
+        let echo = Instant::now();
+        d.input(b"hello")?;
+        local_frame(&mut d, "local> hello")?;
+        println!(
+            "first_rows,{n},{}\necho_rows,{n},{}",
+            first.as_micros(),
+            echo.elapsed().as_micros()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn closing_one_of_several_concurrent_local_terminals_reaps_only_its_child() -> R<()> {
+    let l = lab("localpeers")?;
+    let count = 6;
+    let barrier = std::sync::Barrier::new(count);
+    thread::scope(|scope| {
+        for n in 0..count {
+            let barrier = &barrier;
+            let l = &l;
+            scope.spawn(move || {
+                barrier.wait();
+                let mut d = local_shell(l).unwrap();
+                if n == 0 {
+                    // A leaked master in a sibling prevents HUP. Do not let
+                    // the other terminals exit until the trap has run.
+                    for i in 1..count {
+                        l.file(&format!("live-{i}")).unwrap();
+                    }
+                    check_hangup(l, d).unwrap();
+                    fs::write(l.d.join("closed"), "closed").unwrap();
+                } else {
+                    let script = b"printf '\\033[2J\\033[Hready'; read a; \
+                                   printf '\\033[Hanswer:%s' \"$a\"\n";
+                    d.input(script).unwrap();
+                    local_frame(&mut d, "ready").unwrap();
+                    fs::write(l.d.join(format!("live-{n}")), "live").unwrap();
+                    l.file("closed").unwrap();
+                    d.input(format!("{n}\n").as_bytes()).unwrap();
+                    local_frame(&mut d, &format!("answer:{n}")).unwrap();
+                }
+            });
+        }
+    });
+    Ok(())
+}
+
 fn resource(l: &Lab, id: &str) -> PathBuf {
     l.d.join("store").join(id.split(':').nth(1).unwrap())
 }
