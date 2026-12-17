@@ -161,7 +161,7 @@ impl Source {
         Direct::spawn(command).map(Self::Local)
     }
 
-    fn wait(&mut self, wake: RawFd, pending: bool) -> Result<()> {
+    fn wait(&mut self, wake: RawFd, pending: bool, frames: &Frames) -> Result<()> {
         let (fd, timeout) = match self {
             Self::Local(d) => {
                 let e = d.desktop();
@@ -170,7 +170,10 @@ impl Source {
                 } else {
                     5
                 };
-                (e.master.as_raw_fd(), timeout)
+                (
+                    e.master.as_raw_fd(),
+                    frames.timeout(Instant::now(), timeout),
+                )
             }
             Self::Remote(h) => (h.wake.as_raw_fd(), 500),
         };
@@ -254,6 +257,42 @@ impl Source {
     }
 }
 
+// A direct pane can see thousands of short PTY reads per second. Keep
+// feeding the engine but limit unsolicited projections to about 120 Hz.
+// The engine retains damage until present(); never drop a decoded delta.
+#[derive(Default)]
+struct Frames {
+    next: Option<Instant>,
+    waiting: bool,
+}
+
+impl Frames {
+    fn timeout(&self, now: Instant, normal: i32) -> i32 {
+        if self.waiting
+            && let Some(next) = self.next
+        {
+            let ns = next.saturating_duration_since(now).as_nanos();
+            return normal.min(ns.div_ceil(1_000_000) as i32);
+        }
+        normal
+    }
+
+    fn ready(&mut self, now: Instant, output: bool, urgent: bool) -> bool {
+        self.waiting |= output;
+        if urgent {
+            // Flush prior damage without throttling the following echo.
+            self.next = None;
+            return std::mem::take(&mut self.waiting);
+        }
+        if !self.waiting || self.next.is_some_and(|next| now < next) {
+            return false;
+        }
+        self.waiting = false;
+        self.next = Some(now + Duration::from_millis(8));
+        true
+    }
+}
+
 struct Pane {
     // At most one user action. Keep the unaccepted suffix, not a deadline
     // that would forcibly terminate a healthy but temporarily busy shell.
@@ -261,11 +300,13 @@ struct Pane {
     source: Result<Source>,
     answer: CString,
     serial: u64,
+    frames: Frames,
     size: [u16; 2],
 }
 
 impl Pane {
     fn step(&mut self, wake: RawFd, action: Option<Action>) -> Result<Option<Value>> {
+        let interactive = action.is_some() || !self.pending.is_empty() || self.serial == 0;
         let source = self.source.as_mut().map_err(|e| bad(&e.to_string()))?;
         let dirty = if let Some(action) = action {
             match source.act(action, &mut self.pending) {
@@ -284,7 +325,7 @@ impl Pane {
             }
         } else {
             if self.serial > 0 || matches!(source, Source::Remote(_)) {
-                source.wait(wake, !self.pending.is_empty())?;
+                source.wait(wake, !self.pending.is_empty(), &self.frames)?;
             }
             false
         };
@@ -323,10 +364,15 @@ impl Pane {
                     }
                     changed = true;
                 }
-                if !changed && running == d.desktop().status.is_none() {
+                let ended = d.ended();
+                let lifecycle = ended || running != d.desktop().status.is_none();
+                if !self.frames.ready(
+                    Instant::now(),
+                    changed || lifecycle,
+                    (interactive && self.pending.is_empty()) || lifecycle,
+                ) {
                     return Ok(None);
                 }
-                let ended = d.ended();
                 let mut status = d.status()?;
                 if ended {
                     let end = Instant::now() + Duration::from_millis(250);
@@ -419,6 +465,7 @@ unsafe extern "C" fn kajo_pane_open(raw: *const c_char) -> *mut Pane {
         pending: Vec::new(),
         answer: CString::default(),
         serial: 0,
+        frames: Frames::default(),
         size: [0, 0],
     }))
 }
@@ -470,8 +517,36 @@ mod tests {
             pending: Vec::new(),
             answer: CString::default(),
             serial: 0,
+            frames: Frames::default(),
             size: [0, 0],
         }
+    }
+
+    #[test]
+    fn a_quiet_tail_flushes_and_input_reopens_the_next_frame() {
+        let t = Instant::now();
+        let mut frames = Frames::default();
+        assert!(frames.ready(t, true, false));
+        // A single frame does not start a timer. New output is folded
+        // into one pending frame, without moving the deadline.
+        assert_eq!(frames.timeout(t, 500), 500);
+        assert!(!frames.ready(t, true, false));
+        assert_eq!(frames.timeout(t, 5), 5);
+        let almost = t + Duration::from_micros(7500);
+        assert!(!frames.ready(almost, true, false));
+        assert_eq!(frames.timeout(almost, 500), 1);
+        let due = t + Duration::from_millis(8);
+        assert_eq!(frames.timeout(due, 500), 0);
+        assert!(frames.ready(due, false, false));
+        assert!(!frames.ready(due, false, false));
+        assert_eq!(frames.timeout(due, 500), 500);
+
+        assert!(!frames.ready(due, true, false));
+        // Queued input flushes any prior damage. Its echo, arriving on
+        // the next read, must not inherit the previous frame's deadline.
+        assert!(frames.ready(due, false, true));
+        assert!(frames.ready(due, true, false));
+        assert!(frames.ready(due, true, true));
     }
 
     #[test]

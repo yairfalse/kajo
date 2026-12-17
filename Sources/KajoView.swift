@@ -434,6 +434,11 @@ struct KajoView: View {
                         Text(node.value).foregroundStyle(Color(nsColor: InstrumentStyle.detail))
                     }.font(.system(size: 12, design: .monospaced)).textSelection(.enabled)
                 }.padding(.horizontal, 12).padding(.vertical, 8) }
+#if KAJO_NATIVE
+                .onChange(of: tree.id, initial: true) { _, id in
+                    if Probe.current == .native { KajoApp.observeInspector(id) }
+                }
+#endif
             } else {
                 ScrollView([.vertical, .horizontal]) {
                     Text(inspector.text).font(.system(size: 12, design: .monospaced)).textSelection(.enabled)

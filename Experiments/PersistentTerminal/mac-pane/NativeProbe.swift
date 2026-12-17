@@ -9,6 +9,8 @@ extension KajoApp {
             do {
                 if Probe.current == .reference {
                     try await verifyReference(window)
+                } else if let load = Probe.nativeLoad {
+                    try await verifyLoad(window, load)
                 } else {
                     try await verifyNative(window)
                     try await verifyHosted(window)
@@ -69,6 +71,140 @@ extension KajoApp {
         pane.copySelection(to: board)
         guard board.string(forType: .string) == sample else { throw KajoError("Copy changed line breaks") }
         print("PASS soft wrap and full-width hard break in find and copy")
+    }
+
+    // Reached from the visible SwiftUI result pane, not the inspector's
+    // background completion. This is a view update, not display scanout.
+    private static var observedInspector: UUID?
+    private static var inspections = 0
+
+    static func observeInspector(_ id: UUID) {
+        guard observedInspector != id else { return }
+        observedInspector = id
+        inspections += 1
+    }
+
+    private func verifyLoad(_ window: NSWindow, _ load: String) async throws {
+        let deck = model.terminals
+        guard ["quiet", "flood", "inspect", "both"].contains(load),
+              let origin = deck.active, let pane = origin.native else { throw KajoError("Unknown pane workload") }
+        let flood = load == "flood" || load == "both"
+        let inspect = load == "inspect" || load == "both"
+        try await wait("first shell") { pane.presented && pane.content.contains("%") }
+        try deck.openShell(probe: true, split: true, stacked: true)
+        guard let peer = deck.active?.native else { throw KajoError("No second shell") }
+        try await wait("second shell") { peer.presented && peer.content.contains("%") }
+        deck.focusOtherPane()
+        model.kind = .json
+        let inputs = [768, 769].map { n in
+            "[" + (0..<n).map { "{\"id\":\($0),\"state\":\"running\"}" }.joined(separator: ",") + "]"
+        }
+        model.selection = inputs[0]
+        model.inspect()
+        try await wait("live JSON tree") {
+            model.inspector?.tree?.children.count == 768 && Self.observedInspector == model.inspector?.tree?.id
+                && pane.presented && peer.presented && window.firstResponder === pane
+        }
+        pane.text("PS1='K> '; unset RPROMPT; printf '\\033[2J\\033[H'\r")
+        try await wait("clean load prompt") { pane.presented && pane.content.contains("K>") && !pane.content.contains("PS1=") }
+        guard let screen = pane.cut?.screen, screen.columns >= 46 else { throw KajoError("Typing pane too narrow") }
+        func line() -> Int? {
+            // The final row may contain just a prefix of the next number.
+            peer.cut?.text.dropLast().reversed().lazy.compactMap { Int($0) }.first
+        }
+        if flood {
+            // macOS seq defaults to scientific notation after 999999.
+            peer.text("exec /usr/bin/seq -f '%.0f' 1 50000000\r")
+            try await wait("numbered output") { line().map { $0 > 500 } == true && peer.drawn > 0 }
+        }
+        let initialTree = Self.observedInspector
+        var index = 0
+        let refresh = Task { @MainActor in
+            while inspect && !Task.isCancelled {
+                if !model.busy, let tree = model.inspector?.tree, Self.observedInspector == tree.id {
+                    index = 1 - index
+                    model.selection = inputs[index]
+                    model.inspect()
+                }
+                try await Task.sleep(for: .milliseconds(32))
+            }
+        }
+        defer { refresh.cancel() }
+        try await Task.sleep(for: .milliseconds(300))
+        var oldTree = Self.observedInspector
+        var oldDraw = peer.drawn
+        var oldLine = line()
+        let initialCount = peer.traceCount
+        let first = oldLine.map(String.init) ?? "-"
+        let initialUpdates = Self.inspections
+        guard !inspect || oldTree != initialTree else { throw KajoError("Inspector did not start") }
+        func checkView(_ i: Int) throws {
+            guard window.occlusionState.contains(.visible), window.firstResponder === pane,
+                  pane.window === window, peer.window === window,
+                  !peer.visibleRect.isEmpty, !pane.visibleRect.isEmpty else {
+                throw KajoError("Sample \(i): visible \(window.occlusionState.contains(.visible)), "
+                    + "focused \(window.firstResponder === pane), mounted \(pane.window === window && peer.window === window)")
+            }
+            guard pane.cut?.screen.columns == screen.columns, pane.cut?.screen.rows == screen.rows else {
+                throw KajoError("Grid changed at sample \(i)")
+            }
+        }
+        let start = DispatchTime.now().uptimeNanoseconds
+        var echoes = [UInt64](), elapsed = [UInt64]()
+        print("load \(load) grid \(screen.columns)x\(screen.rows) n=40 period_us=97000")
+        print("start line=\(first) frame=\(oldDraw)")
+        print("sample wake-us dispatch-us worker-us decode-us main-wait-us draw-path-us echo-us total-us line frame draws inspections")
+        for i in 1...40 {
+            let due = start + UInt64(i) * 97_000_000
+            guard DispatchTime.now().uptimeNanoseconds < due else { throw KajoError("Missed input slot \(i)") }
+            // Timestamp arrival independently of the main actor. Task.sleep
+            // can add several milliseconds of slack even on an idle desktop.
+            let timer = DispatchSource.makeTimerSource(flags: .strict, queue: .global(qos: .userInitiated))
+            let wake: UInt64 = await withCheckedContinuation { tick in
+                timer.setEventHandler { tick.resume(returning: DispatchTime.now().uptimeNanoseconds) }
+                timer.schedule(deadline: DispatchTime(uptimeNanoseconds: due), leeway: .nanoseconds(0))
+                timer.activate()
+            }
+            timer.cancel()
+            let marker = "K> " + String(repeating: "x", count: i)
+            try checkView(i)
+            let sent = DispatchTime.now().uptimeNanoseconds
+            pane.text("x")
+            do {
+                try await wait("loaded echo \(i)") {
+                    pane.presented && pane.drawTime >= sent && pane.cut?.text.contains(marker) == true
+                }
+            } catch {
+                try checkView(i)
+                throw KajoError("Echo \(i): received \(pane.cut?.text.contains(marker) == true), "
+                    + "drawn \(pane.drawn)/\(pane.cut?.id ?? 0)")
+            }
+            try checkView(i)
+            let t = pane.traceDraw
+            let currentLine = line()
+            let completed = Self.inspections - initialUpdates
+            if flood {
+                guard let oldLine, let currentLine, currentLine > oldLine, peer.drawn > oldDraw else {
+                    throw KajoError("Flood stopped or lost its line counter at sample \(i)")
+                }
+            }
+            guard t.count == 7, t == t.sorted(), t[0] >= sent, sent >= wake, wake >= due, t[6] == pane.drawTime
+            else { throw KajoError("Invalid timestamps at sample \(i)") }
+            guard model.resultVisible, let tree = Self.observedInspector, !inspect || tree != oldTree
+            else { throw KajoError("Inspector stalled at sample \(i) after \(completed) updates") }
+            let stages = [wake - due, sent - wake, t[0] - sent, t[1] - t[0], t[2] - t[1], t[6] - t[2], t[6] - sent, t[6] - due]
+            print("\(i) " + stages.map { String($0 / 1000) }.joined(separator: " ")
+                  + " \(currentLine.map(String.init) ?? "-") \(peer.drawn) \(peer.traceCount - initialCount) \(completed)")
+            oldTree = tree
+            oldDraw = peer.drawn
+            oldLine = currentLine
+            echoes.append(t[6] - sent)
+            elapsed.append(t[6] - due)
+        }
+        for (name, sample) in [("echo", echoes), ("scheduled", elapsed)] {
+            let s = sample.sorted()
+            print("load \(load) \(name) us p50 \(s[19]/1000) p95 \(s[37]/1000) max \(s[39]/1000)")
+        }
     }
 
     private func verifyNative(_ window: NSWindow) async throws {
