@@ -353,8 +353,29 @@ extension KajoApp {
         try await wait("preserved shell") { replacement.content.contains("original:\(pid):survived") }
         let board = NSPasteboard.withUniqueName()
         defer { board.releaseGlobally() }
-        // Check the actual delimiters and the ZWJ bytes, not just echo.
         try await checkWraps(replacement, board)
+        // Move only the cursor. Neither row's text will force AppKit to
+        // restore it, so both the old and new cursor must be invalidated.
+        let pause = "dd bs=1 count=1 of=/dev/null 2>/dev/null"
+        replacement.text("stty raw -echo; printf '\\033[2J\\033[Hmove-%d' 42; \(pause); "
+            + "printf '\\033[6;1H'; \(pause); stty sane; printf 'moved-%d\\n' 42\r")
+        try await wait("hosted cursor at start") {
+            replacement.presented && replacement.cut?.text.first == "move-42" && replacement.cut?.screen.cursorY == 0
+        }
+        let prior = replacement.cursor
+        let lines = replacement.cut?.screen.lines
+        replacement.text("x")
+        try await wait("hosted cursor-only draw") {
+            replacement.presented && replacement.cut?.screen.cursorY == 5
+        }
+        guard replacement.cut?.screen.lines == lines, replacement.traceRect.contains(prior),
+              replacement.traceRect.contains(replacement.cursor) else {
+            throw KajoError("Cursor-only damage missed a row: \(replacement.traceRect)")
+        }
+        replacement.text("y")
+        try await wait("hosted cursor test done") { replacement.content.contains("moved-42") }
+        print("PASS hosted cursor-only draw covers both positions")
+        // Check the actual delimiters and the ZWJ bytes, not just echo.
         let payload = "👩‍💻\nb"
         let bytes = Array(("\u{1b}[200~" + payload + "\u{1b}[201~").utf8)
         replacement.text("stty raw -echo; printf '\\033[?2004hready-%d\\r\\n' 42; dd bs=1 count=\(bytes.count) 2>/dev/null | od -An -tx1; stty sane\r")

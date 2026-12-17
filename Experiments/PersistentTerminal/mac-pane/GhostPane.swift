@@ -333,7 +333,7 @@ final class GhostPane: NSView, NSTextInputClient {
         actualRange?.pointee = range
         return NSAttributedString(string: String(marked[r]))
     }
-    private var cursor: NSRect {
+    var cursor: NSRect {
         let cell = painter.cell
         return NSRect(x: CGFloat(cut?.screen.cursorX ?? 0) * cell.width,
                       y: CGFloat(cut?.screen.cursorY ?? 0) * cell.height, width: cell.width, height: cell.height)
