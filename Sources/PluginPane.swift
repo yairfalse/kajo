@@ -533,7 +533,7 @@ extension Workshop {
         let follows = command.follows
         let input: PluginValue
         if command.context.needsSelection {
-            guard let text = session?.terminal.getSelection(), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            guard let text = session?.selection(), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 status = "Select text in the active terminal first."; terminals.focus(); return
             }
             input = .string(text)
@@ -642,7 +642,7 @@ extension Workshop {
         pluginError = nil
         let original = pluginPages.first
         let focusPane = graph == nil || !focus ? nil : terminals.active
-        let focusWindow = focusPane?.terminal.window
+        let focusWindow = focusPane?.surface.window
         let firstResponder = focusWindow?.firstResponder
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let result = Result {

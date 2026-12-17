@@ -1,0 +1,551 @@
+//! Experimental AppKit adapter. One background thread owns this value from
+//! open through drop. Only decoded rows cross into the native view.
+use super::*;
+use crate::Direct;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::ffi::{CStr, CString, c_char};
+use std::os::fd::{AsRawFd, RawFd};
+
+#[derive(Deserialize)]
+struct Launch {
+    program: String,
+    args: Vec<String>,
+    directory: String,
+    environment: std::collections::BTreeMap<String, String>,
+    attach: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Action {
+    Input(String),
+    Paste(String),
+    Key(String),
+    Mouse(u8, bool, u16, u16),
+    Size(u16, u16),
+    Focus(bool),
+}
+
+struct Hosted {
+    link: Option<Link>,
+    wake: UnixStream,
+    rx: mpsc::Receiver<Tagged>,
+    core: Session,
+    generation: u64,
+    renew: Instant,
+    notice: Option<String>,
+    previous: Vec<Arc<view::PaintedRow>>,
+}
+impl Hosted {
+    fn open(handle: &str) -> Result<Self> {
+        let (notify, wake) = UnixStream::pair()?;
+        wake.set_nonblocking(true)?;
+        let (tx, rx) = mpsc::sync_channel(8);
+        let mut core = Session::default();
+        let generation = core.attach();
+        let mut child = Command::new(env::current_exe()?.with_file_name("kajo-host"))
+            .arg("rpc")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        // Swift's process does not run Rust's SIGPIPE initialization. Suppress
+        // it only on our pipe, including the very first handshake write.
+        let fd = child.stdin.as_ref().unwrap().as_raw_fd();
+        if unsafe { libc::fcntl(fd, libc::F_SETNOSIGPIPE, 1) } == -1
+            || unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) } == -1
+        {
+            let err = std::io::Error::last_os_error();
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(err);
+        }
+        let link = link_child(child, handle, "control", generation, &tx, &notify)?;
+        Ok(Self {
+            link: Some(link),
+            wake,
+            rx,
+            core,
+            generation,
+            renew: Instant::now(),
+            notice: None,
+            previous: Vec::new(),
+        })
+    }
+    fn send(&mut self, op: u8, bytes: &[u8]) -> Result<()> {
+        if !self.core.controls() {
+            return Err(bad("hosted pane has no control"));
+        }
+        if send(self.link.as_mut().unwrap().writer(), op, 0, bytes).is_err() {
+            // The input pipe can close before the final screen arrives.
+            // The CLI's drain checks the sequence and requires an actual END.
+            if !drain_end(&self.rx, self.generation, &mut self.core, self.generation)? {
+                return Err(bad("Relay write failed; input delivery unknown."));
+            }
+        }
+        Ok(())
+    }
+    fn receive(&mut self) -> Result<bool> {
+        if self.core.controls() && self.renew.elapsed() >= Duration::from_secs(1) {
+            self.send(RENEW, &[])?;
+            self.renew = Instant::now();
+        }
+        if matches!(self.core.replica.status(), view::Status::Ended { .. }) {
+            return Ok(true);
+        }
+        let mut changed = false;
+        for _ in 0..8 {
+            match self.wake.read(&mut [0]) {
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Ok(1) => (),
+                _ => return Err(bad("host disconnected; delivery unknown")),
+            }
+            let (n, f) = self.rx.recv().map_err(|_| bad("host disconnected"))?;
+            let (k, seq, p) = f.map_err(|_| bad("host disconnected; delivery unknown"))?;
+            if k == ERR && self.core.acknowledged_role().is_none() {
+                return Err(bad(&format!("Could not take control: {}", clean(&p))));
+            }
+            match self.core.frame(n, k, seq, &p) {
+                Event::Screen => changed = true,
+                Event::Role(_) if self.core.controls() => changed = true,
+                Event::End => return Ok(true),
+                Event::Refusal(_) => {
+                    self.notice = Some(format!("Host input may be partial. {}", clean(&p)));
+                }
+                Event::Lost(_, why) => {
+                    return Err(bad(&format!(
+                        "Disconnected; input delivery unknown. {}",
+                        clean(why.as_bytes())
+                    )));
+                }
+                Event::Role(_) => return Err(bad("Control lost; input delivery unknown.")),
+                _ => (),
+            }
+        }
+        Ok(changed && self.core.controls())
+    }
+}
+impl Drop for Hosted {
+    fn drop(&mut self) {
+        if let Some(mut link) = self.link.take() {
+            if self.core.controls() {
+                let _ = send(link.writer(), RELEASE, 0, &[]);
+            }
+            let _ = link.finish();
+        }
+    }
+}
+
+enum Source {
+    Local(Direct),
+    Remote(Box<Hosted>),
+}
+impl Source {
+    fn open(config: Launch) -> Result<Self> {
+        if let Some(handle) = config.attach {
+            return Hosted::open(&handle).map(Box::new).map(Self::Remote);
+        }
+        let mut command = Command::new(config.program);
+        command
+            .args(config.args)
+            .current_dir(config.directory)
+            .env_clear()
+            .envs(config.environment);
+        Direct::spawn(command).map(Self::Local)
+    }
+
+    fn wait(&mut self, wake: RawFd, pending: bool) -> Result<()> {
+        let (fd, timeout) = match self {
+            Self::Local(d) => {
+                let e = d.desktop();
+                let timeout = if e.term.pending_replies().is_empty() {
+                    500
+                } else {
+                    5
+                };
+                (e.master.as_raw_fd(), timeout)
+            }
+            Self::Remote(h) => (h.wake.as_raw_fd(), 500),
+        };
+        let mut fds = [fd, wake].map(|fd| libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        if pending {
+            fds[0].events |= libc::POLLOUT;
+            // Do not spin on more input behind an unwritten suffix. Closing
+            // the wake pipe still interrupts the wait with POLLHUP.
+            fds[1].events = 0;
+        }
+        // Both descriptors are borrowed and stay open on the calling thread.
+        if unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout) } < 0 {
+            let e = std::io::Error::last_os_error();
+            if e.kind() != std::io::ErrorKind::Interrupted {
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    fn act(&mut self, action: Action, pending: &mut Vec<u8>) -> Result<bool> {
+        match action {
+            Action::Size(c, r) => {
+                match self {
+                    Self::Local(d) => d.resize(c, r)?,
+                    Self::Remote(h) => {
+                        h.send(SIZE, &[c.to_le_bytes(), r.to_le_bytes()].concat())?
+                    }
+                }
+                return Ok(true);
+            }
+            Action::Mouse(button, release, x, y) => match self {
+                Self::Local(d) => {
+                    // A queued pointer may outlive the TUI or its geometry.
+                    let screen = d.desktop().term.screen()?;
+                    if screen.tracking != 0 && x <= screen.cols && y <= screen.rows {
+                        *pending = d.desktop().mouse_bytes(button, release.into(), x, y)?;
+                    }
+                }
+                Self::Remote(h) => {
+                    let mut b = vec![button, release.into()];
+                    b.extend(x.to_le_bytes());
+                    b.extend(y.to_le_bytes());
+                    h.send(MOUSE, &b)?
+                }
+            },
+            Action::Key(k) => match self {
+                Self::Local(d) => *pending = d.desktop().key_bytes(k.as_bytes())?,
+                Self::Remote(h) => h.send(KEY, k.as_bytes())?,
+            },
+            Action::Focus(focused) => {
+                if let Self::Local(d) = self
+                    && d.desktop().term.focus_reporting()?
+                {
+                    pending.extend_from_slice(if focused { b"\x1b[I" } else { b"\x1b[O" });
+                }
+            }
+            Action::Input(s) => match self {
+                Self::Local(_) => *pending = s.into_bytes(),
+                Self::Remote(h) => h.send(INPUT, s.as_bytes())?,
+            },
+            Action::Paste(s) => {
+                submittable(s.as_bytes()).map_err(bad)?;
+                match self {
+                    Self::Local(d) => {
+                        *pending = d.paste_bytes(s.as_bytes())?;
+                    }
+                    Self::Remote(h) => {
+                        // One lease check, one mode snapshot, one owner write.
+                        // An older owner refuses the unknown key without typing.
+                        h.send(KEY, &[b"paste:", s.as_bytes()].concat())?;
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
+}
+
+struct Pane {
+    // At most one user action. Keep the unaccepted suffix, not a deadline
+    // that would forcibly terminate a healthy but temporarily busy shell.
+    pending: Vec<u8>,
+    source: Result<Source>,
+    answer: CString,
+    serial: u64,
+    size: [u16; 2],
+}
+
+impl Pane {
+    fn step(&mut self, wake: RawFd, action: Option<Action>) -> Result<Option<Value>> {
+        let source = self.source.as_mut().map_err(|e| bad(&e.to_string()))?;
+        let dirty = if let Some(action) = action {
+            match source.act(action, &mut self.pending) {
+                Ok(changed) => changed,
+                Err(error) => match source {
+                    // Closing input does not close the read half. Drain through
+                    // EOF even when a queued resize lost the race to exit.
+                    Source::Local(d) => {
+                        if !d.ended() && d.status()?.is_none() {
+                            return Err(error);
+                        }
+                        true
+                    }
+                    _ => return Err(error),
+                },
+            }
+        } else {
+            if self.serial > 0 || matches!(source, Source::Remote(_)) {
+                source.wait(wake, !self.pending.is_empty())?;
+            }
+            false
+        };
+        let mut indices = Vec::new();
+        let mut notice = None;
+        let mut text = Vec::new();
+        let mut lines = Vec::new();
+        let mut push = |y: usize, row: &view::PaintedRow| {
+            indices.push(y);
+            text.push(row.text.clone());
+            lines.push(compact(&row.runs));
+        };
+        let mut exit = None;
+        let mut reaped = false;
+        let (pid, shape, ended, m) = match source {
+            Source::Local(d) => {
+                let running = d.desktop().status.is_none();
+                let mut changed = dirty || self.serial == 0;
+                if !self.pending.is_empty() {
+                    match d.try_input(&self.pending) {
+                        Ok(written) => {
+                            self.pending.drain(..written);
+                        }
+                        Err(e) => {
+                            if d.status()?.is_none() && !d.ended() {
+                                return Err(e);
+                            }
+                            self.pending.clear();
+                            changed = true;
+                        }
+                    }
+                }
+                for _ in 0..32 {
+                    if !d.pump(Duration::ZERO)? {
+                        break;
+                    }
+                    changed = true;
+                }
+                if !changed && running == d.desktop().status.is_none() {
+                    return Ok(None);
+                }
+                let ended = d.ended();
+                let mut status = d.status()?;
+                if ended {
+                    let end = Instant::now() + Duration::from_millis(250);
+                    while status.is_none() && Instant::now() < end {
+                        thread::sleep(Duration::from_millis(5));
+                        status = d.status()?;
+                    }
+                }
+                reaped = status.is_some();
+                exit = status.and_then(|s| s.code());
+                let pid = if status.is_none() { d.pid() } else { 0 };
+                let shape = d.desktop().term.pointer()?;
+                let cut = d.present()?;
+                for y in cut.repaint() {
+                    let row = view::PaintedRow::at(cut.grid, y)
+                        .ok_or_else(|| bad("invalid paint damage"))?;
+                    push(y, &row);
+                }
+                (pid, shape, ended, cut.grid.meta)
+            }
+            Source::Remote(h) => {
+                let ready = h.receive()?;
+                notice = h.notice.take();
+                if !ready {
+                    return Ok(notice.map(|message| json!({"notice":message})));
+                }
+                let m = h.core.replica.grid().meta;
+                let next = h.core.replica.painted_rows();
+                for (y, row) in next.iter().enumerate() {
+                    if self.size != m[..2]
+                        || !h.previous.get(y).is_some_and(|old| Arc::ptr_eq(old, row))
+                    {
+                        push(y, row);
+                    }
+                }
+                h.previous = next;
+                (
+                    0,
+                    8,
+                    matches!(h.core.replica.status(), view::Status::Ended { .. }),
+                    m,
+                )
+            }
+        };
+        self.serial += 1;
+        let full = self.size != m[..2];
+        self.size = [m[0], m[1]];
+        let mut event = json!({
+            "frame": self.serial, "pid": pid, "exit":exit, "reaped":reaped, "notice":notice, "pointer": shape, "mouse": m[9],
+            "columns": m[0], "rows": m[1], "cursor": [m[2],m[3]], "cursor_visible": m[5]==1,
+            "status": if ended {"ended"} else {"live"}, "text": text, "runs": lines,
+        });
+        if !full {
+            event["changed"] = indices.into()
+        }
+        Ok(Some(event))
+    }
+}
+
+fn compact(runs: &[view::Run]) -> Value {
+    let mut out = Vec::with_capacity(1 + 6 * runs.len());
+    out.push(6.into());
+    for r in runs {
+        out.extend([
+            r.x.into(),
+            r.text.clone().into(),
+            r.span.unwrap_or(0).into(),
+            r.flags.into(),
+        ]);
+        for color in [r.fg, r.bg] {
+            out.push(
+                color
+                    .map_or(-1, |[r, g, b]| i32::from_be_bytes([0, r, g, b]))
+                    .into(),
+            )
+        }
+    }
+    Value::Array(out)
+}
+
+// SAFETY contract in pane.h: strings are borrowed for a call, the handle
+// is confined to its owning worker, and the reply lasts until the next call.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn kajo_pane_open(raw: *const c_char) -> *mut Pane {
+    let source = serde_json::from_slice(unsafe { CStr::from_ptr(raw) }.to_bytes())
+        .map_err(Into::into)
+        .and_then(Source::open);
+    Box::into_raw(Box::new(Pane {
+        source,
+        pending: Vec::new(),
+        answer: CString::default(),
+        serial: 0,
+        size: [0, 0],
+    }))
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn kajo_pane_pending(p: *const Pane) -> bool {
+    !unsafe { &*p }.pending.is_empty()
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn kajo_pane_step(p: *mut Pane, wake: i32, raw: *const c_char) -> *const c_char {
+    let pane = unsafe { &mut *p };
+    let result = (|| -> Result<_> {
+        let action = if raw.is_null() {
+            None
+        } else {
+            Some(serde_json::from_slice(
+                unsafe { CStr::from_ptr(raw) }.to_bytes(),
+            )?)
+        };
+        pane.step(wake, action)
+    })();
+    let value = match result {
+        Ok(None) => return std::ptr::null(),
+        Ok(Some(v)) => v,
+        Err(e) => json!({"error":e.to_string()}),
+    };
+    pane.answer = CString::new(value.to_string()).expect("JSON escapes NULs");
+    pane.answer.as_ptr()
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn kajo_pane_close(p: *mut Pane) {
+    drop(unsafe { Box::from_raw(p) })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shell(script: &str) -> Result<Direct> {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", script]);
+        Direct::spawn(cmd)
+    }
+
+    fn pane(d: Direct) -> Pane {
+        Pane {
+            source: Ok(Source::Local(d)),
+            pending: Vec::new(),
+            answer: CString::default(),
+            serial: 0,
+            size: [0, 0],
+        }
+    }
+
+    #[test]
+    fn a_silent_shell_announces_its_pid_before_its_first_byte() -> Result<()> {
+        let d = shell("exec sleep 3")?;
+        let pid = d.pid();
+        let mut p = pane(d);
+        assert_eq!(p.step(-1, None)?.unwrap()["pid"], pid);
+        Ok(())
+    }
+
+    #[test]
+    fn a_paused_reader_does_not_lose_the_pane_or_repeat_an_input_prefix() -> Result<()> {
+        let mut p = pane(shell(
+            "stty raw -echo; printf READY; sleep 3; dd bs=1 count=16384 2>/dev/null | cksum",
+        )?);
+        let limit = Instant::now() + Duration::from_secs(8);
+        loop {
+            assert!(Instant::now() < limit);
+            if p.step(-1, None)?.is_some_and(|v| v["text"][0] == "READY") {
+                break;
+            }
+        }
+        let mut expected = Command::new("cksum")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let bytes = "a".repeat(8192) + &"b".repeat(8192);
+        expected.stdin.take().unwrap().write_all(bytes.as_bytes())?;
+        let output = expected.wait_with_output()?;
+        assert!(output.status.success());
+        let checksum = String::from_utf8(output.stdout).unwrap();
+        let mut frame = p.step(-1, Some(Action::Paste(bytes)))?;
+        let mut line = String::new();
+        loop {
+            if let Some(v) = frame {
+                if let Some(s) = v["text"][0].as_str() {
+                    line = s.to_owned()
+                }
+                if v["status"] == "ended" {
+                    break;
+                }
+            }
+            assert!(Instant::now() < limit);
+            frame = p.step(-1, None)?;
+        }
+        assert_eq!(line, format!("READY{}", checksum.trim()));
+        Ok(())
+    }
+
+    #[test]
+    fn a_single_host_request_brackets_the_whole_validated_paste() -> Result<()> {
+        let mut d = shell("stty raw -echo; printf '\\033[?2004h'; exec cat")?;
+        assert!(d.pump(Duration::from_secs(2))?);
+        let e = d.desktop();
+        assert!(e.key(b"paste:evil\x1b[201~").is_err());
+        e.key(b"paste:a\nb")?;
+        let mut b = [0; 15];
+        let mut read = 0;
+        while read < b.len() {
+            let n = crate::execution::read_pty(&e.master, &mut b[read..], 2000)?.unwrap();
+            assert_ne!(n, 0);
+            read += n;
+        }
+        assert_eq!(&b, b"\x1b[200~a\nb\x1b[201~");
+        Ok(())
+    }
+
+    #[test]
+    fn a_resize_after_leader_exit_keeps_the_final_screen() -> Result<()> {
+        let mut d = shell("printf last; exit 7")?;
+        let end = Instant::now() + Duration::from_secs(2);
+        while d.status()?.is_none() {
+            assert!(Instant::now() < end);
+            d.pump(Duration::from_millis(5))?;
+        }
+        let mut pane = pane(d);
+        let frame = pane.step(-1, Some(Action::Size(40, 12)))?.unwrap();
+        assert_eq!(frame["text"][0], "last");
+        assert_eq!(frame["status"], "ended");
+        assert_eq!(frame["exit"], 7);
+        Ok(())
+    }
+}

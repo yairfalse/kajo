@@ -408,7 +408,7 @@ final class Painter {
         ctx.restoreGState()
     }
 
-    private func bitmap(_ size: CGSize) -> CGContext? {
+    func bitmap(_ size: CGSize) -> CGContext? {
         let ctx = CGContext(
             data: nil, width: max(1, Int((size.width * scale).rounded())),
             height: max(1, Int((size.height * scale).rounded())), bitsPerComponent: 8, bytesPerRow: 0,

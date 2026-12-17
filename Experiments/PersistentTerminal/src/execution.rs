@@ -115,10 +115,21 @@ impl Execution {
     }
 
     pub fn key(&mut self, key: &[u8]) -> Result<()> {
+        if let Some(text) = key.strip_prefix(b"paste:") {
+            return self.input(&self.paste_bytes(text)?);
+        }
         self.input(&self.key_bytes(key)?)
     }
 
-    fn key_bytes(&self, key: &[u8]) -> Result<Vec<u8>> {
+    fn paste_bytes(&self, text: &[u8]) -> Result<Vec<u8>> {
+        super::protocol::submittable(text).map_err(bad)?;
+        let mut bytes = self.key_bytes(b"paste-start")?;
+        bytes.extend_from_slice(text);
+        bytes.extend(self.key_bytes(b"paste-end")?);
+        Ok(bytes)
+    }
+
+    pub(super) fn key_bytes(&self, key: &[u8]) -> Result<Vec<u8>> {
         let app = self.term.application_cursor()?;
         let bytes = match key {
             [k @ (b'A' | b'B' | b'C' | b'D' | b'H' | b'F')] => {
@@ -134,6 +145,10 @@ impl Execution {
     }
 
     pub fn mouse(&mut self, button: u8, end: u8, x: u16, y: u16) -> Result<()> {
+        self.input(&self.mouse_bytes(button, end, x, y)?)
+    }
+
+    pub(super) fn mouse_bytes(&self, button: u8, end: u8, x: u16, y: u16) -> Result<Vec<u8>> {
         let meta = self.term.screen()?;
         if button > 127
             || end > 1
@@ -161,7 +176,7 @@ impl Execution {
             ]
         };
 
-        self.input(&bytes)
+        Ok(bytes)
     }
 
     pub fn resize(&mut self, c: u16, rows: u16) -> Result<()> {
@@ -289,6 +304,11 @@ pub struct Direct {
 }
 
 impl Direct {
+    #[cfg(target_os = "macos")]
+    pub(super) fn desktop(&mut self) -> &mut Execution {
+        self.inner.as_mut().unwrap()
+    }
+
     pub fn spawn(cmd: Command) -> Result<Self> {
         Ok(Self {
             inner: Some(Execution::spawn(cmd)?),
@@ -393,12 +413,7 @@ impl Direct {
     /// during the paste must not remove its closing delimiter.
     pub fn paste_bytes(&mut self, text: &[u8]) -> Result<Vec<u8>> {
         // A pasted delimiter must never be able to end the bracket early.
-        super::protocol::submittable(text).map_err(bad)?;
-        let e = self.idle()?;
-        let mut bytes = e.key_bytes(b"paste-start")?;
-        bytes.extend_from_slice(text);
-        bytes.extend(e.key_bytes(b"paste-end")?);
-        Ok(bytes)
+        self.idle()?.paste_bytes(text)
     }
     /// A cursor key (A/B/C/D/H/F).
     pub fn key(&mut self, key: &[u8]) -> Result<()> {

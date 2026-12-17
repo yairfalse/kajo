@@ -79,6 +79,9 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return nil
         }
         switch probeMode {
+#if KAJO_NATIVE
+        case .native, .reference: runNativeProbe(window)
+#endif
         case .repository: runRepositoryProbe(window)
         case .shortcut: runShortcutProbe(window)
         case .deck: runDeckProbe(window)
@@ -114,7 +117,14 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         return false
     }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        confirmClose() ? .terminateNow : .terminateCancel
+        guard confirmClose() else { return .terminateCancel }
+#if KAJO_NATIVE
+        if PaneWorker.exits.wait(timeout: .now()) == .timedOut {
+            PaneWorker.exits.notify(queue: .main) { sender.reply(toApplicationShouldTerminate: true) }
+            return .terminateLater
+        }
+#endif
+        return .terminateNow
     }
 
     private func confirmClose() -> Bool {
@@ -136,7 +146,11 @@ func runKajo() {
     KajoApp.mainStarted = Date()
     _ = try? LocalTransport.raiseOpenFileLimit()
     let app = NSApplication.shared
+#if KAJO_NATIVE
+    let usual = Probe.current == nil || Probe.current == .launch || Probe.current == .native || Probe.current == .reference
+#else
     let usual = Probe.current == nil || Probe.current == .launch
+#endif
     _ = app.setActivationPolicy(usual ? .regular : .accessory)
     let delegate = KajoApp()
     app.mainMenu = mainMenu(delegate: delegate)

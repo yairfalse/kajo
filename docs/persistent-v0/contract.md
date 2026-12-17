@@ -55,6 +55,16 @@ sequenceDiagram
   Note over B,O: Missing owner is unknown, never a restarted shell.
 ```
 
+The opt-in Mac pane sends a whole clipboard paste as one `KEY` request:
+ASCII `paste:` followed by at most 8,186 bytes of UTF-8 text with the
+same character restrictions as submission. Under a single control check
+the owner validates the text and samples bracketed-paste mode before
+writing the complete encoding (including both delimiters when enabled).
+This is typing, not a submission: partial delivery is possible and is
+never replayed. A host without this key refuses it; there is no fallback
+that sends the payload separately. An unbracketed shell can act on pasted
+newlines. The CLI's existing keys and the submission ledger do not change.
+
 ## Trust and failure boundaries
 
 Same Unix account is the local security principal: owned 0700 catalogue, private socket and 0600 files, same-UID peer checks, owner capability, lifetime file lock. SSH uses authenticated host key, existing account, no PTY, agent/X11/port forwarding or multiplexed SSH connection. SSH config and engine installation must be trusted; a fully authorized remote shell user can run management commands separately. An observation-only view is not a sandbox for a malicious process under the owner UID. No application OSC clipboard, file-mediated graphics or remote command strings are forwarded to the local terminal. Paste/clipboard initiated by the user is different. Resource and transport bounds are not OS CPU/disk quotas.

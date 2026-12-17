@@ -80,9 +80,11 @@ impl Replica {
             .iter_mut()
             .zip(&grid.rows)
             .map(|(slot, bytes)| {
-                Arc::clone(slot.get_or_insert_with(|| {
-                    Arc::new(decode_row::<true, true, true>(bytes, grid.meta[0]))
-                }))
+                Arc::clone(
+                    slot.get_or_insert_with(|| {
+                        Arc::new(PaintedRow::from_cells(bytes, grid.meta[0]))
+                    }),
+                )
             })
             .collect()
     }
@@ -265,6 +267,19 @@ pub struct PaintedRow {
     pub text: String,
     pub widths: String,
     pub runs: Vec<Run>,
+}
+
+impl PaintedRow {
+    fn from_cells(bytes: &[u8], columns: u16) -> Self {
+        decode_row::<true, true, true>(bytes, columns)
+    }
+
+    /// Decode one damaged row of a local execution's validated presentation.
+    pub fn at(grid: &wire::View, y: usize) -> Option<Self> {
+        grid.rows
+            .get(y)
+            .map(|row| Self::from_cells(row, grid.meta[0]))
+    }
 }
 
 fn decode_row<const TEXT: bool, const WIDTHS: bool, const PAINT: bool>(

@@ -149,6 +149,12 @@ struct TerminalNotice: View {
                 Text("Session ended")
                 Button("New Shell", action: openShell)
             }.foregroundStyle(Color(nsColor: InstrumentStyle.detail))
+        } else {
+#if KAJO_NATIVE
+            if session.native?.attach != nil {
+                Text(session.hasOutput ? "Hosted terminal · Closing this pane detaches" : "Connecting to hosted terminal…")
+            }
+#endif
         }
     }
 }

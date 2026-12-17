@@ -1,0 +1,327 @@
+import AppKit
+
+extension KajoApp {
+    func runNativeProbe(_ window: NSWindow) {
+        NSApplication.shared.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+        Task { @MainActor in
+            var result: Int32 = 0
+            do {
+                if Probe.current == .reference {
+                    try await verifyReference(window)
+                } else {
+                    try await verifyNative(window)
+                    try await verifyHosted(window)
+                }
+            } catch {
+                fputs("FAIL native terminal: \(error); \(model.terminals.active?.failure ?? "")\n", stderr)
+                result = 1
+            }
+            model.terminals.stopAll()
+            let code = result
+            PaneWorker.exits.notify(queue: .main) { exit(code) }
+        }
+    }
+
+    private func wait(_ what: String, until ready: () -> Bool) async throws {
+        let end = ContinuousClock.now.advanced(by: .seconds(8))
+        while !ready() {
+            if ContinuousClock.now >= end { throw KajoError("Timed out: \(what)") }
+            try await Task.sleep(for: .milliseconds(2))
+        }
+    }
+
+    private func verifyReference(_ window: NSWindow) async throws {
+        guard let session = model.terminals.active, let start = Self.mainStarted else {
+            throw KajoError("No reference shell")
+        }
+        let terminal = session.terminal
+        try await wait("SwiftTerm prompt") {
+            session.hasOutput && terminal.isOnScreen && window.firstResponder === terminal
+                && String(decoding: terminal.getBufferAsData(), as: UTF8.self).contains("%")
+        }
+        print("SwiftTerm main to visible prompt check \(Int(Date().timeIntervalSince(start) * 1000)) ms")
+        let times = try await terminal.measureEcho()
+        print(String(format: "SwiftTerm echo n=20: median %.3f ms, p95 %.3f ms", times[10], times[18]))
+        let before = DispatchTime.now().uptimeNanoseconds
+        terminal.send(txt: "\u{15}seq 1 50000 && printf 'finished-%d\\n' 42\r")
+        try await wait("SwiftTerm scroll") {
+            let text = String(decoding: terminal.getBufferAsData(), as: UTF8.self)
+            return text.contains("49999") && text.contains("50000") && text.contains("finished-42")
+        }
+        print("SwiftTerm 50000 lines through buffer read \(Double(DispatchTime.now().uptimeNanoseconds - before)/1e6) ms")
+        try await idleCPU()
+    }
+
+    private func verifyNative(_ window: NSWindow) async throws {
+        let deck = model.terminals
+        guard let origin = deck.active, let pane = origin.native else { throw KajoError("No native pane") }
+        try await wait("first visible frame") {
+            pane.presented && pane.pid > 0 && pane.window === window && window.firstResponder === pane
+                && window.occlusionState.contains(.visible) && pane.content.contains("%")
+        }
+        let pid = pane.pid
+        guard origin.childDirectory == "/private/tmp", let start = Self.mainStarted else {
+            throw KajoError("Wrong shell directory or no start time")
+        }
+        print("Main to visible prompt check \(Int(Date().timeIntervalSince(start) * 1000)) ms; scale \(window.backingScaleFactor)")
+        pane.text("PS1='K> '; unset RPROMPT; setopt COMBINING_CHARS; printf '\\033[2J\\033[H'\r")
+        try await wait("clean prompt") { pane.content.contains("K>") && !pane.content.contains("PS1=") }
+        var times = [Double]()
+        for count in 1...20 {
+            try await Task.sleep(for: .milliseconds(240))
+            let marker = "K> " + String(repeating: "x", count: count)
+            guard window.occlusionState.contains(.visible) && window.firstResponder === pane else {
+                throw KajoError("Echo \(count): visible \(window.occlusionState.contains(.visible)), focused \(window.firstResponder === pane), key \(window.isKeyWindow), mounted \(pane.window === window)")
+            }
+            let at = DispatchTime.now().uptimeNanoseconds
+            pane.text("x")
+            do {
+                try await wait("drawn echo") { pane.presented && pane.content.contains(marker) && pane.drawTime >= at }
+            } catch {
+                throw KajoError("Echo \(count): received \(pane.content.contains(marker)), drawn \(pane.drawn)/\(pane.cut?.id ?? 0), visible \(window.occlusionState.contains(.visible)), focused \(window.firstResponder === pane)")
+            }
+            times.append(Double(pane.drawTime - at) / 1e6)
+        }
+        times.sort()
+        print(String(format: "Native zsh input to NSView draw, n=20: median %.3f ms, p95 %.3f ms, max %.3f ms",
+                     times[10], times[18], times[19]))
+        guard let erase = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .control,
+              timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "\u{15}",
+              charactersIgnoringModifiers: "u", isARepeat: false, keyCode: 32) else { throw KajoError("No Ctrl-U") }
+        pane.keyDown(with: erase)
+        try await wait("line erase") { !pane.content.contains("K> x") }
+        let draft = "界e\u{301}🙂"
+        let old = pane.cut?.id
+        pane.setMarkedText("X" + draft.dropFirst(), selectedRange: NSRange(location: 1, length: 0),
+                           replacementRange: NSRange(location: NSNotFound, length: 0))
+        pane.setMarkedText("界", selectedRange: NSRange(location: draft.utf16.count, length: 0),
+                           replacementRange: NSRange(location: 0, length: 1))
+        try await Task.sleep(for: .milliseconds(120))
+        guard pane.hasMarkedText(), pane.cut?.id == old, !pane.content.contains(draft),
+              !pane.firstRect(forCharacterRange: pane.markedRange(), actualRange: nil).isEmpty else {
+            throw KajoError("Marked text reached the PTY or lost its candidate rect")
+        }
+        pane.insertText(draft, replacementRange: pane.markedRange())
+        try await wait("composed echo") { pane.presented && pane.content.contains(draft) }
+        guard !pane.hasMarkedText(), pane.find(draft, forward: true), pane.selection == draft,
+              pane.accessibilitySelectedText() == draft, pane.accessibilityRole() == .textArea,
+              (pane.accessibilityValue() as? String)?.contains(draft) == true else {
+            throw KajoError("Unicode find, selection or accessibility mismatch")
+        }
+        for scale: CGFloat in [1, 2, window.backingScaleFactor] {
+            pane.rebuild(scale: scale)
+            try await wait("new backing canvas") { pane.renderedScale == scale && pane.presented }
+        }
+        guard pane.find(draft, forward: true) else { throw KajoError("Scale change lost Unicode") }
+        print("PASS 1x and 2x canvas reconfiguration (software)")
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        pane.copySelection(to: board)
+        guard board.string(forType: .string) == draft else { throw KajoError("Copy changed Unicode") }
+        pane.keyDown(with: erase)
+        try await wait("erase before paste") { !pane.content.contains(draft) }
+        pane.pasteText(from: board)
+        try await wait("paste echo") { pane.content.contains(draft) }
+        pane.text("\u{15}printf '\\033]22;pointer\\007'\r")
+        try await wait("OSC 22") { pane.shape == 3 }
+        pane.text("printf '\\033]22;text\\007'\r")
+        try await wait("restore pointer") { pane.shape == 8 }
+        print("PASS direct context, OSC 22, marked text, CJK, combining mark, emoji, Ctrl-U, copy/paste and accessibility value")
+        pane.text("stty -icanon -echo min 1; printf '\\033[?1000h\\033[?1006h'; dd bs=1 count=9 2>/dev/null | od -An -tx1; printf '\\033[?1000l\\033[?1006l'; stty sane\r")
+        try await wait("mouse mode") { pane.mouseMode == 1 }
+        guard let click = NSEvent.mouseEvent(with: .leftMouseDown, location: pane.convert(NSPoint(x: 1, y: 1), to: nil),
+            modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil,
+            eventNumber: 1, clickCount: 1, pressure: 1) else { throw KajoError("No mouse event") }
+        pane.mouseDown(with: click)
+        try await wait("return from mouse mode") { pane.mouseMode == 0 }
+        let hex = pane.cut?.text.map { $0.split(whereSeparator: \.isWhitespace).joined(separator: " ") } ?? []
+        guard hex.contains("1b 5b 3c 30 3b 31 3b 31 4d") else {
+            throw KajoError("Incorrect mouse bytes: \(hex.filter { $0.hasPrefix("1b ") })")
+        }
+        print("PASS SGR mouse button, column and row on the PTY")
+
+        let initialColumns = pane.cut?.screen.columns
+        model.inspector = try Inspector.inspect(Request(kind: .json, value: "{\"native\":true}"))
+        model.resultVisible = true
+        try await wait("live inspector and PTY resize") {
+            pane.presented && pane.cut?.screen.columns != initialColumns && window.firstResponder === pane
+        }
+        guard let screen = pane.cut?.screen else { throw KajoError("No resized grid") }
+        pane.text("stty size\r")
+        try await wait("kernel PTY size") { pane.content.contains("\(screen.rows) \(screen.columns)") }
+        model.resultVisible = false
+        try await wait("inspector dismissed") { pane.cut?.screen.columns == initialColumns }
+        try deck.openShell(probe: true, split: true)
+        guard let split = deck.active, let peer = split.native else { throw KajoError("No split") }
+        try await wait("mounted split") { peer.pid > 0 && peer.presented && pane.window === window }
+        for _ in 0..<4 {
+            deck.focusOtherPane()
+            try await wait("split focus") { window.firstResponder === deck.active?.surface }
+        }
+        try deck.openShell(probe: true)
+        guard let tab = deck.active, let third = tab.native else { throw KajoError("No tab") }
+        try await wait("new tab") { third.presented && third.pid > 0 }
+        for _ in 0..<6 {
+            for target in [origin, tab] {
+                deck.activate(target)
+                try await wait("tab focus") { window.firstResponder === target.surface }
+            }
+        }
+        deck.close(tab)
+        deck.close(split)
+        deck.activate(origin)
+        try await wait("original pane") { pane.pid == pid && window.firstResponder === pane && pane.presented }
+        try pane.checkInk()
+        print("PASS live JSON inspector, stty resize, split and tab focus, original shell preserved")
+
+        pane.text("vim -Nu NONE -n -i NONE\r")
+        try await wait("Vim") { pane.content.contains("VIM - Vi IMproved") }
+        pane.text("iKAJO-VIM")
+        try await wait("Vim insert") { pane.content.contains("KAJO-VIM") }
+        pane.text("\u{1b}:q!\r")
+        try await wait("Vim exit") { !pane.content.contains("KAJO-VIM") && pane.content.contains("K>") }
+        pane.text("seq 1 200 | less -P 'KAJO-PAGER'\r")
+        try await wait("less") { pane.content.contains("KAJO-PAGER") && pane.content.contains("\n10\n") }
+        pane.text("q")
+        try await wait("less exit") { !pane.content.contains("\n10\n") }
+        pane.text("printf 'one\\ntwo\\n' | fzf --no-mouse --prompt='CHOOSE> ' --no-height\r")
+        try await wait("fzf") { pane.content.contains("CHOOSE>") && pane.content.contains("2/2") }
+        pane.text("two")
+        try await wait("fzf filter") { pane.content.contains("1/2") }
+        pane.text("\r")
+        try await wait("fzf submit") { pane.content.contains("\ntwo\n") }
+        let before = DispatchTime.now().uptimeNanoseconds
+        pane.text("seq 1 50000 && printf 'finished-%d\\n' 42\r")
+        try await wait("large scroll") { pane.presented && pane.content.contains("49999\n50000\nfinished-42") }
+        print("PASS Vim, less, fzf; 50000 lines through draw \(Double(DispatchTime.now().uptimeNanoseconds - before)/1e6) ms")
+        let idle = pane.drawn
+        try await idleCPU()
+        guard pane.drawn == idle else { throw KajoError("Unexpected output at idle") }
+        print("PASS no new frames during one idle second")
+        pane.text("printf 'exit-%d\\n' 42; exit 7\r")
+        try await wait("last rows and direct child cleanup") {
+            pane.worker.finished && origin.finished && pane.content.contains("exit-42")
+        }
+        guard origin.failure == nil, !pane.cut!.screen.live, origin.shellPID == 0 else {
+            throw KajoError("Direct terminal lost its final state")
+        }
+        print("PASS final screen retained after direct exit")
+    }
+
+    private func idleCPU() async throws {
+        let start = clock()
+        try await Task.sleep(for: .seconds(1))
+        print("Idle process CPU in 1 s: \(Double(clock() - start) * 1000 / Double(CLOCKS_PER_SEC)) ms")
+    }
+
+    private func verifyHosted(_ window: NSWindow) async throws {
+        let deck = model.terminals
+        let dir = URL(fileURLWithPath: "/private/tmp/kp-\(UUID().uuidString.prefix(12))")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false,
+                                                 attributes: [.posixPermissions: 0o700])
+        let store = dir.appendingPathComponent("store").path
+        guard setenv("KAJO_HOST_HOME", store, 1) == 0 else { throw KajoError("Cannot isolate host") }
+        let host = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent().appendingPathComponent("kajo-host")
+        func cli(_ args: [String]) throws -> String {
+            let process = Process()
+            process.executableURL = host
+            process.arguments = args
+            process.environment = ["PATH": "/usr/bin:/bin", "SHELL": "/bin/sh", "KAJO_HOST_HOME": store,
+                                   "HOME": NSHomeDirectory(), "LANG": "C.UTF-8"]
+            let pipe = Pipe()
+            process.standardOutput = pipe
+            try process.run()
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            guard process.terminationStatus == 0 else { throw KajoError("Host operation failed: \(args[0])") }
+            return String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let id = try cli(["create","pane",dir.path])
+        var stopped = false
+        defer {
+            if !stopped {
+                do {
+                    _ = try cli(["stop", id])
+                    try FileManager.default.removeItem(at: dir)
+                } catch { fputs("FAIL hosted cleanup \(dir.path): \(error)\n", stderr) }
+            }
+        }
+        @MainActor
+        func open() async throws -> (TerminalSession, GhostPane) {
+            GhostPane.attachment = id
+            try deck.openShell(probe: true)
+            guard let tab = deck.active, let pane = tab.native else { throw KajoError("No hosted pane") }
+            try await wait("hosted control") { pane.presented && pane.window === window }
+            guard tab.childDirectory == nil, pane.pid == 0 else { throw KajoError("Hosted pane claimed a local shell") }
+            return (tab, pane)
+        }
+        let (first, original) = try await open()
+        original.text("secret=survived; printf 'shell:%d\\n' $$\r")
+        try await wait("hosted shell") { original.content.contains("\nshell:") }
+        guard let line = original.cut?.text.first(where: { $0.hasPrefix("shell:") }),
+              let pid = Int(line.dropFirst(6)) else { throw KajoError("Missing hosted PID") }
+        GhostPane.attachment = id
+        try deck.openShell(probe: true)
+        guard let contender = deck.active else { throw KajoError("No second attachment") }
+        try await wait("busy controller refusal") { contender.finished }
+        guard contender.failure?.contains("controller busy") == true else {
+            throw KajoError("Busy controller was not identified: \(contender.failure ?? "no refusal")")
+        }
+        deck.close(contender)
+        deck.close(first)
+        try await wait("hosted detach") { original.worker.finished }
+        let (second, replacement) = try await open()
+        replacement.text("printf 'original:%d:%s\\n' $$ \"$secret\"\r")
+        try await wait("preserved shell") { replacement.content.contains("original:\(pid):survived") }
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        // Check the actual delimiters and the ZWJ bytes, not just echo.
+        let payload = "👩‍💻\nb"
+        let bytes = Array(("\u{1b}[200~" + payload + "\u{1b}[201~").utf8)
+        replacement.text("stty raw -echo; printf '\\033[?2004hready-%d\\r\\n' 42; dd bs=1 count=\(bytes.count) 2>/dev/null | od -An -tx1; stty sane\r")
+        try await wait("hosted paste mode") { replacement.content.contains("ready-42") }
+        board.setString(payload, forType: .string)
+        replacement.pasteText(from: board)
+        let expected = bytes.map { String(format: "%02x", $0) }.joined(separator: " ")
+        try await wait("bracketed hosted ZWJ paste") {
+            replacement.content.split(whereSeparator: \.isWhitespace).joined(separator: " ").contains(expected)
+        }
+        replacement.text("printf 'host-end-%d\\n' 42; exit\r")
+        try await wait("ordered final hosted screen") {
+            second.finished && replacement.content.contains("host-end-42") && replacement.cut?.screen.live == false
+        }
+        deck.close(second)
+        try await wait("release") { replacement.worker.finished }
+        _ = try cli(["stop", id])
+        stopped = true
+        try FileManager.default.removeItem(at: dir)
+        print("PASS detach and reattach preserved hosted PID and private shell state; bracketed hosted ZWJ paste")
+    }
+}
+
+private extension GhostPane {
+    func checkInk() throws {
+        guard let rep = bitmapImageRepForCachingDisplay(in: bounds) else { throw KajoError("No restored bitmap") }
+        cacheDisplay(in: bounds, to: rep)
+        // Check the actual view, not just decoded model text or one cursor.
+        guard let ground = rep.colorAt(x: 0, y: 0)?.usingColorSpace(.sRGB) else {
+            throw KajoError("Missing background")
+        }
+        var ink = 0
+        for y in stride(from: 0, to: rep.pixelsHigh, by: 3) {
+            for x in stride(from: 0, to: rep.pixelsWide, by: 3) {
+                if let p = rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB),
+                   abs(p.greenComponent - ground.greenComponent) > 0.25 { ink += 1 }
+                if ink > 100 { return }
+            }
+        }
+        throw KajoError("Restored terminal is blank")
+    }
+
+    var content: String { cut?.text.joined(separator: "\n") ?? "" }
+    var presented: Bool { drawn > 0 && drawn == cut?.id }
+    func text(_ text: String) {
+        insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0))
+    }
+}

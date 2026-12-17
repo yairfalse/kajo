@@ -16,6 +16,9 @@ use std::{
     time::{Duration, Instant},
 };
 const LEASE_MS: u32 = 5000;
+#[cfg(target_os = "macos")]
+#[path = "pane.rs"]
+mod pane;
 struct RelayOutput<W> {
     writer: W,
     ended: bool,
@@ -1184,7 +1187,17 @@ fn link(
     tx: &mpsc::SyncSender<Tagged>,
     notify: &UnixStream,
 ) -> Result<Link> {
-    let mut child = start(alias)?;
+    link_child(start(alias)?, handle, policy, number, tx, notify)
+}
+
+fn link_child(
+    mut child: Child,
+    handle: &str,
+    policy: &str,
+    number: u64,
+    tx: &mpsc::SyncSender<Tagged>,
+    notify: &UnixStream,
+) -> Result<Link> {
     let mut reader = child.stdout.take().expect("piped output");
     let mut link = Link {
         w: child.stdin.take(),

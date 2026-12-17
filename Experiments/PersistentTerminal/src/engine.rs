@@ -273,6 +273,24 @@ impl Engine {
     pub fn sgr_mouse(&self) -> Result<bool> {
         self.mode(1006)
     }
+    #[cfg(target_os = "macos")]
+    pub fn pointer(&self) -> Result<i32> {
+        let mut shape = 0i32;
+        // The pinned header specifies GhosttyMouseShape (a C enum).
+        unsafe {
+            check(ghostty_terminal_get(
+                self.term,
+                TERMINAL_DATA_MOUSE_SHAPE,
+                out(&mut shape),
+            ))?
+        }
+        Ok(shape)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn focus_reporting(&self) -> Result<bool> {
+        self.mode(1004)
+    }
 
     pub fn screen(&self) -> Result<Screen> {
         // Every untyped C out parameter is paired with its header type here.
@@ -451,10 +469,10 @@ mod abi {
     type R = i32;
     // The qualification test checks these same selectors against the pinned C headers.
     macro_rules! selectors {
-        ($($key:ident = $value:expr;)*) => {
-            $(pub(super) const $key: i32 = $value;)*
+        ($($(#[$attr:meta])* $key:ident = $value:expr;)*) => {
+            $($(#[$attr])* pub(super) const $key: i32 = $value;)*
             #[cfg(test)]
-            const SELECTORS: &[(&str, i32)] = &[$((stringify!($key), $key)),*];
+            const SELECTORS: &[(&str, i32)] = &[$($(#[$attr])* (stringify!($key), $key)),*];
         };
     }
     selectors! {
@@ -480,6 +498,8 @@ mod abi {
         TERMINAL_DATA_KITTY_IMAGE_MEDIUM_TEMP_FILE = 28;
         TERMINAL_DATA_KITTY_IMAGE_MEDIUM_SHARED_MEM = 29;
         TERMINAL_DATA_MODE = 37;
+        #[cfg(target_os = "macos")]
+        TERMINAL_DATA_MOUSE_SHAPE = 41;
         RENDER_STATE_DATA_ROW_ITERATOR = 4;
         RENDER_STATE_ROW_DATA_CELLS = 3;
         RENDER_STATE_ROW_CELLS_DATA_RAW = 1;

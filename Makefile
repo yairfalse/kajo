@@ -252,6 +252,21 @@ probe-typing: build
 else
 build: $(APP_EXECUTABLE) $(CLI)
 
+# Separate opt-in executable. Never link the experimental host into Kajo.app.
+.PHONY: mac-pane test-mac-pane
+PANE_DIR = Experiments/PersistentTerminal/mac-pane
+mac-pane: build persistent
+	$(CARGO) rustc --release --locked --manifest-path Experiments/PersistentTerminal/Cargo.toml --lib --crate-type staticlib
+	xcrun swiftc -target $(TARGET) -swift-version 5 -warnings-as-errors -O -whole-module-optimization -D KAJO_NATIVE \
+		-I include -I "$(SWIFT_BUILD)/release" -import-objc-header $(PANE_DIR)/pane.h \
+		$(MAC_SOURCES) $(PANE_DIR)/*.swift Experiments/PersistentTerminal/client-app/Screen.swift \
+		"$(SWIFT_BUILD)/release/SwiftTerm.o" "$(RUST_CORE)" "$(CARGO_TARGET_DIR)/release/libkajo_host.a" \
+		-o .build/kajo-mac-pane
+
+test-mac-pane: mac-pane
+	.build/kajo-mac-pane --swiftterm-reference
+	.build/kajo-mac-pane --native-probe
+
 $(RUST_CORE): $(RUST_SOURCES) Makefile
 	$(CARGO) build --locked --release --lib
 
@@ -284,6 +299,10 @@ typecheck-swift:
 	xcrun swiftc -target $(TARGET) -swift-version 5 -warnings-as-errors -typecheck -I include \
 		-I "$$(xcrun swift build --scratch-path "$(SWIFT_BUILD)" --disable-automatic-resolution --show-bin-path)" \
 		$(MAC_SOURCES)
+	xcrun swiftc -target $(TARGET) -swift-version 5 -warnings-as-errors -typecheck -I include \
+		-I "$$(xcrun swift build --scratch-path "$(SWIFT_BUILD)" --disable-automatic-resolution --show-bin-path)" \
+		-D KAJO_NATIVE -import-objc-header $(PANE_DIR)/pane.h $(MAC_SOURCES) \
+		$(PANE_DIR)/*.swift Experiments/PersistentTerminal/client-app/Screen.swift
 
 test-core: .build/kajo-tests
 	.build/kajo-tests --core-only
