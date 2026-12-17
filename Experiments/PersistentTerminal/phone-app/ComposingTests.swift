@@ -140,9 +140,26 @@ enum PhoneLogicTests {
                 check(
                     b.composing.outcome == "Not sent: you left before control was granted.", b.composing.outcome)
                 // The grant was already on its way and comes once the person is back.
+                b.ask(.enter)
+                check(b.acts == ["control", "release"], "asked again before cancellation settled")
                 b.granted()
+                check(!b.composing.controller && b.composing.status == "Live · Read only", b.composing.status)
                 check(!b.acts.contains { $0.hasPrefix("submit") || $0.hasPrefix("key") }, "\(intent): \(b.acts)")
+                b.take(["event": "role", "role": "observer"])
+                b.ask(.enter)
+                check(b.acts == ["control", "release", "control"], "new request lost")
             }
+        }
+
+        test("a cancelled request that was refused does not block the next one") {
+            let b = Bench.live()
+            b.ask(.enter)
+            b.composing.left(act: b.act)
+            b.take(["event": "refused", "why": "controller busy"])
+            check(b.composing.free, "still waiting after cancellation")
+            b.ask(.enter)
+            b.granted()
+            check(b.acts == ["control", "release", "control", "submit \"\\r\""], "\(b.acts)")
         }
 
         test("control granted while the app is not in front is given straight back") {
@@ -324,13 +341,15 @@ enum PhoneLogicTests {
             check(b.composing.status == "Live · Read only", b.composing.status)
             b.granted()
             b.take(["event": "screen", "status": "last-seen"])
-            check(b.composing.status == "last-seen · You have control", b.composing.status)
+            check(b.composing.status == "last-seen · Read only", b.composing.status)
+            check(!b.composing.controller, "a stale screen still shows control")
             // A change of role does not call a past screen live.
             b.take(["event": "role", "role": "observer"])
             check(b.composing.status == "last-seen · Read only", b.composing.status)
             b.take(["event": "screen", "status": "ended"])
             b.granted()
-            check(b.composing.status == "ended · You have control", b.composing.status)
+            check(b.composing.status == "ended · Read only", b.composing.status)
+            check(!b.composing.controller, "a late grant can no longer allow typing")
             // Nor is a terminal not yet shown: the role can come before the first screen.
             let early = Bench()
             early.take(["event": "role", "role": "observer"])

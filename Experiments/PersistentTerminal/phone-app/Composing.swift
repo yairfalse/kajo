@@ -29,7 +29,13 @@ struct Composing {
     /// Whether the outcome line holds a submission's uncertain or partial outcome, which
     /// a later disconnect must not write over.
     private var unsettled = false
-    private(set) var controller = false
+    // A grant can precede the first screen or outlive the last. Remember it
+    // for release, but only offer control on a live screen.
+    private var granted = false
+    var controller: Bool { connected && granted }
+    // The relay answers requests in order but does not tag grants with an
+    // intent. Consume the cancelled request's answer before accepting another.
+    private var cancelledRequest = false
     /// The submission whose receipt has not come.
     private(set) var sending: (id: UInt64, text: String, isReturn: Bool)?
     /// What waits for control to be granted.
@@ -54,7 +60,7 @@ struct Composing {
 
     /// Whether anything may be sent now. The host types nothing while a submission is
     /// outstanding, so neither do the keys.
-    var free: Bool { connected && sending == nil && waiting == nil }
+    var free: Bool { connected && sending == nil && waiting == nil && !cancelledRequest }
 
     /// The line breaks in a draft: each is a Return in the terminal, said before sending.
     static func lineBreaks(in draft: String) -> Int {
@@ -122,9 +128,10 @@ struct Composing {
         let waited = waiting != nil
         if waited { outcome = "Not sent: you left before control was granted." }
         waiting = nil
-        guard controller || waited else { return }
+        guard granted || waited else { return }
+        cancelledRequest = waited
         try? act(["act": "release"])
-        controller = false
+        granted = false
         sayRole()
     }
 
@@ -145,21 +152,29 @@ struct Composing {
                 outcome = "Not sent: the terminal is no longer live."
             }
         case "role":
-            controller = event["role"] as? String == "controller"
+            if cancelledRequest, event["role"] as? String == "controller" {
+                cancelledRequest = false
+                break // left() already sent the release
+            }
+            granted = event["role"] as? String == "controller"
             sayRole()
-            guard controller else { break }
+            guard granted else { break }
             if !inFront {
                 // Granted while the app is not in front: given straight back, nothing sent.
                 if waiting != nil { outcome = "Not sent: you left before control was granted." }
                 waiting = nil
                 try? act(["act": "release"])
-                controller = false
+                granted = false
                 sayRole()
-            } else if let next = waiting {
+            } else if controller, let next = waiting {
                 waiting = nil
                 send(next, id: id, act: act)
             }
         case "refused":
+            if cancelledRequest {
+                cancelledRequest = false
+                break
+            }
             let why = Listing.said(event["why"], or: "no reason given")
             let reason =
                 why.contains("controller busy") ? "Another device has control." : "The host refused: \(why)."
@@ -197,7 +212,8 @@ struct Composing {
             }
         case "disconnected":
             connected = false
-            controller = false
+            cancelledRequest = false
+            granted = false
             waiting = nil
             status = "Disconnected: \(Listing.said(event["why"], or: "the connection ended"))"
             // A terminal that ended has nothing more to show.
