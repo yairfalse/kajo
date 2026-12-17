@@ -48,10 +48,10 @@ Follow the [Mac pane setup](../terminal.md#opt-in-appkit-pane-100). Keep
 the window uncovered. Run these separately, using the same display:
 
 ```sh
-KAJO_PANE_LOAD=quiet .build/kajo-mac-pane --native-probe
-KAJO_PANE_LOAD=flood .build/kajo-mac-pane --native-probe
-KAJO_PANE_LOAD=inspect .build/kajo-mac-pane --native-probe
-KAJO_PANE_LOAD=both .build/kajo-mac-pane --native-probe
+.build/kajo-mac-pane --native-load=quiet
+.build/kajo-mac-pane --native-load=flood
+.build/kajo-mac-pane --native-load=inspect
+.build/kajo-mac-pane --native-load=both
 ```
 
 All cases keep the same split and JSON view. A strict timer off the main
@@ -73,4 +73,7 @@ Incomplete development runs are excluded: default `seq` rounded values
 above 999999, one sample failed a combined validity check and another
 timed out waiting for echo. The final probe uses decimal counters, checks
 visibility and reports separate failure reasons. No inference about
-SSH, hardware input, SwiftTerm parity or a default switch.
+SSH, hardware input, SwiftTerm parity or a default switch. The flood is in
+a different pane. If the typing pane itself floods, unrelated output could
+use the first immediate frame after input and its echo could wait for the
+next frame. These measurements do not bound that delay.

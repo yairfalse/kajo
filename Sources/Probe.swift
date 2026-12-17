@@ -6,6 +6,14 @@ enum Probe: String, CaseIterable {
 #if KAJO_NATIVE
     case native = "--native-probe"
     case reference = "--swiftterm-reference"
+
+    // Use the native shell and tracing setup, but never let inherited
+    // environment settings replace the default regression suite.
+    static let nativeLoad: String? = {
+        let prefix = "--native-load="
+        guard CommandLine.arguments.count == 2, CommandLine.arguments[1].hasPrefix(prefix) else { return nil }
+        return String(CommandLine.arguments[1].dropFirst(prefix.count))
+    }()
 #endif
     case terminal = "--terminal-probe"
     case typing = "--typing-probe"
@@ -18,7 +26,12 @@ enum Probe: String, CaseIterable {
     case views = "--views-probe"
 
     /// The probe this launch runs: exactly one argument that names it.
-    static let current: Probe? = CommandLine.arguments.count == 2 ? Probe(rawValue: CommandLine.arguments[1]) : nil
+    static let current: Probe? = {
+#if KAJO_NATIVE
+        if nativeLoad != nil { return .native }
+#endif
+        return CommandLine.arguments.count == 2 ? Probe(rawValue: CommandLine.arguments[1]) : nil
+    }()
 }
 
 /// Git Graph as the probes reach it: the bundled Git plugin's pinned

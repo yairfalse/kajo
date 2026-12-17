@@ -9,7 +9,7 @@ extension KajoApp {
             do {
                 if Probe.current == .reference {
                     try await verifyReference(window)
-                } else if let load = ProcessInfo.processInfo.environment["KAJO_PANE_LOAD"] {
+                } else if let load = Probe.nativeLoad {
                     try await verifyLoad(window, load)
                 } else {
                     try await verifyNative(window)
