@@ -235,11 +235,14 @@ func selfTest(
     var roles: [String] = []
     var receipt: [String: Any]?
     var accepted = false
+    var timedOut = false
     do {
         // The painter warms up before the connection, as an app would while connecting.
         let shown = display()
         let view = shown.model
-        result["warm_ms"] = rounded(elapsed { view.painter.warm() })
+        let warm = DispatchTime.now().uptimeNanoseconds
+        guard view.painter.warm() else { throw Failure(why: "Could not warm the painter") }
+        result["warm_ms"] = rounded(Double(DispatchTime.now().uptimeNanoseconds - warm) / 1e6)
         let session = try Session(handle: handle, route: route)
         let blank = shown.render()
         // Submission to screen: from the request to the first newer screen, painted.
@@ -275,6 +278,8 @@ func selfTest(
                 }
                 if done(event) { return }
             }
+            // A timeout leaves delivery uncertain but does not signal a cut.
+            timedOut = true
             throw Failure(why: "timed out waiting for \(what)")
         }
         try until("the first screen") { _ in !roles.isEmpty && view.sequence >= 0 }
@@ -321,25 +326,19 @@ func selfTest(
     } catch {
         result["error"] = "\(error)"
     }
-    if accepted && receipt == nil {
-        // Local uncertainty, not a host acknowledgement or a count of bytes.
-        receipt = ["event": "receipt", "state": "may-have-been-sent", "source": "client"]
-    }
+    let unconfirmed = accepted && receipt == nil
+    // Keep local uncertainty distinct: only a binding receipt can prove
+    // that a connection cut produced the required submission outcome.
+    if unconfirmed { result["delivery"] = "may-have-been-sent" }
     result["roles"] = roles
     result["receipt"] = receipt ?? [:]
     // A submission that may have been sent is never sent again. Over SSH the app can
     // reach the host again itself: it reconnects observing, shows the screen, and stops.
-    if let receipt, SessionEvent(receipt).receipt == .uncertain, route["ssh"] != nil {
+    let lost = (unconfirmed && !timedOut) || receipt.map { SessionEvent($0).receipt } == .uncertain
+    if route["ssh"] != nil && lost {
         result["reconnected"] = reconnect(handle: handle, route: route, display: display)
     }
     return result
-}
-
-/// How long `body` took, in milliseconds.
-func elapsed(_ body: () -> Void) -> Double {
-    let start = DispatchTime.now().uptimeNanoseconds
-    body()
-    return Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
 }
 
 /// Milliseconds to three places.

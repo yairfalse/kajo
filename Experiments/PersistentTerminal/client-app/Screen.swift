@@ -343,15 +343,15 @@ final class Painter {
     /// Loads what a first screen needs (each font style, a fallback font, a wide
     /// character) by painting a sample off screen. Costs a few milliseconds once: do it
     /// while connecting, so the first screen arrives to a warm painter.
-    func warm() {
+    func warm() -> Bool {
         var sample = Screen()
         (sample.columns, sample.rows) = (12, 2)
         sample.lines = [
             (0..<4).map { Run(x: $0 * 2, text: "Aa", flags: $0) } + [Run(x: 8, text: "─✓…")],
             [Run(x: 0, text: "界", span: 2), Run(x: 2, text: "é")],
         ]
-        _ = image(sample, role: .controller)
-        cache.removeAll()
+        defer { cache.removeAll() }
+        return image(sample, role: .controller) != nil
     }
 
     // MARK: Rows
