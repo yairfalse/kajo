@@ -51,6 +51,68 @@ fn mark(on: bool) -> io::Result<()> {
     }
     o.flush()
 }
+// Run in place of the interactive shell. Measure Kajo (our parent), not
+// the shell, X server, or nested Wayland compositor.
+fn resources(root: &Path) -> R<()> {
+    let field = |path: &str, name: &str| -> R<u64> {
+        Ok(fs::read_to_string(path)?
+            .lines()
+            .find_map(|s| s.strip_prefix(name))
+            .and_then(|s| s.split_whitespace().next())
+            .ok_or("missing process status field")?
+            .parse()?)
+    };
+    let pid = field("/proc/self/status", "PPid:")?;
+    let rss = || field(&format!("/proc/{pid}/status"), "VmRSS:");
+    let cpu = || -> R<u64> {
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat"))?;
+        // utime and stime are fields 14 and 15, after the parenthesized comm.
+        let mut fields = stat
+            .rsplit_once(')')
+            .ok_or("invalid stat")?
+            .1
+            .split_whitespace();
+        let user: u64 = fields.nth(11).ok_or("missing utime")?.parse()?;
+        Ok(user + fields.next().ok_or("missing stime")?.parse::<u64>()?)
+    };
+    thread::sleep(Duration::from_millis(1100));
+    let size = Command::new("stty")
+        .arg("size")
+        .stdin(Stdio::inherit())
+        .output()?;
+    let grid = std::str::from_utf8(&size.stdout)?.trim().replace(' ', "x");
+    if !size.status.success() || grid.is_empty() {
+        return Err("missing grid size".into());
+    }
+    let start = Instant::now();
+    let before = cpu()?;
+    thread::sleep(Duration::from_secs(2));
+    let ticks = cpu()?.checked_sub(before).ok_or("CPU clock reversed")?;
+    let idle = start.elapsed().as_micros();
+    let initial = rss()?;
+    let block = b"0123456789abcdefghijklmnopqrstuvwxyz ABCDEFGHIJKLMNOPQRSTUVWXYZ\r\n".repeat(512);
+    let mut out = io::stdout().lock();
+    let start = Instant::now();
+    for _ in 0..32 {
+        out.write_all(&block)?;
+    }
+    out.flush()?;
+    unsafe extern "C" {
+        fn tcdrain(fd: c_int) -> c_int;
+    }
+    // SAFETY: fd 1 is the PTY verified by stty above.
+    if unsafe { tcdrain(1) } != 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    let drain = start.elapsed().as_micros();
+    thread::sleep(Duration::from_millis(500));
+    fs::write(
+        root.join("usage.tmp"),
+        format!("{grid},{ticks},{idle},{initial},{drain},{}", rss()?),
+    )?;
+    fs::rename(root.join("usage.tmp"), root.join("usage"))?;
+    Ok(())
+}
 fn job(root: &Path) -> R<()> {
     if !Command::new("/usr/bin/stty")
         .args(["raw", "-echo"])
@@ -65,6 +127,9 @@ fn job(root: &Path) -> R<()> {
     }
     mark(false)?;
     fs::write(root.join("ready"), format!("{}", std::process::id()))?;
+    if env::var_os("KPT_RESOURCE_ONLY").is_some() {
+        resources(root)?;
+    }
     if ime {
         let mut proof = [0; 5];
         std::io::stdin().read_exact(&mut proof)?;
@@ -265,6 +330,16 @@ fn trial(d: D, app: &str, base: &Path, round: usize, kind: u8, flood: bool) -> R
         }
         thread::sleep(Duration::from_millis(2));
     }
+    if env::var_os("KPT_RESOURCE_ONLY").is_some() {
+        while !root.join("usage").is_file() {
+            if start.elapsed() > Duration::from_secs(12) {
+                return Err("incomplete resource sample".into());
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        println!("{round},{}", fs::read_to_string(root.join("usage"))?);
+        return Ok(());
+    }
     let mode = match kind {
         1 => "mux",
         2 => "native",
@@ -430,21 +505,41 @@ fn main() -> R<()> {
             "Only run under a private xvfb-run: main KAJODESKTOP NEW_TRIAL_DIRECTORY".into(),
         );
     }
+    let input = env::var_os("KPT_INPUT_ONLY").is_some();
+    let direct = env::var_os("KPT_DIRECT_ONLY").is_some();
+    let snapshot = env::var_os("KPT_SNAPSHOT_ONLY").is_some();
+    let usage = env::var_os("KPT_RESOURCE_ONLY").is_some();
+    if [input, direct, snapshot, usage]
+        .into_iter()
+        .filter(|v| *v)
+        .count()
+        > 1
+    {
+        return Err("select only one of input, direct, snapshot or resource trials".into());
+    }
     let base = Path::new(&a[2]);
     fs::DirBuilder::new().mode(0o700).create(base)?;
     let d = unsafe { XOpenDisplay(ptr::null()) };
     if d.is_null() {
         return Err("no test display".into());
     }
+    if usage {
+        println!("sample,grid,idle_ticks,idle_us,idle_rss_kib,drain_us,after_rss_kib");
+        for round in 0..5 {
+            trial(d, &a[1], base, round, 0, false)?;
+        }
+        return Ok(());
+    }
     println!("metric,path,flood,sample,us");
-    if env::var_os("KPT_INPUT_ONLY").is_some() {
+    if input {
         return trial(d, &a[1], base, 0, 2, false);
     }
-    if env::var_os("KPT_SNAPSHOT_ONLY").is_some() {
+    if direct || snapshot {
+        let kind = if direct { 0 } else { 3 };
         let mut failures = vec![];
         for round in 0..2 {
             for flood in [round == 1, round == 0] {
-                if let Err(e) = trial(d, &a[1], base, round, 3, flood) {
+                if let Err(e) = trial(d, &a[1], base, round, kind, flood) {
                     eprintln!("failed trial {round} flood={flood}: {e}");
                     failures.push(e.to_string());
                 }

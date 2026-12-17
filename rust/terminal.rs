@@ -1373,6 +1373,135 @@ mod tests {
     use kajo::attention::issue_attention_token;
     use std::time::{Duration, Instant};
 
+    /// GTK command dispatch to verified widget state, not key-to-pixel time.
+    #[test]
+    #[ignore = "benchmark: run alone on a private display with --nocapture"]
+    fn measure_workbench() {
+        use crate::palette::{Entry, Mode, Palette};
+        use kajo::plugin::{text_manifest, Context};
+
+        gtk::test_synced(|| {
+            let context = glib::MainContext::default();
+            let wait = |ready: &dyn Fn() -> bool| {
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while !ready() {
+                    assert!(Instant::now() < deadline, "workbench did not settle");
+                    if !context.iteration(false) {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+            };
+            let status = gtk::Label::new(None);
+            let deck = Deck::new(&status, Preferences::default());
+            let overlay = gtk::Overlay::new();
+            overlay.set_child(Some(&deck.widget));
+            let window = gtk::ApplicationWindow::builder()
+                .child(&overlay)
+                .default_width(900)
+                .default_height(580)
+                .build();
+            let palette = Palette::install(&overlay, || {});
+            let find = crate::terminal_find::FindBar::install(&overlay, &deck.widget);
+            window.present();
+            let open = |split| Open {
+                directory: "/".into(),
+                split,
+                ..Open::default()
+            };
+            let start = Instant::now();
+            deck.start(
+                &window,
+                open(None),
+                &status,
+                vec!["/usr/bin/seq".into(), "1".into(), "1000".into()],
+                None,
+            )
+            .unwrap();
+            let left = deck.active().unwrap();
+            wait(&|| !left.is_input_enabled());
+            println!("history_pane_to_exit_us,{}", start.elapsed().as_micros());
+            let page = left.parent().and_downcast::<gtk::Paned>().unwrap();
+            let start = Instant::now();
+            deck.start(
+                &window,
+                open(Some(Split::Beside)),
+                &status,
+                vec!["/usr/bin/seq".into(), "1".into(), "8000000".into()],
+                Some(page),
+            )
+            .unwrap();
+            let right = deck.active().unwrap();
+            assert_ne!(left, right);
+            wait(&|| right.cursor_position().1 > 100);
+            println!("split_to_100_rows_us,{}", start.elapsed().as_micros());
+            let slow = text_manifest(
+                "slow",
+                "Slow",
+                "/bin/sleep".into(),
+                vec!["2".into()],
+                Context::None,
+                false,
+            );
+            let plugin = std::thread::spawn(move || {
+                slow.invoke("run", None, serde_json::Value::Null, false, "timing")
+            });
+            // This test runs alone. Verify the actual sleep child, not just
+            // a worker thread which might not have run yet.
+            let sleeper = || {
+                let result = std::process::Command::new("pgrep")
+                    .args(["-P", &std::process::id().to_string(), "-x", "sleep"])
+                    .output()
+                    .unwrap();
+                String::from_utf8(result.stdout)
+                    .unwrap()
+                    .trim()
+                    .parse::<u32>()
+                    .ok()
+            };
+            wait(&|| sleeper().is_some());
+            let pid = sleeper().expect("slow plugin stopped before sampling");
+            println!("sample,palette_focus_us,pane_switch_us,history_search_us");
+            for i in 0..20 {
+                let row = right.cursor_position().1;
+                wait(&|| right.cursor_position().1 > row);
+                let entries = (0..32)
+                    .map(|n| Entry::new(&format!("Command {n}"), "", || {}))
+                    .collect();
+                let start = Instant::now();
+                palette.show(Mode::Commands, entries, None);
+                assert!(palette_has_focus(window.upcast_ref()));
+                let focus = start.elapsed();
+                palette.dismiss();
+                assert_eq!(deck.active(), Some(right.clone()));
+                let start = Instant::now();
+                deck.focus_other();
+                assert_eq!(GtkWindowExt::focus(&window), Some(left.clone().upcast()));
+                let switch = start.elapsed();
+                find.open(left.clone());
+                let query = (110 + i).to_string();
+                let start = Instant::now();
+                find.probe_search(&query);
+                assert_eq!(
+                    left.text_selected(vte::Format::Text).as_deref(),
+                    Some(query.as_str())
+                );
+                let search = start.elapsed();
+                assert!(!plugin.is_finished(), "slow plugin already finished");
+                println!(
+                    "{i},{},{},{}",
+                    focus.as_micros(),
+                    switch.as_micros(),
+                    search.as_micros()
+                );
+                deck.focus_other();
+                find.pane_focused(&right);
+            }
+            assert_eq!(sleeper(), Some(pid), "slow plugin exited during sampling");
+            window.close();
+            plugin.join().unwrap().unwrap();
+        });
+    }
+
     #[test]
     fn background_focus_requests_leave_an_open_palette_alone() {
         gtk::test_synced(|| {

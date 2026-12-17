@@ -36,6 +36,7 @@
         "Experiments/PersistentTerminal/src/registry.rs",
         "Experiments/PersistentTerminal/tests/lifecycle.rs",
         "Experiments/PersistentTerminal/validation/desktop.rs",
+        "Experiments/PersistentTerminal/validation/launch.rs",
         "Experiments/PersistentTerminal/validation/quantiles.rs",
         "Experiments/PersistentTerminal/validation/remote-fixture.rs",
         "Experiments/PersistentTerminal/validation/remote.rs",

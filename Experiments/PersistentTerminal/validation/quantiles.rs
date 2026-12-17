@@ -5,7 +5,7 @@ fn main() -> io::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let [profile, file] = args.as_slice() else {
         return Err(io::Error::other(
-            "usage: quantiles {resources|x11|wayland|snapshot-x11|snapshot-wayland} FILE",
+            "usage: quantiles {resources|[direct-|snapshot-]x11|[direct-|snapshot-]wayland} FILE",
         ));
     };
     if report(
@@ -24,16 +24,15 @@ fn report(profile: &str, raw: &str, mut out: impl io::Write) -> io::Result<bool>
             groups.insert(key.into(), BTreeMap::new());
         }
     } else {
-        let display = profile.strip_prefix("snapshot-").unwrap_or(profile);
+        let (display, paths): (_, &[&str]) = match profile.split_once('-') {
+            Some(("direct", display)) => (display, &["direct"]),
+            Some(("snapshot", display)) => (display, &["snapshot"]),
+            _ => (profile, &["direct", "mux", "native"]),
+        };
         let metric = match display {
             "x11" => "key_to_xpixel",
             "wayland" => "key_to_wayland_composited_pixel",
             _ => return Err(io::Error::other("unknown profile")),
-        };
-        let paths: &[&str] = if profile == display {
-            &["direct", "mux", "native"]
-        } else {
-            &["snapshot"]
         };
         for path in paths {
             for flood in [false, true] {
@@ -92,4 +91,27 @@ fn an_entirely_absent_series_is_partial_even_when_another_series_completed() {
     let out = String::from_utf8(out).unwrap();
     assert!(out.contains("snapshot/true PARTIAL 0/100"));
     assert!(out.contains("snapshot/false n=100"));
+}
+
+#[test]
+fn direct_baseline_requires_both_loads_on_the_declared_display() {
+    let rows = |load| {
+        (0..100)
+            .map(|n| format!("key_to_xpixel,direct,{load},{n},{}\n", n + 1))
+            .collect::<String>()
+    };
+    let mut raw = rows(false);
+    assert!(report("direct-x11", &raw, io::sink()).unwrap());
+    raw.push_str(&rows(true));
+    let mut out = vec![];
+    assert!(!report("direct-x11", &raw, &mut out).unwrap());
+    assert_eq!(
+        String::from_utf8(out)
+            .unwrap()
+            .matches("p50=50 p95=95")
+            .count(),
+        2
+    );
+    assert!(report("direct-wayland", &raw, io::sink()).is_err());
+    assert!(report("x11", &raw, io::sink()).unwrap());
 }
