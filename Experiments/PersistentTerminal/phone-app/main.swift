@@ -18,7 +18,8 @@ final class TerminalView: UIView, TerminalDisplay {
     static let margin: CGFloat = 6
 
     init(frame: CGRect, font: CTFont, scale: CGFloat) {
-        model = ScreenModel(font: font, scale: scale)
+        // The terminal sits in a well a shade under the ground, as the drawings have it.
+        model = ScreenModel(font: font, scale: scale, theme: Theme(ground: RGB(0x11, 0x10, 0x0F)))
         super.init(frame: frame)
         isOpaque = true
         model.changed = { [weak self] in
@@ -159,7 +160,7 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         if CommandLine.arguments.dropFirst().first == "--self-test" {
             window.rootViewController = Root()
         } else {
-            let navigation = UINavigationController(rootViewController: HomeController())
+            let navigation = Stack(rootViewController: HomeController())
             // The screens bring their own index line and way back (Look.swift), so the
             // system's bar, which is glass, is never shown. That would switch the swipe
             // from the edge off; this gate keeps it, off the first screen.
@@ -205,3 +206,9 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
 }
 
 UIApplicationMain(CommandLine.argc, CommandLine.unsafeArgv, nil, "KajoAppDelegate")
+
+/// The clock and battery take their colour from the screen on top: dark on Paper,
+/// light on Ink.
+final class Stack: UINavigationController {
+    override var childForStatusBarStyle: UIViewController? { topViewController }
+}
