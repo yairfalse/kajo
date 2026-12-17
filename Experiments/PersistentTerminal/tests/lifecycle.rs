@@ -2121,6 +2121,59 @@ fn in_the_view_a_line_is_sent_once_with_its_receipt_and_only_with_control() -> R
     Ok(())
 }
 
+fn final_attachment(l: &Lab, id: &str, mode: &str) -> R<()> {
+    use kajo_client_core::protocol::{ACK, CAPS, END, ROWS};
+    let mut relay = l.open(id, mode)?;
+    for kind in [CAPS, ROWS, END] {
+        assert_eq!(relay.get()?.0, kind, "{mode}");
+    }
+    let (kind, role) = relay.get()?;
+    assert_eq!(
+        (kind, role.as_slice()),
+        (ACK, b"observer".as_slice()),
+        "{mode}"
+    );
+    Ok(())
+}
+
+// Linux reports the last slave close even while the session leader lives.
+#[cfg(target_os = "linux")]
+#[test]
+fn pty_eof_ends_control_even_while_the_child_is_running() -> R<()> {
+    use kajo_client_core::protocol::{ACQUIRE, RENEW};
+    let l = lab("ecl")?;
+    let id = l.cli(&["create", "eof", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    let inc = id.split(':').nth(2).unwrap();
+    let key = owner_key(&l, &id)?;
+    let token = raw_token(&l, &id, inc, &key, 5000)?;
+    let request = submission(42, b"exec /bin/sleep 30 </dev/null >/dev/null 2>&1\n");
+    let sent = raw_receipt(&l, &id, inc, &token, &request)?;
+    assert_eq!(sent.outcome, WRITTEN);
+    wait_for("the last PTY slave to close", || {
+        observed(&l, &id, "eof").is_ok_and(|e| e == "true")
+    })?;
+    assert_eq!(observed(&l, &id, "running")?, "true");
+    assert_eq!(observed(&l, &id, "controller_active")?, "false");
+    refused(raw(&l, &id, RENEW, inc, &token, &[])?, "lease required");
+    refused(
+        raw(&l, &id, ACQUIRE, inc, &key, &5000u32.to_le_bytes())?,
+        "ended",
+    );
+    let repeat = raw_receipt(&l, &id, inc, &token, &request)?;
+    assert_eq!(
+        (repeat.repeat, repeat.outcome, repeat.written),
+        (true, WRITTEN, sent.written)
+    );
+    let fresh = raw_receipt(&l, &id, inc, &token, &submission(43, b"x"))?;
+    assert_eq!((fresh.outcome, fresh.written), (REFUSED, 0));
+    assert!(fresh.why.contains("ended"), "{fresh:?}");
+    final_attachment(&l, &id, "control")?;
+    assert_eq!(observed(&l, &id, "controller_active")?, "false");
+    assert!(l.cli(&["stop", &id])?.contains("reaped"));
+    Ok(())
+}
+
 #[test]
 fn attaching_to_an_ended_stream_shows_its_final_screen_as_ended() -> R<()> {
     let l = lab("en")?;
@@ -2134,16 +2187,8 @@ fn attaching_to_an_ended_stream_shows_its_final_screen_as_ended() -> R<()> {
     drop(p);
     // The relay delivers the end before it acknowledges the attachment: a client
     // knows without a timer.
-    let mut raw = l.open(&id, "observe")?;
-    let kinds = (0..4)
-        .map(|_| raw.get().map(|(k, _)| k))
-        .collect::<R<Vec<u8>>>()?;
-    assert_eq!(
-        kinds,
-        [19, 12, 15, 10],
-        "profile, screen, end, acknowledgement"
-    );
-    drop(raw);
+    final_attachment(&l, &id, "observe")?;
+    final_attachment(&l, &id, "control")?;
     let (v, ok) = watch(&l, &id, &[])?;
     assert!(ok, "{v}");
     assert_eq!(v["status"], "ended", "{v}");

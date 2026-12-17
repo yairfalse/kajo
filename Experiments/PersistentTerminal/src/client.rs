@@ -16,9 +16,23 @@ use std::{
     time::{Duration, Instant},
 };
 const LEASE_MS: u32 = 5000;
-type Sink = Arc<Mutex<std::io::Stdout>>;
-fn emit(out: &Sink, k: u8, n: u64, b: &[u8]) -> Result<()> {
-    send(&mut *out.lock().map_err(|_| bad("output closed"))?, k, n, b)
+struct RelayOutput<W> {
+    writer: W,
+    ended: bool,
+}
+type Sink = Arc<Mutex<RelayOutput<std::io::Stdout>>>;
+fn emit(out: &Mutex<RelayOutput<impl Write>>, k: u8, n: u64, b: &[u8]) -> Result<()> {
+    let mut out = out.lock().map_err(|_| bad("output closed"))?;
+    // The view and control RPCs race. Order the role with END under the
+    // same lock as the frame writes. Receipts can legitimately follow END.
+    let payload = if out.ended && k == ACK && b == b"controller" {
+        b"observer".as_slice()
+    } else {
+        b
+    };
+    send(&mut out.writer, k, n, payload)?;
+    out.ended |= k == END;
+    Ok(())
 }
 pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str) -> Result<()> {
     let query = |op, key, data| rpc(dir, Req { op, key, inc, data });
@@ -41,7 +55,10 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str) -> Result<()> {
     if k != ROWS {
         return Err(bad("initial state unavailable"));
     }
-    let out = Arc::new(Mutex::new(std::io::stdout()));
+    let out = Arc::new(Mutex::new(RelayOutput {
+        writer: std::io::stdout(),
+        ended: false,
+    }));
     emit(&out, CAPS, seq, PROFILE)?;
     emit(&out, k, seq, &p)?;
     enum Msg {
@@ -67,14 +84,25 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str) -> Result<()> {
     // Wait for that outcome before acknowledging the attachment: a client then knows a
     // stream ended before it attached without a timer, and in that case is never told
     // "attached" about a view already lost.
-    let ended = pty_ended(query(INSPECT, [0; 32], vec![]))?;
-    if ended {
-        match rx.recv() {
-            // Hand the end on to the loop below, which finishes after acknowledging.
-            Ok(Msg::ViewEnded) => tx.send(Msg::ViewEnded).map_err(|_| bad("relay closed"))?,
-            _ => return Err(bad("host unavailable, terminal outcome unknown")),
-        }
+    let ended = || pty_ended(query(INSPECT, [0; 32], vec![]));
+    let final_view = || match rx.recv() {
+        Ok(Msg::ViewEnded) => emit(&out, ACK, 0, b"observer"),
+        _ => Err(bad("host unavailable, terminal outcome unknown")),
+    };
+    if ended()? {
+        return final_view();
     }
+    let mut token = if policy == "control" {
+        match lease(dir, inc, secret(dir)?, LEASE_MS) {
+            Ok(key) => Some(key),
+            // EOF can win between INSPECT and ACQUIRE. Do not lose the
+            // final rows or turn a live owner's refusal into an attachment.
+            Err(_) if ended()? => return final_view(),
+            Err(e) => return Err(e),
+        }
+    } else {
+        None
+    };
     let submitted = tx.clone();
     thread::spawn(move || {
         let mut r = std::io::stdin().lock();
@@ -85,15 +113,13 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str) -> Result<()> {
         }
         let _ = tx.send(Msg::Done);
     });
-    let mut token = None;
     // One submission outstanding per attachment (docs/input-receipts.md, decision 3).
     let mut outstanding = false;
     let mut repeat_totals = false;
     let mut view_ended = false;
 
     let result = (|| {
-        if policy == "control" {
-            token = Some(lease(dir, inc, secret(dir)?, LEASE_MS)?);
+        if token.is_some() {
             emit(&out, ACK, 0, b"controller")?
         } else {
             emit(&out, ACK, 0, b"observer")?
@@ -2810,6 +2836,28 @@ mod send_exit {
 #[cfg(test)]
 mod relay_status {
     use super::*;
+    #[test]
+    fn a_grant_overtaken_by_end_cannot_announce_control_or_hide_a_receipt() {
+        let out = Mutex::new(RelayOutput {
+            writer: Vec::new(),
+            ended: false,
+        });
+        emit(&out, END, 7, b"PTY ended").unwrap();
+        emit(&out, ACK, 0, b"controller").unwrap();
+        emit(&out, RECEIPT, 6, b"receipt").unwrap();
+        let bytes = out.into_inner().unwrap().writer;
+        let mut reader = bytes.as_slice();
+        assert_eq!(crate::protocol::read(&mut reader).unwrap().0, END);
+        assert_eq!(
+            crate::protocol::read(&mut reader).unwrap(),
+            (ACK, 0, b"observer".to_vec())
+        );
+        assert_eq!(
+            crate::protocol::read(&mut reader).unwrap(),
+            (RECEIPT, 6, b"receipt".to_vec())
+        );
+    }
+
     #[test]
     fn the_relay_fails_closed_when_it_cannot_read_the_terminal_state() {
         let ended = b"incarnation=00 pid=7 seq=4 running=false eof=true clients=1".to_vec();
