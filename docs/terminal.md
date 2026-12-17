@@ -51,7 +51,8 @@ Run `make test-mac-pane` with the window visible, zsh, Vim, less and fzf on
 PATH. It runs the SwiftTerm reference and native probes separately, without
 changing the general clipboard. The hosted probe creates and stops its own
 disposable execution. The [Mac typing measurements](performance/mac-pane-echo.md)
-explain the two frame endpoints. Run `make test-desktop test-terminal`
+explain the two frame endpoints. The [mixed workload probe](performance/mac-mixed.md)
+adds a flooding split and repeated JSON inspection. Run `make test-desktop test-terminal`
 separately to check the shipping app.
 
 ## Terminal settings
