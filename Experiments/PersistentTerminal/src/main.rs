@@ -42,7 +42,7 @@ use std::{
     path::Path,
     process::Child,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::{self, Receiver, SyncSender},
     },
@@ -100,19 +100,45 @@ enum E {
     /// A call is waiting in the control queue.
     Wake,
 }
+fn reader_failure(failed: &AtomicBool) -> E {
+    // The following send may block behind a full queue. Stop must see
+    // the failure even if its bounded drain cannot reach that event.
+    failed.store(true, Ordering::Release);
+    E::ReadFailure
+}
 /// Control travels on its own queue: terminal output can fill the event queue without
 /// delaying or losing an interrupt, a stop or an inspection.
 /// A request, where to answer it, and how to tell whether its caller is still there.
 struct Call(Req, Tx, Receiver<()>, Arc<AtomicBool>, Option<UnixStream>);
+// All connections share one sender so closing admission and taking the last
+// backlog cannot race. Never hold the lock over a socket operation.
+type Calls = Arc<Mutex<Option<SyncSender<Call>>>>;
 /// A view: its operation, where its frames go, how many it still takes, whether its
 /// connection lives and, once known, the signal that connection gives after each write.
 type View = (u8, Tx, u32, Arc<AtomicBool>, Option<Receiver<()>>);
 const CALLS: usize = 64;
+const EVENTS: usize = 32;
+const REAPED: &[u8] = b"stopped; direct child reaped";
+const STOPPED: &[u8] = b"terminal stopped";
 const BUSY: &[u8] = b"owner busy; nothing was done; retry";
+
+// Take at most the backlog that could have been present when Stop arrived.
+// Waiting for an empty queue could follow a busy writer forever.
+fn queued_at_stop(rx: &Receiver<E>) -> impl Iterator<Item = E> + '_ {
+    rx.try_iter().take(EVENTS)
+}
+
 fn try_send(tx: &Tx, b: Vec<u8>) {
     let _ = tx.try_send(Arc::new(b));
 }
-fn listen(sock: UnixListener, calls: SyncSender<Call>, q: SyncSender<E>) {
+fn at_capacity(calls: &Calls) -> &'static [u8] {
+    if calls.lock().unwrap().is_none() {
+        STOPPED
+    } else {
+        BUSY
+    }
+}
+fn listen(sock: UnixListener, calls: Calls, q: SyncSender<E>) {
     let live = Arc::new(AtomicUsize::new(0));
     thread::spawn(move || {
         for s in sock.incoming() {
@@ -127,7 +153,7 @@ fn listen(sock: UnixListener, calls: SyncSender<Call>, q: SyncSender<E>) {
             if live.fetch_add(1, Ordering::AcqRel) >= 16 {
                 live.fetch_sub(1, Ordering::AcqRel);
                 let _ = s.set_write_timeout(Some(Duration::from_millis(100)));
-                let _ = s.write_all(&frame(ERR, 0, BUSY));
+                let _ = s.write_all(&frame(ERR, 0, at_capacity(&calls)));
                 continue;
             }
             let live = live.clone();
@@ -146,7 +172,7 @@ fn listen(sock: UnixListener, calls: SyncSender<Call>, q: SyncSender<E>) {
         }
     });
 }
-fn connection(mut s: UnixStream, calls: SyncSender<Call>, q: SyncSender<E>) -> Result<()> {
+fn connection(mut s: UnixStream, calls: Calls, q: SyncSender<E>) -> Result<()> {
     io::peer(&s)?;
     s.set_read_timeout(Some(Duration::from_secs(2)))?;
     s.set_write_timeout(Some(Duration::from_millis(500)))?;
@@ -167,12 +193,14 @@ fn connection(mut s: UnixStream, calls: SyncSender<Call>, q: SyncSender<E>) -> R
         }
     }
     let alive = Alive(Arc::new(AtomicBool::new(true)));
-    if calls
-        .try_send(Call(req, tx, seen, alive.0.clone(), s.try_clone().ok()))
-        .is_err()
-    {
-        // Say so. A silent close is indistinguishable from a lost host.
-        s.write_all(&frame(ERR, 0, BUSY))?;
+    let call = Call(req, tx, seen, alive.0.clone(), s.try_clone().ok());
+    let refused = match calls.lock().unwrap().as_ref() {
+        None => Some(STOPPED),
+        Some(sender) => sender.try_send(call).err().map(|_| BUSY),
+    };
+    if let Some(why) = refused {
+        // A silent close is indistinguishable from a lost host.
+        s.write_all(&frame(ERR, 0, why))?;
         return Ok(());
     }
     // If the event queue is full the owner is working and checks calls after each batch.
@@ -217,6 +245,39 @@ fn connection(mut s: UnixStream, calls: SyncSender<Call>, q: SyncSender<E>) -> R
     }
     Ok(())
 }
+fn finish_stop(
+    seq: u64,
+    seen: Receiver<()>,
+    ending: Vec<(Receiver<()>, Arc<UnixStream>)>,
+    calls: Calls,
+    called: Receiver<Call>,
+) {
+    calls.lock().unwrap().take();
+    let until = Instant::now() + Duration::from_millis(900);
+    // Refuse the bounded backlog before waiting for any writes. A slow
+    // viewer must not turn a known refusal into an unknown submission.
+    let mut replies = vec![seen];
+    for Call(_, tx, written, _, _) in called.try_iter() {
+        try_send(&tx, frame(ERR, seq, STOPPED));
+        replies.push(written);
+    }
+    // View queues are now closed. Wake each writer so it exits after END.
+    for (_, wake) in &ending {
+        let _ = wake.as_ref().write(&[1]);
+    }
+    for written in replies {
+        let _ = written.recv_timeout(until.saturating_duration_since(Instant::now()));
+    }
+    // A view may have earlier frames in flight. Wait for its writer to
+    // disconnect, not just for the first frame, under the same deadline.
+    for (written, _) in ending {
+        while written
+            .recv_timeout(until.saturating_duration_since(Instant::now()))
+            .is_ok()
+        {}
+    }
+}
+
 struct Owner {
     term: Term,
     render: Render,
@@ -224,6 +285,7 @@ struct Owner {
     child: Child,
     status: Option<std::process::ExitStatus>,
     eof: bool,
+    reader_failed: Arc<AtomicBool>,
     stop_outcome: Option<&'static [u8]>,
     seq: u64,
     views: Vec<View>,
@@ -245,6 +307,45 @@ struct Owner {
     /// Bytes written to the terminal for submissions, for `inspect`.
     submitted: u64,
 }
+fn new_owner(
+    term: Term,
+    render: Render,
+    master: File,
+    child: Child,
+    inc: [u8; 16],
+    key: [u8; 32],
+) -> Owner {
+    let mut owner = Owner {
+        term,
+        render,
+        master,
+        child,
+        status: None,
+        eof: false,
+        reader_failed: Arc::new(AtomicBool::new(false)),
+        stop_outcome: None,
+        seq: 0,
+        views: vec![],
+        ending: vec![],
+        ended_at_attach: false,
+        inc,
+        key,
+        lease: None,
+        replies: Box::new(engine::Replies {
+            buf: Vec::new(),
+            omitted: 0,
+        }),
+        dropped: 0,
+        overruns: 0,
+        reply_miss: 0,
+        pty_bytes: 0,
+        ledger: Ledger::default(),
+        submitted: 0,
+    };
+    engine::bind_replies(&mut owner.term, &mut owner.replies);
+    owner
+}
+
 impl Owner {
     fn render(&mut self, all: bool) -> Result<Vec<u8>> {
         let rows = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -309,29 +410,92 @@ impl Owner {
             keep && *remaining > 0 && k != END
         });
     }
+    // Apply a terminal event, including any output produced during Stop.
+    fn absorb(&mut self, e: E) -> Result<()> {
+        match e {
+            E::Bytes(v) => {
+                self.term.feed(&v);
+                self.pty_bytes += v.len() as u64;
+                if !self.replies.buf.is_empty()
+                    && io::write_within(
+                        &self.master,
+                        &std::mem::take(&mut self.replies.buf),
+                        PTY_REPLY,
+                    )
+                    .is_err()
+                {
+                    self.reply_miss += 1
+                }
+                self.event(VT, &v)
+            }
+            E::ReadFailure => return Err(bad("PTY read failure; outcome unknown")),
+            E::Eof => {
+                self.eof = true;
+                self.event(END, b"PTY stream ended, not an observed exit code");
+                self.reap()?;
+            }
+            E::Wake => {}
+        }
+        Ok(())
+    }
     fn reap(&mut self) -> Result<()> {
         if self.status.is_none() {
             self.status = self.child.try_wait()?
         }
         Ok(())
     }
-    /// Returns what was confirmed, for the reply.
-    fn stop(&mut self) -> Result<&'static [u8]> {
-        self.reap()?;
-        if self.status.is_some() && !self.eof {
-            // The shell is gone and reaped, so its numeric PID proves nothing any more.
-            // Something else still holds the terminal. Do not guess at it: retire the
-            // terminal, which closes it, and say exactly that.
-            return Ok(b"stopped; shell had exited; processes still holding the terminal were not signalled");
+    /// Keep the signalling outcome across retries. The reply is sent only
+    /// after reaping and publishing the stop marker, never on a timeout.
+    fn begin_stop(&mut self) -> Result<&'static [u8]> {
+        if let Some(reply) = self.stop_outcome {
+            return Ok(reply);
         }
-        if self.status.is_none() {
-            let foreign = io::stop_groups(&self.master, &self.child)?;
-            self.status = Some(self.child.wait()?);
-            if foreign > 0 {
-                return Ok(b"stopped; direct child reaped; background jobs owned by another user were not signalled");
+        let reply: &'static [u8] = if self.status.is_some() {
+            // The PID can already have been reused. Only consult the PTY:
+            // the reader may not have queued EOF after the last slave closed.
+            if self.eof || io::pty_hung_up(&self.master)? {
+                REAPED
+            } else {
+                b"stopped; shell had exited; processes still holding the terminal were not signalled"
+            }
+        } else if io::stop_groups(&self.master, &self.child)? > 0 {
+            b"stopped; direct child reaped; background jobs owned by another user were not signalled"
+        } else {
+            REAPED
+        };
+        self.stop_outcome = Some(reply);
+        Ok(reply)
+    }
+
+    /// On macOS even a killed writer can be waiting for PTY output to
+    /// drain. Blocking in wait() here strands the reader on a full queue.
+    fn await_exit(&mut self, events: &Receiver<E>) -> Result<bool> {
+        // Signalling has succeeded. Even if reaping times out, the old
+        // controller must never write to the retiring terminal again.
+        self.lease = None;
+        let until = Instant::now() + Duration::from_secs(1);
+        loop {
+            self.reap()?;
+            if self.status.is_some() {
+                // Exit can race a last batch of bytes, EOF or a fatal reader
+                // error. Check that backlog before confirming the stop.
+                for event in queued_at_stop(events) {
+                    self.absorb(event)?;
+                }
+                if self.reader_failed.load(Ordering::Acquire) {
+                    self.absorb(E::ReadFailure)?;
+                }
+                return Ok(true);
+            }
+            if Instant::now() >= until {
+                return Ok(false);
+            }
+            match events.recv_timeout(Duration::from_millis(2)) {
+                Ok(event) => self.absorb(event)?,
+                Err(mpsc::RecvTimeoutError::Timeout) => (),
+                Err(_) => return Err(bad("PTY reader disconnected during Stop")),
             }
         }
-        Ok(b"stopped; direct child reaped")
     }
     /// Answers one submission. After its id is read, every path gives exactly one
     /// receipt; only a request too short to carry an id is an error.
@@ -434,23 +598,24 @@ impl Owner {
         self.ledger.record(receipt.clone());
         Ok(receipt)
     }
+    /// Only an authorized Stop returns a pending reply. The serve loop must
+    /// still confirm child exit and record the stop before acknowledging it.
     fn call(
         &mut self,
         r: Req,
         tx: &Tx,
-        dir: &Path,
         alive: Arc<AtomicBool>,
         peer: Option<&UnixStream>,
-    ) -> Result<bool> {
+    ) -> Result<Option<&'static [u8]>> {
         self.views.retain(|v| v.3.load(Ordering::Acquire));
         if r.op == ID {
             try_send(tx, frame(ACK, self.seq, hex(&self.inc).as_bytes()));
-            return Ok(false);
+            return Ok(None);
         }
         if r.op == SUBMIT {
             let receipt = self.submit(&r, &alive, peer)?;
             try_send(tx, frame(RECEIPT, self.seq, &receipt.encode()));
-            return Ok(false);
+            return Ok(None);
         }
         if r.inc != self.inc {
             return Err(bad("stale execution incarnation"));
@@ -477,6 +642,9 @@ impl Owner {
         }
         match r.op {
             ACQUIRE => {
+                if self.stop_outcome.is_some() {
+                    return Err(bad("terminal stopping"));
+                }
                 if self.lease.is_some() {
                     return Err(bad(&ControlRefusal::Busy.tag("controller busy")));
                 }
@@ -641,18 +809,7 @@ impl Owner {
                 self.event(RESIZE, &r.data);
                 try_send(tx, frame(ACK, self.seq, b"resized"))
             }
-            STOP => {
-                if self.stop_outcome.is_none() {
-                    self.stop_outcome = Some(self.stop()?);
-                    if !self.eof {
-                        // Viewers get an explicit end, not a close they must interpret.
-                        self.event(END, b"stopped");
-                    }
-                }
-                io::publish(dir, "ended", hex(&self.inc).as_bytes())?;
-                try_send(tx, frame(ACK, self.seq, self.stop_outcome.unwrap()));
-                return Ok(true);
-            }
+            STOP => return self.begin_stop().map(Some),
             INTERRUPT => {
                 io::write_within(&self.master, &[3], PTY_WRITE)?;
                 try_send(
@@ -666,7 +823,7 @@ impl Owner {
             }
             _ => return Err(bad("unsupported operation")),
         }
-        Ok(false)
+        Ok(None)
     }
 }
 fn serve(dir: &Path) -> Result<()> {
@@ -712,9 +869,12 @@ fn serve(dir: &Path) -> Result<()> {
         let _ = child.wait();
         return Err(e);
     }
-    let (q, rx) = mpsc::sync_channel(32);
+    let (q, rx) = mpsc::sync_channel(EVENTS);
     let (calls, called) = mpsc::sync_channel(CALLS);
-    listen(listener, calls, q.clone());
+    let calls = Arc::new(Mutex::new(Some(calls)));
+    listen(listener, calls.clone(), q.clone());
+    let mut owner = new_owner(term, render, master, child, inc, key);
+    let failed = owner.reader_failed.clone();
     thread::spawn(move || {
         let mut b = [0; 8192];
         loop {
@@ -735,75 +895,19 @@ fn serve(dir: &Path) -> Result<()> {
                     if unsafe { libc::poll(&mut p, 1, -1) } < 0
                         && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
                     {
-                        let _ = q.send(E::ReadFailure);
+                        let _ = q.send(reader_failure(&failed));
                         return;
                     }
                 }
                 Err(e) if cfg!(target_os = "linux") && e.raw_os_error() == Some(libc::EIO) => break,
                 Err(_) => {
-                    let _ = q.send(E::ReadFailure);
+                    let _ = q.send(reader_failure(&failed));
                     return;
                 }
             }
         }
         let _ = q.send(E::Eof);
     });
-    let mut owner = Owner {
-        term,
-        render,
-        master,
-        child,
-        status: None,
-        eof: false,
-        stop_outcome: None,
-        seq: 0,
-        views: vec![],
-        ending: vec![],
-        ended_at_attach: false,
-        inc,
-        key,
-        lease: None,
-        replies: Box::new(engine::Replies {
-            buf: Vec::new(),
-            omitted: 0,
-        }),
-        dropped: 0,
-        overruns: 0,
-        reply_miss: 0,
-        pty_bytes: 0,
-        ledger: Ledger::default(),
-        submitted: 0,
-    };
-    engine::bind_replies(&mut owner.term, &mut owner.replies);
-
-    // One event from the terminal. Returns false when the owner should exit.
-    fn absorb(owner: &mut Owner, e: E) -> Result<()> {
-        match e {
-            E::Bytes(v) => {
-                owner.term.feed(&v);
-                owner.pty_bytes += v.len() as u64;
-                if !owner.replies.buf.is_empty()
-                    && io::write_within(
-                        &owner.master,
-                        &std::mem::take(&mut owner.replies.buf),
-                        PTY_REPLY,
-                    )
-                    .is_err()
-                {
-                    owner.reply_miss += 1
-                }
-                owner.event(VT, &v)
-            }
-            E::ReadFailure => return Err(bad("PTY read failure; outcome unknown")),
-            E::Eof => {
-                owner.eof = true;
-                owner.event(END, b"PTY stream ended, not an observed exit code");
-                owner.reap()?;
-            }
-            E::Wake => {}
-        }
-        Ok(())
-    }
     let mut pending: Option<E> = None;
     'serve: loop {
         // Calls first, every turn, at most a queue's worth so they cannot starve output
@@ -813,44 +917,43 @@ fn serve(dir: &Path) -> Result<()> {
                 break;
             };
             if r.op == STOP {
-                // Stop decides from what the terminal has already told us. Take in
-                // everything queued first, an end of stream above all.
+                // Preserve pending output and any EOF already queued, in order.
                 if let Some(e) = pending.take() {
-                    absorb(&mut owner, e)?;
+                    owner.absorb(e)?;
                 }
-                while let Ok(e) = rx.try_recv() {
-                    absorb(&mut owner, e)?;
+                for e in queued_at_stop(&rx) {
+                    owner.absorb(e)?;
                 }
             }
             let attached = alive.clone();
-            match owner.call(r, &tx, &dir, alive, peer.as_ref()) {
-                Ok(true) => {
+            match owner.call(r, &tx, alive, peer.as_ref()) {
+                Ok(Some(reply)) => {
+                    // Terminal read failures are fatal here as in the main loop.
+                    // A late exit or failed publication, by contrast, can be retried.
+                    if !owner.await_exit(&rx)? {
+                        try_send(
+                            &tx,
+                            frame(
+                                ERR,
+                                owner.seq,
+                                b"shell exit unconfirmed; input disabled; retry Stop",
+                            ),
+                        );
+                        continue;
+                    }
+                    if let Err(e) = io::publish(&dir, "ended", hex(&owner.inc).as_bytes()) {
+                        try_send(&tx, frame(ERR, owner.seq, e.to_string().as_bytes()));
+                        continue;
+                    }
+                    if !owner.eof {
+                        owner.event(END, b"stopped");
+                    }
+                    try_send(&tx, frame(ACK, owner.seq, reply));
                     drop(tx);
-                    // One bound for the stop's own answer and for the viewers' ends.
-                    let until = Instant::now() + Duration::from_millis(900);
-                    let _ = seen.recv_timeout(until.saturating_duration_since(Instant::now()));
-                    // Every viewer's end is written by its own connection's thread. Wait
-                    // for those too, within that bound: a viewer that only sees the
-                    // owner go reports a lost host, not a stopped terminal. A connection
-                    // that has written everything and gone reads as disconnected.
-                    for (written, wake) in owner.ending.drain(..) {
-                        // The view's queue is closed by now; wake its connection so it
-                        // sees that once the end is written, and goes.
-                        let _ = (&*wake).write(&[1]);
-                        while written
-                            .recv_timeout(until.saturating_duration_since(Instant::now()))
-                            .is_ok()
-                        {}
-                    }
-                    // Whoever queued behind the stop is told, not just disconnected.
-                    while let Ok(Call(_, tx, seen, _, _)) = called.try_recv() {
-                        try_send(&tx, frame(ERR, owner.seq, b"terminal stopped"));
-                        drop(tx);
-                        let _ = seen.recv_timeout(Duration::from_millis(100));
-                    }
+                    finish_stop(owner.seq, seen, owner.ending, calls, called);
                     break 'serve;
                 }
-                Ok(false) => {
+                Ok(None) => {
                     if std::mem::take(&mut owner.ended_at_attach) {
                         // An end sent at attach is waited for like any other. Forget
                         // the connections that have gone since.
@@ -887,9 +990,9 @@ fn serve(dir: &Path) -> Result<()> {
                         Err(_) => break,
                     }
                 }
-                absorb(&mut owner, E::Bytes(v))?
+                owner.absorb(E::Bytes(v))?
             }
-            Ok(e) => absorb(&mut owner, e)?,
+            Ok(e) => owner.absorb(e)?,
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 owner.reap()?;
             }
@@ -951,6 +1054,21 @@ fn main() {
         std::process::exit(1)
     }
 }
+#[test]
+fn stop_does_not_follow_a_producer_that_keeps_refilling_the_queue() {
+    let (tx, rx) = mpsc::sync_channel(EVENTS);
+    for _ in 0..EVENTS {
+        tx.try_send(E::Wake).unwrap();
+    }
+    let mut drained = 0;
+    for _ in queued_at_stop(&rx) {
+        drained += 1;
+        assert!(drained <= EVENTS, "Stop followed fresh output");
+        tx.try_send(E::Bytes(vec![1])).unwrap();
+    }
+    assert_eq!(drained, EVENTS);
+}
+
 #[cfg(test)]
 mod ledger {
     use super::*;
@@ -990,8 +1108,72 @@ mod ledger {
 mod control_queue {
     use super::*;
     #[test]
+    fn a_stalled_viewer_cannot_delay_a_queued_submissions_refusal() {
+        let (calls, called) = mpsc::sync_channel(1);
+        let (queue, reply) = mpsc::sync_channel(1);
+        let (signal, _peer) = UnixStream::pair().unwrap();
+        let (written, seen) = mpsc::sync_channel(1);
+        let request = || Req {
+            op: SUBMIT,
+            inc: [0; 16],
+            key: [0; 32],
+            data: vec![0; 8],
+        };
+        let tx = Tx {
+            queue,
+            signal: Arc::new(signal),
+        };
+        calls
+            .try_send(Call(
+                request(),
+                tx,
+                seen,
+                Arc::new(AtomicBool::new(true)),
+                None,
+            ))
+            .unwrap();
+        let (ack, stopped) = mpsc::sync_channel(1);
+        ack.send(()).unwrap();
+        let (wake, mut viewer) = UnixStream::pair().unwrap();
+        let (hold, stalled) = mpsc::sync_channel(1);
+        let calls = Arc::new(Mutex::new(Some(calls)));
+        let admission = calls.clone();
+        let finish = thread::spawn(move || {
+            finish_stop(
+                7,
+                stopped,
+                vec![(stalled, Arc::new(wake))],
+                admission,
+                called,
+            );
+        });
+        // The owner has reached the viewer's write barrier. Keep it there
+        // until we check what the submission's connection can already send.
+        viewer.read_exact(&mut [0]).unwrap();
+        let response = reply.try_recv();
+        // A later call must see a closed terminal, not be admitted into a
+        // queue the owner will never service or told to retry as busy.
+        let (mut client, server) = UnixStream::pair().unwrap();
+        request().write(&mut client).unwrap();
+        let (q, _events) = mpsc::sync_channel(1);
+        let overloaded = at_capacity(&calls);
+        connection(server, calls, q).unwrap();
+        let (kind, _, text) = protocol::read(&mut client).unwrap();
+        drop(hold);
+        drop(written);
+        finish.join().unwrap();
+        assert_eq!(overloaded, STOPPED);
+        assert_eq!(*response.unwrap(), frame(ERR, 7, b"terminal stopped"));
+        assert_eq!(
+            (kind, text.as_slice()),
+            (ERR, b"terminal stopped".as_slice())
+        );
+    }
+
+    #[test]
     fn a_full_control_queue_refuses_in_words_instead_of_closing_silently() {
         let (calls, _held) = mpsc::sync_channel::<Call>(0);
+        let calls = Arc::new(Mutex::new(Some(calls)));
         let (q, _events) = mpsc::sync_channel(1);
         let (mut client, server) = UnixStream::pair().unwrap();
         Req {
