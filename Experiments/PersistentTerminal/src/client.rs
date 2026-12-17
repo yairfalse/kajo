@@ -2655,6 +2655,32 @@ mod session_parity {
     }
 
     #[test]
+    fn a_receipt_read_at_or_after_the_deadline_cannot_confirm_a_send() {
+        let receipt = Receipt {
+            id: 42,
+            outcome: Outcome::Written,
+            written: 3,
+            total: 3,
+            repeat: false,
+            why: String::new(),
+        };
+        // Supply the reader's exact timestamps without racing a sleep.
+        for delay in [Duration::ZERO, Duration::from_nanos(1)] {
+            let (relay, rx) = ready_relay();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            relay
+                .send((deadline + delay, Ok((RECEIPT, 8, receipt.encode()))))
+                .unwrap();
+            let (composer, seq, _) = submit_once(rx, &mut Vec::new(), 42, b"abc", deadline);
+            assert_eq!(seq, None);
+            assert!(matches!(
+                composer.shown(),
+                submit::Shown::MayHaveBeenSent { .. }
+            ));
+        }
+    }
+
+    #[test]
     fn a_timeout_after_submission_is_uncertain_and_never_retried() {
         let (_relay, rx) = ready_relay();
         let mut writer = Vec::new();
