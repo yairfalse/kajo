@@ -700,8 +700,22 @@ impl Owner {
                 let old = self.term.screen()?;
                 io::size(&self.master, c, rows)?;
                 if let Err(e) = self.term.resize(c, rows) {
-                    io::size(&self.master, old.cols, old.rows)?;
-                    return Err(e);
+                    // A failed resize need not be atomic. Never forward a report
+                    // for the rejected size, or serve mismatched PTY and VT grids.
+                    drop(self.term.take_replies());
+                    if io::size(&self.master, old.cols, old.rows).is_ok()
+                        && self
+                            .term
+                            .screen()
+                            .is_ok_and(|s| (s.cols, s.rows) == (old.cols, old.rows))
+                    {
+                        return Err(e);
+                    }
+                    try_send(
+                        tx,
+                        frame(ERR, self.seq, b"resize failed; terminal outcome unknown"),
+                    );
+                    return Ok(true);
                 }
                 self.write_replies();
                 self.event(RESIZE, &r.data);
@@ -892,9 +906,15 @@ fn serve(dir: &Path) -> Result<()> {
                             .is_ok()
                         {}
                     }
-                    // Whoever queued behind the stop is told, not just disconnected.
+                    // A failed resize can also retire the owner. Never claim a
+                    // confirmed stop in that case.
+                    let reason: &[u8] = if owner.stop_outcome.is_some() {
+                        b"terminal stopped"
+                    } else {
+                        b"host unavailable, terminal outcome unknown"
+                    };
                     while let Ok(Call(_, tx, seen, _, _)) = called.try_recv() {
-                        try_send(&tx, frame(ERR, owner.seq, b"terminal stopped"));
+                        try_send(&tx, frame(ERR, owner.seq, reason));
                         drop(tx);
                         let _ = seen.recv_timeout(Duration::from_millis(100));
                     }
@@ -1076,10 +1096,16 @@ mod vt_check {
             let reply = t.take_replies();
             let modes = (t.application_cursor().unwrap(), t.sgr_mouse().unwrap(), t.paste().unwrap());
             let meta = metadata(&t.screen().unwrap());
-            let rows = t.rows(i == 0,append_cell).unwrap();
+            let rows = t.rows(i == 0, append_cell).unwrap();
             let frame = wire::delta(meta, &rows);
             grid.apply(&frame).unwrap();
-            let history = history(&t,0,64).unwrap().1;
+            let history = history(&t, 0, 64).unwrap().1;
+            let expected = match i {
+                0 => ["界e\u{301}", "", ""],
+                2 => ["", "", "    alt"],
+                _ => ["three", "four", "five"],
+            };
+            assert_eq!(view::text(&grid), expected);
             println!("replay {i}: {frame:?} {modes:?} {reply:?} {history:?}");
             match i {
                 0 => {

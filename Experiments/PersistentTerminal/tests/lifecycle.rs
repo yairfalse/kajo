@@ -1545,6 +1545,26 @@ fn view_terminals_wide(l: &Lab, watched: &str, viewer: &str, cols: u8) -> R<(Pee
     })?;
     Ok((w, v))
 }
+#[test]
+fn a_silent_child_receives_the_resize_report_without_further_output() -> R<()> {
+    let l = lab("rsz")?;
+    let id = l.cli(&["create", "resize", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    let mut writer = l.attach(&id, "control")?;
+    let expected = "\x1b[48;28;90;504;810t";
+    let command = format!(
+        "stty raw -echo; printf '\\033[?2048h\\033[2J\\033[Hwaiting'; dd bs=1 count={} of=reply 2>/dev/null && mv reply received\n",
+        expected.len()
+    );
+    writer.send(5, command.as_bytes())?;
+    wait_for("the host to parse mode 2048", || {
+        host_text(&l, &id).is_ok_and(|lines| lines[0] == "waiting")
+    })?;
+    writer.send(6, &[90, 0, 28, 0])?;
+    assert_eq!(l.file("received")?, expected);
+    Ok(())
+}
+
 fn host_text(l: &Lab, id: &str) -> R<Vec<String>> {
     Ok(kajo_client_core::view::text(&cells_of(l, id)?))
 }

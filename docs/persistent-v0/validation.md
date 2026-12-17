@@ -216,7 +216,7 @@ Not checked:
 
 ## Kajo's colours on the host
 
-The host's terminal resolves cell colours with Kajo Ink's palette: the sixteen ANSI colours of the `KAJO` preset in `rust/theme.rs`, then the standard 6×6×6 cube and grey ramp ([`engine.rs`](../../Experiments/PersistentTerminal/src/engine.rs)). Rows carry resolved colours, so every viewer that paints colours shows the same ones: the attached view in another terminal and the Mac app's painter ([Painting the screen](#painting-the-screen)), then the phone. Cells with the default colours still carry none, and each viewer uses its own ground and text.
+The host's terminal resolves cell colours with Kajo Ink's palette: the sixteen ANSI colours of the `KAJO` preset in `rust/theme.rs`, then the standard 6×6×6 cube and grey ramp ([`main.rs`](../../Experiments/PersistentTerminal/src/main.rs)). Rows carry resolved colours, so every viewer that paints colours shows the same ones: the attached view in another terminal and the Mac app's painter ([Painting the screen](#painting-the-screen)), then the phone. Cells with the default colours still carry none, and each viewer uses its own ground and text.
 
 | Case | Check | What it does not establish |
 |---|---|---|

@@ -87,6 +87,15 @@ fn check(code: i32) -> Result<()> {
         _ => Err(Error::other(format!("VT engine error {code}"))),
     }
 }
+// A failed constructor need not leave its output usable, even for free.
+fn allocate(create: impl FnOnce(&mut H) -> i32) -> Result<H> {
+    let mut handle = null_mut();
+    check(create(&mut handle))?;
+    if handle.is_null() {
+        return Err(Error::other("missing VT engine handle"));
+    }
+    Ok(handle)
+}
 fn out<T>(v: &mut T) -> H {
     (v as *mut T).cast()
 }
@@ -109,12 +118,7 @@ impl Engine {
             })),
         };
         unsafe {
-            check(ghostty_terminal_new(
-                null(),
-                &mut engine.term,
-                c.cols,
-                c.rows,
-            ))?;
+            engine.term = allocate(|out| ghostty_terminal_new(null(), out, c.cols, c.rows))?;
             let h = engine.term;
             engine.disable_images()?;
             check(ghostty_terminal_set(
@@ -142,15 +146,9 @@ impl Engine {
                 TERMINAL_OPT_WRITE_PTY,
                 response as *const c_void,
             ))?;
-            check(ghostty_render_state_new(null(), &mut engine.state))?;
-            check(ghostty_render_state_row_iterator_new(
-                null(),
-                &mut engine.iter,
-            ))?;
-            check(ghostty_render_state_row_cells_new(
-                null(),
-                &mut engine.cells,
-            ))?;
+            engine.state = allocate(|out| ghostty_render_state_new(null(), out))?;
+            engine.iter = allocate(|out| ghostty_render_state_row_iterator_new(null(), out))?;
+            engine.cells = allocate(|out| ghostty_render_state_row_cells_new(null(), out))?;
         }
         Ok(engine)
     }
@@ -465,7 +463,7 @@ mod abi {
     }
 
     #[test]
-    #[ignore = "qualification requires the pinned C headers; see docs/persistent-v0/validation.md"]
+    #[ignore = "qualification requires KAJO_VT_HEADERS pointing at the pinned C headers"]
     fn pinned_headers() {
         use std::{
             io::Write,
