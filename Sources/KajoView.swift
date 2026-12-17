@@ -187,11 +187,16 @@ struct KajoView: View {
             titlebar
             HSplitView {
                 if let active = deck.active {
-                    if deck.activeSplitIsStacked {
-                        VSplitView { paneViews(active, stacked: true) }
-                    } else {
-                        HSplitView { paneViews(active, stacked: false) }
+                    // Closing and restoring a tab can coalesce into one SwiftUI update.
+                    // Replace its split container, but keep it when only focus changes.
+                    Group {
+                        if deck.activeSplitIsStacked {
+                            VSplitView { paneViews(active, stacked: true) }
+                        } else {
+                            HSplitView { paneViews(active, stacked: false) }
+                        }
                     }
+                    .id(deck.tabID(for: active))
                 } else {
                     Button("New Shell", action: model.terminal)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)

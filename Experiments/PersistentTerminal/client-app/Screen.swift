@@ -234,6 +234,9 @@ final class Painter {
     private let strike: CGFloat
     private var glyphs: [UInt64: (font: CTFont, glyph: CGGlyph, advance: CGFloat)?] = [:]
     private var units: [String: CTLine] = [:]
+    // Painting is serial. Reuse the two buffers across font changes and rows.
+    private var batchGlyphs: [CGGlyph] = []
+    private var batchPositions: [CGPoint] = []
     private var cache: [Int: (runs: [Run], columns: Int, image: CGImage)] = [:]
 
     init(font: CTFont, scale: CGFloat, theme: Theme = Theme()) {
@@ -461,16 +464,17 @@ final class Painter {
     /// One cell per scalar: shapes where Kajo draws them, glyphs batched by font.
     private func text(_ run: Run, style: Int, fg: RGB, in ctx: CGContext) {
         // Shapes fill (lines, blocks) or stroke (rounded corners, outlined wedges).
-        ctx.setFillColor(fg.cg)
-        ctx.setStrokeColor(fg.cg)
-        var batch: (font: CTFont, glyphs: [CGGlyph], at: [CGPoint])?
+        let colour = fg.cg
+        ctx.setFillColor(colour)
+        ctx.setStrokeColor(colour)
+        var font: CTFont?
         func flush() {
-            if let b = batch, !b.glyphs.isEmpty {
-                // Glyph positions count from the text position, which drawing a unit moves.
-                ctx.textPosition = .zero
-                CTFontDrawGlyphs(b.font, b.glyphs, b.at, b.glyphs.count, ctx)
-            }
-            batch = nil
+            guard let font, !batchGlyphs.isEmpty else { return }
+            // Glyph positions count from the text position, which drawing a unit moves.
+            ctx.textPosition = .zero
+            CTFontDrawGlyphs(font, batchGlyphs, batchPositions, batchGlyphs.count, ctx)
+            batchGlyphs.removeAll(keepingCapacity: true)
+            batchPositions.removeAll(keepingCapacity: true)
         }
         for (i, scalar) in run.text.unicodeScalars.enumerated() where scalar != " " {
             let left = CGFloat(run.x + i) * cell.width
@@ -486,12 +490,12 @@ final class Painter {
                 ctx.restoreGState()
                 continue
             }
-            if batch.map({ !CFEqual($0.font, found.font) }) ?? true {
+            if font !== found.font {
                 flush()
-                batch = (found.font, [], [])
+                font = found.font
             }
-            batch!.glyphs.append(found.glyph)
-            batch!.at.append(CGPoint(x: left + (cell.width - found.advance) / 2, y: baseline))
+            batchGlyphs.append(found.glyph)
+            batchPositions.append(CGPoint(x: left + (cell.width - found.advance) / 2, y: baseline))
         }
         flush()
     }

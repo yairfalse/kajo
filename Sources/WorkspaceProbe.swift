@@ -44,10 +44,10 @@ extension KajoApp {
             return path
         }
         @MainActor
-        func waitFor(_ description: String, _ condition: () -> Bool) async throws {
+        func waitFor(_ description: @autoclosure () -> String, _ condition: () -> Bool) async throws {
             let deadline = ContinuousClock.now.advanced(by: .seconds(5))
             while !condition() {
-                guard ContinuousClock.now < deadline else { throw KajoError(description) }
+                guard ContinuousClock.now < deadline else { throw KajoError(description()) }
                 try await Task.sleep(for: .milliseconds(20))
             }
         }
@@ -72,10 +72,17 @@ extension KajoApp {
         try deck.openShell(directory: split, probe: true, split: true, workspaceKey: root, stacked: true)
         guard let peer = deck.active else { throw KajoError("Could not open a live split.") }
         try await waitFor("The split shell did not start in its directory.") { peer.childDirectory == split }
-        try await waitFor("Split Below did not place both live panes on the vertical axis.") {
-            let top = first.terminal.convert(first.terminal.bounds, to: nil)
-            let bottom = peer.terminal.convert(peer.terminal.bounds, to: nil)
+        @MainActor
+        func visiblyStacked(_ upper: MountedTerminal, _ lower: MountedTerminal) -> Bool {
+            guard upper.window === window, lower.window === window,
+                  !upper.isHiddenOrHasHiddenAncestor, !lower.isHiddenOrHasHiddenAncestor,
+                  !upper.visibleRect.isEmpty, !lower.visibleRect.isEmpty else { return false }
+            let top = upper.convert(upper.bounds, to: nil)
+            let bottom = lower.convert(lower.bounds, to: nil)
             return top.midY > bottom.midY + 50 && abs(top.midX - bottom.midX) < 20
+        }
+        try await waitFor("Split Below did not place both live panes on the vertical axis.") {
+            visiblyStacked(first.terminal, peer.terminal)
         }
         deck.setTabName("Primary", for: peer)
         try deck.openShell(directory: additional, probe: true, workspaceKey: root)
@@ -148,11 +155,18 @@ extension KajoApp {
         guard restored.terminal.process.shellPid > 0, restoredPeer.terminal.process.shellPid > 0, hiddenPID == 0 else {
             throw KajoError("A restore must start the tab it shows and leave the hidden tab (shell \(hiddenPID)) to start when shown.")
         }
-        try await waitFor("Restored terminals did not start fresh PTYs in the saved directories.") {
-            restored.hasOutput && restoredPeer.hasOutput && restored.childDirectory == outside
-                && restoredPeer.childDirectory == split && restored.terminal.process.shellPid != oldPID
-                && window.firstResponder === restored.terminal
+        @MainActor
+        func restoreFailure() -> String? {
+            guard restored.hasOutput, restoredPeer.hasOutput, restored.childDirectory == outside,
+                  restoredPeer.childDirectory == split, restored.terminal.process.shellPid != oldPID else {
+                return "Restored terminals did not start fresh PTYs in the saved directories."
+            }
+            guard visiblyStacked(restored.terminal, restoredPeer.terminal) else {
+                return "The restored split did not show both terminals on the vertical axis."
+            }
+            return window.firstResponder === restored.terminal ? nil : "The restored primary pane did not receive focus."
         }
+        try await waitFor(restoreFailure() ?? "Workspace restore timed out.") { restoreFailure() == nil }
         let restoredSecond = restoredTabs[1]
         deck.activate(restoredSecond)
         try await waitFor("The second restored tab did not start in its saved directory.") {
