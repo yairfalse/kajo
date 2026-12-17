@@ -275,6 +275,20 @@ fn history(term: &Engine, start: u32, limit: u16) -> Result<(u32, Vec<String>)> 
     Ok((total, lines))
 }
 
+// A failed resize need not be atomic. Never forward a report for the
+// rejected size or continue serving mismatched PTY and VT grids.
+fn resize_requires_retirement(
+    term: &mut Engine,
+    old: &engine::Screen,
+    rollback: Result<()>,
+) -> bool {
+    drop(term.take_replies());
+    rollback.is_err()
+        || !term
+            .screen()
+            .is_ok_and(|s| (s.cols, s.rows) == (old.cols, old.rows))
+}
+
 struct Owner {
     term: Engine,
     master: File,
@@ -700,15 +714,8 @@ impl Owner {
                 let old = self.term.screen()?;
                 io::size(&self.master, c, rows)?;
                 if let Err(e) = self.term.resize(c, rows) {
-                    // A failed resize need not be atomic. Never forward a report
-                    // for the rejected size, or serve mismatched PTY and VT grids.
-                    drop(self.term.take_replies());
-                    if io::size(&self.master, old.cols, old.rows).is_ok()
-                        && self
-                            .term
-                            .screen()
-                            .is_ok_and(|s| (s.cols, s.rows) == (old.cols, old.rows))
-                    {
+                    let rollback = io::size(&self.master, old.cols, old.rows);
+                    if !resize_requires_retirement(&mut self.term, &old, rollback) {
                         return Err(e);
                     }
                     try_send(
@@ -1145,6 +1152,27 @@ mod vt_check {
         assert!(moved.take_replies().is_empty());
         moved.resize(12, 3).unwrap();
         assert_eq!(moved.take_replies(), b"\x1b[48;3;12;54;108t");
+    }
+
+    #[test]
+    fn after_resize_failure_only_matching_restored_grids_can_continue() {
+        let mut t = terminal().unwrap();
+        let old = t.screen().unwrap();
+        t.feed(b"\x1b[6n");
+        assert!(!resize_requires_retirement(&mut t, &old, Ok(())));
+        assert!(t.take_replies().is_empty());
+        t.feed(b"ok\x1b[6n");
+        assert_eq!(t.take_replies(), b"\x1b[1;3R");
+
+        t.feed(b"\x1b[6n");
+        assert!(resize_requires_retirement(&mut t, &old, Err(bad("ioctl"))));
+        assert!(t.take_replies().is_empty());
+
+        // Model a failure after the VT changed size and queued a size report.
+        t.feed(b"\x1b[?2048h");
+        t.resize(90, 28).unwrap();
+        assert!(resize_requires_retirement(&mut t, &old, Ok(())));
+        assert!(t.take_replies().is_empty());
     }
 
     #[test]
