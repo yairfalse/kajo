@@ -194,6 +194,18 @@ impl Source {
             if e.kind() != std::io::ErrorKind::Interrupted {
                 return Err(e);
             }
+        } else if let Self::Local(d) = self
+            && frames.can_batch(
+                Instant::now(),
+                fds[0].revents,
+                fds[1].revents,
+                pending || !d.desktop().term.pending_replies().is_empty(),
+            )
+        {
+            // Darwin can wake us for just a few bytes of a sustained
+            // stream. Let the writer fill more of the next read, but
+            // never start a timer for a quiet PTY or a lone frame.
+            thread::sleep(Frames::BATCH);
         }
         Ok(())
     }
@@ -267,6 +279,16 @@ struct Frames {
 }
 
 impl Frames {
+    const BATCH: Duration = Duration::from_micros(50);
+
+    fn can_batch(&self, now: Instant, pty: i16, wake: i16, writing: bool) -> bool {
+        self.waiting
+            && pty == libc::POLLIN
+            && wake == 0
+            && !writing
+            && self.next.is_some_and(|next| now + Self::BATCH < next)
+    }
+
     fn timeout(&self, now: Instant, normal: i32) -> i32 {
         if self.waiting
             && let Some(next) = self.next
@@ -520,6 +542,30 @@ mod tests {
             frames: Frames::default(),
             size: [0, 0],
         }
+    }
+
+    #[test]
+    fn only_a_readable_burst_can_wait_for_more_output() {
+        let t = Instant::now();
+        let mut frames = Frames::default();
+        let burst = |f: &Frames| f.can_batch(t, libc::POLLIN, 0, false);
+        assert!(!burst(&frames));
+        assert!(frames.ready(t, true, false));
+        assert!(!burst(&frames));
+        assert!(!frames.ready(t, true, false));
+        assert!(burst(&frames));
+        for (pty, wake, writing) in [
+            (0, 0, false),
+            (libc::POLLIN | libc::POLLHUP, 0, false),
+            (libc::POLLIN, libc::POLLIN, false),
+            (libc::POLLIN, libc::POLLHUP, false),
+            (libc::POLLIN, 0, true),
+        ] {
+            assert!(!frames.can_batch(t, pty, wake, writing));
+        }
+        assert!(!frames.can_batch(t + Duration::from_micros(7999), libc::POLLIN, 0, false));
+        assert!(frames.ready(t, false, true));
+        assert!(!burst(&frames));
     }
 
     #[test]

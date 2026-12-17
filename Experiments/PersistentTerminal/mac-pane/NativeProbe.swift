@@ -84,7 +84,38 @@ extension KajoApp {
         inspections += 1
     }
 
+    private func verifyFixedOutput(_ window: NSWindow) async throws {
+        guard let pane = model.terminals.active?.native else { throw KajoError("No native pane") }
+        try await wait("visible shell") {
+            pane.presented && pane.content.contains("%") && window.occlusionState.contains(.visible)
+        }
+        guard let grid = pane.cut?.screen else { throw KajoError("Missing shell grid") }
+        func usage() throws -> rusage {
+            var value = rusage()
+            guard getrusage(RUSAGE_SELF, &value) == 0 else { throw KajoError("No process CPU data") }
+            return value
+        }
+        func micros(_ t: timeval) -> Int { t.tv_sec * 1_000_000 + Int(t.tv_usec) }
+        let draws = pane.traceCount
+        let before = try usage()
+        let start = DispatchTime.now().uptimeNanoseconds
+        pane.text("/usr/bin/seq -f '%.0f' 1 1000000 && printf 'finished-%d\\n' 42\r")
+        try await wait("one million lines through draw") {
+            pane.presented && pane.content.contains("999999\n1000000\nfinished-42")
+        }
+        let elapsed = DispatchTime.now().uptimeNanoseconds - start
+        let after = try usage()
+        guard window.occlusionState.contains(.visible), pane.traceCount > draws,
+              pane.cut?.screen.columns == grid.columns, pane.cut?.screen.rows == grid.rows else {
+            throw KajoError("Lost visible fixed grid")
+        }
+        print("fixed grid \(grid.columns)x\(grid.rows) lines 1000000 wall-us \(elapsed / 1000) "
+              + "user-us \(micros(after.ru_utime) - micros(before.ru_utime)) "
+              + "system-us \(micros(after.ru_stime) - micros(before.ru_stime)) draws \(pane.traceCount - draws)")
+    }
+
     private func verifyLoad(_ window: NSWindow, _ load: String) async throws {
+        if load == "fixed" { return try await verifyFixedOutput(window) }
         let deck = model.terminals
         guard ["quiet", "flood", "inspect", "both"].contains(load),
               let origin = deck.active, let pane = origin.native else { throw KajoError("Unknown pane workload") }
