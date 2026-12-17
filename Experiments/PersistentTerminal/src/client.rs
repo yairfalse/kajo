@@ -527,7 +527,9 @@ fn send_command(alias: Option<&str>, args: &[String]) -> Result<()> {
         &serde_json::to_vec(&["attach", handle.as_str(), "control"])?,
     )?;
     let id = u64::from_le_bytes(io::random::<8>()?);
-    let (composer, sequence, problem) = submit_once(r, &mut w, id, text.as_bytes(), timeout);
+    let deadline = Instant::now() + timeout;
+    let (composer, sequence, problem) =
+        submit_once(relay_frames(r), &mut w, id, text.as_bytes(), deadline);
     // Closing the request side ends the relay, which releases control. Kill it only
     // if it does not end: a killed relay leaves its lease to expire.
     drop(w);
@@ -562,26 +564,33 @@ fn send_verdict(shown: &submit::Shown) -> Result<()> {
 /// receipt or the end. Returns the composer, the receipt's host sequence, and why
 /// nothing could be submitted.
 fn submit_once(
-    reader: impl Read + Send + 'static,
+    rx: mpsc::Receiver<TimedFrame>,
     w: &mut impl Write,
     id: u64,
     text: &[u8],
-    timeout: Duration,
+    deadline: Instant,
 ) -> (submit::Composer, Option<u64>, Option<String>) {
-    let deadline = Instant::now() + timeout;
-    let rx = relay_frames(reader);
     let mut session = Session::default();
     let generation = session.attach();
     let mut asked = false;
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
+        // A zero wait still dequeues a ready frame. A paused caller may
+        // consume evidence read in time, but must not start a late send.
+        let sending = session.composer.shown() == &submit::Shown::Sending;
         let (kind, seq, p) = match rx.recv_timeout(left) {
-            Ok(Ok(frame)) => frame,
+            Ok((read_at, Ok(frame)))
+                if read_at < deadline && (sending || Instant::now() < deadline) =>
+            {
+                frame
+            }
             result => {
-                let why = if matches!(result, Err(mpsc::RecvTimeoutError::Timeout)) {
-                    "no receipt before the timeout"
-                } else {
-                    "the connection ended before a receipt"
+                let why = match result {
+                    Ok((_, Err(_))) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        "the connection ended before a receipt"
+                    }
+                    _ if sending => "no receipt before the timeout",
+                    _ => "timeout before submitting",
                 };
                 session.lost(generation, Reason::Transport, why);
                 return (session.composer, None, Some(why.into()));
@@ -600,6 +609,13 @@ fn submit_once(
             {
                 if !session.controls() {
                     return (session.composer, None, Some("not in control".into()));
+                }
+                if Instant::now() >= deadline {
+                    return (
+                        session.composer,
+                        None,
+                        Some("timeout before submitting".into()),
+                    );
                 }
                 let (op, data) = match session.intent(Intent::Submit { id, text }) {
                     Ok(request) => request,
@@ -724,15 +740,11 @@ pub(super) fn watch(
     let mut session = Session::default();
     let attachment = session.attach();
     let rx = relay_frames(reader);
-    let mut attached = false;
     // The replica as it was live at `--until SEQUENCE`, before it was known whether
     // the stream had already ended at that screen.
     let mut at_target: Option<view::Replica> = None;
     loop {
-        // Acknowledged after any decided end, or updated past the first screen: an
-        // ended stream sends nothing after its end, so it had not ended here.
-        let confirmed =
-            |seq: u64| attached || session.replica.first_sequence().is_some_and(|f| seq > f);
+        let confirmed = !session.awaiting_confirmation();
         match (session.replica.status(), target) {
             (view::Status::Ended { seq }, Target::Sequence(u)) => {
                 return match at_target.take() {
@@ -741,12 +753,12 @@ pub(super) fn watch(
                 };
             }
             (view::Status::Ended { .. }, _) => return (session.replica, true),
-            (view::Status::Live { seq }, Target::Now) if confirmed(seq) => {
+            (view::Status::Live { .. }, Target::Now) if confirmed => {
                 return (session.replica, true);
             }
             // Sequences rise by one per event, so a live replica cannot skip its target.
             (view::Status::Live { seq }, Target::Sequence(u)) if seq == u => {
-                if confirmed(seq) {
+                if confirmed {
                     return (session.replica, true);
                 }
                 at_target = Some(session.replica.clone());
@@ -755,7 +767,7 @@ pub(super) fn watch(
             // started past it, the answer is "not reached", given once it is known
             // whether this screen is live or the stream's end. (A kept target is the
             // first screen, so any later one is already known live.)
-            (view::Status::Live { seq }, Target::Sequence(u)) if seq > u && confirmed(seq) => {
+            (view::Status::Live { seq }, Target::Sequence(u)) if seq > u && confirmed => {
                 return match at_target.take() {
                     Some(at) => (at, true),
                     None => (session.replica, false),
@@ -775,13 +787,13 @@ pub(super) fn watch(
             continue;
         }
         // A quiet period counts only once the screen is known to be live.
-        let live = matches!(session.replica.status(), view::Status::Live { seq } if confirmed(seq));
+        let live = confirmed && matches!(session.replica.status(), view::Status::Live { .. });
         let wait = match target {
             Target::Quiet(q) if live => left.min(q),
             _ => left,
         };
         let m = match rx.recv_timeout(wait) {
-            Ok(m) => m,
+            Ok((_, m)) => m,
             Err(mpsc::RecvTimeoutError::Disconnected) => Err(bad("closed")),
             // Quiet means a whole quiet period passed, not a deadline that cut it short.
             Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -793,9 +805,7 @@ pub(super) fn watch(
         };
         match m {
             Ok((kind, seq, p)) => {
-                if matches!(session.frame(attachment, kind, seq, &p), Event::Role(_)) {
-                    attached = true;
-                }
+                session.frame(attachment, kind, seq, &p);
             }
             Err(_) => {
                 session.lost(
@@ -2211,13 +2221,14 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
     }
 }
 type Incoming = Result<(u8, u64, Vec<u8>)>;
-fn relay_frames(mut reader: impl Read + Send + 'static) -> mpsc::Receiver<Incoming> {
-    let (tx, rx) = mpsc::sync_channel::<Incoming>(64);
+type TimedFrame = (Instant, Incoming);
+fn relay_frames(mut reader: impl Read + Send + 'static) -> mpsc::Receiver<TimedFrame> {
+    let (tx, rx) = mpsc::sync_channel(64);
     thread::spawn(move || {
         loop {
             let r = super::protocol::read(&mut reader);
             let done = r.is_err();
-            if tx.send(r).is_err() || done {
+            if tx.send((Instant::now(), r)).is_err() || done {
                 break;
             }
         }
@@ -2559,6 +2570,111 @@ mod session_parity {
         }
     }
 
+    fn ready_relay() -> (mpsc::Sender<TimedFrame>, mpsc::Receiver<TimedFrame>) {
+        let (tx, rx) = mpsc::channel();
+        let grid = wire::delta(
+            [1, 1, 0, 0, 0, 1, 0, 0, 0, 0],
+            &[(0, vec![0, 0, 0, 1, 0, b'X', 0, 0])],
+        );
+        for frame in [
+            (CAPS, 0, PROFILE.to_vec()),
+            (ROWS, 7, grid),
+            (ACK, 0, b"controller".to_vec()),
+            (FEATURES, 0, RECEIPT_V1.to_vec()),
+        ] {
+            tx.send((Instant::now(), Ok(frame))).unwrap();
+        }
+        (tx, rx)
+    }
+
+    #[test]
+    fn a_queued_features_answer_cannot_start_a_submission_after_timeout() {
+        // The entire handshake queued while this caller was suspended.
+        let (_relay, rx) = ready_relay();
+        let mut writer = Vec::new();
+        let (composer, _, why) = submit_once(rx, &mut writer, 42, b"abc", Instant::now());
+        assert!(writer.is_empty(), "sent frames after timeout: {writer:?}");
+        assert_eq!(composer.shown(), &submit::Shown::Draft);
+        assert!(why.unwrap().contains("timeout"));
+    }
+
+    #[test]
+    fn a_pause_while_flushing_cannot_send_late_or_hide_a_timely_receipt() {
+        // The reader keeps running while the submitter is descheduled.
+        // Hold one flush until the deadline, with the answer already queued.
+        struct Paused {
+            pause_on: u8,
+            relay: mpsc::Sender<TimedFrame>,
+            deadline: Instant,
+            sent: Vec<u8>,
+        }
+        impl Write for Paused {
+            fn write(&mut self, data: &[u8]) -> Result<usize> {
+                let (kind, _, _) = read(&mut std::io::Cursor::new(data))?;
+                self.sent.push(kind);
+                if kind == SUBMIT {
+                    let receipt = Receipt {
+                        id: 42,
+                        outcome: Outcome::Written,
+                        written: 3,
+                        total: 3,
+                        repeat: false,
+                        why: String::new(),
+                    };
+                    self.relay
+                        .send((Instant::now(), Ok((RECEIPT, 8, receipt.encode()))))
+                        .unwrap();
+                }
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> Result<()> {
+                if self.sent.last() == Some(&self.pause_on) {
+                    thread::sleep(self.deadline.saturating_duration_since(Instant::now()));
+                }
+                Ok(())
+            }
+        }
+        for pause_on in [FEATURES, SUBMIT] {
+            let (relay, rx) = ready_relay();
+            let deadline = Instant::now() + Duration::from_millis(250);
+            let mut writer = Paused {
+                pause_on,
+                relay,
+                deadline,
+                sent: vec![],
+            };
+            let (composer, _, _) = submit_once(rx, &mut writer, 42, b"abc", deadline);
+            if pause_on == FEATURES {
+                assert_eq!(writer.sent, [FEATURES]);
+                assert_eq!(composer.shown(), &submit::Shown::Draft);
+            } else {
+                assert_eq!(writer.sent, [FEATURES, SUBMIT]);
+                assert_eq!(composer.shown(), &submit::Shown::Written { bytes: 3 });
+            }
+        }
+    }
+
+    #[test]
+    fn a_timeout_after_submission_is_uncertain_and_never_retried() {
+        let (_relay, rx) = ready_relay();
+        let mut writer = Vec::new();
+        let (composer, seq, _) = submit_once(
+            rx,
+            &mut writer,
+            42,
+            b"abc",
+            Instant::now() + Duration::from_millis(250),
+        );
+        assert_eq!(seq, None);
+        assert!(
+            matches!(composer.shown(), submit::Shown::MayHaveBeenSent { why } if why.contains("timeout"))
+        );
+        let mut frames = writer.as_slice();
+        assert_eq!(read(&mut frames).unwrap().0, FEATURES);
+        assert_eq!(read(&mut frames).unwrap().0, SUBMIT);
+        assert!(frames.is_empty());
+    }
+
     #[test]
     fn cli_and_binding_show_the_same_evidence_after_the_same_frames() {
         let grid = wire::delta(
@@ -2596,8 +2712,13 @@ mod session_parity {
             }
             let mut requests = Vec::new();
             let input = std::io::Cursor::new([start.clone(), end.clone()].concat());
-            let (c, seq, problem) =
-                submit_once(input, &mut requests, 42, b"abc", Duration::from_secs(2));
+            let (c, seq, problem) = submit_once(
+                relay_frames(input),
+                &mut requests,
+                42,
+                b"abc",
+                Instant::now() + Duration::from_secs(2),
+            );
             let cli: Value =
                 serde_json::from_str(&submit_json(&c, seq, problem.as_deref())).unwrap();
             assert_eq!(cli["state"], state);

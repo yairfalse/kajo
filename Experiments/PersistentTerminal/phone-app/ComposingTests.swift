@@ -185,6 +185,19 @@ enum PhoneLogicTests {
             check(b.draft == "ls -la", b.draft)
         }
 
+        test("a receipt cannot clear a byte-different spelling of the same name") {
+            for state in ["written", "may-have-been-sent"] {
+                let b = Bench.live()
+                b.granted()
+                b.draft = "cat caf\u{e9}"
+                b.ask(.text(b.draft))
+                let edited = "cat cafe\u{301}"
+                b.draft = edited
+                b.take(["event": "receipt", "state": state])
+                check(b.draft.utf8.elementsEqual(edited.utf8), "\(state) erased an edited filename")
+            }
+        }
+
         test("an empty draft is not sent") {
             let b = Bench.live()
             b.ask(.text(""))

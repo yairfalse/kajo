@@ -240,7 +240,7 @@ impl Session {
             if let Some(e) = st.pending.pop_front() {
                 return e;
             }
-            if st.screen {
+            if st.screen && !st.core.awaiting_confirmation() {
                 st.screen = false;
                 // A failed bootstrap has no image. Keep the native view's last
                 // screen in place and report the failure through disconnected.

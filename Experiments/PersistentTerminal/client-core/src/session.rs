@@ -94,6 +94,15 @@ impl Session {
         self.role
     }
 
+    /// An already-ended terminal starts with a whole grid too. Its END
+    /// precedes the role acknowledgement. A later update also proves that
+    /// the initial grid was not the final one.
+    pub fn awaiting_confirmation(&self) -> bool {
+        self.role.is_none()
+            && self.replica.updates() == 0
+            && matches!(self.replica.status(), Status::Live { .. })
+    }
+
     pub fn controls(&self) -> bool {
         !self.released
             && self.role == Some(Role::Controller)

@@ -224,10 +224,13 @@ struct Composing {
                 }
                 return false
             }
+            // Swift String equality folds canonically equivalent spellings.
+            // A terminal receipt accounts for the exact UTF-8 bytes we sent.
+            let sameDraft = !sent.isReturn && draft.utf8.elementsEqual(sent.text.utf8)
             switch event.receipt {
             case .written:
                 message = "\(what) reached the terminal."
-                clear = !sent.isReturn && draft == sent.text
+                clear = sameDraft
             case .partly:
                 unresolved =
                     "Only \(Listing.said(event.written, or: "part")) of \(Listing.said(event.total, or: "it")) bytes were written. "
@@ -236,7 +239,7 @@ struct Composing {
                 unresolved =
                     "May have been sent: \(sent.isReturn ? "Return" : "“\(Listing.quoted(sent.text))”"). "
                     + "Look at the terminal; it is not sent again."
-                clear = !sent.isReturn && draft == sent.text
+                clear = sameDraft
             case .busy:
                 message = "Not sent: another submission to this terminal is still outstanding."
             case .duplicate:

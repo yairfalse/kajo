@@ -1981,6 +1981,37 @@ fn attaching_to_an_ended_stream_shows_its_final_screen_as_ended() -> R<()> {
     let (later, ok) = watch(&l, &id, &["--until", "999999"])?;
     assert!(!ok, "{later}");
     assert_eq!(later["status"], "ended", "{later}");
+
+    // Pause the real relay after the initial grid, before END. The first
+    // screen seen by an app must already be final, just as it is for watch.
+    let (input, mut output) = std::io::pipe()?;
+    let (held, paused) = std::sync::mpsc::channel();
+    let (resume, wait) = std::sync::mpsc::channel();
+    let app = bind_through(&l, &id, |mut relay| {
+        thread::spawn(move || {
+            use kajo_client_core::protocol::{self, END};
+            while let Ok((kind, seq, bytes)) = protocol::read(&mut relay) {
+                if kind == END && (held.send(()).is_err() || wait.recv().is_err()) {
+                    break;
+                }
+                if output
+                    .write_all(&protocol::frame(kind, seq, &bytes))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        input
+    })?;
+    paused.recv_timeout(Duration::from_secs(5))?;
+    let early = app.next(150)?;
+    resume.send(())?;
+    assert_eq!(early["event"], "none", "{early}");
+    let final_screen = app.until("screen")?;
+    assert_eq!(final_screen["status"], "ended");
+    assert_eq!(final_screen["sequence"], v["sequence"]);
+    assert_eq!(final_screen["text"], v["text"]);
     Ok(())
 }
 

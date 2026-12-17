@@ -90,7 +90,7 @@ fn attached(s: u64, relay: &mut UnixStream, role: &[u8], features: Option<&[u8]>
         None => say(relay, ERR, 0, b"unknown request"),
     }
     let role = std::str::from_utf8(role).unwrap();
-    // The two come in either order: the screen can be read before the role arrives.
+    // The screen and role need not be consumed in any particular order.
     let (a, b) = (next(s), next(s));
     let (said, screen) = if a["event"] == "role" { (a, b) } else { (b, a) };
     assert_eq!(said, json!({"event": "role", "role": role}));
@@ -349,6 +349,24 @@ fn a_gap_on_an_open_relay_disconnects_once_and_a_fresh_view_observes_without_rep
     assert_eq!(take(kajo_client_next(fresh, 0))["event"], "none");
     kajo_client_close(s);
     kajo_client_close(fresh);
+}
+
+#[test]
+fn a_second_grid_confirms_liveness_even_before_the_attachment_ack() {
+    let (s, mut relay) = session();
+    expect(&mut relay, CAPS);
+    expect(&mut relay, FEATURES);
+    say(&mut relay, CAPS, 0, PROFILE);
+    say(&mut relay, ROWS, 5, &first_screen());
+    // A diagnostic orders the reader without confirming the first screen.
+    say(&mut relay, ERR, 0, b"not a role");
+    assert_eq!(next(s)["event"], "refused");
+    assert_eq!(take(kajo_client_next(s, 0))["event"], "none");
+    say(&mut relay, ROWS, 6, &viewport("xy", "zz"));
+    let grid = next(s);
+    assert_eq!(grid["sequence"], 6);
+    assert_eq!(grid["status"], "live");
+    kajo_client_close(s);
 }
 
 #[test]
