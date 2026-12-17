@@ -462,6 +462,9 @@ impl Owner {
             E::ReadFailure => return Err(bad("PTY read failure; outcome unknown")),
             E::Eof => {
                 self.eof = true;
+                // The session leader can outlive its last open PTY descriptor.
+                // Retire the lease before publishing END, not on child exit.
+                self.lease = None;
                 self.flush_replies();
                 self.event(END, b"PTY stream ended, not an observed exit code");
                 self.reap()?;
@@ -584,9 +587,11 @@ impl Owner {
         {
             self.lease = None;
         }
-        let receipt = if !self.lease.as_ref().is_some_and(|x| io::same(&x.0, &r.key)) {
+        let receipt = if self.eof {
+            answer(Outcome::Refused, 0, "terminal stream ended")
+        } else if !self.lease.as_ref().is_some_and(|x| io::same(&x.0, &r.key)) {
             answer(Outcome::Refused, 0, "current controller lease required")
-        } else if self.reap().is_err() || self.status.is_some() || self.eof {
+        } else if self.reap().is_err() || self.status.is_some() {
             answer(Outcome::Refused, 0, "the terminal has ended")
         } else if text.is_empty() {
             answer(Outcome::Refused, 0, "empty submission")
@@ -684,6 +689,9 @@ impl Owner {
             ACQUIRE => {
                 if self.stop_outcome.is_some() {
                     return Err(bad("terminal stopping"));
+                }
+                if self.eof {
+                    return Err(bad("terminal stream ended"));
                 }
                 if self.lease.is_some() {
                     return Err(bad(&ControlRefusal::Busy.tag("controller busy")));
