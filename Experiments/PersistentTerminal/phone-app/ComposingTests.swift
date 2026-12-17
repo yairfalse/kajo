@@ -128,6 +128,56 @@ enum PhoneLogicTests {
             compare(.controller, 1)
             compare(.controller, 0)
         }
+        test("scrolling reuses matching rows without carrying cursor pixels or stale styles") {
+            let font = CTFontCreateWithName("Menlo" as CFString, 13, nil)
+            let painter = Painter(font: font, scale: 2)
+            let reference = Painter(font: font, scale: 2)
+            let a = [Run(x: 0, text: "same")]
+            let b = [Run(x: 0, text: "same", flags: 1)]
+            let c = [Run(x: 0, text: "界", span: 2), Run(x: 2, text: "e\u{301}", span: 1)]
+            let d = [Run(x: 1, text: "x", bg: RGB(80, 48, 120))]
+            let e = [Run(x: 0, text: "next")]
+            var screen = Screen()
+            screen.columns = 4
+            screen.rows = 6
+            screen.live = true
+            screen.cursorVisible = true
+            screen.cursorX = 1
+            let size = painter.size(of: screen)
+            guard let ctx = CGContext(data: nil, width: Int(size.width * 2), height: Int(size.height * 2),
+                bitsPerComponent: 8, bytesPerRow: 0, space: Painter.space,
+                bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
+            else { return check(false, "scroll canvas") }
+            ctx.scaleBy(x: 2, y: 2)
+            ctx.translateBy(x: 0, y: size.height)
+            ctx.scaleBy(x: 1, y: -1)
+            var previous: Screen?
+            func compare(_ lines: [[Run]], cursor: Int, role: Role, newRows: Int) {
+                screen.lines = lines
+                screen.cursorY = cursor
+                check(painter.paint(screen, role: role, in: ctx, over: previous), "scroll paint succeeded")
+                reference.forget()
+                let actual = ctx.makeImage()?.dataProvider?.data
+                let full = reference.image(screen, role: role)?.dataProvider?.data
+                check(actual != nil && actual as Data? == full as Data?, "scroll matches fresh pixels")
+                check(painter.painted == newRows, "expected \(newRows) rasterizations, got \(painter.painted)")
+                previous = screen
+            }
+            compare([a, b, c, d, [], a], cursor: 2, role: .controller, newRows: 6)
+            compare([b, c, d, [], a, e], cursor: 1, role: .observer, newRows: 1)
+            // Reverse, keeping the header and footer fixed. Reuse an image twice.
+            compare([b, a, c, d, d, e], cursor: 3, role: .controller, newRows: 0)
+            compare([b, e, a, c, d, d], cursor: 0, role: .controller, newRows: 0)
+            compare([a, c, d, d, [], b], cursor: 4, role: .observer, newRows: 1)
+            painter.forget()
+            previous = nil
+            compare([a, c, d, d, [], b], cursor: 4, role: .observer, newRows: 6)
+            // Equal as Swift strings, but the second row has two scalar cells.
+            let composed = [Run(x: 0, text: "é")]
+            let separate = [Run(x: 0, text: "e\u{301}")]
+            compare([composed, a, c, d, [], b], cursor: 4, role: .observer, newRows: 1)
+            compare([a, separate, c, d, [], b], cursor: 4, role: .observer, newRows: 1)
+        }
         test("plain runs keep scalar positions, gaps and empty rows") {
             let screen = Screen(event: [
                 "columns": 4, "rows": 2, "runs": [[2, 0, "éλ", 3, "x"], [2]],

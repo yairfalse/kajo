@@ -358,8 +358,7 @@ func quantiles(_ samples: [Double]) -> [String: Double] {
 
 /// How fast the painter is, in milliseconds: every screen as it arrived (read and
 /// painted); the last screen from nothing; a dense screen, every cell a letter, from
-/// nothing; and one changed row, as when a key is typed (a letter added in process to the
-/// last screen), with how many rows each of those repaints had to draw.
+/// nothing; a one-line scroll of that dense screen; and a single edited row.
 func measure(_ view: ScreenModel) throws -> [String: Any] {
     let painter = view.painter
     let screen = view.screen
@@ -389,16 +388,28 @@ func measure(_ view: ScreenModel) throws -> [String: Any] {
     var dense = screen
     let colours: [RGB?] = [nil, RGB(0xEE, 0x52, 0x32), RGB(0x9D, 0xB8, 0x68), RGB(0x6F, 0x95, 0xE0)]
     let letters = "abcdefghijklmnopqrstuvwxyz".unicodeScalars.map(String.init)
-    dense.lines = (0..<screen.rows).map { y in
+    func denseLine(_ y: Int) -> [Run] {
         stride(from: 0, to: screen.columns, by: 8).map { x in
-            let text = (x..<min(x + 8, screen.columns)).map { letters[($0 + y) % 26] }.joined()
+            let text = x == 0 ? String(String(format: "%08d", y).prefix(screen.columns))
+                : (x..<min(x + 8, screen.columns)).map { letters[($0 + y) % 26] }.joined()
             return Run(x: x, text: text, flags: (x / 8 + y) % 4, fg: colours[(x / 8 + y) % 4])
         }
     }
+    dense.lines = (0..<screen.rows).map(denseLine)
     var heavy: [Double] = []
     for _ in 0..<50 {
         painter.forget()
         heavy.append(try timed(dense))
+    }
+    // Rebuild every run outside the timer as the native decoder would.
+    // Sharing arrays with the prior paint would shortcut row comparisons.
+    var scroll: [Double] = []
+    var rasterized: Set<Int> = []
+    for y in screen.rows..<(screen.rows + 50) {
+        let before = dense
+        dense.lines = (y - screen.rows + 1...y).map(denseLine)
+        scroll.append(try timed(dense, over: before))
+        rasterized.insert(painter.painted)
     }
     // Back to the last screen, every row cached, before changing one.
     painter.forget()
@@ -416,6 +427,7 @@ func measure(_ view: ScreenModel) throws -> [String: Any] {
     return [
         "updates": view.paints.count, "update_ms": quantiles(view.paints), "full_ms": quantiles(full),
         "dense_ms": quantiles(heavy),
+        "scroll_ms": quantiles(scroll), "scroll_painted": rasterized.sorted(),
         "one_row_ms": quantiles(one), "one_row_painted": painted.sorted(),
     ]
 }

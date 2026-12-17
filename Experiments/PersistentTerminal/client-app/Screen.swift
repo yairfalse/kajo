@@ -57,7 +57,7 @@ private func integer(_ value: Any?) -> Int? {
 }
 
 /// One run of a row, as the binding sends it (include/kajo_client.h).
-struct Run: Equatable {
+struct Run: Hashable {
     var x: Int
     var text: String
     /// Columns of a single grapheme placed as a unit; nil for one cell per scalar.
@@ -105,6 +105,13 @@ struct Run: Equatable {
             runs.append(run)
         }
         return runs
+    }
+
+    // Swift String equality folds canonically equivalent spellings. A run
+    // without an explicit span lays out individual scalars, not graphemes.
+    static func == (lhs: Run, rhs: Run) -> Bool {
+        lhs.x == rhs.x && lhs.span == rhs.span && lhs.flags == rhs.flags
+            && lhs.fg == rhs.fg && lhs.bg == rhs.bg && lhs.text.utf8.elementsEqual(rhs.text.utf8)
     }
 
     /// Columns covered.
@@ -268,14 +275,33 @@ final class Painter {
         placed = 0
         var complete = true
         let width = CGFloat(screen.columns) * cell.width
+        var damage: [Int] = []
+        var replacements = 0
+        let sameSize = previous?.columns == screen.columns && previous?.rows == screen.rows
         for y in 0..<screen.rows {
             let runs = y < screen.lines.count ? screen.lines[y] : []
-            if let previous, previous.columns == screen.columns, previous.rows == screen.rows,
-                !(previous.live && previous.cursorVisible && previous.cursorY == y),
-                !(screen.live && screen.cursorVisible && screen.cursorY == y),
-                y < previous.lines.count, previous.lines[y] == runs
-            { continue }
-            guard let image = row(y, runs, screen.columns) else {
+            if sameSize, let previous, y < previous.lines.count, previous.lines[y] == runs {
+                let restore = previous.live && previous.cursorVisible && previous.cursorY == y
+                let overlay = screen.live && screen.cursorVisible && screen.cursorY == y
+                if !restore && !overlay { continue }
+            } else {
+                replacements += 1
+            }
+            damage.append(y)
+        }
+        // Index only the previous frame, before overwriting any positions.
+        // Never move canvas pixels: the cursor overlay is not in these images.
+        var moved: [[Run]: CGImage] = [:]
+        // Cursor moves can damage two rows without replacing either.
+        if sameSize && replacements > 1 {
+            moved.reserveCapacity(cache.count)
+            for kept in cache.values where kept.columns == screen.columns {
+                moved[kept.runs] = kept.image
+            }
+        }
+        for y in damage {
+            let runs = y < screen.lines.count ? screen.lines[y] : []
+            guard let image = row(y, runs, screen.columns, moved) else {
                 complete = false
                 continue
             }
@@ -356,9 +382,13 @@ final class Painter {
 
     // MARK: Rows
 
-    private func row(_ y: Int, _ runs: [Run], _ columns: Int) -> CGImage? {
+    private func row(_ y: Int, _ runs: [Run], _ columns: Int, _ moved: [[Run]: CGImage]) -> CGImage? {
         if let kept = cache[y], kept.columns == columns, kept.runs == runs {
             return kept.image
+        }
+        if !moved.isEmpty, let image = moved[runs] {
+            cache[y] = (runs, columns, image)
+            return image
         }
         guard let image = draw(runs, columns: columns) else { return nil }
         cache[y] = (runs, columns, image)

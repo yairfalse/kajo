@@ -3806,7 +3806,8 @@ fn the_mac_app_paints_the_hosts_colours_joined_lines_and_its_cursor_in_kajo_ink(
     // one, paints within a 60 Hz frame.
     let paint = &report["paint"];
     assert_eq!(paint["one_row_painted"], serde_json::json!([1]), "{report}");
-    for screen in ["full_ms", "dense_ms"] {
+    assert_eq!(paint["scroll_painted"], serde_json::json!([1]), "{report}");
+    for screen in ["full_ms", "dense_ms", "scroll_ms"] {
         assert!(
             paint[screen]["p50"].as_f64().unwrap_or(f64::MAX) < 16.7,
             "{report}"
@@ -3815,12 +3816,15 @@ fn the_mac_app_paints_the_hosts_colours_joined_lines_and_its_cursor_in_kajo_ink(
     assert!(report["submit_to_screen_ms"].as_f64().is_some(), "{report}");
     println!(
         "painted in Kajo Ink: this screen p50 {} ms (p99 {}), a dense screen p50 {} ms (p99 {}), \
-         one changed row p50 {} ms (p99 {}), screens as they came p50 {} ms (max {}, {} screens), \
+         dense scroll p50 {} ms (p99 {}), one changed row p50 {} ms (p99 {}), \
+         screens as they came p50 {} ms (max {}, {} screens), \
          warm-up {} ms, submission to screen {} ms",
         paint["full_ms"]["p50"],
         paint["full_ms"]["p99"],
         paint["dense_ms"]["p50"],
         paint["dense_ms"]["p99"],
+        paint["scroll_ms"]["p50"],
+        paint["scroll_ms"]["p99"],
         paint["one_row_ms"]["p50"],
         paint["one_row_ms"]["p99"],
         paint["update_ms"]["p50"],
@@ -4742,11 +4746,17 @@ mod ssh_route {
             paper > 100 && signal > 10,
             "no text or cursor on screen: {paper} Paper, {signal} Signal"
         );
+        assert_eq!(
+            report["paint"]["scroll_painted"],
+            serde_json::json!([1]),
+            "{report}"
+        );
         println!(
-            "the phone app in the simulator: whole screen p50 {} ms, dense p50 {} ms, one row p50 {} ms, \
-             submission to screen {} ms, warm-up {} ms",
+            "the phone app in the simulator: whole screen p50 {} ms, dense p50 {} ms, \
+             dense scroll p50 {} ms, one row p50 {} ms, submission to screen {} ms, warm-up {} ms",
             report["paint"]["full_ms"]["p50"],
             report["paint"]["dense_ms"]["p50"],
+            report["paint"]["scroll_ms"]["p50"],
             report["paint"]["one_row_ms"]["p50"],
             report["submit_to_screen_ms"],
             report["warm_ms"]
