@@ -53,6 +53,18 @@ extension KajoApp {
         try await idleCPU()
     }
 
+    private func checkWraps(_ pane: GhostPane, _ board: NSPasteboard) async throws {
+        guard let columns = pane.cut?.screen.columns else { throw KajoError("No grid") }
+        let expected = String(repeating: "0", count: columns)
+        pane.text("printf '\\r%0\(columns)djoin\\n%0\(columns)d\\nend-%d\\n' 0 0 42\r")
+        try await wait("wrap sample") { pane.content.contains("end-42") }
+        let sample = expected + "join\n" + expected + "\nend-42"
+        guard pane.find(sample, forward: true) else { throw KajoError("Soft wrap or full-width hard break lost") }
+        pane.copySelection(to: board)
+        guard board.string(forType: .string) == sample else { throw KajoError("Copy changed line breaks") }
+        print("PASS soft wrap and full-width hard break in find and copy")
+    }
+
     private func verifyNative(_ window: NSWindow) async throws {
         let deck = model.terminals
         guard let origin = deck.active, let pane = origin.native else { throw KajoError("No native pane") }
@@ -128,18 +140,31 @@ extension KajoApp {
         pane.text("printf '\\033]22;text\\007'\r")
         try await wait("restore pointer") { pane.shape == 8 }
         print("PASS direct context, OSC 22, marked text, CJK, combining mark, emoji, Ctrl-U, copy/paste and accessibility value")
-        pane.text("stty -icanon -echo min 1; printf '\\033[?1000h\\033[?1006h'; dd bs=1 count=9 2>/dev/null | od -An -tx1; printf '\\033[?1000l\\033[?1006l'; stty sane\r")
+        pane.text("stty -icanon -echo min 0 time 20; printf '\\033[?1000h\\033[?1006h'; dd bs=1 count=37 2>/dev/null | od -An -tx1; printf '\\033[?1000l\\033[?1006l'; stty sane\r")
         try await wait("mouse mode") { pane.mouseMode == 1 }
-        guard let click = NSEvent.mouseEvent(with: .leftMouseDown, location: pane.convert(NSPoint(x: 1, y: 1), to: nil),
-            modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil,
-            eventNumber: 1, clickCount: 1, pressure: 1) else { throw KajoError("No mouse event") }
-        pane.mouseDown(with: click)
+        func click(_ type: NSEvent.EventType, _ flags: NSEvent.ModifierFlags = []) throws -> NSEvent {
+            guard let event = NSEvent.mouseEvent(with: type, location: pane.convert(NSPoint(x: 1, y: 1), to: nil),
+                modifierFlags: flags, timestamp: 0, windowNumber: window.windowNumber, context: nil,
+                eventNumber: 1, clickCount: 1, pressure: 1) else { throw KajoError("No mouse event") }
+            return event
+        }
+        pane.mouseDown(with: try click(.leftMouseDown))
+        pane.mouseUp(with: try click(.leftMouseUp, .shift))
+        pane.rightMouseDown(with: try click(.rightMouseDown))
+        pane.rightMouseUp(with: try click(.rightMouseUp, .shift))
+        pane.mouseDown(with: try click(.leftMouseDown, .shift))
+        pane.mouseUp(with: try click(.leftMouseUp))
+        pane.rightMouseDown(with: try click(.rightMouseDown, .shift))
+        pane.rightMouseUp(with: try click(.rightMouseUp))
+        pane.text("q")
         try await wait("return from mouse mode") { pane.mouseMode == 0 }
         let hex = pane.cut?.text.map { $0.split(whereSeparator: \.isWhitespace).joined(separator: " ") } ?? []
-        guard hex.contains("1b 5b 3c 30 3b 31 3b 31 4d") else {
-            throw KajoError("Incorrect mouse bytes: \(hex.filter { $0.hasPrefix("1b ") })")
-        }
-        print("PASS SGR mouse button, column and row on the PTY")
+        let expected = "\u{1b}[<0;1;1M\u{1b}[<0;1;1m\u{1b}[<2;1;1M\u{1b}[<2;1;1mq"
+        let paired = hex.joined(separator: " ").contains(expected.utf8.map { String(format: "%02x", $0) }.joined(separator: " "))
+        if !paired { print("FAIL mouse pairing: \(hex.filter { $0.hasPrefix("1b ") })") }
+        try await checkWraps(pane, board)
+        guard paired else { throw KajoError("Shift changed mouse gesture owner") }
+        print("PASS SGR left and right buttons keep their owner across Shift changes")
 
         let initialColumns = pane.cut?.screen.columns
         model.inspector = try Inspector.inspect(Request(kind: .json, value: "{\"native\":true}"))
@@ -277,6 +302,7 @@ extension KajoApp {
         let board = NSPasteboard.withUniqueName()
         defer { board.releaseGlobally() }
         // Check the actual delimiters and the ZWJ bytes, not just echo.
+        try await checkWraps(replacement, board)
         let payload = "👩‍💻\nb"
         let bytes = Array(("\u{1b}[200~" + payload + "\u{1b}[201~").utf8)
         replacement.text("stty raw -echo; printf '\\033[?2004hready-%d\\r\\n' 42; dd bs=1 count=\(bytes.count) 2>/dev/null | od -An -tx1; stty sane\r")

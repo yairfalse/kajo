@@ -10,8 +10,11 @@ struct GridText {
         var value = ""
         var offset = 0
         var rows: [[NSRange]] = []
+        var wraps = false
         for runs in screen.lines {
-            if !rows.isEmpty { value += "\n"; offset += 1 }
+            if !rows.isEmpty && !wraps { value += "\n"; offset += 1 }
+            // An exact-width line can end either way. Only the owner knows.
+            wraps = runs.first.map { $0.x == 0 && $0.flags & (1 << 15) != 0 } ?? false
             var row: [NSRange] = []
             func append(_ unit: String, _ width: Int) {
                 let span = NSRange(location: offset, length: unit.utf16.count)

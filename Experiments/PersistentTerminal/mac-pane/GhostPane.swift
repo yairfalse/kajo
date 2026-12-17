@@ -32,6 +32,8 @@ final class GhostPane: NSView, NSTextInputClient {
     private var painted: Screen?
     private var selected = NSRange(location: NSNotFound, length: 0)
     private var anchor: NSRange?
+    private var reportLeft = false
+    private var reportRight = false
     private var awaitingEcho = false
     private var paintFailed = false
     private var marked = ""
@@ -85,6 +87,7 @@ final class GhostPane: NSView, NSTextInputClient {
         }
         pid = (event["pid"] as? NSNumber)?.int32Value ?? 0
         mouseMode = event["mouse"] as? Int ?? 0
+        if mouseMode == 0 { reportLeft = false; reportRight = false }
         let pointer = event["pointer"] as? Int ?? 8
         if pointer != shape {
             shape = pointer
@@ -350,33 +353,35 @@ final class GhostPane: NSView, NSTextInputClient {
         tracking = area
     }
     private func pointer(_ event: NSEvent, button: Int, up: Bool = false) -> Bool {
-        guard mouseMode > 0, !event.modifierFlags.contains(.shift), let screen = cut?.screen else { return false }
+        guard mouseMode > 0, let screen = cut?.screen else { return false }
         let point = convert(event.locationInWindow, from: nil)
         let x = min(screen.columns, max(1, Int(point.x / painter.cell.width) + 1))
         let y = min(screen.rows, max(1, Int(point.y / painter.cell.height) + 1))
         let code = button + (event.modifierFlags.contains(.control) ? 16 : 0)
             + (event.modifierFlags.contains(.option) ? 8 : 0)
-        send("mouse", [code, up, x, y] as [Any])
-        return true
+        return send("mouse", [code, up, x, y] as [Any])
     }
     override func mouseMoved(with event: NSEvent) {
-        if mouseMode == 3 { _ = pointer(event, button: 35) }
+        if mouseMode == 3 && !event.modifierFlags.contains(.shift) { _ = pointer(event, button: 35) }
     }
     override func scrollWheel(with event: NSEvent) {
-        if event.scrollingDeltaY != 0 && !pointer(event, button: event.scrollingDeltaY > 0 ? 64 : 65) {
+        if event.scrollingDeltaY != 0 && (event.modifierFlags.contains(.shift)
+            || !pointer(event, button: event.scrollingDeltaY > 0 ? 64 : 65)) {
             super.scrollWheel(with: event)
         }
     }
     override func mouseDown(with event: NSEvent) {
         clicked?()
         window?.makeFirstResponder(self)
-        guard !pointer(event, button: 0) else { return }
+        // Shift chooses selection at mouse-down, never mid-gesture.
+        reportLeft = !event.modifierFlags.contains(.shift) && pointer(event, button: 0)
+        guard !reportLeft else { anchor = nil; return }
         let hit = grid.cell(convert(event.locationInWindow, from: nil), painter.cell)
         anchor = hit
         select(event.clickCount > 1 ? hit : NSRange(location: hit.location, length: 0))
     }
     override func mouseDragged(with event: NSEvent) {
-        if mouseMode != 0 && !event.modifierFlags.contains(.shift) {
+        if reportLeft {
             if mouseMode >= 2 { _ = pointer(event, button: 32) }
             return
         }
@@ -385,10 +390,16 @@ final class GhostPane: NSView, NSTextInputClient {
     }
     override func mouseUp(with event: NSEvent) {
         anchor = nil
-        _ = pointer(event, button: 0, up: true)
+        if reportLeft { _ = pointer(event, button: 0, up: true) }
+        reportLeft = false
     }
-    override func rightMouseDown(with event: NSEvent) { _ = pointer(event, button: 2) }
-    override func rightMouseUp(with event: NSEvent) { _ = pointer(event, button: 2, up: true) }
+    override func rightMouseDown(with event: NSEvent) {
+        reportRight = !event.modifierFlags.contains(.shift) && pointer(event, button: 2)
+    }
+    override func rightMouseUp(with event: NSEvent) {
+        if reportRight { _ = pointer(event, button: 2, up: true) }
+        reportRight = false
+    }
 
     private func select(_ range: NSRange) {
         selected = range

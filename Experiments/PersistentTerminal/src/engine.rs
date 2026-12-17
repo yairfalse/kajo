@@ -344,6 +344,14 @@ impl Engine {
                 ghostty_render_state_row_iterator_next_dirty(self.iter, &mut y)
             } {
                 let mut row = Vec::with_capacity(row_capacity);
+                let mut raw_row = 0u64;
+                let mut wraps = false;
+                check(ghostty_render_state_row_get(
+                    self.iter,
+                    RENDER_STATE_ROW_DATA_RAW,
+                    out(&mut raw_row),
+                ))?;
+                check(ghostty_row_get(raw_row, ROW_DATA_WRAP, out(&mut wraps)))?;
                 check(ghostty_render_state_row_get(
                     self.iter,
                     RENDER_STATE_ROW_DATA_CELLS,
@@ -385,6 +393,11 @@ impl Engine {
                             }
                         }
                     };
+                    // The pinned style uses bits 0..10. Carry the soft break
+                    // with column zero so even wrap-only damage reaches viewers.
+                    if wraps && row.is_empty() {
+                        style.flags |= 1 << 15;
+                    }
                     append(
                         &mut row,
                         Cell {
@@ -501,6 +514,8 @@ mod abi {
         #[cfg(target_os = "macos")]
         TERMINAL_DATA_MOUSE_SHAPE = 41;
         RENDER_STATE_DATA_ROW_ITERATOR = 4;
+        RENDER_STATE_ROW_DATA_RAW = 2;
+        ROW_DATA_WRAP = 1;
         RENDER_STATE_ROW_DATA_CELLS = 3;
         RENDER_STATE_ROW_CELLS_DATA_RAW = 1;
         RENDER_STATE_ROW_CELLS_DATA_STYLE = 2;
@@ -634,6 +649,7 @@ mod abi {
         pub(super) fn ghostty_render_state_row_cells_next(s: H) -> bool;
         pub(super) fn ghostty_render_state_row_cells_get(s: H, key: i32, value: *mut c_void) -> R;
         pub(super) fn ghostty_grid_ref_cell(r: *const GridRef, cell: *mut u64) -> i32;
+        pub(super) fn ghostty_row_get(row: u64, key: i32, out: H) -> i32;
         pub(super) fn ghostty_cell_get(cell: u64, key: i32, out: H) -> i32;
         pub(super) fn ghostty_terminal_grid_ref(t: H, p: Point, r: *mut GridRef) -> i32;
         pub(super) fn ghostty_grid_ref_graphemes(

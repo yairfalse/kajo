@@ -34,6 +34,11 @@ Sources: [catalogue and operations](../../Experiments/PersistentTerminal/src/reg
 
 Negotiate exact `kajo.cells/1:rows,rgb,style,width,grapheme,history,key-v1,mouse-v1`. Capabilities beyond the cell profile are asked for separately with `FEATURES` (op 23), so peers that never ask are unchanged; `SUBMIT` is op 24 and `RECEIPT` frame kind 25. Ten LE u16 projection fields precede replacement rows: dimensions, cursor position, active screen, visibility, pending wrap, keyboard flags, history depth, mouse mode. Every row carries its index and byte length; each column has a host width tag, style flags, UTF-8 grapheme and optional RGB foreground/background. Full state on new geometry; incremental rows thereafter. Reject duplicate row indices, incomplete geometry changes, control text and missing/out-of-order sequences. Attributes are inline: no dynamic dictionary, generic compression, accumulated unbounded deltas, or persistent resumption cursor. These are choices to revisit against bandwidth and actual rich workloads.
 
+At column zero, bit 15 of the style word marks a soft wrap **to the next row**.
+It travels with the row, including in deltas, and is not a paint attribute.
+This differs from the cursor's pending wrap: a full last column alone does
+not imply continuation. The AppKit experiment requires a matching owner.
+
 The owner coalesces adjacent PTY reads within a bounded 2 ms/256 KiB batch, never across a command fence. Observer queues are bounded; disconnect a slow observer rather than stalling the PTY. Reattach starts a fresh full cut. Only the host emulator answers terminal queries. The client interprets local gestures, translates supported keys/pointer events into typed requests; the host encodes mode-dependent keys, mouse and bracketed paste. Plain typed text travels as terminal input. A PTY write acknowledgment is not delivery to a foreground application. No client automatically retries uncertain input.
 
 ```mermaid

@@ -84,7 +84,8 @@ char *kajo_client_act(uint64_t session, const char *intent);
 // run is one cell per Unicode scalar of its text from column x; with it, the text is one
 // grapheme to place as a unit over span cells. "flags": bit 0 bold, 1 italic, 2 faint,
 // 3 blink, 4 inverse, 5 invisible, 6 strikethrough, 7 overline; bits 8-10 the underline
-// (1 single, 2 double, 3 curly, 4 dotted, 5 dashed). "fg" and "bg" are "#rrggbb"
+// (1 single, 2 double, 3 curly, 4 dotted, 5 dashed). Bit 15 at x=0 means the row
+// soft-wraps to the next row, not a paint style. "fg" and "bg" are "#rrggbb"
 // overrides; absent means the app's own colours. Cells that show nothing have no run.
 // The screen event is always the latest screen: intermediate ones are not queued, and
 // its order relative to other events is not promised. An app that leaves 256 other

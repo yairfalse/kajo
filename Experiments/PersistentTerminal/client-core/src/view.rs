@@ -242,6 +242,7 @@ pub struct Run {
     /// The cell's style flags as the host sends them: bit 0 bold, 1 italic, 2 faint,
     /// 3 blink, 4 inverse, 5 invisible, 6 strikethrough, 7 overline; bits 8 to 10 the
     /// underline style (1 single, 2 double, 3 curly, 4 dotted, 5 dashed).
+    /// Bit 15 at column zero means the row soft-wraps to the next one.
     pub flags: u16,
     /// Colour overrides; `None` is the painter's own foreground or background.
     pub fg: Option<[u8; 3]>,

@@ -76,7 +76,12 @@ impl Hosted {
         if !self.core.controls() {
             return Err(bad("hosted pane has no control"));
         }
-        if send(self.link.as_mut().unwrap().writer(), op, 0, bytes).is_err() {
+        let link = self.link.as_mut().unwrap();
+        let writer = link.w.as_mut().ok_or_else(|| bad("relay input closed"))?;
+        if send(writer, op, 0, bytes).is_err() {
+            // A nonblocking write may have sent just a frame prefix. Never
+            // append RELEASE (or any other frame) to that unfinished payload.
+            drop(link.w.take());
             // The input pipe can close before the final screen arrives.
             // The CLI's drain checks the sequence and requires an actual END.
             if !drain_end(&self.rx, self.generation, &mut self.core, self.generation)? {
@@ -128,8 +133,10 @@ impl Hosted {
 impl Drop for Hosted {
     fn drop(&mut self) {
         if let Some(mut link) = self.link.take() {
-            if self.core.controls() {
-                let _ = send(link.writer(), RELEASE, 0, &[]);
+            if self.core.controls()
+                && let Some(writer) = link.w.as_mut()
+            {
+                let _ = send(writer, RELEASE, 0, &[]);
             }
             let _ = link.finish();
         }
@@ -465,6 +472,46 @@ mod tests {
             serial: 0,
             size: [0, 0],
         }
+    }
+
+    #[test]
+    fn a_partial_relay_frame_closes_input_before_cleanup() -> Result<()> {
+        let mut child = Command::new("/bin/sleep")
+            .arg("1")
+            .stdin(Stdio::piped())
+            .spawn()?;
+        let w = child.stdin.take().unwrap();
+        assert_eq!(
+            unsafe { libc::fcntl(w.as_raw_fd(), libc::F_SETNOSIGPIPE, 1) },
+            0
+        );
+        assert_eq!(
+            unsafe { libc::fcntl(w.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) },
+            0
+        );
+        let mut core = Session::default();
+        let generation = core.attach();
+        let grid = wire::delta(
+            [1, 1, 0, 0, 0, 1, 0, 0, 0, 0],
+            &[(0, vec![0, 0, 0, 1, 0, b'X', 0, 0])],
+        );
+        core.frame(generation, CAPS, 0, PROFILE);
+        core.frame(generation, ROWS, 1, &grid);
+        core.frame(generation, ACK, 0, b"controller");
+        assert!(core.controls());
+        let mut h = Hosted {
+            link: Some(Link { child, w: Some(w) }),
+            wake: UnixStream::pair()?.0,
+            rx: mpsc::channel().1,
+            core,
+            generation,
+            renew: Instant::now(),
+            notice: None,
+            previous: Vec::new(),
+        };
+        assert!(h.send(INPUT, &vec![b'x'; 1024 * 1024]).is_err());
+        assert!(h.link.as_ref().unwrap().w.is_none());
+        Ok(())
     }
 
     #[test]
