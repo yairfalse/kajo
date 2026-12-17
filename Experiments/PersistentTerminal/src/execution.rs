@@ -115,6 +115,10 @@ impl Execution {
     }
 
     pub fn key(&mut self, key: &[u8]) -> Result<()> {
+        self.input(&self.key_bytes(key)?)
+    }
+
+    fn key_bytes(&self, key: &[u8]) -> Result<Vec<u8>> {
         let app = self.term.application_cursor()?;
         let bytes = match key {
             [k @ (b'A' | b'B' | b'C' | b'D' | b'H' | b'F')] => {
@@ -126,7 +130,7 @@ impl Execution {
             _ => return Err(bad("unknown key")),
         };
 
-        self.input(&bytes)
+        Ok(bytes)
     }
 
     pub fn mouse(&mut self, button: u8, end: u8, x: u16, y: u16) -> Result<()> {
@@ -222,12 +226,15 @@ pub(super) fn read_pty(mut reader: &File, b: &mut [u8], timeout_ms: i32) -> Resu
 pub struct Direct {
     // Taken only on drop, to close the master before waiting for the child.
     inner: Option<Execution>,
+    // Keep reports behind a partial input, without owning a second copy.
+    remaining: usize,
 }
 
 impl Direct {
     pub fn spawn(cmd: Command) -> Result<Self> {
         Ok(Self {
             inner: Some(Execution::spawn(cmd)?),
+            remaining: 0,
         })
     }
     pub fn pid(&self) -> u32 {
@@ -266,9 +273,12 @@ impl Direct {
             timeout.as_millis().min(i32::MAX as u128) as i32,
         ) {
             Ok(Some(0)) => e.end(),
+            Ok(Some(n)) if self.remaining != 0 => e.term.feed(&buf[..n]),
             Ok(Some(n)) => e.feed(&buf[..n]),
             Ok(None) => {
-                e.flush_replies();
+                if self.remaining == 0 {
+                    e.flush_replies();
+                }
                 return Ok(false);
             }
             Err(err) => {
@@ -286,31 +296,58 @@ impl Direct {
         }
         Ok(e)
     }
+    fn idle(&mut self) -> Result<&mut Execution> {
+        if self.remaining != 0 {
+            return Err(bad("complete the current input first"));
+        }
+        self.live()
+    }
     pub fn resize(&mut self, cols: u16, rows: u16) -> Result<()> {
-        self.live()?.resize(cols, rows)
+        self.idle()?.resize(cols, rows)
     }
     /// One nonblocking input attempt. Advance only by the returned count.
     /// On a short write (including zero), pump output and retry just the
     /// suffix before sending any further input. Never replay a prefix.
     pub fn try_input(&mut self, bytes: &[u8]) -> Result<usize> {
         use std::io::{ErrorKind, Write};
+        let remaining = self.remaining;
+        if remaining != 0 && bytes.len() != remaining {
+            return Err(bad("expected the unwritten input suffix"));
+        }
         let e = self.live()?;
-        if !e.input_ready().map_err(bad)? {
+        if remaining == 0 && !e.input_ready().map_err(bad)? {
             return Ok(0);
         }
-        match (&e.master).write(bytes) {
+        let written = match (&e.master).write(bytes) {
             Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
-                Ok(0)
+                return Ok(0);
             }
-            result => result,
+            result => result?,
+        };
+        if written == bytes.len() {
+            e.flush_replies();
         }
+        self.remaining = bytes.len() - written;
+        Ok(written)
     }
-    /// A cursor key (A/B/C/D/H/F) or a paste-start/paste-end boundary.
+    /// Encode the entire paste for one try_input sequence. A mode change
+    /// during the paste must not remove its closing delimiter.
+    pub fn paste_bytes(&mut self, text: &[u8]) -> Result<Vec<u8>> {
+        let e = self.idle()?;
+        let mut bytes = e.key_bytes(b"paste-start")?;
+        bytes.extend_from_slice(text);
+        bytes.extend(e.key_bytes(b"paste-end")?);
+        Ok(bytes)
+    }
+    /// A cursor key (A/B/C/D/H/F).
     pub fn key(&mut self, key: &[u8]) -> Result<()> {
-        self.live()?.key(key)
+        if key.len() != 1 {
+            return Err(bad("expected a cursor key"));
+        }
+        self.idle()?.key(key)
     }
     pub fn mouse(&mut self, button: u8, release: bool, x: u16, y: u16) -> Result<()> {
-        self.live()?.mouse(button, release.into(), x, y)
+        self.idle()?.mouse(button, release.into(), x, y)
     }
     /// In-process cell rows; no delta packet, socket, or second emulator.
     pub fn snapshot(&mut self) -> Result<super::wire::View> {

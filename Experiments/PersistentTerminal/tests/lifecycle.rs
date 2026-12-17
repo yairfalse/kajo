@@ -719,9 +719,8 @@ fn direct_program_reads_the_terminal_reply_before_mode_encoded_input() -> R<()> 
     let mut d = kajo_host::Direct::spawn(cmd)?;
     local_frame(&mut d, "ready")?;
     d.key(b"A")?;
-    d.key(b"paste-start")?;
-    send_local(&mut d, b"x")?;
-    d.key(b"paste-end")?;
+    let paste = d.paste_bytes(b"x")?;
+    send_local(&mut d, &paste)?;
     d.mouse(0, false, 2, 3)?;
     local_frame(&mut d, "done")?;
     assert_eq!(fs::read(l.d.join("received"))?, expected);
@@ -803,17 +802,21 @@ fn closing_one_of_several_concurrent_local_terminals_reaps_only_its_child() -> R
 fn direct_paste_preserves_every_byte_while_the_program_echoes_it() -> R<()> {
     let l = lab("directpaste")?;
     let mut cmd = Command::new("/bin/sh");
-    cmd.current_dir(&l.d)
-        .arg("-c")
-        .arg("stty raw -echo; printf ready; head -c 262144 | tee received; printf '\\033[Hdone'");
+    cmd.current_dir(&l.d).arg("-c").arg(
+        "stty raw -echo; printf ready; dd bs=1 count=1 of=received 2>/dev/null; \
+              printf '\\033[6n'; head -c 262149 | tee -a received; printf '\\033[Hdone'",
+    );
     let mut d = kajo_host::Direct::spawn(cmd)?;
     local_frame(&mut d, "ready")?;
-    let bytes = b"abcdefghij123456".repeat(16384);
+    let bytes: Vec<_> = (0..32768)
+        .flat_map(|i| format!("{i:08x}").into_bytes())
+        .collect();
     send_local(&mut d, &bytes)?;
     local_frame(&mut d, "done")?;
     let received = fs::read(l.d.join("received"))?;
-    assert_eq!(received.len(), bytes.len());
-    assert!(received == bytes);
+    assert_eq!(received.len(), bytes.len() + 6);
+    assert_eq!(&received[bytes.len()..], b"\x1b[1;6R");
+    assert!(received[..bytes.len()] == bytes);
     Ok(())
 }
 
