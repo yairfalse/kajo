@@ -333,6 +333,8 @@ impl Direct {
     /// Encode the entire paste for one try_input sequence. A mode change
     /// during the paste must not remove its closing delimiter.
     pub fn paste_bytes(&mut self, text: &[u8]) -> Result<Vec<u8>> {
+        // A pasted delimiter must never be able to end the bracket early.
+        super::protocol::submittable(text).map_err(bad)?;
         let e = self.idle()?;
         let mut bytes = e.key_bytes(b"paste-start")?;
         bytes.extend_from_slice(text);

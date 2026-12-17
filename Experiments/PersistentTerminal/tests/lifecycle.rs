@@ -719,6 +719,8 @@ fn direct_program_reads_the_terminal_reply_before_mode_encoded_input() -> R<()> 
     let mut d = kajo_host::Direct::spawn(cmd)?;
     local_frame(&mut d, "ready")?;
     d.key(b"A")?;
+    assert!(d.paste_bytes(b"x\x1b[201~").is_err());
+    assert!(d.paste_bytes(b"\xc2\x9b201~").is_err());
     let paste = d.paste_bytes(b"x")?;
     send_local(&mut d, &paste)?;
     d.mouse(0, false, 2, 3)?;
@@ -811,7 +813,8 @@ fn direct_paste_preserves_every_byte_while_the_program_echoes_it() -> R<()> {
     let bytes: Vec<_> = (0..32768)
         .flat_map(|i| format!("{i:08x}").into_bytes())
         .collect();
-    send_local(&mut d, &bytes)?;
+    let paste = d.paste_bytes(&bytes)?;
+    send_local(&mut d, &paste)?;
     local_frame(&mut d, "done")?;
     let received = fs::read(l.d.join("received"))?;
     assert_eq!(received.len(), bytes.len() + 6);
