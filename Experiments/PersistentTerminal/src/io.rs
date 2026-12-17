@@ -600,11 +600,22 @@ mod stopping {
             called,
             mpsc::sync_channel(1).1,
         );
+        // Ask the kernel while the slave is still open, not the VT grid
+        // which deliberately changed size before reporting the failure.
+        let mut size = libc::winsize {
+            ws_row: 0,
+            ws_col: 0,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        let rc = unsafe { libc::ioctl(owner.master.as_raw_fd(), libc::TIOCGWINSZ, &mut size) };
         let _ = owner.child.kill();
         owner.child.wait().unwrap();
         result.unwrap();
         assert!(!dir.join("ended").try_exists().unwrap());
         fs::remove_dir(dir).unwrap();
+        assert_eq!(rc, 0);
+        assert_eq!((size.ws_col, size.ws_row), (80, 24));
         assert_eq!(owner.submitted, 0);
         assert_eq!(crate::at_capacity(&calls), UNAVAILABLE);
         assert_eq!(
