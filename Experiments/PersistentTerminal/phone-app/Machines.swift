@@ -600,7 +600,8 @@ private final class Shared: @unchecked Sendable {
 /// dragged sideways; a double tap shows all of it small, and a pinch sets any size
 /// between. Its last written lines are what VoiceOver reads of it.
 ///
-/// "Write a follow-up" turns the lower half into the draft. Writing is a local draft in
+/// "Write a follow-up" opens a command line over the keyboard, with the terminal still
+/// large above it and the keys a phone lacks in a row between. Writing is a local draft in
 /// a native editor, so the keyboard's dictation works as anywhere, and Speak puts what
 /// is heard there too; Return in the editor, leaving or locking never sends. "Send text"
 /// writes the draft to the terminal's input and "Return" is a tap of its own: never both
@@ -631,19 +632,18 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
     private var follows = true
     private let stale = Note("", edge: Look.signal, color: Look.text)
     private let looking = Note("Looking does not take the keyboard.")
-    private let rules = Note("Speak or type. Stopping speech never sends. Text and Return are two taps, never one.")
     private let draftTitle = Line()
-    private let to = Note("", color: Look.text)
+    private let to = Note("", font: Look.mono(11))
     private let draftBox = UIView()
     private let draft = UITextView()
     private var keyRow = UIStackView()
-    private var hands = UIStackView()
+    private var inputRow = UIStackView()
     private let outcome = Note("", edge: Look.quiet)
     private let write = Press("Write a follow-up", .sun)
-    private let send = Press("Send text", .go)
+    private let send = Press("Send", .go)
     private let retry = Press("Try now", .outline)
-    private let enter = Press("Return ⏎", .outline)
-    private let mic = Press("Speak", .outline)
+    private let enter = Press("⏎", .key)
+    private let mic = Press("Mic", .key)
     private let shared = Shared()
     /// Every decision about sending; this screen only shows what it says.
     private var composing = Composing()
@@ -714,7 +714,7 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
         draftBox.layer.cornerRadius = 2
         let prompt = Look.label("›", font: Look.mono(15), color: Look.quiet)
         prompt.isAccessibilityElement = false
-        draft.font = Look.mono(15)
+        draft.font = Look.mono(14)
         draft.textColor = Look.text
         draft.tintColor = Look.signal
         draft.backgroundColor = .clear
@@ -726,6 +726,7 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
         draft.smartDashesType = .no
         draft.delegate = self
         draft.accessibilityLabel = "Draft for \(called) on \(machine.address)"
+        draft.accessibilityHint = "Stopping speech never sends. Text and Return are two taps, never one."
         for part in [prompt, draft] as [UIView] {
             part.translatesAutoresizingMaskIntoConstraints = false
             draftBox.addSubview(part)
@@ -737,15 +738,12 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
             draft.trailingAnchor.constraint(equalTo: draftBox.trailingAnchor),
             draft.topAnchor.constraint(equalTo: draftBox.topAnchor),
             draft.bottomAnchor.constraint(equalTo: draftBox.bottomAnchor),
-            draft.heightAnchor.constraint(greaterThanOrEqualToConstant: 64),
+            draft.heightAnchor.constraint(greaterThanOrEqualToConstant: 44),
             draft.heightAnchor.constraint(lessThanOrEqualToConstant: 120),
         ])
         prompt.setContentHuggingPriority(.required, for: .horizontal)
         prompt.setContentCompressionResistancePriority(.required, for: .horizontal)
         to.text = "To \(called) on \(Listing.plain(machine.address, most: 80)). Kept on this screen only: closing the app loses it."
-        add(draftTitle)
-        add(to)
-        add(draftBox)
         keyButtons = Composing.keys.enumerated().map { at, key in
             let button = Press(key.shows, .key)
             button.said = "\(key.said) key"
@@ -753,17 +751,20 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
             button.addTarget(self, action: #selector(pressKey(_:)), for: .touchUpInside)
             return button
         }
-        keyRow = Page.pair(keyButtons, spacing: 6)
+        // Return is a key among the keys: a tap of its own, never part of sending text.
+        keyRow = Page.pair(keyButtons + [enter], spacing: 6)
         enter.said = "Press Return in the terminal"
         enter.addTarget(self, action: #selector(pressReturn), for: .touchUpInside)
         mic.addTarget(self, action: #selector(toggleMic), for: .touchUpInside)
-        // Speak, Return and Send text stay above the keyboard, with the keys over them.
-        hands = UIStackView(arrangedSubviews: [mic, enter, send])
-        hands.axis = .horizontal
-        hands.spacing = 10
-        mic.widthAnchor.constraint(equalTo: enter.widthAnchor).isActive = true
-        send.widthAnchor.constraint(equalTo: enter.widthAnchor, multiplier: 1.3).isActive = true
-        add(rules)
+        send.said = "Send text"
+        // The command line: speak, the draft, send. It sits on the keyboard, under the
+        // keys, and grows upward with the draft.
+        inputRow = UIStackView(arrangedSubviews: [mic, draftBox, send])
+        inputRow.axis = .horizontal
+        inputRow.alignment = .bottom
+        inputRow.spacing = 8
+        mic.widthAnchor.constraint(equalToConstant: 50).isActive = true
+        send.widthAnchor.constraint(equalToConstant: 62).isActive = true
 
         write.addTarget(self, action: #selector(startWriting), for: .touchUpInside)
         send.addTarget(self, action: #selector(sendText), for: .touchUpInside)
@@ -771,8 +772,10 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
         addAction(outcome)
         addAction(retry)
         addAction(write)
+        addAction(draftTitle)
+        addAction(to)
         addAction(keyRow)
-        addAction(hands)
+        addAction(inputRow)
 
         terminal.resized = { [weak self] size in self?.fit(size) }
         NotificationCenter.default.addObserver(
@@ -822,7 +825,6 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
             settle()
             refresh()
         }
-        bringDraftUp()
     }
 
     /// A change of what the screen holds moves into place instead of jumping.
@@ -1012,7 +1014,7 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
         show(strip, !writing)
         show(stale, old)
         show(looking, !writing && live && !composing.controller)
-        for part in [draftTitle, to, draftBox, keyRow, hands, rules] as [UIView] { show(part, writing) }
+        for part in [draftTitle, to, keyRow, inputRow] as [UIView] { show(part, writing) }
         show(write, !writing)
         show(retry, composing.again != nil)
         outcome.text = composing.outcome
@@ -1027,7 +1029,7 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
         // Speaking only fills the draft, so it needs no connection and no control. Not
         // while something is on its way: its text is still in the draft.
         mic.isEnabled = dictation.isListening || (composing.sending == nil && composing.waiting == nil)
-        mic.text = dictation.isListening ? "Stop ◼︎" : "Speak"
+        mic.text = dictation.isListening ? "Stop" : "Mic"
         mic.said = dictation.isListening ? "Stop listening" : "Speak into the draft"
         // A draft taller than its box scrolls, so all of it can be read before sending.
         let tall = draft.sizeThatFits(CGSize(width: draft.bounds.width, height: .greatestFiniteMagnitude)).height
@@ -1064,12 +1066,11 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
         refresh()
     }
 
-    /// The keyboard is up, or the draft grew: the draft is brought into what is left of
-    /// the screen.
+    /// The keyboard is up, or the draft grew.
     @objc private func bringDraftUp() {
         guard writing else { return }
-        view.layoutIfNeeded()
-        scroll.scrollRectToVisible(draftBox.convert(draftBox.bounds, to: scroll).insetBy(dx: 0, dy: -8), animated: false)
+        // The command line grew or the keyboard came: the terminal takes what is left.
+        view.setNeedsLayout()
     }
 
     func textViewDidChange(_ textView: UITextView) {
