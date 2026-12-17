@@ -52,16 +52,22 @@ final class MountedTerminal: LocalProcessTerminalView {
         return window.occlusionState.contains(.visible)
     }
 
+    /// The desktop comparison commits through NSTextInputClient and checks
+    /// zsh's prompt after each sample. Keep the original raw send probe too.
     @MainActor
-    func measureEcho() async throws -> [Double] {
-        struct Measurement { var start: UInt64?; var parsed = false; var milliseconds: Double? }
+    func measureEcho(prompt: String? = nil) async throws -> [Double] {
+        struct Measurement { var start: UInt64?; var parsed: UInt64?; var milliseconds: Double? }
         let sample = OSAllocatedUnfairLock(initialState: Measurement())
         setCursorStyle(.steadyBlock)
-        setProcessOutputHandler { sample.withLock { $0.parsed = $0.start != nil } }
+        setProcessOutputHandler {
+            sample.withLock {
+                if $0.start != nil && $0.parsed == nil { $0.parsed = DispatchTime.now().uptimeNanoseconds }
+            }
+        }
         TerminalView.onFramePresented = {
             let now = DispatchTime.now().uptimeNanoseconds
             sample.withLock { state in
-                guard let start = state.start, state.parsed, state.milliseconds == nil, now >= start else { return }
+                guard let start = state.start, let parsed = state.parsed, state.milliseconds == nil, now >= parsed else { return }
                 state.milliseconds = Double(now - start) / 1_000_000
             }
         }
@@ -71,19 +77,33 @@ final class MountedTerminal: LocalProcessTerminalView {
         let offScreen = KajoError("The window is off screen (hidden, minimised, covered or on another Space), "
             + "and SwiftTerm draws no frame for it.")
         var measurements: [Double] = []
-        for _ in 0..<20 {
+        for count in 1...20 {
             try await Task.sleep(for: .milliseconds(240))
             guard isOnScreen else { throw offScreen }
             sample.withLock { $0 = Measurement(start: DispatchTime.now().uptimeNanoseconds) }
-            send(txt: "x")
+            if prompt != nil {
+                insertText("x", replacementRange: NSRange(location: NSNotFound, length: 0))
+            } else {
+                send(txt: "x")
+            }
             let deadline = ContinuousClock.now.advanced(by: .seconds(1))
             while sample.withLock({ $0.milliseconds == nil }) && ContinuousClock.now < deadline {
                 try await Task.sleep(for: .milliseconds(2))
             }
             let result = sample.withLock { $0 }
-            guard result.parsed else { throw KajoError("No PTY output after typing sample.") }
+            guard let parsed = result.parsed, let start = result.start else {
+                throw KajoError("No PTY output after typing sample.")
+            }
             guard isOnScreen else { throw offScreen }
             guard let elapsed = result.milliseconds else { throw KajoError("No rendered frame after PTY echo.") }
+            if let prompt {
+                let expected = prompt + String(repeating: "x", count: count)
+                guard window?.firstResponder === self,
+                      String(decoding: getBufferAsData(), as: UTF8.self).contains(expected) else {
+                    throw KajoError("Wrong SwiftTerm echo after frame \(count)")
+                }
+                print("reference-us \(count) \((parsed - start)/1000) \(Int(elapsed * 1000))")
+            }
             measurements.append(elapsed)
         }
         return measurements.sorted()

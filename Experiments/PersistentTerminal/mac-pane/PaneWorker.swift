@@ -43,6 +43,7 @@ final class PaneWorker: @unchecked Sendable {
             return
         }
         let config = String(decoding: data, as: UTF8.self)
+        let tracing = Probe.current == .native
         Self.exits.enter()
         Thread.detachNewThread { [self, weak view] in
             let fd = wake.fileHandleForReading.fileDescriptor
@@ -69,6 +70,7 @@ final class PaneWorker: @unchecked Sendable {
                         data.withUnsafeBytes { kajo_pane_step(handle, fd, $0.bindMemory(to: CChar.self).baseAddress) }
                     } ?? kajo_pane_step(handle, fd, nil)
                     guard let reply else { return true }
+                    let returned = tracing ? DispatchTime.now().uptimeNanoseconds : 0
                     let bytes = Data(bytes: reply, count: strlen(reply))
                     let event = (try? JSONSerialization.jsonObject(with: bytes)) as? [String: Any] ?? [:]
                     if let notice = event["notice"] as? String {
@@ -77,12 +79,14 @@ final class PaneWorker: @unchecked Sendable {
                     }
                     let frame = ScreenFrame(event, over: last)
                     last = frame
+                    let decoded = tracing ? DispatchTime.now().uptimeNanoseconds : 0
                     return DispatchQueue.main.sync {
                         guard let view, !self.lock.withLock({ stopped }) else { return false }
                         guard let frame else {
                             view.finish(event["error"] as? String ?? "Invalid terminal frame.")
                             return false
                         }
+                        if tracing { view.traceReply = (returned, decoded, DispatchTime.now().uptimeNanoseconds) }
                         view.accept(frame, event: event)
                         return frame.screen.live
                     }
