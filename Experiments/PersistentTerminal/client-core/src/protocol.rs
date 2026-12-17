@@ -103,6 +103,31 @@ pub const RECEIPT_V1: &[u8] = b"receipt-v1";
 /// The most text one submission carries: a request's 8 KiB less the request id.
 pub const SUBMIT_MAX: usize = 8192 - 8;
 
+/// A discriminator on command ERRs only. Plain diagnostic text is never authority.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControlRefusal {
+    Busy,
+    Lost,
+    Other,
+}
+impl ControlRefusal {
+    pub fn parse(bytes: &[u8]) -> Self {
+        match bytes {
+            [0x1f, 1, ..] => Self::Busy,
+            [0x1f, 2, ..] => Self::Lost,
+            _ => Self::Other,
+        }
+    }
+    pub fn tag(self, why: &str) -> String {
+        let tag = match self {
+            Self::Busy => "\x1f\x01",
+            Self::Lost => "\x1f\x02",
+            Self::Other => "",
+        };
+        format!("{tag}{why}")
+    }
+}
+
 /// Whether `text` may be submitted: UTF-8 text, whose only control characters are
 /// newline, carriage return and tab. Anything else (Ctrl-C, escape sequences, a
 /// bracketed-paste end marker, DEL, C1) would act as keys rather than text; keys keep

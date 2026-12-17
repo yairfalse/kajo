@@ -22,7 +22,8 @@ final class Bench {
     var refuses: String?
     var draft = ""
 
-    func act(_ intent: [String: Any]) throws {
+    func act(_ action: SessionAction) throws {
+        let intent = action.request
         if let refuses { throw Failure(why: refuses) }
         let what = intent["act"] as? String ?? "?"
         acts.append(
@@ -33,7 +34,7 @@ final class Bench {
         composing.ask(intent, id: 7, act: act)
     }
     func take(_ event: [String: Any], inFront: Bool = true) {
-        if composing.take(event, draft: draft, inFront: inFront, id: 9, act: act) { draft = "" }
+        if composing.take(SessionEvent(event), draft: draft, inFront: inFront, id: 9, act: act) { draft = "" }
     }
     /// Attached and live, as an observer.
     static func live() -> Bench {
@@ -56,6 +57,52 @@ func test(_ name: String, _ body: () -> Void) {
 @main
 enum PhoneLogicTests {
     static func main() {
+        test("a repeated success never clears a new draft") {
+            let b = Bench.live()
+            b.draft = "new"
+            b.ask(.text("new"))
+            b.granted()
+            b.take(["event": "receipt", "state": "written", "repeat": true])
+            check(b.draft == "new", "historical receipt cleared new text")
+            check(b.composing.outcome.contains("earlier"), b.composing.outcome)
+        }
+
+        test("an evicted outcome is not a remembered receipt") {
+            let b = Bench.live()
+            b.draft = "new"
+            b.ask(.text("new"))
+            b.granted()
+            b.take(["event": "receipt", "state": "duplicate", "repeat": true])
+            check(b.draft == "new", "duplicate cleared draft")
+            check(b.composing.outcome.contains("no longer available"), b.composing.outcome)
+        }
+
+        test("a control refusal cannot hide a partial or uncertain send") {
+            for (state, words) in [("partly-written", "Only 1 of 2"), ("may-have-been-sent", "May have been sent")] {
+                for early in [true, false] {
+                    let b = Bench.live()
+                    b.ask(.text("ls"))
+                    b.granted()
+                    let loss = ["event": "refused", "reason": "lease-lost", "why": "changed"]
+                    if early { b.take(loss) }
+                    b.take(["event": "receipt", "state": state, "written": 1, "of": 2])
+                    if !early { b.take(loss) }
+                    check(!b.composing.controller, "lease loss ignored")
+                    b.take(["event": "disconnected"])
+                    check(b.composing.outcome.contains(words), b.composing.outcome)
+                }
+            }
+        }
+
+        test("retry and contention do not depend on diagnostic words") {
+            let b = Bench.live()
+            b.ask(.enter)
+            b.take(["event":"refused", "reason":"control-busy", "why":"other words"])
+            check(b.composing.outcome.contains("Another device"), b.composing.outcome)
+            let c = Bench()
+            c.take(["event":"failed", "retry":"stop", "why":"open: changed"])
+            check(c.composing.again == nil, "retried a permanent failure")
+        }
         test("nothing is sent before the terminal is shown") {
             let b = Bench()
             b.ask(.text("ls"))
@@ -155,7 +202,7 @@ enum PhoneLogicTests {
             let b = Bench.live()
             b.ask(.enter)
             b.composing.left(act: b.act)
-            b.take(["event": "refused", "why": "controller busy"])
+            b.take(["event": "refused", "reason": "control-busy", "why": "controller busy"])
             check(b.composing.free, "still waiting after cancellation")
             b.ask(.enter)
             b.granted()
@@ -182,7 +229,7 @@ enum PhoneLogicTests {
         test("a refusal keeps the host's reason and says what was not sent") {
             let b = Bench.live()
             b.ask(.text("ls"))
-            b.take(["event": "refused", "why": "controller busy"])
+            b.take(["event": "refused", "reason": "control-busy", "why": "controller busy"])
             check(b.composing.outcome == "Another device has control. Your draft was not sent.", b.composing.outcome)
             check(b.composing.free, "stuck after a refusal")
             b.ask(.key(name: "tab", said: "Tab"))
@@ -311,7 +358,7 @@ enum PhoneLogicTests {
             check(c.composing.outcome.count < 300, "lost of \(c.composing.outcome.count)")
             check(c.composing.status.count < 300, "status of \(c.composing.status.count)")
             let d = Bench.live()
-            d.take(["event": "failed", "why": "open: " + long])
+            d.take(["event": "failed", "retry": "backoff", "why": "open: " + long])
             check(d.composing.status.count < 300, "failure of \(d.composing.status.count)")
             check(d.composing.status.hasPrefix("open:"), d.composing.status)
         }
@@ -496,7 +543,7 @@ enum PhoneLogicTests {
 
         test("a connection that could not be made is tried again too") {
             let b = Bench()
-            b.take(["event": "failed", "why": "open: could not connect: No route to host"])
+            b.take(["event": "failed", "retry": "backoff", "why": "open: could not connect: No route to host"])
             check(b.composing.again == 1, "\(String(describing: b.composing.again))")
             check(b.composing.status == "open: could not connect: No route to host", b.composing.status)
         }
@@ -504,7 +551,7 @@ enum PhoneLogicTests {
         test("a machine that is not the pinned one, or refuses the key, is not tried again") {
             for why in ["open: the host's key is not the pinned one", "open: the host refused the key"] {
                 let b = Bench()
-                b.take(["event": "failed", "why": why])
+                b.take(["event": "failed", "retry": "stop", "why": why])
                 check(b.composing.again == nil, "\(why): tried again")
                 check(b.composing.status == why, b.composing.status)
             }
@@ -516,11 +563,11 @@ enum PhoneLogicTests {
             let b = Bench.live()
             b.take(["event": "disconnected"])
             b.composing.trying()
-            b.take(["event": "failed", "why": "The phone's key could not be read (Keychain status -25308)."])
+            b.take(["event": "failed", "retry": "foreground", "why": "The phone's key could not be read (Keychain status -25308)."])
             check(b.composing.again == .infinity, "\(String(describing: b.composing.again))")
             // It does not count as a try: the next wait is not longer for it.
             b.composing.trying()
-            b.take(["event": "failed", "why": "open: could not connect: timed out"])
+            b.take(["event": "failed", "retry": "backoff", "why": "open: could not connect: timed out"])
             check(b.composing.again == 2, "\(String(describing: b.composing.again))")
         }
 

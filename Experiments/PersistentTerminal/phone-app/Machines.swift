@@ -585,7 +585,7 @@ private final class Shared: @unchecked Sendable {
     }
 
     /// Acts on the open session; the binding takes calls from any thread.
-    func act(_ intent: [String: Any]) throws {
+    func act(_ intent: SessionAction) throws {
         lock.lock()
         let session = self.session
         lock.unlock()
@@ -1076,13 +1076,13 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
     }
 
     /// An event from the session thread, on the main thread.
-    private func take(_ event: [String: Any]) {
+    private func take(_ event: SessionEvent) {
         let clear = composing.take(
             event, draft: draft.text ?? "", inFront: UIApplication.shared.applicationState != .background,
             id: WatchController.freshID(), act: shared.act)
         if clear { draft.text = "" }
         // The session is over: its thread waits to hear whether to attach again.
-        if ["disconnected", "failed"].contains(event["event"] as? String ?? "") {
+        if event.kind == .disconnected || event.kind == .failed {
             shared.turn.decide(composing.again)
         }
         refresh()
@@ -1108,7 +1108,7 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
             return try machine.route()
         }
         Thread.detachNewThread { [weak self] in
-            let tell = { (event: [String: Any]) in
+            let tell = { (event: SessionEvent) in
                 DispatchQueue.main.async { self?.take(event) }
             }
             // One attachment after another until the screen is left or it says to stop.
@@ -1119,26 +1119,28 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
                     do {
                         session = try Session(handle: handle, route: ["ssh": try route()])
                     } catch {
-                        return tell(["event": "failed", "why": (error as? Failure)?.why ?? "\(error)"])
+                        let failure = error as? Failure
+                        return tell(SessionEvent(["event": "failed", "why": failure?.why ?? "\(error)",
+                                                  "retry": (failure?.retry ?? .stop).rawValue]))
                     }
                     shared.open(session)
                     defer { shared.open(nil) }
                     while !shared.isGone {
                         let event = session.next(500)
-                        let kind = event["event"] as? String
-                        if kind == "screen" {
-                            drawing.withLock { model.show(event, decoded: session.decoded) }
+                        let kind = event.kind
+                        if kind == .screen {
+                            drawing.withLock { model.show(event.raw, decoded: session.decoded) }
                             let (screen, lines) = (model.screen, model.rows)
                             DispatchQueue.main.async {
                                 self?.saw(
                                     columns: screen.columns, rows: screen.rows, cursorRow: screen.cursorY, lines: lines,
                                     live: screen.live)
                             }
-                            tell(["event": "screen", "status": event["status"] ?? ""])
-                        } else if kind != "none" {
+                            tell(SessionEvent(["event": "screen", "status": event.screen.rawValue]))
+                        } else if kind != .none {
                             tell(event)
                         }
-                        if kind == "disconnected" { return }
+                        if kind == .disconnected || kind == .failed { return }
                     }
                 }
                 guard shared.turn.waitToTryAgain() else { return }

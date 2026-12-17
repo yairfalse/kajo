@@ -1,0 +1,279 @@
+//! One ordered attachment. Transport and the editor live in the callers.
+use crate::{
+    protocol::*,
+    submit::{Blocked, Composer},
+    view::{Refused, Replica, Status},
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    Controller,
+    Observer,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reason {
+    Transport,
+    InvalidStream,
+    Background,
+    Locked,
+    Identity,
+    Configuration,
+    Authorization,
+    Final,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Retry {
+    Backoff,
+    Foreground,
+    Stop,
+}
+impl Reason {
+    pub fn retry(self) -> Retry {
+        match self {
+            Self::Transport | Self::InvalidStream => Retry::Backoff,
+            Self::Background | Self::Locked => Retry::Foreground,
+            Self::Identity | Self::Configuration | Self::Authorization | Self::Final => Retry::Stop,
+        }
+    }
+}
+
+pub enum Intent<'a> {
+    Control,
+    Release,
+    Submit { id: u64, text: &'a [u8] },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Event {
+    Ignore,
+    Profile,
+    Screen,
+    End,
+    Role(Role),
+    Features,
+    Legacy,
+    Receipt,
+    Refusal(ControlRefusal),
+    Page,
+    Lost(Reason, String),
+}
+
+#[derive(Default)]
+pub struct Session {
+    pub replica: Replica,
+    pub composer: Composer,
+    generation: u64,
+    profile: bool,
+    awaiting_features: bool,
+    role: Option<Role>,
+    closed: bool,
+}
+
+impl Session {
+    pub fn attach(&mut self) -> u64 {
+        self.composer.lost("the connection ended before a receipt");
+        self.composer.reset_features();
+        self.generation = self.replica.attach();
+        self.profile = false;
+        self.awaiting_features = false;
+        self.closed = false;
+        self.role = None;
+        self.generation
+    }
+
+    /// Send this probe before any other command: legacy relays reply with
+    /// an untagged command refusal, indistinguishable from a refused resize.
+    pub fn asking_features(&mut self) {
+        self.awaiting_features = true;
+    }
+
+    pub fn controls(&self) -> bool {
+        self.role == Some(Role::Controller) && matches!(self.replica.status(), Status::Live { .. })
+    }
+
+    pub fn intent(&mut self, intent: Intent<'_>) -> Result<(u8, Vec<u8>), Blocked> {
+        if self.closed {
+            return Err(Blocked::Closed);
+        }
+        match intent {
+            Intent::Control => Ok((ACQUIRE, vec![])),
+            Intent::Release => Ok((RELEASE, vec![])),
+            Intent::Submit { id, text } => {
+                if matches!(self.replica.status(), Status::Ended { .. }) {
+                    return Err(Blocked::Ended);
+                }
+                self.composer.submit(id, text).map(|p| (SUBMIT, p))
+            }
+        }
+    }
+
+    /// Retire the entire generation, not just its grid. Only physical loss
+    /// settles a pending submission: END can precede the command's answer.
+    pub fn lost(&mut self, generation: u64, reason: Reason, why: &str) -> Event {
+        if self.closed || generation != self.generation {
+            return Event::Ignore;
+        }
+        self.closed = true;
+        self.role = None;
+        self.replica.lost(generation, why);
+        self.composer.lost(why);
+        let reason = if matches!(self.replica.status(), Status::Ended { .. }) {
+            Reason::Final
+        } else {
+            reason
+        };
+        Event::Lost(reason, why.to_owned())
+    }
+
+    pub fn frame(&mut self, generation: u64, kind: u8, seq: u64, p: &[u8]) -> Event {
+        if generation != self.generation || self.closed {
+            return Event::Ignore;
+        }
+        if !self.profile {
+            if kind == CAPS && p == PROFILE {
+                self.profile = true;
+                return Event::Profile;
+            }
+            let why = if kind == ERR {
+                String::from_utf8_lossy(p)
+            } else {
+                "incompatible or missing attachment profile".into()
+            };
+            return self.lost(generation, Reason::InvalidStream, &why);
+        }
+        match kind {
+            ACK => {
+                let role = match p {
+                    b"controller" if matches!(self.replica.status(), Status::Ended { .. }) => {
+                        return Event::Ignore;
+                    }
+                    b"controller" => Role::Controller,
+                    b"observer" => Role::Observer,
+                    _ => return Event::Ignore,
+                };
+                if self.role.replace(role) == Some(role) {
+                    return Event::Ignore;
+                }
+                Event::Role(role)
+            }
+            FEATURES => {
+                self.awaiting_features = false;
+                self.composer.features(p);
+                Event::Features
+            }
+            ERR if seq == 0
+                && self.role.is_some()
+                && self.awaiting_features
+                && ControlRefusal::parse(p) == ControlRefusal::Other =>
+            {
+                self.awaiting_features = false;
+                self.composer.legacy();
+                Event::Legacy
+            }
+            RECEIPT => {
+                if self.composer.receipt(p) {
+                    Event::Receipt
+                } else {
+                    Event::Ignore
+                }
+            }
+            PAGE => Event::Page,
+            _ => match self.replica.frame(generation, kind, seq, p) {
+                Err(Refused::Lost(why)) => self.lost(generation, Reason::InvalidStream, &why),
+                _ if kind == ERR && seq == 0 => {
+                    let code = ControlRefusal::parse(p);
+                    if code == ControlRefusal::Lost {
+                        self.role = Some(Role::Observer);
+                    }
+                    Event::Refusal(code)
+                }
+                Err(Refused::Retired) => Event::Ignore,
+                Ok(()) if kind == END => Event::End,
+                Ok(()) => Event::Screen,
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{submit::Shown, wire};
+
+    fn attach(s: &mut Session) -> u64 {
+        let g = s.attach();
+        let grid = wire::delta(
+            [1, 1, 0, 0, 0, 1, 0, 0, 0, 0],
+            &[(0, vec![0, 0, 0, 1, 0, b'X', 0, 0])],
+        );
+        assert_eq!(s.frame(g, CAPS, 0, PROFILE), Event::Profile);
+        assert_eq!(s.frame(g, ROWS, 5, &grid), Event::Screen);
+        assert_eq!(s.frame(g, ACK, 0, b"observer"), Event::Role(Role::Observer));
+        s.frame(g, FEATURES, 0, RECEIPT_V1);
+        g
+    }
+
+    #[test]
+    fn a_retired_attachment_cannot_grant_control_or_settle_a_new_send() {
+        let mut s = Session::default();
+        let old = attach(&mut s);
+        s.frame(old, ACK, 0, b"controller");
+        s.intent(Intent::Submit {
+            id: 7,
+            text: b"old",
+        })
+        .unwrap();
+        assert!(matches!(
+            s.lost(old, Reason::Transport, "changed"),
+            Event::Lost(Reason::Transport, _)
+        ));
+        let new = attach(&mut s);
+        assert!(matches!(s.composer.shown(), Shown::MayHaveBeenSent { .. }));
+        assert_eq!(s.frame(old, ACK, 0, b"controller"), Event::Ignore);
+        assert!(!s.controls());
+        s.frame(new, ACK, 0, b"controller");
+        s.intent(Intent::Submit {
+            id: 8,
+            text: b"new",
+        })
+        .unwrap();
+        let answer = Receipt {
+            id: 8,
+            outcome: Outcome::Written,
+            repeat: false,
+            written: 3,
+            total: 3,
+            why: String::new(),
+        }
+        .encode();
+        assert_eq!(s.frame(old, RECEIPT, 6, &answer), Event::Ignore);
+        assert_eq!(s.lost(old, Reason::Transport, "stale"), Event::Ignore);
+        assert_eq!(s.composer.shown(), &Shown::Sending);
+        assert!(s.controls());
+        assert_eq!(s.frame(new, END, 6, &[]), Event::End);
+        assert!(!s.controls());
+        assert_eq!(s.frame(new, RECEIPT, 6, &answer), Event::Receipt);
+        assert_eq!(s.composer.shown(), &Shown::Written { bytes: 3 });
+        assert!(matches!(
+            s.lost(new, Reason::Transport, "closed"),
+            Event::Lost(Reason::Final, _)
+        ));
+    }
+
+    #[test]
+    fn only_a_tagged_lease_loss_changes_the_role() {
+        let mut s = Session::default();
+        let g = attach(&mut s);
+        s.frame(g, ACK, 0, b"controller");
+        s.frame(g, ERR, 0, b"current controller lease required");
+        assert!(s.controls());
+        s.frame(
+            g,
+            ERR,
+            0,
+            ControlRefusal::Lost.tag("other words").as_bytes(),
+        );
+        assert!(!s.controls());
+        assert!(matches!(s.replica.status(), Status::Live { .. }));
+    }
+}

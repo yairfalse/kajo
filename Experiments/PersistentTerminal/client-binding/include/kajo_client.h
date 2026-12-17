@@ -33,7 +33,7 @@ extern "C" {
 // descriptors closed, as above).
 //
 // Ignores SIGPIPE for the process, so a vanished relay is an error, not a crash.
-// Answers {"session": N} or {"error": "..."}.
+// Answers {"session": N} or {"error": "...", "retry": "backoff" | "stop"}.
 char *kajo_client_open(const char *request);
 // In a build with the ssh feature, what an app asks before it has a route:
 //   {"ask": "address", "typed": "..."} answers {"address": "host:port" | "[v6]:port"}:
@@ -75,8 +75,9 @@ char *kajo_client_act(uint64_t session, const char *intent);
 //    "lines", "cursor", "cursor_visible", ...}
 //   {"event": "receipt", "state": "written" | "partly-written" | "refused" | "busy" |
 //    "duplicate" | "may-have-been-sent", "written", "of", "sequence", "repeat", "why"}
-//   {"event": "refused", "why"}: the host refused a request, such as taking control
-//   {"event": "disconnected", "why"}: nothing more will arrive; still call close
+//   {"event": "refused", "why", "reason"?: "control-busy" | "lease-lost"}
+//   {"event": "disconnected", "why", "retry": "backoff" | "stop"}: still call close
+// A repeat is an earlier outcome, never a new write. Never parse "why" for policy.
 // "text" is each row as plain text, for checks and accessibility; "lines" is each row as
 // runs for painting: {"x", "text", "span"?, "flags"?, "fg"?, "bg"?}. Without "span", a
 // run is one cell per Unicode scalar of its text from column x; with it, the text is one

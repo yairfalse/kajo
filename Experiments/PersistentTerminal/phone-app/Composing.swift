@@ -21,14 +21,14 @@ struct Composing {
     ]
 
     /// An act for the session; throws with the reason when it was not sent.
-    typealias Act = ([String: Any]) throws -> Void
+    typealias Act = (SessionAction) throws -> Void
 
     /// Whether the screen shown is the host's live one. Only then may anything be sent:
     /// an ended, lost or not yet whole screen is not what a command would meet.
     private(set) var connected = false
-    /// Whether the outcome line holds a submission's uncertain or partial outcome, which
-    /// a later disconnect must not write over.
-    private var unsettled = false
+    // Until the next deliberate send, a command error cannot replace a warning
+    // about bytes that may already have reached the terminal.
+    private var unresolved: String?
     // A grant can precede the first screen or outlive the last. Remember it
     // for release, but only offer control on a live screen.
     private var granted = false
@@ -56,7 +56,8 @@ struct Composing {
         guard let shown else { return }
         status = "\(shown) · \(controller ? "You have control" : "Read only")"
     }
-    private(set) var outcome = ""
+    private var message = ""
+    var outcome: String { unresolved ?? message }
 
     /// Whether anything may be sent now. The host types nothing while a submission is
     /// outstanding, so neither do the keys.
@@ -68,7 +69,7 @@ struct Composing {
     }
 
     mutating func say(_ line: String) {
-        outcome = line
+        message = line
     }
 
     /// A new attachment is being made.
@@ -88,15 +89,15 @@ struct Composing {
     mutating func ask(_ intent: Intent, id: UInt64, act: Act) {
         if case .text(let text) = intent, text.isEmpty { return }
         guard free else { return }
-        unsettled = false
+        unresolved = nil
         if controller { return send(intent, id: id, act: act) }
         waiting = intent
-        outcome = "Asking for control…"
+        message = "Asking for control…"
         do {
-            try act(["act": "control"])
+            try act(.control)
         } catch {
             waiting = nil
-            outcome = "Not sent: \(Composing.why(error))"
+            message = "Not sent: \(Composing.why(error))"
         }
     }
 
@@ -104,19 +105,19 @@ struct Composing {
         do {
             switch intent {
             case .key(let name, let said):
-                try act(["act": "key", "key": name])
+                try act(.key(name))
                 // A key has no receipt: it was sent, nothing says it arrived.
-                outcome = "\(said) key sent. Look at the terminal."
+                message = "\(said) key sent. Look at the terminal."
             case .text, .enter:
                 let text: String
                 if case .text(let draft) = intent { text = draft } else { text = "\r" }
                 // An error here means it was not sent; after this only its receipt speaks.
-                try act(["act": "submit", "id": id, "text": text])
+                try act(.submit(id, text))
                 sending = (id, text, intent == .enter)
-                outcome = "Sending…"
+                message = "Sending…"
             }
         } catch {
-            outcome = "Not sent: \(Composing.why(error))"
+            message = "Not sent: \(Composing.why(error))"
         }
     }
 
@@ -126,11 +127,11 @@ struct Composing {
     /// an observer, so the next send asks again whatever the host has answered by then.
     mutating func left(act: Act) {
         let waited = waiting != nil
-        if waited { outcome = "Not sent: you left before control was granted." }
+        if waited { message = "Not sent: you left before control was granted." }
         waiting = nil
         guard granted || waited else { return }
         cancelledRequest = waited
-        try? act(["act": "release"])
+        try? act(.release)
         granted = false
         sayRole()
     }
@@ -138,108 +139,113 @@ struct Composing {
     /// An event from the session. `inFront` is whether the app is on screen, not in the background;
     /// `id` is for a submission that was waiting for control. Answers whether the draft
     /// (`draft`, as it is now) is to be cleared.
-    mutating func take(_ event: [String: Any], draft: String, inFront: Bool, id: UInt64, act: Act) -> Bool {
+    mutating func take(_ event: SessionEvent, draft: String, inFront: Bool, id: UInt64, act: Act) -> Bool {
         var clear = false
-        switch event["event"] as? String {
-        case "screen":
-            let live = event["status"] as? String ?? ""
-            connected = live == "live"
+        switch event.kind {
+        case .screen:
+            let live = event.screen.rawValue
+            connected = event.screen == .live
             shown = connected ? "Live" : live
             if connected { tries = 0 }
             sayRole()
             if !connected, waiting != nil {
                 waiting = nil
-                outcome = "Not sent: the terminal is no longer live."
+                message = "Not sent: the terminal is no longer live."
             }
-        case "role":
-            if cancelledRequest, event["role"] as? String == "controller" {
+        case .role:
+            if cancelledRequest, event.controller {
                 cancelledRequest = false
                 break // left() already sent the release
             }
-            granted = event["role"] as? String == "controller"
+            granted = event.controller
             sayRole()
             guard granted else { break }
             if !inFront {
                 // Granted while the app is not in front: given straight back, nothing sent.
-                if waiting != nil { outcome = "Not sent: you left before control was granted." }
+                if waiting != nil { message = "Not sent: you left before control was granted." }
                 waiting = nil
-                try? act(["act": "release"])
+                try? act(.release)
                 granted = false
                 sayRole()
             } else if controller, let next = waiting {
                 waiting = nil
                 send(next, id: id, act: act)
             }
-        case "refused":
+        case .refused:
+            if event.reason == .lost {
+                granted = false
+                sayRole()
+            }
             if cancelledRequest {
                 cancelledRequest = false
                 break
             }
-            let why = Listing.said(event["why"], or: "no reason given")
+            let why = Listing.said(event.why, or: "no reason given")
             let reason =
-                why.contains("controller busy") ? "Another device has control." : "The host refused: \(why)."
+                event.reason == .busy ? "Another device has control." : "The host refused: \(why)."
             switch waiting {
-            case .key: outcome = "\(reason) The key was not sent."
-            case .text, .enter: outcome = "\(reason) Your draft was not sent."
-            case nil: outcome = reason
+            case .key: message = "\(reason) The key was not sent."
+            case .text, .enter: message = "\(reason) Your draft was not sent."
+            case nil: message = reason
             }
             waiting = nil
-        case "receipt":
+        case .receipt:
             guard let sent = sending else { break }
             sending = nil
             let what = sent.isReturn ? "The Return key" : "Your text"
-            switch event["state"] as? String {
-            case "written":
-                outcome = "\(what) reached the terminal."
+            if event.repeated && event.receipt == .duplicate {
+                message = "Not sent again. The earlier outcome is no longer available. Look at the terminal."
+                return false
+            }
+            if event.repeated {
+                message = "Not sent again. This receipt is for an earlier submission."
+                return false
+            }
+            switch event.receipt {
+            case .written:
+                message = "\(what) reached the terminal."
                 clear = !sent.isReturn && draft == sent.text
-            case "partly-written":
-                unsettled = true
-                outcome =
-                    "Only \(Listing.said(event["written"], or: "part")) of \(Listing.said(event["of"], or: "it")) bytes were written. "
+            case .partly:
+                unresolved =
+                    "Only \(Listing.said(event.written, or: "part")) of \(Listing.said(event.total, or: "it")) bytes were written. "
                     + "Look at the command line; the rest is not sent again."
-            case "may-have-been-sent":
-                unsettled = true
-                outcome =
+            case .uncertain:
+                unresolved =
                     "May have been sent: \(sent.isReturn ? "Return" : "“\(Listing.quoted(sent.text))”"). "
                     + "Look at the terminal; it is not sent again."
                 clear = !sent.isReturn && draft == sent.text
-            case "busy":
-                outcome = "Not sent: another submission to this terminal is still outstanding."
-            case "duplicate":
-                outcome = "Not sent again. Look at the terminal."
+            case .busy:
+                message = "Not sent: another submission to this terminal is still outstanding."
+            case .duplicate:
+                message = "Not sent again. Look at the terminal."
             default:
-                outcome = "Not sent: \(Listing.said(event["why"], or: "the host refused it"))."
+                message = "Not sent: \(Listing.said(event.why, or: "the host refused it"))."
             }
-        case "disconnected":
+        case .disconnected:
             connected = false
             cancelledRequest = false
             granted = false
             waiting = nil
-            status = "Disconnected: \(Listing.said(event["why"], or: "the connection ended"))"
+            status = "Disconnected: \(Listing.said(event.why, or: "the connection ended"))"
             // A terminal that ended has nothing more to show.
-            if shown != "ended" { tryAgain() }
+            if shown != "ended", event.retry == .backoff { tryAgain() }
             if let sent = sending {
                 sending = nil
-                outcome =
+                unresolved =
                     "May have been sent: \(sent.isReturn ? "Return" : "“\(Listing.quoted(sent.text))”"). It is not sent again."
-                unsettled = true
-            } else if !draft.isEmpty, !unsettled {
+            } else if !draft.isEmpty, unresolved == nil {
                 // Never over an uncertain outcome: that one is the news.
-                outcome = "Offline · Draft not sent."
+                message = "Offline · Draft not sent."
             }
-        case "failed":
-            let why = Listing.said(event["why"], or: "Could not connect.")
+        case .failed:
+            let why = Listing.said(event.why, or: "Could not connect.")
             status = why
-            // A machine that is not the pinned one, or that refuses this phone's key, is
-            // a matter for the person: asking again would only ask the wrong machine again.
-            if !why.hasPrefix("open:") {
-                // A failure on the phone itself, before a machine was asked: its key
-                // cannot be read while the phone is locked. Tried when the person is back.
-                again = .infinity
-            } else if !why.contains("not the pinned one"), !why.contains("refused the key") {
-                tryAgain()
+            switch event.retry {
+            case .foreground: again = .infinity
+            case .backoff: tryAgain()
+            case .stop: again = nil
             }
-        default:
+        case .none:
             break
         }
         return clear

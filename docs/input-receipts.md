@@ -28,6 +28,35 @@ For each submission, a client shows exactly one of these, and changes it only on
 
 ## Wire
 
+### Typed session decisions (#95, experimental)
+
+The owner, relay and client use the following additive KPT1 conventions.
+An owner command refusal at sequence zero can prefix its UTF-8 reason with
+two bytes: 0x1f and 0x01 for control held elsewhere or 0x02 for a lost
+lease. The relay preserves these tags. They are control characters removed
+by existing display sanitizers. Untagged refusals are generic; never infer a
+lease transition from prose. A transient renewal failure does not itself
+revoke control. A confirmed lost lease returns the attachment to observing.
+
+The binding adds `reason: control-busy | lease-lost` to tagged refusal
+events and `retry: backoff | stop` to open errors. A local locked-key
+failure before opening waits for foreground. Configuration, pin and authentication failures
+never retry automatically. A background transition cancels a queued intent
+and releases control; a reconnect opens a new observer, not a pending send.
+Only the current attachment can change a session. END fixes the final screen
+but is not a receipt. A link lost with an outstanding send leaves its outcome
+uncertain, separate from the editable draft.
+
+CLI send JSON now includes the same `repeat` flag as binding receipts.
+It qualifies the entire historical outcome, including byte counts. A repeat
+is never a new write, even if the earlier outcome was written. It cannot
+clear a new draft. A repeat with state `duplicate` means the earlier outcome
+is no longer available. No changes to the receipt format or ledger.
+
+Clients that negotiate receipts send `FEATURES` before any other command,
+including resize. Only an untagged command refusal while that probe is
+outstanding can indicate a legacy relay.
+
 Three additions. `kajo.cells/1` and the meaning of `INPUT` and its ACK stay as they are, so the desktop presenter's live typing and old clients are unchanged.
 
 - **`FEATURES` (op 23)**, client → relay and relay → owner, sent once after attaching. The owner answers with its capabilities, `receipt-v1`; the relay replies with a `FEATURES` frame listing those it can carry. An old relay answers "operation denied for attachment" and an old owner "unsupported operation", both before any effect, and the relay then replies with an empty list. Either way the client knows Send is unavailable: a draft can be composed but not submitted.

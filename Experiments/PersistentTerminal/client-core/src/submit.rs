@@ -7,6 +7,33 @@
 //! and nothing here resends.
 use crate::protocol::*;
 
+/// Local decisions, before any request is sent. Never infer one from a diagnostic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Blocked {
+    Closed,
+    Ended,
+    AwaitingFeatures,
+    Unsupported,
+    Outstanding,
+    Empty,
+    TooLong,
+    InvalidText(&'static str),
+}
+impl Blocked {
+    pub fn detail(self) -> &'static str {
+        match self {
+            Self::Closed => "the session is closed",
+            Self::Ended => "the terminal has ended",
+            Self::AwaitingFeatures => "not yet known whether this host confirms submissions",
+            Self::Unsupported => "this terminal's host cannot confirm submissions",
+            Self::Outstanding => "a submission is still outstanding",
+            Self::Empty => "nothing to submit",
+            Self::TooLong => "a submission carries at most 8,184 bytes",
+            Self::InvalidText(why) => why,
+        }
+    }
+}
+
 /// What the client may say about its latest submission.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Shown {
@@ -14,6 +41,8 @@ pub enum Shown {
     Draft,
     /// Submitted; no receipt yet.
     Sending,
+    /// Evidence about an older use of this id, never a new write.
+    Repeated(Box<Shown>),
     /// Every byte entered the terminal driver. Not that a program read or acted on it.
     Written { bytes: u32 },
     /// Some bytes entered, then it stopped. Never resend the rest.
@@ -26,6 +55,48 @@ pub enum Shown {
     Duplicate { why: String },
     /// No receipt: it may or may not have reached the terminal. Never resent.
     MayHaveBeenSent { why: String },
+}
+
+/// Stable receipt fields for both JSON presenters. The wording is never a discriminator.
+pub struct Report<'a> {
+    pub state: &'static str,
+    pub written: Option<u32>,
+    pub of: Option<u32>,
+    pub why: Option<&'a str>,
+    pub repeat: bool,
+}
+impl Shown {
+    pub fn report(&self) -> Report<'_> {
+        use Shown::*;
+        let (state, written, of, why) = match self {
+            Draft => ("unavailable", None, None, None),
+            Sending => ("sending", None, None, None),
+            Written { bytes } => ("written", Some(*bytes), Some(*bytes), None),
+            Partly { written, of, why } => (
+                "partly-written",
+                Some(*written),
+                Some(*of),
+                Some(why.as_str()),
+            ),
+            Busy { why } => ("busy", Some(0), None, Some(why.as_str())),
+            Refused { why } => ("refused", Some(0), None, Some(why.as_str())),
+            Duplicate { why } => ("duplicate", Some(0), None, Some(why.as_str())),
+            MayHaveBeenSent { why } => ("may-have-been-sent", None, None, Some(why.as_str())),
+            Repeated(earlier) => {
+                return Report {
+                    repeat: true,
+                    ..earlier.report()
+                };
+            }
+        };
+        Report {
+            state,
+            written,
+            of,
+            why,
+            repeat: false,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -48,6 +119,12 @@ impl Default for Composer {
 }
 
 impl Composer {
+    pub(crate) fn reset_features(&mut self) {
+        self.receipts = None;
+    }
+    pub fn features_known(&self) -> bool {
+        self.receipts.is_some()
+    }
     pub fn shown(&self) -> &Shown {
         &self.shown
     }
@@ -60,22 +137,22 @@ impl Composer {
         self.receipts = Some(false);
     }
     /// The request data for `SUBMIT`, or why this cannot be submitted now.
-    pub fn submit(&mut self, id: u64, text: &[u8]) -> Result<Vec<u8>, &'static str> {
+    pub fn submit(&mut self, id: u64, text: &[u8]) -> Result<Vec<u8>, Blocked> {
         match self.receipts {
             Some(true) => {}
-            Some(false) => return Err("this terminal's host cannot confirm submissions"),
-            None => return Err("not yet known whether this host confirms submissions"),
+            Some(false) => return Err(Blocked::Unsupported),
+            None => return Err(Blocked::AwaitingFeatures),
         }
         if self.pending.is_some() {
-            return Err("a submission is still outstanding");
+            return Err(Blocked::Outstanding);
         }
         if text.is_empty() {
-            return Err("nothing to submit");
+            return Err(Blocked::Empty);
         }
         if text.len() > SUBMIT_MAX {
-            return Err("a submission carries at most 8,184 bytes");
+            return Err(Blocked::TooLong);
         }
-        submittable(text)?;
+        submittable(text).map_err(Blocked::InvalidText)?;
         self.pending = Some((id, text.len() as u32));
         self.shown = Shown::Sending;
         let mut data = id.to_le_bytes().to_vec();
@@ -88,11 +165,12 @@ impl Composer {
         let (Some(r), Some((id, total))) = (Receipt::decode(payload), self.pending) else {
             return false;
         };
-        if r.id != id || r.total != total {
+        // A reused id names the old submission, whose length may differ.
+        if r.id != id || (!r.repeat && r.total != total) {
             return false;
         }
         self.pending = None;
-        self.shown = match r.outcome {
+        let shown = match r.outcome {
             Outcome::Written => Shown::Written { bytes: r.written },
             Outcome::Partly => Shown::Partly {
                 written: r.written,
@@ -103,6 +181,11 @@ impl Composer {
             Outcome::Busy => Shown::Busy { why: r.why },
             Outcome::Duplicate => Shown::Duplicate { why: r.why },
             Outcome::Unknown => Shown::MayHaveBeenSent { why: r.why },
+        };
+        self.shown = if r.repeat {
+            Shown::Repeated(Box::new(shown))
+        } else {
+            shown
         };
         true
     }
@@ -227,6 +310,19 @@ mod tests {
         assert!(c.submit(2, b"b\n").is_err());
         c.receipt(&receipt(1, Outcome::Written, 2, 2));
         assert!(c.submit(2, b"b\n").is_ok());
+    }
+
+    #[test]
+    fn repeated_success_is_historical_even_for_different_text() {
+        let mut c = ready();
+        c.submit(9, b"new").unwrap();
+        let mut earlier = receipt(9, Outcome::Written, 3, 3);
+        earlier[9] = 1;
+        assert!(c.receipt(&earlier));
+        assert_eq!(
+            c.shown(),
+            &Shown::Repeated(Box::new(Shown::Written { bytes: 3 }))
+        );
     }
 
     #[test]

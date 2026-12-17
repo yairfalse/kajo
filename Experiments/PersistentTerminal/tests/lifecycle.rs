@@ -2846,6 +2846,20 @@ fn through_the_binding_an_app_takes_control_submits_keeps_control_and_releases()
     );
     assert_eq!(l.file("bound")?, "ok");
     assert_eq!(submitted(&l, &id)?, text.len() as u64);
+    // Same id, even with a different payload: this is evidence about the first
+    // submission, never permission to clear the new text or count another write.
+    b.act(serde_json::json!({"act":"submit", "id":71, "text":"touch repeated\n"}))?;
+    let earlier = b.until("receipt")?;
+    assert_eq!(earlier["repeat"], true, "{earlier}");
+    assert_eq!(earlier["state"], "written");
+    assert_eq!(earlier["written"], text.len());
+    let other = bind(&l, &id)?;
+    assert_eq!(other.until("role")?["role"], "observer");
+    other.act(serde_json::json!({"act":"control"}))?;
+    assert_eq!(other.until("refused")?["reason"], "control-busy");
+    assert_eq!(submitted(&l, &id)?, text.len() as u64);
+    assert!(!l.d.join("repeated").exists());
+    drop(other);
     // The relay holds control for 5 s; the binding renews it while the app has it.
     thread::sleep(Duration::from_secs(6));
     assert_eq!(observed(&l, &id, "controller_active")?, "true");
@@ -3579,6 +3593,7 @@ mod ssh_route {
             .err()
             .ok_or("opened a session with the wrong host key")?;
         assert!(e.to_string().contains("not the pinned one"), "{e}");
+        assert!(e.to_string().contains(r#""retry":"stop""#), "{e}");
         assert!(!l.d.join("ssh-ran").exists(), "the host ran the command");
         Ok(())
     }
@@ -3595,6 +3610,7 @@ mod ssh_route {
             .err()
             .ok_or("opened a session with a key the host does not know")?;
         assert!(e.to_string().contains("refused the key"), "{e}");
+        assert!(e.to_string().contains(r#""retry":"stop""#), "{e}");
         assert!(!l.d.join("ssh-ran").exists(), "the host ran the command");
         Ok(())
     }

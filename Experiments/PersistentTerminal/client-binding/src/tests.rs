@@ -490,7 +490,7 @@ fn an_app_that_stops_reading_loses_the_session_not_events() {
     );
     assert_eq!(
         next(s),
-        json!({"event": "disconnected", "why": "the app fell behind; events went unread"})
+        json!({"event": "disconnected", "why": "the app fell behind; events went unread", "retry": "backoff"})
     );
     kajo_client_close(s);
 }
@@ -847,6 +847,13 @@ fn an_ssh_route_takes_one_key_not_two_or_none() {
             .extend(keys.as_object().unwrap().clone());
         open_with(&json!({"handle": "h", "ssh": ssh}).to_string())
     };
+    for keys in [
+        json!({"key_seed": "00".repeat(32)}),
+        json!({"key_seed": "00"}),
+    ] {
+        let failed = route(keys);
+        assert_eq!(failed["retry"], "stop", "{failed}");
+    }
     for keys in [json!({}), json!({"key_file": "/nowhere", "key_seed": "00"})] {
         assert_eq!(
             route(keys)["error"],

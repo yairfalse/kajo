@@ -3,12 +3,10 @@
 //! file only carries frames between a relay and the core and turns the core's state
 //! into events.
 use kajo_client_core::{
-    protocol::{
-        self, ACK, ACQUIRE, CAPS, ERR, FEATURES, INPUT, KEY, PAGE, PROFILE, RECEIPT, RELEASE,
-        RENEW, Receipt, SUBMIT,
-    },
-    submit::{Composer, Shown},
-    view::{self, Refused, Replica, Status},
+    protocol::{self, CAPS, ControlRefusal, FEATURES, INPUT, KEY, RENEW},
+    session::{Event, Intent, Reason, Role, Session as Core},
+    submit::Shown,
+    view::{self, Replica, Status},
 };
 use serde_json::{Value, json};
 use std::{
@@ -43,14 +41,9 @@ type Writer = Arc<WriteSide>;
 
 #[derive(Default)]
 struct State {
-    replica: Replica,
+    core: Core,
     attachment: u64,
-    composer: Composer,
-    profile: bool,
-    /// The relay's latest word on control; `None` until it says.
-    controller: Option<bool>,
-    /// The relay has answered `FEATURES`, or refused it.
-    features: bool,
+    final_screen: bool,
     /// The screen changed since the app last read it.
     screen: bool,
     pending: VecDeque<Value>,
@@ -82,7 +75,8 @@ impl Session {
         writer: impl Write + Send + 'static,
     ) -> Result<Session, String> {
         let mut state = State::default();
-        state.attachment = state.replica.attach();
+        state.attachment = state.core.attach();
+        state.core.asking_features();
         let attach = attachment(handle)?;
         let session = Session {
             shared: Arc::new((Mutex::new(state), Condvar::new())),
@@ -122,7 +116,7 @@ impl Session {
                 thread::sleep(RENEW_EVERY);
                 let (controller, gone) = {
                     let st = lock(&shared.0);
-                    (st.controller == Some(true), st.gone.is_some())
+                    (st.core.controls(), st.gone.is_some())
                 };
                 if gone {
                     break;
@@ -148,20 +142,26 @@ impl Session {
     /// event is the only outcome, "may have been sent" included.
     pub fn act(&self, intent: &Value) -> Result<(), String> {
         match intent["act"].as_str() {
-            Some("control") => self.send(ACQUIRE, &[]),
-            Some("release") => self.send(RELEASE, &[]),
+            Some(action @ ("control" | "release")) => {
+                let intent = if action == "control" {
+                    Intent::Control
+                } else {
+                    Intent::Release
+                };
+                let (kind, data) = lock(&self.shared.0)
+                    .core
+                    .intent(intent)
+                    .map_err(|why| why.detail())?;
+                self.send(kind, &data)
+            }
             Some("submit") => {
                 let id = intent["id"]
                     .as_u64()
                     .ok_or("a submission needs a numeric id")?;
                 let text = intent["text"].as_str().ok_or("a submission needs text")?;
-                let data = self.compose(id, text.as_bytes())?;
-                if self.send(SUBMIT, &data).is_err() {
-                    // Part of it may have reached the relay: never call it unsent.
-                    let mut st = lock(&self.shared.0);
-                    st.lose_submission("the connection ended while submitting");
-                    self.shared.1.notify_all();
-                }
+                let (kind, data) = self.compose(id, text.as_bytes())?;
+                // Accepted: any failure is now reported by the single receipt event.
+                let _ = self.send(kind, &data);
                 Ok(())
             }
             // The keys a phone keyboard lacks, by name: never free bytes. They take the
@@ -182,7 +182,7 @@ impl Session {
 
     /// The composer's request for `text`, once the relay has said whether it confirms
     /// submissions (asked when the session opened).
-    fn compose(&self, id: u64, text: &[u8]) -> Result<Vec<u8>, String> {
+    fn compose(&self, id: u64, text: &[u8]) -> Result<(u8, Vec<u8>), String> {
         let deadline = Instant::now() + FEATURES_WAIT;
         let (m, cv) = &*self.shared;
         let mut st = lock(m);
@@ -195,8 +195,11 @@ impl Session {
             if st.pending.iter().any(|e| e["event"] == "receipt") {
                 return Err("read the earlier submission's receipt first".into());
             }
-            if st.features || Instant::now() >= deadline {
-                return st.composer.submit(id, text).map_err(String::from);
+            if st.core.composer.features_known() || Instant::now() >= deadline {
+                return st
+                    .core
+                    .intent(Intent::Submit { id, text })
+                    .map_err(|why| why.detail().into());
             }
             let left = deadline.saturating_duration_since(Instant::now());
             st = cv
@@ -219,12 +222,12 @@ impl Session {
                 st.screen = false;
                 // A failed bootstrap has no image. Keep the native view's last
                 // screen in place and report the failure through disconnected.
-                if st.replica.first_sequence().is_some() {
-                    return screen(&st.replica);
+                if st.core.replica.first_sequence().is_some() {
+                    return screen(&st.core.replica);
                 }
             }
             if let Some(why) = &st.gone {
-                return json!({"event": "disconnected", "why": why});
+                return json!({"event": "disconnected", "why": why, "retry": if st.final_screen { "stop" } else { "backoff" }});
             }
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
@@ -242,7 +245,7 @@ impl Session {
         {
             let mut st = lock(&self.shared.0);
             if st.gone.is_none() {
-                st.gone = Some("closed".into());
+                st.broken("closed");
             }
         }
         self.shared.1.notify_all();
@@ -273,90 +276,50 @@ impl Session {
 impl State {
     /// One frame from the relay, or the end of its stream.
     fn take(&mut self, frame: std::io::Result<(u8, u64, Vec<u8>)>) {
-        let attachment = self.attachment;
-        match frame {
-            Ok((CAPS, _, p)) if !self.profile && p == PROFILE => self.profile = true,
-            Ok((kind, _, p)) if !self.profile => {
-                let why = if kind == ERR {
-                    clean(&p)
-                } else {
-                    "incompatible or missing attachment profile".into()
-                };
-                self.replica.lost(attachment, &why);
-                self.screen = true;
-                self.end(why);
-            }
-            Ok((ACK, _, p)) => {
-                let now = match p.as_slice() {
-                    b"controller" => true,
-                    b"observer" => false,
-                    _ => return,
-                };
-                if self.controller != Some(now) {
-                    self.controller = Some(now);
-                    let role = if now { "controller" } else { "observer" };
-                    self.push(json!({"event": "role", "role": role}));
-                }
-            }
-            Ok((FEATURES, _, p)) => {
-                self.composer.features(&p);
-                self.features = true;
-            }
-            // `FEATURES` is the first request after attaching, so the first refusal
-            // after the attachment's acknowledgement answers it: a relay that predates
-            // receipts. Send stays off.
-            Ok((ERR, 0, _)) if !self.features && self.controller.is_some() => {
-                self.composer.legacy();
-                self.features = true;
-            }
-            Ok((RECEIPT, seq, p)) => {
-                if self.composer.receipt(&p) {
-                    // The earlier outcome of a reused id is not a new write: say so.
-                    let repeat = Receipt::decode(&p).is_some_and(|r| r.repeat);
-                    let e = receipt(self.composer.shown(), Some(seq), repeat);
-                    self.push(e);
-                }
-            }
-            Ok((PAGE, _, _)) => {}
-            Ok((kind, seq, p)) => match self.replica.frame(attachment, kind, seq, &p) {
-                Err(Refused::Lost(why)) => self.broken(&clean(why.as_bytes())),
-                // Command replies are independent of view updates. Even after
-                // END, the relay can still answer a request made before it.
-                Ok(()) | Err(Refused::Retired) if kind == ERR && seq == 0 => {
-                    self.push(json!({"event": "refused", "why": clean(&p)}));
-                }
-                Err(Refused::Retired) => {}
-                Ok(()) => self.screen = true,
-            },
-            Err(_) => {
-                self.replica
-                    .lost(attachment, "connection lost; execution outcome unknown");
-                self.screen = true;
-                self.lose_submission("the connection ended before a receipt");
-                self.end("the connection ended".into());
-            }
-        }
-    }
-
-    /// A submission without its receipt may have been sent; say so, once.
-    fn lose_submission(&mut self, why: &str) {
-        if self.composer.shown() == &Shown::Sending {
-            self.composer.lost(why);
-            let e = receipt(self.composer.shown(), None, false);
-            self.push(e);
-        }
-    }
-
-    /// The session cannot go on: the view is lost, an outstanding submission may have
-    /// been sent, and nothing more will arrive.
-    fn broken(&mut self, why: &str) {
-        if self.gone.is_some() {
+        let Ok((kind, seq, p)) = frame else {
+            self.broken("connection lost; execution outcome unknown");
             return;
+        };
+        let sending = self.core.composer.shown() == &Shown::Sending;
+        match self.core.frame(self.attachment, kind, seq, &p) {
+            Event::Ignore | Event::Profile | Event::Features | Event::Legacy | Event::Page => {}
+            Event::Role(role) => {
+                let role = if role == Role::Controller {
+                    "controller"
+                } else {
+                    "observer"
+                };
+                self.push(json!({"event": "role", "role": role}));
+            }
+            Event::Receipt => self.push(receipt(self.core.composer.shown(), Some(seq))),
+            Event::Screen | Event::End => self.screen = true,
+            Event::Refusal(code) => {
+                let mut event = json!({"event":"refused", "why":clean(&p)});
+                match code {
+                    ControlRefusal::Busy => event["reason"] = json!("control-busy"),
+                    ControlRefusal::Lost => event["reason"] = json!("lease-lost"),
+                    ControlRefusal::Other => {}
+                }
+                self.push(event);
+            }
+            Event::Lost(reason, why) => self.finish(reason, &clean(why.as_bytes()), sending),
         }
-        self.replica.lost(self.attachment, why);
+    }
+
+    fn broken(&mut self, why: &str) {
+        let sending = self.core.composer.shown() == &Shown::Sending;
+        if let Event::Lost(reason, _) = self.core.lost(self.attachment, Reason::Transport, why) {
+            self.finish(reason, why, sending);
+        }
+    }
+
+    fn finish(&mut self, reason: Reason, why: &str, sending: bool) {
         self.screen = true;
-        self.lose_submission(why);
-        self.end(why.into());
+        if sending {
+            self.push(receipt(self.core.composer.shown(), None));
+        }
+        self.gone = Some(why.into());
+        self.final_screen = reason == Reason::Final;
     }
 
     fn push(&mut self, e: Value) {
@@ -368,12 +331,6 @@ impl State {
             return;
         }
         self.pending.push_back(e);
-    }
-
-    fn end(&mut self, why: String) {
-        if self.gone.is_none() {
-            self.gone = Some(why);
-        }
     }
 }
 
@@ -443,18 +400,14 @@ fn run(r: &view::Run) -> Value {
     o
 }
 
-fn receipt(shown: &Shown, sequence: Option<u64>, repeat: bool) -> Value {
-    let (state, written, of, why): (_, Option<u32>, Option<u32>, Option<&str>) = match shown {
-        Shown::Draft | Shown::Sending => ("sending", None, None, None),
-        Shown::Written { bytes } => ("written", Some(*bytes), Some(*bytes), None),
-        Shown::Partly { written, of, why } => {
-            ("partly-written", Some(*written), Some(*of), Some(why))
-        }
-        Shown::Refused { why } => ("refused", Some(0), None, Some(why)),
-        Shown::Busy { why } => ("busy", Some(0), None, Some(why)),
-        Shown::Duplicate { why } => ("duplicate", Some(0), None, Some(why)),
-        Shown::MayHaveBeenSent { why } => ("may-have-been-sent", None, None, Some(why)),
-    };
+fn receipt(shown: &Shown, sequence: Option<u64>) -> Value {
+    let kajo_client_core::submit::Report {
+        state,
+        written,
+        of,
+        why,
+        repeat,
+    } = shown.report();
     json!({
         "event": "receipt",
         "state": state,
