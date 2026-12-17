@@ -559,6 +559,20 @@ mod stopping {
     }
 
     #[test]
+    fn a_hard_reply_error_fences_input_even_after_the_buffer_is_cleared() {
+        let mut owner = exited_owner("");
+        // A read-only descriptor forces a hard error instead of backpressure.
+        let master = std::mem::replace(&mut owner.master, File::open("/dev/null").unwrap());
+        owner.absorb(crate::E::Bytes(b"\x1b[6n".to_vec())).unwrap();
+        assert!(owner.replies.buf.is_empty());
+        assert_eq!(owner.replies.omitted, 1);
+        assert_eq!(owner.before_input(), Err(crate::REPLY_FAILED));
+        owner.master = master;
+        assert_eq!(owner.before_input(), Err(crate::REPLY_FAILED));
+        assert_eq!(owner.begin_stop().unwrap(), crate::REAPED);
+    }
+
+    #[test]
     fn a_full_queue_cannot_hide_a_reader_failure_from_stop() {
         let mut owner = exited_owner("");
         let (events, rx) = std::sync::mpsc::sync_channel(crate::EVENTS);
