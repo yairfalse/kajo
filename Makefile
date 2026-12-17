@@ -59,6 +59,7 @@ client-app:
 	xcrun swiftc -target $(TARGET) -swift-version 5 -warnings-as-errors -O \
 		-I Experiments/PersistentTerminal/client-binding/include \
 		Experiments/PersistentTerminal/client-app/main.swift \
+		Experiments/PersistentTerminal/client-app/SessionEvent.swift \
 		Experiments/PersistentTerminal/client-app/SelfTest.swift \
 		Experiments/PersistentTerminal/client-app/Screen.swift "$(CLIENT_BINDING)" \
 		-framework AppKit -Xlinker -dead_strip -o $(CLIENT_APP).new
@@ -83,11 +84,13 @@ PHONE_APP = .build/KajoPhone.app
 OBJC_RESERVED = release|retain|autorelease|retainCount|dealloc|finalize|copy|mutableCopy|zone|hash|description|debugDescription|class|superclass|self|isProxy
 PHONE_BINDING = $(CARGO_TARGET_DIR)/aarch64-apple-ios-sim/release/libkajo_client_binding.a
 .PHONY: phone-app
-# The composer's decisions, on the build machine: no simulator and no host.
+# Screen decoding and the composer's decisions: no simulator and no host.
 .PHONY: phone-logic-test
 phone-logic-test:
 	@mkdir -p .build
 	xcrun swiftc -swift-version 5 -warnings-as-errors \
+		Experiments/PersistentTerminal/client-app/Screen.swift \
+		Experiments/PersistentTerminal/client-app/SessionEvent.swift \
 		Experiments/PersistentTerminal/phone-app/Composing.swift \
 		Experiments/PersistentTerminal/phone-app/ComposingTests.swift -o .build/phone-logic-test
 	.build/phone-logic-test
@@ -96,6 +99,7 @@ phone-app: phone-logic-test
 	@rm -rf $(PHONE_APP) $(PHONE_APP).new
 	@hits=$$(grep -nE 'func[[:space:]]+`?($(OBJC_RESERVED))`?[[:space:]]*\([[:space:]]*\)|@objc[[:space:]]*\([[:space:]]*($(OBJC_RESERVED))[[:space:]]*\)|@objc[^/]*var[[:space:]]+`?($(OBJC_RESERVED))`?[^A-Za-z0-9_]' \
 	  Experiments/PersistentTerminal/phone-app/*.swift \
+	  Experiments/PersistentTerminal/client-app/SessionEvent.swift \
 	  Experiments/PersistentTerminal/client-app/SelfTest.swift Experiments/PersistentTerminal/client-app/Screen.swift); rc=$$?; \
 	  test $$rc -le 1 || { echo "phone app: could not check its method names" >&2; exit 1; }; \
 	  test -z "$$hits" || { printf '%s\n' "$$hits" >&2; \
@@ -110,6 +114,7 @@ phone-app: phone-logic-test
 		Experiments/PersistentTerminal/phone-app/Machines.swift \
 		Experiments/PersistentTerminal/phone-app/Composing.swift \
 		Experiments/PersistentTerminal/phone-app/Dictation.swift \
+		Experiments/PersistentTerminal/client-app/SessionEvent.swift \
 		Experiments/PersistentTerminal/client-app/SelfTest.swift \
 		Experiments/PersistentTerminal/client-app/Screen.swift "$(PHONE_BINDING)" \
 		-framework UIKit -framework Speech -framework AVFoundation -Xlinker -dead_strip -o $(PHONE_APP).new/KajoPhone

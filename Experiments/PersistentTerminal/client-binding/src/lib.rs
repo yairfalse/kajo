@@ -1,6 +1,6 @@
 //! The narrow binding a native app uses to show a persistent terminal and send to it
-//! (docs/platform-boundary.md; the C declarations are in include/kajo_client.h). Five
-//! functions, open, act, next, close and free, take and return JSON. Every answer is an
+//! (docs/platform-boundary.md; the C declarations are in include/kajo_client.h).
+//! Both event readers consume the same queue. Every JSON answer is an
 //! owned string the app frees with `kajo_client_free`: the app never holds a file
 //! descriptor of ours, a pointer into our state, or a callback. Not a frozen ABI.
 //!
@@ -52,6 +52,19 @@ impl Read for Reading {
     }
 }
 
+use kajo_client_core::session::{Reason, Retry};
+struct OpenFailure(Reason, String);
+impl From<String> for OpenFailure {
+    fn from(why: String) -> Self {
+        Self(Reason::Configuration, why)
+    }
+}
+impl From<&str> for OpenFailure {
+    fn from(why: &str) -> Self {
+        Self::from(why.to_owned())
+    }
+}
+
 /// Attaches, observing, to a hosted terminal. See include/kajo_client.h.
 ///
 /// # Safety
@@ -63,11 +76,13 @@ pub unsafe extern "C" fn kajo_client_open(request: *const c_char) -> *mut c_char
     // SAFETY: as documented above.
     answer(match unsafe { open(request) } {
         Ok(id) => json!({"session": id}),
-        Err(why) => json!({"error": why}),
+        Err(OpenFailure(reason, why)) => json!({"error":why, "retry":match reason.retry() {
+            Retry::Stop => "stop", Retry::Backoff => "backoff", Retry::Foreground => "foreground",
+        }}),
     })
 }
 
-unsafe fn open(request: *const c_char) -> Result<u64, String> {
+unsafe fn open(request: *const c_char) -> Result<u64, OpenFailure> {
     // SAFETY: the caller's promise, passed on.
     let r = unsafe { read(request) }?;
     let descriptors = !r["read_fd"].is_null() || !r["write_fd"].is_null();
@@ -79,7 +94,7 @@ unsafe fn open(request: *const c_char) -> Result<u64, String> {
         // Adopting a number that names nothing would close someone else's later.
         // SAFETY: F_GETFD only reads the descriptor's flags.
         if unsafe { fcntl(f, F_GETFD) } < 0 {
-            return Err(format!("descriptor {f} is not open"));
+            return Err(format!("descriptor {f} is not open").into());
         }
     }
     // A relay that vanished must be an error on write, not a signal that ends the app.
@@ -89,7 +104,9 @@ unsafe fn open(request: *const c_char) -> Result<u64, String> {
     // SAFETY: the caller hands these open descriptors over; nothing else closes them.
     let reader = Arc::new(unsafe { File::from_raw_fd(rfd) });
     let writer = if wfd == rfd {
-        reader.try_clone().map_err(|e| e.to_string())?
+        reader
+            .try_clone()
+            .map_err(|e| OpenFailure(Reason::Transport, e.to_string()))?
     } else {
         // SAFETY: as above.
         unsafe { File::from_raw_fd(wfd) }
@@ -99,12 +116,15 @@ unsafe fn open(request: *const c_char) -> Result<u64, String> {
         return Err("a request takes descriptors or an ssh route, not both".into());
     }
     let handle = r["handle"].as_str().ok_or("the request needs a handle")?;
-    let session = Session::open(handle, Reading(reader.clone()), writer).inspect_err(|_| {
-        // A reader may already be waiting on one socket for both directions: shut it
-        // down so the descriptors close, as promised for every error.
-        // SAFETY: `reader` keeps the descriptor open until this returns.
-        unsafe { shutdown(reader.as_raw_fd(), SHUT_RDWR) };
-    })?;
+    session::attachment(handle)?;
+    let session = Session::open(handle, Reading(reader.clone()), writer)
+        .map_err(|e| OpenFailure(Reason::Transport, e))
+        .inspect_err(|_| {
+            // A reader may already be waiting on one socket for both directions: shut it
+            // down so the descriptors close, as promised for every error.
+            // SAFETY: `reader` keeps the descriptor open until this returns.
+            unsafe { shutdown(reader.as_raw_fd(), SHUT_RDWR) };
+        })?;
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     let ending: Ending = Box::new(move || {
         // One socket for both directions stays open while the reader holds its copy,
@@ -252,23 +272,34 @@ pub unsafe extern "C" fn kajo_client_ssh(request: *const c_char) -> *mut c_char 
 /// "command"}}`: the binding reaches the host itself, over SSH in its own process, and
 /// runs the relay there (docs/platform-boundary.md, decision 2).
 #[cfg(feature = "ssh")]
-fn open_ssh(r: &Value) -> Result<u64, String> {
+fn open_ssh(r: &Value) -> Result<u64, OpenFailure> {
     let handle = r["handle"].as_str().ok_or("the request needs a handle")?;
     // Before connecting: a handle that cannot be attached ends here, not after SSH.
     session::attachment(handle)?;
     let route = route(&r["ssh"])?;
     // SAFETY: signal() with a valid signal number and SIG_IGN.
     unsafe { signal(SIGPIPE, SIG_IGN) };
-    let connection = kajo_client_ssh::connect(&route, Duration::from_secs(10))?;
+    let connection =
+        kajo_client_ssh::connect_classified(&route, Duration::from_secs(10)).map_err(|error| {
+            use kajo_client_ssh::ConnectError;
+            let reason = match &error {
+                ConnectError::HostIdentity => Reason::Identity,
+                ConnectError::Authorization => Reason::Authorization,
+                ConnectError::Configuration(_) => Reason::Configuration,
+                ConnectError::Transport(_) => Reason::Transport,
+            };
+            OpenFailure(reason, error.message())
+        })?;
     let hang_up = connection.hang_up.clone();
     let session = Session::open(handle, connection.output, connection.input)
+        .map_err(|e| OpenFailure(Reason::Transport, e))
         .inspect_err(|_| hang_up.hang_up())?;
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     sessions().insert(id, (Arc::new(session), Box::new(move || hang_up.hang_up())));
     Ok(id)
 }
 #[cfg(not(feature = "ssh"))]
-fn open_ssh(_: &Value) -> Result<u64, String> {
+fn open_ssh(_: &Value) -> Result<u64, OpenFailure> {
     Err("this build has no ssh route".into())
 }
 
@@ -289,8 +320,18 @@ pub unsafe extern "C" fn kajo_client_act(session: u64, intent: *const c_char) ->
 /// The session's next event, waiting up to `timeout_ms`.
 #[unsafe(no_mangle)]
 pub extern "C" fn kajo_client_next(session: u64, timeout_ms: u32) -> *mut c_char {
+    next_event(session, timeout_ms, session::Lines::Objects)
+}
+
+/// Same queue and ownership as kajo_client_next, with flat screen rows.
+#[unsafe(no_mangle)]
+pub extern "C" fn kajo_client_next_compact(session: u64, timeout_ms: u32) -> *mut c_char {
+    next_event(session, timeout_ms, session::Lines::Compact)
+}
+
+fn next_event(session: u64, timeout_ms: u32, lines: session::Lines) -> *mut c_char {
     answer(match find(session) {
-        Ok(s) => s.next(Duration::from_millis(timeout_ms.into())),
+        Ok(s) => s.next_with(Duration::from_millis(timeout_ms.into()), lines),
         Err(why) => json!({"error": why}),
     })
 }

@@ -19,6 +19,7 @@ import KajoClient
 
 struct Failure: Error {
     let why: String
+    var retry: Retry = .foreground
 }
 
 /// One answer from the binding as a JSON object, freed at once.
@@ -43,12 +44,13 @@ final class Session {
         let request = json(route.merging(["handle": handle]) { _, new in new })
         let reply = request.withCString { answer(kajo_client_open($0)) }
         guard let id = (reply["session"] as? NSNumber)?.uint64Value else {
-            throw Failure(why: "open: \(reply["error"] ?? reply)")
+            throw Failure(why: "open: \(reply["error"] ?? reply)", retry: SessionEvent(reply).retry)
         }
         self.id = id
     }
 
-    func act(_ intent: [String: Any]) throws {
+    func act(_ action: SessionAction) throws {
+        let intent = action.request
         let reply = json(intent).withCString { answer(kajo_client_act(id, $0)) }
         if let why = reply["error"] {
             throw Failure(why: "\(intent["act"] ?? "act"): \(why)")
@@ -58,10 +60,10 @@ final class Session {
     /// Milliseconds the last answer took to decode from JSON.
     private(set) var decoded: Double = 0
 
-    func next(_ milliseconds: UInt32) -> [String: Any] {
-        let p = kajo_client_next(id, milliseconds)
+    func next(_ milliseconds: UInt32) -> SessionEvent {
+        let p = kajo_client_next_compact(id, milliseconds)
         let start = DispatchTime.now().uptimeNanoseconds
-        let event = answer(p)
+        let event = SessionEvent(answer(p))
         decoded = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
         return event
     }
@@ -216,28 +218,28 @@ func selfTest(
         var submittedAt: (time: UInt64, sequence: Int)?
         /// Reads events, the view always taking the latest screen, until `done` or 10 s;
         /// each wait for an event lasts up to `wait` milliseconds.
-        func until(_ what: String, wait: UInt32 = 500, _ done: ([String: Any]) -> Bool) throws {
+        func until(_ what: String, wait: UInt32 = 500, _ done: (SessionEvent) -> Bool) throws {
             let end = Date().addingTimeInterval(10)
             while Date() < end {
                 let event = session.next(wait)
-                switch event["event"] as? String {
-                case "screen":
-                    view.show(event, decoded: session.decoded)
+                switch event.kind {
+                case .screen:
+                    view.show(event.raw, decoded: session.decoded)
                     if let at = submittedAt, view.sequence > at.sequence {
                         let ms = Double(DispatchTime.now().uptimeNanoseconds - at.time) / 1e6
                         result["submit_to_screen_ms"] = rounded(ms)
                         submittedAt = nil
                     }
-                case "role":
-                    let role = event["role"] as? String ?? "?"
+                case .role:
+                    let role = event.controller ? "controller" : "observer"
                     roles.append(role)
                     view.role = role == "controller" ? .controller : .observer
-                case "receipt": receipt = event
-                case "refused", "disconnected":
-                    throw Failure(why: "waiting for \(what): \(json(event))")
+                case .receipt: receipt = event.raw
+                case .refused, .disconnected, .failed:
+                    throw Failure(why: "waiting for \(what): \(json(event.raw))")
                 default: break
                 }
-                if let why = event["error"] {
+                if let why = event.raw["error"] {
                     throw Failure(why: "waiting for \(what): \(why)")
                 }
                 if done(event) { return }
@@ -245,7 +247,7 @@ func selfTest(
             throw Failure(why: "timed out waiting for \(what)")
         }
         try until("the first screen") { _ in !roles.isEmpty && view.sequence >= 0 }
-        try session.act(["act": "control"])
+        try session.act(.control)
         try until("control") { _ in roles.last == "controller" }
         // A progress line before the report: a test can hold the connection only once
         // the app has heard it has control.
@@ -253,12 +255,12 @@ func selfTest(
         // A test's window to hold the connection between taking control and submitting.
         Thread.sleep(forTimeInterval: Double(waitBeforeSubmit) / 1000)
         // Take every screen already waiting, so none from before the request is timed.
-        try until("the screens already waiting", wait: 0) { event in event["event"] as? String == "none" }
+        try until("the screens already waiting", wait: 0) { event in event.kind == .none }
         submittedAt = (DispatchTime.now().uptimeNanoseconds, view.sequence)
-        try session.act(["act": "submit", "id": UInt64.random(in: 1...(1 << 53)), "text": text])
+        try session.act(.submit(UInt64.random(in: 1...(1 << 53)), text))
         try until("the receipt") { _ in receipt != nil }
         // Quiet for 1.5 s, as `kajo terminal watch --quiet 1500` waits.
-        try until("a quiet screen", wait: 1500) { event in event["event"] as? String == "none" }
+        try until("a quiet screen", wait: 1500) { event in event.kind == .none }
         let ink = shown.render()
         let painter = view.painter
         let size = painter.size(of: view.screen)
@@ -279,7 +281,7 @@ func selfTest(
                 try save(painter.image(view.screen, role: role), to: "\(images)/\(name)")
             }
         }
-        try session.act(["act": "release"])
+        try session.act(.release)
         try until("release") { _ in roles.last == "observer" }
         result["paint"] = measure(view)
     } catch let failure as Failure {
@@ -291,7 +293,7 @@ func selfTest(
     result["receipt"] = receipt ?? [:]
     // A submission that may have been sent is never sent again. Over SSH the app can
     // reach the host again itself: it reconnects observing, shows the screen, and stops.
-    if receipt?["state"] as? String == "may-have-been-sent", route["ssh"] != nil {
+    if let receipt, SessionEvent(receipt).receipt == .uncertain, route["ssh"] != nil {
         result["reconnected"] = reconnect(handle: handle, route: route, display: display)
     }
     return result
@@ -409,13 +411,13 @@ func reconnect(handle: String, route: [String: Any], display: () -> TerminalDisp
         let end = Date().addingTimeInterval(10)
         while Date() < end, role == nil || view.sequence < 0 {
             let event = session.next(500)
-            switch event["event"] as? String {
-            case "screen": view.show(event)
-            case "role": role = event["role"] as? String
-            case "refused", "disconnected": return ["error": json(event)]
+            switch event.kind {
+            case .screen: view.show(event.raw)
+            case .role: role = event.controller ? "controller" : "observer"
+            case .refused, .disconnected, .failed: return ["error": json(event.raw)]
             default: break
             }
-            if let why = event["error"] {
+            if let why = event.raw["error"] {
                 return ["error": "\(why)"]
             }
         }
@@ -497,6 +499,6 @@ func runSelfTest(
         images: images, font: font, display: display)
     report(result)
     Thread.sleep(forTimeInterval: Double(hold) / 1000)
-    let state = (result["receipt"] as? [String: Any])?["state"] as? String
-    return result["error"] == nil && state == "written" ? 0 : 1
+    let receipt = SessionEvent(result["receipt"] as? [String: Any] ?? [:])
+    return result["error"] == nil && receipt.receipt == .written && !receipt.repeated ? 0 : 1
 }

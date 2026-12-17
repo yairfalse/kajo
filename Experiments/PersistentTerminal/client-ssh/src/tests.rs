@@ -169,6 +169,14 @@ fn over_ipv6_the_host_key_is_reported_and_a_seed_key_runs_the_command() {
 }
 
 #[test]
+fn a_refusal_to_run_the_relay_is_not_a_transport_failure() {
+    assert!(matches!(
+        relay_started(Some(ChannelMsg::Failure), &mut Vec::new()),
+        Err(ConnectError::Configuration(_))
+    ));
+}
+
+#[test]
 fn a_key_the_host_does_not_know_is_refused() {
     let s = sshd("unknown", &public_line(&secret()));
     let pinned = host_key(&format!("[::1]:{}", s.port), Duration::from_secs(5))
@@ -184,6 +192,25 @@ fn a_key_the_host_does_not_know_is_refused() {
 #[test]
 fn a_host_whose_key_is_not_the_pinned_one_is_refused_before_anything_is_sent() {
     let s = sshd("other-host", &public_line(&secret()));
+    // A valid but unsupported pin is a local configuration problem, not
+    // an outage. Generate it in the server's disposable fixture directory.
+    let path = s.dir.join("unsupported");
+    assert!(
+        Command::new("ssh-keygen")
+            .args(["-q", "-t", "ecdsa", "-N", "", "-f"])
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let unsupported = fs::read_to_string(path.with_extension("pub")).unwrap();
+    assert!(matches!(
+        connect_classified(
+            &route(&s, Key::Seed(secret()), unsupported),
+            Duration::from_secs(5)
+        ),
+        Err(ConnectError::Configuration(_))
+    ));
     // A real ed25519 key, the phone's own, but not this host's: the right user key
     // and an authorized line do not help.
     let not_this_host = public_line(&SEED);

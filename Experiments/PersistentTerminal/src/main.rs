@@ -467,7 +467,9 @@ impl Owner {
             INPUT | SIZE | INTERRUPT | RELEASE | RENEW | KEY | MOUSE
         ) && !self.lease.as_ref().is_some_and(|x| io::same(&x.0, &r.key))
         {
-            return Err(bad("current controller lease required"));
+            return Err(bad(
+                &ControlRefusal::Lost.tag("current controller lease required")
+            ));
         }
         self.reap()?;
         if self.status.is_some() && matches!(r.op, INPUT | KEY | MOUSE | SIZE | INTERRUPT) {
@@ -476,7 +478,7 @@ impl Owner {
         match r.op {
             ACQUIRE => {
                 if self.lease.is_some() {
-                    return Err(bad("controller busy"));
+                    return Err(bad(&ControlRefusal::Busy.tag("controller busy")));
                 }
                 if self.status.is_some() {
                     return Err(bad("child ended"));

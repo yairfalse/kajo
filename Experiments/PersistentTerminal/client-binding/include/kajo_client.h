@@ -33,7 +33,7 @@ extern "C" {
 // descriptors closed, as above).
 //
 // Ignores SIGPIPE for the process, so a vanished relay is an error, not a crash.
-// Answers {"session": N} or {"error": "..."}.
+// Answers {"session": N} or {"error": "...", "retry": "backoff" | "stop"}.
 char *kajo_client_open(const char *request);
 // In a build with the ssh feature, what an app asks before it has a route:
 //   {"ask": "address", "typed": "..."} answers {"address": "host:port" | "[v6]:port"}:
@@ -75,8 +75,10 @@ char *kajo_client_act(uint64_t session, const char *intent);
 //    "lines", "cursor", "cursor_visible", ...}
 //   {"event": "receipt", "state": "written" | "partly-written" | "refused" | "busy" |
 //    "duplicate" | "may-have-been-sent", "written", "of", "sequence", "repeat", "why"}
-//   {"event": "refused", "why"}: the host refused a request, such as taking control
-//   {"event": "disconnected", "why"}: nothing more will arrive; still call close
+//   {"event": "refused", "why", "reason"?: "control-busy" | "lease-lost" | "previous-control"}
+// A lease-lost or previous-control notice cannot answer a new request for control.
+//   {"event": "disconnected", "why", "retry": "backoff" | "stop"}: still call close
+// A repeat is an earlier outcome, never a new write. Never parse "why" for policy.
 // "text" is each row as plain text, for checks and accessibility; "lines" is each row as
 // runs for painting: {"x", "text", "span"?, "flags"?, "fg"?, "bg"?}. Without "span", a
 // run is one cell per Unicode scalar of its text from column x; with it, the text is one
@@ -89,6 +91,15 @@ char *kajo_client_act(uint64_t session, const char *intent);
 // events unread loses the session (disconnected) rather than losing events; a receipt
 // is never dropped, and an outstanding submission is then "may-have-been-sent".
 char *kajo_client_next(uint64_t session, uint32_t timeout_ms);
+
+// Reads the same queue, consuming one event just like kajo_client_next.
+// Only screen events differ: "runs" replaces "lines". Each row is a flat
+// array starting with its stride. [2, x, text, ...] is plain narrow text;
+// [6, x, text, span, flags, fg, bg, ...] carries styles or unit graphemes.
+// A span of zero means one cell per Unicode scalar, 1 or 2 a single unit.
+// Colours are 0xRRGGBB integers, or -1 for the default. Empty row: [2].
+// The whole grid, including "text" and "widths", is present on every screen.
+char *kajo_client_next_compact(uint64_t session, uint32_t timeout_ms);
 
 // Ends the session and forgets its number. Never waits on the relay: closing the
 // request side ends the relay, which releases control. Closing twice does nothing.

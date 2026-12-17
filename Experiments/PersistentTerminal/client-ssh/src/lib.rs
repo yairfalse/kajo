@@ -295,18 +295,71 @@ impl HangUp {
 /// Connects and starts `route.command` on the host, within `timeout`; blocks the caller
 /// meanwhile.
 pub fn connect(route: &Route, timeout: Duration) -> Result<Connection, String> {
-    let pinned = PublicKey::from_openssh(route.host_key.trim())
-        .map_err(|e| format!("the pinned host key is not a public key: {e}"))?;
+    connect_classified(route, timeout).map_err(|e| e.message())
+}
+
+#[derive(Debug)]
+pub enum ConnectError {
+    HostIdentity,
+    Authorization,
+    Configuration(String),
+    Transport(String),
+}
+
+impl ConnectError {
+    pub fn message(self) -> String {
+        match self {
+            Self::HostIdentity => "the host's key is not the pinned one".into(),
+            Self::Authorization => "the host refused the key".into(),
+            Self::Configuration(why) | Self::Transport(why) => why,
+        }
+    }
+}
+
+impl From<String> for ConnectError {
+    fn from(why: String) -> Self {
+        Self::Transport(why)
+    }
+}
+
+fn relay_started(reply: Option<ChannelMsg>, early: &mut Vec<u8>) -> Result<bool, ConnectError> {
+    match reply {
+        Some(ChannelMsg::Success) => return Ok(true),
+        Some(ChannelMsg::Failure) => {
+            return Err(ConnectError::Configuration(
+                "the host refused to run the relay".into(),
+            ));
+        }
+        Some(ChannelMsg::Data { data }) => early.extend_from_slice(&data),
+        Some(ChannelMsg::Eof | ChannelMsg::Close) | None => {
+            return Err(ConnectError::Transport(
+                "the connection ended before the relay started".into(),
+            ));
+        }
+        Some(_) => {}
+    }
+    Ok(false)
+}
+
+pub fn connect_classified(route: &Route, timeout: Duration) -> Result<Connection, ConnectError> {
+    let pinned = PublicKey::from_openssh(route.host_key.trim()).map_err(|e| {
+        ConnectError::Configuration(format!("the pinned host key is not a public key: {e}"))
+    })?;
     if pinned.algorithm() != Algorithm::Ed25519 {
-        return Err("the pinned host key is not ed25519, the only kind this build knows".into());
+        return Err(ConnectError::Configuration(
+            "the pinned host key is not ed25519, the only kind this build knows".into(),
+        ));
     }
     let key = match &route.key {
-        Key::File(file) => load_secret_key(file, None)
-            .map_err(|e| format!("the key file could not be read: {e}"))?,
-        Key::Seed(seed) => from_seed(seed)?,
+        Key::File(file) => load_secret_key(file, None).map_err(|e| {
+            ConnectError::Configuration(format!("the key file could not be read: {e}"))
+        })?,
+        Key::Seed(seed) => from_seed(seed).map_err(ConnectError::Configuration)?,
     };
     if key.algorithm() != Algorithm::Ed25519 {
-        return Err("the key is not ed25519, the only kind this build knows".into());
+        return Err(ConnectError::Configuration(
+            "the key is not ed25519, the only kind this build knows".into(),
+        ));
     }
     let (output, to_app) = std::io::pipe().map_err(|e| e.to_string())?;
     let (from_app, input) = std::io::pipe().map_err(|e| e.to_string())?;
@@ -329,7 +382,7 @@ pub fn connect(route: &Route, timeout: Duration) -> Result<Connection, String> {
                 .build()
             {
                 Ok(r) => r,
-                Err(e) => return drop(ready.send(Err(e.to_string()))),
+                Err(e) => return drop(ready.send(Err(e.to_string().into()))),
             };
             runtime.block_on(run(setup, ready, to_app, from_app, ending));
         })
@@ -341,7 +394,9 @@ pub fn connect(route: &Route, timeout: Duration) -> Result<Connection, String> {
             hang_up,
         }),
         Ok(Err(why)) => Err(why),
-        Err(_) => Err("the host did not answer in time".into()),
+        Err(_) => Err(ConnectError::Transport(
+            "the host did not answer in time".into(),
+        )),
     }
 }
 
@@ -356,7 +411,7 @@ struct Setup {
 
 async fn run(
     setup: Setup,
-    ready: mpsc::Sender<Result<(), String>>,
+    ready: mpsc::Sender<Result<(), ConnectError>>,
     mut to_app: PipeWriter,
     mut from_app: PipeReader,
     hang_up: Arc<tokio::sync::Notify>,
@@ -377,9 +432,9 @@ async fn run(
             .await
             .map_err(|e| {
                 if refused.load(Ordering::SeqCst) {
-                    "the host's key is not the pinned one".to_string()
+                    ConnectError::HostIdentity
                 } else {
-                    format!("could not connect: {e}")
+                    ConnectError::Transport(format!("could not connect: {e}"))
                 }
             })?;
         let key = PrivateKeyWithHashAlg::new(Arc::new(setup.key), None);
@@ -388,7 +443,7 @@ async fn run(
             .await
             .map_err(|e| format!("could not authenticate: {e}"))?;
         if !auth.success() {
-            return Err("the host refused the key".to_string());
+            return Err(ConnectError::Authorization);
         }
         let mut channel = session
             .channel_open_session()
@@ -401,16 +456,8 @@ async fn run(
         // Its first answer says whether the host runs it; output may come first.
         let mut early = Vec::new();
         loop {
-            match channel.wait().await {
-                Some(ChannelMsg::Success) => break,
-                Some(ChannelMsg::Failure) => {
-                    return Err("the host refused to run the relay".to_string());
-                }
-                Some(ChannelMsg::Data { data }) => early.extend_from_slice(&data),
-                Some(ChannelMsg::Eof | ChannelMsg::Close) | None => {
-                    return Err("the connection ended before the relay started".to_string());
-                }
-                Some(_) => {}
+            if relay_started(channel.wait().await, &mut early)? {
+                break;
             }
         }
         Ok((session, channel, early))
@@ -419,7 +466,11 @@ async fn run(
     let (session, channel, early) = match started {
         Ok(Ok(s)) => s,
         Ok(Err(why)) => return drop(ready.send(Err(why))),
-        Err(_) => return drop(ready.send(Err("the host did not answer in time".into()))),
+        Err(_) => {
+            return drop(ready.send(Err(ConnectError::Transport(
+                "the host did not answer in time".into(),
+            ))));
+        }
     };
     if ready.send(Ok(())).is_err() || to_app.write_all(&early).is_err() {
         return;
