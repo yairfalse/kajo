@@ -156,6 +156,14 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         let window = UIWindow(windowScene: scene)
         window.overrideUserInterfaceStyle = .dark
         window.tintColor = Look.signal
+#if targetEnvironment(simulator)
+        if CommandLine.arguments.dropFirst().first == "--watch-probe" {
+            WatchController.probe(in: window, arguments: CommandLine.arguments)
+            window.makeKeyAndVisible()
+            self.window = window
+            return
+        }
+#endif
         if CommandLine.arguments.dropFirst().first == "--self-test" {
             window.rootViewController = Root()
         } else {

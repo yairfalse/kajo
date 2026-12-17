@@ -4140,7 +4140,83 @@ mod ssh_route {
             report["submit_to_screen_ms"],
             report["warm_ms"]
         );
-        Ok(())
+        watch_cursor(&phone, &l, &s)
+    }
+
+    /// Exercise WatchController, not the self-test presenter. No echo and no
+    /// program output between grants: only a role change can repaint the cursor.
+    #[cfg(target_os = "macos")]
+    fn watch_cursor(phone: &str, l: &Lab, ssh: &Sshd) -> R<()> {
+        let id = l.cli(&["create", "cursor", l.d.to_str().unwrap()])?;
+        let _cleanup = Cleanup(l, &id);
+        let desk = bind(l, &id)?;
+        assert_eq!(desk.until("role")?["role"], "observer");
+        desk.act(serde_json::json!({"act":"control"}))?;
+        assert_eq!(desk.until("role")?["role"], "controller");
+        let text = "stty -echo; printf '\\033[2J\\033[3;4H\\033[?25h'; echo ok > quiet; read line; printf '\\033[?25l'; sleep 60\n";
+        desk.act(serde_json::json!({"act":"submit","id":11,"text":text}))?;
+        assert_eq!(desk.until("receipt")?["state"], "written");
+        l.file("quiet")?;
+        let before = desk.settled(200)?;
+        assert_eq!(before["cursor_visible"], true);
+        let proxy = Proxy::to(ssh.port)?;
+        let log = l.d.join("watch.log");
+        let mut launch = Command::new("xcrun")
+            .args([
+                "simctl",
+                "launch",
+                "--console",
+                "--terminate-running-process",
+                phone,
+                "app.kajo.phone",
+                "--watch-probe",
+                &id,
+            ])
+            .arg(format!("127.0.0.1:{}", proxy.port))
+            .args([&ssh.user, &ssh.key_file, &ssh.host_key])
+            .arg(relay_command(l))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(fs::File::create(&log)?)
+            .spawn()?;
+        let check = (|| -> R<()> {
+            let mut phase = |name: &str| -> R<()> {
+                let said = || fs::read_to_string(&log).unwrap_or_default();
+                wait_up_to(name, Duration::from_secs(20), || {
+                    said().contains(name) || matches!(launch.try_wait(), Ok(Some(_)))
+                })?;
+                if !said().contains(name) {
+                    return Err(format!("expected {name}: {}", said()).into());
+                }
+                Ok(())
+            };
+            phase("watch: busy")?;
+            desk.act(serde_json::json!({"act":"release"}))?;
+            if desk.until("role")?["role"] != "observer" {
+                return Err("desk did not release control".into());
+            }
+            fs::write(format!("{}.released", ssh.key_file), b"ok")?;
+            phase("watch: cut")?;
+            if desk.settled(100)?["sequence"] != before["sequence"] {
+                return Err("terminal output changed during the cursor probe".into());
+            }
+            proxy.cut_connections();
+            phase("watch: passed")?;
+            wait_for("the watch probe to exit", || {
+                matches!(launch.try_wait(), Ok(Some(_)))
+            })?;
+            assert_eq!(desk.settled(100)?["cursor_visible"], false);
+            println!(
+                "watch: busy, grant, release, loss, reattach and hidden cursor matched control and announcements"
+            );
+            Ok(())
+        })();
+        if check.is_err() {
+            within(Command::new("xcrun").args(["simctl", "terminate", phone, "app.kajo.phone"]));
+            let _ = launch.kill();
+        }
+        let _ = launch.wait();
+        check
     }
 
     /// A running app, its standard error read line by line as it comes; stopped if a

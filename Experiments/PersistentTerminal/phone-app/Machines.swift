@@ -638,6 +638,15 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
     private let enter = Press("Return ⏎", .outline)
     private let mic = Press("Speak", .outline)
     private let shared = Shared()
+    // Screens arrive on the session thread. Local release and role changes
+    // run on main. Serialize the two paints, never a network operation.
+    private let drawing = NSLock()
+    private var announceControl: (String) -> Void = {
+        UIAccessibility.post(notification: .announcement, argument: $0)
+    }
+#if targetEnvironment(simulator)
+    private var probeRoute: [String: String]?
+#endif
     /// Every decision about sending; this screen only shows what it says.
     private var composing = Composing()
     private var keyButtons: [Press] = []
@@ -670,7 +679,11 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
 
     override func viewDidLoad() {
         super.viewDidLoad()
+#if targetEnvironment(simulator)
+        if probeRoute == nil { LastTerminal.keep(machine, handle: handle, name: called) }
+#else
         LastTerminal.keep(machine, handle: handle, name: called)
+#endif
         Look.title(heading, called, size: 30)
         add(heading)
         add(strip)
@@ -922,6 +935,12 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
         index.set("Kajo / \(writing ? "Write" : "Terminal")", right: "\(Listing.plain(machine.address, most: 28)) / 02")
         back(to: writing ? "Terminal" : backName)
         strip.set(composing.status, right: size, attention: old)
+        let role: Role = composing.controller ? .controller : .observer
+        let model = terminal.model
+        if model.role != role {
+            drawing.withLock { model.role = role }
+            announceControl(live ? composing.status : "Control lost. Read only.")
+        }
         terminal.alpha = old ? 0.5 : 1
         let whole = well.zoomScale <= well.minimumZoomScale + 0.01
         caption.set(
@@ -1078,7 +1097,16 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
     /// Attaches on a thread of its own, shows each screen as it arrives and hands every
     /// event to the main thread.
     private func watch(_ model: ScreenModel) {
-        let (machine, handle, shared) = (self.machine, self.handle, self.shared)
+        let (machine, handle, shared, drawing) = (self.machine, self.handle, self.shared, self.drawing)
+#if targetEnvironment(simulator)
+        let probeRoute = self.probeRoute
+#endif
+        @Sendable func route() throws -> [String: Any] {
+#if targetEnvironment(simulator)
+            if let probeRoute { return probeRoute }
+#endif
+            return try machine.route()
+        }
         Thread.detachNewThread { [weak self] in
             let tell = { (event: [String: Any]) in
                 DispatchQueue.main.async { self?.take(event) }
@@ -1089,7 +1117,7 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
                 autoreleasepool {
                     let session: Session
                     do {
-                        session = try Session(handle: handle, route: ["ssh": try machine.route()])
+                        session = try Session(handle: handle, route: ["ssh": try route()])
                     } catch {
                         return tell(["event": "failed", "why": (error as? Failure)?.why ?? "\(error)"])
                     }
@@ -1099,7 +1127,7 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
                         let event = session.next(500)
                         let kind = event["event"] as? String
                         if kind == "screen" {
-                            model.show(event, decoded: session.decoded)
+                            drawing.withLock { model.show(event, decoded: session.decoded) }
                             let (screen, lines) = (model.screen, model.rows)
                             DispatchQueue.main.async {
                                 self?.saw(
@@ -1119,3 +1147,106 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
         }
     }
 }
+
+#if targetEnvironment(simulator)
+// The live regression drives this controller, not the self-test's separate
+// event loop. The host presents a blank, non-echoing PTY with one cursor.
+extension WatchController {
+    static func probe(in window: UIWindow, arguments a: [String]) {
+        guard a.count == 8 else { exit(2) }
+        let machine = Machine(address: a[3], user: a[4], hostKey: a[6])
+        let page = WatchController(machine: machine, handle: a[2], name: "Cursor")
+        page.probeRoute = ["address": a[3], "user": a[4], "key_file": a[5], "host_key": a[6], "command": a[7]]
+        window.rootViewController = page
+        Task { @MainActor in
+            do {
+                try await page.checkControl(released: a[5] + ".released")
+                fputs("watch: passed\n", stderr)
+                exit(0)
+            } catch {
+                fputs("watch: failed \(error)\n", stderr)
+                exit(1)
+            }
+        }
+    }
+
+    private func checkControl(released: String) async throws {
+        var announcements: [String] = []
+        let post = announceControl
+        announceControl = { announcements.append($0); post($0) }
+        func wait(_ what: String, _ ready: () -> Bool) async throws {
+            let deadline = ContinuousClock.now.advanced(by: .seconds(12))
+            while !ready() {
+                guard ContinuousClock.now < deadline else {
+                    throw Failure(why: "Waiting for \(what): \(composing.status), \(composing.outcome)")
+                }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+        }
+        let painter = terminal.model.painter
+        let area = Int(painter.cell.width * painter.scale * painter.cell.height * painter.scale)
+        // Inspect the view's layer after UIKit has had a chance to draw. A
+        // correct model without an invalidation must not pass this check.
+        func pixels() -> Int {
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = painter.scale
+            let view = UIGraphicsImageRenderer(bounds: terminal.bounds, format: format).image {
+                terminal.layer.render(in: $0.cgContext)
+            }
+            return ink(view.cgImage)
+        }
+        func check(_ control: Bool, hidden: Bool = false) async throws {
+            let expected = control ? "Live · You have control" : "Live · Read only"
+            func says(_ view: UIView) -> Bool {
+                view.accessibilityLabel == expected || view.subviews.contains(where: says)
+            }
+            try await wait("cursor for \(expected), hidden=\(hidden)") {
+                let count = pixels()
+                return hidden ? count == 0 : (control ? count == area : count > 0 && count < area / 2)
+            }
+            guard says(strip), composing.controller == control, composing.free else {
+                throw Failure(why: "\(expected): \(composing.status)")
+            }
+        }
+        try await wait("first screen") { composing.connected }
+        try await check(false)
+        let tab = Composing.Intent.key(name: "tab", said: "Tab")
+        ask(tab)
+        try await wait("busy writer") { composing.outcome.contains("Another device has control") }
+        try await check(false)
+        fputs("watch: busy\n", stderr)
+        try await wait("desk release") { FileManager.default.fileExists(atPath: released) }
+        // Leave in the same main-thread turn, before the grant can be processed.
+        ask(tab)
+        giveControlBack()
+        try await wait("cancelled grant") { composing.free }
+        try await check(false)
+        guard announcements.isEmpty else { throw Failure(why: "Announced a cancelled grant") }
+        ask(tab)
+        try await wait("grant") { composing.controller }
+        try await check(true)
+        giveControlBack()
+        try await check(false)
+        ask(tab)
+        try await wait("second grant") { composing.controller }
+        try await check(true)
+        fputs("watch: cut\n", stderr)
+        try await wait("loss") { !composing.connected }
+        try await wait("stale cursor to disappear") { pixels() == 0 }
+        guard !composing.free, !composing.controller else {
+            throw Failure(why: "stale cursor or control")
+        }
+        try await wait("reconnect") { composing.connected }
+        try await check(false)
+        ask(.enter)
+        try await wait("Return receipt") { composing.controller && composing.free }
+        try await check(true, hidden: true)
+        giveControlBack()
+        try await check(false, hidden: true)
+        let grant = "Live · You have control", release = "Live · Read only"
+        guard announcements == [grant, release, grant, "Control lost. Read only.", grant, release] else {
+            throw Failure(why: "Unexpected control announcements: \(announcements)")
+        }
+    }
+}
+#endif
