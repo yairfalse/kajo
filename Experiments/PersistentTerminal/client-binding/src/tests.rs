@@ -90,7 +90,7 @@ fn attached(s: u64, relay: &mut UnixStream, role: &[u8], features: Option<&[u8]>
         None => say(relay, ERR, 0, b"unknown request"),
     }
     let role = std::str::from_utf8(role).unwrap();
-    // The two come in either order: the screen can be read before the role arrives.
+    // The screen and role need not be consumed in any particular order.
     let (a, b) = (next(s), next(s));
     let (said, screen) = if a["event"] == "role" { (a, b) } else { (b, a) };
     assert_eq!(said, json!({"event": "role", "role": role}));
@@ -108,6 +108,55 @@ fn attached(s: u64, relay: &mut UnixStream, role: &[u8], features: Option<&[u8]>
         ]),
         "{screen}"
     );
+}
+
+#[test]
+fn compact_screens_keep_the_same_snapshot_and_consume_the_same_queue() {
+    let (s, mut relay) = session();
+    attached(s, &mut relay, b"observer", Some(b"receipt-v1"));
+    let compact = || take(kajo_client_next_compact(s, 2000));
+    say(&mut relay, ROWS, 6, &first_screen());
+    let screen = compact();
+    assert_eq!(screen["sequence"], 6);
+    assert_eq!(screen["text"], json!(["ab", "cd"]));
+    assert_eq!(screen["widths"], json!(["00", "00"]));
+    assert!(screen.get("lines").is_none());
+    assert_eq!(
+        screen["runs"],
+        json!([
+            [2, 0, "ab"],
+            [6, 0, "c", 0, 0, -1, -1, 1, "d", 0, 1, 0xe83b18, -1]
+        ])
+    );
+    // A wide grapheme and its spacer, then a blank row. Black is not
+    // the default colour. A cursor-only update must still carry both rows.
+    let mut row = vec![1, 0, 1, 3, 0];
+    row.extend("界".as_bytes());
+    row.extend([0, 1, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0]);
+    let mut meta = [2, 2, 0, 0, 0, 1, 0, 0, 0, 0];
+    say(
+        &mut relay,
+        ROWS,
+        7,
+        &wire::delta(meta, &[(0, row), (1, vec![0; 14])]),
+    );
+    let original = next(s);
+    assert_eq!(original["lines"][0][0]["bg"], "#000000");
+    meta[3] = 1;
+    say(&mut relay, ROWS, 8, &wire::delta(meta, &[]));
+    let moved = compact();
+    assert_eq!(moved["runs"], json!([[6, 0, "界", 2, 256, -1, 0], [2]]));
+    assert_eq!(moved["cursor"], json!([0, 1]));
+    assert_eq!(moved["text"], original["text"]);
+    assert_eq!(moved["widths"], original["widths"]);
+    say(&mut relay, END, 9, &[]);
+    let ended = compact();
+    assert_eq!(ended["status"], "ended");
+    assert_eq!(ended["runs"], moved["runs"]);
+    drop(relay);
+    assert_eq!(compact(), ended);
+    assert_eq!(compact()["retry"], "stop");
+    kajo_client_close(s);
 }
 
 #[test]
@@ -214,6 +263,55 @@ fn a_named_key_goes_as_typing_and_an_unknown_one_is_not_sent() {
 }
 
 #[test]
+fn a_prior_release_error_cannot_answer_a_later_control_request() {
+    let (s, mut relay) = session();
+    attached(s, &mut relay, b"controller", Some(b"receipt-v1"));
+    act(s, json!({"act":"release"}));
+    expect(&mut relay, RELEASE);
+    say(&mut relay, ACK, 0, b"observer");
+    assert_eq!(next(s)["role"], "observer");
+    act(s, json!({"act":"control"}));
+    say(&mut relay, ERR, 0, b"diagnostic from old grant");
+    assert_eq!(next(s)["reason"], "previous-control");
+    expect(&mut relay, FEATURES);
+    expect(&mut relay, ACQUIRE);
+    say(&mut relay, FEATURES, 0, b"receipt-v1");
+    say(&mut relay, ERR, 0, b"new refusal");
+    assert_eq!(next(s), json!({"event":"refused","why":"new refusal"}));
+    kajo_client_close(s);
+}
+
+#[test]
+fn an_unacknowledged_release_does_not_hide_the_next_control_answer() {
+    for grant in [false, true] {
+        let (s, mut relay) = session();
+        attached(s, &mut relay, b"observer", Some(b"receipt-v1"));
+        act(s, json!({"act":"control"}));
+        expect(&mut relay, ACQUIRE);
+        // The app left before the grant arrived. Older relays drop their
+        // token on RELEASE but skip the observer ACK if the owner fails.
+        act(s, json!({"act":"release"}));
+        expect(&mut relay, RELEASE);
+        say(&mut relay, ACK, 0, b"controller");
+        assert_eq!(next(s)["role"], "controller");
+        say(&mut relay, ERR, 0, b"release failed");
+        assert_eq!(next(s)["reason"], "previous-control");
+        act(s, json!({"act":"control"}));
+        expect(&mut relay, FEATURES);
+        expect(&mut relay, ACQUIRE);
+        say(&mut relay, FEATURES, 0, b"receipt-v1");
+        if grant {
+            say(&mut relay, ACK, 0, b"controller");
+            assert_eq!(next(s)["role"], "controller");
+        } else {
+            say(&mut relay, ERR, 0, b"new refusal");
+            assert_eq!(next(s), json!({"event":"refused","why":"new refusal"}));
+        }
+        kajo_client_close(s);
+    }
+}
+
+#[test]
 fn control_its_refusal_and_its_release_are_events() {
     let (s, mut relay) = session();
     attached(s, &mut relay, b"observer", Some(b"receipt-v1"));
@@ -303,6 +401,24 @@ fn a_gap_on_an_open_relay_disconnects_once_and_a_fresh_view_observes_without_rep
 }
 
 #[test]
+fn a_second_grid_confirms_liveness_even_before_the_attachment_ack() {
+    let (s, mut relay) = session();
+    expect(&mut relay, CAPS);
+    expect(&mut relay, FEATURES);
+    say(&mut relay, CAPS, 0, PROFILE);
+    say(&mut relay, ROWS, 5, &first_screen());
+    // A diagnostic orders the reader without confirming the first screen.
+    say(&mut relay, ERR, 0, b"not a role");
+    assert_eq!(next(s)["event"], "refused");
+    assert_eq!(take(kajo_client_next(s, 0))["event"], "none");
+    say(&mut relay, ROWS, 6, &viewport("xy", "zz"));
+    let grid = next(s);
+    assert_eq!(grid["sequence"], 6);
+    assert_eq!(grid["status"], "live");
+    kajo_client_close(s);
+}
+
+#[test]
 fn a_failed_reattach_does_not_replace_the_last_screen_with_an_empty_grid() {
     let (s, mut relay) = session();
     expect(&mut relay, CAPS);
@@ -368,7 +484,24 @@ fn a_command_refusal_keeps_the_view_live_and_a_valid_end_stays_final() {
     drop(relay);
     let final_screen = next(s);
     assert_eq!(final_screen, ended);
-    assert_eq!(next(s)["event"], "disconnected");
+    let closed = next(s);
+    assert_eq!(closed["event"], "disconnected");
+    assert_eq!(closed["retry"], "stop");
+    assert_eq!(closed["why"], "terminal stream ended");
+    kajo_client_close(s);
+}
+
+#[test]
+fn a_relay_that_keeps_an_expired_token_requires_a_fresh_attachment() {
+    let (s, mut relay) = session();
+    attached(s, &mut relay, b"controller", Some(b"receipt-v1"));
+    // Older relays forward the owner's lease error but never acknowledge
+    // becoming an observer, so ACQUIRE on this link would always be refused.
+    say(&mut relay, ERR, 0, b"\x1f\x02expired");
+    assert_eq!(next(s)["status"], "last-seen");
+    let closed = next(s);
+    assert_eq!(closed["event"], "disconnected");
+    assert_eq!(closed["retry"], "backoff");
     kajo_client_close(s);
 }
 
@@ -490,7 +623,7 @@ fn an_app_that_stops_reading_loses_the_session_not_events() {
     );
     assert_eq!(
         next(s),
-        json!({"event": "disconnected", "why": "the app fell behind; events went unread"})
+        json!({"event": "disconnected", "why": "the app fell behind; events went unread", "retry": "backoff"})
     );
     kajo_client_close(s);
 }
@@ -847,6 +980,13 @@ fn an_ssh_route_takes_one_key_not_two_or_none() {
             .extend(keys.as_object().unwrap().clone());
         open_with(&json!({"handle": "h", "ssh": ssh}).to_string())
     };
+    for keys in [
+        json!({"key_seed": "00".repeat(32)}),
+        json!({"key_seed": "00"}),
+    ] {
+        let failed = route(keys);
+        assert_eq!(failed["retry"], "stop", "{failed}");
+    }
     for keys in [json!({}), json!({"key_file": "/nowhere", "key_seed": "00"})] {
         assert_eq!(
             route(keys)["error"],

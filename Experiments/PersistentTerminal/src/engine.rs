@@ -55,6 +55,8 @@ pub struct Engine {
     cells: H,
     pixels: (u32, u32),
     replies: Rc<RefCell<Replies>>,
+    #[cfg(test)]
+    pub fail_after_resize: bool,
 }
 impl Drop for Engine {
     fn drop(&mut self) {
@@ -111,6 +113,8 @@ impl Engine {
             iter: null_mut(),
             cells: null_mut(),
             pixels: c.cell_pixels,
+            #[cfg(test)]
+            fail_after_resize: false,
             replies: Rc::new(RefCell::new(Replies {
                 buf: Vec::new(),
                 limit: c.reply_bytes,
@@ -141,10 +145,13 @@ impl Engine {
                 TERMINAL_OPT_USERDATA,
                 Rc::as_ptr(&engine.replies).cast(),
             ))?;
+            // Match the GhosttyTerminalWritePtyFn checked against the pinned
+            // headers before the untyped option erases the Rust signature.
+            let callback: unsafe extern "C" fn(H, H, *const u8, usize) = response;
             check(ghostty_terminal_set(
                 h,
                 TERMINAL_OPT_WRITE_PTY,
-                response as *const c_void,
+                callback as *const c_void,
             ))?;
             engine.state = allocate(|out| ghostty_render_state_new(null(), out))?;
             engine.iter = allocate(|out| ghostty_render_state_row_iterator_new(null(), out))?;
@@ -204,6 +211,25 @@ impl Engine {
     pub fn feed(&mut self, bytes: &[u8]) {
         unsafe { ghostty_terminal_vt_write(self.term, bytes.as_ptr(), bytes.len()) }
     }
+    // Keep an exclusive borrow of the engine while looking at the buffer:
+    // no callback can append to it until the writer has finished.
+    pub fn pending_replies(&mut self) -> std::cell::Ref<'_, [u8]> {
+        std::cell::Ref::map(self.replies.borrow(), |r| r.buf.as_slice())
+    }
+    pub fn consume_replies(&mut self, written: usize) {
+        self.replies.borrow_mut().buf.drain(..written);
+    }
+    pub fn abandon_replies(&mut self) {
+        let mut r = self.replies.borrow_mut();
+        if !r.buf.is_empty() {
+            r.buf.clear();
+            r.omitted = r.omitted.saturating_add(1);
+        }
+    }
+    pub fn truncate_replies(&mut self, keep: usize) {
+        self.replies.borrow_mut().buf.truncate(keep);
+    }
+    #[cfg(test)]
     pub fn take_replies(&mut self) -> Vec<u8> {
         std::mem::take(&mut self.replies.borrow_mut().buf)
     }
@@ -218,8 +244,13 @@ impl Engine {
                 rows,
                 self.pixels.0,
                 self.pixels.1,
-            ))
+            ))?;
         }
+        #[cfg(test)]
+        if self.fail_after_resize {
+            return Err(Error::other("injected failure after VT resize"));
+        }
+        Ok(())
     }
 
     fn mode(&self, mode: u16) -> Result<bool> {

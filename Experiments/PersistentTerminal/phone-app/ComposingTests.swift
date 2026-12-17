@@ -1,7 +1,8 @@
-// The composer's decisions, run on the build machine by `make phone-logic-test`: no
+// Screen decoding and the composer's decisions, run by `make phone-logic-test`: no
 // simulator, no host. Each test's name says the behaviour; `acts` is what would have
 // gone to the session.
 import Foundation
+import CoreText
 
 struct Failure: Error {
     let why: String
@@ -22,7 +23,8 @@ final class Bench {
     var refuses: String?
     var draft = ""
 
-    func act(_ intent: [String: Any]) throws {
+    func act(_ action: SessionAction) throws {
+        let intent = action.request
         if let refuses { throw Failure(why: refuses) }
         let what = intent["act"] as? String ?? "?"
         acts.append(
@@ -33,7 +35,7 @@ final class Bench {
         composing.ask(intent, id: 7, act: act)
     }
     func take(_ event: [String: Any], inFront: Bool = true) {
-        if composing.take(event, draft: draft, inFront: inFront, id: 9, act: act) { draft = "" }
+        if composing.take(SessionEvent(event), draft: draft, inFront: inFront, id: 9, act: act) { draft = "" }
     }
     /// Attached and live, as an observer.
     static func live() -> Bench {
@@ -56,6 +58,137 @@ func test(_ name: String, _ body: () -> Void) {
 @main
 enum PhoneLogicTests {
     static func main() {
+        test("plain runs keep scalar positions, gaps and empty rows") {
+            let screen = Screen(event: [
+                "columns": 4, "rows": 2, "runs": [[2, 0, "éλ", 3, "x"], [2]],
+            ])
+            check(screen.lines == [[Run(x: 0, text: "éλ"), Run(x: 3, text: "x")], []],
+                "a gap need not be padded with text")
+        }
+        test("several characters sent as one unit cannot paint neighbouring cells") {
+            let painter = Painter(font: CTFontCreateWithName("Menlo" as CFString, 16, nil), scale: 1)
+            let screen = Screen(event: [
+                "columns": 3, "rows": 1, "runs": [[6, 1, "WWW", 1, 0, -1, -1]],
+            ])
+            guard let image = painter.image(screen, role: .observer),
+                let data = image.dataProvider?.data
+            else { return check(false, "render the row") }
+            let pixels = data as Data
+            let width = image.width / 3
+            var ink = Set<Int>()
+            for y in 0..<image.height {
+                for x in 0..<image.width {
+                    let offset = y * image.bytesPerRow + x * 4
+                    if pixels[offset..<(offset + 4)] != pixels.prefix(4) { ink.insert(x / width) }
+                }
+            }
+            check(ink == [1], "only the middle cell has ink")
+        }
+        test("compact rows preserve one-cell graphemes and distinguish black from default") {
+            let accent = "e\u{301}"
+            let runs = Run.row([6, 0, accent, 1, 0, -1, 0, 1, "x", 0, 1, 0, -1], columns: 2)
+            check(runs == [
+                Run(x: 0, text: accent, span: 1, bg: RGB(0, 0, 0)),
+                Run(x: 1, text: "x", flags: 1, fg: RGB(0, 0, 0)),
+            ], "combining mark stays on the first cell")
+            let screen = Screen(event: [
+                "columns": 3, "rows": 1, "runs": [[6, 1, "界", 2, 0, 0x123456, -1]],
+            ])
+            check(screen.lines == [[Run(x: 1, text: "界", span: 2, fg: RGB(0x12, 0x34, 0x56))]],
+                "wide character at the edge preserves RGB channel order")
+        }
+        test("a malformed compact row cannot paint a partial or truncated run") {
+            let invalid: [NSArray] = [
+                [], [3, 0, "x", 0], [2, 0, "x", 1], [6, 0, "x", 0, 0, -1],
+                [2, false, "x"], [2, 1.5, "x"], [6, 0, "x", 3, 0, -1, -1],
+                [6, 0, "x", 0, 0, -2, -1], [6, 0, "x", 0, 0, -1, 0x1000000],
+                [2, 0, "ab", 1, "c"], [2, 1, "b", 0, "a"],
+                [2, 2, "ab"], [6, 2, "界", 2, 0, -1, -1],
+            ]
+            for row in invalid {
+                let screen = Screen(event: ["columns": 3, "rows": 1, "runs": [row]])
+                check(screen.lines == [[]], "reject \(row)")
+            }
+        }
+        test("loss of the previous lease cannot answer a new control request") {
+            for reason in ["lease-lost", "previous-control"] {
+                for leave in [false, true] {
+                    let b = Bench.live()
+                    b.granted()
+                    b.take(["event": "role", "role": "observer"])
+                    b.ask(.text("pwd"))
+                    if leave { b.composing.left(act: b.act) }
+                    b.take(["event": "refused", "reason": reason, "why": "expired"])
+                    if leave { b.ask(.enter) }
+                    b.granted()
+                    let expected = leave ? ["control", "release"] : ["control", "submit \"pwd\""]
+                    check(b.acts == expected, "\(b.acts)")
+                    check(b.composing.controller != leave, b.composing.status)
+                }
+            }
+        }
+
+        test("a historical receipt identifies the earlier outcome and keeps the new draft") {
+            for (state, words) in [("partly-written", "2 of 6"), ("written", "6 bytes"),
+                                   ("refused", "denied"), ("busy", "busy")] {
+                let b = Bench.live()
+                b.granted()
+                b.draft = "later"
+                b.ask(.text(b.draft))
+                b.take(["event": "receipt", "state": state, "repeat": true,
+                        "written": state == "written" ? 6 : 2, "of": 6, "why": "denied"])
+                check(b.draft == "later", b.draft)
+                check(b.composing.outcome.contains(words), b.composing.outcome)
+                check(b.composing.outcome.contains("earlier"), b.composing.outcome)
+            }
+        }
+
+        test("a repeated success never clears a new draft") {
+            let b = Bench.live()
+            b.draft = "new"
+            b.ask(.text("new"))
+            b.granted()
+            b.take(["event": "receipt", "state": "written", "repeat": true])
+            check(b.draft == "new", "historical receipt cleared new text")
+            check(b.composing.outcome.contains("earlier"), b.composing.outcome)
+        }
+
+        test("an evicted outcome is not a remembered receipt") {
+            let b = Bench.live()
+            b.draft = "new"
+            b.ask(.text("new"))
+            b.granted()
+            b.take(["event": "receipt", "state": "duplicate", "repeat": true])
+            check(b.draft == "new", "duplicate cleared draft")
+            check(b.composing.outcome.contains("no longer available"), b.composing.outcome)
+        }
+
+        test("a control refusal cannot hide a partial or uncertain send") {
+            for (state, words) in [("partly-written", "Only 1 of 2"), ("may-have-been-sent", "May have been sent")] {
+                for early in [true, false] {
+                    let b = Bench.live()
+                    b.ask(.text("ls"))
+                    b.granted()
+                    let loss = ["event": "refused", "reason": "lease-lost", "why": "changed"]
+                    if early { b.take(loss) }
+                    b.take(["event": "receipt", "state": state, "written": 1, "of": 2])
+                    if !early { b.take(loss) }
+                    check(!b.composing.controller, "lease loss ignored")
+                    b.take(["event": "disconnected"])
+                    check(b.composing.outcome.contains(words), b.composing.outcome)
+                }
+            }
+        }
+
+        test("retry and contention do not depend on diagnostic words") {
+            let b = Bench.live()
+            b.ask(.enter)
+            b.take(["event":"refused", "reason":"control-busy", "why":"other words"])
+            check(b.composing.outcome.contains("Another device"), b.composing.outcome)
+            let c = Bench()
+            c.take(["event":"failed", "retry":"stop", "why":"open: changed"])
+            check(c.composing.again == nil, "retried a permanent failure")
+        }
         test("nothing is sent before the terminal is shown") {
             let b = Bench()
             b.ask(.text("ls"))
@@ -103,6 +236,19 @@ enum PhoneLogicTests {
             b.draft = "ls -la"
             b.take(["event": "receipt", "state": "written"])
             check(b.draft == "ls -la", b.draft)
+        }
+
+        test("a receipt cannot clear a byte-different spelling of the same name") {
+            for state in ["written", "may-have-been-sent"] {
+                let b = Bench.live()
+                b.granted()
+                b.draft = "cat caf\u{e9}"
+                b.ask(.text(b.draft))
+                let edited = "cat cafe\u{301}"
+                b.draft = edited
+                b.take(["event": "receipt", "state": state])
+                check(b.draft.utf8.elementsEqual(edited.utf8), "\(state) erased an edited filename")
+            }
         }
 
         test("an empty draft is not sent") {
@@ -155,7 +301,7 @@ enum PhoneLogicTests {
             let b = Bench.live()
             b.ask(.enter)
             b.composing.left(act: b.act)
-            b.take(["event": "refused", "why": "controller busy"])
+            b.take(["event": "refused", "reason": "control-busy", "why": "controller busy"])
             check(b.composing.free, "still waiting after cancellation")
             b.ask(.enter)
             b.granted()
@@ -182,7 +328,7 @@ enum PhoneLogicTests {
         test("a refusal keeps the host's reason and says what was not sent") {
             let b = Bench.live()
             b.ask(.text("ls"))
-            b.take(["event": "refused", "why": "controller busy"])
+            b.take(["event": "refused", "reason": "control-busy", "why": "controller busy"])
             check(b.composing.outcome == "Another device has control. Your draft was not sent.", b.composing.outcome)
             check(b.composing.free, "stuck after a refusal")
             b.ask(.key(name: "tab", said: "Tab"))
@@ -311,7 +457,7 @@ enum PhoneLogicTests {
             check(c.composing.outcome.count < 300, "lost of \(c.composing.outcome.count)")
             check(c.composing.status.count < 300, "status of \(c.composing.status.count)")
             let d = Bench.live()
-            d.take(["event": "failed", "why": "open: " + long])
+            d.take(["event": "failed", "retry": "backoff", "why": "open: " + long])
             check(d.composing.status.count < 300, "failure of \(d.composing.status.count)")
             check(d.composing.status.hasPrefix("open:"), d.composing.status)
         }
@@ -392,6 +538,16 @@ enum PhoneLogicTests {
             check(b.composing.outcome == "Not sent: the terminal is no longer live.", b.composing.outcome)
             b.granted()
             check(b.acts == ["control"], "\(b.acts)")
+        }
+
+        test("dictation and a previous send warning are both visible") {
+            let b = Bench.live()
+            b.granted()
+            b.ask(.enter)
+            b.take(["event": "receipt", "state": "may-have-been-sent"])
+            b.composing.say("Microphone unavailable.")
+            check(b.composing.outcome.contains("Microphone unavailable."), b.composing.outcome)
+            check(b.composing.outcome.contains("May have been sent"), b.composing.outcome)
         }
 
         test("an uncertain outcome stays said when the connection then ends") {
@@ -496,7 +652,7 @@ enum PhoneLogicTests {
 
         test("a connection that could not be made is tried again too") {
             let b = Bench()
-            b.take(["event": "failed", "why": "open: could not connect: No route to host"])
+            b.take(["event": "failed", "retry": "backoff", "why": "open: could not connect: No route to host"])
             check(b.composing.again == 1, "\(String(describing: b.composing.again))")
             check(b.composing.status == "open: could not connect: No route to host", b.composing.status)
         }
@@ -504,7 +660,7 @@ enum PhoneLogicTests {
         test("a machine that is not the pinned one, or refuses the key, is not tried again") {
             for why in ["open: the host's key is not the pinned one", "open: the host refused the key"] {
                 let b = Bench()
-                b.take(["event": "failed", "why": why])
+                b.take(["event": "failed", "retry": "stop", "why": why])
                 check(b.composing.again == nil, "\(why): tried again")
                 check(b.composing.status == why, b.composing.status)
             }
@@ -516,11 +672,11 @@ enum PhoneLogicTests {
             let b = Bench.live()
             b.take(["event": "disconnected"])
             b.composing.trying()
-            b.take(["event": "failed", "why": "The phone's key could not be read (Keychain status -25308)."])
+            b.take(["event": "failed", "retry": "foreground", "why": "The phone's key could not be read (Keychain status -25308)."])
             check(b.composing.again == .infinity, "\(String(describing: b.composing.again))")
             // It does not count as a try: the next wait is not longer for it.
             b.composing.trying()
-            b.take(["event": "failed", "why": "open: could not connect: timed out"])
+            b.take(["event": "failed", "retry": "backoff", "why": "open: could not connect: timed out"])
             check(b.composing.again == 2, "\(String(describing: b.composing.again))")
         }
 
@@ -529,6 +685,14 @@ enum PhoneLogicTests {
             b.take(["event": "screen", "status": "ended"])
             b.take(["event": "disconnected", "why": "stopped"])
             check(b.composing.again == nil, "tried again after the end")
+            check(b.composing.status == "ended · Read only", b.composing.status)
+            let c = Bench.live()
+            c.granted()
+            c.ask(.enter)
+            c.take(["event": "screen", "status": "ended"])
+            c.take(["event": "disconnected", "retry": "stop"])
+            check(c.composing.status == "ended · Read only", c.composing.status)
+            check(c.composing.outcome.contains("May have been sent"), c.composing.outcome)
         }
 
         test("attaching again sends nothing: it observes, and the next send asks for control") {

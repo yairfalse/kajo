@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 pub mod protocol;
+pub mod session;
 pub mod submit;
 pub mod view;
 pub mod wire;

@@ -235,6 +235,24 @@ fn in_pty(mut cmd: Command) -> io::Result<(Child, File)> {
     };
     Ok((cmd.spawn()?, master))
 }
+/// Sample the master without waiting or competing with the reader for final bytes.
+/// A hangup can arrive with POLLIN: there may still be output to read.
+pub fn pty_hung_up(master: &File) -> io::Result<bool> {
+    let mut p = libc::pollfd {
+        fd: master.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: p describes one live descriptor borrowed for the duration of poll.
+    if unsafe { libc::poll(&mut p, 1, 0) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if p.revents & (libc::POLLNVAL | libc::POLLERR) != 0 {
+        return Err(bad("cannot confirm PTY state during Stop"));
+    }
+    Ok(p.revents & libc::POLLHUP != 0)
+}
+
 pub fn size(master: &File, c: u16, r: u16) -> io::Result<()> {
     let w = Win {
         row: r,
@@ -471,6 +489,182 @@ pub fn write_within(f: &File, b: &[u8], patience: std::time::Duration) -> io::Re
 #[cfg(test)]
 mod stopping {
     use super::*;
+    #[test]
+    fn a_stop_timeout_fences_writes_and_retry_keeps_the_signalling_result() {
+        use crate::{ACQUIRE, Arc, AtomicBool, Instant, Outcome, Req, SUBMIT, Tx, mpsc};
+        // Stand in for a signalled child the kernel has not yet finished
+        // exiting. Keep its PTY writable so an erroneous write would succeed.
+        let mut cmd = Command::new("/bin/sleep");
+        cmd.arg("10");
+        let (child, master) = in_pty(cmd).unwrap();
+        let mut owner =
+            crate::new_owner(crate::terminal().unwrap(), master, child, [0; 16], [0; 32]);
+        let token = [1; 32];
+        owner.lease = Some((token, Instant::now() + std::time::Duration::from_secs(5)));
+        let warning = b"stopped; direct child reaped; background jobs owned by another user were not signalled";
+        owner.stop_outcome = Some(warning);
+        let (_events, rx) = mpsc::sync_channel(1);
+        assert!(!owner.await_exit(&rx).unwrap());
+        let alive = Arc::new(AtomicBool::new(true));
+        let (peer, signal) = UnixStream::pair().unwrap();
+        let submit = Req {
+            op: SUBMIT,
+            inc: owner.inc,
+            key: token,
+            data: b"12345678x".to_vec(),
+        };
+        let receipt = owner.submit(&submit, &alive, Some(&peer)).unwrap();
+        let acquire = Req {
+            op: ACQUIRE,
+            inc: owner.inc,
+            key: owner.key,
+            data: 500u32.to_le_bytes().to_vec(),
+        };
+        let (queue, _replies) = mpsc::sync_channel(1);
+        let tx = Tx {
+            queue,
+            signal: Arc::new(signal),
+        };
+        let grant = owner.call(acquire, &tx, alive, None);
+        owner.child.kill().unwrap();
+        owner.child.wait().unwrap();
+        owner.reap().unwrap();
+        assert_eq!(owner.begin_stop().unwrap(), warning);
+        assert_eq!((receipt.outcome, owner.submitted), (Outcome::Refused, 0));
+        assert!(owner.lease.is_none());
+        assert!(grant.is_err());
+    }
+
+    fn exited_owner(output: &str) -> crate::Owner {
+        let mut cmd = Command::new("/usr/bin/printf");
+        cmd.arg(output);
+        let (mut child, master) = in_pty(cmd).unwrap();
+        assert!(child.wait().unwrap().success());
+        let mut owner =
+            crate::new_owner(crate::terminal().unwrap(), master, child, [0; 16], [0; 32]);
+        owner.reap().unwrap();
+        owner
+    }
+
+    #[test]
+    fn a_failed_resize_retires_without_claiming_a_stop_or_writing_the_backlog() {
+        use crate::{
+            Arc, AtomicBool, B, Call, ERR, Instant, Mutex, Req, SIZE, SUBMIT, Tx, UNAVAILABLE,
+            frame, mpsc,
+        };
+        let mut term = crate::terminal().unwrap();
+        term.fail_after_resize = true;
+        let dir =
+            std::env::temp_dir().join(format!("kajo-resize-{}", hex(&random::<16>().unwrap())));
+        fs::create_dir(&dir).unwrap();
+        let mut cmd = Command::new("/bin/sleep");
+        cmd.arg("10");
+        let (child, master) = in_pty(cmd).unwrap();
+        let mut owner = crate::new_owner(term, master, child, [0; 16], [0; 32]);
+        let key = [1; 32];
+        owner.lease = Some((key, Instant::now() + std::time::Duration::from_secs(5)));
+        let (sender, called) = mpsc::sync_channel(2);
+        let (queue, replies) = mpsc::sync_channel(4);
+        let (signal, peer) = UnixStream::pair().unwrap();
+        let tx = Tx {
+            queue,
+            signal: Arc::new(signal),
+        };
+        let alive = Arc::new(AtomicBool::new(true));
+        // Observe both calls and the viewer on one queue to catch a spurious END.
+        owner
+            .views
+            .push((B, tx.clone(), u32::MAX, alive.clone(), None));
+        for (op, data) in [(SIZE, vec![90, 0, 28, 0]), (SUBMIT, b"12345678x".to_vec())] {
+            let req = Req {
+                op,
+                inc: owner.inc,
+                key,
+                data,
+            };
+            sender
+                .try_send(Call(
+                    req,
+                    tx.clone(),
+                    mpsc::sync_channel(1).1,
+                    alive.clone(),
+                    Some(peer.try_clone().unwrap()),
+                ))
+                .unwrap();
+        }
+        let calls = Arc::new(Mutex::new(Ok(sender)));
+        let result = crate::run_owner(
+            &mut owner,
+            &dir,
+            calls.clone(),
+            called,
+            mpsc::sync_channel(1).1,
+        );
+        let _ = owner.child.kill();
+        owner.child.wait().unwrap();
+        result.unwrap();
+        assert!(!dir.join("ended").try_exists().unwrap());
+        fs::remove_dir(dir).unwrap();
+        assert_eq!(owner.submitted, 0);
+        assert_eq!(crate::at_capacity(&calls), UNAVAILABLE);
+        assert_eq!(
+            *replies.try_recv().unwrap(),
+            frame(ERR, 0, b"resize failed; terminal outcome unknown")
+        );
+        assert_eq!(*replies.try_recv().unwrap(), frame(ERR, 0, UNAVAILABLE));
+        assert!(replies.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_hard_reply_error_fences_input_even_after_the_buffer_is_cleared() {
+        let mut owner = exited_owner("");
+        // A read-only descriptor forces a hard error instead of backpressure.
+        let master = std::mem::replace(&mut owner.master, File::open("/dev/null").unwrap());
+        owner.absorb(crate::E::Bytes(b"\x1b[6n".to_vec())).unwrap();
+        assert!(owner.term.pending_replies().is_empty());
+        assert_eq!(owner.term.omitted_replies(), 1);
+        assert_eq!(owner.before_input(), Err(crate::REPLY_FAILED));
+        owner.master = master;
+        assert_eq!(owner.before_input(), Err(crate::REPLY_FAILED));
+        assert_eq!(owner.begin_stop().unwrap(), crate::REAPED);
+    }
+
+    #[test]
+    fn a_full_queue_cannot_hide_a_reader_failure_from_stop() {
+        let mut owner = exited_owner("");
+        let (events, rx) = std::sync::mpsc::sync_channel(crate::EVENTS);
+        for _ in 0..crate::EVENTS {
+            events.try_send(crate::E::Wake).unwrap();
+        }
+        let failure = crate::reader_failure(&owner.reader_failed);
+        assert!(matches!(
+            events.try_send(failure),
+            Err(std::sync::mpsc::TrySendError::Full(_))
+        ));
+        assert!(owner.await_exit(&rx).is_err());
+    }
+
+    #[test]
+    fn a_queued_reader_failure_prevents_confirmation_even_after_exit() {
+        let mut owner = exited_owner("");
+        let (events, rx) = std::sync::mpsc::sync_channel(2);
+        events.send(crate::E::Bytes(b"last".to_vec())).unwrap();
+        events.send(crate::E::ReadFailure).unwrap();
+        let error = owner.await_exit(&rx).unwrap_err();
+        assert!(error.to_string().contains("PTY read failure"));
+        assert_eq!(owner.pty_bytes, 4);
+    }
+
+    #[test]
+    fn reaping_before_the_reader_runs_is_not_evidence_of_a_holder() {
+        for output in ["", "last line"] {
+            let mut owner = exited_owner(output);
+            // No reader has run, so there is no queued EOF. There can even
+            // be final output waiting on the master after the slave closes.
+            assert_eq!(owner.begin_stop().unwrap(), b"stopped; direct child reaped");
+        }
+    }
+
     const STAND_IN: &str = "KAJO_TEST_STAND_IN_SHELL";
     /// Run by the test below in its own process, as the leader of a PTY session: a
     /// stand-in shell that gives the terminal to a job, lets the job exit and never
