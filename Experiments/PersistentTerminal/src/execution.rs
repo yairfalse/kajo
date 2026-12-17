@@ -462,9 +462,9 @@ fn projection_stages() -> Result<()> {
     use super::{append_cell, metadata, row_capacity, view, wire};
     use std::{hint::black_box, time::Instant};
     println!(
-        "work,frame,feed_ns,full_ns,incremental_ns,repaint,host_extract_ns,host_rows,wire_bytes,encode_ns,apply_ns,painted_ns,cached_ns"
+        "work,frame,feed_ns,full_ns,incremental_ns,repaint,host_extract_ns,host_rows,payload_bytes,encode_ns,apply_ns,painted_ns,cached_ns"
     );
-    for work in ["typing", "cursor", "scroll"] {
+    for work in ["typing", "cursor", "styled", "scroll"] {
         let (mut reference, mut local, mut host) = (terminal()?, terminal()?, terminal()?);
         let mut surface = Surface::default();
         let mut replica = view::Replica::default();
@@ -491,6 +491,10 @@ fn projection_stages() -> Result<()> {
             let bytes = match work {
                 "typing" => ["\x1b[9;5Ha", "\x1b[9;5Hb"][i % 2],
                 "cursor" => ["\x1b[4;1H", "\x1b[31;6H"][i % 2],
+                "styled" => [
+                    "\x1b[9;5H\x1b[1;31m界e\u{301}\x1b[0m",
+                    "\x1b[9;5H\x1b[4;44m界e\u{301}\x1b[0m",
+                ][i % 2],
                 _ => &lines[i % lines.len()],
             }
             .as_bytes();
@@ -557,6 +561,27 @@ fn projection_stages() -> Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+#[test]
+fn rejected_projection_forces_full_repaint_at_the_previous_size() -> Result<()> {
+    let mut term = terminal()?;
+    let mut surface = Surface::default();
+    surface.refresh(&mut term)?;
+    let last = surface.present().grid.clone();
+
+    // Ghostty accepts this geometry, but the shared view rejects it after
+    // extraction has cleaned the dirty flags. Keep the last good cut.
+    term.resize(161, 24)?;
+    term.feed(b"lost delta");
+    assert!(surface.refresh(&mut term).is_err());
+    assert_eq!(surface.grid, last);
+    term.resize(80, 24)?;
+    surface.refresh(&mut term)?;
+    let recovered = surface.present();
+    assert_eq!(recovered.repaint().count(), 24);
+    assert_eq!(super::view::text(recovered.grid)[0], "lost delta");
     Ok(())
 }
 

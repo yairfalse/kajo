@@ -2778,6 +2778,9 @@ fn a_receipt_still_comes_promptly_while_output_floods() -> R<()> {
     assert_eq!(observed(&l, &id, "clients")?, "1");
     let inc = id.split(':').nth(2).unwrap().to_owned();
     let token = raw_token(&l, &id, &inc, &owner_key(&l, &id)?, 5000)?;
+    // Include the whole interval under pressure: the observer may already
+    // have fallen behind by the time the first MiB reaches the owner.
+    let start = Instant::now();
     let (kind, why) = raw(&l, &id, 5, &inc, &token, b"echo on > flooding; exec yes\n")?;
     assert_eq!(kind, 10, "{why}");
     l.file("flooding")?;
@@ -2788,9 +2791,10 @@ fn a_receipt_still_comes_promptly_while_output_floods() -> R<()> {
     let t = Instant::now();
     let r = raw_receipt(&l, &id, &inc, &token, &submission(61, b"#flood\n"))?;
     let took = t.elapsed();
+    let total = start.elapsed();
     assert_eq!((r.id, r.outcome, r.written), (61, WRITTEN, 7), "{r:?}");
-    assert!(took < Duration::from_secs(2), "{took:?}");
-    println!("receipt under output flood after {} ms", took.as_millis());
+    assert!(total < Duration::from_secs(2), "{total:?}");
+    println!("receipt under output flood: {took:?} from submit, {total:?} from flood start");
     wait_for("the stalled observer to be dropped", || {
         observed(&l, &id, "clients").is_ok_and(|n| n == "0")
     })?;
