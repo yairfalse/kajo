@@ -95,8 +95,8 @@ final class ScreenModel {
         didSet { paint() }
     }
 
-    init(font: CTFont, scale: CGFloat) {
-        painter = Painter(font: font, scale: scale)
+    init(font: CTFont, scale: CGFloat, theme: Theme = Theme()) {
+        painter = Painter(font: font, scale: scale, theme: theme)
     }
 
     /// The size of the last painted screen, in points; nil before the first.

@@ -622,6 +622,7 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
     private var wellWidth: CGFloat = 0
     private let span = Span()
     private let caption = Line()
+    private let columns = UIStackView()
     private let drag = Note("Drag sideways for the rest. Nothing on the machine is resized.")
     /// The room the well last had, and whether the person set the size or the place
     /// themselves: until then the size is the reading one and the cursor's row is kept.
@@ -680,7 +681,7 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
         Look.title(heading, called, size: 30)
         add(heading)
         add(strip)
-        well.backgroundColor = Look.ground
+        well.backgroundColor = Look.well
         well.indicatorStyle = .white
         well.delegate = self
         well.bouncesZoom = false
@@ -697,12 +698,13 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
         add(Look.rule(), bleed: true)
         add(well, bleed: true)
         add(Look.rule(), bleed: true)
-        let where_ = UIStackView(arrangedSubviews: [span, caption])
-        where_.axis = .horizontal
-        where_.alignment = .center
-        where_.spacing = 12
+        columns.addArrangedSubview(span)
+        columns.addArrangedSubview(caption)
+        columns.axis = .horizontal
+        columns.alignment = .center
+        columns.spacing = 12
         caption.setContentHuggingPriority(.required, for: .horizontal)
-        add(where_)
+        add(columns)
         add(drag)
         add(stale)
         add(looking)
@@ -805,17 +807,31 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         guard painted.width > 0, well.bounds.width > 0 else { return }
-        let room = max(writing ? 88 : 160, room(for: well))
-        guard well.bounds.width != wellWidth || abs(room - wellRoom) > 0.5 else { return }
-        (wellWidth, wellRoom) = (well.bounds.width, room)
-        let whole = min(1, wellWidth / painted.width)
-        well.minimumZoomScale = whole
-        well.maximumZoomScale = 1
-        // Over a draft the size stays what it was: only the room is smaller.
-        if !sized, !writing { well.zoomScale = reading }
-        well.zoomScale = min(1, max(whole, well.zoomScale))
-        settle()
-        refresh()
+        // Sizing the screen shows and hides words about it, which changes the room
+        // again: measured until it holds, a few times at most.
+        for _ in 0..<4 {
+            let room = max(writing ? 88 : 160, room(for: well))
+            guard well.bounds.width != wellWidth || abs(room - wellRoom) > 0.5 else { break }
+            (wellWidth, wellRoom) = (well.bounds.width, room)
+            let whole = min(1, wellWidth / painted.width)
+            well.minimumZoomScale = whole
+            well.maximumZoomScale = 1
+            // Over a draft the size stays what it was: only the room is smaller.
+            if !sized, !writing { well.zoomScale = reading }
+            well.zoomScale = min(1, max(whole, well.zoomScale))
+            settle()
+            refresh()
+        }
+        bringDraftUp()
+    }
+
+    /// A change of what the screen holds moves into place instead of jumping.
+    private func glide() {
+        view.setNeedsLayout()
+        UIView.animate(
+            withDuration: 0.3, delay: 0, usingSpringWithDamping: 0.9, initialSpringVelocity: 0,
+            options: [.allowUserInteraction, .beginFromCurrentState]
+        ) { self.view.layoutIfNeeded() }
     }
 
     /// The size at which the host's rows fill the room: never smaller than the whole
@@ -929,15 +945,15 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
         writing = false
         view.endEditing(true)
         follows = true
-        view.setNeedsLayout()
         refresh()
+        glide()
     }
 
     @objc private func startWriting() {
         writing = true
         follows = true
-        view.setNeedsLayout()
         refresh()
+        glide()
         draft.becomeFirstResponder()
     }
 
@@ -991,7 +1007,9 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
             stale.text = "This screen is not live; the program may have moved on."
         }
         show(heading, !writing)
-        show(span, !writing)
+        show(columns, !writing)
+        // Over a draft the status line alone says the state: the room is the draft's.
+        show(strip, !writing)
         show(stale, old)
         show(looking, !writing && live && !composing.controller)
         for part in [draftTitle, to, draftBox, keyRow, hands, rules] as [UIView] { show(part, writing) }
@@ -1000,6 +1018,8 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
         outcome.text = composing.outcome
         show(outcome, !composing.outcome.isEmpty)
         draftTitle.set("Draft", number: "01", right: (draft.text ?? "").isEmpty ? "" : "unsent")
+        // What is shown changed, so the room for the terminal may have: measured again.
+        view.setNeedsLayout()
 
         send.isEnabled = composing.free && !(draft.text ?? "").isEmpty
         enter.isEnabled = composing.free

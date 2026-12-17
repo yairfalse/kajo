@@ -18,7 +18,8 @@ final class TerminalView: UIView, TerminalDisplay {
     static let margin: CGFloat = 6
 
     init(frame: CGRect, font: CTFont, scale: CGFloat) {
-        model = ScreenModel(font: font, scale: scale)
+        // The terminal sits in a well a shade under the ground, as the drawings have it.
+        model = ScreenModel(font: font, scale: scale, theme: Theme(ground: RGB(0x11, 0x10, 0x0F)))
         super.init(frame: frame)
         isOpaque = true
         model.changed = { [weak self] in

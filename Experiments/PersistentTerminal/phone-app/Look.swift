@@ -18,6 +18,8 @@ enum Look {
     static let onSun = UIColor(cgColor: RGB(0x17, 0x17, 0x17).cg)
     static let faint = UIColor(cgColor: RGB(0x3B, 0x38, 0x33).cg)
     static let bar = UIColor(cgColor: RGB(0x24, 0x22, 0x1F).cg)
+    /// The ground under a terminal's screen: a shade under the rest.
+    static let well = UIColor(cgColor: RGB(0x11, 0x10, 0x0F).cg)
     /// Space between a screen's edge and its words.
     static let margin: CGFloat = 20
     /// The terminal's own font: never scaled, so a host's columns keep their width.
@@ -334,7 +336,10 @@ final class Row: UIControl {
     required init?(coder: NSCoder) { nil }
 
     override var isHighlighted: Bool {
-        didSet { alpha = isHighlighted ? 0.6 : 1 }
+        didSet {
+            if isHighlighted { UISelectionFeedbackGenerator().selectionChanged() }
+            UIView.animate(withDuration: isHighlighted ? 0.04 : 0.25) { self.alpha = self.isHighlighted ? 0.55 : 1 }
+        }
     }
 }
 
@@ -487,7 +492,9 @@ class Page: UIViewController {
     /// The height left for one part of the words when everything else keeps its own:
     /// what a terminal's screen may fill.
     func room(for part: UIView) -> CGFloat {
-        scroll.bounds.height - (body.bounds.height - part.bounds.height) - 8
+        // The words are laid out after the screen that holds them: asked for now.
+        scroll.layoutIfNeeded()
+        return scroll.bounds.height - (body.bounds.height - part.bounds.height) - 8
     }
 
     func addAction(_ part: UIView) {
