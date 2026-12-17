@@ -937,6 +937,7 @@ fn a_shell_that_exited_while_a_job_holds_the_terminal_can_still_be_stopped_and_r
     println!("stop after the shell exited with a holder alive: {stopped}");
     assert!(l.cli(&["inspect", &id])?.contains("\"state\":\"stopped\""));
     l.cli(&["remove", &id])?;
+    assert!(!gone(holder), "Stop killed the surviving job");
     unsafe { libc::kill(holder, libc::SIGKILL) };
     Ok(())
 }
@@ -2397,6 +2398,9 @@ fn a_receipt_still_comes_promptly_while_output_floods() -> R<()> {
     assert_eq!((r.id, r.outcome, r.written), (61, WRITTEN, 7), "{r:?}");
     assert!(took < Duration::from_secs(2), "{took:?}");
     println!("receipt under output flood after {} ms", took.as_millis());
+    // Keep yes running: Stop must not wait for the PTY queue to become idle.
+    let stopped = l.cli(&["stop", &id])?;
+    assert!(stopped.contains("reaped"), "{stopped}");
     Ok(())
 }
 
