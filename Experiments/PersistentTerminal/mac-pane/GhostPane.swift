@@ -353,20 +353,21 @@ final class GhostPane: NSView, NSTextInputClient {
         let changed = rows?.isEmpty != true
         let prior = cut?.screen
         cut = next
-        let switched = alternate != (event["alternate"] as? Bool ?? false)
-        if changed || switched {
+        let depth = event["scrollback"] as? Int ?? 0
+        let moved = scrollback != depth || alternate != (event["alternate"] as? Bool ?? false)
+        if changed || moved {
             mapped = nil
             anchor = nil
             // Rebase the text range lazily on copy, accessibility or Find
             // Next. Painting can reuse the same cells even during a flood.
-            if switched || findMatch?.survives(from: prior, to: next.screen) != true {
+            if moved || findMatch?.survives(from: prior, to: next.screen) != true {
                 clearSelection()
             }
             NSAccessibility.post(element: self, notification: .valueChanged)
         }
         pid = (event["pid"] as? NSNumber)?.int32Value ?? 0
         mouseMode = event["mouse"] as? Int ?? 0
-        scrollback = event["scrollback"] as? Int ?? 0
+        scrollback = depth
         historyAvailable = event["history_available"] as? Bool == true
         revision = (event["history_sequence"] as? NSNumber)?.uint64Value
         alternate = event["alternate"] as? Bool ?? false

@@ -636,7 +636,19 @@ extension KajoApp {
         guard pane.selection == nil, pane.selectedRange().location == NSNotFound else {
             throw KajoError("Find jumped to a duplicate after its row changed")
         }
-        print("PASS live Find: 50000 lines below, UTF-16 shift above, replacement clears match")
+        // Even with no new scrollback (a partial scrolling region), the
+        // next duplicate must not inherit the previous occurrence's cursor.
+        pane.text("printf '\\033[3;1H\\033[2Kpin-%d-界\\033[6;1H' 97\r")
+        try await wait("restore duplicate") { pane.content.hasPrefix("longer\n\(marker)\n\(marker)\n") }
+        guard pane.find(marker, forward: true, wrap: false) else { throw KajoError("No duplicate") }
+        pane.text("printf '\\033[2;4r\\033[4;1H\\n\\033[r\\033[6;1H'\r")
+        try await wait("scroll one duplicate out") {
+            pane.content.hasPrefix("longer\n\(marker)\n") && pane.cut?.text[2] != marker
+        }
+        guard pane.selection == nil, pane.find(marker, forward: true, wrap: false) else {
+            throw KajoError("Find skipped a duplicate that scrolled into the same cells")
+        }
+        print("PASS live Find: 50000 lines below, UTF-16 shift above, replacement and duplicate scroll")
     }
 
     private func checkHistory(_ pane: GhostPane) async throws {

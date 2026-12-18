@@ -56,7 +56,20 @@ struct GridText {
 
         func survives(from prior: Screen?, to next: Screen) -> Bool {
             guard let prior, prior.columns == next.columns, prior.rows == next.rows else { return false }
-            return prior.lines[rows].elementsEqual(next.lines[rows])
+            guard prior.lines[rows].elementsEqual(next.lines[rows]) else { return false }
+            // A scroll within a margin need not grow scrollback. If a
+            // run of identical rows moved, its interior can look unchanged.
+            for (edge, step) in [(rows.lowerBound, -1), (rows.upperBound, 1)] {
+                let line = prior.lines[edge]
+                var i = edge + step
+                while prior.lines.indices.contains(i) {
+                    let duplicate = prior.lines[i] == line
+                    if duplicate != (next.lines[i] == line) { return false }
+                    if !duplicate { break }
+                    i += step
+                }
+            }
+            return true
         }
     }
 

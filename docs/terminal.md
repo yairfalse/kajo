@@ -81,9 +81,10 @@ start again. An expired or unavailable search is not a negative result.
 History requires a live pane and, for an attachment, a compatible owner
 and relay. It is not saved with the workspace.
 
-On the live grid, a Find match stays on its cells while output changes
-other rows. Replacing a matched row, resizing the grid, or switching to
-the alternate screen clears it rather than selecting a different occurrence.
+On the live grid, a Find match stays on its cells across unrelated row
+updates. A change to a matched row, its run of identical rows, scrollback
+depth, grid size or active screen clears it. Find tracks visible cells,
+not the identity of log entries that look identical after a redraw.
 Copy joins soft-wrapped rows but
 keeps explicit line breaks. Use an execution created with this build. Older
 owners lack wrap information, so attachments across that boundary are refused.
