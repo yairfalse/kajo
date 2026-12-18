@@ -752,6 +752,10 @@ extension KajoApp {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false,
                                                  attributes: [.posixPermissions: 0o700])
         let store = dir.appendingPathComponent("store").path
+        let profile = dir.appendingPathComponent("profile")
+        try FileManager.default.createDirectory(at: profile, withIntermediateDirectories: false,
+                                                 attributes: [.posixPermissions: 0o700])
+        try Probe.gitFixture(in: dir, arguments: ["init", "-q"])
         guard setenv("KAJO_HOST_HOME", store, 1) == 0 else { throw KajoError("Cannot isolate host") }
         let host = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent().appendingPathComponent("kajo-host")
         func cli(_ args: [String]) throws -> String {
@@ -759,6 +763,7 @@ extension KajoApp {
             process.executableURL = host
             process.arguments = args
             process.environment = ["PATH": "/usr/bin:/bin", "SHELL": "/bin/sh", "KAJO_HOST_HOME": store,
+                                   "KAJO_DATA_DIR": profile.path,
                                    "HOME": NSHomeDirectory(), "LANG": "C.UTF-8"]
             let pipe = Pipe()
             process.standardOutput = pipe
@@ -787,6 +792,12 @@ extension KajoApp {
             guard tab.childDirectory == nil, pane.pid == 0 else { throw KajoError("Hosted pane claimed a local shell") }
             return (tab, pane)
         }
+        // The helper must invoke the CLI, not a second GUI. A failed
+        // context lookup is optional to the host but not in this fixture.
+        let detail = try JSONSerialization.jsonObject(with: Data(cli(["inspect", id]).utf8)) as? [String: Any]
+        guard let context = detail?["kajo_context_at_creation"] as? [String: Any],
+              context["worktree"] as? String == dir.path else { throw KajoError("Missing hosted worktree context") }
+        print("PASS host resolved the worktree through the matching CLI")
         let (first, original) = try await open()
         original.text("secret=survived; printf 'shell:%d\\n' $$\r")
         try await wait("hosted shell") { original.content.contains("\nshell:") }
@@ -853,8 +864,8 @@ extension KajoApp {
     }
 }
 
-private extension GhostPane {
-    func checkInk() throws {
+extension GhostPane {
+    fileprivate func checkInk() throws {
         guard let rep = bitmapImageRepForCachingDisplay(in: bounds) else { throw KajoError("No restored bitmap") }
         cacheDisplay(in: bounds, to: rep)
         // Check the actual view, not just decoded model text or one cursor.

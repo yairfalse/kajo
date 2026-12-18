@@ -198,7 +198,9 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProc
         self.arguments = arguments
         super.init()
 #if KAJO_NATIVE
-        if !isAgent && (Probe.current == nil || Probe.current == .native) {
+        // Only the SwiftTerm-specific measurement and renderer probes
+        // need the reference widget. Workbench tests use the real pane.
+        if !isAgent && ![Probe.reference, .launch, .terminal, .typing].contains(where: { $0 == Probe.current }) {
             let view = GhostPane(session: self, attach: GhostPane.takeAttachment())
             native = view
             view.configure(preferences, palette)
@@ -247,6 +249,12 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProc
         processStartedAt = now
         launchedAt = UInt64(now.timeIntervalSince1970)
         var environment = TerminalEnvironment.inherited()
+        if Probe.current == .repository || Probe.current == .views {
+            // These demo shells display git log in the window being captured.
+            environment = environment.filter { !$0.key.hasPrefix("GIT_") }
+            environment["GIT_CONFIG_GLOBAL"] = "/dev/null"
+            environment["GIT_CONFIG_NOSYSTEM"] = "1"
+        }
         environment["TERM"] = "xterm-256color"
         environment["COLORTERM"] = "truecolor"
         environment["KAJO_ATTENTION_TOKEN"] = token

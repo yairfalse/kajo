@@ -6,8 +6,8 @@ import AppKit
 /// so a screenshot can be taken from outside; it never captures the screen itself.
 /// KAJO_PROBE_IMAGES can instead render the Projects window to an absolute output folder.
 /// Snapshot runs also stage a presentable scene (a larger window, named tabs and a
-/// colour `git log`), and KAJO_PROBE_REPOSITORIES can place the demo repositories,
-/// for example under a disposable HOME, so paths read as `~/src/kajo-demo`.
+/// colour `git log`). KAJO_PROBE_REPOSITORIES may name a new directory in an
+/// existing disposable folder, so paths read as `~/src/kajo-demo`.
 extension KajoApp {
     @MainActor
     func runRepositoryProbe(_ window: NSWindow) {
@@ -32,7 +32,7 @@ extension KajoApp {
             }
             model.terminals.stopAll()
             try? FileManager.default.removeItem(at: fixture)
-            exit(result)
+            exitDesktopProbe(result)
         }
     }
 
@@ -54,20 +54,27 @@ extension KajoApp {
                 try await Task.sleep(for: .milliseconds(5))
             }
         }
-        let parent = ProcessInfo.processInfo.environment["KAJO_PROBE_REPOSITORIES"]
-            .flatMap { $0.hasPrefix("/") ? URL(fileURLWithPath: $0, isDirectory: true) : nil } ?? fixture
+        let parent: URL
+        if let path = ProcessInfo.processInfo.environment["KAJO_PROBE_REPOSITORIES"] {
+            guard path.hasPrefix("/") else { throw KajoError("Use an absolute demo directory.") }
+            // Reserve the entire workspace before adding any demo repositories.
+            let root = URL(fileURLWithPath: path, isDirectory: true)
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false,
+                                                    attributes: [.posixPermissions: 0o700])
+            parent = root.resolvingSymlinksInPath()
+            // The probe types these paths as single-quoted arguments in an interactive shell.
+            guard !parent.path.contains("'"), parent.path.rangeOfCharacter(from: .controlCharacters) == nil else {
+                throw KajoError("Use a demo directory without quotes or control characters.")
+            }
+        } else {
+            parent = fixture
+        }
         func repository(_ name: String, _ history: [[String]]) throws -> String {
             let path = parent.appendingPathComponent(name).path
-            try FileManager.default.createDirectory(atPath: path + "/src", withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: false)
+            try FileManager.default.createDirectory(atPath: path + "/src", withIntermediateDirectories: false)
             for arguments in history {
-                let git = Process()
-                git.executableURL = URL(fileURLWithPath: "/usr/bin/git")
-                git.currentDirectoryURL = URL(fileURLWithPath: path)
-                git.arguments = ["-c", "user.name=Kajo", "-c", "user.email=probe@example.invalid",
-                                 "-c", "commit.gpgsign=false"] + arguments
-                try git.run()
-                git.waitUntilExit()
-                guard git.terminationStatus == 0 else { throw KajoError("git \(arguments[0]) failed in the fixture.") }
+                try Probe.gitFixture(in: URL(fileURLWithPath: path), arguments: arguments)
             }
             // Git and the process table report real paths (/private/tmp, not /tmp).
             guard let real = realpath(path, nil) else { throw KajoError("Could not resolve \(path).") }
@@ -102,7 +109,7 @@ extension KajoApp {
         if snapshots {
             window.setContentSize(NSSize(width: 1180, height: 720))
             window.center()
-            origin.terminal.send(txt: "cd ~ && clear\r")
+            origin.probeType("cd ~ && clear\r")
             try? await Task.sleep(for: .milliseconds(400))
         }
         guard (try? Workspace.resolveWorktree(URL(fileURLWithPath: origin.childDirectory ?? "/"))) == nil else {
@@ -124,7 +131,7 @@ extension KajoApp {
             deck.setTabName("home", for: origin)
             deck.activate(work)
             deck.focus()
-            work.terminal.send(txt: "cd .. && clear && git --no-pager log --oneline --graph --decorate --color=always\r")
+            work.probeType("cd .. && clear && git --no-pager log --oneline --graph --decorate --color=always\r")
             try? await Task.sleep(for: .milliseconds(600))
             model.probeOpenGitGraph()
             try await waitFor("Git Graph beside the shell") {
@@ -140,9 +147,9 @@ extension KajoApp {
 
         // The workspace is not a checkout. Inspect it without changing shells.
         try FileManager.default.createDirectory(at: parent.appendingPathComponent(".toimija"),
-                                                withIntermediateDirectories: true)
-        try Data().write(to: parent.appendingPathComponent(".toimija/workspace.yaml"))
-        origin.terminal.send(txt: "cd '\(parent.path)'\r")
+                                                withIntermediateDirectories: false)
+        try Data().write(to: parent.appendingPathComponent(".toimija/workspace.yaml"), options: .withoutOverwriting)
+        origin.probeType("cd '\(parent.path)'\r")
         try await waitFor("the Projects shell") { origin.childDirectory == parent.path }
         // Other worktree commands still use the ordinary chooser, including
         // switching their repository from an open view.
@@ -170,16 +177,16 @@ extension KajoApp {
             model.pluginPages.last?.worktree == beta && model.graph == nil
         }
         model.closePlugin()
-        try await waitFor("shell focus after the ordinary chooser") { window.firstResponder === origin.terminal }
+        try await waitFor("shell focus after the ordinary chooser") { window.firstResponder === origin.surface }
         model.probeOpenGitGraph()
         try await waitFor("Projects") {
             model.graph?.mode == .projects && model.graphProjects?.repositories.map(\.repository.root) == [alpha, beta]
         }
-        guard !model.paletteVisible, window.firstResponder === origin.terminal else {
+        guard !model.paletteVisible, window.firstResponder === origin.surface else {
             throw KajoError("Projects took the keyboard from the workspace shell.")
         }
         if let images {
-            origin.terminal.send(txt: "PROMPT='demo %1~ %# '; clear\r")
+            origin.probeType("PROMPT='demo %1~ %# '; clear\r")
             try await Task.sleep(for: .milliseconds(200))
             try renderWindow(window, to: images.appendingPathComponent("projects.png"))
         }
@@ -229,15 +236,15 @@ extension KajoApp {
             throw KajoError("Review moved the workspace shell.")
         }
         deck.focus()
-        origin.terminal.send(txt: "cd '\(alpha)/src'\r")
+        origin.probeType("cd '\(alpha)/src'\r")
         try await waitFor("Git Graph to follow cd") {
             model.graph?.mode == .following && model.pluginPages.last?.worktree == alpha
         }
-        guard window.firstResponder === origin.terminal else {
+        guard window.firstResponder === origin.surface else {
             throw KajoError("Following Git Graph took the keyboard.")
         }
         model.pinGraph()
-        origin.terminal.send(txt: "cd '\(beta)'\r")
+        origin.probeType("cd '\(beta)'\r")
         try await waitFor("cd with pinned Graph") { origin.childDirectory == beta }
         try await Task.sleep(for: .milliseconds(650))
         guard model.graph?.mode == .pinned, model.pluginPages.last?.worktree == alpha else {
@@ -248,16 +255,16 @@ extension KajoApp {
         deck.activate(work)
         deck.focus()
         try await waitFor("Git Graph to follow the focused tab") { model.pluginPages.last?.worktree == alpha }
-        work.terminal.send(txt: "cd '\(parent.path)'\r")
+        work.probeType("cd '\(parent.path)'\r")
         try await waitFor("Projects after leaving Git") { model.graph?.mode == .projects && model.graphProjects != nil }
         model.closePlugin()
         try await waitFor("focus back in the current shell") {
-            !model.pluginVisible && window.firstResponder === work.terminal && deck.active === work
+            !model.pluginVisible && window.firstResponder === work.surface && deck.active === work
         }
 
         let stationary = parent.appendingPathComponent("stationary")
         try FileManager.default.createDirectory(at: stationary, withIntermediateDirectories: false)
-        work.terminal.send(txt: "cd '\(stationary.path)'\r")
+        work.probeType("cd '\(stationary.path)'\r")
         try await waitFor("the stationary shell outside Git") { work.childDirectory == stationary.path }
         model.probeOpenGitGraph()
         try await waitFor("Projects in the stationary shell") { model.graph?.mode == .projects && model.graphProjects != nil }
@@ -268,19 +275,20 @@ extension KajoApp {
         try await waitFor("Refresh retakes the dated snapshot while still outside Git") {
             model.graph?.mode == .projects && model.graphProjects != nil && model.graph?.activityCaptured != activity
         }
-        _ = try repository("stationary", [["init", "-q", "-b", "main"], commit("Initialize in place")])
+        try Probe.gitFixture(in: stationary, arguments: ["init", "-q", "-b", "main"])
+        try Probe.gitFixture(in: stationary, arguments: commit("Initialize in place"))
         try await waitFor("Git Graph recovers without a directory change") {
             model.graph?.mode == .following && model.pluginPages.last?.worktree == stationary.path
         }
-        guard window.firstResponder === work.terminal, work.childDirectory == stationary.path else {
+        guard window.firstResponder === work.surface, work.childDirectory == stationary.path else {
             throw KajoError("Recovering Git Graph moved or took focus from the stationary shell.")
         }
         model.closePlugin()
 
         // Hold the real registered plugin request open until we switch
         // between two terminals in the same checkout.
-        origin.terminal.send(txt: "cd '\(alpha)'\r")
-        work.terminal.send(txt: "cd '\(alpha)'\r")
+        origin.probeType("cd '\(alpha)'\r")
+        work.probeType("cd '\(alpha)'\r")
         try await waitFor("both terminals in the same checkout") {
             origin.childDirectory == alpha && work.childDirectory == alpha
         }
@@ -303,14 +311,14 @@ extension KajoApp {
         try await waitFor("the delayed graph reply") { model.pluginPages.last?.worktree == alpha }
         // Let the view process the completion's focus decision.
         try await Task.sleep(for: .milliseconds(150))
-        guard window.firstResponder === work.terminal else {
+        guard window.firstResponder === work.surface else {
             throw KajoError("A late graph reply took the keyboard from the same-checkout tab.")
         }
         model.closePlugin()
         try FileManager.default.removeItem(at: switches)
 
         // Restore the scene for the independent palette and theme checks below.
-        origin.terminal.send(txt: "cd '\(parent.path)'\r")
+        origin.probeType("cd '\(parent.path)'\r")
         deck.activate(origin)
         deck.focus()
         print("PASS Kajo.app: Projects opens cross-repo review; Graph follows cd, tab focus and git init without reclaiming the keyboard.")
@@ -325,7 +333,7 @@ extension KajoApp {
         try await Task.sleep(for: .milliseconds(50))
         await snapshot("palette")
         model.paletteVisible = false
-        try await waitFor("focus back in the shell after the palette") { window.firstResponder === origin.terminal }
+        try await waitFor("focus back in the shell after the palette") { window.firstResponder === origin.surface }
         let workspacesStart = ContinuousClock.now
         model.showWorkspaces()
         try await waitFor("the Workspaces picker") {
@@ -334,7 +342,7 @@ extension KajoApp {
         let workspacesFocus = ContinuousClock.now - workspacesStart
         await snapshot("workspaces")
         model.workspaceNavigatorVisible = false
-        try await waitFor("focus back in the shell after Workspaces") { window.firstResponder === origin.terminal }
+        try await waitFor("focus back in the shell after Workspaces") { window.firstResponder === origin.surface }
         print("PASS Kajo.app: the command palette and Workspaces overlay the terminal without a sheet and restore shell focus.")
         print(String(format: "Palette search focused %.1f ms after ⌘K; Workspaces search focused %.1f ms after opening.",
                      Double(paletteFocus.components.attoseconds) / 1e15 + Double(paletteFocus.components.seconds) * 1000,
@@ -346,7 +354,7 @@ extension KajoApp {
         deck.applyPreferences(paper)
         try await waitFor("the Paper theme") {
             window.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .aqua
-                && origin.terminal.nativeBackgroundColor == NSColor(rgb: 0xF2E8D5)
+                && origin.probeBackground(0xF2E8D5)
                 && InstrumentStyle.chrome.ground == 0xF2E8D5
         }
         await snapshot("paper-theme")
@@ -355,7 +363,7 @@ extension KajoApp {
             try await waitFor("the palette on Paper") { model.paletteVisible && window.firstResponder is NSTextView }
             await snapshot("paper-palette")
             model.paletteVisible = false
-            try await waitFor("focus back after the Paper palette") { window.firstResponder === origin.terminal }
+            try await waitFor("focus back after the Paper palette") { window.firstResponder === origin.surface }
             deck.activate(work)
             deck.focus()
             model.probeOpenGitGraph()
@@ -373,7 +381,7 @@ extension KajoApp {
         deck.applyPreferences(ink)
         try await waitFor("the Ink theme") {
             window.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
-                && origin.terminal.nativeBackgroundColor == NSColor(rgb: 0x191816)
+                && origin.probeBackground(0x191816)
         }
         print("PASS Kajo.app: window appearance, chrome and open panes follow the terminal theme.")
         model.toggleReturn()

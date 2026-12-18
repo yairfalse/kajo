@@ -16,7 +16,7 @@ research-test:
 	git ls-files -z -- 'research/**/*.rs' ':!research/native-execution/lab/remote/drive.rs' | xargs -0 rustfmt --edition 2024 --config skip_children=true --check
 	rustfmt --edition 2024 --config skip_children=true --emit stdout research/native-execution/lab/remote/drive.rs > /dev/null
 
-# Opt-in only: do not install, release, or resolve an engine for ordinary shells.
+# Only builds that explicitly use the shared engine need the pinned library.
 .PHONY: persistent persistent-test client-app client-core-check client-core-words client-core-deps client-core-symbols
 ifneq ($(wildcard $(CURDIR)/.build/persistent-vt/libghostty-vt.*),)
 KAJO_VT_LIB_DIR ?= $(CURDIR)/.build/persistent-vt
@@ -206,6 +206,11 @@ GHOSTTY_RESOURCES ?= $(abspath $(GHOSTTY_SRC)/zig-out/share/ghostty)
 GHOSTTY_PROBE = Experiments/GhosttySurface/main.swift
 
 ifeq ($(OS),Linux)
+ifneq ($(KAJO_ENGINE),)
+ifneq ($(KAJO_ENGINE),vte)
+$(error Linux desktop currently requires KAJO_ENGINE=vte)
+endif
+endif
 build: $(CLI) $(GIT_PLUGIN) $(WORKFLOW_PLUGIN) .build/kajo-desktop
 
 .build/kajo-desktop: $(RUST_SOURCES) Makefile
@@ -250,12 +255,28 @@ compare-terminal: build
 probe-typing: build
 	python3 Tests/wayland-output.py --typing .build/kajo-desktop
 else
+# Never select an engine from a stale library in .build. The reference
+# app remains independently buildable, even without the VT toolchain.
+KAJO_ENGINE ?= swiftterm
+ifeq ($(KAJO_ENGINE),ghostty)
+MAC_DIR = .build/ghostty
+MAC_TOOLS = kajo kajo-git kajo-workflow kajo-host
+MAC_SUFFIX = -ghostty
+VENDOR_SYNC = --sync Experiments/PersistentTerminal/Cargo.toml
+build: desktop
+else ifeq ($(KAJO_ENGINE),swiftterm)
+MAC_DIR = .build
+MAC_TOOLS = kajo kajo-git kajo-workflow
+MAC_SUFFIX =
 build: $(APP_EXECUTABLE) $(CLI)
+else
+$(error Set KAJO_ENGINE to swiftterm or ghostty)
+endif
 
-# Separate opt-in executable. Never link the experimental host into Kajo.app.
+# Also usable as a standalone pane for timing comparisons.
 .PHONY: mac-pane test-mac-pane
 PANE_DIR = Experiments/PersistentTerminal/mac-pane
-mac-pane: build persistent
+mac-pane: $(APP_EXECUTABLE) persistent
 	$(CARGO) rustc --release --locked --manifest-path Experiments/PersistentTerminal/Cargo.toml --lib --crate-type staticlib
 	xcrun swiftc -target $(TARGET) -swift-version 5 -warnings-as-errors -O -whole-module-optimization -D KAJO_NATIVE \
 		-I include -I "$(SWIFT_BUILD)/release" -import-objc-header $(PANE_DIR)/pane.h \
@@ -266,6 +287,27 @@ mac-pane: build persistent
 test-mac-pane: mac-pane
 	.build/kajo-mac-pane --swiftterm-reference
 	.build/kajo-mac-pane --native-probe
+
+# Exercise the full app and sibling CLI without replacing the rollback build.
+.PHONY: desktop test-ghostty-desktop
+DESKTOP_DIR = .build/ghostty
+DESKTOP_APP = $(DESKTOP_DIR)/Kajo.app
+DESKTOP_BIN = $(DESKTOP_APP)/Contents/MacOS
+desktop: mac-pane packaging/Ghostty-LICENSE
+	@test "$(ARCH)" = arm64 || { echo "The macOS VT archive is only qualified for arm64." >&2; exit 2; }
+	mkdir -p $(DESKTOP_DIR)
+	rm -rf .build/ghostty/Kajo.app
+	ditto $(APP) $(DESKTOP_APP)
+	install -m 755 .build/kajo-mac-pane $(DESKTOP_BIN)/kajo
+	install -m 755 .build/kajo-host $(DESKTOP_BIN)/kajo-host
+	install -m 755 $(CLI) $(DESKTOP_BIN)/kajo-cli
+	install -m 644 packaging/Ghostty-LICENSE $(DESKTOP_APP)/Contents/Resources/
+	install -m 755 $(CLI) $(GIT_PLUGIN) $(WORKFLOW_PLUGIN) .build/kajo-host $(DESKTOP_DIR)/
+	codesign --force --sign - $(DESKTOP_APP)
+	codesign --verify --deep --strict $(DESKTOP_APP)
+
+test-ghostty-desktop:
+	$(MAKE) KAJO_ENGINE=ghostty test-desktop test-terminal
 
 $(RUST_CORE): $(RUST_SOURCES) Makefile
 	$(CARGO) build --locked --release --lib
@@ -284,8 +326,8 @@ $(APP_EXECUTABLE): $(SWIFT_EXECUTABLE) $(GIT_PLUGIN) $(WORKFLOW_PLUGIN) Info.pli
 	install -m 755 $(WORKFLOW_PLUGIN) $(APP)/Contents/MacOS/kajo-workflow
 	codesign --force --sign - $(APP)
 
-run: $(APP_EXECUTABLE)
-	open $(APP)
+run: build
+	open $(MAC_DIR)/Kajo.app
 
 test: .build/kajo-tests typecheck-swift
 	$(CARGO) test --locked --lib --test git_plugin --test contract --test plugin_host
@@ -308,39 +350,64 @@ test-core: .build/kajo-tests
 	.build/kajo-tests --core-only
 
 test-desktop: build .build/kajo-tests
-	.build/kajo-tests --desktop $(APP_EXECUTABLE) $(CLI)
+	.build/kajo-tests --desktop $(MAC_DIR)/Kajo.app/Contents/MacOS/kajo $(MAC_DIR)/kajo
 
 test-terminal: build
+ifeq ($(KAJO_ENGINE),ghostty)
+	cmp $(CLI) $(DESKTOP_BIN)/kajo-cli
+	$(DESKTOP_BIN)/kajo --workspace-probe
+	$(DESKTOP_BIN)/kajo --repository-probe
+	$(DESKTOP_BIN)/kajo --shortcut-probe
+	$(DESKTOP_BIN)/kajo --deck-probe
+	# Keep visible echo sampling away from the test-desktop launch/quit cycle.
+	$(DESKTOP_BIN)/kajo --native-probe
+else
 	$(APP_EXECUTABLE) --terminal-probe
 	$(APP_EXECUTABLE) --launch-probe
 	$(APP_EXECUTABLE) --workspace-probe
 	$(APP_EXECUTABLE) --repository-probe
 	$(APP_EXECUTABLE) --shortcut-probe
 	$(APP_EXECUTABLE) --deck-probe
+endif
 
 # Opens every bundled plugin view on a demo repository and renders the
 # window to .build/views/<view>.png. Uses the Toimija, Sykli, Ohjaa and Vessa
 # installed here; a view whose tool is missing is skipped. Knowledge and
 # Digest show your own data: their images need KAJO_PROBE_PERSONAL=1.
 probe-views: build
-	KAJO_PROBE_IMAGES="$(abspath .build/views)" $(APP_EXECUTABLE) --views-probe
+	KAJO_PROBE_IMAGES="$(abspath .build/views)" $(MAC_DIR)/Kajo.app/Contents/MacOS/kajo --views-probe
 
 GHOSTTY ?= /Applications/Ghostty.app/Contents/MacOS/ghostty
 .PHONY: compare-terminal
 compare-terminal: build .build/kajo-tests
-	.build/kajo-tests --compare-terminal $(APP_EXECUTABLE) "$(GHOSTTY)"
+	.build/kajo-tests --compare-terminal $(MAC_DIR)/Kajo.app/Contents/MacOS/kajo "$(GHOSTTY)"
 
+ifneq ($(KAJO_ENGINE),ghostty)
 APPLICATIONS ?= $(HOME)/Applications
+endif
 install: build
+ifeq ($(KAJO_ENGINE),ghostty)
+	@test -z "$(APPLICATIONS)" || { echo 'Use a fresh PREFIX and leave APPLICATIONS unset for a Ghostty install.' >&2; exit 2; }
+	# kajo open selects its sibling first. Check and copy to that same directory.
+	@for file in Kajo.app $(MAC_TOOLS); do \
+		if test -e "$(PREFIX)/bin/$$file" || test -L "$(PREFIX)/bin/$$file"; then echo "Refusing to overwrite $$file; choose a fresh PREFIX." >&2; exit 2; fi; \
+	done
+	install -d "$(PREFIX)/bin"
+	ditto $(MAC_DIR)/Kajo.app "$(PREFIX)/bin/Kajo.app"
+else
+	@if test -e "$(PREFIX)/bin/Kajo.app/Contents/MacOS/kajo-host"; then echo 'Use a separate PREFIX for the SwiftTerm build.' >&2; exit 2; fi
+	@if test -e "$(APPLICATIONS)/Kajo.app/Contents/MacOS/kajo-host"; then \
+		echo 'Move the existing Ghostty build aside before rolling back.' >&2; exit 2; fi
 	install -d "$(APPLICATIONS)" "$(PREFIX)/bin"
-	ditto $(APP) "$(APPLICATIONS)/Kajo.app"
-	install -m 755 $(CLI) $(GIT_PLUGIN) $(WORKFLOW_PLUGIN) "$(PREFIX)/bin/"
+	ditto $(MAC_DIR)/Kajo.app "$(APPLICATIONS)/Kajo.app"
+endif
+	install -m 755 $(addprefix $(MAC_DIR)/,$(MAC_TOOLS)) "$(PREFIX)/bin/"
 
 package: build
 	@set -e; archive=$$(mktemp "$(abspath .build)/package.XXXXXX"); \
 		trap 'rm -f "$$archive"' EXIT; \
-		COPYFILE_DISABLE=1 tar --no-xattrs -czf "$$archive" -C .build Kajo.app kajo kajo-git kajo-workflow; \
-		mv "$$archive" ".build/kajo-$(VERSION)-macos-$(ARCH).tar.gz"
+		COPYFILE_DISABLE=1 tar --no-xattrs -czf "$$archive" -C $(MAC_DIR) Kajo.app $(MAC_TOOLS); \
+		mv "$$archive" ".build/kajo-$(VERSION)-macos-$(ARCH)$(MAC_SUFFIX).tar.gz"
 
 .build/kajo-tests: $(CORE_SOURCES) Tests/main.swift include/kajo.h include/module.modulemap $(RUST_CORE) $(GIT_PLUGIN) Makefile
 	mkdir -p .build
@@ -353,7 +420,7 @@ cli: $(CLI)
 # network (Copr, Launchpad): .build/kajo-$(VERSION).tar.gz.
 source:
 	mkdir -p .build
-	CARGO="$(CARGO)" packaging/source.sh "$(VERSION)" "$(abspath .build)/kajo-$(VERSION).tar.gz"
+	CARGO="$(CARGO)" packaging/source.sh "$(VERSION)" "$(abspath .build)/kajo-$(VERSION)$(MAC_SUFFIX).tar.gz" $(VENDOR_SYNC)
 
 $(CLI): $(RUST_SOURCES) Makefile
 	mkdir -p .build

@@ -2,7 +2,35 @@
 
 Kajo embeds SwiftTerm on macOS and VTE GTK 4 on Linux. Both terminal hosts own the PTY, terminal state, and rendering. Kajo supplies the explicit shell or agent command and starting directory; workspace loading and Git inspection are separate from terminal I/O. SwiftTerm is pinned in `Package.swift` and `Package.resolved` and builds with the macOS Command Line Tools. For now it comes from the `kajo-2` branch of the fork yairfalse/SwiftTerm: upstream's main at 00ff034 plus the curly underline fix proposed upstream as migueldeicaza/SwiftTerm#899, and nothing else; it is the head of #899 at the time. The fork's `kajo` branch holds what Kajo pinned before (upstream b3066961 plus the same fix). These branches are the only thing that keeps the pinned commits fetchable, so they are never rewritten or deleted, even if #899 changes. Once #899 is merged, Kajo goes back to upstream. Upstream's newer SwiftTerm lets a program in the terminal set the mouse pointer over it (OSC 22), as Ghostty 1.4.0 does, and Kajo takes that (the owner's choice, 2026-12-14). A shape stays until the program sets another, leaves the alternate screen, the terminal is reset, or the pane's shell exits. Kajo refuses one shape, `none`, which would hide the pointer: SwiftTerm hides it over the whole terminal view, Kajo's find bar and palette included, which sit on top of it, and Ghostty has no such shape either. `--terminal-probe` checks that a program can set the pointer and put it back, but not hide it.
 
-## Opt-in AppKit pane (#100)
+## Ghostty desktop on macOS
+
+On Apple silicon, provision the pinned static VT archive per the
+[qualification notes](persistent-v0/validation.md#qualification-and-rollback).
+Then build the full desktop with the normal commands:
+
+```sh
+make KAJO_ENGINE=ghostty build
+make KAJO_ENGINE=ghostty run
+make KAJO_ENGINE=ghostty test-desktop test-terminal
+make KAJO_ENGINE=ghostty package
+```
+
+`make desktop` is shorthand for the Ghostty build. The app is
+`.build/ghostty/Kajo.app`; its sibling `.build/ghostty/kajo` handles
+`open`, publications and terminal commands. Quit other instances of Kajo
+before switching builds: two windows must not serve the same profile.
+The signed bundle includes both native instruments, the host and a private
+copy of the CLI named `kajo-cli` so host operations never launch the GUI.
+Local shells run in-process without starting a service. The standalone
+CLI still builds with `make cli` without any VT library.
+
+The desktop probes exercise Git Graph, Return, JSON, plugin shortcuts,
+workspace restore, Find and theme changes on the mounted Ghostty pane.
+The low-level SwiftTerm renderer and launch probes remain reference-only.
+Use [the install and rollback instructions](install.md#ghostty-desktop-build)
+for the archive. Check the limits below before switching.
+
+### Opt-in AppKit pane (#100)
 
 On macOS, provision the pinned static VT archive as in
 [the host qualification notes](persistent-v0/validation.md). In a trusted checkout:
@@ -22,7 +50,7 @@ Closing its pane closes the PTY. With `--attach`, only the first pane attaches
 to the existing execution; subsequent shells are direct. The relay uses the
 existing control lease. Closing that view detaches, not Stop. Reopen with
 the same handle to attach again. Don't replay input after an uncertain loss.
-Use the normal Kajo.app for SwiftTerm. No package or default changes.
+Use `make KAJO_ENGINE=swiftterm build` for the independent reference app.
 
 At the SwiftTerm pin in Package.swift, the public Mac view owns a terminal
 and its render loop. The redraw methods draw that state; they do not accept

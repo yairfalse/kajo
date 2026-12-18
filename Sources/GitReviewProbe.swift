@@ -11,11 +11,11 @@ extension KajoApp {
                 guard let window else { throw KajoError("Kajo did not open a window.") }
                 try await verifyGitReviewVisibility(root, window: window)
                 model.terminals.stopAll()
-                exit(0)
+                exitDesktopProbe(0)
             } catch {
                 fputs("FAIL: \(error.localizedDescription)\n", stderr)
                 model.terminals.stopAll()
-                exit(1)
+                exitDesktopProbe(1)
             }
         }
     }
@@ -25,6 +25,9 @@ extension KajoApp {
         try model.terminals.openShell(worktree: root, probe: true)
         try model.terminals.openShell(worktree: root, probe: true, split: true)
         guard let origin = model.terminals.active else { throw KajoError("The probe shell did not open.") }
+#if KAJO_NATIVE
+        guard origin.native != nil else { throw KajoError("Git review did not use the Ghostty pane.") }
+#endif
         model.repository = root
         model.pluginManifests = try Plugins.load().plugins
         func waitFor(_ condition: () -> Bool) async throws -> Bool {
@@ -56,23 +59,29 @@ extension KajoApp {
             }
             NSApp.postEvent(event, atStart: false)
         }
-        guard try await waitFor({ origin.hasOutput && window.firstResponder === origin.terminal }) else {
+        guard try await waitFor({ origin.hasOutput && window.firstResponder === origin.surface }) else {
             throw KajoError("The probe shell did not start and take focus.")
         }
-        origin.terminal.send(txt: "cd 'history checkout' && print -r -- KAJO_${ZSH_NAME}_LINKED_WORKTREE")
+        origin.probeType("cd 'history checkout' && print -r -- KAJO_${ZSH_NAME}_LINKED_WORKTREE")
         try postKey("\r", code: 36)
         guard try await waitFor({
-            String(decoding: origin.terminal.getBufferAsData(), as: UTF8.self).contains("KAJO_zsh_LINKED_WORKTREE")
+            origin.probeOutput.contains("KAJO_zsh_LINKED_WORKTREE")
         }) else {
             throw KajoError("The probe shell did not enter the linked checkout.")
         }
+        guard let peer = model.terminals.visiblePanes.first(where: { $0 !== origin }) else {
+            throw KajoError("The probe lost its split.")
+        }
+        peer.probeType("echo K_")
+        guard try await waitFor({ peer.probeOutput.contains("echo K_") }) else {
+            throw KajoError("The split did not retain the unfinished command.")
+        }
         try await openHistory()
         print("PASS Kajo.app: Git Graph opened the branch in the focused shell after cd to a linked worktree.")
-        guard try await waitFor({ model.pluginSelection != nil && window.firstResponder !== origin.terminal }) else {
+        guard try await waitFor({ model.pluginSelection != nil && window.firstResponder !== origin.surface }) else {
             throw KajoError("Git History did not take keyboard focus.")
         }
-        guard let peer = model.terminals.visiblePanes.first(where: { $0 !== origin }),
-              let graph = window.firstResponder else { throw KajoError("The probe lost its split or Git focus.") }
+        guard let graph = window.firstResponder else { throw KajoError("The probe lost Git focus.") }
         let directory = try LocalTransport.directory()
         guard try await waitFor({ FileManager.default.fileExists(atPath: directory.appendingPathComponent("socket").path) }) else {
             throw KajoError("The probe's local publication socket did not start.")
@@ -87,24 +96,25 @@ extension KajoApp {
         guard try await waitFor({ !model.pluginVisible }) else {
             throw KajoError("Escape did not dismiss the focused Git History pane.")
         }
-        guard try await waitFor({ window.firstResponder === peer.terminal }),
+        guard try await waitFor({ window.firstResponder === peer.surface }),
               model.terminals.active === peer else {
             throw KajoError("Closing Git History took focus away from the newly active shell.")
         }
-        // Execute a command already at the prompt; Return must go through AppKit to reach the shell.
-        peer.terminal.send(txt: "print -r -- KAJO_${ZSH_NAME}_HISTORY_RETURN")
+        // Complete the draft without retyping the prefix. Only Return
+        // through AppKit should execute it in the original shell.
+        peer.probeType("${ZSH_NAME}_R")
         try postKey("\r", code: 36)
         guard try await waitFor({
-            String(decoding: peer.terminal.getBufferAsData(), as: UTF8.self).contains("KAJO_zsh_HISTORY_RETURN")
+            peer.probeOutput.contains("K_zsh_R")
         }) else {
-            throw KajoError("The active shell did not receive keyboard input after closing Git History.")
+            throw KajoError("The active shell did not receive keyboard input after closing Git History (focus: \(window.firstResponder === peer.surface), rows: \(peer.probeRows), finished: \(peer.finished)).")
         }
         print("PASS Kajo.app: Escape closed the focused Git graph and Return reached the newly active zsh PTY.")
         guard model.resultVisible, model.inspector?.title == "JSON" else {
             throw KajoError("Closing Git History did not reveal the waiting publication.")
         }
         model.hideResult()
-        guard window.firstResponder === peer.terminal, model.terminals.active === peer else {
+        guard window.firstResponder === peer.surface, model.terminals.active === peer else {
             throw KajoError("Closing the published JSON did not refocus its sending pane.")
         }
         model.terminals.activate(origin)
@@ -122,7 +132,7 @@ extension KajoApp {
         try postKey("\u{1b}", code: 53)
         guard try await waitFor({ !model.terminals.findVisible || !model.pluginVisible }),
               !model.terminals.findVisible, model.pluginVisible,
-              window.firstResponder === origin.terminal else {
+              window.firstResponder === origin.surface else {
             throw KajoError("Escape did not dismiss Terminal Find and refocus the shell without closing Git History.")
         }
         print("PASS Kajo.app: Escape dismissed Terminal Find and left Git History open.")
@@ -137,7 +147,7 @@ extension KajoApp {
         model.terminals.focusOtherPane()
         guard model.terminals.active !== origin else { throw KajoError("The other pane did not take focus.") }
         model.hideResult()
-        guard try await waitFor({ !model.resultVisible && window.firstResponder === origin.terminal }) else {
+        guard try await waitFor({ !model.resultVisible && window.firstResponder === origin.surface }) else {
             throw KajoError("Closing the inspector did not return focus to the pane that opened it.")
         }
         print("PASS Kajo.app: Git History and review retain their originating pane inside a live split.")
@@ -164,7 +174,7 @@ extension KajoApp {
             let saved = try ContextSnapshot.reviewView(workspace: workspace, id: card.id, action: .diagnostic)
             let diff = try ContextSnapshot.reviewView(workspace: workspace, id: card.id, action: .diff)
             guard saved.text.contains("Published diagnostic: Test diagnostic"), diff.title == "Worktree changes",
-                  window.firstResponder === origin.terminal else {
+                  window.firstResponder === origin.surface else {
                 throw KajoError("The review lost its actions or moved keyboard focus.")
             }
             print("PASS Kajo.app: a review links its live shell, diff and saved diagnostic without moving focus.")
@@ -194,7 +204,7 @@ extension KajoApp {
             model.closePlugin()
             guard model.resultVisible,
                   model.inspector?.text.contains("Published diagnostic: Test diagnostic") == true,
-                  window.firstResponder === origin.terminal else {
+                  window.firstResponder === origin.surface else {
                 throw KajoError("Closing Git Graph did not reveal the saved diagnostic and restore shell focus.")
             }
             model.hideResult()
@@ -228,7 +238,7 @@ extension KajoApp {
         let token = origin.token
         model.toggleReturn()
         guard let target = model.returnTarget, target.workspace == workspace,
-              origin.childDirectory == linked, window.firstResponder === origin.terminal else {
+              origin.childDirectory == linked, window.firstResponder === origin.surface else {
             throw KajoError("Return did not open on the starting workspace while preserving shell focus.")
         }
         let snapshot = try await Task.detached {
@@ -249,7 +259,7 @@ extension KajoApp {
             }
             return after
         }.value
-        guard model.returnTarget == target, window.firstResponder === origin.terminal,
+        guard model.returnTarget == target, window.firstResponder === origin.surface,
               let attention = snapshot.records.first(where: { $0.kind == .attention }) else {
             throw KajoError("A background publication or attention request displaced Return or stole focus.")
         }
@@ -288,7 +298,7 @@ extension KajoApp {
         model.terminals.dismissAttention(newestSource, workspace: workspace)
         guard origin.pending == nil else { throw KajoError("Dismissing current attention left a live badge.") }
         model.closeReturn()
-        guard model.returnTarget == nil, window.firstResponder === origin.terminal else {
+        guard model.returnTarget == nil, window.firstResponder === origin.surface else {
             throw KajoError("Closing Return did not restore its terminal focus.")
         }
         model.hideResult()
@@ -299,7 +309,7 @@ extension KajoApp {
               snapshot.changes != nil else {
             throw KajoError("Return did not include the other live pane or the Git counts.")
         }
-        let shellPid = destination.terminal.process.shellPid
+        let shellPid = destination.shellPID
         try await Task.detached {
             try LocalTransport.publish(Request(kind: .json, value: "{\"marker\":\"return-jump-publication\"}"),
                                        directory: directory)
@@ -309,18 +319,18 @@ extension KajoApp {
         }
         model.jumpFromReturn(to: other.id, target: refreshedTarget)
         let deadline = ContinuousClock.now.advanced(by: .seconds(3))
-        while window.firstResponder !== destination.terminal && ContinuousClock.now < deadline {
+        while window.firstResponder !== destination.surface && ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(25))
         }
-        guard model.returnTarget == nil, window.firstResponder === destination.terminal,
-              destination.terminal.process.shellPid == shellPid else {
+        guard model.returnTarget == nil, window.firstResponder === destination.surface,
+              destination.shellPID == shellPid else {
             throw KajoError("Choosing a live terminal from Return did not focus its existing PTY.")
         }
         guard model.resultVisible,
               model.inspector?.tree?.children.first(where: { $0.key == "marker" })?.value == "return-jump-publication" else {
             throw KajoError("Jumping from Return stranded a deferred untagged publication.")
         }
-        destination.terminal.send(txt: "exit 37\r")
+        destination.probeType("exit 37\r")
         let exitDeadline = ContinuousClock.now.advanced(by: .seconds(5))
         var ended = false
         while ContinuousClock.now < exitDeadline {
@@ -341,7 +351,7 @@ extension KajoApp {
         model.terminals.activate(origin)
         model.terminals.focus()
         print("PASS Kajo.app: dismissing older attention preserved the newer badge; dismissing the current request cleared it.")
-        print("PASS Kajo.app: a real SwiftTerm exit was recorded as historical, non-attention evidence.")
+        print("PASS Kajo.app: a real shell exit was recorded as historical, non-attention evidence.")
         print("PASS Kajo.app: Return includes Git counts and can focus another live pane without replacing its PTY.")
         print("PASS Kajo.app: jumping from Return revealed the deferred untagged publication without moving terminal focus.")
         print("PASS Kajo.app: Return uses the stable workspace, stores tagged publications and attention only, and leaves keyboard focus with the shell.")

@@ -34,7 +34,7 @@ extension KajoApp {
             }
             model.terminals.stopAll()
             try? FileManager.default.removeItem(at: fixture)
-            exit(result)
+            exitDesktopProbe(result)
         }
     }
 
@@ -50,14 +50,7 @@ extension KajoApp {
             }
         }
         func git(_ directory: String, _ arguments: [String]) throws {
-            let git = Process()
-            git.executableURL = URL(fileURLWithPath: "/usr/bin/git")
-            git.currentDirectoryURL = URL(fileURLWithPath: directory)
-            git.arguments = ["-c", "user.name=Kajo", "-c", "user.email=probe@example.invalid",
-                             "-c", "commit.gpgsign=false"] + arguments
-            try git.run()
-            git.waitUntilExit()
-            guard git.terminationStatus == 0 else { throw KajoError("git \(arguments.joined(separator: " ")) failed in the fixture.") }
+            try Probe.gitFixture(in: URL(fileURLWithPath: directory), arguments: arguments)
         }
         func commit(_ message: String) -> [String] { ["commit", "-q", "--allow-empty", "-m", message] }
 
@@ -93,7 +86,7 @@ extension KajoApp {
         try await waitFor("the demo repository's shell") {
             deck.active?.hasOutput == true && deck.active?.childDirectory == repo
         }
-        deck.active?.terminal.send(txt: "clear && git --no-pager log --oneline -5\r")
+        deck.active?.probeType("clear && git --no-pager log --oneline -5\r")
         model.loadPlugins()
         // Git is bundled. Workflow may not be offered at all when none of
         // its tools is installed; each unavailable view reports a skip.

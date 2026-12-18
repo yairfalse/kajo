@@ -25,7 +25,7 @@ extension KajoApp {
             }
             model.terminals.stopAll()
             try? FileManager.default.removeItem(at: store)
-            exit(result)
+            exitDesktopProbe(result)
         }
     }
 
