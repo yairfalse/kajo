@@ -167,8 +167,11 @@ impl History {
             {
                 page.continuation = text;
                 page.missing_live = missing_live;
-            } else if let Some(replica) = live
-                && page.start + page.lines.len() as u32 == page.total
+            }
+            // The matching frame can arrive between browsing a page and
+            // searching its predecessor. Keep the known newer rows first.
+            if let Some(replica) = live
+                && (page.missing_live || page.start + page.lines.len() as u32 == page.total)
                 && page.wraps.last() == Some(&true)
             {
                 if replica.status() != (Status::Live { seq: page.sequence })
@@ -178,7 +181,8 @@ impl History {
                     // search actually needs the missing part of the wrap.
                     page.missing_live = true;
                 } else {
-                    page.continuation = live_prefix(replica)?;
+                    page.continuation.push_str(&live_prefix(replica)?);
+                    page.missing_live = false;
                 }
             }
             // A search term is bounded to 512 UTF-8 bytes. Keep at most

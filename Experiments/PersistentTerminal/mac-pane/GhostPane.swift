@@ -44,6 +44,7 @@ final class HistoryReader: NSObject {
     private var busy = false
     private var valid = false
     private var suffix = ""
+    private var boundaryUnchecked = false
     private var stopped = false
 
     init(_ owner: GhostPane, font: NSFont, palette: CorePalette) {
@@ -121,6 +122,7 @@ final class HistoryReader: NSObject {
         needle = value
         scanning = !needle.isEmpty
         suffix = ""
+        boundaryUnchecked = false
         valid = false
         text.string = ""
         request(nil)
@@ -176,12 +178,11 @@ final class HistoryReader: NSObject {
         }
         // Only a known wrap can carry a match across two pages of this cut.
         if scanning && wraps.last == true && end == total {
-            guard let prefix = owner?.livePrefix(at: sequence) else {
-                valid = false
-                report("History changed. Refresh to search the current rows.")
-                return
-            }
-            suffix = prefix
+            // A missing live frame cannot invalidate a retained hit. Keep
+            // looking, but never turn an unchecked boundary into a miss.
+            let prefix = owner?.livePrefix(at: sequence)
+            boundaryUnchecked = prefix == nil
+            suffix = prefix ?? ""
         }
         // Never allow a match starting wholly outside this page.
         let overlap = suffix.unicodeScalars.prefix(max(0, needle.unicodeScalars.count - 1))
@@ -203,7 +204,9 @@ final class HistoryReader: NSObject {
         text.setSelectedRange(range)
         text.scrollRangeToVisible(range)
         let position = "Rows \(start + 1)–\(end) of \(total) retained"
-        if hit && range.length < match.length {
+        if missed && boundaryUnchecked {
+            report("Search incomplete at the live screen. Refresh to try again.")
+        } else if hit && range.length < match.length {
             let whereNext = end == total ? "live screen" : "newer page"
             report("\(position) · match continues on \(whereNext)")
         } else {

@@ -658,6 +658,17 @@ extension KajoApp {
         guard seam.text.selectedRange().length == 3 && !seam.text.string.contains("join-97") else {
             throw KajoError("History included live text outside its rows")
         }
+        // Simulate an unavailable same-revision live grid after requesting
+        // the page. A retained hit must not require that continuation.
+        seam.refresh("000")
+        seam.owner = nil
+        try await wait("retained match without a live continuation") {
+            seam.text.selectedRange().length == 3 || seam.status.stringValue.contains("History changed")
+        }
+        seam.owner = pane
+        guard seam.text.selectedRange().length == 3 else {
+            throw KajoError("Lost a retained hit while the live frame advanced")
+        }
         seam.done()
         try await wait("boundary search closed") { pane.history == nil && pane.window?.firstResponder === pane }
         print("PASS history: retained Unicode, stable selection, same live grid and expired continuation")

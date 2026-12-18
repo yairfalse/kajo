@@ -85,26 +85,32 @@ fn history_browse_does_not_require_a_matching_live_frame() {
 
 #[test]
 fn history_browse_then_search_retains_same_cut_wrap_context() {
-    let (s, mut relay) = session();
-    attached(s, &mut relay, b"observer", Some(b"receipt-v1,history-v1"));
-    say(&mut relay, ROWS, 6, &first_screen());
-    assert_eq!(next(s)["sequence"], 6);
-    for (ask, line) in [
-        (json!({"act":"history","limit":1}), "23"),
-        (
-            json!({"act":"search","limit":1,"sequence":6,"before":1,"text":"123a"}),
-            "01",
-        ),
-    ] {
-        assert_eq!(act(s, ask)["ok"], true);
-        wrapped_reply(&mut relay, 6, line);
-        let page = next(s);
-        assert_eq!(page["lines"], json!([line]));
-        if line == "01" {
-            assert_eq!(page["matches"], json!([0]));
+    for late in [false, true] {
+        let (s, mut relay) = session();
+        attached(s, &mut relay, b"observer", Some(b"receipt-v1,history-v1"));
+        say(&mut relay, ROWS, 6, &first_screen());
+        assert_eq!(next(s)["sequence"], 6);
+        let seq = if late { 7 } else { 6 };
+        for (ask, line) in [
+            (json!({"act":"history","limit":1}), "23"),
+            (
+                json!({"act":"search","limit":1,"sequence":seq,"before":1,"text":"123a"}),
+                "01",
+            ),
+        ] {
+            assert_eq!(act(s, ask)["ok"], true);
+            wrapped_reply(&mut relay, seq, line);
+            let page = next(s);
+            assert_eq!(page["lines"], json!([line]));
+            if line == "01" {
+                assert_eq!(page["matches"], json!([0]));
+            } else if late {
+                say(&mut relay, ROWS, seq, &first_screen());
+                assert_eq!(next(s)["sequence"], seq);
+            }
         }
+        kajo_client_close(s);
     }
-    kajo_client_close(s);
 }
 
 #[test]
