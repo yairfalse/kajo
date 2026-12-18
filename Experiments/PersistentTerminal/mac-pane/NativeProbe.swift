@@ -2,7 +2,7 @@ import AppKit
 
 // Disposable foreground program for --native-load=same. One writer owns
 // the whole stream: scrolling output cannot split an echo escape sequence.
-func runPaneFloodChild() throws {
+func runPaneFloodChild(lag: Bool) throws {
     var mode = termios()
     guard tcgetattr(STDIN_FILENO, &mode) == 0, mode.c_lflag & tcflag_t(ICANON | ECHO) == 0,
           isatty(STDOUT_FILENO) == 1 else { throw KajoError("Expected the probe PTY") }
@@ -11,17 +11,33 @@ func runPaneFloodChild() throws {
     var line = 0, echo = ""
     let end = ContinuousClock.now.advanced(by: .seconds(15))
     while ContinuousClock.now < end {
+        var readable: UInt64?
+        if lag {
+            // Model a busy program finishing output before servicing a key.
+            // Poll rather than read so the byte stays on the PTY throughout.
+            var fd = pollfd(fd: STDIN_FILENO, events: Int16(POLLIN), revents: 0)
+            let result = Darwin.poll(&fd, 1, 0)
+            guard result >= 0 else { throw KajoError("Flood poll failed") }
+            if result > 0 {
+                guard fd.revents == POLLIN else { throw KajoError("Lost probe input") }
+                readable = DispatchTime.now().uptimeNanoseconds
+                line += 1
+                try output.write(contentsOf: Data("\(line)\n".utf8))
+                Thread.sleep(forTimeInterval: 0.004)
+            }
+        }
         var byte: UInt8 = 0
-        let n = Darwin.read(STDIN_FILENO, &byte, 1)
+        let n = lag && readable == nil ? 0 : Darwin.read(STDIN_FILENO, &byte, 1)
         let received = DispatchTime.now().uptimeNanoseconds
-        guard n >= 0 else { throw KajoError("Flood read failed") }
+        guard n >= 0, readable == nil || n == 1 else { throw KajoError("Flood read failed") }
         var batch = ""
         if n == 1 {
             guard byte == 120, echo.count < 40 else { throw KajoError("Unexpected probe input") }
             echo.append("x")
             // A read may end mid-timestamp. Erase the previous terminator
             // before the new prefix so only a complete header can match.
-            batch = "\u{1b}7\u{1b}[H\u{1b}[2K\(echo) \(received);\u{1b}8"
+            let stamp = readable.map { "\($0):\(received)" } ?? String(received)
+            batch = "\u{1b}7\u{1b}[H\u{1b}[2K\(echo) \(stamp);\u{1b}8"
         }
         for _ in 0..<128 {
             line += 1
@@ -29,6 +45,25 @@ func runPaneFloodChild() throws {
         }
         try output.write(contentsOf: Data(batch.utf8))
     }
+}
+
+func checkEchoDraws() throws {
+    let start = ContinuousClock.now
+    var draws = EchoDraws()
+    for (delay, expected) in [(5, true), (8, false)] {
+        draws.submitted(true, direct: true, at: start)
+        let response = start.advanced(by: .milliseconds(delay))
+        guard draws.take(at: start.advanced(by: .milliseconds(2))),
+              draws.take(at: response) == expected, !draws.pending, !draws.take(at: response) else {
+            throw KajoError("Incorrect fast draw for a reader delayed by \(delay) ms")
+        }
+    }
+    draws.submitted(true, direct: false, at: start)
+    guard draws.take(at: start), !draws.take(at: start) else { throw KajoError("Hosted follow-up") }
+    draws.submitted(true, direct: true, at: start)
+    draws.submitted(false, direct: true, at: start)
+    guard !draws.pending else { throw KajoError("Rejected input left a fast draw") }
+    print("PASS one direct follow-up at 5 ms, expired at 8 ms; no hosted follow-up")
 }
 
 extension KajoApp {
@@ -162,11 +197,13 @@ extension KajoApp {
             throw KajoError("Missing probe pane or executable")
         }
         try await wait("sized shell") { pane.atRequestedSize && pane.presented && pane.content.contains("%") }
-        guard let grid = pane.cut?.screen, grid.columns >= 64, grid.rows >= 5,
+        let lag = load == "lag"
+        guard let grid = pane.cut?.screen, grid.columns >= (lag ? 84 : 64), grid.rows >= 5,
               !executable.path.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains)
         else { throw KajoError("Invalid probe grid or path") }
         let path = executable.path.replacingOccurrences(of: "'", with: "'\\''")
-        pane.text("stty -icanon -echo min 0 time 0 && exec '\(path)' --pane-flood-child\r")
+        let child = lag ? "--pane-lag-child" : "--pane-flood-child"
+        pane.text("stty -icanon -echo min 0 time 0 && exec '\(path)' \(child)\r")
         func line(_ frame: ScreenFrame) -> Int? {
             frame.text.dropFirst().dropLast().reversed().lazy.compactMap { Int($0) }.first
         }
@@ -186,7 +223,8 @@ extension KajoApp {
         let schedule = deadline ? "slot_us=97000 phase_us=7450:50:7800" : "period_us=97000"
         print("same grid \(grid.columns)x\(grid.rows) start \(previous) n=40 \(schedule)")
         let columns = "sample wake-us dispatch-us child-us worker-us decode-us main-wait-us draw-us total-us line draws"
-        print(columns + (drawStages ? " accept-to-draw-us fill-us paint-us overlays-us" : ""))
+        print(columns + (drawStages ? " accept-to-draw-us fill-us paint-us overlays-us" : "")
+              + (lag ? " to-readable-us readable-to-read-us" : ""))
         let start = DispatchTime.now().uptimeNanoseconds
         defer { pane.traceHeader = nil }
         for i in 1...40 {
@@ -212,12 +250,23 @@ extension KajoApp {
             let prefix = String(repeating: "x", count: i) + " "
             let draws = pane.traceCount
             var sample: (UInt64, [UInt64], Int, Int, Bool)?
+            var readable: UInt64?
             // Capture the first actual draw, not the latest frame when
             // the main actor happens to resume the polling task.
             pane.traceHeader = { frame, times in
                 guard sample == nil, let header = frame.text.first, header.hasPrefix(prefix),
-                      header.hasSuffix(";"), let read = UInt64(header.dropFirst(prefix.count).dropLast())
-                else { return }
+                      header.hasSuffix(";") else { return }
+                let stamp = header.dropFirst(prefix.count).dropLast()
+                let read: UInt64
+                if lag {
+                    let parts = stamp.split(separator: ":", omittingEmptySubsequences: false)
+                    guard parts.count == 2, let ready = UInt64(parts[0]), let time = UInt64(parts[1]) else { return }
+                    readable = ready
+                    read = time
+                } else {
+                    guard let time = UInt64(stamp) else { return }
+                    read = time
+                }
                 sample = (read, times, line(frame) ?? -1, pane.traceCount - draws, visible())
             }
             let sent = DispatchTime.now().uptimeNanoseconds
@@ -235,13 +284,19 @@ extension KajoApp {
             if drawStages {
                 for j in 3...6 { row += " \((t[j] - t[j - 1]) / 1000)" }
             }
+            if lag {
+                guard let readable, readable >= sent, read >= readable + 4_000_000 else {
+                    throw KajoError("Invalid slow reader at \(i)")
+                }
+                row += " \((readable - sent) / 1000) \((read - readable) / 1000)"
+            }
             print(row)
             previous = number
         }
     }
 
     private func verifyLoad(_ window: NSWindow, _ load: String) async throws {
-        if ["same", "draw", "deadline"].contains(load) {
+        if ["same", "draw", "deadline", "lag"].contains(load) {
             return try await verifySamePane(window, load: load)
         }
         if load == "fixed" { return try await verifyFixedOutput(window) }
@@ -435,6 +490,7 @@ extension KajoApp {
         pane.copySelection(to: board)
         guard board.string(forType: .string) == draft else { throw KajoError("Copy changed Unicode") }
         guard let frame = pane.cut else { throw KajoError("Missing live frame") }
+        try checkEchoDraws()
         try checkQueuedEcho(origin, frame, board)
         pane.keyDown(with: erase)
         try await wait("erase before paste") { !pane.content.contains(draft) }
@@ -560,10 +616,11 @@ extension KajoApp {
             view.displayIfNeeded()
             guard !view.needsDisplay else { throw KajoError("Probe canvas was not clean") }
             if paste { view.pasteText(from: board) } else { view.text("x") }
-            guard let until = view.followUpUntil else { throw KajoError("Input not queued") }
+            let queued = view.echoDraws
+            guard queued.awaitingEcho, queued.followUpUntil != nil else { throw KajoError("Input not queued") }
             view.accept(frame, event: [:])
             guard view.cut?.id == frame.id, view.needsDisplay else { throw KajoError("Earlier output lost damage") }
-            guard view.awaitingEcho, view.followUpUntil == until else {
+            guard view.echoDraws == queued else {
                 throw KajoError("Earlier output consumed a fast draw (paste: \(paste))")
             }
             // Empty the unstarted worker's queue. Now only the frame
@@ -572,11 +629,15 @@ extension KajoApp {
             view.displayIfNeeded()
             guard !view.worker.hasQueuedText, !view.needsDisplay else { throw KajoError("Probe did not drain") }
             view.accept(frame, event: ["coalesce": true])
-            guard view.needsDisplay, view.awaitingEcho, view.followUpUntil == until else {
+            guard view.needsDisplay, view.echoDraws == queued else {
                 throw KajoError("A frame due during the write consumed a fast draw or lost damage")
             }
             view.accept(frame, event: [:])
-            guard !view.awaitingEcho else { throw KajoError("An ordinary read did not resume fast drawing") }
+            guard !view.echoDraws.awaitingEcho, view.echoDraws.followUpUntil == queued.followUpUntil else {
+                throw KajoError("An ordinary read did not resume fast drawing")
+            }
+            view.accept(frame, event: [:])
+            guard !view.echoDraws.pending else { throw KajoError("Fast follow-up was renewed") }
         }
         print("PASS a frame due during the write preserves the next fast draw")
         print("PASS queued text and paste preserve both fast draws without losing earlier damage")
