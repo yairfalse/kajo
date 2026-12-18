@@ -324,8 +324,17 @@ impl Frames {
         }
         if let Some(next) = self.next
             && now < next
-            && (!output || soon < next)
         {
+            if output && next <= soon {
+                // Flush the near-due frame now, but don't count it as
+                // the response. Even the next read can be queued output.
+                // Allow for the synchronous AppKit draw in the handoff.
+                // Like GhostPane, bound the opportunity to 4 ms. This
+                // doesn't delay a read or start a timer for a quiet PTY.
+                self.damage = Damage::AwaitingRead(now + Duration::from_millis(4));
+                self.next = None;
+                return true;
+            }
             self.damage = if output {
                 Damage::AfterWrite
             } else {
@@ -670,6 +679,42 @@ mod tests {
         // full frame interval waiting for it, or unpace the whole flood.
         assert!(frames.ready(due + Duration::from_micros(100), true, false));
         assert!(!frames.ready(due + Duration::from_millis(1), true, false));
+    }
+
+    #[test]
+    fn a_write_just_before_the_deadline_can_beat_the_echo_twice() {
+        let t = Instant::now();
+        let mut frames = Frames::default();
+        assert!(frames.ready(t, true, false));
+        assert!(!frames.ready(t, true, false));
+        let write = t + Duration::from_micros(7820);
+        // The near-due frame and a fresh read both contain older output.
+        assert!(frames.after_write(write, true));
+        assert_eq!(frames.timeout(write, 500), 500);
+        assert!(frames.ready(write + Duration::from_micros(307), true, false));
+        // The child only read the key after those two frames.
+        assert!(frames.ready(write + Duration::from_micros(550), true, false));
+        assert!(!frames.ready(write + Duration::from_millis(1), true, false));
+    }
+
+    #[test]
+    fn painting_a_near_due_frame_does_not_consume_the_fast_follow_up() {
+        for (delay, follow_up) in [(1200, true), (4000, false)] {
+            let t = Instant::now();
+            let mut frames = Frames::default();
+            assert!(frames.ready(t, true, false));
+            let write = t + Duration::from_micros(7800);
+            assert!(frames.after_write(write, true));
+            // The synchronous handoff can include painting the first frame.
+            let resumed = write + Duration::from_micros(delay);
+            assert!(!frames.ready(resumed, false, false));
+            assert!(frames.ready(resumed, true, false));
+            assert_eq!(
+                frames.ready(resumed + Duration::from_micros(100), true, false),
+                follow_up
+            );
+            assert!(!frames.ready(resumed + Duration::from_millis(1), true, false));
+        }
     }
 
     #[test]

@@ -57,7 +57,8 @@ probe](performance/mac-cpu.md) measures a million lines through the final draw.
 The [same-pane probe](performance/mac-flood-echo.md) follows each input through
 the foreground program to its drawn echo while that program floods the pane.
 The [drawing breakdown](performance/mac-draw.md) separates the time before
-AppKit starts drawing from the painter call.
+AppKit starts drawing from the painter call. The [handoff measurements](performance/mac-draw.md#when-the-worker-is-waiting-for-its-own-view)
+show how queued input and near-due frames affect echo latency.
 Run `make test-desktop test-terminal`
 separately to check the shipping app.
 
