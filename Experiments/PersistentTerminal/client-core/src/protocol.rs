@@ -244,19 +244,16 @@ impl HistoryPage {
         let mut group = String::new();
         let mut offsets = vec![];
         for (i, line) in self.lines.iter().enumerate() {
-            offsets.push((group.len(), self.start + i as u32));
+            offsets.push((group.len(), line.len(), self.start + i as u32));
             group.push_str(line);
             if !self.wraps[i] || i + 1 == self.lines.len() {
-                let boundary = group.len();
                 if self.wraps[i] {
                     group.push_str(&self.continuation);
                 }
-                for (pos, _) in group.match_indices(needle) {
-                    if pos >= boundary {
-                        break;
-                    }
-                    let row = offsets[offsets.partition_point(|(at, _)| *at <= pos) - 1].1;
-                    if result.last() != Some(&row) {
+                // One hit per starting row, including overlaps with a
+                // match that started on a previous soft-wrapped row.
+                for &(at, len, row) in &offsets {
+                    if group[at..].find(needle).is_some_and(|p| p < len) {
                         result.push(row)
                     }
                 }
@@ -389,6 +386,19 @@ impl Receipt {
 #[cfg(test)]
 mod text_only {
     use super::*;
+    #[test]
+    fn history_matches_starting_on_each_row_even_when_they_overlap() {
+        let page = HistoryPage {
+            sequence: 4,
+            total: 17,
+            start: 15,
+            lines: vec!["界".into(), "界界".into()],
+            wraps: vec![true, false],
+            continuation: String::new(),
+        };
+        assert_eq!(page.matches("界界"), [15, 16]);
+    }
+
     #[test]
     fn only_text_is_submittable_with_newline_return_and_tab() {
         for ok in [

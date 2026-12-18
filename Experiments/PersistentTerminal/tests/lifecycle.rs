@@ -3367,6 +3367,9 @@ fn history_while_streaming_keeps_observers_read_only_and_receipts_live() -> R<()
     })?;
     a.act(more)?;
     assert_eq!(a.until("history")?["status"], "expired");
+    let before = a.screen.borrow().as_ref().unwrap()["sequence"]
+        .as_u64()
+        .unwrap();
     let mut samples = vec![];
     for i in 0..20 {
         a.act(search.clone())?;
@@ -3398,6 +3401,10 @@ fn history_while_streaming_keeps_observers_read_only_and_receipts_live() -> R<()
         );
         assert_eq!(b.until("history")?["status"], "ready");
     }
+    let after = a.screen.borrow().as_ref().unwrap()["sequence"]
+        .as_u64()
+        .unwrap();
+    assert!(after > before, "live observer stalled during paging");
     println!("history_load_receipt_us={samples:?}");
     submit(23, "touch done; stty size > after\n")?;
     assert_eq!(l.file("before")?, l.file("after")?);
@@ -3405,7 +3412,6 @@ fn history_while_streaming_keeps_observers_read_only_and_receipts_live() -> R<()
 }
 
 #[test]
-
 fn through_the_binding_an_app_sees_the_screen_watch_sees_at_the_same_sequence() -> R<()> {
     let l = lab("bw")?;
     let id = l.cli(&["create", "bound", l.d.to_str().unwrap()])?;

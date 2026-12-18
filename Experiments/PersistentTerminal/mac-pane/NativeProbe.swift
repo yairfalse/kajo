@@ -610,12 +610,14 @@ extension KajoApp {
         guard let screen = pane.cut?.screen, !pane.content.contains(query) else {
             throw KajoError("History fixture is still live")
         }
-        // A live occurrence must not hide an older one behind Find's wrap.
+        // A pre-existing selection must not skip the live match; the live
+        // match must not hide an older one behind Find's wrap.
         pane.text("printf 'build-error-界-%d\\n' 97\r")
         try await wait("live occurrence") { pane.content.contains(query) }
         let deck = model.terminals
         deck.showFind()
         deck.findQuery = query
+        pane.selectAll(nil)
         deck.find(forward: true)
         guard pane.selection == query else { throw KajoError("Live Find missed the first match") }
         deck.find(forward: true)

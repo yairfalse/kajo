@@ -699,7 +699,8 @@ final class TerminalDeck: ObservableObject {
 #if KAJO_NATIVE
         if let native = active.native {
             let hasHistory = native.scrollback > 0 && !active.finished
-            found = native.find(findQuery, forward: forward, wrap: !hasHistory)
+            let continuing = selectedFindMatch && native.selection == findQuery
+            found = native.find(findQuery, forward: forward, wrap: !hasHistory || !continuing)
             if !found, hasHistory {
                 let query = findQuery
                 dismissFind(restoreFocus: false)

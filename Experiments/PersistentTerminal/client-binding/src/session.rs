@@ -63,6 +63,7 @@ struct State {
     handle: String,
     search: Option<String>,
     history: Option<Value>,
+    last_was_history: bool,
     /// Nothing more will arrive, and why.
     gone: Option<String>,
 }
@@ -353,10 +354,17 @@ impl Session {
             if let Some(e) = st.pending.pop_front() {
                 return e;
             }
-            if let Some(page) = st.history.take() {
+            // Alternate if both are ready. Neither continuous output nor a
+            // caller paging without a pause can starve the other channel.
+            let live = st.screen && !st.core.awaiting_confirmation();
+            if (!live || !st.last_was_history)
+                && let Some(page) = st.history.take()
+            {
+                st.last_was_history = true;
                 return page;
             }
-            if st.screen && !st.core.awaiting_confirmation() {
+            if live {
+                st.last_was_history = false;
                 st.screen = false;
                 // A failed bootstrap has no image. Keep the native view's last
                 // screen in place and report the failure through disconnected.
