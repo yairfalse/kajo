@@ -51,9 +51,10 @@ out waiting for initial scrolling. Both were excluded in full and
 replaced. Exploratory and instrumented runs are separate.
 
 These widely spaced inputs do not exercise overlapping writes. A later
-regression test covers a second write 2.1 or 4 ms after the first:
+regression test covers a second write 2.1 or 4.5 ms after the first:
 intervening frames must not postpone the original 5.5 ms deadline.
-The worker now retains that deadline until due or activity changes.
+The worker retains that deadline until due or activity changes, and
+keeps the second write's 2 ms check even if it falls after that frame.
 
 Times in ms from scheduled input through first matching draw, not
 scanout. Nearest-rank percentiles pool complete inputs. Worker >6 counts

@@ -340,8 +340,7 @@ impl Frames {
         // Scheduling is not delivery: another write can replace next
         // before the deadline. Keep capping until due or activity changes.
         self.late_check = self.late_check.filter(|at| now < *at);
-        if self.recheck.is_none()
-            && let Some(at) = self.late_check
+        if let Some(at) = self.late_check
             && self.next.is_some_and(|next| at < next)
         {
             self.next = Some(at);
@@ -377,12 +376,12 @@ impl Frames {
         // Only pending output establishes a flood. Writes queued behind
         // this one must neither cancel the first check nor move it later.
         if self.damage == Damage::Output && self.recheck.is_none_or(|at| at <= now) {
-            let late = self
-                .late_check
-                .filter(|at| now < *at)
-                .unwrap_or(now + Duration::from_micros(5500));
-            self.recheck = Some(late.min(now + Duration::from_millis(2)));
-            self.late_check = Some(late);
+            // A previous late check may fall before this early check.
+            // Keep both: the intervening frame can predate the new echo.
+            self.recheck = Some(now + Duration::from_millis(2));
+            if self.late_check.is_none_or(|at| at <= now) {
+                self.late_check = Some(now + Duration::from_micros(5500));
+            }
         }
         // During a burst even a read just after writing can contain
         // older output. Pull the next frame forward to gather the echo.
@@ -903,7 +902,7 @@ mod tests {
     fn another_write_cannot_postpone_a_reserved_late_frame() {
         let t = Instant::now();
         let at = |us: u64| t + Duration::from_micros(1000 + us);
-        for (pending, second) in [(false, 2100), (true, 2100), (true, 4000)] {
+        for (pending, second) in [(false, 2100), (true, 2100), (true, 4500)] {
             let mut frames = Frames::default();
             assert!(frames.ready(t, true, false));
             assert!(!frames.presented(t, 0b110, 3, 2));
@@ -928,6 +927,13 @@ mod tests {
             assert!(!frames.ready(at(5499), true, false));
             assert!(frames.ready(at(5500), false, false));
             assert!(!frames.presented(at(5500), 0b110, 3, 2));
+            if second == 4500 {
+                // A late frame for the first key can precede the second echo.
+                assert!(frames.reserve_draw);
+                assert!(!frames.ready(at(5800), true, false));
+                assert!(frames.ready(at(6500), false, false));
+                assert!(!frames.reserve_draw);
+            }
         }
     }
 

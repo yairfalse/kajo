@@ -1,17 +1,19 @@
 import AppKit
 
 // A PTY read can predate the echo. A direct pane has one follow-up
-// and can reserve one draw per distinct flood check, in order.
+// and can reserve one draw per distinct flood check, in either order.
 struct EchoDraws: Equatable {
     enum Check: String { case none, early, late }
     private(set) var awaitingEcho = false
     private(set) var followUpUntil: ContinuousClock.Instant?
-    private var reserved = Check.none
+    private var earlyReserved = false
+    private var lateReserved = false
     var pending: Bool { awaitingEcho || followUpUntil != nil }
 
     mutating func submitted(_ queued: Bool, direct: Bool, at now: ContinuousClock.Instant = .now) {
         awaitingEcho = queued
-        reserved = .none
+        earlyReserved = false
+        lateReserved = false
         followUpUntil = queued && direct ? now.advanced(by: .milliseconds(8)) : nil
     }
 
@@ -21,9 +23,10 @@ struct EchoDraws: Equatable {
             return true
         }
         let valid = followUpUntil.map { now < $0 } ?? false
-        let advances = reserve == .early ? reserved == .none : reserve == .late && reserved != .late
-        if valid && advances {
-            reserved = reserve
+        if valid && reserve == .early && !earlyReserved {
+            earlyReserved = true
+        } else if valid && reserve == .late && !lateReserved {
+            lateReserved = true
         } else {
             followUpUntil = nil
         }

@@ -103,6 +103,13 @@ func checkEchoDraws() throws {
               draws.take(at: start.advanced(by: .milliseconds(delay)), reserve: .late) == expected,
               !draws.pending else { throw KajoError("Incorrect late flood draw or renewed window") }
     }
+    // A previous write's late check can precede this write's early one.
+    draws.submitted(true, direct: true, at: start)
+    guard draws.take(at: start),
+          draws.take(at: start.advanced(by: .microseconds(700)), reserve: .late),
+          draws.take(at: start.advanced(by: .milliseconds(1)), reserve: .early),
+          draws.take(at: start.advanced(by: .milliseconds(2)), reserve: .late),
+          !draws.pending else { throw KajoError("Overlapping writes lost or renewed a draw") }
     draws.submitted(true, direct: false, at: start)
     guard draws.take(at: start), !draws.take(at: start) else { throw KajoError("Hosted follow-up") }
     draws.submitted(true, direct: true, at: start)
