@@ -1374,7 +1374,7 @@ mod vt_check {
             limit: 32,
         };
         let page = q.read(&history_reply(&term, 1, q)).unwrap();
-        assert!(page.matches("hide").is_empty());
+        assert!(page.matches("hide").unwrap().is_empty());
         assert_eq!(page.lines[0], "left      right");
     }
 
@@ -1392,8 +1392,8 @@ mod vt_check {
         let bytes = history_reply(&term, 2, q);
         let page = q.read(&bytes).unwrap();
         assert_eq!(page.lines[0], "abcdefgh界");
-        assert_eq!(page.matches("界error"), [0]);
-        assert!(page.matches("errornext").is_empty());
+        assert_eq!(page.matches("界error").unwrap(), [0]);
+        assert!(page.matches("errornext").unwrap().is_empty());
         assert!(page.wraps[0]);
         for n in 0..bytes.len() {
             assert!(q.read(&bytes[..n]).is_err());

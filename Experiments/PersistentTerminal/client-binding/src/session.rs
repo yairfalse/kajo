@@ -446,11 +446,18 @@ impl State {
             Event::Page => {
                 // A browse can be followed by a search on the next page.
                 if let Some(page) = self.core.history.receive(&p, Some(&self.core.replica)) {
-                    let mut event = match page {
+                    let result = page.and_then(|page| {
+                        let hits = self
+                            .search
+                            .as_deref()
+                            .map(|q| page.matches(q))
+                            .transpose()?;
+                        Ok((page, hits))
+                    });
+                    let mut event = match result {
                         Err(protocol::HistoryError::Expired) => json!({"status":"expired"}),
                         Err(protocol::HistoryError::Unavailable) => json!({"status":"unavailable"}),
-                        Ok(page) => {
-                            let hits = self.search.as_deref().map(|q| page.matches(q));
+                        Ok((page, hits)) => {
                             json!({"status":if page.total == 0 {"empty"} else {"ready"},
                                 "start":page.start, "total":page.total, "sequence":page.sequence,
                                 "partial":page.partial(), "lines":page.lines, "wraps":page.wraps, "matches":hits})

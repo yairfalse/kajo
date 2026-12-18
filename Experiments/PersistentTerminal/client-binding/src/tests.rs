@@ -31,6 +31,58 @@ fn act(s: u64, intent: Value) -> Value {
 fn next(s: u64) -> Value {
     take(kajo_client_next(s, 2000))
 }
+fn wrapped_reply(relay: &mut UnixStream, seq: u64, line: &str) {
+    let q = expect(relay, protocol::PAGE);
+    let mut bytes = q[..8].to_vec();
+    bytes.push(0);
+    bytes.extend(seq.to_le_bytes());
+    bytes.extend(2u32.to_le_bytes());
+    bytes.push(1);
+    bytes.extend((line.len() as u16).to_le_bytes());
+    bytes.extend(line.as_bytes());
+    say(relay, protocol::PAGE, 0, &bytes);
+}
+
+#[test]
+fn history_browse_does_not_require_a_matching_live_frame() {
+    let (s, mut relay) = session();
+    attached(s, &mut relay, b"observer", Some(b"receipt-v1,history-v1"));
+    say(&mut relay, ROWS, 6, &first_screen());
+    assert_eq!(next(s)["sequence"], 6);
+    // History is already at 7. A browse and a retained-only match
+    // are valid; a possible match into the unseen frame is not.
+    for (ask, line, expected) in [
+        (json!({"act":"history", "limit":1}), "23", "ready"),
+        (
+            json!({"act":"search", "limit":1, "sequence":7, "before":1, "text":"123a"}),
+            "01",
+            "expired",
+        ),
+        (
+            json!({"act":"search", "limit":1, "text":"23"}),
+            "23",
+            "ready",
+        ),
+        (
+            json!({"act":"search", "limit":1, "text":"other"}),
+            "23",
+            "ready",
+        ),
+    ] {
+        assert_eq!(act(s, ask.clone())["ok"], true);
+        wrapped_reply(&mut relay, 7, line);
+        let page = next(s);
+        assert_eq!(page["status"], expected, "{page}");
+        if expected == "ready" {
+            assert_eq!(page["lines"], json!([line]));
+            if ask["text"] == "23" {
+                assert_eq!(page["matches"], json!([1]));
+            }
+        }
+    }
+    kajo_client_close(s);
+}
+
 #[test]
 fn history_browse_then_search_retains_same_cut_wrap_context() {
     let (s, mut relay) = session();
@@ -45,14 +97,7 @@ fn history_browse_then_search_retains_same_cut_wrap_context() {
         ),
     ] {
         assert_eq!(act(s, ask)["ok"], true);
-        let q = expect(&mut relay, protocol::PAGE);
-        let mut bytes = q[..8].to_vec();
-        bytes.push(0);
-        bytes.extend(6u64.to_le_bytes());
-        bytes.extend(2u32.to_le_bytes());
-        bytes.extend([1, 2, 0]);
-        bytes.extend(line.as_bytes());
-        say(&mut relay, protocol::PAGE, 0, &bytes);
+        wrapped_reply(&mut relay, 6, line);
         let page = next(s);
         assert_eq!(page["lines"], json!([line]));
         if line == "01" {

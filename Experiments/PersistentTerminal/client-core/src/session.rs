@@ -64,7 +64,49 @@ pub struct History {
     ticket: u64,
     pending: Option<HistoryRequest>,
     cut: Option<(u64, u32)>,
-    prefix: Option<(u32, String)>,
+    prefix: Option<(u32, String, bool)>,
+}
+
+// Only the first logical line can continue a retained soft wrap.
+fn live_prefix(replica: &Replica) -> Result<String, HistoryError> {
+    let mut prefix = String::new();
+    let grid = replica.grid();
+    for row in &grid.rows {
+        let mut wraps = false;
+        let mut end = prefix.len();
+        crate::wire::read_cells(row, grid.meta[0], |x, width, flags, glyph, _, _| {
+            if x == 0 {
+                wraps = flags & (1 << 15) != 0;
+            }
+            if width < 2 {
+                let blank = glyph.is_empty() || flags & 32 != 0;
+                if prefix.len() < 512 {
+                    if blank {
+                        prefix.push(' ');
+                        if width == 1 {
+                            prefix.push(' ');
+                        }
+                    } else {
+                        prefix.push_str(glyph);
+                    }
+                }
+                // Scan through the last cell even after the prefix fills:
+                // a later glyph makes preceding spaces significant.
+                if !blank && !glyph.trim_end_matches(' ').is_empty() {
+                    end = prefix.len();
+                }
+            }
+        })
+        .map_err(|_| HistoryError::Unavailable)?;
+        if !wraps {
+            prefix.truncate(end);
+            break;
+        }
+        if prefix.len() >= 512 {
+            break;
+        }
+    }
+    Ok(prefix)
 }
 
 impl History {
@@ -119,11 +161,12 @@ impl History {
                 return Err(HistoryError::Expired);
             }
             self.cut = Some((page.sequence, page.total));
-            if let Some((at, text)) = self.prefix.take()
+            if let Some((at, text, missing_live)) = self.prefix.take()
                 && request.before == at
                 && page.wraps.last() == Some(&true)
             {
                 page.continuation = text;
+                page.missing_live = missing_live;
             } else if let Some(replica) = live
                 && page.start + page.lines.len() as u32 == page.total
                 && page.wraps.last() == Some(&true)
@@ -131,44 +174,11 @@ impl History {
                 if replica.status() != (Status::Live { seq: page.sequence })
                     || replica.grid().meta[4] != 0
                 {
-                    return Err(HistoryError::Expired);
-                }
-                // Include only same-cut search context, never live cells in a returned line.
-                let grid = replica.grid();
-                for row in &grid.rows {
-                    let mut wraps = false;
-                    let mut end = page.continuation.len();
-                    crate::wire::read_cells(row, grid.meta[0], |x, width, flags, glyph, _, _| {
-                        if x == 0 {
-                            wraps = flags & (1 << 15) != 0;
-                        }
-                        if width < 2 {
-                            let blank = glyph.is_empty() || flags & 32 != 0;
-                            if page.continuation.len() < 512 {
-                                if blank {
-                                    page.continuation.push(' ');
-                                    if width == 1 {
-                                        page.continuation.push(' ');
-                                    }
-                                } else {
-                                    page.continuation.push_str(glyph);
-                                }
-                            }
-                            // Scan through the last cell even after the prefix fills:
-                            // a later glyph makes preceding spaces significant.
-                            if !blank && !glyph.trim_end_matches(' ').is_empty() {
-                                end = page.continuation.len();
-                            }
-                        }
-                    })
-                    .map_err(|_| HistoryError::Unavailable)?;
-                    if !wraps {
-                        page.continuation.truncate(end);
-                        break;
-                    }
-                    if page.continuation.len() >= 512 {
-                        break;
-                    }
+                    // This is still a valid browse. Defer expiry until a
+                    // search actually needs the missing part of the wrap.
+                    page.missing_live = true;
+                } else {
+                    page.continuation = live_prefix(replica)?;
                 }
             }
             // A search term is bounded to 512 UTF-8 bytes. Keep at most
@@ -180,10 +190,15 @@ impl History {
                     break;
                 }
             }
-            if page.wraps.iter().all(|w| *w) {
+            let continues = page.wraps.iter().all(|w| *w);
+            if continues {
                 prefix.push_str(&page.continuation);
             }
-            self.prefix = Some((page.start, prefix.chars().take(512).collect()));
+            self.prefix = Some((
+                page.start,
+                prefix.chars().take(512).collect(),
+                continues && page.missing_live,
+            ));
             Ok(page)
         });
         if result.is_err() {

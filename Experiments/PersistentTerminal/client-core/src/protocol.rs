@@ -133,6 +133,7 @@ pub struct HistoryPage {
     pub wraps: Vec<bool>,
     // Search context only: never append it to the displayed page.
     pub(crate) continuation: String,
+    pub(crate) missing_live: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -209,6 +210,7 @@ impl HistoryRequest {
             lines: vec![],
             wraps: vec![],
             continuation: String::new(),
+            missing_live: false,
         };
         let mut rest = &b[21..];
         for _ in range {
@@ -239,7 +241,7 @@ impl HistoryPage {
 
     /// Literal matches start on physical rows; only known soft wraps
     /// allow a match to continue on the following row.
-    pub fn matches(&self, needle: &str) -> Vec<u32> {
+    pub fn matches(&self, needle: &str) -> Result<Vec<u32>, HistoryError> {
         let mut result = vec![];
         let mut group = String::new();
         let mut offsets = vec![];
@@ -254,14 +256,23 @@ impl HistoryPage {
                 // match that started on a previous soft-wrapped row.
                 for &(at, len, row) in &offsets {
                     if group[at..].find(needle).is_some_and(|p| p < len) {
-                        result.push(row)
+                        result.push(row);
+                    } else if self.wraps[i] && self.missing_live {
+                        // Only a proper prefix of the needle ending exactly at
+                        // the missing frame can change this row's result.
+                        let first = group.len().saturating_sub(needle.len().saturating_sub(1));
+                        if (at.max(first)..at + len)
+                            .any(|p| needle.as_bytes().starts_with(&group.as_bytes()[p..]))
+                        {
+                            return Err(HistoryError::Expired);
+                        }
                     }
                 }
                 offsets.clear();
                 group.clear();
             }
         }
-        result
+        Ok(result)
     }
 }
 
@@ -395,8 +406,9 @@ mod text_only {
             lines: vec!["界".into(), "界界".into()],
             wraps: vec![true, false],
             continuation: String::new(),
+            missing_live: false,
         };
-        assert_eq!(page.matches("界界"), [15, 16]);
+        assert_eq!(page.matches("界界").unwrap(), [15, 16]);
     }
 
     #[test]
