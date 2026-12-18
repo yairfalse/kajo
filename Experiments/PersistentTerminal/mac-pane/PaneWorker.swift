@@ -23,6 +23,12 @@ final class PaneWorker: @unchecked Sendable {
             // Two pointer-only changes must not clear a selection or
             // consume an echo draw by inventing content damage.
             if (prior.event["changed"] as? [NSNumber])?.isEmpty != true {
+                // A pointer-only update doesn't make the older damage
+                // an echo. Keep its draw hints until new rows arrive.
+                if (event["changed"] as? [NSNumber])?.isEmpty == true {
+                    if prior.event["coalesce"] as? Bool == true { event["coalesce"] = true }
+                    if event["reserve_draw"] == nil { event["reserve_draw"] = prior.event["reserve_draw"] }
+                }
                 event.removeValue(forKey: "changed")
             }
             return true

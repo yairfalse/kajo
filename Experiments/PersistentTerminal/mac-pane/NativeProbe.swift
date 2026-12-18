@@ -854,10 +854,18 @@ extension KajoApp {
             }
             var dirty = first
             dirty.event["changed"] = [0]
-            guard pointer.replace(dirty), pointer.replace(pointer), pointer.event["changed"] == nil else {
+            dirty.event["coalesce"] = true
+            guard pointer.replace(dirty), pointer.event["changed"] == nil else {
                 throw KajoError("Combined frames forgot earlier damage")
             }
             view.accept(frame, event: pointer.event)
+            guard view.echoDraws == queued else { throw KajoError("A pointer spent a newer key's echo draw") }
+            var fresh = first
+            fresh.event["changed"] = [1]
+            guard fresh.replace(pointer), fresh.event["changed"] == nil else {
+                throw KajoError("Fresh output forgot pending damage")
+            }
+            view.accept(frame, event: fresh.event)
             guard !view.echoDraws.awaitingEcho, view.echoDraws.followUpUntil == queued.followUpUntil else {
                 throw KajoError("An ordinary read did not resume fast drawing")
             }
