@@ -318,7 +318,7 @@ struct Frames {
     // pull one more projection forward, without waking a quiet PTY.
     recheck: Option<Instant>,
     reserve_draw: bool,
-    last_rows: u64,
+    last_activity: (u64, u16),
     late_check: Option<Instant>,
 }
 
@@ -331,10 +331,13 @@ impl Frames {
     fn presented(&mut self, now: Instant, rows: u64, height: u16, cursor: u16) -> bool {
         // A cut between text and newline can include the cursor's row
         // or leave it blank. Compare activity, not the exact paint list.
-        let cursor = 1u64 << cursor;
-        let rows = rows | cursor;
-        let previous = std::mem::replace(&mut self.last_rows, rows);
-        if rows != previous || rows == cursor || rows == (1u64 << height) - 1 {
+        // A moving cursor damages both its old and new rows; require
+        // a stable cursor row too, even if those two dirty bits repeat.
+        let cursor_bit = 1u64 << cursor;
+        let rows = rows | cursor_bit;
+        let activity = (rows, cursor);
+        let previous = std::mem::replace(&mut self.last_activity, activity);
+        if activity != previous || rows == cursor_bit || rows == (1u64 << height) - 1 {
             self.late_check = None;
         }
         // Scheduling is not delivery: another write can replace next
@@ -896,6 +899,24 @@ mod tests {
                 assert!(frames.ready(at(13500), false, false));
             }
         }
+    }
+
+    #[test]
+    fn a_cursor_bouncing_between_rows_is_not_a_scrolling_region() {
+        let t = Instant::now();
+        let mut frames = Frames::default();
+        assert!(frames.ready(t, true, false));
+        assert!(!frames.presented(t, 0b110, 3, 1));
+        assert!(!frames.ready(t, true, false));
+        let write = t + Duration::from_millis(1);
+        assert!(!frames.after_write(write, true));
+        // The painter must refresh both the old and new cursor rows.
+        for (us, cursor) in [(250, 2), (700, 1), (2000, 2)] {
+            let now = write + Duration::from_micros(us);
+            assert!(frames.ready(now, true, false));
+            assert!(!frames.presented(now, 0b110, 3, cursor));
+        }
+        assert!(!frames.ready(write + Duration::from_micros(5500), true, false));
     }
 
     #[test]

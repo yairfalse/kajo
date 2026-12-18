@@ -35,8 +35,10 @@ new timer.
 
 A cut before or after a newline can include or omit the cursor row.
 Count that row consistently when comparing activity; never change
-actual paint damage. Cursor-only and whole-screen activity do not
-qualify. A changed set cancels the extra chance even if it wasn't an
+actual paint damage. A cursor moving between rows repaints both. The
+final guard requires a stable cursor row as well as a stable partial
+region, excluding cursor-only and whole-screen activity. A change
+cancels the extra chance even if it wasn't an
 echo. An echo inside the same region can cost an unnecessary frame.
 There is no PTY acknowledgement, text matching or special row number
 in the scheduler.
