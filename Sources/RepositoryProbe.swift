@@ -58,7 +58,10 @@ extension KajoApp {
             .flatMap { $0.hasPrefix("/") ? URL(fileURLWithPath: $0, isDirectory: true) : nil } ?? fixture
         func repository(_ name: String, _ history: [[String]]) throws -> String {
             let path = parent.appendingPathComponent(name).path
-            try FileManager.default.createDirectory(atPath: path + "/src", withIntermediateDirectories: true)
+            // Even an explicitly chosen demo parent may already contain a checkout.
+            try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: false)
+            try FileManager.default.createDirectory(atPath: path + "/src", withIntermediateDirectories: false)
             for arguments in history {
                 try Probe.gitFixture(in: URL(fileURLWithPath: path), arguments: arguments)
             }

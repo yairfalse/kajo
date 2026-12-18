@@ -355,11 +355,12 @@ test-desktop: build .build/kajo-tests
 test-terminal: build
 ifeq ($(KAJO_ENGINE),ghostty)
 	cmp $(CLI) $(DESKTOP_BIN)/kajo-cli
-	$(DESKTOP_BIN)/kajo --native-probe
 	$(DESKTOP_BIN)/kajo --workspace-probe
 	$(DESKTOP_BIN)/kajo --repository-probe
 	$(DESKTOP_BIN)/kajo --shortcut-probe
 	$(DESKTOP_BIN)/kajo --deck-probe
+	# Keep visible echo sampling away from the test-desktop launch/quit cycle.
+	$(DESKTOP_BIN)/kajo --native-probe
 else
 	$(APP_EXECUTABLE) --terminal-probe
 	$(APP_EXECUTABLE) --launch-probe
