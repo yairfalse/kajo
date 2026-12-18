@@ -16,7 +16,7 @@ output can still wait. No change to hosted rendering or the default app.
 ## Reproduce
 
 Build the [native pane](../terminal.md#opt-in-appkit-pane-100) and leave
-its window visible:
+its window visible and active:
 
 ```sh
 /usr/bin/time -p .build/kajo-mac-pane --native-load=same
@@ -41,7 +41,9 @@ M4 Pro, macOS 27.2.1, 2×, one 110×34 pane. Both optimized binaries use
 the same Swift probe linked to the direct worker at `f9e38bc` (old) or
 the updated worker (new). Six runs per build, alternating which ran first.
 All 480 input slots completed. Nearest-rank percentiles pool 240 samples
-per build; the per-run values below show the spread.
+per build; the per-run values below show the spread. These runs verified
+visibility and the pane's first-responder status, not whether the window
+was key. The probe now also rejects inactive windows.
 
 | Scheduled input to draw | Old | New |
 |---|---:|---:|

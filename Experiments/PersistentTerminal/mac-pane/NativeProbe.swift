@@ -174,7 +174,7 @@ extension KajoApp {
             return frame.text.first == "ready" && (line(frame) ?? 0) > 10000
         }
         func visible() -> Bool {
-            window.occlusionState.contains(.visible) && window.firstResponder === pane
+            window.isKeyWindow && window.occlusionState.contains(.visible) && window.firstResponder === pane
                 && pane.window === window && pane.cut?.screen.columns == grid.columns
                 && pane.cut?.screen.rows == grid.rows
         }
@@ -188,7 +188,10 @@ extension KajoApp {
             let due = start + UInt64(i) * 97_000_000
             guard DispatchTime.now().uptimeNanoseconds < due else { throw KajoError("Missed slot \(i)") }
             let wake = await inputSlot(due)
-            guard visible() else { throw KajoError("Lost visible pane before \(i)") }
+            guard visible() else {
+                throw KajoError("Sample \(i): key \(window.isKeyWindow), visible \(window.occlusionState.contains(.visible)), "
+                    + "focused \(window.firstResponder === pane)")
+            }
             let prefix = String(repeating: "x", count: i) + " "
             let draws = pane.traceCount
             var sample: (UInt64, [UInt64], Int, Int, Bool)?
