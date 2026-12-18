@@ -264,7 +264,8 @@ extension KajoApp {
         try await waitFor("Refresh retakes the dated snapshot while still outside Git") {
             model.graph?.mode == .projects && model.graphProjects != nil && model.graph?.activityCaptured != activity
         }
-        _ = try repository("stationary", [["init", "-q", "-b", "main"], commit("Initialize in place")])
+        try Probe.gitFixture(in: stationary, arguments: ["init", "-q", "-b", "main"])
+        try Probe.gitFixture(in: stationary, arguments: commit("Initialize in place"))
         try await waitFor("Git Graph recovers without a directory change") {
             model.graph?.mode == .following && model.pluginPages.last?.worktree == stationary.path
         }
