@@ -418,6 +418,8 @@ extension KajoApp {
         defer { board.releaseGlobally() }
         pane.copySelection(to: board)
         guard board.string(forType: .string) == draft else { throw KajoError("Copy changed Unicode") }
+        guard let frame = pane.cut else { throw KajoError("Missing live frame") }
+        try checkQueuedEcho(origin, frame, board)
         pane.keyDown(with: erase)
         try await wait("erase before paste") { !pane.content.contains(draft) }
         pane.pasteText(from: board)
@@ -526,6 +528,30 @@ extension KajoApp {
             throw KajoError("Direct terminal lost its final state")
         }
         print("PASS final screen retained after direct exit")
+    }
+
+    private func checkQueuedEcho(_ session: TerminalSession, _ frame: ScreenFrame, _ board: NSPasteboard) throws {
+        // Leave the worker unstarted so the action cannot race out of
+        // the queue. Deliver a real earlier screen during that handoff.
+        for paste in [false, true] {
+            let view = GhostPane(session: session, attach: nil)
+            view.rebuild()
+            // AppKit ignores invalidation on a detached view. A backing
+            // window is enough; don't order it front or run the event loop.
+            let backing = NSWindow(contentRect: view.frame, styleMask: .borderless, backing: .buffered, defer: false)
+            backing.contentView = view
+            defer { backing.contentView = nil }
+            view.displayIfNeeded()
+            guard !view.needsDisplay else { throw KajoError("Probe canvas was not clean") }
+            if paste { view.pasteText(from: board) } else { view.text("x") }
+            guard let until = view.followUpUntil else { throw KajoError("Input not queued") }
+            view.accept(frame, event: [:])
+            guard view.cut?.id == frame.id, view.needsDisplay else { throw KajoError("Earlier output lost damage") }
+            guard view.awaitingEcho, view.followUpUntil == until else {
+                throw KajoError("Earlier output consumed a fast draw (paste: \(paste))")
+            }
+        }
+        print("PASS queued text and paste preserve both fast draws without losing earlier damage")
     }
 
     private func checkRowRedraw() throws {

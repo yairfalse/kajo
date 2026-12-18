@@ -44,8 +44,8 @@ final class GhostPane: NSView, NSTextInputClient {
     private var anchor: NSRange?
     private var reportLeft = false
     private var reportRight = false
-    private var awaitingEcho = false
-    private var followUpUntil: ContinuousClock.Instant?
+    private(set) var awaitingEcho = false
+    private(set) var followUpUntil: ContinuousClock.Instant?
     private var paintFailed = false
     private var marked = ""
     private var insertion = NSRange(location: 0, length: 0)
