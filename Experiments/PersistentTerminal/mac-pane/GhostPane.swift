@@ -1,27 +1,29 @@
 import AppKit
 
 // A PTY read can predate the echo. A direct pane has one follow-up
-// and can reserve one more for an early flood recheck (Frames::ready).
+// and can reserve one draw per distinct flood check, in order.
 struct EchoDraws: Equatable {
+    enum Check: String { case none, early, late }
     private(set) var awaitingEcho = false
     private(set) var followUpUntil: ContinuousClock.Instant?
-    private var reserved = false
+    private var reserved = Check.none
     var pending: Bool { awaitingEcho || followUpUntil != nil }
 
     mutating func submitted(_ queued: Bool, direct: Bool, at now: ContinuousClock.Instant = .now) {
         awaitingEcho = queued
-        reserved = false
+        reserved = .none
         followUpUntil = queued && direct ? now.advanced(by: .milliseconds(8)) : nil
     }
 
-    mutating func take(at now: ContinuousClock.Instant = .now, reserve: Bool = false) -> Bool {
+    mutating func take(at now: ContinuousClock.Instant = .now, reserve: Check = .none) -> Bool {
         if awaitingEcho {
             awaitingEcho = false
             return true
         }
         let valid = followUpUntil.map { now < $0 } ?? false
-        if valid && reserve && !reserved {
-            reserved = true
+        let advances = reserve == .early ? reserved == .none : reserve == .late && reserved != .late
+        if valid && advances {
+            reserved = reserve
         } else {
             followUpUntil = nil
         }
@@ -402,10 +404,10 @@ final class GhostPane: NSView, NSTextInputClient {
         }
         // A queued key cannot have echoed yet. A frame due during the
         // write can also be older output. Apply both, but leave painting
-        // to AppKit and save the two fast draws for subsequent reads.
+        // to AppKit and save the fast draws for subsequent reads.
         if changed && echoDraws.pending
             && (attach != nil || (!worker.hasQueuedText && event["coalesce"] as? Bool != true))
-            && echoDraws.take(reserve: event["reserve_draw"] as? Bool == true)
+            && echoDraws.take(reserve: EchoDraws.Check(rawValue: event["reserve_draw"] as? String ?? "") ?? .none)
             && window?.firstResponder === self && window?.occlusionState.contains(.visible) == true {
             displayIfNeeded()
         }

@@ -318,10 +318,37 @@ struct Frames {
     // pull one more projection forward, without waking a quiet PTY.
     recheck: Option<Instant>,
     reserve_draw: bool,
+    last_rows: u64,
+    late_check: Option<Instant>,
 }
 
 impl Frames {
     const BATCH: Duration = Duration::from_micros(50);
+
+    // A repeating partial repaint suggests the same stream is still
+    // scrolling. A changed footprint is not an echo acknowledgement,
+    // but it's a reason to stop spending extra frames on this write.
+    fn presented(&mut self, now: Instant, rows: u64, height: u16, cursor: u16) -> bool {
+        // A cut between text and newline can include the cursor's row
+        // or leave it blank. Compare activity, not the exact paint list.
+        let cursor = 1u64 << cursor;
+        let rows = rows | cursor;
+        let previous = std::mem::replace(&mut self.last_rows, rows);
+        if rows != previous || rows == cursor || rows == (1u64 << height) - 1 {
+            self.late_check = None;
+        }
+        // Only shorten a paced interval after the original recheck.
+        // Consume this chance even if the worker has already run late.
+        if self.recheck.is_none()
+            && let Some(at) = self.late_check.take()
+            && now < at
+            && self.next.is_some_and(|next| at < next)
+        {
+            self.next = Some(at);
+            return true;
+        }
+        false
+    }
 
     fn coalesce(&self) -> bool {
         matches!(self.damage, Damage::AwaitingRead { coalesce: true, .. })
@@ -351,6 +378,7 @@ impl Frames {
         // this one must neither cancel the first check nor move it later.
         if self.damage == Damage::Output && self.recheck.is_none_or(|at| at <= now) {
             self.recheck = Some(now + Duration::from_millis(2));
+            self.late_check = Some(now + Duration::from_micros(5500));
         }
         // During a burst even a read just after writing can contain
         // older output. Pull the next frame forward to gather the echo.
@@ -520,6 +548,7 @@ impl Pane {
         let mut exit = None;
         let mut reaped = false;
         let mut title_changed = false;
+        let mut reserve_late = false;
         let (pid, shape, ended, m) = match source {
             Source::Local(d) => {
                 let running = d.desktop().status.is_none();
@@ -588,6 +617,8 @@ impl Pane {
                     title_changed = true;
                 }
                 let cut = d.present()?;
+                let meta = cut.grid.meta;
+                reserve_late = self.frames.presented(now, cut.damage, meta[1], meta[3]);
                 for y in cut.repaint() {
                     let row = view::PaintedRow::at(cut.grid, y)
                         .ok_or_else(|| bad("invalid paint damage"))?;
@@ -652,8 +683,10 @@ impl Pane {
         if self.frames.coalesce() {
             event["coalesce"] = true.into();
         }
-        if self.frames.reserve_draw {
-            event["reserve_draw"] = true.into();
+        if reserve_late {
+            event["reserve_draw"] = "late".into();
+        } else if self.frames.reserve_draw {
+            event["reserve_draw"] = "early".into();
         }
         Ok(Some(event))
     }
@@ -823,6 +856,43 @@ mod tests {
         // full frame interval waiting for it, or unpace the whole flood.
         assert!(frames.ready(due + Duration::from_micros(100), true, false));
         assert!(!frames.ready(due + Duration::from_millis(1), true, false));
+    }
+
+    #[test]
+    fn late_reader_gets_one_more_frame_only_while_the_same_region_scrolls() {
+        let t = Instant::now();
+        let write = t + Duration::from_millis(1);
+        let at = |us| write + Duration::from_micros(us);
+        for (before, first, check, late) in [
+            (0b110, 0b110, 0b110, true),
+            (0b010, 0b110, 0b010, true),
+            (0b110, 0b010, 0b110, true),
+            (0b100, 0b100, 0b100, false),
+            (0b110, 0b111, 0b110, false),
+            (0b110, 0b110, 0b111, false),
+            (0b111, 0b111, 0b111, false),
+            (0, 0, 0, false),
+        ] {
+            let mut frames = Frames::default();
+            assert!(frames.ready(t, true, false));
+            assert!(!frames.presented(t, before, 3, 2));
+            assert!(!frames.ready(t, true, false));
+            assert!(!frames.after_write(write, true));
+            for us in [250, 700] {
+                assert!(frames.ready(at(us), true, false));
+                assert!(!frames.presented(at(us), first, 3, 2));
+            }
+            assert!(frames.ready(at(2000), true, false));
+            assert_eq!(frames.presented(at(2000), check, 3, 2), late);
+            assert_eq!(frames.timeout(at(2000), 500), 500);
+            assert!(!frames.ready(at(5499), true, false));
+            assert_eq!(frames.ready(at(5500), true, false), late);
+            if late {
+                assert!(!frames.presented(at(5500), check, 3, 2));
+                assert!(!frames.ready(at(13499), true, false));
+                assert!(frames.ready(at(13500), false, false));
+            }
+        }
     }
 
     #[test]

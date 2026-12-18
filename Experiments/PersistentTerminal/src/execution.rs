@@ -240,7 +240,7 @@ pub(super) fn read_pty(mut reader: &File, b: &mut [u8], timeout_ms: i32) -> Resu
 /// repaint() if it presented the previous frame, including its cursor.
 pub struct Presentation<'a> {
     pub grid: &'a super::wire::View,
-    damage: u64,
+    pub(crate) damage: u64,
 }
 
 impl Presentation<'_> {
