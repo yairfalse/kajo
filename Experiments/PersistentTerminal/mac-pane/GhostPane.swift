@@ -25,11 +25,16 @@ final class GhostPane: NSView, NSTextInputClient {
     // draw of a frame, not a later exposure, ends an echo measurement.
     var traceReply: (returned: UInt64, decoded: UInt64, accepted: UInt64)?
     private(set) var traceDraw: [UInt64] = []
+    var traceHeader: ((ScreenFrame, [UInt64]) -> Void)?
     private(set) var traceCount = 0
     private(set) var traceRect = NSRect.zero
     private(set) var shape = 8
     private(set) var mouseMode = 0
     private var sentSize: [Int] = []
+    var atRequestedSize: Bool {
+        guard let cut else { return false }
+        return sentSize == [cut.screen.columns, cut.screen.rows]
+    }
     private var focused = false
     private var font = InstrumentStyle.defaultFont()
     private var palette = CorePalette.fallback
@@ -226,6 +231,7 @@ final class GhostPane: NSView, NSTextInputClient {
         if let (reply, decoded, accepted) = traceReply {
             traceDraw = [reply, decoded, accepted, begin, filled, prepared, drawTime]
             traceRect = dirtyRect
+            if dirtyRect.minY < painter.cell.height { traceHeader?(cut, traceDraw) }
         }
         if firstDraw == nil { firstDraw = drawTime }
     }

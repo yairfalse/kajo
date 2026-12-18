@@ -1,5 +1,36 @@
 import AppKit
 
+// Disposable foreground program for --native-load=same. One writer owns
+// the whole stream: scrolling output cannot split an echo escape sequence.
+func runPaneFloodChild() throws {
+    var mode = termios()
+    guard tcgetattr(STDIN_FILENO, &mode) == 0, mode.c_lflag & tcflag_t(ICANON | ECHO) == 0,
+          isatty(STDOUT_FILENO) == 1 else { throw KajoError("Expected the probe PTY") }
+    let output = FileHandle.standardOutput
+    try output.write(contentsOf: Data("\u{1b}[2J\u{1b}[Hready\u{1b}[2;r\u{1b}[2;1H".utf8))
+    var line = 0, echo = ""
+    let end = ContinuousClock.now.advanced(by: .seconds(15))
+    while ContinuousClock.now < end {
+        var byte: UInt8 = 0
+        let n = Darwin.read(STDIN_FILENO, &byte, 1)
+        let received = DispatchTime.now().uptimeNanoseconds
+        guard n >= 0 else { throw KajoError("Flood read failed") }
+        var batch = ""
+        if n == 1 {
+            guard byte == 120, echo.count < 40 else { throw KajoError("Unexpected probe input") }
+            echo.append("x")
+            // A read may end mid-timestamp. Erase the previous terminator
+            // before the new prefix so only a complete header can match.
+            batch = "\u{1b}7\u{1b}[H\u{1b}[2K\(echo) \(received);\u{1b}8"
+        }
+        for _ in 0..<128 {
+            line += 1
+            batch += "\(line)\n"
+        }
+        try output.write(contentsOf: Data(batch.utf8))
+    }
+}
+
 extension KajoApp {
     func runNativeProbe(_ window: NSWindow) {
         NSApplication.shared.activate(ignoringOtherApps: true)
@@ -114,7 +145,77 @@ extension KajoApp {
               + "system-us \(micros(after.ru_stime) - micros(before.ru_stime)) draws \(pane.traceCount - draws)")
     }
 
+    // Measure timer wake separately from dispatch to the main actor.
+    private func inputSlot(_ due: UInt64) async -> UInt64 {
+        let timer = DispatchSource.makeTimerSource(flags: .strict, queue: .global(qos: .userInitiated))
+        defer { timer.cancel() }
+        return await withCheckedContinuation { tick in
+            timer.setEventHandler { tick.resume(returning: DispatchTime.now().uptimeNanoseconds) }
+            timer.schedule(deadline: DispatchTime(uptimeNanoseconds: due), leeway: .nanoseconds(0))
+            timer.activate()
+        }
+    }
+
+    private func verifySamePane(_ window: NSWindow) async throws {
+        guard let pane = model.terminals.active?.native, let executable = Bundle.main.executableURL else {
+            throw KajoError("Missing probe pane or executable")
+        }
+        try await wait("sized shell") { pane.atRequestedSize && pane.presented && pane.content.contains("%") }
+        guard let grid = pane.cut?.screen, grid.columns >= 64, grid.rows >= 5,
+              !executable.path.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains)
+        else { throw KajoError("Invalid probe grid or path") }
+        let path = executable.path.replacingOccurrences(of: "'", with: "'\\''")
+        pane.text("stty -icanon -echo min 0 time 0 && exec '\(path)' --pane-flood-child\r")
+        func line(_ frame: ScreenFrame) -> Int? {
+            frame.text.dropFirst().dropLast().reversed().lazy.compactMap { Int($0) }.first
+        }
+        try await wait("scroll below echo") {
+            guard let frame = pane.cut else { return false }
+            return frame.text.first == "ready" && (line(frame) ?? 0) > 10000
+        }
+        func visible() -> Bool {
+            window.occlusionState.contains(.visible) && window.firstResponder === pane
+                && pane.window === window && pane.cut?.screen.columns == grid.columns
+                && pane.cut?.screen.rows == grid.rows
+        }
+        try await Task.sleep(for: .milliseconds(300))
+        guard let initial = pane.cut, var previous = line(initial) else { throw KajoError("No line counter") }
+        print("same grid \(grid.columns)x\(grid.rows) start \(previous) n=40 period_us=97000")
+        print("sample wake-us dispatch-us child-us worker-us decode-us main-wait-us draw-us total-us line draws")
+        let start = DispatchTime.now().uptimeNanoseconds
+        defer { pane.traceHeader = nil }
+        for i in 1...40 {
+            let due = start + UInt64(i) * 97_000_000
+            guard DispatchTime.now().uptimeNanoseconds < due else { throw KajoError("Missed slot \(i)") }
+            let wake = await inputSlot(due)
+            guard visible() else { throw KajoError("Lost visible pane before \(i)") }
+            let prefix = String(repeating: "x", count: i) + " "
+            let draws = pane.traceCount
+            var sample: (UInt64, [UInt64], Int, Int, Bool)?
+            // Capture the first actual draw, not the latest frame when
+            // the main actor happens to resume the polling task.
+            pane.traceHeader = { frame, times in
+                guard sample == nil, let header = frame.text.first, header.hasPrefix(prefix),
+                      header.hasSuffix(";"), let read = UInt64(header.dropFirst(prefix.count).dropLast())
+                else { return }
+                sample = (read, times, line(frame) ?? -1, pane.traceCount - draws, visible())
+            }
+            let sent = DispatchTime.now().uptimeNanoseconds
+            pane.text("x")
+            try await wait("same-pane echo \(i)") { sample != nil }
+            pane.traceHeader = nil
+            guard let (read, t, number, count, shown) = sample, shown, number > previous,
+                  t.count == 7, t == t.sorted(), t[0] >= read, read >= sent, sent >= wake, wake >= due
+            else { throw KajoError("Invalid echo or stalled flood at \(i)") }
+            let us = [wake - due, sent - wake, read - sent, t[0] - read, t[1] - t[0], t[2] - t[1],
+                      t[6] - t[2], t[6] - due].map { String($0 / 1000) }.joined(separator: " ")
+            print("\(i) \(us) \(number) \(count)")
+            previous = number
+        }
+    }
+
     private func verifyLoad(_ window: NSWindow, _ load: String) async throws {
+        if load == "same" { return try await verifySamePane(window) }
         if load == "fixed" { return try await verifyFixedOutput(window) }
         let deck = model.terminals
         guard ["quiet", "flood", "inspect", "both"].contains(load),
@@ -188,15 +289,7 @@ extension KajoApp {
         for i in 1...40 {
             let due = start + UInt64(i) * 97_000_000
             guard DispatchTime.now().uptimeNanoseconds < due else { throw KajoError("Missed input slot \(i)") }
-            // Timestamp arrival independently of the main actor. Task.sleep
-            // can add several milliseconds of slack even on an idle desktop.
-            let timer = DispatchSource.makeTimerSource(flags: .strict, queue: .global(qos: .userInitiated))
-            let wake: UInt64 = await withCheckedContinuation { tick in
-                timer.setEventHandler { tick.resume(returning: DispatchTime.now().uptimeNanoseconds) }
-                timer.schedule(deadline: DispatchTime(uptimeNanoseconds: due), leeway: .nanoseconds(0))
-                timer.activate()
-            }
-            timer.cancel()
+            let wake = await inputSlot(due)
             let marker = "K> " + String(repeating: "x", count: i)
             try checkView(i)
             let sent = DispatchTime.now().uptimeNanoseconds

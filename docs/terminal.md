@@ -54,6 +54,8 @@ disposable execution. The [Mac typing measurements](performance/mac-pane-echo.md
 explain the two frame endpoints. The [mixed workload probe](performance/mac-mixed.md)
 adds a flooding split and repeated JSON inspection. The [fixed-output CPU
 probe](performance/mac-cpu.md) measures a million lines through the final draw.
+The [same-pane probe](performance/mac-flood-echo.md) follows each input through
+the foreground program to its drawn echo while that program floods the pane.
 Run `make test-desktop test-terminal`
 separately to check the shipping app.
 
