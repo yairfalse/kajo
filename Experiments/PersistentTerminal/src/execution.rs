@@ -330,10 +330,29 @@ impl Direct {
     /// Read at most one block; true for new output or the transition to EOF.
     /// Drain through EOF even if the child has already exited.
     pub fn pump(&mut self, timeout: Duration) -> Result<bool> {
-        let e = self.inner.as_mut().unwrap();
         // A descendant can keep the PTY open after the shell exits.
         // Reap the leader independently, without discarding final output.
-        e.reap()?;
+        self.inner.as_mut().unwrap().reap()?;
+        self.read_block(timeout)
+    }
+
+    // The Mac worker yields to input after at most 32 nonblocking
+    // reads. Check the leader once per turn, even on a dry drain.
+    #[cfg(target_os = "macos")]
+    pub(super) fn drain_desktop(&mut self) -> Result<bool> {
+        let mut changed = false;
+        for _ in 0..32 {
+            if !self.read_block(Duration::ZERO)? {
+                break;
+            }
+            changed = true;
+        }
+        self.desktop().reap()?;
+        Ok(changed)
+    }
+
+    fn read_block(&mut self, timeout: Duration) -> Result<bool> {
+        let e = self.inner.as_mut().unwrap();
         if e.retired {
             return Err(bad("terminal unavailable"));
         }
