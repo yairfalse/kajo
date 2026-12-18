@@ -1,5 +1,27 @@
 import AppKit
 
+// A PTY read can predate the echo. Keep one immediate draw and, only
+// for direct panes, one follow-up during a single flood interval (Frames::ready).
+struct EchoDraws: Equatable {
+    private(set) var awaitingEcho = false
+    private(set) var followUpUntil: ContinuousClock.Instant?
+    var pending: Bool { awaitingEcho || followUpUntil != nil }
+
+    mutating func submitted(_ queued: Bool, direct: Bool, at now: ContinuousClock.Instant = .now) {
+        awaitingEcho = queued
+        followUpUntil = queued && direct ? now.advanced(by: .milliseconds(8)) : nil
+    }
+
+    mutating func take(at now: ContinuousClock.Instant = .now) -> Bool {
+        if awaitingEcho {
+            awaitingEcho = false
+            return true
+        }
+        defer { followUpUntil = nil }
+        return followUpUntil.map { now < $0 } ?? false
+    }
+}
+
 /// AppKit owns interaction; only the execution owner interprets VT output.
 final class GhostPane: NSView, NSTextInputClient {
     static var attachment: String? = {
@@ -44,8 +66,7 @@ final class GhostPane: NSView, NSTextInputClient {
     private var anchor: NSRange?
     private var reportLeft = false
     private var reportRight = false
-    private(set) var awaitingEcho = false
-    private(set) var followUpUntil: ContinuousClock.Instant?
+    private(set) var echoDraws = EchoDraws()
     private var paintFailed = false
     private var marked = ""
     private var insertion = NSRange(location: 0, length: 0)
@@ -124,14 +145,10 @@ final class GhostPane: NSView, NSTextInputClient {
         // A queued key cannot have echoed yet. A frame due during the
         // write can also be older output. Apply both, but leave painting
         // to AppKit and save the two fast draws for subsequent reads.
-        if changed && (awaitingEcho || followUpUntil != nil)
-            && (attach != nil || (!worker.hasQueuedText && event["coalesce"] as? Bool != true)) {
-            let immediate = awaitingEcho || followUpUntil.map { .now < $0 } == true
-            if !awaitingEcho { followUpUntil = nil }
-            awaitingEcho = false
-            if immediate && window?.firstResponder === self && window?.occlusionState.contains(.visible) == true {
-                displayIfNeeded()
-            }
+        if changed && echoDraws.pending
+            && (attach != nil || (!worker.hasQueuedText && event["coalesce"] as? Bool != true))
+            && echoDraws.take() && window?.firstResponder === self && window?.occlusionState.contains(.visible) == true {
+            displayIfNeeded()
         }
         resizeOwner()
     }
@@ -274,8 +291,8 @@ final class GhostPane: NSView, NSTextInputClient {
         guard text.utf8.count <= (paste ? 8186 : 8192), !paste || text.unicodeScalars.allSatisfy({
             $0.properties.generalCategory != .control || "\n\r\t".unicodeScalars.contains($0)
         }) else { NSSound.beep(); return }
-        awaitingEcho = send(paste ? "paste" : "input", text)
-        followUpUntil = awaitingEcho && attach == nil ? .now.advanced(by: .milliseconds(4)) : nil
+        let queued = send(paste ? "paste" : "input", text)
+        echoDraws.submitted(queued, direct: attach == nil)
     }
 
     override func keyDown(with event: NSEvent) {

@@ -341,7 +341,7 @@ impl Frames {
                 // Flush the near-due frame now, but don't count it as
                 // the response. Even the next read can be queued output.
                 // Allow for the synchronous AppKit draw in the handoff.
-                // Like GhostPane, bound the opportunity to 4 ms. This
+                // Bound this post-write read opportunity to 4 ms. This
                 // doesn't delay a read or start a timer for a quiet PTY.
                 self.damage = Damage::AwaitingRead {
                     until: now + Duration::from_millis(4),
