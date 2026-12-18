@@ -378,28 +378,27 @@ probe-views: build
 GHOSTTY ?= /Applications/Ghostty.app/Contents/MacOS/ghostty
 .PHONY: compare-terminal
 compare-terminal: build .build/kajo-tests
-	.build/kajo-tests --compare-terminal $(APP_EXECUTABLE) "$(GHOSTTY)"
+	.build/kajo-tests --compare-terminal $(MAC_DIR)/Kajo.app/Contents/MacOS/kajo "$(GHOSTTY)"
 
-ifeq ($(KAJO_ENGINE),ghostty)
-# kajo open selects its sibling first. Never send a side-by-side CLI
-# to an unrelated Kajo.app in the user's Applications folder.
-APPLICATIONS ?= $(PREFIX)/bin
-else
+ifneq ($(KAJO_ENGINE),ghostty)
 APPLICATIONS ?= $(HOME)/Applications
 endif
 install: build
 ifeq ($(KAJO_ENGINE),ghostty)
-	@test "$(abspath $(APPLICATIONS))" = "$(abspath $(PREFIX)/bin)" || { echo 'Use a fresh PREFIX and leave APPLICATIONS unset for a Ghostty install.' >&2; exit 2; }
+	@test -z "$(APPLICATIONS)" || { echo 'Use a fresh PREFIX and leave APPLICATIONS unset for a Ghostty install.' >&2; exit 2; }
+	# kajo open selects its sibling first. Check and copy to that same directory.
 	@for file in Kajo.app $(MAC_TOOLS); do \
 		if test -e "$(PREFIX)/bin/$$file" || test -L "$(PREFIX)/bin/$$file"; then echo "Refusing to overwrite $$file; choose a fresh PREFIX." >&2; exit 2; fi; \
 	done
+	install -d "$(PREFIX)/bin"
+	ditto $(MAC_DIR)/Kajo.app "$(PREFIX)/bin/Kajo.app"
 else
 	@if test -e "$(PREFIX)/bin/Kajo.app/Contents/MacOS/kajo-host"; then echo 'Use a separate PREFIX for the SwiftTerm build.' >&2; exit 2; fi
-endif
 	@if test -e "$(APPLICATIONS)/Kajo.app/Contents/MacOS/kajo-host"; then \
-		echo 'Move the existing Kajo.app aside before installing a Ghostty build or rolling back.' >&2; exit 2; fi
+		echo 'Move the existing Ghostty build aside before rolling back.' >&2; exit 2; fi
 	install -d "$(APPLICATIONS)" "$(PREFIX)/bin"
 	ditto $(MAC_DIR)/Kajo.app "$(APPLICATIONS)/Kajo.app"
+endif
 	install -m 755 $(addprefix $(MAC_DIR)/,$(MAC_TOOLS)) "$(PREFIX)/bin/"
 
 package: build

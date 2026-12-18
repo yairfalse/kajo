@@ -99,7 +99,17 @@ expect switching builds to transfer live processes. For a side-by-side
 install use `make KAJO_ENGINE=ghostty install PREFIX="$HOME/Applications/Kajo-Ghostty"`.
 This puts the app and matching tools together under `PREFIX/bin` so
 that `kajo open` selects the right bundle. Choose a fresh prefix; the
-install refuses to overwrite an existing app or tools.
+install refuses to overwrite an existing app or tools. Leave `APPLICATIONS`
+unset. In the shell where you want these commands, including new shells
+inside Kajo, put the matching tools first:
+
+```sh
+export PATH="$HOME/Applications/Kajo-Ghostty/bin:$PATH"
+command -v kajo
+```
+
+For a lasting change, add the export to your shell startup file. Remove
+it when rolling back and start a fresh shell.
 
 To roll back, quit the Ghostty build and run the original app and CLI
 together. `make KAJO_ENGINE=swiftterm package` builds the original
