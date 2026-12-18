@@ -195,6 +195,7 @@ final class HistoryReader: NSObject {
             return
         }
         let missed = scanning && !hit
+        let incomplete = scanning && boundaryUnchecked
         scanning = false
         text.string = output
         // A hit can cross a page boundary. Only select/copy rows we actually
@@ -203,8 +204,9 @@ final class HistoryReader: NSObject {
                         : NSRange(location: end == total ? output.utf16.count : 0, length: 0)
         text.setSelectedRange(range)
         text.scrollRangeToVisible(range)
-        let position = "Rows \(start + 1)–\(end) of \(total) retained"
-        if missed && boundaryUnchecked {
+        let warning = incomplete ? "Search incomplete at the live screen · " : ""
+        let position = "\(warning)Rows \(start + 1)–\(end) of \(total) retained"
+        if missed && incomplete {
             report("Search incomplete at the live screen. Refresh to try again.")
         } else if hit && range.length < match.length {
             let whereNext = end == total ? "live screen" : "newer page"

@@ -669,6 +669,9 @@ extension KajoApp {
         guard seam.text.selectedRange().length == 3 else {
             throw KajoError("Lost a retained hit while the live frame advanced")
         }
+        guard seam.status.stringValue.contains("incomplete") else {
+            throw KajoError("Retained hit hid an unchecked live boundary")
+        }
         seam.done()
         try await wait("boundary search closed") { pane.history == nil && pane.window?.firstResponder === pane }
         print("PASS history: retained Unicode, stable selection, same live grid and expired continuation")
