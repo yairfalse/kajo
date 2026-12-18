@@ -262,6 +262,7 @@ ifeq ($(KAJO_ENGINE),ghostty)
 MAC_DIR = .build/ghostty
 MAC_TOOLS = kajo kajo-git kajo-workflow kajo-host
 MAC_SUFFIX = -ghostty
+VENDOR_SYNC = --sync Experiments/PersistentTerminal/Cargo.toml
 build: desktop
 else ifeq ($(KAJO_ENGINE),swiftterm)
 MAC_DIR = .build
@@ -418,7 +419,7 @@ cli: $(CLI)
 # network (Copr, Launchpad): .build/kajo-$(VERSION).tar.gz.
 source:
 	mkdir -p .build
-	CARGO="$(CARGO)" packaging/source.sh "$(VERSION)" "$(abspath .build)/kajo-$(VERSION).tar.gz"
+	CARGO="$(CARGO)" packaging/source.sh "$(VERSION)" "$(abspath .build)/kajo-$(VERSION)$(MAC_SUFFIX).tar.gz" $(VENDOR_SYNC)
 
 $(CLI): $(RUST_SOURCES) Makefile
 	mkdir -p .build

@@ -757,6 +757,7 @@ extension KajoApp {
                                                  attributes: [.posixPermissions: 0o700])
         let git = Process()
         git.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+        git.environment = ["PATH": "/usr/bin:/bin", "HOME": dir.path, "GIT_CONFIG_NOSYSTEM": "1"]
         git.arguments = ["init", "-q", dir.path]
         try git.run()
         git.waitUntilExit()

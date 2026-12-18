@@ -93,6 +93,12 @@ Extract it to a new folder. Keep `Kajo.app`, `kajo`, `kajo-git`,
 app and host. No Ghostty.app or developer library directory is needed
 to run them. The local signature is ad hoc, not notarization.
 
+For a source archive use `make KAJO_ENGINE=ghostty source` on macOS.
+The separate `kajo-VERSION-ghostty.tar.gz` vendors both the desktop
+and host Cargo workspaces. The normal distribution archive vendors
+only the former. Building from source still requires SwiftTerm and the
+qualified VT archive; neither is fetched by Cargo.
+
 To try it without installing, quit Kajo, then run `./kajo open` in the
 extracted folder. A local shell closes when its pane closes; do not
 expect switching builds to transfer live processes. For a side-by-side
