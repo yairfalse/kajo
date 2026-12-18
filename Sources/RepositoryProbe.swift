@@ -6,8 +6,8 @@ import AppKit
 /// so a screenshot can be taken from outside; it never captures the screen itself.
 /// KAJO_PROBE_IMAGES can instead render the Projects window to an absolute output folder.
 /// Snapshot runs also stage a presentable scene (a larger window, named tabs and a
-/// colour `git log`), and KAJO_PROBE_REPOSITORIES can place the demo repositories,
-/// for example under a disposable HOME, so paths read as `~/src/kajo-demo`.
+/// colour `git log`). KAJO_PROBE_REPOSITORIES may name a new directory in an
+/// existing disposable folder, so paths read as `~/src/kajo-demo`.
 extension KajoApp {
     @MainActor
     func runRepositoryProbe(_ window: NSWindow) {
@@ -54,12 +54,23 @@ extension KajoApp {
                 try await Task.sleep(for: .milliseconds(5))
             }
         }
-        let parent = ProcessInfo.processInfo.environment["KAJO_PROBE_REPOSITORIES"]
-            .flatMap { $0.hasPrefix("/") ? URL(fileURLWithPath: $0, isDirectory: true) : nil } ?? fixture
+        let parent: URL
+        if let path = ProcessInfo.processInfo.environment["KAJO_PROBE_REPOSITORIES"] {
+            guard path.hasPrefix("/") else { throw KajoError("Use an absolute demo directory.") }
+            // Reserve the entire workspace before adding any demo repositories.
+            let root = URL(fileURLWithPath: path, isDirectory: true)
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false,
+                                                    attributes: [.posixPermissions: 0o700])
+            parent = root.resolvingSymlinksInPath()
+            // The probe types these paths as single-quoted arguments in an interactive shell.
+            guard !parent.path.contains("'"), parent.path.rangeOfCharacter(from: .controlCharacters) == nil else {
+                throw KajoError("Use a demo directory without quotes or control characters.")
+            }
+        } else {
+            parent = fixture
+        }
         func repository(_ name: String, _ history: [[String]]) throws -> String {
             let path = parent.appendingPathComponent(name).path
-            // Even an explicitly chosen demo parent may already contain a checkout.
-            try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
             try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: false)
             try FileManager.default.createDirectory(atPath: path + "/src", withIntermediateDirectories: false)
             for arguments in history {
@@ -136,8 +147,8 @@ extension KajoApp {
 
         // The workspace is not a checkout. Inspect it without changing shells.
         try FileManager.default.createDirectory(at: parent.appendingPathComponent(".toimija"),
-                                                withIntermediateDirectories: true)
-        try Data().write(to: parent.appendingPathComponent(".toimija/workspace.yaml"))
+                                                withIntermediateDirectories: false)
+        try Data().write(to: parent.appendingPathComponent(".toimija/workspace.yaml"), options: .withoutOverwriting)
         origin.probeType("cd '\(parent.path)'\r")
         try await waitFor("the Projects shell") { origin.childDirectory == parent.path }
         // Other worktree commands still use the ordinary chooser, including
