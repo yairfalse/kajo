@@ -213,7 +213,8 @@ final class GhostPane: NSView, NSTextInputClient {
         var screen = cut.screen
         if session?.finished == true { screen.live = false }
         let filled = traceReply == nil ? 0 : DispatchTime.now().uptimeNanoseconds
-        guard painter.paint(screen, role: .controller, in: ctx, over: painted, redrawing: dirtyRect) else {
+        guard painter.paint(screen, role: .controller, in: ctx, over: painted, redrawing: dirtyRect,
+                            streaming: attach == nil) else {
             paintFailed = true
             finish("Unable to draw the terminal.")
             return

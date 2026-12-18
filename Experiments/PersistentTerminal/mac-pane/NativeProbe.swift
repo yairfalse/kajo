@@ -44,6 +44,7 @@ extension KajoApp {
                     try await verifyLoad(window, load)
                 } else {
                     try await verifyNative(window)
+                    try checkBurstDrawing()
                     try await verifyHosted(window)
                 }
             } catch {
@@ -579,6 +580,66 @@ extension KajoApp {
         }
         print("PASS a frame due during the write preserves the next fast draw")
         print("PASS queued text and paste preserve both fast draws without losing earlier damage")
+    }
+
+    private func checkBurstDrawing() throws {
+        let font = InstrumentStyle.defaultFont() as CTFont
+        guard let p3 = CGColorSpace(name: CGColorSpace.displayP3) else { throw KajoError("No Display P3") }
+        for (space, scale) in [(Painter.space, CGFloat(1)), (Painter.space, 2), (p3, 1), (p3, 2)] {
+            let painter = Painter(font: font, scale: scale)
+            var screen = Screen()
+            screen.columns = 40
+            screen.rows = 5
+            screen.lines = (0..<5).map { [Run(x: 0, text: "old \($0)")] }
+            screen.cursorVisible = true
+            screen.live = true
+            let rect = CGRect(origin: .zero, size: painter.size(of: screen))
+            func canvas() throws -> CGContext {
+                guard let ctx = CGContext(data: nil, width: Int(rect.width * scale), height: Int(rect.height * scale),
+                        bitsPerComponent: 8, bytesPerRow: 0, space: space,
+                        bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
+                else { throw KajoError("No burst canvas") }
+                ctx.scaleBy(x: scale, y: scale)
+                ctx.translateBy(x: 0, y: rect.height)
+                ctx.scaleBy(x: 1, y: -1)
+                return ctx
+            }
+            let ctx = try canvas()
+            func redraw(over old: Screen?) throws {
+                let reference = try canvas()
+                guard Painter(font: font, scale: scale).paint(screen, role: .controller, in: reference),
+                      painter.paint(screen, role: .controller, in: ctx, over: old, redrawing: rect, streaming: true),
+                      let actual = ctx.makeImage()?.dataProvider?.data,
+                      let full = reference.makeImage()?.dataProvider?.data,
+                      CFEqual(actual, full) else { throw KajoError("Burst differs from full paint at \(scale)x") }
+            }
+            try redraw(over: nil)
+            let old = screen
+            screen.cursorY = 3
+            screen.lines = [
+                [Run(x: 0, text: "new", flags: 3, bg: RGB(80, 90, 100))],
+                [Run(x: 0, text: "─▉░▒▓"), Run(x: 6, text: "e\u{301}", span: 1)],
+                [Run(x: 0, text: "🙂", span: 2), Run(x: 3, text: "style", flags: 0x110)],
+                [Run(x: 0, text: "界", span: 2)], [],
+            ]
+            let matrix = CGAffineTransform(translationX: 2, y: 3)
+            ctx.textMatrix = matrix
+            try redraw(over: old)
+            guard ctx.textMatrix == matrix else { throw KajoError("Burst changed overlay text coordinates") }
+            guard painter.placed == 5 else { throw KajoError("Truncated complex text") }
+            let mixed = screen
+            screen.cursorX = 39
+            screen.lines = (0..<5).map { [Run(x: $0, text: "short f", flags: $0, bg: RGB(80, 90, 100))] }
+            try redraw(over: mixed)
+            guard painter.placed == 1 else { throw KajoError("Copied throwaway row images") }
+            let burst = screen
+            screen.lines.removeFirst()
+            screen.lines.append([Run(x: 0, text: "next")])
+            try redraw(over: burst)
+            try redraw(over: screen)
+            guard painter.painted == 0, painter.placed == 5 else { throw KajoError("Scroll lost row cache") }
+        }
+        print("PASS 1x and 2x sRGB and Display P3 burst, scroll and exposure match full paint")
     }
 
     private func checkRowRedraw() throws {

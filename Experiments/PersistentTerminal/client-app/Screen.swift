@@ -221,7 +221,7 @@ final class Painter {
     let cell: CGSize
     /// Rows rasterized by the last `paint`; the others came from the cache.
     private(set) var painted = 0
-    /// Cached images still cost a copy when placed on the canvas.
+    /// Row images copied to the canvas. A strip counts as one copy.
     private(set) var placed = 0
 
     /// Regular, bold, italic, bold italic: indexed by flags bits 0 and 1.
@@ -275,7 +275,7 @@ final class Painter {
     /// it, even unchanged rows, because those pixels may have been cleared.
     @discardableResult
     func paint(_ screen: Screen, role: Role, in ctx: CGContext, over previous: Screen? = nil,
-               redrawing dirty: CGRect? = nil) -> Bool {
+               redrawing dirty: CGRect? = nil, streaming: Bool = false) -> Bool {
         painted = 0
         placed = 0
         var complete = true
@@ -297,11 +297,28 @@ final class Painter {
             }
             damage.append(y)
         }
+        // A view's exposed rows are contiguous; retained canvas damage isn't.
+        if streaming, dirty != nil, sameSize, replacements > screen.rows / 2, let previous,
+           let first = damage.first, let last = damage.last,
+           let image = strip(screen, first...last, over: previous) {
+            let rect = CGRect(x: 0, y: CGFloat(first) * cell.height, width: width,
+                              height: CGFloat(damage.count) * cell.height)
+            let split = rect.divided(atDistance: CGFloat(image.width) / scale, from: .minXEdge)
+            place(image, at: split.slice, in: ctx)
+            ctx.saveGState()
+            ctx.setFillColor(theme.ground.cg)
+            ctx.fill(split.remainder)
+            ctx.restoreGState()
+            painted = damage.count
+            placed = 1
+            damage.removeAll()
+            cache.removeAll(keepingCapacity: true)
+        }
         // Index only the previous frame, before overwriting any positions.
         // Never move canvas pixels: the cursor overlay is not in these images.
         var moved: [[Run]: CGImage] = [:]
         // Cursor moves can damage two rows without replacing either.
-        if sameSize && replacements > 1 {
+        if sameSize && replacements > 1 && !cache.isEmpty {
             moved.reserveCapacity(cache.count)
             for kept in cache.values where kept.columns == screen.columns {
                 moved[kept.runs] = kept.image
@@ -390,6 +407,44 @@ final class Painter {
 
     // MARK: Rows
 
+    // Keep blending in sRGB, but don't allocate the empty right side of
+    // short lines. Only shorten rows whose glyphs fit a known font box.
+    private lazy var rightMargins = fonts.map { font in
+        // The glyph origin is centered by advance; allow another cell
+        // for its offset and edge antialiasing. Invalid bounds opt out.
+        let edge = CTFontGetBoundingBox(font).maxX / cell.width
+        return edge > 0 && edge < 160 ? Int(ceil(edge)) + 1 : 160
+    }
+
+    private func strip(_ screen: Screen, _ rows: ClosedRange<Int>, over previous: Screen) -> CGImage? {
+        // A scroll replaces positions but reuses lines. Reject it before
+        // looking up glyphs, even if the previous burst bypassed the cache.
+        let prior = Set(previous.lines)
+        guard screen.lines.lazy.filter({ !prior.contains($0) }).count > screen.rows / 2 else { return nil }
+        var columns = 1
+        for y in rows where y < screen.lines.count {
+            for run in screen.lines[y] {
+                let style = run.flags & 3
+                columns = max(columns, run.x + run.columns + rightMargins[style])
+                guard columns < screen.columns, run.span == nil else { return nil }
+                for scalar in run.text.unicodeScalars {
+                    guard (32...126).contains(scalar.value), let g = glyph(scalar, style),
+                          g.font === fonts[style], g.advance >= 0 else { return nil }
+                }
+            }
+        }
+        let size = CGSize(width: CGFloat(columns) * cell.width, height: cell.height)
+        guard let ctx = bitmap(CGSize(width: size.width, height: CGFloat(rows.count) * cell.height)) else { return nil }
+        for y in rows {
+            ctx.saveGState()
+            ctx.translateBy(x: 0, y: CGFloat(rows.upperBound - y) * cell.height)
+            ctx.clip(to: CGRect(origin: .zero, size: size))
+            drawRow(y < screen.lines.count ? screen.lines[y] : [], size: size, in: ctx)
+            ctx.restoreGState()
+        }
+        return ctx.makeImage()
+    }
+
     private func row(_ y: Int, _ runs: [Run], _ columns: Int, _ moved: [[Run]: CGImage]) -> CGImage? {
         if let kept = cache[y], kept.columns == columns, kept.runs == runs {
             return kept.image
@@ -440,6 +495,11 @@ final class Painter {
     private func draw(_ runs: [Run], columns: Int) -> CGImage? {
         let size = CGSize(width: CGFloat(columns) * cell.width, height: cell.height)
         guard let ctx = bitmap(size) else { return nil }
+        drawRow(runs, size: size, in: ctx)
+        return ctx.makeImage()
+    }
+
+    private func drawRow(_ runs: [Run], size: CGSize, in ctx: CGContext) {
         ctx.setFillColor(theme.ground.cg)
         ctx.fill(CGRect(origin: .zero, size: size))
         ctx.setShouldSmoothFonts(false)
@@ -463,7 +523,6 @@ final class Painter {
             }
             decorate(run, fg: fg, in: ctx)
         }
-        return ctx.makeImage()
     }
 
     /// One cell per scalar: shapes where Kajo draws them, glyphs batched by font.
