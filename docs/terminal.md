@@ -56,6 +56,8 @@ adds a flooding split and repeated JSON inspection. The [fixed-output CPU
 probe](performance/mac-cpu.md) measures a million lines through the final draw.
 The [same-pane probe](performance/mac-flood-echo.md) follows each input through
 the foreground program to its drawn echo while that program floods the pane.
+The [drawing breakdown](performance/mac-draw.md) separates the time before
+AppKit starts drawing from the painter call.
 Run `make test-desktop test-terminal`
 separately to check the shipping app.
 

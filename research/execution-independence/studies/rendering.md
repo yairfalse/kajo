@@ -1,5 +1,8 @@
 # Rendering without choosing the execution owner
 
+For the qualified Ghostty pin, see [whether Metal can draw an existing
+Kajo pane](ghostty-metal.md), including the two-reader experiment.
+
 **Proposed.** First test the same authoritative frame in (1) a simple CPU reference, (2) SwiftTerm's existing render-only macOS view and (3) a small GTK4/GSK or shared-GPU Linux surface. Keep AppKit/GTK chrome and input methods in each case. A production implementation should be selected on *which path passes native interaction and fidelity*, not which prototype draws the most ASCII. This is an evaluation plan, not authorization to replace either renderer.
 
 ## What actually exists?

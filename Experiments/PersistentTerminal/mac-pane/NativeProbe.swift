@@ -156,7 +156,7 @@ extension KajoApp {
         }
     }
 
-    private func verifySamePane(_ window: NSWindow) async throws {
+    private func verifySamePane(_ window: NSWindow, drawStages: Bool) async throws {
         guard let pane = model.terminals.active?.native, let executable = Bundle.main.executableURL else {
             throw KajoError("Missing probe pane or executable")
         }
@@ -181,7 +181,8 @@ extension KajoApp {
         try await Task.sleep(for: .milliseconds(300))
         guard let initial = pane.cut, var previous = line(initial) else { throw KajoError("No line counter") }
         print("same grid \(grid.columns)x\(grid.rows) start \(previous) n=40 period_us=97000")
-        print("sample wake-us dispatch-us child-us worker-us decode-us main-wait-us draw-us total-us line draws")
+        let columns = "sample wake-us dispatch-us child-us worker-us decode-us main-wait-us draw-us total-us line draws"
+        print(columns + (drawStages ? " accept-to-draw-us fill-us paint-us overlays-us" : ""))
         let start = DispatchTime.now().uptimeNanoseconds
         defer { pane.traceHeader = nil }
         for i in 1...40 {
@@ -212,13 +213,21 @@ extension KajoApp {
             else { throw KajoError("Invalid echo or stalled flood at \(i)") }
             let us = [wake - due, sent - wake, read - sent, t[0] - read, t[1] - t[0], t[2] - t[1],
                       t[6] - t[2], t[6] - due].map { String($0 / 1000) }.joined(separator: " ")
-            print("\(i) \(us) \(number) \(count)")
+            // Split the existing draw interval after the first matching
+            // draw, without adding clocks or formatting to the callback.
+            var row = "\(i) \(us) \(number) \(count)"
+            if drawStages {
+                for j in 3...6 { row += " \((t[j] - t[j - 1]) / 1000)" }
+            }
+            print(row)
             previous = number
         }
     }
 
     private func verifyLoad(_ window: NSWindow, _ load: String) async throws {
-        if load == "same" { return try await verifySamePane(window) }
+        if load == "same" || load == "draw" {
+            return try await verifySamePane(window, drawStages: load == "draw")
+        }
         if load == "fixed" { return try await verifyFixedOutput(window) }
         let deck = model.terminals
         guard ["quiet", "flood", "inspect", "both"].contains(load),

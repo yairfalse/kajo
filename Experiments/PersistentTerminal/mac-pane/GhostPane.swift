@@ -45,6 +45,7 @@ final class GhostPane: NSView, NSTextInputClient {
     private var reportLeft = false
     private var reportRight = false
     private var awaitingEcho = false
+    private var followUpUntil: ContinuousClock.Instant?
     private var paintFailed = false
     private var marked = ""
     private var insertion = NSRange(location: 0, length: 0)
@@ -120,11 +121,13 @@ final class GhostPane: NSView, NSTextInputClient {
             finish(nil, exitCode: (event["exit"] as? NSNumber)?.int32Value, reaped: event["reaped"] as? Bool == true)
             return
         }
-        // Flush only the first changed screen after a keystroke. Let AppKit
-        // coalesce every subsequent frame of a long-running command.
-        if awaitingEcho && changed {
+        // A frame already in flight can beat the echo. For a direct
+        // pane give one more changed frame a chance, never a timer.
+        if changed && (awaitingEcho || followUpUntil != nil) {
+            let immediate = awaitingEcho || followUpUntil.map { .now < $0 } == true
+            if !awaitingEcho { followUpUntil = nil }
             awaitingEcho = false
-            if window?.firstResponder === self && window?.occlusionState.contains(.visible) == true {
+            if immediate && window?.firstResponder === self && window?.occlusionState.contains(.visible) == true {
                 displayIfNeeded()
             }
         }
@@ -269,6 +272,7 @@ final class GhostPane: NSView, NSTextInputClient {
             $0.properties.generalCategory != .control || "\n\r\t".unicodeScalars.contains($0)
         }) else { NSSound.beep(); return }
         awaitingEcho = send(paste ? "paste" : "input", text)
+        followUpUntil = awaitingEcho && attach == nil ? .now.advanced(by: .milliseconds(4)) : nil
     }
 
     override func keyDown(with event: NSEvent) {
