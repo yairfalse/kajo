@@ -814,6 +814,29 @@ extension KajoApp {
         print("PASS history: retained Unicode, stable selection, same live grid and expired continuation")
     }
 
+    private func disjointPatches() throws -> (Screen, PaneWorker.Delivery) {
+        // Keep both cursors on the last row: normal cursor invalidation
+        // must not accidentally cover the first patch.
+        func delivery(_ id: Int, over prior: ScreenFrame?, rows: [Int], text: [String]) throws -> PaneWorker.Delivery {
+            var event: [String: Any] = [
+                "frame": id, "columns": 40, "rows": 5, "cursor": [0, 4], "status": "live",
+                "text": text, "runs": text.map { [2, 0, $0] as NSArray },
+            ]
+            if prior != nil { event["changed"] = rows }
+            guard let frame = ScreenFrame(event, over: prior) else { throw KajoError("Bad replacement fixture") }
+            return PaneWorker.Delivery(frame: frame, event: event, returned: 0, decoded: 0)
+        }
+        let base = try delivery(1, over: nil, rows: [], text: ["old", "one", "two", "three", "old"])
+        let first = try delivery(2, over: base.frame, rows: [0], text: ["top"])
+        var last = try delivery(3, over: first.frame, rows: [4], text: ["bottom"])
+        guard last.replace(first), last.frame.text == ["top", "one", "two", "three", "bottom"],
+              last.frame.screen.lines[0] == [Run(x: 0, text: "top")],
+              last.frame.screen.lines[4] == [Run(x: 0, text: "bottom")] else {
+            throw KajoError("Disjoint patches not combined")
+        }
+        return (base.frame.screen, last)
+    }
+
     private func checkQueuedEcho(_ session: TerminalSession, _ frame: ScreenFrame, _ board: NSPasteboard) throws {
         // Leave the worker unstarted so the action cannot race out of
         // the queue. Deliver a real earlier screen during that handoff.
@@ -939,7 +962,14 @@ extension KajoApp {
             try redraw(over: burst)
             try redraw(over: screen)
             guard painter.painted == 0, painter.placed == 5 else { throw KajoError("Scroll lost row cache") }
+            let (base, replacement) = try disjointPatches()
+            screen = base
+            try redraw(over: nil)
+            screen = replacement.frame.screen
+            let changed = replacement.event["changed"] as? [NSNumber]
+            try redraw(over: base, from: changed?.first?.intValue ?? 0)
         }
+        print("PASS disjoint terminal patches in one draw match full paint")
         print("PASS 1x and 2x sRGB and Display P3 burst, scroll and exposure match full paint")
     }
 
