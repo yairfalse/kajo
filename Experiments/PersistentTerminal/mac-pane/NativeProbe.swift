@@ -649,6 +649,17 @@ extension KajoApp {
         guard reader.text.selectedRange() == selected else { throw KajoError("Spliced expired history") }
         reader.done()
         try await wait("history closed") { pane.history == nil && pane.window?.firstResponder === pane }
+        // Scroll exactly the first half of a soft-wrapped line into history.
+        pane.text("printf '\\r%0\(screen.columns)djoin-%d\\n' 0 97; seq 1 \(screen.rows-2)\r")
+        try await wait("wrap at viewport boundary") { pane.content.hasPrefix("join-97\n") }
+        pane.showHistory("000join-97")
+        guard let seam = pane.history else { throw KajoError("No boundary search") }
+        try await wait("history to grid match") { seam.status.stringValue.contains("continues on live screen") }
+        guard seam.text.selectedRange().length == 3 && !seam.text.string.contains("join-97") else {
+            throw KajoError("History included live text outside its rows")
+        }
+        seam.done()
+        try await wait("boundary search closed") { pane.history == nil && pane.window?.firstResponder === pane }
         print("PASS history: retained Unicode, stable selection, same live grid and expired continuation")
     }
 

@@ -175,7 +175,17 @@ final class HistoryReader: NSObject {
             if !wraps[i] && i + 1 < rows.count { output += "\n" }
         }
         // Only a known wrap can carry a match across two pages of this cut.
-        let searchable = scanning && wraps.last == true ? output + suffix : output
+        if scanning && wraps.last == true && end == total {
+            guard let prefix = owner?.livePrefix(at: sequence) else {
+                valid = false
+                report("History changed. Refresh to search the current rows.")
+                return
+            }
+            suffix = prefix
+        }
+        // Never allow a match starting wholly outside this page.
+        let overlap = suffix.unicodeScalars.prefix(max(0, needle.unicodeScalars.count - 1))
+        let searchable = scanning && wraps.last == true ? output + String(overlap) : output
         let match = (searchable as NSString).range(of: needle, options: [.literal,.backwards])
         let hit = !needle.isEmpty && match.location < output.utf16.count
         if scanning && !hit && start > 0 {
@@ -194,7 +204,8 @@ final class HistoryReader: NSObject {
         text.scrollRangeToVisible(range)
         let position = "Rows \(start + 1)–\(end) of \(total) retained"
         if hit && range.length < match.length {
-            report("\(position) · match continues on newer page")
+            let whereNext = end == total ? "live screen" : "newer page"
+            report("\(position) · match continues on \(whereNext)")
         } else {
             report(missed ? "No match in \(total) retained rows." : position)
         }
@@ -232,6 +243,12 @@ final class GhostPane: NSView, NSTextInputClient {
     private(set) var shape = 8
     private(set) var mouseMode = 0
     private(set) var scrollback = 0
+    private(set) var historyAvailable = false
+    private var revision: UInt64?
+    func livePrefix(at sequence: UInt64) -> String? {
+        guard revision == sequence, !alternate else { return nil }
+        return String(grid.text.unicodeScalars.prefix(512))
+    }
     private var alternate = false
     private(set) var history: HistoryReader?
     private weak var pageTarget: HistoryReader?
@@ -336,6 +353,8 @@ final class GhostPane: NSView, NSTextInputClient {
         pid = (event["pid"] as? NSNumber)?.int32Value ?? 0
         mouseMode = event["mouse"] as? Int ?? 0
         scrollback = event["scrollback"] as? Int ?? 0
+        historyAvailable = event["history_available"] as? Bool == true
+        revision = (event["history_sequence"] as? NSNumber)?.uint64Value
         alternate = event["alternate"] as? Bool ?? false
         if mouseMode == 0 { reportLeft = false; reportRight = false }
         let pointer = event["pointer"] as? Int ?? 8
@@ -634,7 +653,7 @@ final class GhostPane: NSView, NSTextInputClient {
         if mouseMode == 3 && !event.modifierFlags.contains(.shift) { _ = pointer(event, button: 35) }
     }
     override func scrollWheel(with event: NSEvent) {
-        if event.scrollingDeltaY > 0, scrollback > 0, !alternate, mouseMode == 0,
+        if event.scrollingDeltaY > 0, historyAvailable, scrollback > 0, !alternate, mouseMode == 0,
            event.momentumPhase.isEmpty {
             showHistory()
             return
@@ -706,7 +725,7 @@ final class GhostPane: NSView, NSTextInputClient {
         var range = all
         // A pre-existing mouse selection is not a Find cursor. When a
         // history search follows, visit the entire grid before paging.
-        if selected.location != NSNotFound && (wrap || findTerm == query) {
+        if selected.location != NSNotFound && (wrap || findTerm?.utf8.elementsEqual(query.utf8) == true) {
             range = forward ? NSRange(location: selected.upperBound, length: text.length - selected.upperBound)
                             : NSRange(location: 0, length: selected.location)
         }

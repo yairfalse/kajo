@@ -130,6 +130,7 @@ impl Hosted {
             }
             match self.core.frame(n, k, seq, &p) {
                 Event::Screen => changed = true,
+                Event::Features => changed = true,
                 Event::Page => {
                     if let Some(result) = self.core.history.receive(&p) {
                         self.page = Some(history_event(result));
@@ -582,6 +583,9 @@ impl Pane {
                         .then(|| json!({"notice":notice,"history":page})));
                 }
                 let m = h.core.replica.grid().meta;
+                if let view::Status::Live { seq } = h.core.replica.status() {
+                    self.history_sequence = seq;
+                }
                 let next = h.core.replica.painted_rows();
                 for (y, row) in next.iter().enumerate() {
                     if self.size != m[..2]
@@ -605,6 +609,11 @@ impl Pane {
         let mut event = json!({
             "frame": self.serial, "pid": pid, "exit":exit, "reaped":reaped, "notice":notice, "pointer": shape, "mouse": m[9],
             "scrollback": m[8], "alternate": m[4] != 0,
+            "history_sequence": self.history_sequence,
+            "history_available": match source {
+                Source::Local(_) => true,
+                Source::Remote(h) => h.core.history.available,
+            },
             "columns": m[0], "rows": m[1], "cursor": [m[2],m[3]], "cursor_visible": m[5]==1,
             "status": if ended {"ended"} else {"live"}, "text": text, "runs": lines,
         });

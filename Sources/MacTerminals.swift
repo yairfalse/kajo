@@ -386,7 +386,7 @@ final class TerminalDeck: ObservableObject {
     @Published private(set) var findStatus = ""
     @Published var findQuery = "" {
         didSet {
-            if findQuery != oldValue {
+            if !findQuery.utf8.elementsEqual(oldValue.utf8) {
                 clearFindMatch()
                 findStatus = ""
             }
@@ -698,7 +698,7 @@ final class TerminalDeck: ObservableObject {
         let found: Bool
 #if KAJO_NATIVE
         if let native = active.native {
-            let hasHistory = native.scrollback > 0 && !active.finished
+            let hasHistory = native.historyAvailable && native.scrollback > 0 && !active.finished
             found = native.find(findQuery, forward: forward, wrap: !hasHistory)
             if !found, hasHistory {
                 let query = findQuery
