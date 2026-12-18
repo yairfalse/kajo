@@ -337,11 +337,11 @@ impl Frames {
         if rows != previous || rows == cursor || rows == (1u64 << height) - 1 {
             self.late_check = None;
         }
-        // Only shorten a paced interval after the original recheck.
-        // Consume this chance even if the worker has already run late.
+        // Scheduling is not delivery: another write can replace next
+        // before the deadline. Keep capping until due or activity changes.
+        self.late_check = self.late_check.filter(|at| now < *at);
         if self.recheck.is_none()
-            && let Some(at) = self.late_check.take()
-            && now < at
+            && let Some(at) = self.late_check
             && self.next.is_some_and(|next| at < next)
         {
             self.next = Some(at);
@@ -377,8 +377,12 @@ impl Frames {
         // Only pending output establishes a flood. Writes queued behind
         // this one must neither cancel the first check nor move it later.
         if self.damage == Damage::Output && self.recheck.is_none_or(|at| at <= now) {
-            self.recheck = Some(now + Duration::from_millis(2));
-            self.late_check = Some(now + Duration::from_micros(5500));
+            let late = self
+                .late_check
+                .filter(|at| now < *at)
+                .unwrap_or(now + Duration::from_micros(5500));
+            self.recheck = Some(late.min(now + Duration::from_millis(2)));
+            self.late_check = Some(late);
         }
         // During a burst even a read just after writing can contain
         // older output. Pull the next frame forward to gather the echo.
@@ -892,6 +896,38 @@ mod tests {
                 assert!(!frames.ready(at(13499), true, false));
                 assert!(frames.ready(at(13500), false, false));
             }
+        }
+    }
+
+    #[test]
+    fn another_write_cannot_postpone_a_reserved_late_frame() {
+        let t = Instant::now();
+        let at = |us: u64| t + Duration::from_micros(1000 + us);
+        for (pending, second) in [(false, 2100), (true, 2100), (true, 4000)] {
+            let mut frames = Frames::default();
+            assert!(frames.ready(t, true, false));
+            assert!(!frames.presented(t, 0b110, 3, 2));
+            assert!(!frames.ready(t, true, false));
+            assert!(!frames.after_write(at(0), true));
+            for us in [250, 700, 2000] {
+                assert!(frames.ready(at(us), true, false));
+                assert_eq!(frames.presented(at(us), 0b110, 3, 2), us == 2000);
+            }
+            if pending {
+                assert!(!frames.ready(at(second - 1), true, false));
+            }
+            assert!(!frames.after_write(at(second), true));
+            for us in [second + 250, second + 700] {
+                assert!(frames.ready(at(us), true, false));
+                frames.presented(at(us), 0b110, 3, 2);
+            }
+            if pending && second == 2100 {
+                assert!(frames.ready(at(4100), true, false));
+                frames.presented(at(4100), 0b110, 3, 2);
+            }
+            assert!(!frames.ready(at(5499), true, false));
+            assert!(frames.ready(at(5500), false, false));
+            assert!(!frames.presented(at(5500), 0b110, 3, 2));
         }
     }
 

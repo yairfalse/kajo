@@ -43,12 +43,17 @@ in the scheduler.
 
 ## Mac arm64 results
 
-M4 Pro, 110×34. Prior: `b92ec7f` plus the probe. Checked: the same
-probe with the late check. [Complete runs in order](mac-late.raw),
+M4 Pro, 110×34. Prior: `b92ec7f` plus the probe. Checked: `423dfe6`
+with the late check. [Complete runs in order](mac-late.raw),
 40 inputs per run at 97 ms intervals. One prior late run stopped at
 sample 9 (invalid echo or stalled flood); one checked late run timed
 out waiting for initial scrolling. Both were excluded in full and
 replaced. Exploratory and instrumented runs are separate.
+
+These widely spaced inputs do not exercise overlapping writes. A later
+regression test covers a second write 2.1 or 4 ms after the first:
+intervening frames must not postpone the original 5.5 ms deadline.
+The worker now retains that deadline until due or activity changes.
 
 Times in ms from scheduled input through first matching draw, not
 scanout. Nearest-rank percentiles pool complete inputs. Worker >6 counts
