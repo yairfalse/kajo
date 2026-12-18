@@ -128,6 +128,7 @@ final class GhostPane: NSView, NSTextInputClient {
             window?.invalidateCursorRects(for: self)
         }
         session?.receivedOutput()
+        if attach == nil, let title = event["title"] as? String { session?.onTitle?(title) }
         // ScreenFrame validated the delta indices in increasing order.
         // Include both cursor rows, even on a cursor-only hosted frame.
         if let rows, let prior, !hasMarkedText() {
@@ -164,6 +165,7 @@ final class GhostPane: NSView, NSTextInputClient {
         rebuild()
     }
     var renderedScale: CGFloat? { painted == nil ? nil : painter.scale }
+    var ground: RGB { painter.theme.ground }
     func rebuild(scale: CGFloat? = nil) {
         let theme = Theme(ground: RGB(packed: Int(palette.background))!, text: RGB(packed: Int(palette.foreground))!,
                           cursor: RGB(packed: Int(palette.cursor))!)

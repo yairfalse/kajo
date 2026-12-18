@@ -274,6 +274,30 @@ impl Engine {
         self.mode(1006)
     }
     #[cfg(target_os = "macos")]
+    pub fn title(&self) -> Result<std::borrow::Cow<'_, str>> {
+        let mut title = Str::default();
+        // DATA_TITLE borrows a GhosttyString until the next mutation.
+        // Copy at most the deck's 256 input scalars worth of UTF-8.
+        unsafe {
+            check(ghostty_terminal_get(
+                self.term,
+                TERMINAL_DATA_TITLE,
+                out(&mut title),
+            ))?;
+            if title.len == 0 {
+                return Ok("".into());
+            }
+            if title.ptr.is_null() {
+                return Err(Error::other("missing VT title"));
+            }
+            Ok(String::from_utf8_lossy(std::slice::from_raw_parts(
+                title.ptr,
+                title.len.min(1024),
+            )))
+        }
+    }
+
+    #[cfg(target_os = "macos")]
     pub fn pointer(&self) -> Result<i32> {
         let mut shape = 0i32;
         // The pinned header specifies GhosttyMouseShape (a C enum).
@@ -506,6 +530,8 @@ mod abi {
         TERMINAL_DATA_ACTIVE_SCREEN = 6;
         TERMINAL_DATA_CURSOR_VISIBLE = 7;
         TERMINAL_DATA_KITTY_KEYBOARD_FLAGS = 8;
+        #[cfg(target_os = "macos")]
+        TERMINAL_DATA_TITLE = 12;
         TERMINAL_DATA_SCROLLBACK_ROWS = 15;
         TERMINAL_DATA_KITTY_IMAGE_MEDIUM_FILE = 27;
         TERMINAL_DATA_KITTY_IMAGE_MEDIUM_TEMP_FILE = 28;
@@ -589,7 +615,7 @@ mod abi {
     #[repr(C)]
     #[derive(Default)]
     pub(super) struct Str {
-        ptr: *const u8,
+        pub ptr: *const u8,
         pub len: usize,
     }
     #[repr(C)]

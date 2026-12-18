@@ -1,3 +1,5 @@
+import AppKit
+
 /// The self-tests `make test-terminal` runs against the real app, chosen by
 /// a single command-line argument. Each one opens hermetic shells, uses its
 /// own data directory where it writes, and exits with its result. The launch
@@ -32,6 +34,68 @@ enum Probe: String, CaseIterable {
 #endif
         return CommandLine.arguments.count == 2 ? Probe(rawValue: CommandLine.arguments[1]) : nil
     }()
+}
+
+// Drive the mounted pane. Accessing .terminal on a native session would
+// silently create a second, disconnected SwiftTerm view.
+@MainActor
+extension TerminalSession {
+    // The native worker publishes its PID with the first frame. Check
+    // synchronous launch here and require a real PID once it responds.
+    var probeStarted: Bool {
+#if KAJO_NATIVE
+        if native != nil { return processStartedAt != nil }
+#endif
+        return shellPID > 0
+    }
+
+    func probeType(_ text: String) {
+#if KAJO_NATIVE
+        if let native { native.text(text); return }
+#endif
+        terminal.send(txt: text)
+    }
+
+    var probeOutput: String {
+#if KAJO_NATIVE
+        // Use the same soft-wrap boundaries as Find and Copy. A split
+        // beside an inspector can be narrower than the shell's marker.
+        if let native { return native.accessibilityValue() as? String ?? "" }
+#endif
+        return String(decoding: terminal.getBufferAsData(), as: UTF8.self)
+    }
+
+    var probeRows: Int {
+#if KAJO_NATIVE
+        if let native { return native.cut?.screen.rows ?? 0 }
+#endif
+        return Int(terminal.getWindowSize().ws_row)
+    }
+
+    var probeSelectionActive: Bool {
+#if KAJO_NATIVE
+        if let native { return native.selection != nil }
+#endif
+        return terminal.selectionActive
+    }
+
+    func probeBackground(_ rgb: UInt32) -> Bool {
+#if KAJO_NATIVE
+        if let native { return native.ground == RGB(packed: Int(rgb)) }
+#endif
+        return terminal.nativeBackgroundColor == NSColor(rgb: rgb)
+    }
+}
+
+@MainActor
+extension KajoApp {
+    func exitDesktopProbe(_ status: Int32) {
+#if KAJO_NATIVE
+        PaneWorker.exits.notify(queue: .main) { exit(status) }
+#else
+        exit(status)
+#endif
+    }
 }
 
 /// Git Graph as the probes reach it: the bundled Git plugin's pinned

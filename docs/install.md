@@ -84,6 +84,28 @@ that prefix's `bin` directory on `PATH` for the menu entry to appear.
 `cargo-1.97` from noble-updates), and `homebrew/kajo.rb` for the tap, whose
 checksum `packaging/cask.sh` fills in.
 
+## Ghostty desktop build
+
+On Apple silicon, [build the Ghostty desktop](terminal.md#ghostty-desktop-on-macos)
+to produce `.build/kajo-VERSION-macos-arm64-ghostty.tar.gz`.
+Extract it to a new folder. Keep `Kajo.app`, `kajo`, `kajo-git`,
+`kajo-workflow` and `kajo-host` together. The engine is linked into the
+app and host. No Ghostty.app or developer library directory is needed
+to run them. The local signature is ad hoc, not notarization.
+
+To try it without installing, quit Kajo, then run `./kajo open` in the
+extracted folder. A local shell closes when its pane closes; do not
+expect switching builds to transfer live processes. For a side-by-side
+install use `make KAJO_ENGINE=ghostty install PREFIX="$HOME/Applications/Kajo-Ghostty"`.
+This puts the app and matching tools together under `PREFIX/bin` so
+that `kajo open` selects the right bundle. Choose a fresh prefix; the
+install refuses to overwrite an existing app or tools.
+
+To roll back, quit the Ghostty build and run the original app and CLI
+together. `make KAJO_ENGINE=swiftterm package` builds the original
+archive independently. Keep the matching host and CLI for persistent
+executions. No profile migration or removal is needed.
+
 ## Remove Kajo
 
 Quit Kajo first. Remove only the installed files if you no longer need them:

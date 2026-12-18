@@ -23,6 +23,16 @@ struct Record {
     context: Option<serde_json::Value>,
     inc: Option<String>,
 }
+// In a Mac bundle "kajo" is the GUI. Never launch it for CLI work,
+// even if the packaged command is missing.
+fn cli_path(host: &Path) -> PathBuf {
+    if cfg!(target_os = "macos") && host.ends_with("Contents/MacOS/kajo-host") {
+        host.with_file_name("kajo-cli")
+    } else {
+        host.with_file_name("kajo")
+    }
+}
+
 fn mkdir(p: &Path) -> Result<()> {
     fs::DirBuilder::new().mode(0o700).create(p)
 }
@@ -197,7 +207,7 @@ fn manage(a: &[String], root: &Path, h: &str) -> Result<Vec<u8>> {
                 return Err(bad("invalid host working directory"));
             }
             // Ask the installed Kajo core rather than reimplement project membership or Git.
-            let context = Command::new(env::current_exe()?.with_file_name("kajo"))
+            let context = Command::new(cli_path(&env::current_exe()?))
                 .args(["terminal", "context"])
                 .arg(&cwd)
                 .output()
@@ -464,7 +474,7 @@ fn manage(a: &[String], root: &Path, h: &str) -> Result<Vec<u8>> {
                     Err(bad("invalid result position"))
                 }
                 ("result", [pos, msg]) if label(msg) => {
-                    let k = env::current_exe()?.with_file_name("kajo");
+                    let k = cli_path(&env::current_exe()?);
                     let out = Command::new(k)
                         .current_dir(&r.cwd)
                         .args(["result", "save", pos, msg])

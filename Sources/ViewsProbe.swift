@@ -34,7 +34,7 @@ extension KajoApp {
             }
             model.terminals.stopAll()
             try? FileManager.default.removeItem(at: fixture)
-            exit(result)
+            exitDesktopProbe(result)
         }
     }
 
@@ -93,7 +93,7 @@ extension KajoApp {
         try await waitFor("the demo repository's shell") {
             deck.active?.hasOutput == true && deck.active?.childDirectory == repo
         }
-        deck.active?.terminal.send(txt: "clear && git --no-pager log --oneline -5\r")
+        deck.active?.probeType("clear && git --no-pager log --oneline -5\r")
         model.loadPlugins()
         // Git is bundled. Workflow may not be offered at all when none of
         // its tools is installed; each unavailable view reports a skip.

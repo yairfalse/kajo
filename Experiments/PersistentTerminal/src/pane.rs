@@ -398,6 +398,7 @@ struct Pane {
     serial: u64,
     frames: Frames,
     size: [u16; 2],
+    title: String,
 }
 
 impl Pane {
@@ -436,6 +437,7 @@ impl Pane {
         };
         let mut exit = None;
         let mut reaped = false;
+        let mut title_changed = false;
         let (pid, shape, ended, m) = match source {
             Source::Local(d) => {
                 let running = d.desktop().status.is_none();
@@ -489,6 +491,11 @@ impl Pane {
                 exit = status.and_then(|s| s.code());
                 let pid = if status.is_none() { d.pid() } else { 0 };
                 let shape = d.desktop().term.pointer()?;
+                let title = d.desktop().term.title()?;
+                if title != self.title {
+                    self.title = title.into_owned();
+                    title_changed = true;
+                }
                 let cut = d.present()?;
                 for y in cut.repaint() {
                     let row = view::PaintedRow::at(cut.grid, y)
@@ -531,6 +538,9 @@ impl Pane {
         });
         if !full {
             event["changed"] = indices.into()
+        }
+        if title_changed {
+            event["title"] = self.title.as_str().into();
         }
         // Private direct-view hint. This frame was due during the write,
         // before we've had a chance to gather the response.
@@ -576,6 +586,7 @@ unsafe extern "C" fn kajo_pane_open(raw: *const c_char) -> *mut Pane {
         serial: 0,
         frames: Frames::default(),
         size: [0, 0],
+        title: String::new(),
     }))
 }
 
@@ -628,6 +639,7 @@ mod tests {
             serial: 0,
             frames: Frames::default(),
             size: [0, 0],
+            title: String::new(),
         }
     }
 
@@ -951,6 +963,23 @@ mod tests {
             read += n;
         }
         assert_eq!(&b, b"\x1b[200~a\nb\x1b[201~");
+        Ok(())
+    }
+
+    #[test]
+    fn direct_frames_report_title_changes_and_reset_without_repeating_them() -> Result<()> {
+        let mut pane = pane(shell("exec cat")?);
+        let mut draw = |text: &[u8]| -> Result<Value> {
+            let Source::Local(d) = pane.source.as_mut().unwrap() else {
+                unreachable!()
+            };
+            d.desktop().feed(text);
+            Ok(pane.step(-1, Some(Action::Size(40, 12)))?.unwrap())
+        };
+        assert_eq!(draw(b"\x1b]0;build\x07")?["title"], "build");
+        assert!(draw(b"running")?.get("title").is_none());
+        assert_eq!(draw("\x1b]2;界\x1b\\".as_bytes())?["title"], "界");
+        assert_eq!(draw(b"\x1bc")?["title"], "");
         Ok(())
     }
 
