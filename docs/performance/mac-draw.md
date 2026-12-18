@@ -69,3 +69,60 @@ not zeroes: six profile attempts lost the active visible window; four
 comparison attempts did too and three timed out on the first echo.
 Only complete runs are included. No claim about dense Unicode redraws,
 energy, actual display presentation, or Metal's potential on other loads.
+
+## When the worker is waiting for its own view
+
+An input can arrive while a frame is already on its way to AppKit. The
+worker hands that frame to the view synchronously. Until the view returns,
+the worker cannot take another action. Forcing a draw at that point can
+delay the very write the user wants to see.
+
+The direct view now checks the bounded action queue under its existing
+lock. While any text or paste is still queued, the screen is accepted
+and invalidated as usual but neither fast draw is spent on it. Absence
+from the queue does **not** prove a write completed or a program echoed it.
+
+A second race appears near the worker's 8 ms projection deadline.
+With 250 µs or less left, the worker can write, read older output and
+immediately project it. The next read can still precede the response.
+In a diagnostic run, a write with 180 µs left produced frames at 0,
+307 and 8,317 µs relative to the write-step scheduling decision. Only
+the third draw contained the echo. The trace logging was removed before
+the comparison.
+
+The near-due frame still goes out immediately. If a read arrives within
+4 ms of that decision, one subsequent projection can use the existing
+50 µs batch interval instead of waiting 8 ms. This accounts for time in
+the synchronous handoff and does not start a timer. The worker's window
+starts later than the view's 4 ms window, which starts at text submission.
+Neither changes hosted pacing or the default app.
+
+### Same-pane comparison against `c078ee9`
+
+Use the [draw command](#first-split-the-interval) and the same Mac, grid,
+compiler settings and metrics as above. Eight completed runs per build,
+40 inputs per run, in base/window/window/base blocks. **Window** includes
+both changes. The [raw traces](mac-handoff.raw) include all 640 inputs
+in that series. Before this series 17 attempts lost visibility or key
+status and one timed out waiting for scrolling to start. No incomplete
+runs contributed samples. Diagnostic and tuning builds are separate.
+
+| Metric | Base | Window |
+|---|---:|---:|
+| Scheduled input to draw, p50 | 1.559 ms | 1.559 ms |
+| Scheduled input to draw, p95 | 5.207 ms | 3.904 ms |
+| Scheduled input to draw, p99 | 16.066 ms | 7.551 ms |
+| Worst observed | 18.160 ms | 16.182 ms |
+| Submission to child read, p95 | 1.242 ms | 0.179 ms |
+| Main queue wait, p95 | 1.550 ms | 1.694 ms |
+| Inputs taking multiple draws | 96/320 | 33/320 |
+| Whole-run CPU, median | 2.825 s | 2.770 s |
+| Line advance, median | 5.586 M | 5.599 M |
+
+This met the target set before tuning: at least 15% lower p95 or 25%
+lower p99, with no more than 5% regression in p50, p95, CPU or progress.
+The number of inputs taking three draws stayed at seven per build.
+In run 14, input 31 still spent 8.096 ms from child read to worker
+return and 5.190 ms from view acceptance to drawing. The PTY has no
+echo acknowledgement. This is a reduction in measured delays on one
+workload, not a bound on response time.

@@ -44,8 +44,8 @@ final class GhostPane: NSView, NSTextInputClient {
     private var anchor: NSRange?
     private var reportLeft = false
     private var reportRight = false
-    private var awaitingEcho = false
-    private var followUpUntil: ContinuousClock.Instant?
+    private(set) var awaitingEcho = false
+    private(set) var followUpUntil: ContinuousClock.Instant?
     private var paintFailed = false
     private var marked = ""
     private var insertion = NSRange(location: 0, length: 0)
@@ -121,9 +121,11 @@ final class GhostPane: NSView, NSTextInputClient {
             finish(nil, exitCode: (event["exit"] as? NSNumber)?.int32Value, reaped: event["reaped"] as? Bool == true)
             return
         }
-        // A frame already in flight can beat the echo. For a direct
-        // pane give one more changed frame a chance, never a timer.
-        if changed && (awaitingEcho || followUpUntil != nil) {
+        // A frame delivered while text is still queued cannot echo it.
+        // Apply its damage, but don't block the worker painting it or
+        // spend either of the direct pane's two fast draws on it.
+        if changed && (awaitingEcho || followUpUntil != nil)
+            && (attach != nil || !worker.hasQueuedText) {
             let immediate = awaitingEcho || followUpUntil.map { .now < $0 } == true
             if !awaitingEcho { followUpUntil = nil }
             awaitingEcho = false

@@ -8,10 +8,11 @@ final class PaneWorker: @unchecked Sendable {
     static let exits = DispatchGroup()
     private let lock = NSLock()
     private let wake = Pipe()
-    private var queue: [Data] = []
+    private var queue: [(bytes: Data, isText: Bool)] = []
     private var stopped = false
     private var done = false
     var finished: Bool { lock.withLock { done } }
+    var hasQueuedText: Bool { lock.withLock { queue.contains(where: \.isText) } }
 
     func close() {
         lock.withLock {
@@ -31,7 +32,7 @@ final class PaneWorker: @unchecked Sendable {
                 var byte: UInt8 = 1
                 guard Darwin.write(wake.fileHandleForWriting.fileDescriptor, &byte, 1) == 1 else { return false }
             }
-            queue.append(bytes)
+            queue.append((bytes, action["input"] != nil || action["paste"] != nil))
             return true
         }
     }
@@ -57,7 +58,7 @@ final class PaneWorker: @unchecked Sendable {
             while true {
                 let action: Data? = lock.withLock {
                     guard !queue.isEmpty, !kajo_pane_pending(handle) else { return nil }
-                    let data = queue.removeFirst()
+                    let data = queue.removeFirst().bytes
                     if queue.isEmpty {
                         var byte: UInt8 = 0
                         _ = Darwin.read(fd, &byte, 1)
