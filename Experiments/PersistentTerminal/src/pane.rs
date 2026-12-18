@@ -417,19 +417,20 @@ impl Frames {
         // the latter case allow one fast follow-up, then pace normally.
         let damage = std::mem::take(&mut self.damage);
         self.next = match damage {
-            // Another write may have flushed this frame. Keep the
-            // recheck even when the next read is already immediate.
-            Damage::AfterWrite => (!urgent).then(|| now + Self::BATCH),
-            Damage::Output if !urgent => {
-                let early = self.recheck.take().filter(|at| now < *at);
-                self.reserve_draw = early.is_some();
-                Some(early.unwrap_or_else(|| now + Duration::from_millis(8)))
-            }
-            _ => {
-                self.recheck = None;
-                None
-            }
+            Damage::AfterWrite if !urgent => Some(now + Self::BATCH),
+            Damage::Output if !urgent => Some(now + Duration::from_millis(8)),
+            _ => None,
         };
+        // Keep the absolute cap until it is reached, even if queued
+        // writes cause intervening projections. Never defer an immediate
+        // read or let even a short batch overrun the original check.
+        self.recheck = self.recheck.filter(|at| now < *at);
+        if let (Some(next), Some(at)) = (self.next, self.recheck)
+            && at <= next
+        {
+            self.next = Some(at);
+            self.reserve_draw = true;
+        }
         damage != Damage::Clean
     }
 }
@@ -851,7 +852,7 @@ mod tests {
     fn queued_writes_keep_the_first_flood_recheck_without_renewing_it() {
         let t = Instant::now();
         let write = t + Duration::from_millis(1);
-        for third_write in [false, true] {
+        for count in 2..=16 {
             let mut frames = Frames::default();
             assert!(frames.ready(t, true, false));
             assert!(!frames.ready(t, true, false));
@@ -860,17 +861,47 @@ mod tests {
             // neither write has been read by the child yet.
             assert!(frames.after_write(write + Duration::from_micros(100), true));
             assert!(frames.coalesce());
-            let next = write + Duration::from_micros(400);
-            if third_write {
-                assert!(frames.after_write(next, true));
+            if count == 2 {
+                assert!(frames.ready(write + Duration::from_micros(400), true, false));
             } else {
-                assert!(frames.ready(next, true, false));
+                for n in 3..=count {
+                    assert!(frames.after_write(write + Duration::from_micros(50 * n), true));
+                }
             }
             assert!(frames.ready(write + Duration::from_micros(900), true, false));
-            assert!(frames.reserve_draw);
+            assert!(frames.reserve_draw, "{count} queued writes");
             assert!(!frames.ready(write + Duration::from_micros(1500), true, false));
             assert!(frames.ready(write + Duration::from_millis(2), false, false));
             assert!(!frames.reserve_draw);
+        }
+    }
+
+    #[test]
+    fn a_write_after_the_draw_reservation_cannot_postpone_the_original_check() {
+        let t = Instant::now();
+        let write = t + Duration::from_millis(1);
+        for late in [false, true] {
+            let mut frames = Frames::default();
+            assert!(frames.ready(t, true, false));
+            assert!(!frames.ready(t, true, false));
+            assert!(!frames.after_write(write, true));
+            let at = |us| write + Duration::from_micros(us);
+            assert!(frames.ready(at(250), true, false));
+            assert!(frames.ready(at(700), true, false));
+            assert!(frames.reserve_draw);
+            assert!(!frames.ready(at(800), true, false));
+            if late {
+                assert!(frames.after_write(at(1900), true));
+                assert!(frames.ready(at(1990), true, false));
+            } else {
+                assert!(!frames.after_write(at(1000), true));
+                assert!(frames.ready(at(1250), true, false));
+                assert!(frames.ready(at(1500), true, false));
+            }
+            assert!(!frames.ready(at(1999), true, false));
+            assert!(frames.ready(at(2000), false, false));
+            assert!(!frames.reserve_draw);
+            assert!(!frames.ready(at(3000), true, false));
         }
     }
 

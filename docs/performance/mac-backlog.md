@@ -56,8 +56,8 @@ except lag also ran in reverse order. One prior deadline run missed
 its anchor frame in slot 26 and is excluded in full. Earlier exploratory
 runs are separate. These are local results, not CI thresholds.
 Inputs here are spaced by 97 ms. The subsequent fix for overlapping
-writes is covered by deterministic two- and three-write tests, not by
-these measurements.
+writes is covered by deterministic tests for streaks of 2–16 writes
+and for writes after reserving a draw, not by these measurements.
 
 Times in ms from scheduled input to first matching draw, **not** screen
 scanout. Nearest-rank percentiles pool complete runs of 40 inputs. CPU
