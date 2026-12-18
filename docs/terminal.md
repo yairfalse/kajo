@@ -61,6 +61,8 @@ AppKit starts drawing from the painter call. The [handoff measurements](performa
 show how queued input and near-due frames affect echo latency.
 The [deadline probe](performance/mac-deadline.md) targets the last part
 of a flood interval to reproduce slow echoes more frequently.
+The [Mac main-queue comparison](performance/mac-main.md) measures how
+painting short flood rows together affects input latency and CPU time.
 Run `make test-desktop test-terminal`
 separately to check the shipping app.
 

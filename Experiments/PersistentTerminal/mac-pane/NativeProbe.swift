@@ -605,10 +605,13 @@ extension KajoApp {
                 return ctx
             }
             let ctx = try canvas()
-            func redraw(over old: Screen?) throws {
+            func redraw(over old: Screen?, from row: Int = 0) throws {
+                let top = CGFloat(row) * painter.cell.height
+                let dirty = CGRect(x: 0, y: top, width: rect.width, height: rect.height - top)
+                ctx.clear(dirty)
                 let reference = try canvas()
                 guard Painter(font: font, scale: scale).paint(screen, role: .controller, in: reference),
-                      painter.paint(screen, role: .controller, in: ctx, over: old, redrawing: rect, streaming: true),
+                      painter.paint(screen, role: .controller, in: ctx, over: old, redrawing: dirty, streaming: true),
                       let actual = ctx.makeImage()?.dataProvider?.data,
                       let full = reference.makeImage()?.dataProvider?.data,
                       CFEqual(actual, full) else { throw KajoError("Burst differs from full paint at \(scale)x") }
@@ -632,6 +635,10 @@ extension KajoApp {
             screen.lines = (0..<5).map { [Run(x: $0, text: "short f", flags: $0, bg: RGB(80, 90, 100))] }
             try redraw(over: mixed)
             guard painter.placed == 1 else { throw KajoError("Copied throwaway row images") }
+            let header = screen
+            for y in 1..<screen.rows { screen.lines[y] = [Run(x: 0, text: "line \(y)")] }
+            try redraw(over: header, from: 1)
+            guard painter.placed == 1, painter.painted == 4 else { throw KajoError("Burst repainted its header") }
             let burst = screen
             screen.lines.removeFirst()
             screen.lines.append([Run(x: 0, text: "next")])
