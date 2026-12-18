@@ -116,6 +116,8 @@ The [Mac main-queue comparison](performance/mac-main.md) measures how
 painting short flood rows together affects input latency and CPU time.
 The [slow-reader probe](performance/mac-reader.md) separates input waiting
 on the PTY from the wait for a follow-up draw.
+The [backlog probe](performance/mac-backlog.md) keeps output flowing
+while a key waits to be read.
 Run `make test-desktop test-terminal`
 separately to check the shipping app.
 

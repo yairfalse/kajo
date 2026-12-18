@@ -1,24 +1,31 @@
 import AppKit
 
-// A PTY read can predate the echo. Keep one immediate draw and, only
-// for direct panes, one follow-up during a single flood interval (Frames::ready).
+// A PTY read can predate the echo. A direct pane has one follow-up
+// and can reserve one more for an early flood recheck (Frames::ready).
 struct EchoDraws: Equatable {
     private(set) var awaitingEcho = false
     private(set) var followUpUntil: ContinuousClock.Instant?
+    private var reserved = false
     var pending: Bool { awaitingEcho || followUpUntil != nil }
 
     mutating func submitted(_ queued: Bool, direct: Bool, at now: ContinuousClock.Instant = .now) {
         awaitingEcho = queued
+        reserved = false
         followUpUntil = queued && direct ? now.advanced(by: .milliseconds(8)) : nil
     }
 
-    mutating func take(at now: ContinuousClock.Instant = .now) -> Bool {
+    mutating func take(at now: ContinuousClock.Instant = .now, reserve: Bool = false) -> Bool {
         if awaitingEcho {
             awaitingEcho = false
             return true
         }
-        defer { followUpUntil = nil }
-        return followUpUntil.map { now < $0 } ?? false
+        let valid = followUpUntil.map { now < $0 } ?? false
+        if valid && reserve && !reserved {
+            reserved = true
+        } else {
+            followUpUntil = nil
+        }
+        return valid
     }
 }
 
@@ -398,7 +405,8 @@ final class GhostPane: NSView, NSTextInputClient {
         // to AppKit and save the two fast draws for subsequent reads.
         if changed && echoDraws.pending
             && (attach != nil || (!worker.hasQueuedText && event["coalesce"] as? Bool != true))
-            && echoDraws.take() && window?.firstResponder === self && window?.occlusionState.contains(.visible) == true {
+            && echoDraws.take(reserve: event["reserve_draw"] as? Bool == true)
+            && window?.firstResponder === self && window?.occlusionState.contains(.visible) == true {
             displayIfNeeded()
         }
         resizeOwner()

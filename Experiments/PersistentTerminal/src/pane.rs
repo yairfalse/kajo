@@ -314,6 +314,10 @@ enum Damage {
 struct Frames {
     next: Option<Instant>,
     damage: Damage,
+    // Both early frames can be queued output. During a flood only,
+    // pull one more projection forward, without waking a quiet PTY.
+    recheck: Option<Instant>,
+    reserve_draw: bool,
 }
 
 impl Frames {
@@ -342,6 +346,9 @@ impl Frames {
     }
 
     fn after_write(&mut self, now: Instant, output: bool) -> bool {
+        self.reserve_draw = false;
+        // A recent frame deadline alone is not evidence of a flood.
+        self.recheck = (self.damage == Damage::Output).then(|| now + Duration::from_millis(2));
         // During a burst even a read just after writing can contain
         // older output. Pull the next frame forward to gather the echo.
         // Without a fresh read the pending damage definitely predates
@@ -389,6 +396,7 @@ impl Frames {
     }
 
     fn ready(&mut self, now: Instant, output: bool, urgent: bool) -> bool {
+        self.reserve_draw = false;
         if output {
             self.damage = match self.damage {
                 Damage::AwaitingRead { until, .. } if now < until => Damage::AfterWrite,
@@ -407,8 +415,15 @@ impl Frames {
         let damage = std::mem::take(&mut self.damage);
         self.next = match damage {
             Damage::AfterWrite if !urgent => Some(now + Self::BATCH),
-            Damage::Output if !urgent => Some(now + Duration::from_millis(8)),
-            _ => None,
+            Damage::Output if !urgent => {
+                let early = self.recheck.take().filter(|at| now < *at);
+                self.reserve_draw = early.is_some();
+                Some(early.unwrap_or_else(|| now + Duration::from_millis(8)))
+            }
+            _ => {
+                self.recheck = None;
+                None
+            }
         };
         damage != Damage::Clean
     }
@@ -631,6 +646,9 @@ impl Pane {
         if self.frames.coalesce() {
             event["coalesce"] = true.into();
         }
+        if self.frames.reserve_draw {
+            event["reserve_draw"] = true.into();
+        }
         Ok(Some(event))
     }
 }
@@ -799,6 +817,29 @@ mod tests {
         // full frame interval waiting for it, or unpace the whole flood.
         assert!(frames.ready(due + Duration::from_micros(100), true, false));
         assert!(!frames.ready(due + Duration::from_millis(1), true, false));
+    }
+
+    #[test]
+    fn two_early_flood_frames_can_both_precede_the_child_read() {
+        let t = Instant::now();
+        let mut frames = Frames::default();
+        assert!(frames.ready(t, true, false));
+        assert!(!frames.ready(t, true, false));
+        let write = t + Duration::from_millis(1);
+        assert!(!frames.after_write(write, true));
+        // The program keeps printing for a millisecond before it reads
+        // the key. Both of these frames are necessarily older output.
+        assert!(frames.ready(write + Duration::from_micros(250), true, false));
+        assert!(frames.ready(write + Duration::from_micros(700), true, false));
+        assert!(frames.reserve_draw);
+        assert_eq!(frames.timeout(write + Duration::from_millis(1), 500), 500);
+        assert!(!frames.ready(write + Duration::from_micros(1100), true, false));
+        let check = write + Duration::from_millis(2);
+        assert!(frames.ready(check, false, false));
+        assert!(!frames.reserve_draw);
+        // The extra chance is consumed once. Resume the flood limit.
+        assert!(!frames.ready(check + Duration::from_millis(7), true, false));
+        assert!(frames.ready(check + Duration::from_millis(8), false, false));
     }
 
     #[test]
