@@ -275,6 +275,7 @@ final class GhostPane: NSView, NSTextInputClient {
     private var painter: Painter!
     private var painted: Screen?
     private var selected = NSRange(location: NSNotFound, length: 0)
+    private var findTerm: String?
     private var anchor: NSRange?
     private var reportLeft = false
     private var reportRight = false
@@ -675,6 +676,7 @@ final class GhostPane: NSView, NSTextInputClient {
     }
 
     private func select(_ range: NSRange) {
+        findTerm = nil
         selected = range
         needsDisplay = true
         NSAccessibility.post(element: self, notification: .selectedTextChanged)
@@ -702,14 +704,17 @@ final class GhostPane: NSView, NSTextInputClient {
         let all = NSRange(location: 0, length: text.length)
         let options: NSString.CompareOptions = forward ? [.literal] : [.literal, .backwards]
         var range = all
-        if selected.location != NSNotFound {
+        // A pre-existing mouse selection is not a Find cursor. When a
+        // history search follows, visit the entire grid before paging.
+        if selected.location != NSNotFound && (wrap || findTerm == query) {
             range = forward ? NSRange(location: selected.upperBound, length: text.length - selected.upperBound)
                             : NSRange(location: 0, length: selected.location)
         }
         var result = text.range(of: query, options: options, range: range)
         if wrap && result.location == NSNotFound { result = text.range(of: query, options: options, range: all) }
         guard result.location != NSNotFound else { clearSelection(); return false }
-        select(result)
+        select(text.rangeOfComposedCharacterSequences(for: result))
+        findTerm = query
         return true
     }
 

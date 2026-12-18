@@ -582,6 +582,9 @@ extension KajoApp {
         pane.text("seq 1 50000 && printf 'finished-%d\\n' 42\r")
         try await wait("large scroll") { pane.presented && pane.content.contains("49999\n50000\nfinished-42") }
         print("PASS Vim, less, fzf; 50000 lines through draw \(Double(DispatchTime.now().uptimeNanoseconds - before)/1e6) ms")
+        try await wait("shell prompt after large scroll") {
+            pane.presented && pane.content.contains("finished-42\nK>")
+        }
         let idle = pane.drawn
         try await idleCPU()
         guard pane.drawn == idle else { throw KajoError("Unexpected output at idle") }
@@ -612,14 +615,24 @@ extension KajoApp {
         }
         // A pre-existing selection must not skip the live match; the live
         // match must not hide an older one behind Find's wrap.
-        pane.text("printf 'build-error-界-%d\\n' 97\r")
-        try await wait("live occurrence") { pane.content.contains(query) }
+        pane.text("printf 'build-error-界-%d\\ncenter-%d\\nbuild-error-界-%d\\naccent-%d-e\u{301}\\n' 97 97 97 97\r")
+        try await wait("live occurrences") { pane.content.contains("accent-97-e\u{301}") }
+        guard pane.find("accent-97-e", forward: true, wrap: false),
+              pane.selection == "accent-97-e\u{301}",
+              !pane.find("accent-97-e", forward: true, wrap: false) else {
+            throw KajoError("Partial grapheme made Find wrap or broke selection")
+        }
         let deck = model.terminals
         deck.showFind()
         deck.findQuery = query
-        pane.selectAll(nil)
+        guard pane.find("center-97", forward: true) else { throw KajoError("Missing prior selection") }
         deck.find(forward: true)
         guard pane.selection == query else { throw KajoError("Live Find missed the first match") }
+        let first = pane.selectedRange()
+        deck.find(forward: true)
+        guard pane.selection == query, pane.selectedRange().location > first.location else {
+            throw KajoError("Live Find skipped a match")
+        }
         deck.find(forward: true)
         guard let reader = pane.history else { throw KajoError("No history sheet") }
         try await wait("search older pages") { reader.text.selectedRange().length > 0 }
