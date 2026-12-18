@@ -650,7 +650,7 @@ extension KajoApp {
         reader.done()
         try await wait("history closed") { pane.history == nil && pane.window?.firstResponder === pane }
         // Scroll exactly the first half of a soft-wrapped line into history.
-        pane.text("printf '\\r%0\(screen.columns)djoin-%d\\n' 0 97; seq 1 \(screen.rows-2)\r")
+        pane.text("printf '\\r%0\(screen.columns)djoin-%d\\n' 0 97; seq 101 \(screen.rows+98)\r")
         try await wait("wrap at viewport boundary") { pane.content.hasPrefix("join-97\n") }
         pane.showHistory("000join-97")
         guard let seam = pane.history else { throw KajoError("No boundary search") }

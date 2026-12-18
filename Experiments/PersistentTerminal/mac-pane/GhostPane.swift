@@ -536,7 +536,7 @@ final class GhostPane: NSView, NSTextInputClient {
         let flags = event.modifierFlags
         if hasMarkedText() { interpretKeyEvents([event]); return }
         if flags.contains(.command) { super.keyDown(with: event); return }
-        if event.keyCode == 116 && flags.intersection([.shift,.option,.control]) == .shift {
+        if historyAvailable && event.keyCode == 116 && flags.intersection([.shift,.option,.control]) == .shift {
             showHistory()
             return
         }

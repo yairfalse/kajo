@@ -132,7 +132,7 @@ impl Hosted {
                 Event::Screen => changed = true,
                 Event::Features => changed = true,
                 Event::Page => {
-                    if let Some(result) = self.core.history.receive(&p) {
+                    if let Some(result) = self.core.history.receive(&p, None) {
                         self.page = Some(history_event(result));
                     }
                 }
@@ -456,7 +456,7 @@ impl Pane {
                             {
                                 return Ok(None);
                             }
-                            let _ = h.core.history.receive(&[]);
+                            let _ = h.core.history.receive(&[], None);
                             Err(HistoryError::Unavailable)
                         }
                         Err("history expired") => Err(HistoryError::Expired),

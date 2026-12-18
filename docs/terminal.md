@@ -68,7 +68,10 @@ keep their wheel input. ⌘F starts on the live grid; a miss searches older
 output. To look only in history, open it directly and press Return in its
 search field. Search is literal and case-sensitive, newest first. Older
 and Newer browse pages. Select text to copy, then close to return to the
-running shell. Opening history does not take control or resize the terminal.
+running shell. A match can continue onto the next page or the same-cut
+live screen; only text on the displayed page is selected. Opening history
+does not take control or resize the terminal. Older hosts without this
+capability keep live Find and pass Shift–Page Up to the program.
 
 History is text, not a second terminal or a recording. The owner retains
 up to 512 KiB of scrollback, not the current screen or evicted rows.

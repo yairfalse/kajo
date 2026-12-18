@@ -85,7 +85,9 @@ char *kajo_client_act(uint64_t session, const char *intent);
 // "lines", parallel "wraps" (true continues on the next row), "partial"
 // (this page alone does not cover all retained rows), "matches" (starting
 // row numbers in this page, null for browse). Page-local hits are not a
-// complete search of other pages. Never join separate handles, sessions
+// complete search of other pages. Page backward without skipping rows to
+// include hits spanning soft wraps. A match can continue onto the same-cut
+// live grid; the returned lines never include it. Never join handles, sessions
 // or cuts. Restart from newest after expiry. Disconnect ends pending reads.
 //   {"event": "screen", "status": "live" | "ended" | "last-seen" | ..., "sequence", "text", "widths",
 //    "lines", "cursor", "cursor_visible", ...}

@@ -105,7 +105,11 @@ impl History {
         Ok(request)
     }
 
-    pub fn receive(&mut self, bytes: &[u8]) -> Option<Result<HistoryPage, HistoryError>> {
+    pub fn receive(
+        &mut self,
+        bytes: &[u8],
+        live: Option<&Replica>,
+    ) -> Option<Result<HistoryPage, HistoryError>> {
         let request = self.pending.take()?;
         let result = request.read(bytes).and_then(|mut page| {
             if self
@@ -120,6 +124,36 @@ impl History {
                 && page.wraps.last() == Some(&true)
             {
                 page.continuation = text;
+            } else if let Some(replica) = live
+                && page.start + page.lines.len() as u32 == page.total
+                && page.wraps.last() == Some(&true)
+            {
+                if replica.status() != (Status::Live { seq: page.sequence })
+                    || replica.grid().meta[4] != 0
+                {
+                    return Err(HistoryError::Expired);
+                }
+                // Include only same-cut search context, never live cells in a returned line.
+                let grid = replica.grid();
+                for row in &grid.rows {
+                    let mut wraps = false;
+                    crate::wire::read_cells(row, grid.meta[0], |x, width, flags, glyph, _, _| {
+                        if x == 0 {
+                            wraps = flags & (1 << 15) != 0;
+                        }
+                        if width < 2 && page.continuation.len() < 512 {
+                            if glyph.is_empty() || flags & 32 != 0 {
+                                page.continuation.push(' ');
+                            } else {
+                                page.continuation.push_str(glyph);
+                            }
+                        }
+                    })
+                    .map_err(|_| HistoryError::Unavailable)?;
+                    if !wraps || page.continuation.len() >= 512 {
+                        break;
+                    }
+                }
             }
             // A search term is bounded to 512 UTF-8 bytes. Keep at most
             // that many scalars before the first hard line break.
