@@ -269,20 +269,30 @@ impl Source {
     }
 }
 
+#[derive(Default, PartialEq)]
+enum Damage {
+    #[default]
+    Clean,
+    AwaitingRead(Instant),
+    BeforeWrite,
+    AfterWrite,
+    Output,
+}
+
 // A direct pane can see thousands of short PTY reads per second. Keep
 // feeding the engine but limit unsolicited projections to about 120 Hz.
 // The engine retains damage until present(); never drop a decoded delta.
 #[derive(Default)]
 struct Frames {
     next: Option<Instant>,
-    waiting: bool,
+    damage: Damage,
 }
 
 impl Frames {
     const BATCH: Duration = Duration::from_micros(50);
 
     fn can_batch(&self, now: Instant, pty: i16, wake: i16, writing: bool) -> bool {
-        self.waiting
+        self.damage != Damage::Clean
             && pty == libc::POLLIN
             && wake == 0
             && !writing
@@ -290,7 +300,7 @@ impl Frames {
     }
 
     fn timeout(&self, now: Instant, normal: i32) -> i32 {
-        if self.waiting
+        if self.damage != Damage::Clean
             && let Some(next) = self.next
         {
             let ns = next.saturating_duration_since(now).as_nanos();
@@ -299,19 +309,57 @@ impl Frames {
         normal
     }
 
-    fn ready(&mut self, now: Instant, output: bool, urgent: bool) -> bool {
-        self.waiting |= output;
-        if urgent {
-            // Flush prior damage without throttling the following echo.
+    fn after_write(&mut self, now: Instant, output: bool) -> bool {
+        // During a burst even a read just after writing can contain
+        // older output. Pull the next frame forward to gather the echo.
+        // Without a fresh read the pending damage definitely predates
+        // the input: keep polling up to (but never past) its deadline.
+        let soon = now + Duration::from_micros(250);
+        if !output && matches!(self.damage, Damage::Clean | Damage::AwaitingRead(_)) {
+            // No pending frame. Keep the first read immediate and time
+            // the fast follow-up from the most recent completed write.
+            self.damage = Damage::AwaitingRead(soon);
             self.next = None;
-            return std::mem::take(&mut self.waiting);
-        }
-        if !self.waiting || self.next.is_some_and(|next| now < next) {
             return false;
         }
-        self.waiting = false;
-        self.next = Some(now + Duration::from_millis(8));
-        true
+        if let Some(next) = self.next
+            && now < next
+            && (!output || soon < next)
+        {
+            self.damage = if output {
+                Damage::AfterWrite
+            } else {
+                Damage::BeforeWrite
+            };
+            self.next = Some(soon.min(next));
+            return false;
+        }
+        self.ready(now, output, true)
+    }
+
+    fn ready(&mut self, now: Instant, output: bool, urgent: bool) -> bool {
+        if output {
+            self.damage = match self.damage {
+                Damage::AwaitingRead(until) if now < until => Damage::AfterWrite,
+                Damage::BeforeWrite | Damage::AfterWrite => Damage::AfterWrite,
+                _ => Damage::Output,
+            };
+        } else if matches!(self.damage, Damage::AwaitingRead(_)) {
+            return false;
+        }
+        if !urgent && (self.damage == Damage::Clean || self.next.is_some_and(|next| now < next)) {
+            return false;
+        }
+        // A byte stream has no echo acknowledgement. Old damage cannot
+        // contain the echo; even fresh reads can be queued output. In
+        // the latter case allow one fast follow-up, then pace normally.
+        let damage = std::mem::take(&mut self.damage);
+        self.next = match damage {
+            Damage::AfterWrite if !urgent => Some(now + Self::BATCH),
+            Damage::Output if !urgent => Some(now + Duration::from_millis(8)),
+            _ => None,
+        };
+        damage != Damage::Clean
     }
 }
 
@@ -365,11 +413,13 @@ impl Pane {
         let (pid, shape, ended, m) = match source {
             Source::Local(d) => {
                 let running = d.desktop().status.is_none();
+                let mut wrote = false;
                 let mut changed = dirty || self.serial == 0;
                 if !self.pending.is_empty() {
                     match d.try_input(&self.pending) {
                         Ok(written) => {
                             self.pending.drain(..written);
+                            wrote = self.pending.is_empty();
                         }
                         Err(e) => {
                             if d.status()?.is_none() && !d.ended() {
@@ -388,11 +438,17 @@ impl Pane {
                 }
                 let ended = d.ended();
                 let lifecycle = ended || running != d.desktop().status.is_none();
-                if !self.frames.ready(
-                    Instant::now(),
-                    changed || lifecycle,
-                    (interactive && self.pending.is_empty()) || lifecycle,
-                ) {
+                let now = Instant::now();
+                let present = if wrote && !lifecycle {
+                    self.frames.after_write(now, changed)
+                } else {
+                    self.frames.ready(
+                        now,
+                        changed || lifecycle,
+                        (interactive && self.pending.is_empty()) || lifecycle,
+                    )
+                };
+                if !present {
                     return Ok(None);
                 }
                 let mut status = d.status()?;
@@ -566,6 +622,95 @@ mod tests {
         assert!(!frames.can_batch(t + Duration::from_micros(7999), libc::POLLIN, 0, false));
         assert!(frames.ready(t, false, true));
         assert!(!burst(&frames));
+    }
+
+    #[test]
+    fn a_write_during_a_flood_brings_forward_one_frame_for_the_echo() {
+        let t = Instant::now();
+        let mut frames = Frames::default();
+        assert!(frames.ready(t, true, false));
+        assert!(!frames.ready(t, true, false));
+        // The outstanding damage predates the write. A subsequent read
+        // can carry the response; a silent program must not strand it.
+        assert!(!frames.after_write(t, false));
+        assert_eq!(frames.timeout(t, 500), 1);
+        assert!(!frames.ready(t + Duration::from_micros(100), true, false));
+        let due = t + Duration::from_micros(250);
+        assert!(frames.ready(due, false, false));
+        assert!(!frames.ready(due, true, false));
+        // Never push a near-due frame back, even for repeated input.
+        assert!(frames.after_write(due + Duration::from_micros(7900), true));
+        assert!(frames.ready(due + Duration::from_micros(7910), true, false));
+        assert!(!frames.after_write(due + Duration::from_millis(8), false));
+        assert!(frames.ready(due + Duration::from_millis(8), true, false));
+    }
+
+    #[test]
+    fn flushing_only_pre_write_damage_cannot_throttle_a_late_echo() {
+        let t = Instant::now();
+        let mut frames = Frames::default();
+        assert!(frames.ready(t, true, false));
+        assert!(!frames.ready(t, true, false));
+        assert!(!frames.after_write(t, false));
+        assert!(!frames.ready(t + Duration::from_micros(150), false, false));
+        assert!(frames.ready(t + Duration::from_micros(250), false, false));
+        assert!(frames.ready(t + Duration::from_micros(300), true, false));
+        assert!(!frames.ready(t + Duration::from_micros(310), true, false));
+    }
+
+    #[test]
+    fn a_read_after_input_may_still_precede_the_echo() {
+        let t = Instant::now();
+        let mut frames = Frames::default();
+        assert!(frames.ready(t, true, false));
+        assert!(!frames.after_write(t, true));
+        let due = t + Duration::from_micros(250);
+        assert!(frames.ready(due, true, false));
+        // One more read can carry the actual response. Do not spend a
+        // full frame interval waiting for it, or unpace the whole flood.
+        assert!(frames.ready(due + Duration::from_micros(100), true, false));
+        assert!(!frames.ready(due + Duration::from_millis(1), true, false));
+    }
+
+    #[test]
+    fn a_clean_write_during_a_burst_allows_a_fast_second_read() {
+        let t = Instant::now();
+        let mut frames = Frames::default();
+        assert!(frames.ready(t, true, false));
+        assert!(!frames.after_write(t, false));
+        assert_eq!(frames.timeout(t, 500), 500);
+        assert!(!frames.ready(t, false, false));
+        assert!(frames.ready(t + Duration::from_micros(50), true, false));
+        assert!(frames.ready(t + Duration::from_micros(100), true, false));
+        assert!(!frames.ready(t + Duration::from_micros(150), true, false));
+    }
+
+    #[test]
+    fn successive_clean_writes_follow_the_latest_input_without_scheduling_a_draw() {
+        let t = Instant::now();
+        let mut frames = Frames::default();
+        assert!(frames.ready(t, true, false));
+        assert!(!frames.after_write(t, false));
+        assert!(!frames.after_write(t + Duration::from_micros(200), false));
+        assert_eq!(frames.timeout(t, 500), 500);
+        assert!(frames.ready(t + Duration::from_micros(300), true, false));
+        assert!(frames.ready(t + Duration::from_micros(350), true, false));
+        assert!(!frames.ready(t + Duration::from_micros(400), true, false));
+    }
+
+    #[test]
+    fn input_never_renews_a_pending_frame_deadline() {
+        let t = Instant::now();
+        let mut frames = Frames::default();
+        assert!(frames.ready(t, true, false));
+        // A read just after writing can still be queued output.
+        assert!(!frames.after_write(t, true));
+        let due = t + Duration::from_micros(250);
+        assert!(!frames.after_write(due - Duration::from_micros(10), false));
+        assert!(frames.after_write(due, false));
+        // With no recent stream, the first echo remains immediate.
+        assert!(frames.after_write(due, true));
+        assert_eq!(frames.timeout(due, 500), 500);
     }
 
     #[test]
