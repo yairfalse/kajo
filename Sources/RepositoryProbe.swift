@@ -60,14 +60,7 @@ extension KajoApp {
             let path = parent.appendingPathComponent(name).path
             try FileManager.default.createDirectory(atPath: path + "/src", withIntermediateDirectories: true)
             for arguments in history {
-                let git = Process()
-                git.executableURL = URL(fileURLWithPath: "/usr/bin/git")
-                git.currentDirectoryURL = URL(fileURLWithPath: path)
-                git.arguments = ["-c", "user.name=Kajo", "-c", "user.email=probe@example.invalid",
-                                 "-c", "commit.gpgsign=false"] + arguments
-                try git.run()
-                git.waitUntilExit()
-                guard git.terminationStatus == 0 else { throw KajoError("git \(arguments[0]) failed in the fixture.") }
+                try Probe.gitFixture(in: URL(fileURLWithPath: path), arguments: arguments)
             }
             // Git and the process table report real paths (/private/tmp, not /tmp).
             guard let real = realpath(path, nil) else { throw KajoError("Could not resolve \(path).") }

@@ -5,6 +5,22 @@ import AppKit
 /// own data directory where it writes, and exits with its result. The launch
 /// probe starts your own login shell instead with KAJO_PROBE_OWN_SHELL=1.
 enum Probe: String, CaseIterable {
+    // A caller's GIT_DIR or GIT_WORK_TREE overrides even an explicit cwd.
+    // Keep global Git config and hooks out of the disposable history too.
+    static func gitFixture(in directory: URL, arguments: [String]) throws {
+        let git = Process()
+        git.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+        git.environment = ["PATH": "/usr/bin:/bin", "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"]
+        git.currentDirectoryURL = directory
+        git.arguments = ["-c", "core.hooksPath=/dev/null", "-c", "user.name=Kajo",
+                         "-c", "user.email=probe@example.invalid", "-c", "commit.gpgsign=false"] + arguments
+        try git.run()
+        git.waitUntilExit()
+        guard git.terminationStatus == 0 else {
+            throw KajoError("git \(arguments.joined(separator: " ")) failed in the fixture.")
+        }
+    }
+
 #if KAJO_NATIVE
     case native = "--native-probe"
     case reference = "--swiftterm-reference"

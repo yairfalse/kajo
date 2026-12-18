@@ -50,14 +50,7 @@ extension KajoApp {
             }
         }
         func git(_ directory: String, _ arguments: [String]) throws {
-            let git = Process()
-            git.executableURL = URL(fileURLWithPath: "/usr/bin/git")
-            git.currentDirectoryURL = URL(fileURLWithPath: directory)
-            git.arguments = ["-c", "user.name=Kajo", "-c", "user.email=probe@example.invalid",
-                             "-c", "commit.gpgsign=false"] + arguments
-            try git.run()
-            git.waitUntilExit()
-            guard git.terminationStatus == 0 else { throw KajoError("git \(arguments.joined(separator: " ")) failed in the fixture.") }
+            try Probe.gitFixture(in: URL(fileURLWithPath: directory), arguments: arguments)
         }
         func commit(_ message: String) -> [String] { ["commit", "-q", "--allow-empty", "-m", message] }
 

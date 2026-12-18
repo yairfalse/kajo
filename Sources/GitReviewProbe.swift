@@ -351,7 +351,7 @@ extension KajoApp {
         model.terminals.activate(origin)
         model.terminals.focus()
         print("PASS Kajo.app: dismissing older attention preserved the newer badge; dismissing the current request cleared it.")
-        print("PASS Kajo.app: a real SwiftTerm exit was recorded as historical, non-attention evidence.")
+        print("PASS Kajo.app: a real shell exit was recorded as historical, non-attention evidence.")
         print("PASS Kajo.app: Return includes Git counts and can focus another live pane without replacing its PTY.")
         print("PASS Kajo.app: jumping from Return revealed the deferred untagged publication without moving terminal focus.")
         print("PASS Kajo.app: Return uses the stable workspace, stores tagged publications and attention only, and leaves keyboard focus with the shell.")

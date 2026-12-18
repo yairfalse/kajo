@@ -755,13 +755,7 @@ extension KajoApp {
         let profile = dir.appendingPathComponent("profile")
         try FileManager.default.createDirectory(at: profile, withIntermediateDirectories: false,
                                                  attributes: [.posixPermissions: 0o700])
-        let git = Process()
-        git.executableURL = URL(fileURLWithPath: "/usr/bin/git")
-        git.environment = ["PATH": "/usr/bin:/bin", "HOME": dir.path, "GIT_CONFIG_NOSYSTEM": "1"]
-        git.arguments = ["init", "-q", dir.path]
-        try git.run()
-        git.waitUntilExit()
-        guard git.terminationStatus == 0 else { throw KajoError("No hosted worktree") }
+        try Probe.gitFixture(in: dir, arguments: ["init", "-q"])
         guard setenv("KAJO_HOST_HOME", store, 1) == 0 else { throw KajoError("Cannot isolate host") }
         let host = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent().appendingPathComponent("kajo-host")
         func cli(_ args: [String]) throws -> String {
