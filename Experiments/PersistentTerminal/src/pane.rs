@@ -273,7 +273,10 @@ impl Source {
 enum Damage {
     #[default]
     Clean,
-    AwaitingRead(Instant),
+    AwaitingRead {
+        until: Instant,
+        coalesce: bool,
+    },
     BeforeWrite,
     AfterWrite,
     Output,
@@ -290,6 +293,10 @@ struct Frames {
 
 impl Frames {
     const BATCH: Duration = Duration::from_micros(50);
+
+    fn coalesce(&self) -> bool {
+        matches!(self.damage, Damage::AwaitingRead { coalesce: true, .. })
+    }
 
     fn can_batch(&self, now: Instant, pty: i16, wake: i16, writing: bool) -> bool {
         self.damage != Damage::Clean
@@ -315,15 +322,20 @@ impl Frames {
         // Without a fresh read the pending damage definitely predates
         // the input: keep polling up to (but never past) its deadline.
         let soon = now + Duration::from_micros(250);
-        if !output && matches!(self.damage, Damage::Clean | Damage::AwaitingRead(_)) {
+        if !output && matches!(self.damage, Damage::Clean | Damage::AwaitingRead { .. }) {
             // No pending frame. Keep the first read immediate and time
             // the fast follow-up from the most recent completed write.
-            self.damage = Damage::AwaitingRead(soon);
+            self.damage = Damage::AwaitingRead {
+                until: soon,
+                coalesce: false,
+            };
             self.next = None;
             return false;
         }
+        // A write and its PTY reads can straddle the deadline. Pending
+        // damage still identifies a burst; an old idle deadline does not.
         if let Some(next) = self.next
-            && now < next
+            && (now < next || (output && self.damage != Damage::Clean))
         {
             if output && next <= soon {
                 // Flush the near-due frame now, but don't count it as
@@ -331,7 +343,12 @@ impl Frames {
                 // Allow for the synchronous AppKit draw in the handoff.
                 // Like GhostPane, bound the opportunity to 4 ms. This
                 // doesn't delay a read or start a timer for a quiet PTY.
-                self.damage = Damage::AwaitingRead(now + Duration::from_millis(4));
+                self.damage = Damage::AwaitingRead {
+                    until: now + Duration::from_millis(4),
+                    // A lone earlier frame leaves a deadline too. Its
+                    // first echo may be the only read, so draw it now.
+                    coalesce: self.damage != Damage::Clean,
+                };
                 self.next = None;
                 return true;
             }
@@ -349,11 +366,11 @@ impl Frames {
     fn ready(&mut self, now: Instant, output: bool, urgent: bool) -> bool {
         if output {
             self.damage = match self.damage {
-                Damage::AwaitingRead(until) if now < until => Damage::AfterWrite,
+                Damage::AwaitingRead { until, .. } if now < until => Damage::AfterWrite,
                 Damage::BeforeWrite | Damage::AfterWrite => Damage::AfterWrite,
                 _ => Damage::Output,
             };
-        } else if matches!(self.damage, Damage::AwaitingRead(_)) {
+        } else if matches!(self.damage, Damage::AwaitingRead { .. }) {
             return false;
         }
         if !urgent && (self.damage == Damage::Clean || self.next.is_some_and(|next| now < next)) {
@@ -514,6 +531,11 @@ impl Pane {
         });
         if !full {
             event["changed"] = indices.into()
+        }
+        // Private direct-view hint. This frame was due during the write,
+        // before we've had a chance to gather the response.
+        if self.frames.coalesce() {
+            event["coalesce"] = true.into();
         }
         Ok(Some(event))
     }
@@ -695,6 +717,47 @@ mod tests {
         // The child only read the key after those two frames.
         assert!(frames.ready(write + Duration::from_micros(550), true, false));
         assert!(!frames.ready(write + Duration::from_millis(1), true, false));
+    }
+
+    #[test]
+    fn only_a_near_due_frame_with_prior_damage_can_defer_its_draw() {
+        let t = Instant::now();
+        for burst in [false, true] {
+            let mut frames = Frames::default();
+            assert!(frames.ready(t, true, false));
+            if burst {
+                assert!(!frames.ready(t, true, false));
+            }
+            assert!(frames.after_write(t + Duration::from_micros(7800), true));
+            assert_eq!(frames.coalesce(), burst);
+            assert!(frames.ready(t + Duration::from_millis(9), true, false));
+            assert!(!frames.coalesce());
+        }
+    }
+
+    #[test]
+    fn crossing_the_deadline_during_a_write_keeps_the_burst_follow_up() {
+        let t = Instant::now();
+        let mut frames = Frames::default();
+        assert!(frames.ready(t, true, false));
+        assert!(!frames.ready(t, true, false));
+        let write = t + Duration::from_micros(8009);
+        assert!(frames.after_write(write, true));
+        assert_eq!(frames.timeout(write, 500), 500);
+        assert!(frames.ready(write + Duration::from_micros(1200), true, false));
+        assert!(frames.ready(write + Duration::from_micros(2400), true, false));
+        assert!(!frames.ready(write + Duration::from_millis(3), true, false));
+    }
+
+    #[test]
+    fn an_expired_deadline_without_damage_is_not_a_burst() {
+        let t = Instant::now();
+        let mut frames = Frames::default();
+        assert!(frames.ready(t, true, false));
+        let write = t + Duration::from_secs(1);
+        assert!(frames.after_write(write, true));
+        assert!(frames.ready(write + Duration::from_micros(100), true, false));
+        assert!(!frames.ready(write + Duration::from_micros(200), true, false));
     }
 
     #[test]

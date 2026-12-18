@@ -156,7 +156,7 @@ extension KajoApp {
         }
     }
 
-    private func verifySamePane(_ window: NSWindow, drawStages: Bool) async throws {
+    private func verifySamePane(_ window: NSWindow, load: String) async throws {
         guard let pane = model.terminals.active?.native, let executable = Bundle.main.executableURL else {
             throw KajoError("Missing probe pane or executable")
         }
@@ -180,13 +180,28 @@ extension KajoApp {
         }
         try await Task.sleep(for: .milliseconds(300))
         guard let initial = pane.cut, var previous = line(initial) else { throw KajoError("No line counter") }
-        print("same grid \(grid.columns)x\(grid.rows) start \(previous) n=40 period_us=97000")
+        let deadline = load == "deadline"
+        let drawStages = load != "same"
+        let schedule = deadline ? "slot_us=97000 phase_us=7450:50:7800" : "period_us=97000"
+        print("same grid \(grid.columns)x\(grid.rows) start \(previous) n=40 \(schedule)")
         let columns = "sample wake-us dispatch-us child-us worker-us decode-us main-wait-us draw-us total-us line draws"
         print(columns + (drawStages ? " accept-to-draw-us fill-us paint-us overlays-us" : ""))
         let start = DispatchTime.now().uptimeNanoseconds
         defer { pane.traceHeader = nil }
         for i in 1...40 {
-            let due = start + UInt64(i) * 97_000_000
+            let end = start + UInt64(i) * 97_000_000
+            var due = end
+            if deadline {
+                // Sweep the end of one flood interval. Return is observable;
+                // the worker's internal projection deadline is not.
+                let anchor = end - 20_000_000
+                guard DispatchTime.now().uptimeNanoseconds < anchor else { throw KajoError("Missed anchor \(i)") }
+                _ = await inputSlot(anchor)
+                try await wait("flood frame in slot \(i)") { (pane.traceReply?.returned ?? 0) >= anchor }
+                guard let frame = pane.traceReply else { throw KajoError("Missing frame time") }
+                due = frame.returned + 7_450_000 + UInt64((i - 1) % 8) * 50_000
+                guard due <= end else { throw KajoError("Late flood frame in slot \(i)") }
+            }
             guard DispatchTime.now().uptimeNanoseconds < due else { throw KajoError("Missed slot \(i)") }
             let wake = await inputSlot(due)
             guard visible() else {
@@ -225,8 +240,8 @@ extension KajoApp {
     }
 
     private func verifyLoad(_ window: NSWindow, _ load: String) async throws {
-        if load == "same" || load == "draw" {
-            return try await verifySamePane(window, drawStages: load == "draw")
+        if ["same", "draw", "deadline"].contains(load) {
+            return try await verifySamePane(window, load: load)
         }
         if load == "fixed" { return try await verifyFixedOutput(window) }
         let deck = model.terminals
@@ -550,7 +565,19 @@ extension KajoApp {
             guard view.awaitingEcho, view.followUpUntil == until else {
                 throw KajoError("Earlier output consumed a fast draw (paste: \(paste))")
             }
+            // Empty the unstarted worker's queue. Now only the frame
+            // hint can protect the fast draws, not a pending action.
+            view.worker.close()
+            view.displayIfNeeded()
+            guard !view.worker.hasQueuedText, !view.needsDisplay else { throw KajoError("Probe did not drain") }
+            view.accept(frame, event: ["coalesce": true])
+            guard view.needsDisplay, view.awaitingEcho, view.followUpUntil == until else {
+                throw KajoError("A frame due during the write consumed a fast draw or lost damage")
+            }
+            view.accept(frame, event: [:])
+            guard !view.awaitingEcho else { throw KajoError("An ordinary read did not resume fast drawing") }
         }
+        print("PASS a frame due during the write preserves the next fast draw")
         print("PASS queued text and paste preserve both fast draws without losing earlier damage")
     }
 

@@ -121,11 +121,11 @@ final class GhostPane: NSView, NSTextInputClient {
             finish(nil, exitCode: (event["exit"] as? NSNumber)?.int32Value, reaped: event["reaped"] as? Bool == true)
             return
         }
-        // A frame delivered while text is still queued cannot echo it.
-        // Apply its damage, but don't block the worker painting it or
-        // spend either of the direct pane's two fast draws on it.
+        // A queued key cannot have echoed yet. A frame due during the
+        // write can also be older output. Apply both, but leave painting
+        // to AppKit and save the two fast draws for subsequent reads.
         if changed && (awaitingEcho || followUpUntil != nil)
-            && (attach != nil || !worker.hasQueuedText) {
+            && (attach != nil || (!worker.hasQueuedText && event["coalesce"] as? Bool != true)) {
             let immediate = awaitingEcho || followUpUntil.map { .now < $0 } == true
             if !awaitingEcho { followUpUntil = nil }
             awaitingEcho = false
