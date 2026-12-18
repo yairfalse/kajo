@@ -59,8 +59,94 @@ pub enum Event {
 }
 
 #[derive(Default)]
+pub struct History {
+    pub available: bool,
+    ticket: u64,
+    pending: Option<HistoryRequest>,
+    cut: Option<(u64, u32)>,
+    prefix: Option<(u32, String)>,
+}
+
+impl History {
+    pub fn request(
+        &mut self,
+        older: Option<(u64, u32)>,
+        limit: u16,
+    ) -> Result<HistoryRequest, &'static str> {
+        if !self.available {
+            return Err("history unavailable");
+        }
+        if self.pending.is_some() {
+            return Err("history request pending");
+        }
+        if let Some((seq, before)) = older
+            && !self
+                .cut
+                .is_some_and(|(cut, total)| cut == seq && before <= total)
+        {
+            return Err("history expired");
+        }
+        let (sequence, before) = older.unwrap_or((u64::MAX, u32::MAX));
+        self.ticket = self.ticket.wrapping_add(1);
+        let request = HistoryRequest {
+            ticket: self.ticket,
+            sequence,
+            before,
+            limit,
+        };
+        if !request.valid() {
+            return Err("invalid history range");
+        }
+        if older.is_none() {
+            self.cut = None;
+            self.prefix = None;
+        }
+        self.pending = Some(request);
+        Ok(request)
+    }
+
+    pub fn receive(&mut self, bytes: &[u8]) -> Option<Result<HistoryPage, HistoryError>> {
+        let request = self.pending.take()?;
+        let result = request.read(bytes).and_then(|mut page| {
+            if self
+                .cut
+                .is_some_and(|cut| cut != (page.sequence, page.total))
+            {
+                return Err(HistoryError::Expired);
+            }
+            self.cut = Some((page.sequence, page.total));
+            if let Some((at, text)) = self.prefix.take()
+                && request.before == at
+                && page.wraps.last() == Some(&true)
+            {
+                page.continuation = text;
+            }
+            // A search term is bounded to 512 UTF-8 bytes. Keep at most
+            // that many scalars before the first hard line break.
+            let mut prefix = String::new();
+            for (line, wrap) in page.lines.iter().zip(&page.wraps) {
+                prefix.push_str(line);
+                if !wrap || prefix.len() >= 512 {
+                    break;
+                }
+            }
+            if page.wraps.iter().all(|w| *w) {
+                prefix.push_str(&page.continuation);
+            }
+            self.prefix = Some((page.start, prefix.chars().take(512).collect()));
+            Ok(page)
+        });
+        if result.is_err() {
+            self.cut = None;
+        }
+        Some(result)
+    }
+}
+
+#[derive(Default)]
 pub struct Session {
     pub replica: Replica,
+    pub history: History,
     pub composer: Composer,
     generation: u64,
     profile: bool,
@@ -74,6 +160,7 @@ impl Session {
     pub fn attach(&mut self) -> u64 {
         self.composer.lost("the connection ended before a receipt");
         self.composer.reset_features();
+        self.history = History::default();
         self.generation = self.replica.attach();
         self.profile = false;
         self.awaiting_features = false;
@@ -145,6 +232,7 @@ impl Session {
             return Event::Ignore;
         }
         self.closed = true;
+        self.history.available = false;
         self.role = None;
         self.replica.lost(generation, why);
         self.composer.lost(why);
@@ -189,6 +277,7 @@ impl Session {
             }
             FEATURES => {
                 self.awaiting_features = false;
+                self.history.available = p.split(|v| *v == b',').any(|v| v == HISTORY_V1);
                 self.composer.features(p);
                 Event::Features
             }

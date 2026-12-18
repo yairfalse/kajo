@@ -560,6 +560,7 @@ extension KajoApp {
         try await wait("original pane") { pane.pid == pid && window.firstResponder === pane && pane.presented }
         try pane.checkInk()
         print("PASS live JSON inspector, stty resize, split and tab focus, original shell preserved")
+        try await checkHistory(pane)
 
         pane.text("vim -Nu NONE -n -i NONE\r")
         try await wait("Vim") { pane.content.contains("VIM - Vi IMproved") }
@@ -600,6 +601,40 @@ extension KajoApp {
             throw KajoError("Direct terminal lost its final state")
         }
         print("PASS final screen retained after direct exit")
+    }
+
+    private func checkHistory(_ pane: GhostPane) async throws {
+        let query = "build-error-界-97"
+        pane.text("seq 1 48; printf 'build-error-界-%d\\n' 97; seq 1 112; printf 'tail-%d\\n' 97\r")
+        try await wait("retained history") { pane.content.contains("tail-97") && pane.scrollback > 100 }
+        guard let screen = pane.cut?.screen, !pane.content.contains(query) else {
+            throw KajoError("History fixture is still live")
+        }
+        // A live occurrence must not hide an older one behind Find's wrap.
+        pane.text("printf 'build-error-界-%d\\n' 97\r")
+        try await wait("live occurrence") { pane.content.contains(query) }
+        let deck = model.terminals
+        deck.showFind()
+        deck.findQuery = query
+        deck.find(forward: true)
+        guard pane.selection == query else { throw KajoError("Live Find missed the first match") }
+        deck.find(forward: true)
+        guard let reader = pane.history else { throw KajoError("No history sheet") }
+        try await wait("search older pages") { reader.text.selectedRange().length > 0 }
+        let selected = reader.text.selectedRange()
+        guard (reader.text.string as NSString).substring(with: selected) == query, reader.start > 0 else {
+            throw KajoError("Wrong retained match")
+        }
+        pane.text("printf 'while-reading-%d\\n' 97\r")
+        try await wait("live output behind history") { pane.content.contains("while-reading-97") }
+        guard reader.text.selectedRange() == selected, screen.columns == pane.cut?.screen.columns,
+              screen.rows == pane.cut?.screen.rows else { throw KajoError("Reading resized or lost selection") }
+        reader.previous()
+        try await wait("expired page") { reader.status.stringValue.contains("History changed") }
+        guard reader.text.selectedRange() == selected else { throw KajoError("Spliced expired history") }
+        reader.done()
+        try await wait("history closed") { pane.history == nil && pane.window?.firstResponder === pane }
+        print("PASS history: retained Unicode, stable selection, same live grid and expired continuation")
     }
 
     private func checkQueuedEcho(_ session: TerminalSession, _ frame: ScreenFrame, _ board: NSPasteboard) throws {
@@ -819,6 +854,7 @@ extension KajoApp {
         let board = NSPasteboard.withUniqueName()
         defer { board.releaseGlobally() }
         try await checkWraps(replacement, board)
+        try await checkHistory(replacement)
         // Move only the cursor. Neither row's text will force AppKit to
         // restore it, so both the old and new cursor must be invalidated.
         let pause = "dd bs=1 count=1 of=/dev/null 2>/dev/null"

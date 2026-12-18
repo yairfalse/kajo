@@ -65,12 +65,13 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str) -> Result<()> {
     emit(&out, CAPS, seq, PROFILE)?;
     emit(&out, k, seq, &p)?;
     enum Msg {
-        Command(u8, Vec<u8>),
+        Command(u8, u64, Vec<u8>),
         ViewEnded,
         Done,
         Lost,
         /// The outstanding submission has its receipt.
         Submitted(u64, Vec<u8>),
+        History(Vec<u8>),
     }
     let (tx, rx) = mpsc::sync_channel(8);
     // Read the view from now on, so the owner never waits on it.
@@ -109,8 +110,8 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str) -> Result<()> {
     let submitted = tx.clone();
     thread::spawn(move || {
         let mut r = std::io::stdin().lock();
-        while let Ok((op, _, b)) = super::protocol::read_max(&mut r, 8192) {
-            if tx.send(Msg::Command(op, b)).is_err() {
+        while let Ok((op, flags, b)) = super::protocol::read_max(&mut r, 8192) {
+            if tx.send(Msg::Command(op, flags, b)).is_err() {
                 break;
             }
         }
@@ -118,6 +119,7 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str) -> Result<()> {
     });
     // One submission outstanding per attachment (docs/input-receipts.md, decision 3).
     let mut outstanding = false;
+    let mut reading_history = false;
     let mut repeat_totals = false;
     let mut view_ended = false;
 
@@ -131,7 +133,7 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str) -> Result<()> {
         loop {
             match rx.recv_timeout(Duration::from_secs(1)) {
                 Ok(Msg::Command(..)) if view_ended => continue,
-                Ok(Msg::Command(op, b)) => {
+                Ok(Msg::Command(op, flags, b)) => {
                     let action = (|| -> Result<()> {
                         match op {
                             ACQUIRE if policy != "observe" && token.is_none() => {
@@ -153,6 +155,38 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str) -> Result<()> {
                                     renewed(reply, &mut last_renewal, Instant::now())?;
                                 }
                             }
+                            PAGE if b.len() == 22 => {
+                                let q = HistoryRequest::decode(&b)
+                                    .ok_or_else(|| bad("history bounds"))?;
+                                let failed = || q.failure(HistoryError::Unavailable);
+                                if reading_history {
+                                    emit(&out, PAGE, 0, &failed())?;
+                                } else {
+                                    let done = submitted.clone();
+                                    let root = dir.to_owned();
+                                    // No PAGE round trip on the command/renewal path.
+                                    reading_history = thread::Builder::new()
+                                        .spawn(move || {
+                                            let data = rpc(
+                                                &root,
+                                                Req {
+                                                    op: PAGE,
+                                                    key: [0; 32],
+                                                    inc,
+                                                    data: b,
+                                                },
+                                            )
+                                            .unwrap_or_else(|_| {
+                                                q.failure(HistoryError::Unavailable)
+                                            });
+                                            let _ = done.send(Msg::History(data));
+                                        })
+                                        .is_ok();
+                                    if !reading_history {
+                                        emit(&out, PAGE, 0, &failed())?;
+                                    }
+                                }
+                            }
                             PAGE => {
                                 let p = query(PAGE, [0; 32], b)?;
                                 emit(&out, PAGE, 0, &p)?
@@ -164,10 +198,15 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str) -> Result<()> {
                             }
                             FEATURES => {
                                 repeat_totals = b == REPEAT_TOTAL_V1;
-                                // Carry receipts only when the owner offers them.
-                                let offered = query(FEATURES, [0; 32], vec![])
-                                    .is_ok_and(|f| f.as_slice() == RECEIPT_V1);
-                                emit(&out, FEATURES, 0, if offered { RECEIPT_V1 } else { b"" })?
+                                let history = repeat_totals && flags == ASK_HISTORY;
+                                let ask = if history { HISTORY_V1.to_vec() } else { vec![] };
+                                let offered = query(FEATURES, [0; 32], ask).unwrap_or_default();
+                                let features = match offered.as_slice() {
+                                    HISTORY_FEATURES if history => HISTORY_FEATURES,
+                                    RECEIPT_V1 => RECEIPT_V1,
+                                    _ => b"".as_slice(),
+                                };
+                                emit(&out, FEATURES, 0, features)?
                             }
                             SUBMIT => {
                                 if b.len() < 8 {
@@ -233,6 +272,10 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str) -> Result<()> {
                         }
                         emit(&out, ERR, 0, e.to_string().as_bytes())?
                     }
+                }
+                Ok(Msg::History(page)) => {
+                    reading_history = false;
+                    emit(&out, PAGE, 0, &page)?;
                 }
                 Ok(Msg::Submitted(seq, receipt)) => {
                     outstanding = false;
@@ -1571,8 +1614,8 @@ fn terminal_input(
     Ok(Some((n, rc == 0)))
 }
 
-type HistoryPage = (u32, u64, Vec<String>);
-fn read_page(p: &[u8]) -> Result<HistoryPage> {
+type CliHistoryPage = (u32, u64, Vec<String>);
+fn read_page(p: &[u8]) -> Result<CliHistoryPage> {
     let v: serde_json::Value = serde_json::from_slice(p)?;
     let lines: Vec<String> = serde_json::from_value(v["lines"].clone())?;
     if lines.len() > 64 || lines.iter().any(|l| l.chars().any(char::is_control)) {
@@ -1726,7 +1769,7 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
     let mut geo = geometry();
 
     let mut notice = "Connecting".to_owned();
-    let mut page: Option<HistoryPage> = None;
+    let mut page: Option<CliHistoryPage> = None;
     let mut keys = Keys::default();
     let mut heartbeat = Instant::now();
     let mut ended = false;

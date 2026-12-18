@@ -442,13 +442,14 @@ impl Engine {
             Ok(result)
         }
     }
-    pub fn history_line(&self, y: u32) -> Result<String> {
+    pub fn history_line(&self, y: u32) -> Result<(String, bool)> {
         // A grid lookup alone can cross from scrollback into the active screen.
         let screen = self.screen()?;
         if y as usize >= screen.history {
             return Err(Error::new(ErrorKind::InvalidInput, "invalid history row"));
         }
         let mut row = String::new();
+        let mut wraps = false;
         let mut cp = [0u32; 1024];
         for x in 0..screen.cols {
             let mut r = GridRef::default();
@@ -462,6 +463,11 @@ impl Engine {
                         ErrorKind::InvalidData,
                         "history reference unavailable",
                     ));
+                }
+                if x == 0 {
+                    let mut raw_row = 0;
+                    check(ghostty_grid_ref_row(&r, &mut raw_row))?;
+                    check(ghostty_row_get(raw_row, ROW_DATA_WRAP, out(&mut wraps)))?;
                 }
                 let mut raw = 0;
                 let mut width = 0i32;
@@ -495,8 +501,10 @@ impl Engine {
                 }
             }
         }
-        row.truncate(row.trim_end().len());
-        Ok(row)
+        if !wraps {
+            row.truncate(row.trim_end_matches(' ').len());
+        }
+        Ok((row, wraps))
     }
 }
 // Handwritten subset of ghostty/vt.h at 2f1c682. Only the adapter calls C.
@@ -675,6 +683,7 @@ mod abi {
         pub(super) fn ghostty_render_state_row_cells_next(s: H) -> bool;
         pub(super) fn ghostty_render_state_row_cells_get(s: H, key: i32, value: *mut c_void) -> R;
         pub(super) fn ghostty_grid_ref_cell(r: *const GridRef, cell: *mut u64) -> i32;
+        pub(super) fn ghostty_grid_ref_row(r: *const GridRef, row: *mut u64) -> i32;
         pub(super) fn ghostty_row_get(row: u64, key: i32, out: H) -> i32;
         pub(super) fn ghostty_cell_get(cell: u64, key: i32, out: H) -> i32;
         pub(super) fn ghostty_terminal_grid_ref(t: H, p: Point, r: *mut GridRef) -> i32;

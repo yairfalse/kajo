@@ -22,6 +22,185 @@ struct EchoDraws: Equatable {
     }
 }
 
+/// A read-only sheet owns its text and selection. No scroll or search
+/// command here goes to the PTY; the live pane continues accepting frames.
+@MainActor
+final class HistoryReader: NSObject {
+    weak var owner: GhostPane?
+    let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 580, height: 390),
+                        styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+    let query = NSSearchField()
+    let status = NSTextField(labelWithString: "")
+    let text: NSTextView
+    private let older = NSButton()
+    private let newer = NSButton()
+    private let refreshButton = NSButton()
+    private var sequence: UInt64 = 0
+    private(set) var start = 0
+    private var end = 0
+    private var total = 0
+    private var needle = ""
+    private var scanning = false
+    private var busy = false
+    private var valid = false
+    private var suffix = ""
+    private var stopped = false
+
+    init(_ owner: GhostPane, font: NSFont, palette: CorePalette) {
+        self.owner = owner
+        let scroll = NSTextView.scrollableTextView()
+        text = scroll.documentView as! NSTextView
+        super.init()
+        panel.title = "Terminal History"
+        panel.isReleasedWhenClosed = false
+        panel.minSize = NSSize(width: 440, height: 240)
+        text.isEditable = false
+        text.isSelectable = true
+        text.isRichText = false
+        text.font = font
+        text.backgroundColor = NSColor(rgb: palette.background)
+        text.textColor = NSColor(rgb: palette.foreground)
+        text.textContainerInset = NSSize(width: 10, height: 8)
+        text.setAccessibilityLabel("Retained output")
+        query.placeholderString = "Search retained output"
+        query.setAccessibilityLabel("Search retained output")
+        query.sendsSearchStringImmediately = false
+        query.sendsWholeSearchString = true
+        query.target = self
+        query.action = #selector(search)
+        status.lineBreakMode = .byTruncatingTail
+        status.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        status.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        let close = NSButton()
+        for (button, title, action) in [(older,"Older",#selector(previous)), (newer,"Newer",#selector(next)),
+                                         (refreshButton,"Refresh",#selector(reload)), (close,"Close",#selector(done))] {
+            button.title = title
+            button.bezelStyle = .rounded
+            button.target = self
+            button.action = action
+        }
+        close.keyEquivalent = "\u{1b}"
+        let top = NSStackView(views: [query, older, newer, refreshButton])
+        let bottom = NSStackView(views: [status, close])
+        let stack = NSStackView(views: [top, scroll, bottom])
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 8
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        let content = panel.contentView!
+        content.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 12),
+            stack.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -12),
+            stack.topAnchor.constraint(equalTo: content.topAnchor, constant: 12),
+            stack.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -12),
+            top.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            bottom.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            scroll.widthAnchor.constraint(equalTo: stack.widthAnchor),
+        ])
+        panel.initialFirstResponder = query
+    }
+
+    @objc func done() { panel.sheetParent?.endSheet(panel) }
+    @objc private func search() { refresh(query.stringValue) }
+    @objc private func reload() { refresh(query.stringValue) }
+    @objc func previous() { browse(start) }
+    @objc private func next() { browse(min(total, end + 32)) }
+
+    private func browse(_ before: Int) {
+        guard valid, !busy, before > 0 else { return }
+        scanning = false
+        suffix = ""
+        request([sequence, UInt64(before)])
+    }
+
+    func refresh(_ value: String) {
+        guard !busy && !stopped else { return }
+        query.stringValue = value
+        guard value.utf8.count <= 512 else { report("Search is limited to 512 UTF-8 bytes."); return }
+        needle = value
+        scanning = !needle.isEmpty
+        suffix = ""
+        valid = false
+        text.string = ""
+        request(nil)
+    }
+
+    private func report(_ message: String) {
+        status.stringValue = message
+        status.toolTip = message
+        older.isEnabled = !busy && valid && start > 0
+        newer.isEnabled = !busy && valid && end < total
+        refreshButton.isEnabled = !busy && !stopped
+        query.isEnabled = !busy && !stopped
+    }
+
+    func ended() {
+        stopped = true
+        busy = false
+        valid = false
+        report("Terminal ended or disconnected. Showing earlier output.")
+    }
+
+    private func request(_ before: [UInt64]?) {
+        guard !stopped else { return }
+        busy = owner?.requestHistory(self, before: before) == true
+        if !busy { valid = false }
+        report(busy ? (scanning ? "Searching retained rows…" : "Reading history…") : "History unavailable.")
+    }
+
+    func receive(_ page: [String:Any]) {
+        guard busy, !stopped else { return }
+        busy = false
+        valid = false
+        guard page["status"] as? String == "ready",
+              let cut = page["sequence"] as? NSNumber, let first = page["start"] as? Int,
+              let count = page["total"] as? Int, let rows = page["lines"] as? [String],
+              let wraps = page["wraps"] as? [Bool], rows.count == wraps.count else {
+            switch page["status"] as? String {
+            case "empty": report("No retained rows.")
+            case "expired": report("History changed. Refresh to search the current rows.")
+            default: report("History unavailable. Search incomplete.")
+            }
+            return
+        }
+        sequence = cut.uint64Value
+        start = first
+        end = first + rows.count
+        total = count
+        valid = true
+        var output = ""
+        for (i, row) in rows.enumerated() {
+            output += row
+            if !wraps[i] && i + 1 < rows.count { output += "\n" }
+        }
+        // Only a known wrap can carry a match across two pages of this cut.
+        let searchable = scanning && wraps.last == true ? output + suffix : output
+        let match = (searchable as NSString).range(of: needle, options: [.literal,.backwards])
+        let hit = !needle.isEmpty && match.location < output.utf16.count
+        if scanning && !hit && start > 0 {
+            suffix = String(searchable.unicodeScalars.prefix(512))
+            request([sequence, UInt64(start)])
+            return
+        }
+        let missed = scanning && !hit
+        scanning = false
+        text.string = output
+        // A hit can cross a page boundary. Only select/copy rows we actually
+        // show; the rest of that match is on the newer page.
+        let range = hit ? NSIntersectionRange(match, NSRange(location: 0, length: output.utf16.count))
+                        : NSRange(location: end == total ? output.utf16.count : 0, length: 0)
+        text.setSelectedRange(range)
+        text.scrollRangeToVisible(range)
+        let position = "Rows \(start + 1)–\(end) of \(total) retained"
+        if hit && range.length < match.length {
+            report("\(position) · match continues on newer page")
+        } else {
+            report(missed ? "No match in \(total) retained rows." : position)
+        }
+    }
+}
+
 /// AppKit owns interaction; only the execution owner interprets VT output.
 final class GhostPane: NSView, NSTextInputClient {
     static var attachment: String? = {
@@ -52,6 +231,39 @@ final class GhostPane: NSView, NSTextInputClient {
     private(set) var traceRect = NSRect.zero
     private(set) var shape = 8
     private(set) var mouseMode = 0
+    private(set) var scrollback = 0
+    private var alternate = false
+    private(set) var history: HistoryReader?
+    private weak var pageTarget: HistoryReader?
+    private var pagePending = false
+
+    func showHistory(_ query: String = "") {
+        guard let window, window.attachedSheet == nil, history == nil else { return }
+        let reader = HistoryReader(self, font: font, palette: palette)
+        history = reader
+        window.beginSheet(reader.panel) { [weak self] _ in
+            guard let self else { return }
+            self.history = nil
+            if self.shouldFocus?() == true { self.window?.makeFirstResponder(self) }
+        }
+        reader.refresh(query)
+    }
+
+    func requestHistory(_ reader: HistoryReader, before: [UInt64]?) -> Bool {
+        guard history === reader, !pagePending, cut?.screen.live == true else { return false }
+        let value: Any = before.map { $0 as Any } ?? NSNull()
+        guard send("history", value) else { return false }
+        pageTarget = reader
+        pagePending = true
+        return true
+    }
+
+    func receiveHistory(_ page: [String:Any]) {
+        let target = pageTarget
+        pageTarget = nil
+        pagePending = false
+        if target === history { target?.receive(page) }
+    }
     private var sentSize: [Int] = []
     var atRequestedSize: Bool {
         guard let cut else { return false }
@@ -99,6 +311,7 @@ final class GhostPane: NSView, NSTextInputClient {
     }
 
     func finish(_ why: String?, exitCode: Int32? = nil, reaped: Bool = false) {
+        history?.ended()
         worker.close()
         pid = 0
         shape = 8
@@ -121,6 +334,8 @@ final class GhostPane: NSView, NSTextInputClient {
         }
         pid = (event["pid"] as? NSNumber)?.int32Value ?? 0
         mouseMode = event["mouse"] as? Int ?? 0
+        scrollback = event["scrollback"] as? Int ?? 0
+        alternate = event["alternate"] as? Bool ?? false
         if mouseMode == 0 { reportLeft = false; reportRight = false }
         let pointer = event["pointer"] as? Int ?? 8
         if pointer != shape {
@@ -301,6 +516,10 @@ final class GhostPane: NSView, NSTextInputClient {
         let flags = event.modifierFlags
         if hasMarkedText() { interpretKeyEvents([event]); return }
         if flags.contains(.command) { super.keyDown(with: event); return }
+        if event.keyCode == 116 && flags.intersection([.shift,.option,.control]) == .shift {
+            showHistory()
+            return
+        }
         let modifier = 1 + (flags.contains(.shift) ? 1 : 0) + (flags.contains(.option) ? 2 : 0)
             + (flags.contains(.control) ? 4 : 0)
         if let key = [126:"A",125:"B",124:"C",123:"D",115:"H",119:"F"][Int(event.keyCode)] {
@@ -414,6 +633,11 @@ final class GhostPane: NSView, NSTextInputClient {
         if mouseMode == 3 && !event.modifierFlags.contains(.shift) { _ = pointer(event, button: 35) }
     }
     override func scrollWheel(with event: NSEvent) {
+        if event.scrollingDeltaY > 0, scrollback > 0, !alternate, mouseMode == 0,
+           event.momentumPhase.isEmpty {
+            showHistory()
+            return
+        }
         if event.scrollingDeltaY != 0 && (event.modifierFlags.contains(.shift)
             || !pointer(event, button: event.scrollingDeltaY > 0 ? 64 : 65)) {
             super.scrollWheel(with: event)
@@ -473,7 +697,7 @@ final class GhostPane: NSView, NSTextInputClient {
         if let text = board.string(forType: .string) { type(text, paste: true) }
     }
     override func selectAll(_ sender: Any?) { select(NSRange(location: 0, length: grid.text.utf16.count)) }
-    func find(_ query: String, forward: Bool) -> Bool {
+    func find(_ query: String, forward: Bool, wrap: Bool = true) -> Bool {
         let text = grid.text as NSString
         let all = NSRange(location: 0, length: text.length)
         let options: NSString.CompareOptions = forward ? [.literal] : [.literal, .backwards]
@@ -483,7 +707,7 @@ final class GhostPane: NSView, NSTextInputClient {
                             : NSRange(location: 0, length: selected.location)
         }
         var result = text.range(of: query, options: options, range: range)
-        if result.location == NSNotFound { result = text.range(of: query, options: options, range: all) }
+        if wrap && result.location == NSNotFound { result = text.range(of: query, options: options, range: all) }
         guard result.location != NSNotFound else { clearSelection(); return false }
         select(result)
         return true

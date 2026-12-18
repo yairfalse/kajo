@@ -32,6 +32,70 @@ fn next(s: u64) -> Value {
     take(kajo_client_next(s, 2000))
 }
 #[test]
+fn history_search_follows_only_adjacent_soft_wraps_across_pages() {
+    let (s, mut relay) = session();
+    attached(s, &mut relay, b"observer", Some(b"receipt-v1,history-v1"));
+    say(&mut relay, ROWS, 6, &first_screen());
+    assert_eq!(next(s)["sequence"], 6);
+    assert_eq!(act(s, json!({"act":"capabilities"}))["history"], true);
+    for (before, line, wrap) in [(3, "error", 0u8), (2, "界", 1), (1, "界", 0)] {
+        let mut ask = json!({"act":"search","limit":1,"text":"界error"});
+        if before != 3 {
+            ask["sequence"] = json!(6);
+            ask["before"] = json!(before);
+        }
+        assert_eq!(act(s, ask)["ok"], true);
+        let q = expect(&mut relay, protocol::PAGE);
+        let mut bytes = q[..8].to_vec();
+        bytes.push(0);
+        bytes.extend(6u64.to_le_bytes());
+        bytes.extend(3u32.to_le_bytes());
+        bytes.push(wrap);
+        bytes.extend((line.len() as u16).to_le_bytes());
+        bytes.extend(line.as_bytes());
+        say(&mut relay, protocol::PAGE, 0, &bytes);
+        let page = next(s);
+        assert_eq!(page["lines"], json!([line]));
+        assert_eq!(
+            page["matches"],
+            if before == 2 { json!([1]) } else { json!([]) }
+        );
+    }
+    kajo_client_close(s);
+}
+
+#[test]
+fn history_is_explicit_and_never_uses_control_or_the_screen_slot() {
+    let (s, mut relay) = session();
+    attached(s, &mut relay, b"observer", Some(b"receipt-v1,history-v1"));
+    // Barrier: the reader consumed the capability reply.
+    say(&mut relay, ROWS, 6, &first_screen());
+    assert_eq!(next(s)["sequence"], 6);
+    let ask = json!({"act":"search", "text":"界", "limit":2});
+    assert_eq!(act(s, ask.clone())["ok"], true);
+    let request = expect(&mut relay, protocol::PAGE);
+    assert!(act(s, ask)["error"].is_string());
+    // A broken page is not a failed live attachment or an empty result.
+    say(&mut relay, protocol::PAGE, 0, &request[..3]);
+    assert_eq!(next(s)["status"], "unavailable");
+    say(&mut relay, ROWS, 7, &first_screen());
+    assert_eq!(next(s)["sequence"], 7);
+    kajo_client_close(s);
+
+    let (s, mut relay) = session();
+    attached(s, &mut relay, b"observer", Some(b"receipt-v1"));
+    say(&mut relay, ROWS, 6, &first_screen());
+    assert_eq!(next(s)["sequence"], 6);
+    assert_eq!(
+        act(s, json!({"act":"history"}))["error"],
+        "history unavailable"
+    );
+    assert_eq!(act(s, json!({"act":"control"}))["ok"], true);
+    expect(&mut relay, ACQUIRE);
+    kajo_client_close(s);
+}
+
+#[test]
 fn native_changes_use_the_last_delivered_cut_not_the_previous_host_sequence() {
     let (s, mut relay) = session();
     attached(s, &mut relay, b"observer", Some(b"receipt-v1"));

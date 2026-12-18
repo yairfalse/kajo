@@ -25,6 +25,17 @@ enum Action {
     Mouse(u8, bool, u16, u16),
     Size(u16, u16),
     Focus(bool),
+    History(Option<(u64, u32)>),
+}
+
+fn history_event(page: std::result::Result<HistoryPage, HistoryError>) -> Value {
+    match page {
+        Ok(page) => json!({"status":if page.total == 0 {"empty"} else {"ready"},
+            "sequence":page.sequence,"start":page.start,"total":page.total,
+            "lines":page.lines,"wraps":page.wraps,"partial":page.partial()}),
+        Err(HistoryError::Expired) => json!({"status":"expired"}),
+        Err(HistoryError::Unavailable) => json!({"status":"unavailable"}),
+    }
 }
 
 struct Hosted {
@@ -35,6 +46,7 @@ struct Hosted {
     generation: u64,
     renew: Instant,
     notice: Option<String>,
+    page: Option<Value>,
     previous: Vec<Arc<view::PaintedRow>>,
 }
 impl Hosted {
@@ -60,7 +72,12 @@ impl Hosted {
             let _ = child.wait();
             return Err(err);
         }
-        let link = link_child(child, handle, "control", generation, &tx, &notify)?;
+        let mut link = link_child(child, handle, "control", generation, &tx, &notify)?;
+        core.asking_features();
+        if let Err(e) = send(link.writer(), FEATURES, ASK_HISTORY, REPEAT_TOTAL_V1) {
+            let _ = link.finish();
+            return Err(e);
+        }
         Ok(Self {
             link: Some(link),
             wake,
@@ -69,6 +86,7 @@ impl Hosted {
             generation,
             renew: Instant::now(),
             notice: None,
+            page: None,
             previous: Vec::new(),
         })
     }
@@ -112,6 +130,11 @@ impl Hosted {
             }
             match self.core.frame(n, k, seq, &p) {
                 Event::Screen => changed = true,
+                Event::Page => {
+                    if let Some(result) = self.core.history.receive(&p) {
+                        self.page = Some(history_event(result));
+                    }
+                }
                 Event::Role(_) if self.core.controls() => changed = true,
                 Event::End => return Ok(true),
                 Event::Refusal(_) => {
@@ -212,6 +235,7 @@ impl Source {
 
     fn act(&mut self, action: Action, pending: &mut Vec<u8>) -> Result<bool> {
         match action {
+            Action::History(_) => unreachable!("history is not terminal input"),
             Action::Size(c, r) => {
                 match self {
                     Self::Local(d) => d.resize(c, r)?,
@@ -399,13 +423,48 @@ struct Pane {
     frames: Frames,
     size: [u16; 2],
     title: String,
+    // Output may have advanced since the last frame sent to AppKit.
+    history_sequence: u64,
 }
 
 impl Pane {
     fn step(&mut self, wake: RawFd, action: Option<Action>) -> Result<Option<Value>> {
         let interactive = action.is_some() || !self.pending.is_empty() || self.serial == 0;
         let source = self.source.as_mut().map_err(|e| bad(&e.to_string()))?;
-        let dirty = if let Some(action) = action {
+        let mut local_page = None;
+        let dirty = if let Some(Action::History(older)) = action {
+            match source {
+                Source::Local(_) => {
+                    let (sequence, before) = older.unwrap_or((u64::MAX, u32::MAX));
+                    local_page = Some(HistoryRequest {
+                        ticket: 0,
+                        sequence,
+                        before,
+                        limit: 32,
+                    });
+                    false
+                }
+                Source::Remote(h) => {
+                    let result = match h.core.history.request(older, 32) {
+                        Ok(q) => {
+                            // A read must not retire an otherwise healthy attachment if
+                            // the non-blocking relay input pipe is full. One atomic write.
+                            let bytes = frame(PAGE, 0, &q.encode());
+                            if let Some(w) = h.link.as_mut().and_then(|l| l.w.as_mut())
+                                && w.write(&bytes).is_ok_and(|n| n == bytes.len())
+                            {
+                                return Ok(None);
+                            }
+                            let _ = h.core.history.receive(&[]);
+                            Err(HistoryError::Unavailable)
+                        }
+                        Err("history expired") => Err(HistoryError::Expired),
+                        Err(_) => Err(HistoryError::Unavailable),
+                    };
+                    return Ok(Some(json!({"history":history_event(result)})));
+                }
+            }
+        } else if let Some(action) = action {
             match source.act(action, &mut self.pending) {
                 Ok(changed) => changed,
                 Err(error) => match source {
@@ -428,6 +487,7 @@ impl Pane {
         };
         let mut indices = Vec::new();
         let mut notice = None;
+        let mut page = None;
         let mut text = Vec::new();
         let mut lines = Vec::new();
         let mut push = |y: usize, row: &view::PaintedRow| {
@@ -465,6 +525,15 @@ impl Pane {
                     changed = true;
                 }
                 let ended = d.ended();
+                if changed {
+                    self.history_sequence += 1;
+                }
+                // Even an uninterrupted run of page requests must drain the
+                // PTY and deliver fresh live frames between reads.
+                if let Some(q) = local_page {
+                    let data = crate::history_reply(&d.desktop().term, self.history_sequence, q);
+                    page = Some(history_event(q.read(&data)));
+                }
                 let lifecycle = ended || running != d.desktop().status.is_none();
                 let now = Instant::now();
                 let present = if wrote && !lifecycle {
@@ -477,7 +546,7 @@ impl Pane {
                     )
                 };
                 if !present {
-                    return Ok(None);
+                    return Ok(page.map(|p| json!({"history":p})));
                 }
                 let mut status = d.status()?;
                 if ended {
@@ -507,8 +576,10 @@ impl Pane {
             Source::Remote(h) => {
                 let ready = h.receive()?;
                 notice = h.notice.take();
+                page = h.page.take();
                 if !ready {
-                    return Ok(notice.map(|message| json!({"notice":message})));
+                    return Ok((notice.is_some() || page.is_some())
+                        .then(|| json!({"notice":notice,"history":page})));
                 }
                 let m = h.core.replica.grid().meta;
                 let next = h.core.replica.painted_rows();
@@ -533,11 +604,15 @@ impl Pane {
         self.size = [m[0], m[1]];
         let mut event = json!({
             "frame": self.serial, "pid": pid, "exit":exit, "reaped":reaped, "notice":notice, "pointer": shape, "mouse": m[9],
+            "scrollback": m[8], "alternate": m[4] != 0,
             "columns": m[0], "rows": m[1], "cursor": [m[2],m[3]], "cursor_visible": m[5]==1,
             "status": if ended {"ended"} else {"live"}, "text": text, "runs": lines,
         });
         if !full {
             event["changed"] = indices.into()
+        }
+        if let Some(page) = page {
+            event["history"] = page;
         }
         if title_changed {
             event["title"] = self.title.as_str().into();
@@ -587,6 +662,7 @@ unsafe extern "C" fn kajo_pane_open(raw: *const c_char) -> *mut Pane {
         frames: Frames::default(),
         size: [0, 0],
         title: String::new(),
+        history_sequence: 0,
     }))
 }
 
@@ -640,6 +716,7 @@ mod tests {
             frames: Frames::default(),
             size: [0, 0],
             title: String::new(),
+            history_sequence: 0,
         }
     }
 
@@ -893,10 +970,37 @@ mod tests {
             generation,
             renew: Instant::now(),
             notice: None,
+            page: None,
             previous: Vec::new(),
         };
         assert!(h.send(INPUT, &vec![b'x'; 1024 * 1024]).is_err());
         assert!(h.link.as_ref().unwrap().w.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn consecutive_history_reads_still_drain_the_direct_pty() -> Result<()> {
+        let mut p = pane(shell(
+            "printf READY; read line; sleep 0.1; printf 'LIVE'; exec cat",
+        )?);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !p.step(-1, None)?.is_some_and(|v| v["text"][0] == "READY") {
+            assert!(Instant::now() < deadline);
+        }
+        p.step(-1, Some(Action::Input("\n".into())))?;
+        // The worker never gets an idle turn during this scan.
+        loop {
+            let event = p.step(-1, Some(Action::History(None)))?.unwrap();
+            assert_eq!(event["history"]["status"], "empty");
+            if event["text"]
+                .as_array()
+                .is_some_and(|rows| rows.iter().any(|r| r == "LIVE"))
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(1));
+        }
         Ok(())
     }
 

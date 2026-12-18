@@ -107,6 +107,167 @@ pub const REPEAT_TOTAL_V1: &[u8] = b"repeat-total-v1";
 /// The most text one submission carries: a request's 8 KiB less the request id.
 pub const SUBMIT_MAX: usize = 8192 - 8;
 
+/// history-v1 uses PAGE with an exclusive upper row bound. MAX/MAX starts
+/// at the newest retained row. Unlike the CLI's 14-byte page, this one
+/// carries a ticket and soft wraps, and can never be a control refusal.
+pub const HISTORY_V1: &[u8] = b"history-v1";
+/// A FEATURES envelope flag. Old relays ignore this field; changing
+/// the payload instead would disable their exact repeat-total handshake.
+pub const ASK_HISTORY: u64 = 1;
+pub const HISTORY_FEATURES: &[u8] = b"receipt-v1,history-v1";
+pub const HISTORY_BYTES: usize = 32 * 1024;
+#[derive(Clone, Copy, Debug)]
+pub struct HistoryRequest {
+    pub ticket: u64,
+    pub sequence: u64,
+    pub before: u32,
+    pub limit: u16,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct HistoryPage {
+    pub sequence: u64,
+    pub total: u32,
+    pub start: u32,
+    pub lines: Vec<String>,
+    pub wraps: Vec<bool>,
+    // Search context only: never append it to the displayed page.
+    pub(crate) continuation: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum HistoryError {
+    Expired,
+    Unavailable,
+}
+
+impl HistoryRequest {
+    pub fn valid(self) -> bool {
+        (1..=32).contains(&self.limit)
+            && ((self.sequence == u64::MAX && self.before == u32::MAX)
+                || (self.sequence != u64::MAX && (1..=65535).contains(&self.before)))
+    }
+
+    pub fn encode(self) -> Vec<u8> {
+        let mut b = self.ticket.to_le_bytes().to_vec();
+        b.extend(self.sequence.to_le_bytes());
+        b.extend(self.before.to_le_bytes());
+        b.extend(self.limit.to_le_bytes());
+        b
+    }
+
+    pub fn decode(b: &[u8]) -> Option<Self> {
+        if b.len() != 22 {
+            return None;
+        }
+        let q = Self {
+            ticket: u64::from_le_bytes(b[..8].try_into().ok()?),
+            sequence: u64::from_le_bytes(b[8..16].try_into().ok()?),
+            before: u32::from_le_bytes(b[16..20].try_into().ok()?),
+            limit: u16::from_le_bytes(b[20..].try_into().ok()?),
+        };
+        q.valid().then_some(q)
+    }
+
+    pub fn range(self, sequence: u64, total: u32) -> Result<std::ops::Range<u32>, HistoryError> {
+        if !self.valid() || total > 65535 || sequence == u64::MAX {
+            return Err(HistoryError::Unavailable);
+        }
+        let end = if self.sequence == u64::MAX {
+            total
+        } else if self.sequence != sequence || self.before > total {
+            return Err(HistoryError::Expired);
+        } else {
+            self.before
+        };
+        Ok(end.saturating_sub(self.limit.into())..end)
+    }
+
+    pub fn failure(self, why: HistoryError) -> Vec<u8> {
+        let mut b = self.ticket.to_le_bytes().to_vec();
+        b.push(if why == HistoryError::Expired { 1 } else { 2 });
+        b
+    }
+
+    pub fn read(self, b: &[u8]) -> Result<HistoryPage, HistoryError> {
+        use HistoryError::Unavailable;
+        if b.len() < 9 || b.len() > HISTORY_BYTES || b[..8] != self.ticket.to_le_bytes() {
+            return Err(Unavailable);
+        }
+        match b[8] {
+            1 if b.len() == 9 => return Err(HistoryError::Expired),
+            0 if b.len() >= 21 => (),
+            _ => return Err(Unavailable),
+        }
+        let sequence = u64::from_le_bytes(b[9..17].try_into().unwrap());
+        let total = u32::from_le_bytes(b[17..21].try_into().unwrap());
+        let range = self.range(sequence, total)?;
+        let mut page = HistoryPage {
+            sequence,
+            total,
+            start: range.start,
+            lines: vec![],
+            wraps: vec![],
+            continuation: String::new(),
+        };
+        let mut rest = &b[21..];
+        for _ in range {
+            if rest.len() < 3 || rest[0] > 1 {
+                return Err(Unavailable);
+            }
+            let n = usize::from(u16::from_le_bytes([rest[1], rest[2]]));
+            let line = std::str::from_utf8(rest.get(3..3 + n).ok_or(Unavailable)?)
+                .map_err(|_| Unavailable)?;
+            if line.chars().any(char::is_control) {
+                return Err(Unavailable);
+            }
+            page.wraps.push(rest[0] == 1);
+            page.lines.push(line.to_owned());
+            rest = &rest[3 + n..];
+        }
+        if !rest.is_empty() {
+            return Err(Unavailable);
+        }
+        Ok(page)
+    }
+}
+
+impl HistoryPage {
+    pub fn partial(&self) -> bool {
+        self.lines.len() != self.total as usize
+    }
+
+    /// Literal matches start on physical rows; only known soft wraps
+    /// allow a match to continue on the following row.
+    pub fn matches(&self, needle: &str) -> Vec<u32> {
+        let mut result = vec![];
+        let mut group = String::new();
+        let mut offsets = vec![];
+        for (i, line) in self.lines.iter().enumerate() {
+            offsets.push((group.len(), self.start + i as u32));
+            group.push_str(line);
+            if !self.wraps[i] || i + 1 == self.lines.len() {
+                let boundary = group.len();
+                if self.wraps[i] {
+                    group.push_str(&self.continuation);
+                }
+                for (pos, _) in group.match_indices(needle) {
+                    if pos >= boundary {
+                        break;
+                    }
+                    let row = offsets[offsets.partition_point(|(at, _)| *at <= pos) - 1].1;
+                    if result.last() != Some(&row) {
+                        result.push(row)
+                    }
+                }
+                offsets.clear();
+                group.clear();
+            }
+        }
+        result
+    }
+}
+
 /// A discriminator on command ERRs only. Plain diagnostic text is never authority.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ControlRefusal {
