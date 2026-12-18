@@ -347,8 +347,11 @@ impl Frames {
 
     fn after_write(&mut self, now: Instant, output: bool) -> bool {
         self.reserve_draw = false;
-        // A recent frame deadline alone is not evidence of a flood.
-        self.recheck = (self.damage == Damage::Output).then(|| now + Duration::from_millis(2));
+        // Only pending output establishes a flood. Writes queued behind
+        // this one must neither cancel the first check nor move it later.
+        if self.damage == Damage::Output && self.recheck.is_none_or(|at| at <= now) {
+            self.recheck = Some(now + Duration::from_millis(2));
+        }
         // During a burst even a read just after writing can contain
         // older output. Pull the next frame forward to gather the echo.
         // Without a fresh read the pending damage definitely predates
@@ -414,7 +417,9 @@ impl Frames {
         // the latter case allow one fast follow-up, then pace normally.
         let damage = std::mem::take(&mut self.damage);
         self.next = match damage {
-            Damage::AfterWrite if !urgent => Some(now + Self::BATCH),
+            // Another write may have flushed this frame. Keep the
+            // recheck even when the next read is already immediate.
+            Damage::AfterWrite => (!urgent).then(|| now + Self::BATCH),
             Damage::Output if !urgent => {
                 let early = self.recheck.take().filter(|at| now < *at);
                 self.reserve_draw = early.is_some();
@@ -840,6 +845,33 @@ mod tests {
         // The extra chance is consumed once. Resume the flood limit.
         assert!(!frames.ready(check + Duration::from_millis(7), true, false));
         assert!(frames.ready(check + Duration::from_millis(8), false, false));
+    }
+
+    #[test]
+    fn queued_writes_keep_the_first_flood_recheck_without_renewing_it() {
+        let t = Instant::now();
+        let write = t + Duration::from_millis(1);
+        for third_write in [false, true] {
+            let mut frames = Frames::default();
+            assert!(frames.ready(t, true, false));
+            assert!(!frames.ready(t, true, false));
+            assert!(!frames.after_write(write, true));
+            // A second queued action flushes the pending frame, but
+            // neither write has been read by the child yet.
+            assert!(frames.after_write(write + Duration::from_micros(100), true));
+            assert!(frames.coalesce());
+            let next = write + Duration::from_micros(400);
+            if third_write {
+                assert!(frames.after_write(next, true));
+            } else {
+                assert!(frames.ready(next, true, false));
+            }
+            assert!(frames.ready(write + Duration::from_micros(900), true, false));
+            assert!(frames.reserve_draw);
+            assert!(!frames.ready(write + Duration::from_micros(1500), true, false));
+            assert!(frames.ready(write + Duration::from_millis(2), false, false));
+            assert!(!frames.reserve_draw);
+        }
     }
 
     #[test]

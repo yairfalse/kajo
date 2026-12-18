@@ -36,9 +36,10 @@ the 8 ms flood interval. If it arrives before 2 ms from the post-write
 decision, the worker instead gives the next pending output that earlier
 deadline, once. A quiet PTY gets no new wakeup. The second frame tells
 the view it can keep one extra immediate draw inside its **original**
-8 ms window. Neither the hint nor a draw extends the window. An old idle
-frame deadline alone does not qualify. No change to hosted panes,
-SwiftTerm or the host protocol.
+8 ms window. Neither the hint nor a draw extends the window. Closely
+queued writes can flush a pending frame but keep the first check's
+deadline. An old idle frame deadline alone does not qualify. No change
+to hosted panes, SwiftTerm or the host protocol.
 
 A stream has no echo acknowledgement. The extra projection and draw can
 also carry unrelated output. They cost work during sustained output and
@@ -48,12 +49,15 @@ or a delayed compositor can still make a key feel slow.
 ## Mac arm64 comparison
 
 M4 Pro, macOS 27.2.1, 110×34. Prior is `8fc247a` with the backlog
-probe added, checked includes the scheduling change. Both used the same
+probe added, checked is `381346f`. Both used the same
 optimized packaging and probe workload. The [raw traces](mac-backlog.raw)
 are in run order. Each workload used prior/checked/checked/prior; all
 except lag also ran in reverse order. One prior deadline run missed
 its anchor frame in slot 26 and is excluded in full. Earlier exploratory
 runs are separate. These are local results, not CI thresholds.
+Inputs here are spaced by 97 ms. The subsequent fix for overlapping
+writes is covered by deterministic two- and three-write tests, not by
+these measurements.
 
 Times in ms from scheduled input to first matching draw, **not** screen
 scanout. Nearest-rank percentiles pool complete runs of 40 inputs. CPU
