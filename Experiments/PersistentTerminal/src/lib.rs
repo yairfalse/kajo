@@ -1362,6 +1362,23 @@ mod vt_check {
     }
 
     #[test]
+    fn history_never_exposes_concealed_graphemes() {
+        let mut term = terminal().unwrap();
+        term.resize(20, 3).unwrap();
+        term.feed("left\x1b[8mhide界\x1b[28mright\r\nb\r\nc\r\nd".as_bytes());
+        assert_eq!(term.history_line(0).unwrap().0, "left      right");
+        let q = HistoryRequest {
+            ticket: 1,
+            sequence: u64::MAX,
+            before: u32::MAX,
+            limit: 32,
+        };
+        let page = q.read(&history_reply(&term, 1, q)).unwrap();
+        assert!(page.matches("hide").is_empty());
+        assert_eq!(page.lines[0], "left      right");
+    }
+
+    #[test]
     fn history_reads_soft_wraps_and_refuses_a_cut_after_eviction() {
         let mut term = terminal().unwrap();
         term.resize(10, 3).unwrap();

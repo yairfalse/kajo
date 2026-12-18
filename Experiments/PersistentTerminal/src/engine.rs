@@ -482,6 +482,17 @@ impl Engine {
                 if width >= CELL_WIDE_SPACER_TAIL {
                     continue;
                 }
+                // SGR 8 conceals the cell. Do not copy its grapheme into
+                // any history reply, even for search or accessibility.
+                let mut style = Style::default();
+                check(ghostty_grid_ref_style(&r, &mut style))?;
+                if style.flags & STYLE_FLAG_INVISIBLE as u16 != 0 {
+                    row.push(' ');
+                    if width == CELL_WIDE_WIDE {
+                        row.push(' ');
+                    }
+                    continue;
+                }
                 let mut n = 0;
                 if ghostty_grid_ref_graphemes(&r, cp.as_mut_ptr(), cp.len(), &mut n) != 0
                     || n > cp.len()
@@ -558,6 +569,8 @@ mod abi {
         RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_UTF8 = 9;
         CELL_DATA_WIDE = 3;
         CELL_WIDE_SPACER_TAIL = 2;
+        CELL_WIDE_WIDE = 1;
+        STYLE_FLAG_INVISIBLE = 32;
         POINT_TAG_HISTORY = 3;
         NO_VALUE = -4;
         UNSUPPORTED = -8;
@@ -684,6 +697,7 @@ mod abi {
         pub(super) fn ghostty_render_state_row_cells_get(s: H, key: i32, value: *mut c_void) -> R;
         pub(super) fn ghostty_grid_ref_cell(r: *const GridRef, cell: *mut u64) -> i32;
         pub(super) fn ghostty_grid_ref_row(r: *const GridRef, row: *mut u64) -> i32;
+        pub(super) fn ghostty_grid_ref_style(r: *const GridRef, style: *mut Style) -> i32;
         pub(super) fn ghostty_row_get(row: u64, key: i32, out: H) -> i32;
         pub(super) fn ghostty_cell_get(cell: u64, key: i32, out: H) -> i32;
         pub(super) fn ghostty_terminal_grid_ref(t: H, p: Point, r: *mut GridRef) -> i32;

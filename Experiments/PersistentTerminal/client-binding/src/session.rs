@@ -444,8 +444,8 @@ impl State {
         match self.core.frame(self.attachment, kind, seq, &p) {
             Event::Ignore | Event::Profile | Event::Legacy => {}
             Event::Page => {
-                let live = self.search.as_ref().map(|_| &self.core.replica);
-                if let Some(page) = self.core.history.receive(&p, live) {
+                // A browse can be followed by a search on the next page.
+                if let Some(page) = self.core.history.receive(&p, Some(&self.core.replica)) {
                     let mut event = match page {
                         Err(protocol::HistoryError::Expired) => json!({"status":"expired"}),
                         Err(protocol::HistoryError::Unavailable) => json!({"status":"unavailable"}),

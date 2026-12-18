@@ -137,20 +137,36 @@ impl History {
                 let grid = replica.grid();
                 for row in &grid.rows {
                     let mut wraps = false;
+                    let mut end = page.continuation.len();
                     crate::wire::read_cells(row, grid.meta[0], |x, width, flags, glyph, _, _| {
                         if x == 0 {
                             wraps = flags & (1 << 15) != 0;
                         }
-                        if width < 2 && page.continuation.len() < 512 {
-                            if glyph.is_empty() || flags & 32 != 0 {
-                                page.continuation.push(' ');
-                            } else {
-                                page.continuation.push_str(glyph);
+                        if width < 2 {
+                            let blank = glyph.is_empty() || flags & 32 != 0;
+                            if page.continuation.len() < 512 {
+                                if blank {
+                                    page.continuation.push(' ');
+                                    if width == 1 {
+                                        page.continuation.push(' ');
+                                    }
+                                } else {
+                                    page.continuation.push_str(glyph);
+                                }
+                            }
+                            // Scan through the last cell even after the prefix fills:
+                            // a later glyph makes preceding spaces significant.
+                            if !blank && !glyph.trim_end_matches(' ').is_empty() {
+                                end = page.continuation.len();
                             }
                         }
                     })
                     .map_err(|_| HistoryError::Unavailable)?;
-                    if !wraps || page.continuation.len() >= 512 {
+                    if !wraps {
+                        page.continuation.truncate(end);
+                        break;
+                    }
+                    if page.continuation.len() >= 512 {
                         break;
                     }
                 }

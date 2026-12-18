@@ -32,13 +32,53 @@ fn next(s: u64) -> Value {
     take(kajo_client_next(s, 2000))
 }
 #[test]
+fn history_browse_then_search_retains_same_cut_wrap_context() {
+    let (s, mut relay) = session();
+    attached(s, &mut relay, b"observer", Some(b"receipt-v1,history-v1"));
+    say(&mut relay, ROWS, 6, &first_screen());
+    assert_eq!(next(s)["sequence"], 6);
+    for (ask, line) in [
+        (json!({"act":"history","limit":1}), "23"),
+        (
+            json!({"act":"search","limit":1,"sequence":6,"before":1,"text":"123a"}),
+            "01",
+        ),
+    ] {
+        assert_eq!(act(s, ask)["ok"], true);
+        let q = expect(&mut relay, protocol::PAGE);
+        let mut bytes = q[..8].to_vec();
+        bytes.push(0);
+        bytes.extend(6u64.to_le_bytes());
+        bytes.extend(2u32.to_le_bytes());
+        bytes.extend([1, 2, 0]);
+        bytes.extend(line.as_bytes());
+        say(&mut relay, protocol::PAGE, 0, &bytes);
+        let page = next(s);
+        assert_eq!(page["lines"], json!([line]));
+        if line == "01" {
+            assert_eq!(page["matches"], json!([0]));
+        }
+    }
+    kajo_client_close(s);
+}
+
+#[test]
 fn history_search_can_end_on_the_matching_live_grid_only() {
     let (s, mut relay) = session();
     attached(s, &mut relay, b"observer", Some(b"receipt-v1,history-v1"));
     say(&mut relay, ROWS, 6, &first_screen());
     assert_eq!(next(s)["sequence"], 6);
-    for (seq, wrap) in [(6u64, 1u8), (6, 0), (7, 1)] {
-        assert_eq!(act(s, json!({"act":"search","text":"界ab"}))["ok"], true);
+    for (seq, wrap, needle, hit) in [
+        (6u64, 1u8, "界ab", Some(true)),
+        (6, 0, "界ab", Some(false)),
+        (7, 1, "界ab", None),
+        (7, 1, "界a ", Some(false)),
+    ] {
+        if needle == "界a " {
+            say(&mut relay, ROWS, 7, &viewport("a ", "cd"));
+            assert_eq!(next(s)["sequence"], 7);
+        }
+        assert_eq!(act(s, json!({"act":"search","text":needle}))["ok"], true);
         let q = expect(&mut relay, protocol::PAGE);
         let mut bytes = q[..8].to_vec();
         bytes.push(0);
@@ -48,14 +88,11 @@ fn history_search_can_end_on_the_matching_live_grid_only() {
         bytes.extend("界".as_bytes());
         say(&mut relay, protocol::PAGE, 0, &bytes);
         let page = next(s);
-        if seq == 7 {
-            assert_eq!(page["status"], "expired");
-        } else {
+        if let Some(hit) = hit {
             assert_eq!(page["lines"], json!(["界"]));
-            assert_eq!(
-                page["matches"],
-                if wrap == 1 { json!([0]) } else { json!([]) }
-            );
+            assert_eq!(page["matches"], if hit { json!([0]) } else { json!([]) });
+        } else {
+            assert_eq!(page["status"], "expired");
         }
     }
     kajo_client_close(s);
