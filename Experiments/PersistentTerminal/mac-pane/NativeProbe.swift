@@ -606,7 +606,41 @@ extension KajoApp {
         print("PASS final screen retained after direct exit")
     }
 
+    private func checkLiveFind(_ pane: GhostPane) async throws {
+        // Keep the matches at fixed cells while unrelated rows change.
+        // The extra characters in row one shift every later UTF-16 offset.
+        let marker = "pin-97-界"
+        pane.text("printf '\\033[2J\\033[Ha\\npin-%d-界\\npin-%d-界\\n' 97 97\r")
+        try await wait("two pinned rows") { pane.content.hasPrefix("a\n\(marker)\n\(marker)\n") }
+        guard pane.find(marker, forward: true, wrap: false) else { throw KajoError("No pinned match") }
+        let location = pane.selectedRange().location
+        // Hold the prompt until the bottom of the scrolling region is
+        // observed: redrawing a prompt above it can erase the evidence.
+        pane.text("printf '\\033[4;r\\033[4;1H'; seq 1 50000; printf 'elsewhere-%d\\n' 97; "
+                  + "read -r reply; printf '\\033[rlonger\\033[6;1H'\r")
+        try await wait("50000 lines below Find") {
+            pane.presented && pane.content.contains("49999\n50000\nelsewhere-97")
+        }
+        guard pane.selection == marker, pane.selectedRange().location == location else {
+            throw KajoError("Output below the Find match cleared it")
+        }
+        pane.text("\r")
+        try await wait("output above Find") { pane.content.hasPrefix("longer\n") }
+        guard pane.selectedRange().location == location + 5, pane.accessibilitySelectedText() == marker,
+              pane.find(marker, forward: true, wrap: false),
+              pane.selectedRange().location > location + 5 else {
+            throw KajoError("Find or accessibility followed an obsolete UTF-16 offset")
+        }
+        pane.text("printf '\\0337\\033[3;1H\\033[2Kchanged\\0338'\r")
+        try await wait("replace Find row") { pane.content.hasPrefix("longer\n\(marker)\nchanged\n") }
+        guard pane.selection == nil, pane.selectedRange().location == NSNotFound else {
+            throw KajoError("Find jumped to a duplicate after its row changed")
+        }
+        print("PASS live Find: 50000 lines below, UTF-16 shift above, replacement clears match")
+    }
+
     private func checkHistory(_ pane: GhostPane) async throws {
+        try await checkLiveFind(pane)
         let query = "build-error-界-97"
         pane.text("seq 1 48; printf 'build-error-界-%d\\n' 97; seq 1 112; printf 'tail-%d\\n' 97\r")
         try await wait("retained history") { pane.content.contains("tail-97") && pane.scrollback > 100 }

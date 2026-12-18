@@ -81,7 +81,10 @@ start again. An expired or unavailable search is not a negative result.
 History requires a live pane and, for an attachment, a compatible owner
 and relay. It is not saved with the workspace.
 
-On the live grid, copy joins soft-wrapped rows but
+On the live grid, a Find match stays on its cells while output changes
+other rows. Replacing a matched row, resizing the grid, or switching to
+the alternate screen clears it rather than selecting a different occurrence.
+Copy joins soft-wrapped rows but
 keeps explicit line breaks. Use an execution created with this build. Older
 owners lack wrap information, so attachments across that boundary are refused.
 Keep the matching older client for existing executions. Shift at mouse-down selects locally

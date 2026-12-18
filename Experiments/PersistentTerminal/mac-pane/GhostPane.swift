@@ -296,8 +296,12 @@ final class GhostPane: NSView, NSTextInputClient {
     private var palette = CorePalette.fallback
     private var painter: Painter!
     private var painted: Screen?
-    private var selected = NSRange(location: NSNotFound, length: 0)
-    private var findTerm: String?
+    private var selectionRange = NSRange(location: NSNotFound, length: 0)
+    private var findMatch: GridText.Match?
+    private var selected: NSRange {
+        if let match = findMatch { return grid.range(of: match) }
+        return selectionRange
+    }
     private var anchor: NSRange?
     private var reportLeft = false
     private var reportRight = false
@@ -349,10 +353,15 @@ final class GhostPane: NSView, NSTextInputClient {
         let changed = rows?.isEmpty != true
         let prior = cut?.screen
         cut = next
-        if changed {
+        let switched = alternate != (event["alternate"] as? Bool ?? false)
+        if changed || switched {
             mapped = nil
             anchor = nil
-            clearSelection()
+            // Rebase the text range lazily on copy, accessibility or Find
+            // Next. Painting can reuse the same cells even during a flood.
+            if switched || findMatch?.survives(from: prior, to: next.screen) != true {
+                clearSelection()
+            }
             NSAccessibility.post(element: self, notification: .valueChanged)
         }
         pid = (event["pid"] as? NSNumber)?.int32Value ?? 0
@@ -480,9 +489,10 @@ final class GhostPane: NSView, NSTextInputClient {
         }
         painted = screen
         let prepared = traceReply == nil ? 0 : DispatchTime.now().uptimeNanoseconds
-        if selected.length > 0 {
+        if selectionRange.length > 0 {
             NSColor(rgb: palette.selection).withAlphaComponent(0.55).setFill()
-            for rect in grid.rects(selected, painter.cell) { rect.fill() }
+            let scale = CGAffineTransform(scaleX: painter.cell.width, y: painter.cell.height)
+            for rect in findMatch?.rects ?? grid.rects(selected) { rect.applying(scale).fill() }
         }
         if !marked.isEmpty {
             (marked as NSString).draw(at: cursor.origin, withAttributes: [
@@ -699,14 +709,14 @@ final class GhostPane: NSView, NSTextInputClient {
         reportRight = false
     }
 
-    private func select(_ range: NSRange) {
-        findTerm = nil
-        selected = range
+    private func select(_ range: NSRange, query: String? = nil) {
+        findMatch = query.flatMap { grid.match($0, range) }
+        selectionRange = range
         needsDisplay = true
         NSAccessibility.post(element: self, notification: .selectedTextChanged)
     }
     func clearSelection() {
-        if selected.location != NSNotFound { select(NSRange(location: NSNotFound, length: 0)) }
+        if selectionRange.location != NSNotFound { select(NSRange(location: NSNotFound, length: 0)) }
     }
     var selection: String? {
         guard selected.length > 0, let r = Range(selected, in: grid.text) else { return nil }
@@ -730,15 +740,14 @@ final class GhostPane: NSView, NSTextInputClient {
         var range = all
         // A pre-existing mouse selection is not a Find cursor. When a
         // history search follows, visit the entire grid before paging.
-        if selected.location != NSNotFound && (wrap || findTerm?.utf8.elementsEqual(query.utf8) == true) {
+        if selected.location != NSNotFound && (wrap || findMatch?.query.utf8.elementsEqual(query.utf8) == true) {
             range = forward ? NSRange(location: selected.upperBound, length: text.length - selected.upperBound)
                             : NSRange(location: 0, length: selected.location)
         }
         var result = text.range(of: query, options: options, range: range)
         if wrap && result.location == NSNotFound { result = text.range(of: query, options: options, range: all) }
         guard result.location != NSNotFound else { clearSelection(); return false }
-        select(text.rangeOfComposedCharacterSequences(for: result))
-        findTerm = query
+        select(text.rangeOfComposedCharacterSequences(for: result), query: query)
         return true
     }
 
