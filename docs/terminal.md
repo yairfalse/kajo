@@ -59,6 +59,8 @@ the foreground program to its drawn echo while that program floods the pane.
 The [drawing breakdown](performance/mac-draw.md) separates the time before
 AppKit starts drawing from the painter call. The [handoff measurements](performance/mac-draw.md#when-the-worker-is-waiting-for-its-own-view)
 show how queued input and near-due frames affect echo latency.
+The [deadline probe](performance/mac-deadline.md) targets the last part
+of a flood interval to reproduce slow echoes more frequently.
 Run `make test-desktop test-terminal`
 separately to check the shipping app.
 
