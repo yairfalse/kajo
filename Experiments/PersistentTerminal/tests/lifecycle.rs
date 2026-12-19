@@ -96,9 +96,12 @@ impl Lab {
     }
     /// Asks the relay for an attachment and reads nothing yet.
     fn open(&self, id: &str, mode: &str) -> R<Peer> {
+        self.relay(id, mode, "rpc")
+    }
+    fn relay(&self, id: &str, mode: &str, relay: &str) -> R<Peer> {
         let mut c = self
             .cmd()
-            .arg("rpc")
+            .arg(relay)
             .stderr(Stdio::null())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -134,6 +137,87 @@ impl Drop for Cleanup<'_> {
         let _ = self.0.cli(&["remove", self.1]);
     }
 }
+#[cfg(target_os = "linux")]
+#[test]
+fn pane_relay_never_executes_a_queued_return_after_an_input_refusal() -> R<()> {
+    use kajo_client_core::protocol::{ACK, ERR, INPUT, KEY};
+    let l = lab("pf")?;
+    let id = l.cli(&["create", "fence", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    let mut p = l.relay(&id, "control", "pane-rpc")?;
+    assert_eq!(p.until(ACK)?, b"controller");
+    p.send(INPUT, b"echo unsafe > executed")?;
+    p.send(KEY, b"invalid")?;
+    p.send(INPUT, b"\r")?;
+    assert!(String::from_utf8(p.until(ERR)?)?.contains("unknown key"));
+    drop(p.w.take());
+    assert!(p.c.wait()?.success());
+    let mut next = l.attach(&id, "control")?;
+    next.send(INPUT, b"\x15echo ready > barrier\r")?;
+    assert_eq!(l.file("barrier")?.trim(), "ready");
+    assert!(!l.d.join("executed").exists());
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn pane_relay_confirms_detach_when_pty_eof_already_revoked_control() -> R<()> {
+    use kajo_client_core::protocol::{ACK, END, INPUT};
+    let l = lab("pfe")?;
+    let id = l.cli(&["create", "exit", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    let mut p = l.relay(&id, "control", "pane-rpc")?;
+    assert_eq!(p.until(ACK)?, b"controller");
+    p.send(INPUT, b"exit\r")?;
+    p.until(END)?;
+    drop(p.w.take());
+    assert!(p.c.wait()?.success());
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn pane_relay_losing_a_renewal_before_stop_is_not_a_failed_keystroke() -> R<()> {
+    use kajo_client_core::protocol::{ACK, END, RENEW};
+    let l = lab("pfr")?;
+    let id = l.cli(&["create", "heartbeat", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    let mut p = l.relay(&id, "control", "pane-rpc")?;
+    assert_eq!(p.until(ACK)?, b"controller");
+    // Force the owner to refuse RENEW while the view is still live.
+    wait_for("the pane lease to expire", || {
+        observed(&l, &id, "controller_active").is_ok_and(|v| v == "false")
+    })?;
+    p.send(RENEW, &[])?;
+    assert_eq!(p.until(ACK)?, b"observer");
+    l.cli(&["stop", &id])?;
+    p.until(END)?;
+    drop(p.w.take());
+    assert!(p.c.wait()?.success());
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn pane_relay_accepts_end_when_stop_retires_the_owner() -> R<()> {
+    use kajo_client_core::protocol::{ACK, END, ERR, INPUT, RENEW};
+    let l = lab("pfs")?;
+    let id = l.cli(&["create", "retire", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    let mut p = l.relay(&id, "control", "pane-rpc")?;
+    assert_eq!(p.until(ACK)?, b"controller");
+    l.cli(&["stop", &id])?;
+    p.until(END)?;
+    // The viewer may already have written these before seeing END. Only
+    // the queued key needs an undelivered-input warning, not the heartbeat.
+    p.send(RENEW, &[])?;
+    p.send(INPUT, b"\r")?;
+    drop(p.w.take());
+    assert_eq!(p.until(ERR)?, b"queued input not sent");
+    assert!(p.c.wait()?.success());
+    Ok(())
+}
+
 #[test]
 fn stop_can_be_repeated_until_its_marker_is_recorded() -> R<()> {
     let d = PathBuf::from("/tmp").join(format!("ksm{}", std::process::id()));

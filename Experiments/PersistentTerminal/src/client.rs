@@ -19,6 +19,277 @@ const LEASE_MS: u32 = 5000;
 #[cfg(target_os = "macos")]
 #[path = "pane.rs"]
 mod pane;
+/// One native pane's attachment. Only its worker touches the relay.
+pub struct Hosted {
+    link: Option<Link>,
+    wake: UnixStream,
+    rx: mpsc::Receiver<Tagged>,
+    core: Session,
+    generation: u64,
+    renew: Instant,
+    notice: Option<String>,
+    page: Option<std::result::Result<HistoryPage, HistoryError>>,
+    #[cfg(target_os = "macos")]
+    previous: Vec<Arc<view::PaintedRow>>,
+}
+impl Hosted {
+    pub fn open(handle: &str) -> Result<Self> {
+        use std::os::fd::AsRawFd;
+        if handle.is_empty() || handle.len() > 512 || handle.chars().any(char::is_control) {
+            return Err(bad("invalid attachment handle"));
+        }
+        let (notify, wake) = UnixStream::pair()?;
+        wake.set_nonblocking(true)?;
+        let (tx, rx) = mpsc::sync_channel(8);
+        let mut core = Session::default();
+        let generation = core.attach();
+        let mut child = Command::new(env::current_exe()?.with_file_name("kajo-host"))
+            .arg(if cfg!(target_os = "linux") {
+                "pane-rpc"
+            } else {
+                "rpc"
+            })
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        // Swift's process does not run Rust's SIGPIPE initialization. Suppress
+        // it only on our pipe, including the very first handshake write.
+        let fd = child.stdin.as_ref().unwrap().as_raw_fd();
+        #[cfg(target_os = "macos")]
+        let failed = unsafe { libc::fcntl(fd, libc::F_SETNOSIGPIPE, 1) } == -1;
+        #[cfg(not(target_os = "macos"))]
+        let failed = false;
+        if failed || unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) } == -1 {
+            let err = std::io::Error::last_os_error();
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(err);
+        }
+        let mut link = link_child(child, handle, "control", generation, &tx, &notify)?;
+        core.asking_features();
+        if let Err(e) = send(link.writer(), FEATURES, ASK_HISTORY, REPEAT_TOTAL_V1) {
+            let _ = link.finish();
+            return Err(e);
+        }
+        Ok(Self {
+            link: Some(link),
+            wake,
+            rx,
+            core,
+            generation,
+            renew: Instant::now(),
+            notice: None,
+            page: None,
+            #[cfg(target_os = "macos")]
+            previous: Vec::new(),
+        })
+    }
+    fn send(&mut self, op: u8, bytes: &[u8]) -> Result<()> {
+        if !self.core.controls() {
+            return Err(bad("hosted pane has no control"));
+        }
+        let link = self.link.as_mut().unwrap();
+        let writer = link.w.as_mut().ok_or_else(|| bad("relay input closed"))?;
+        if send(writer, op, 0, bytes).is_err() {
+            // A nonblocking write may have sent just a frame prefix. Never
+            // append RELEASE (or any other frame) to that unfinished payload.
+            drop(link.w.take());
+            #[cfg(target_os = "linux")]
+            {
+                self.notice = Some("Relay write failed; input delivery unknown.".into());
+                let _ = self.core.intent(Intent::Release);
+            }
+            // The input pipe can close before the final screen arrives.
+            // The CLI's drain checks the sequence and requires an actual END.
+            #[cfg(not(target_os = "linux"))]
+            if !drain_end(&self.rx, self.generation, &mut self.core, self.generation)? {
+                return Err(bad("Relay write failed; input delivery unknown."));
+            }
+        }
+        Ok(())
+    }
+    fn receive(&mut self) -> Result<bool> {
+        if self.core.controls() && self.renew.elapsed() >= Duration::from_secs(1) {
+            self.send(RENEW, &[])?;
+            self.renew = Instant::now();
+        }
+        if matches!(self.core.replica.status(), view::Status::Ended { .. }) {
+            return Ok(true);
+        }
+        let mut changed = false;
+        for _ in 0..8 {
+            match self.wake.read(&mut [0]) {
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Ok(1) => (),
+                _ => return Err(bad("host disconnected; delivery unknown")),
+            }
+            let (n, f) = self.rx.recv().map_err(|_| bad("host disconnected"))?;
+            if n != self.generation {
+                continue;
+            }
+            let (k, seq, p) = f.map_err(|_| bad("host disconnected; delivery unknown"))?;
+            if k == ERR && self.core.acknowledged_role().is_none() {
+                return Err(bad(&format!("Could not take control: {}", clean(&p))));
+            }
+            match self.core.frame(n, k, seq, &p) {
+                Event::Screen => changed = true,
+                Event::Features => changed = true,
+                Event::Page => {
+                    if let Some(result) = self.core.history.receive(&p, None) {
+                        self.page = Some(result);
+                    }
+                }
+                Event::Role(_) if self.core.controls() => changed = true,
+                Event::End => return Ok(true),
+                Event::Refusal(_) => {
+                    self.notice = Some(format!("Host input may be partial. {}", clean(&p)));
+                }
+                Event::Lost(_, why) => {
+                    return Err(bad(&format!(
+                        "Disconnected; input delivery unknown. {}",
+                        clean(why.as_bytes())
+                    )));
+                }
+                Event::Role(_) if cfg!(target_os = "linux") => {
+                    // The owner revokes the lease at EOF. END can still be in flight.
+                    self.notice
+                        .get_or_insert_with(|| "Control lost. The pane is now read-only.".into());
+                }
+                Event::Role(_) => return Err(bad("Control lost; input delivery unknown.")),
+                _ => (),
+            }
+        }
+        Ok(changed && self.core.acknowledged_role().is_some())
+    }
+}
+impl Drop for Hosted {
+    fn drop(&mut self) {
+        if let Some(mut link) = self.link.take() {
+            if self.core.controls()
+                && let Some(writer) = link.w.as_mut()
+            {
+                let _ = send(writer, RELEASE, 0, &[]);
+            }
+            let _ = link.finish();
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Default)]
+pub struct PaneFrame {
+    pub rows: Vec<Arc<view::PaintedRow>>,
+    pub meta: [u16; 10],
+    pub ended: bool,
+    pub read_only: bool,
+    pub notice: Option<String>,
+}
+
+#[cfg(target_os = "linux")]
+impl Hosted {
+    pub fn controls(&self) -> bool {
+        self.core.controls()
+    }
+
+    pub fn text(&mut self, text: &[u8]) -> Result<()> {
+        self.send(INPUT, text)
+    }
+
+    pub fn cursor_key(&mut self, key: u8) -> Result<()> {
+        self.send(KEY, &[key])
+    }
+
+    pub fn resize(&mut self, cols: u16, rows: u16) -> Result<()> {
+        self.send(SIZE, &[cols.to_le_bytes(), rows.to_le_bytes()].concat())
+    }
+
+    pub fn read_frame(&mut self) -> Result<Option<PaneFrame>> {
+        let changed = self.receive()?;
+        let notice = self.notice.take();
+        if notice.is_some() {
+            // The relay fenced all further commands. Retire our grant too,
+            // but keep consuming each notification with its matching frame.
+            // A descendant can outlive the shell and keep writing indefinitely.
+            let _ = self.core.intent(Intent::Release);
+        }
+        Ok((changed || notice.is_some()).then(|| PaneFrame {
+            rows: self.core.replica.painted_rows(),
+            meta: self.core.replica.grid().meta,
+            ended: matches!(self.core.replica.status(), view::Status::Ended { .. }),
+            read_only: !self.controls(),
+            notice,
+        }))
+    }
+
+    /// Closing stdin asks the local relay to release control. Keep reading
+    /// until it exits: otherwise a full frame queue can block that release.
+    pub fn detach(mut self) -> Result<()> {
+        let mut link = self.link.take().unwrap();
+        drop(link.w.take());
+        let deadline = Instant::now() + FINISH_LIMIT;
+        let mut refusal = None;
+        while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+            let Ok((_, packet)) = self.rx.recv_timeout(left) else {
+                break;
+            };
+            let _ = self.wake.read(&mut [0]);
+            match packet {
+                Ok((ERR, _, message)) => refusal = Some(clean(&message)),
+                Err(_) => break,
+                _ => (),
+            }
+        }
+        link.finish_by(deadline)?;
+        if let Some(reason) = refusal {
+            return Err(bad(&format!("Host input may be partial. {reason}")));
+        }
+        Ok(())
+    }
+
+    /// Ignore queued geometry until control is granted, but always watch for
+    /// close. Idle panes only need to wake up to renew or time out the grant.
+    pub fn wait_for_activity(&self, viewer: std::os::fd::BorrowedFd<'_>) -> Result<bool> {
+        use std::os::fd::AsRawFd;
+        let mut fds = [
+            libc::pollfd {
+                fd: self.wake.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: viewer.as_raw_fd(),
+                events: if self.controls() { libc::POLLIN } else { 0 },
+                revents: 0,
+            },
+        ];
+        loop {
+            if self.notice.is_some() {
+                return Ok(true);
+            }
+            let timeout = if self.controls() {
+                Duration::from_secs(1)
+                    .saturating_sub(self.renew.elapsed())
+                    .as_millis() as i32
+                    + 1
+            } else if self.core.acknowledged_role().is_some() {
+                -1
+            } else {
+                let left = REATTACH_LIMIT
+                    .checked_sub(self.renew.elapsed())
+                    .ok_or_else(|| bad("host did not confirm attachment"))?;
+                left.as_millis() as i32 + 1
+            };
+            if unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout) } >= 0 {
+                return Ok(fds[1].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) == 0);
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() != std::io::ErrorKind::Interrupted {
+                return Err(err);
+            }
+        }
+    }
+}
+
 struct RelayOutput<W> {
     writer: W,
     ended: bool,
@@ -37,7 +308,7 @@ fn emit(out: &Mutex<RelayOutput<impl Write>>, k: u8, n: u64, b: &[u8]) -> Result
     out.ended |= k == END;
     Ok(())
 }
-pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str) -> Result<()> {
+pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str, pane: bool) -> Result<()> {
     let query = |op, key, data| rpc(dir, Req { op, key, inc, data });
     if query(CAPS, [0; 32], vec![])?.as_slice() != PROFILE {
         return Err(bad("incompatible owner profile"));
@@ -122,6 +393,8 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str) -> Result<()> {
     let mut reading_history = false;
     let mut repeat_totals = false;
     let mut view_ended = false;
+    let mut fenced = false;
+    let mut warned_unsent = false;
 
     let result = (|| {
         if token.is_some() {
@@ -132,8 +405,19 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str) -> Result<()> {
         let mut last_renewal = Instant::now();
         loop {
             match rx.recv_timeout(Duration::from_secs(1)) {
-                Ok(Msg::Command(..)) if view_ended => continue,
                 Ok(Msg::Command(op, flags, b)) => {
+                    // The view thread can publish END before its message
+                    // reaches this queue. Never forward a key after that cut.
+                    if view_ended
+                        || fenced
+                        || (pane && out.lock().map_err(|_| bad("output closed"))?.ended)
+                    {
+                        if pane && !warned_unsent && matches!(op, INPUT | KEY | MOUSE) {
+                            emit(&out, ERR, 0, b"queued input not sent")?;
+                            warned_unsent = true;
+                        }
+                        continue;
+                    }
                     let action = (|| -> Result<()> {
                         match op {
                             ACQUIRE if policy != "observe" && token.is_none() => {
@@ -267,6 +551,16 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str) -> Result<()> {
                         Ok(())
                     })();
                     if let Err(e) = action {
+                        // The native pane can already have a Return in this pipe.
+                        // After a refusal drain commands without executing them,
+                        // but let the view deliver any final rows and END.
+                        fenced = pane;
+                        if pane && op == RENEW {
+                            // A heartbeat racing Stop is not a failed key.
+                            // Retire control; END still wins if already sent.
+                            emit(&out, ACK, 0, b"observer")?;
+                            continue;
+                        }
                         if lease_is_gone(&e.to_string()) && token.take().is_some() {
                             emit(&out, ACK, 0, b"observer")?;
                         }
@@ -285,7 +579,9 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str) -> Result<()> {
                     }
                 }
                 // END completes the viewport, not the independent owner RPC.
-                Ok(Msg::ViewEnded) if outstanding => view_ended = true,
+                // A native pane closes stdin after consuming END. Keep
+                // reading until then to account for keys still in the pipe.
+                Ok(Msg::ViewEnded) if outstanding || pane => view_ended = true,
                 Ok(Msg::ViewEnded) => return Ok(()),
                 Ok(Msg::Lost) => return Err(bad("host unavailable, terminal outcome unknown")),
                 Ok(Msg::Done) | Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
@@ -294,7 +590,21 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str) -> Result<()> {
         }
     })();
     if let Some(t) = token {
-        let _ = query(RELEASE, t, vec![]);
+        // END means the owner already revoked every lease. Stop can
+        // retire its socket before we even see that last frame.
+        if pane && out.lock().map_err(|_| bad("output closed"))?.ended {
+            return result;
+        }
+        let release = query(RELEASE, t, vec![]);
+        // PTY EOF revokes the lease before END reaches the relay. The
+        // owner's explicit "lost" confirms this token is already inactive.
+        if pane
+            && result.is_ok()
+            && let Err(e) = release
+            && !lease_is_gone(&e.to_string())
+        {
+            return Err(e);
+        }
     }
     result
 }
@@ -1205,9 +1515,11 @@ impl Link {
     /// Closes the relay's input and waits for it, up to `FINISH_LIMIT`. One that does
     /// not end in time is stopped, and any control it held lapses with its lease; ssh
     /// over a slow network can take that long. The error says which of the two it was.
-    fn finish(mut self) -> Result<()> {
+    fn finish(self) -> Result<()> {
+        self.finish_by(Instant::now() + FINISH_LIMIT)
+    }
+    fn finish_by(mut self, end: Instant) -> Result<()> {
         drop(self.w.take());
-        let end = Instant::now() + FINISH_LIMIT;
         loop {
             match self.child.try_wait() {
                 Ok(Some(status)) if status.success() => return Ok(()),
@@ -2377,6 +2689,101 @@ mod final_frames {
         assert_eq!(r.frame(g, ROWS, seq, &first), Event::Screen);
         (r, g)
     }
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn hosted_pane_requires_a_grant_for_live_rows_and_a_contiguous_end_for_final_rows() {
+        for end in [None, Some(9), Some(10), Some(513)] {
+            let (core, generation) = live_at(7);
+            let (mut notify, wake) = UnixStream::pair().unwrap();
+            wake.set_nonblocking(true).unwrap();
+            let (tx, rx) = mpsc::sync_channel(8);
+            let mut pane = Hosted {
+                link: None,
+                wake,
+                rx,
+                core,
+                generation,
+                renew: Instant::now(),
+                notice: None,
+                page: None,
+            };
+            let mut push = |kind, seq, bytes| {
+                tx.send((generation, Ok((kind, seq, bytes)))).unwrap();
+                notify.write_all(&[1]).unwrap();
+            };
+            let final_rows = wire::delta([1, 1, 0, 0, 0, 0, 0, 0, 0, 0], &[(0, row(b'B'))]);
+            push(ROWS, 8, final_rows);
+            assert!(pane.read_frame().unwrap().is_none());
+            assert!(pane.text(b"untimely").is_err());
+            if let Some(seq) = end {
+                push(ACK, 0, b"controller".to_vec());
+                push(ERR, 0, b"child ended".to_vec());
+                if seq == 513 {
+                    let refused = pane.read_frame().unwrap().unwrap();
+                    assert!(refused.read_only && !refused.ended && refused.notice.is_some());
+                    assert!(pane.text(b"\r").is_err());
+                    // A queued key is still readable. Only relay output or
+                    // viewer close can wake this read-only worker.
+                    use std::os::fd::AsFd;
+                    let (mut viewer, worker) = UnixStream::pair().unwrap();
+                    viewer.write_all(&[1]).unwrap();
+                    thread::scope(|scope| {
+                        let (done, woke) = mpsc::channel();
+                        let waiting = &mut pane;
+                        let fd = worker.as_fd();
+                        scope.spawn(move || done.send(waiting.wait_for_activity(fd)).unwrap());
+                        assert!(matches!(
+                            woke.recv_timeout(Duration::from_millis(30)),
+                            Err(mpsc::RecvTimeoutError::Timeout)
+                        ));
+                        push(
+                            ROWS,
+                            9,
+                            wire::delta([1, 1, 0, 0, 0, 0, 0, 0, 0, 0], &[(0, row(b'B'))]),
+                        );
+                        let activity = woke.recv_timeout(Duration::from_secs(2));
+                        drop(viewer);
+                        assert!(activity.unwrap().unwrap());
+                    });
+                    assert!(pane.read_frame().unwrap().unwrap().read_only);
+                    assert!(!pane.wait_for_activity(worker.as_fd()).unwrap());
+                    for update in 10..seq {
+                        push(
+                            ROWS,
+                            update,
+                            wire::delta([1, 1, 0, 0, 0, 0, 0, 0, 0, 0], &[(0, row(b'B'))]),
+                        );
+                        assert!(pane.read_frame().unwrap().unwrap().read_only);
+                    }
+                }
+                push(END, seq, b"PTY ended".to_vec());
+            } else {
+                push(ACK, 0, b"controller".to_vec());
+            }
+            if end == Some(10) {
+                assert!(pane.read_frame().is_err());
+                continue;
+            }
+            let frame = pane.read_frame().unwrap().unwrap();
+            assert_eq!(frame.rows[0].text, "B");
+            assert_eq!(frame.ended, end.is_some());
+            assert_eq!(frame.read_only, end.is_some());
+            assert_eq!(frame.notice.is_some(), end == Some(9));
+            assert_eq!(pane.controls(), end.is_none());
+            if !frame.ended {
+                // A failed local write may precede the reply to a renewal.
+                let _ = pane.core.intent(Intent::Release);
+                pane.notice = Some("input delivery unknown".into());
+                push(ACK, 0, b"observer".to_vec());
+                let lost = pane.read_frame().unwrap().unwrap();
+                assert!(lost.read_only);
+                assert_eq!(lost.notice.as_deref(), Some("input delivery unknown"));
+                drop(notify);
+                assert!(pane.read_frame().is_err(), "EOF is not END");
+            }
+        }
+    }
+
     #[test]
     fn a_gap_and_later_refusal_do_not_hide_an_unconfirmed_submission() {
         let (mut s, g) = live_at(7);

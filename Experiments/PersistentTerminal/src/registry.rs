@@ -548,7 +548,7 @@ pub(super) fn send(w: &mut impl Write, k: u8, n: u64, b: &[u8]) -> Result<()> {
     w.write_all(&frame(k, n, b))?;
     w.flush()
 }
-fn endpoint() -> Result<()> {
+fn endpoint(pane: bool) -> Result<()> {
     let (k, _, b) = crate::protocol::read_max(&mut std::io::stdin().lock(), 8192)?;
     if k != CAPS {
         return Err(bad("expected v1 hello"));
@@ -556,6 +556,10 @@ fn endpoint() -> Result<()> {
     let a: Vec<String> = serde_json::from_slice(&b)?;
     let root = store()?;
     let h = host_id(&root)?;
+    if pane && !matches!(a.as_slice(), [verb, _, policy] if verb == "attach" && policy == "control")
+    {
+        return Err(bad("expected pane attachment"));
+    }
     if let [verb, handle, policy] = a.as_slice()
         && verb == "attach"
     {
@@ -563,7 +567,7 @@ fn endpoint() -> Result<()> {
         if !matches!(policy.as_str(), "observe" | "control" | "interactive") {
             return Err(bad("invalid attachment policy"));
         }
-        return client::bridge(&d, i, policy);
+        return client::bridge(&d, i, policy, pane);
     }
     let b = manage(&a, &root, &h)?;
     send(&mut std::io::stdout().lock(), ACK, 0, &b)
@@ -572,8 +576,8 @@ pub(super) fn entry() -> Result<()> {
     let a: Vec<_> = env::args().skip(1).collect();
     match a.as_slice() {
         [v, d] if v == "serve" => serve(Path::new(d)),
-        [v] if v == "rpc" => {
-            if let Err(e) = endpoint() {
+        [v] if v == "rpc" || (cfg!(target_os = "linux") && v == "pane-rpc") => {
+            if let Err(e) = endpoint(v == "pane-rpc") {
                 send(
                     &mut std::io::stdout().lock(),
                     ERR,

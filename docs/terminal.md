@@ -163,10 +163,11 @@ while a key waits to be read.
 Run `make test-desktop test-terminal`
 separately to check the shipping app.
 
-## Standalone GTK direct pane (experimental, Linux arm64)
+## Standalone GTK pane (experimental, Linux arm64)
 
 The [GTK prototype](../Experiments/PersistentTerminal/gtk-pane/src/main.rs)
-uses the same Direct owner as the Mac pane. A worker sends complete screens
+uses the same direct shell and hosted attachment code as the Mac pane.
+A worker sends complete screens
 with shared unchanged rows. GTK draws Pango glyphs at host cell positions,
 never through VTE. This is a separate executable, not the desktop deck.
 Build only with the [qualified library](persistent-v0/validation.md#reproduce)
@@ -176,6 +177,7 @@ and GTK 4 development files. From the repository root, with
 ```sh
 export CARGO_TARGET_DIR="$PWD/.build/gtk-candidate"
 cargo build --locked --manifest-path Experiments/PersistentTerminal/gtk-pane/Cargo.toml
+cargo build --locked --manifest-path Experiments/PersistentTerminal/Cargo.toml --bin kajo-host
 runtime=$(mktemp -d "$CARGO_TARGET_DIR/runtime.XXXXXXXX") &&
 cp "$KAJO_VT_LIB_DIR/libghostty-vt.so" "$runtime/libghostty-vt.so.1" &&
 echo "549e7781f81375a07ba811a78b472a82bd7f339464aead165da13077017e286e  $runtime/libghostty-vt.so.1" | sha256sum -c - &&
@@ -192,6 +194,36 @@ that paused reads for two seconds and checked application-mode Up after
 private runtime above.
 Do not install this copy system-wide. Use the standard VTE app for normal work.
 
+### Attach to an existing local shell (#101)
+
+With no arguments the pane starts a direct shell. To take control of an
+existing Kajo shell, use its full handle from `kajo-host list` in the same
+catalogue. Keep the matching `kajo-host` beside the GTK executable. Using
+the verified runtime directory from above:
+
+```sh
+LD_LIBRARY_PATH="$runtime" "$CARGO_TARGET_DIR/debug/kajo-host" list
+LD_LIBRARY_PATH="$runtime" "$CARGO_TARGET_DIR/debug/kajo-gtk-pane" --attach "$handle"
+```
+
+Wait for **Hosted** before typing. The pane saves window geometry while
+connecting, not keystrokes. A bad handle or busy controller fails without
+starting a replacement shell. Close the window or press Ctrl+Shift+D to
+detach; the host keeps the process alive. After a confirmed exit, **Hosted
+— Ended** keeps the final screen read-only until closed. A lost connection
+reports an error instead. Input is never retried automatically. If the
+host refuses a write, the local pane relay discards later queued input,
+including Return. The pane becomes **Read-only** and keeps showing output
+until exit or detach. Reattach and check the line before continuing.
+
+On arm64 Xvfb a second controller was refused. The first kept control
+past the five-second lease, then detached with zero clients and no active
+controller. Reopening recovered the same shell PID and unexported variable.
+Resizing to 900 × 512 gave `stty size` of 26 × 90. Both exit while attached
+and reopening after exit showed **Ended**.
+
+### Input and direct-shell exit
+
 The pane batches adjacent text in chunks of up to 8 KiB, without moving
 it past keys or resizes. If a keystroke cannot fit in the 32 queued slots,
 input pauses, including Return. Check the incomplete line, then use Resume
@@ -204,7 +236,7 @@ blocked past queue drain until explicit resume. Resizing after the shell
 exited no longer cut short a child writing after three seconds: both runs
 exited successfully after the child finished.
 
-### Idle and busy GTK panes (#101)
+### Idle and busy direct GTK panes (#101)
 
 The worker waits for PTY activity and viewer input on the same thread.
 One socket byte signals an input queue becoming nonempty, and one in the
@@ -242,8 +274,8 @@ On the arm64 VM, a private Xvfb display and xdotool drove a real /bin/sh:
 type a marker, resize to 900 × 512 pixels, run `stty size` (26 × 90),
 exit. Build and Clippy passed. This checks X11 input and resize, not visual
 fidelity, Wayland, physical latency or AT-SPI (the accessibility bus was
-missing). Only direct shells, basic colors, cursor keys and IM commit are
-wired. Hosted panes, full styling, selection, clipboard, search, mouse,
+missing). The prototype supports direct shells and local hosted attachments,
+basic colors, cursor keys and IM commit. Full styling, selection, clipboard, search, mouse,
 preedit, accessibility and workbench integration still need qualification.
 
 ## Terminal settings
