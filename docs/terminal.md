@@ -230,6 +230,13 @@ These are short VM samples, not a power measurement, proof of zero CPU
 use, a VTE comparison or a physical latency result. The GTK tests cover
 idle wake, cursor mode changes before queued keys, notification coalescing,
 close under backpressure, deferred resize and draining through EOF.
+The additional graphical test forces the last frame and EOF to arrive
+before GTK dispatches either. It checks that a visible area paints the
+last text and that an unmapped area exits after its bounded grace period:
+
+```sh
+xvfb-run -a cargo test --locked --manifest-path Experiments/PersistentTerminal/gtk-pane/Cargo.toml -- --ignored gtk_draws
+```
 
 On the arm64 VM, a private Xvfb display and xdotool drove a real /bin/sh:
 type a marker, resize to 900 × 512 pixels, run `stty size` (26 × 90),

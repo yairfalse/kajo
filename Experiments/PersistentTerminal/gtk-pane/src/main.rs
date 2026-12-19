@@ -508,6 +508,126 @@ fn draw(area: &gtk::DrawingArea, cr: &gtk::cairo::Context, frame: &Frame, w: f64
     }
 }
 
+/// Run on an isolated display: xvfb-run -a cargo test --locked
+/// --manifest-path Experiments/PersistentTerminal/gtk-pane/Cargo.toml
+/// -- --ignored gtk_draws
+#[test]
+#[ignore = "requires a private GTK display"]
+fn gtk_draws_the_final_cut_or_times_out_if_the_window_cannot_draw() {
+    gtk::init().unwrap();
+    for mapped in [true, false] {
+        let area = gtk::DrawingArea::new();
+        let window = gtk::Window::builder()
+            .child(&area)
+            .default_width(400)
+            .default_height(180)
+            .build();
+        let (viewer, socket) = Viewer::pair().unwrap();
+        let latest = Latest::default();
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "printf FINAL"]);
+        // Both the last notification and EOF precede the very first GTK dispatch.
+        drive(cmd, viewer.input.clone(), latest.clone(), socket).unwrap();
+        assert!(shows(&latest, "FINAL"));
+        let drawn = Rc::new(Cell::new(false));
+        let seen = drawn.clone();
+        let main = glib::MainLoop::new(None, false);
+        let guard = main.clone();
+        let watchdog = glib::timeout_add_local_once(Duration::from_secs(3), move || guard.quit());
+        if mapped {
+            window.present();
+        }
+        let start = std::time::Instant::now();
+        watch_frames(
+            &main,
+            &area,
+            &Rc::new(viewer),
+            latest,
+            move |area, cr, cut| {
+                if let Some(frame) = cut {
+                    draw(area, cr, &frame, 8., 16.);
+                    seen.set(frame.rows.iter().any(|row| row.text.contains("FINAL")));
+                }
+            },
+        );
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "GTK did not finish before watchdog"
+        );
+        watchdog.remove();
+        assert_eq!(drawn.get(), mapped, "final frame draw for mapped={mapped}");
+        if !mapped {
+            assert!(
+                elapsed >= Duration::from_millis(200),
+                "no grace for a pending frame"
+            );
+        }
+        window.destroy();
+    }
+}
+
+fn watch_frames(
+    loop_: &glib::MainLoop,
+    area: &gtk::DrawingArea,
+    tx: &Rc<Viewer>,
+    latest: Latest,
+    paint: impl Fn(&gtk::DrawingArea, &gtk::cairo::Context, Option<Frame>) + 'static,
+) {
+    // Do not empty the slot in the fd callback. While GTK waits for its
+    // next frame, newer complete screens replace the same pending cut.
+    let pending = Rc::new(Cell::new(false));
+    let finished = Rc::new(Cell::new(false));
+    let painting = pending.clone();
+    let last = finished.clone();
+    let done = loop_.clone();
+    area.set_draw_func(move |area, cr, _, _| {
+        let cut = if painting.replace(false) {
+            latest.lock().unwrap().take()
+        } else {
+            None
+        };
+        paint(area, cr, cut);
+        if last.get() {
+            done.quit();
+        }
+    });
+    let done = loop_.clone();
+    let receiver = tx.clone();
+    let view = area.clone();
+    let ended = finished.clone();
+    let source = glib::source::unix_fd_add_local(
+        tx.socket.as_raw_fd(),
+        glib::IOCondition::IN | glib::IOCondition::HUP | glib::IOCondition::ERR,
+        move |_, _| {
+            match (&receiver.socket).read(&mut [0]) {
+                Ok(1) => {
+                    pending.set(true);
+                    view.queue_draw();
+                    return glib::ControlFlow::Continue;
+                }
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
+                    return glib::ControlFlow::Continue;
+                }
+                _ => (),
+            }
+            ended.set(true);
+            if pending.get() {
+                // A minimized window may never draw the final frame.
+                let quit = done.clone();
+                glib::timeout_add_local_once(Duration::from_millis(250), move || quit.quit());
+            } else {
+                done.quit();
+            }
+            glib::ControlFlow::Break
+        },
+    );
+    loop_.run();
+    if !finished.get() {
+        source.remove();
+    }
+}
+
 fn main() -> glib::ExitCode {
     if let Err(e) = gtk::init() {
         eprintln!("{e}");
@@ -632,68 +752,21 @@ fn main() -> glib::ExitCode {
         done.quit();
         glib::Propagation::Proceed
     });
-    // Do not empty the slot in the fd callback. While GTK waits for its
-    // next frame, newer complete screens replace the same pending cut.
-    let pending = Rc::new(Cell::new(false));
-    let finished = Rc::new(Cell::new(false));
-    let painting = pending.clone();
-    let last = finished.clone();
-    let done = loop_.clone();
-    let visible = RefCell::new(Frame::default());
-    area.set_draw_func(move |area, cr, _, _| {
-        if painting.replace(false) {
-            let cut = latest.lock().unwrap().take();
-            if let Some(cut) = cut {
-                im.set_cursor_location(&gdk::Rectangle::new(
-                    i32::from(cut.meta[2]) * w,
-                    i32::from(cut.meta[3]) * h,
-                    w,
-                    h,
-                ));
-                *visible.borrow_mut() = cut;
-            }
-        }
-        draw(area, cr, &visible.borrow(), w.into(), h.into());
-        if last.get() {
-            done.quit();
-        }
-    });
-    let done = loop_.clone();
-    let receiver = tx.clone();
-    let view = area.clone();
-    let ended = finished.clone();
-    let source = glib::source::unix_fd_add_local(
-        tx.socket.as_raw_fd(),
-        glib::IOCondition::IN | glib::IOCondition::HUP | glib::IOCondition::ERR,
-        move |_, _| {
-            match (&receiver.socket).read(&mut [0]) {
-                Ok(1) => {
-                    pending.set(true);
-                    view.queue_draw();
-                    return glib::ControlFlow::Continue;
-                }
-                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
-                    return glib::ControlFlow::Continue;
-                }
-                _ => (),
-            }
-            ended.set(true);
-            if pending.get() {
-                // A minimized window may never draw the final frame.
-                let quit = done.clone();
-                glib::timeout_add_local_once(Duration::from_millis(250), move || quit.quit());
-            } else {
-                done.quit();
-            }
-            glib::ControlFlow::Break
-        },
-    );
     window.present();
     area.grab_focus();
-    loop_.run();
-    if !finished.get() {
-        source.remove();
-    }
+    let visible = RefCell::new(Frame::default());
+    watch_frames(&loop_, &area, &tx, latest, move |area, cr, cut| {
+        if let Some(cut) = cut {
+            im.set_cursor_location(&gdk::Rectangle::new(
+                i32::from(cut.meta[2]) * w,
+                i32::from(cut.meta[3]) * h,
+                w,
+                h,
+            ));
+            *visible.borrow_mut() = cut;
+        }
+        draw(area, cr, &visible.borrow(), w.into(), h.into());
+    });
     let _ = tx.socket.shutdown(Shutdown::Both);
     window.set_child(None::<&gtk::Widget>);
     drop(area);
