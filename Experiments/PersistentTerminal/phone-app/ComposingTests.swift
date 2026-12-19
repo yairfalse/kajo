@@ -58,6 +58,40 @@ func test(_ name: String, _ body: () -> Void) {
 @main
 enum PhoneLogicTests {
     static func main() {
+        test("a burst queues one view invalidation until the main thread draws") {
+            let notice = PaintNotice()
+            check(notice.schedule(), "first paint schedules")
+            for _ in 0..<1000 { check(!notice.schedule(), "coalesce outstanding paints") }
+            notice.consume()
+            check(notice.schedule(), "paint during draw schedules the next draw")
+        }
+        test("a grant may arrive before the control write returns") {
+            let started = DispatchSemaphore(value: 0), grant = DispatchSemaphore(value: 0)
+            let sent = DispatchSemaphore(value: 0)
+            let lane = ActionLane(write: { action in
+                if case .control = action {
+                    started.signal()
+                    _ = grant.wait(timeout: .now()+2)
+                } else { sent.signal() }
+            }, close: {})
+            try! lane.offer(.control)
+            check(started.wait(timeout: .now()+1) == .success, "writer started")
+            lane.observed(SessionEvent(["event":"role","role":"controller"]))
+            check((try? lane.offer(.submit(1,"once"))) != nil, "admit granted follow-up")
+            grant.signal()
+            lane.drainForTest()
+            check(sent.wait(timeout: .now()) == .success, "follow-up sent")
+        }
+        test("a failed release cannot skip a receipt already queued by the binding") {
+            let lane = ActionLane(write: { action in
+                if case .release = action { throw Failure(why: "relay closed") }
+            }, close: {})
+            try! lane.offer(.submit(1,"once"))
+            lane.drainForTest()
+            try! lane.offer(.release)
+            lane.drainForTest()
+            check(lane.takeFailure() == nil, "drain the binding, no synthetic disconnect")
+        }
         test("release cancels a stuck submission instead of waiting behind it") {
             let started = DispatchSemaphore(value: 0), unblock = DispatchSemaphore(value: 0)
             let cancelled = DispatchSemaphore(value: 0)

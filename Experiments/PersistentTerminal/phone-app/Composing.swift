@@ -4,6 +4,19 @@
 // (client-app/SelfTest.swift); the tests bring their own.
 import Foundation
 
+/// One pending view invalidation, independently of the model's frame rate.
+final class PaintNotice: @unchecked Sendable {
+    private let lock = NSLock()
+    private var pending = false
+    func schedule() -> Bool {
+        lock.withLock {
+            defer { pending = true }
+            return !pending
+        }
+    }
+    func consume() { lock.withLock { pending = false } }
+}
+
 /// One lane per attachment. No lock spans a binding call. Release can follow
 /// a request for control but a stalled write must never collect more typing.
 final class ActionLane: @unchecked Sendable {
@@ -39,6 +52,9 @@ final class ActionLane: @unchecked Sendable {
         if let prior = inFlight.last {
             switch (prior, action) {
             case (_, .release), (.release, .control): break
+            // A confirmed grant can beat the worker's return from write.
+            case (.control, .key), (.control, .submit):
+                guard control == nil else { throw Failure(why: "Waiting for control.") }
             default: throw Failure(why: "Previous action still pending.")
             }
         }
@@ -61,7 +77,8 @@ final class ActionLane: @unchecked Sendable {
                         failure = SessionEvent(["event":"receipt", "state":"refused", "why":why])
                         receipt = nil
                     } else {
-                        failure = SessionEvent(["event":"disconnected", "retry":"backoff", "why":why])
+                        // Drain the binding's ordered receipts before its disconnect.
+                        retireLocked()
                     }
                 }
             }

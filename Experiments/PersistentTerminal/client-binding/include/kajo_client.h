@@ -129,6 +129,10 @@ char *kajo_client_next_compact(uint64_t session, uint32_t timeout_ms);
 // An empty list updates metadata alone. A stale base gets a full cut.
 char *kajo_client_next_changes(uint64_t session, uint32_t timeout_ms, uint64_t base);
 
+// Cancel transport without forgetting unread events. Drain with next, then
+// close to free the session. Cannot withdraw input already written.
+void kajo_client_cancel(uint64_t session);
+
 // Ends the session and forgets its number. Never waits on the relay: closing the
 // request side ends the relay, which releases control. Closing twice does nothing.
 void kajo_client_close(uint64_t session);

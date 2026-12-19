@@ -1123,6 +1123,30 @@ fn a_renewal_that_cannot_be_sent_ends_the_session() {
 }
 
 #[test]
+fn cancelling_the_route_keeps_an_unread_confirmation_until_close() {
+    let (s, mut relay) = session();
+    attached(s, &mut relay, b"controller", Some(b"receipt-v1"));
+    act(s, json!({"act":"submit","id":11,"text":"abc"}));
+    expect(&mut relay, SUBMIT);
+    say(&mut relay, RECEIPT, 9, &written(11, 3, false));
+    let until = std::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let r = act(s, json!({"act":"submit","id":12,"text":"no"}));
+        if r["error"] == "read the earlier submission's receipt first" {
+            break;
+        }
+        assert_eq!(r["error"], "a submission is still outstanding");
+        assert!(std::time::Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    kajo_client_cancel(s);
+    kajo_client_cancel(s);
+    assert_eq!(next(s)["state"], "written");
+    assert_ne!(act(s, json!({"act":"control"}))["ok"], true);
+    kajo_client_close(s);
+}
+
+#[test]
 fn a_new_submission_waits_until_the_last_receipt_is_read() {
     let (s, mut relay) = session();
     attached(s, &mut relay, b"controller", Some(b"receipt-v1"));

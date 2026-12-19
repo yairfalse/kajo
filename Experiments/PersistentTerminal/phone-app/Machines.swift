@@ -1166,7 +1166,7 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
                         return tell(SessionEvent(["event": "failed", "why": failure?.why ?? "\(error)",
                                                   "retry": (failure?.retry ?? .stop).rawValue]))
                     }
-                    let lane = ActionLane(write: session.act, close: { kajo_client_close(session.id) })
+                    let lane = ActionLane(write: session.act, close: { kajo_client_cancel(session.id) })
                     shared.open(lane)
                     defer { shared.open(nil) }
                     var refresh: RefreshGroup?
@@ -1179,10 +1179,9 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
                         let event = lane.takeFailure() ?? session.next(250)
                         let kind = event.kind
                         if kind == .disconnected || kind == .failed { return disconnected(event) }
-                        if kind != .receipt && lane.expired() {
-                            return disconnected(SessionEvent(["event":"disconnected", "retry":"backoff",
-                                                              "why":"The host did not answer in time."]))
-                        }
+                        // Cancel the transport, not its event queue. A written
+                        // receipt may already be ahead of the disconnect.
+                        if kind != .receipt && lane.expired() { lane.retire() }
                         lane.observed(event)
                         if kind == .screen {
                             guard drawing.withLock({ model.show(event, decoded: session.decoded) }) else {

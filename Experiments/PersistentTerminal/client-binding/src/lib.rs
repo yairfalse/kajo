@@ -29,7 +29,7 @@ use std::{
 /// descriptor it reads from (kept open by this until then, so it can never reach a
 /// reused descriptor), or hanging up its SSH connection.
 type Ending = Box<dyn FnOnce() + Send>;
-type Open = BTreeMap<u64, (Arc<Session>, Ending)>;
+type Open = BTreeMap<u64, (Arc<Session>, Option<Ending>)>;
 static SESSIONS: Mutex<Open> = Mutex::new(BTreeMap::new());
 static NEXT: AtomicU64 = AtomicU64::new(1);
 
@@ -133,7 +133,7 @@ unsafe fn open(request: *const c_char) -> Result<u64, OpenFailure> {
         // SAFETY: `reader` keeps the descriptor open until this returns.
         unsafe { shutdown(reader.as_raw_fd(), SHUT_RDWR) };
     });
-    sessions().insert(id, (Arc::new(session), ending));
+    sessions().insert(id, (Arc::new(session), Some(ending)));
     Ok(id)
 }
 
@@ -295,7 +295,10 @@ fn open_ssh(r: &Value) -> Result<u64, OpenFailure> {
         .map_err(|e| OpenFailure(Reason::Transport, e))
         .inspect_err(|_| hang_up.hang_up())?;
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
-    sessions().insert(id, (Arc::new(session), Box::new(move || hang_up.hang_up())));
+    sessions().insert(
+        id,
+        (Arc::new(session), Some(Box::new(move || hang_up.hang_up()))),
+    );
     Ok(id)
 }
 #[cfg(not(feature = "ssh"))]
@@ -353,6 +356,20 @@ fn next_event(session: u64, timeout_ms: u32, lines: session::Lines) -> *mut c_ch
     })
 }
 
+/// Interrupt transport, preserving pending events until the reader closes.
+#[unsafe(no_mangle)]
+pub extern "C" fn kajo_client_cancel(session: u64) {
+    let route = sessions()
+        .get_mut(&session)
+        .map(|(s, ending)| (s.clone(), ending.take()));
+    if let Some((s, ending)) = route {
+        if let Some(end) = ending {
+            end();
+        }
+        s.close();
+    }
+}
+
 /// Ends the session and forgets it. Never waits on the relay: a write still stuck on
 /// it ends when the relay reads or goes. Closing an unknown session does nothing.
 #[unsafe(no_mangle)]
@@ -361,7 +378,9 @@ pub extern "C" fn kajo_client_close(session: u64) {
         return;
     };
     // First the route, so a write stuck on it fails now and the reader sees the end.
-    ending();
+    if let Some(end) = ending {
+        end();
+    }
     s.close();
 }
 
