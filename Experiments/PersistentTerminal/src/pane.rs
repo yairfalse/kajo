@@ -359,6 +359,8 @@ enum Damage {
 // The engine retains damage until present(); never drop a decoded delta.
 #[derive(Default)]
 struct Frames {
+    #[cfg(test)]
+    saw_single_read: bool,
     output_turns: u8,
     next: Option<Instant>,
     damage: Damage,
@@ -643,6 +645,10 @@ impl Pane {
                     Drain::Full => d.drain_desktop()?,
                 };
                 let ended = d.ended();
+                #[cfg(test)]
+                if drain == Drain::One && changed && !ended {
+                    self.frames.saw_single_read = true;
+                }
                 if changed {
                     self.history_sequence += 1;
                 }
@@ -871,7 +877,7 @@ mod tests {
 
     #[test]
     fn a_streaming_pane_delivers_the_final_row_and_exit() -> Result<()> {
-        let mut p = pane(shell("seq -f '%.0f' 1 50000; printf tail; exit 23")?);
+        let mut p = pane(shell("seq -f '%.0f' 1 50000 && printf tail && exit 23")?);
         let (reader, _writer) = UnixStream::pair()?;
         let deadline = Instant::now() + Duration::from_secs(8);
         let mut tail = false;
@@ -889,6 +895,7 @@ mod tests {
             if frame["status"] == "ended" {
                 assert!(tail);
                 assert_eq!(frame["exit"], 23);
+                assert!(p.frames.saw_single_read);
                 return Ok(());
             }
         }
