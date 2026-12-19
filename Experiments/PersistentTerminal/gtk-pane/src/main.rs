@@ -5,10 +5,15 @@ use kajo_host::Direct;
 use std::{
     cell::{Cell, RefCell},
     collections::VecDeque,
-    io::{Error, Result},
+    io::{Error, ErrorKind, Read, Result, Write},
+    net::Shutdown,
+    os::{
+        fd::{AsFd, AsRawFd},
+        unix::net::UnixStream,
+    },
     process::Command,
     rc::Rc,
-    sync::{Arc, Mutex, mpsc},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -27,6 +32,7 @@ const SLOTS: usize = 32;
 struct Inbox {
     pending: VecDeque<Input>,
     paused: bool,
+    resize: Option<(u16, u16)>,
 }
 
 impl Inbox {
@@ -39,7 +45,8 @@ impl Inbox {
                 self.paused = true;
                 return false;
             }
-            if let Some(Input::Text(tail)) = self.pending.back_mut()
+            if self.resize.is_none()
+                && let Some(Input::Text(tail)) = self.pending.back_mut()
                 && bytes.len() <= CHUNK - tail.len()
             {
                 tail.extend_from_slice(bytes);
@@ -47,9 +54,13 @@ impl Inbox {
             }
         }
         if self.pending.len() == SLOTS {
-            // Resizes retry on the next tick. A missing keystroke must
-            // instead fence Return, even once the queue has drained.
-            self.paused |= !matches!(input, Input::Resize(..));
+            // GTK may not send another resize. Reserve the latest geometry
+            // for the next free slot, ahead of any later keyboard input.
+            if let Input::Resize(w, h) = input {
+                self.resize = Some((w, h));
+            } else {
+                self.paused = true;
+            }
             return false;
         }
         self.pending.push_back(input);
@@ -59,6 +70,57 @@ impl Inbox {
 
 type Inputs = Arc<Mutex<Inbox>>;
 
+/// One byte in each direction per empty-to-ready transition. The queue
+/// and frame slot hold the data, so neither socket can fill under load.
+struct Viewer {
+    input: Inputs,
+    socket: UnixStream,
+}
+
+impl Viewer {
+    fn pair() -> Result<(Self, UnixStream)> {
+        let (socket, worker) = UnixStream::pair()?;
+        socket.set_nonblocking(true)?;
+        Ok((
+            Self {
+                input: Inputs::default(),
+                socket,
+            },
+            worker,
+        ))
+    }
+
+    fn offer(&self, input: Input) -> bool {
+        let mut inbox = self.input.lock().unwrap();
+        let empty = inbox.pending.is_empty();
+        if !inbox.offer(input) {
+            return false;
+        }
+        if empty && (&self.socket).write_all(&[1]).is_err() {
+            inbox.paused = true;
+            let _ = self.socket.shutdown(Shutdown::Both);
+            return false;
+        }
+        true
+    }
+}
+
+impl Inbox {
+    fn pop(&mut self, socket: &mut UnixStream) -> Result<Option<Input>> {
+        let Some(next) = self.pending.pop_front() else {
+            return Ok(None);
+        };
+        if let Some((w, h)) = self.resize.take() {
+            self.pending.push_back(Input::Resize(w, h));
+        }
+        if self.pending.is_empty() {
+            // The producer wrote exactly one byte under this same lock.
+            socket.read_exact(&mut [0])?;
+        }
+        Ok(Some(next))
+    }
+}
+
 #[derive(Clone, Default)]
 struct Frame {
     rows: Vec<Arc<PaintedRow>>,
@@ -67,28 +129,38 @@ struct Frame {
 
 type Latest = Arc<Mutex<Option<Frame>>>;
 
-fn run(rx: Inputs, latest: Latest, close: mpsc::Receiver<()>) -> Result<()> {
+#[cfg(test)]
+thread_local!(static TURNS: Cell<usize> = const { Cell::new(0) });
+
+fn run(rx: Inputs, latest: Latest, socket: UnixStream) -> Result<()> {
     let shell = std::env::var_os("SHELL").unwrap_or_else(|| "/bin/sh".into());
     let mut cmd = Command::new(shell);
     cmd.arg("-i").env("TERM", "xterm-256color");
-    drive(cmd, rx, latest, close)
+    drive(cmd, rx, latest, socket)
 }
 
-fn drive(cmd: Command, rx: Inputs, latest: Latest, close: mpsc::Receiver<()>) -> Result<()> {
-    let mut direct = Direct::spawn(cmd)?;
+fn drive(cmd: Command, rx: Inputs, latest: Latest, socket: UnixStream) -> Result<()> {
+    serve(Direct::spawn(cmd)?, rx, latest, socket)
+}
+
+fn serve(mut direct: Direct, rx: Inputs, latest: Latest, mut socket: UnixStream) -> Result<()> {
     let mut frame = Frame::default();
     let mut dirty = true;
     let mut suffix = Vec::new();
     let mut offset = 0;
     let mut draining = false;
     loop {
-        if close.try_recv().is_ok() {
-            return Ok(());
-        }
-        if !draining {
+        #[cfg(test)]
+        TURNS.set(TURNS.get() + 1);
+        dirty |= direct.drain_desktop()?;
+        let next = if draining || offset == suffix.len() {
+            rx.lock().unwrap().pop(&mut socket)?
+        } else {
+            None
+        };
+        if !draining && !direct.ended() {
             let input = (|| -> Result<()> {
                 if offset == suffix.len() {
-                    let next = rx.lock().unwrap().pending.pop_front();
                     match next {
                         Some(Input::Resize(w, h)) => {
                             direct.resize(w, h)?;
@@ -119,13 +191,6 @@ fn drive(cmd: Command, rx: Inputs, latest: Latest, close: mpsc::Receiver<()>) ->
                 draining = true;
             }
         }
-        dirty |= direct.pump(Duration::from_millis(5))?;
-        for _ in 0..15 {
-            if direct.ended() || !direct.pump(Duration::ZERO)? {
-                break;
-            }
-            dirty = true;
-        }
         if dirty {
             let cut = direct.present()?;
             frame.meta = cut.grid.meta;
@@ -141,10 +206,18 @@ fn drive(cmd: Command, rx: Inputs, latest: Latest, close: mpsc::Receiver<()>) ->
                 }
             }
             // Replace only complete frames. Unchanged rows share their allocation.
-            *latest.lock().unwrap() = Some(frame.clone());
+            let notify = latest.lock().unwrap().replace(frame.clone()).is_none();
+            if notify && let Err(e) = socket.write_all(&[1]) {
+                if matches!(e.kind(), ErrorKind::BrokenPipe | ErrorKind::ConnectionReset) {
+                    return Ok(());
+                }
+                return Err(e);
+            }
             dirty = false;
         }
-        if direct.ended() {
+        if direct.ended()
+            || !direct.wait_for_activity(socket.as_fd(), !draining && offset < suffix.len())?
+        {
             return Ok(());
         }
     }
@@ -155,6 +228,104 @@ unsafe extern "C" {
     fn pango_cairo_show_layout(
         cr: *mut gtk::cairo::ffi::cairo_t,
         layout: *mut pango::ffi::PangoLayout,
+    );
+}
+
+#[test]
+fn a_ready_mode_change_precedes_a_simultaneously_ready_cursor_key() {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(["-c", r"stty raw -echo; printf '\033[?1h'; timeout --foreground 3 dd bs=1 count=3 status=none | od -An -tx1"]);
+    let mut direct = Direct::spawn(cmd).unwrap();
+    let (tx, worker) = Viewer::pair().unwrap();
+    // Let both sources become readable before the first worker turn.
+    assert!(direct.wait_for_activity(worker.as_fd(), false).unwrap());
+    assert!(tx.offer(Input::Key(b'A')));
+    let latest = Latest::default();
+    serve(direct, tx.input.clone(), latest.clone(), worker).unwrap();
+    assert!(
+        shows(&latest, "1b 4f 41"),
+        "Up used stale normal cursor mode"
+    );
+}
+
+#[cfg(test)]
+fn shows(latest: &Latest, needle: &str) -> bool {
+    latest
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|frame| frame.rows.iter().any(|row| row.text.contains(needle)))
+}
+
+#[cfg(test)]
+fn wait_for(latest: &Latest, needle: &str) {
+    let until = std::time::Instant::now() + Duration::from_secs(3);
+    while !shows(latest, needle) {
+        assert!(std::time::Instant::now() < until, "missing {needle}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn slow_draw_coalesces_notices_and_rearms_for_the_final_frame() {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args([
+        "-c",
+        "stty -echo; printf FIRST; read a; printf SECOND; read b; printf FINAL",
+    ]);
+    let (mut viewer, worker) = Viewer::pair().unwrap();
+    let latest = Latest::default();
+    let output = latest.clone();
+    let rx = viewer.input.clone();
+    let owner = std::thread::spawn(move || drive(cmd, rx, output, worker));
+    viewer.socket.set_nonblocking(false).unwrap();
+    viewer
+        .socket
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    viewer.socket.read_exact(&mut [0]).unwrap();
+    wait_for(&latest, "FIRST");
+    assert!(viewer.offer(Input::Text(vec![13])));
+    wait_for(&latest, "SECOND");
+    viewer.socket.set_nonblocking(true).unwrap();
+    assert_eq!(
+        viewer.socket.read(&mut [0]).unwrap_err().kind(),
+        ErrorKind::WouldBlock
+    );
+    latest.lock().unwrap().take(); // draw, rearming the slot
+    assert!(viewer.offer(Input::Text(vec![13])));
+    owner.join().unwrap().unwrap();
+    viewer.socket.read_exact(&mut [0]).unwrap();
+    assert!(shows(&latest, "FINAL"));
+    assert_eq!(
+        viewer.socket.read(&mut [0]).unwrap(),
+        0,
+        "EOF after one notice"
+    );
+}
+
+#[test]
+fn idle_worker_sleeps_but_still_receives_spontaneous_output() {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(["-c", "sleep 1; echo AWAKE"]);
+    let latest = Latest::default();
+    let (viewer, socket) = Viewer::pair().unwrap();
+    TURNS.set(0);
+    drive(cmd, viewer.input.clone(), latest.clone(), socket).unwrap();
+    assert!(
+        latest
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .rows
+            .iter()
+            .any(|r| r.text.contains("AWAKE"))
+    );
+    assert!(
+        TURNS.get() < 12,
+        "{} worker turns for a quiet second",
+        TURNS.get()
     );
 }
 
@@ -174,20 +345,60 @@ fn a_burst_of_character_commits_preserves_every_byte_before_return() {
 
 #[test]
 fn losing_a_key_fences_return_even_after_drain_but_resizes_can_retry() {
-    let mut input = Inbox::default();
-    for _ in 0..SLOTS {
-        assert!(input.offer(Input::Key(b'A')));
+    let (viewer, mut worker) = Viewer::pair().unwrap();
+    for _ in 1..SLOTS {
+        assert!(viewer.offer(Input::Key(b'A')));
     }
-    assert!(!input.offer(Input::Resize(40, 20)));
-    assert!(!input.paused);
-    assert!(!input.offer(Input::Text(vec![b'x'])));
-    input.pending.clear();
+    assert!(viewer.offer(Input::Text(vec![b'y'])));
+    assert!(!viewer.offer(Input::Resize(80, 24)));
+    assert!(!viewer.offer(Input::Resize(91, 28)));
+    assert!(!viewer.input.lock().unwrap().paused);
     assert!(
-        input.offer(Input::Resize(40, 20)),
+        !viewer.offer(Input::Text(vec![b'x'])),
+        "text crossed deferred resize"
+    );
+    let mut pop = || viewer.input.lock().unwrap().pop(&mut worker).unwrap();
+    for _ in 1..SLOTS {
+        assert!(matches!(pop(), Some(Input::Key(b'A'))));
+    }
+    assert!(matches!(pop(), Some(Input::Text(b)) if b == b"y"));
+    assert!(matches!(pop(), Some(Input::Resize(91, 28))));
+    assert!(pop().is_none());
+    assert!(
+        viewer.offer(Input::Resize(40, 20)),
         "the pause banner needs space"
     );
-    assert!(!input.offer(Input::Text(vec![13])));
-    assert!(input.paused);
+    assert!(matches!(pop(), Some(Input::Resize(40, 20))));
+    assert!(!viewer.offer(Input::Text(vec![13])));
+    assert!(viewer.input.lock().unwrap().paused);
+}
+
+#[test]
+fn closing_a_backlogged_pane_wakes_the_worker_without_spinning_on_queued_keys() {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(["-c", "stty raw -echo; printf READY; exec sleep 5"]);
+    let (tx, socket) = Viewer::pair().unwrap();
+    let rx = tx.input.clone();
+    let latest = Latest::default();
+    let output = latest.clone();
+    let worker = std::thread::spawn(move || {
+        drive(cmd, rx, output, socket).unwrap();
+        TURNS.get()
+    });
+    wait_for(&latest, "READY");
+    for _ in 0..8 {
+        assert!(tx.offer(Input::Text(vec![b'a'; CHUNK])));
+    }
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(!tx.input.lock().unwrap().pending.is_empty());
+    let start = std::time::Instant::now();
+    tx.socket.shutdown(Shutdown::Both).unwrap();
+    let turns = worker.join().unwrap();
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "close did not interrupt wait"
+    );
+    assert!(turns < 100, "spun for {turns} turns while blocked");
 }
 
 #[test]
@@ -200,25 +411,13 @@ fn resize_and_typing_after_leader_exit_do_not_discard_descendant_output() {
         ]);
         let latest = Latest::default();
         let output = latest.clone();
-        let tx = Inputs::default();
-        let rx = tx.clone();
-        let (_closing, close) = mpsc::channel();
-        let worker = std::thread::spawn(move || drive(cmd, rx, output, close));
-        let shown = |needle: &str| {
-            latest
-                .lock()
-                .unwrap()
-                .as_ref()
-                .is_some_and(|frame| frame.rows.iter().any(|row| row.text.contains(needle)))
-        };
-        let until = std::time::Instant::now() + Duration::from_secs(3);
-        while !shown("DRAINING") {
-            assert!(std::time::Instant::now() < until, "missing child output");
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert!(tx.lock().unwrap().offer(event));
+        let (tx, socket) = Viewer::pair().unwrap();
+        let rx = tx.input.clone();
+        let worker = std::thread::spawn(move || drive(cmd, rx, output, socket));
+        wait_for(&latest, "DRAINING");
+        assert!(tx.offer(event));
         worker.join().unwrap().unwrap();
-        assert!(shown("FINAL"), "lost the final child output");
+        assert!(shows(&latest, "FINAL"), "lost the final child output");
     }
 }
 
@@ -230,29 +429,17 @@ fn a_shell_that_stops_reading_keeps_its_session_and_gets_one_application_cursor_
     cmd.args(["-c", r"stty raw -echo; printf '\033[?1hREADY'; sleep 2; timeout --foreground 5 dd bs=1 count=65539 status=none | od -An -tx1"]);
     let latest = Latest::default();
     let output = latest.clone();
-    let tx = Inputs::default();
-    let rx = tx.clone();
-    let (_closing, close) = mpsc::channel();
-    let worker = std::thread::spawn(move || drive(cmd, rx, output, close));
-    let shown = |needle: &str| {
-        latest
-            .lock()
-            .unwrap()
-            .as_ref()
-            .is_some_and(|frame| frame.rows.iter().any(|row| row.text.contains(needle)))
-    };
-    let until = std::time::Instant::now() + Duration::from_secs(3);
-    while !shown("READY") {
-        assert!(std::time::Instant::now() < until, "shell never ready");
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    let (tx, socket) = Viewer::pair().unwrap();
+    let rx = tx.input.clone();
+    let worker = std::thread::spawn(move || drive(cmd, rx, output, socket));
+    wait_for(&latest, "READY");
     for _ in 0..8 {
-        assert!(tx.lock().unwrap().offer(Input::Text(vec![b'x'; 8192])));
+        assert!(tx.offer(Input::Text(vec![b'x'; 8192])));
     }
-    assert!(tx.lock().unwrap().offer(Input::Key(b'A')));
+    assert!(tx.offer(Input::Key(b'A')));
     worker.join().unwrap().unwrap();
     assert!(
-        shown("1b 4f 41"),
+        shows(&latest, "1b 4f 41"),
         "expected one application-mode Up after the backlogged text: {:?}",
         latest
             .lock()
@@ -321,6 +508,126 @@ fn draw(area: &gtk::DrawingArea, cr: &gtk::cairo::Context, frame: &Frame, w: f64
     }
 }
 
+/// Run on an isolated display: xvfb-run -a cargo test --locked
+/// --manifest-path Experiments/PersistentTerminal/gtk-pane/Cargo.toml
+/// -- --ignored gtk_draws
+#[test]
+#[ignore = "requires a private GTK display"]
+fn gtk_draws_the_final_cut_or_times_out_if_the_window_cannot_draw() {
+    gtk::init().unwrap();
+    for mapped in [true, false] {
+        let area = gtk::DrawingArea::new();
+        let window = gtk::Window::builder()
+            .child(&area)
+            .default_width(400)
+            .default_height(180)
+            .build();
+        let (viewer, socket) = Viewer::pair().unwrap();
+        let latest = Latest::default();
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "printf FINAL"]);
+        // Both the last notification and EOF precede the very first GTK dispatch.
+        drive(cmd, viewer.input.clone(), latest.clone(), socket).unwrap();
+        assert!(shows(&latest, "FINAL"));
+        let drawn = Rc::new(Cell::new(false));
+        let seen = drawn.clone();
+        let main = glib::MainLoop::new(None, false);
+        let guard = main.clone();
+        let watchdog = glib::timeout_add_local_once(Duration::from_secs(3), move || guard.quit());
+        if mapped {
+            window.present();
+        }
+        let start = std::time::Instant::now();
+        watch_frames(
+            &main,
+            &area,
+            &Rc::new(viewer),
+            latest,
+            move |area, cr, cut| {
+                if let Some(frame) = cut {
+                    draw(area, cr, &frame, 8., 16.);
+                    seen.set(frame.rows.iter().any(|row| row.text.contains("FINAL")));
+                }
+            },
+        );
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "GTK did not finish before watchdog"
+        );
+        watchdog.remove();
+        assert_eq!(drawn.get(), mapped, "final frame draw for mapped={mapped}");
+        if !mapped {
+            assert!(
+                elapsed >= Duration::from_millis(200),
+                "no grace for a pending frame"
+            );
+        }
+        window.destroy();
+    }
+}
+
+fn watch_frames(
+    loop_: &glib::MainLoop,
+    area: &gtk::DrawingArea,
+    tx: &Rc<Viewer>,
+    latest: Latest,
+    paint: impl Fn(&gtk::DrawingArea, &gtk::cairo::Context, Option<Frame>) + 'static,
+) {
+    // Do not empty the slot in the fd callback. While GTK waits for its
+    // next frame, newer complete screens replace the same pending cut.
+    let pending = Rc::new(Cell::new(false));
+    let finished = Rc::new(Cell::new(false));
+    let painting = pending.clone();
+    let last = finished.clone();
+    let done = loop_.clone();
+    area.set_draw_func(move |area, cr, _, _| {
+        let cut = if painting.replace(false) {
+            latest.lock().unwrap().take()
+        } else {
+            None
+        };
+        paint(area, cr, cut);
+        if last.get() {
+            done.quit();
+        }
+    });
+    let done = loop_.clone();
+    let receiver = tx.clone();
+    let view = area.clone();
+    let ended = finished.clone();
+    let source = glib::source::unix_fd_add_local(
+        tx.socket.as_raw_fd(),
+        glib::IOCondition::IN | glib::IOCondition::HUP | glib::IOCondition::ERR,
+        move |_, _| {
+            match (&receiver.socket).read(&mut [0]) {
+                Ok(1) => {
+                    pending.set(true);
+                    view.queue_draw();
+                    return glib::ControlFlow::Continue;
+                }
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
+                    return glib::ControlFlow::Continue;
+                }
+                _ => (),
+            }
+            ended.set(true);
+            if pending.get() {
+                // A minimized window may never draw the final frame.
+                let quit = done.clone();
+                glib::timeout_add_local_once(Duration::from_millis(250), move || quit.quit());
+            } else {
+                done.quit();
+            }
+            glib::ControlFlow::Break
+        },
+    );
+    loop_.run();
+    if !finished.get() {
+        source.remove();
+    }
+}
+
 fn main() -> glib::ExitCode {
     if let Err(e) = gtk::init() {
         eprintln!("{e}");
@@ -348,22 +655,26 @@ fn main() -> glib::ExitCode {
         .build();
     let latest = Latest::default();
     let output = latest.clone();
-    let tx = Inputs::default();
-    let rx = tx.clone();
-    let (closing, close) = mpsc::channel();
-    let (end, ended) = mpsc::channel::<()>();
-    let owner = std::thread::spawn(move || {
-        let result = run(rx, output, close);
-        drop(end);
-        result
-    });
-    let frame = Rc::new(RefCell::new(Frame::default()));
-    let visible = frame.clone();
-    let pending = Rc::new(Cell::new(false));
-    let painting = pending.clone();
-    area.set_draw_func(move |area, cr, _, _| {
-        draw(area, cr, &visible.borrow(), w.into(), h.into());
-        painting.set(false);
+    let (viewer, socket) = match Viewer::pair() {
+        Ok(pair) => pair,
+        Err(e) => {
+            eprintln!("{e}");
+            return glib::ExitCode::FAILURE;
+        }
+    };
+    let tx = Rc::new(viewer);
+    let rx = tx.input.clone();
+    let owner = std::thread::spawn(move || run(rx, output, socket));
+    let sender = tx.clone();
+    let size = Cell::new((0, 0));
+    area.connect_resize(move |_, width, height| {
+        let next = (
+            (width / w).clamp(10, 160) as u16,
+            (height / h).clamp(2, 60) as u16,
+        );
+        if size.replace(next) != next {
+            sender.offer(Input::Resize(next.0, next.1));
+        }
     });
     let keys = gtk::EventControllerKey::new();
     let im = gtk::IMMulticontext::new();
@@ -379,19 +690,21 @@ fn main() -> glib::ExitCode {
     });
     area.add_controller(focus);
     let sender = tx.clone();
-    resume.connect_clicked(move |_| sender.lock().unwrap().paused = false);
+    resume.connect_clicked(move |button| {
+        sender.input.lock().unwrap().paused = false;
+        button.set_visible(false);
+    });
     let sender = tx.clone();
+    let banner = resume.clone();
     im.connect_commit(move |_, s| {
-        let accepted = {
-            let mut queue = sender.lock().unwrap();
-            if s.len() > CHUNK {
-                queue.paused = true;
-                false
-            } else {
-                queue.offer(Input::Text(s.as_bytes().to_vec()))
-            }
+        let accepted = if s.len() > CHUNK {
+            sender.input.lock().unwrap().paused = true;
+            false
+        } else {
+            sender.offer(Input::Text(s.as_bytes().to_vec()))
         };
         if !accepted {
+            banner.set_visible(true);
             gdk::Display::default().unwrap().beep();
         }
     });
@@ -401,9 +714,11 @@ fn main() -> glib::ExitCode {
         if matches!(key, Key::R | Key::r)
             && state.contains(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::SHIFT_MASK)
         {
-            let mut queue = sender.lock().unwrap();
+            let mut queue = sender.input.lock().unwrap();
             if queue.paused {
                 queue.paused = false;
+                drop(queue);
+                resume.set_visible(false);
                 return glib::Propagation::Stop;
             }
         }
@@ -424,7 +739,8 @@ fn main() -> glib::ExitCode {
             }
             _ => return glib::Propagation::Proceed,
         };
-        if !sender.lock().unwrap().offer(input) {
+        if !sender.offer(input) {
+            resume.set_visible(true);
             gdk::Display::default().unwrap().beep();
         }
         glib::Propagation::Stop
@@ -436,28 +752,10 @@ fn main() -> glib::ExitCode {
         done.quit();
         glib::Propagation::Proceed
     });
-    let done = loop_.clone();
-    let weak = area.downgrade();
-    let mut size = (0, 0);
-    let mut finished = None;
-    let ticker = glib::timeout_add_local(Duration::from_millis(10), move || {
-        if let Err(mpsc::TryRecvError::Disconnected) = ended.try_recv() {
-            finished.get_or_insert_with(std::time::Instant::now);
-        }
-        let Some(area) = weak.upgrade() else {
-            done.quit();
-            return glib::ControlFlow::Continue;
-        };
-        let paused = tx.lock().unwrap().paused;
-        resume.set_visible(paused);
-        let next = (
-            (area.width() / w).clamp(10, 160) as u16,
-            (area.height() / h).clamp(2, 60) as u16,
-        );
-        if size != next && tx.lock().unwrap().offer(Input::Resize(next.0, next.1)) {
-            size = next;
-        }
-        let cut = latest.lock().unwrap().take();
+    window.present();
+    area.grab_focus();
+    let visible = RefCell::new(Frame::default());
+    watch_frames(&loop_, &area, &tx, latest, move |area, cr, cut| {
         if let Some(cut) = cut {
             im.set_cursor_location(&gdk::Rectangle::new(
                 i32::from(cut.meta[2]) * w,
@@ -465,22 +763,11 @@ fn main() -> glib::ExitCode {
                 w,
                 h,
             ));
-            *frame.borrow_mut() = cut;
-            pending.set(true);
-            area.queue_draw();
+            *visible.borrow_mut() = cut;
         }
-        // Consume and draw the final cut even when EOF beat this tick.
-        // A minimized window may never draw.
-        if finished.is_some_and(|at| !pending.get() || at.elapsed() >= Duration::from_millis(250)) {
-            done.quit();
-        }
-        glib::ControlFlow::Continue
+        draw(area, cr, &visible.borrow(), w.into(), h.into());
     });
-    window.present();
-    area.grab_focus();
-    loop_.run();
-    let _ = closing.send(());
-    ticker.remove();
+    let _ = tx.socket.shutdown(Shutdown::Both);
     window.set_child(None::<&gtk::Widget>);
     drop(area);
     match owner.join() {

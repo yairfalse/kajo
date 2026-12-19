@@ -204,6 +204,40 @@ blocked past queue drain until explicit resume. Resizing after the shell
 exited no longer cut short a child writing after three seconds: both runs
 exited successfully after the child finished.
 
+### Idle and busy GTK panes (#101)
+
+The worker waits for PTY activity and viewer input on the same thread.
+One socket byte signals an input queue becoming nonempty, and one in the
+other direction signals a complete frame. Until GTK draws, the owner can
+replace that frame without another notification. In a quiet shell the
+worker still checks for leader exit every 500 ms: a silent descendant can
+hold the PTY open. A pending reply keeps its own retry interval. A blocked
+write waits for PTY space or output, not the next key, and viewer close
+interrupts that wait.
+
+On the arm64 Linux VM, the same debug build recipe and private Xvfb display
+setup with interactive `/bin/sh` gave these idle samples. Focus the window,
+wait one second, then at 0, 4 and 8 seconds sum `voluntary_ctxt_switches`
+across the pane's `/proc/PID/task/*/status` and read fields 14 + 15 of
+`/proc/PID/stat` (100 ticks/s). The child shell is not included.
+
+| Eight seconds at a prompt | Voluntary context switches | Process CPU ticks |
+|---|---:|---:|
+| c2d0cac, 5 ms worker and 10 ms GTK timers | 1,991 | 20 |
+| Readiness and frame notifications | 16 | No tick change observed |
+
+These are short VM samples, not a power measurement, proof of zero CPU
+use, a VTE comparison or a physical latency result. The GTK tests cover
+idle wake, cursor mode changes before queued keys, notification coalescing,
+close under backpressure, deferred resize and draining through EOF.
+The additional graphical test forces the last frame and EOF to arrive
+before GTK dispatches either. It checks that a visible area paints the
+last text and that an unmapped area exits after its bounded grace period:
+
+```sh
+xvfb-run -a cargo test --locked --manifest-path Experiments/PersistentTerminal/gtk-pane/Cargo.toml -- --ignored gtk_draws
+```
+
 On the arm64 VM, a private Xvfb display and xdotool drove a real /bin/sh:
 type a marker, resize to 900 × 512 pixels, run `stty size` (26 × 90),
 exit. Build and Clippy passed. This checks X11 input and resize, not visual
