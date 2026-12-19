@@ -1004,7 +1004,9 @@ fn check_clipboard_controls(
             .unwrap()
         });
     };
-    pump(&|| area.is_mapped());
+    // GTK can map the window before allocating the drawing area. Wait
+    // until the first drag point below is actually inside the widget.
+    pump(&|| area.is_mapped() && area.width() > 70 && area.height() > 15);
     gdk::Display::default().unwrap().sync();
     let drive = |args: &str| {
         assert!(

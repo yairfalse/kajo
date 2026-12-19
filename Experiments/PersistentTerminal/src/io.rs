@@ -511,6 +511,22 @@ pub fn write_within(f: &File, b: &[u8], patience: std::time::Duration) -> io::Re
         )),
     }
 }
+// A concurrently forked test child can hold a copy until exec, even
+// with CLOEXEC. Establish the last close before testing our immediate
+// probes. Request no readable events: final PTY bytes must stay queued.
+#[cfg(all(test, target_os = "linux"))]
+fn wait_for_last_close(peer: &impl AsRawFd) {
+    let mut fd = libc::pollfd {
+        fd: peer.as_raw_fd(),
+        events: 0,
+        revents: 0,
+    };
+    // SAFETY: the single descriptor stays borrowed for the whole poll.
+    let ready = unsafe { libc::poll(&mut fd, 1, 1000) };
+    assert_eq!(ready, 1, "timed out or failed waiting for the last close");
+    assert_eq!(fd.revents, libc::POLLHUP);
+}
+
 #[cfg(test)]
 mod stopping {
     use super::*;
@@ -568,6 +584,8 @@ mod stopping {
         cmd.arg(output);
         let (mut child, master) = in_pty(cmd).unwrap();
         assert!(child.wait().unwrap().success());
+        #[cfg(target_os = "linux")]
+        wait_for_last_close(&master);
         let mut owner = crate::new_owner(
             crate::Execution::new(crate::terminal().unwrap(), master, child),
             [0; 16],
@@ -871,6 +889,8 @@ mod writes {
         let mut x = [0u8; 1];
         (&a).read_exact(&mut x).unwrap();
         drop(b);
+        #[cfg(target_os = "linux")]
+        wait_for_last_close(&a);
         assert!(peer_closed(&a), "closed");
     }
     #[test]
