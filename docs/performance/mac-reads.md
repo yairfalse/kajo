@@ -59,3 +59,30 @@ advance or expected prefix were observed. The earlier two lack this
 diagnostic. The causes are unresolved. All completed runs are included;
 they do not rule out a responsiveness regression. Recheck under continuous
 foreground ownership before release.
+
+## Distinguishing a hidden pane from a slow echo
+
+The same-pane probe originally checked visibility before input but could
+then spend eight seconds waiting for a draw of the header. In a separate
+reproduction, hiding the pane and ordering its window out immediately
+after submission caused that timeout. The worker completed 1,015 handoffs,
+the counter advanced and the echo reached the pane, but there were zero
+draws. Ordering out the window alone could instead produce a draw that
+failed the combined echo/progress check. Neither observation establishes
+the cause of the earlier timeouts.
+
+The probe now checks the window, pane, focus and grid while waiting for
+the echo and at the first matching draw. An observed interruption still
+fails the run; it does not restart the clock, replay a key or count as
+latency. An uninterrupted missing echo still has the eight-second limit.
+
+Run this regression from the extracted archive in the foreground:
+
+```sh
+Kajo.app/Contents/MacOS/kajo --native-load=interrupt
+```
+
+It hides its own pane after sending one key to the late reader. It must
+reject the interrupted sample, see the echo and advancing lines while
+hidden, then draw the echo after restoring the window. It reports no
+latency samples. Use `--native-load=late` separately for all 40 keys.
