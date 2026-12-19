@@ -170,19 +170,10 @@ impl Source {
                 Self::Local(_) => *pending = s.into_bytes(),
                 Self::Remote(h) => h.send(INPUT, s.as_bytes())?,
             },
-            Action::Paste(s) => {
-                submittable(s.as_bytes()).map_err(bad)?;
-                match self {
-                    Self::Local(d) => {
-                        *pending = d.paste_bytes(s.as_bytes())?;
-                    }
-                    Self::Remote(h) => {
-                        // One lease check, one mode snapshot, one owner write.
-                        // An older owner refuses the unknown key without typing.
-                        h.send(KEY, &[b"paste:", s.as_bytes()].concat())?;
-                    }
-                }
-            }
+            Action::Paste(s) => match self {
+                Self::Local(d) => *pending = d.paste_bytes(s.as_bytes())?,
+                Self::Remote(h) => h.paste(s.as_bytes())?,
+            },
         }
         Ok(false)
     }
