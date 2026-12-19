@@ -450,6 +450,43 @@ Startup entries in the raw files are time to synthetic PTY readiness, two per pa
 
 [Mac samples](results/mac-metrics.raw) · [Linux samples](results/linux-metrics.raw). No observable change in cumulative owner CPU at the resolution of ps over approximately 3 seconds; **not zero CPU, idle wakeups or a battery measurement**. RSS excludes UI, shell, workload and transient relays; not memory unique to the process. Bandwidth is protocol bytes, not encrypted network traffic, and depends heavily on how writes coalesce. No general network capacity or 12-client scaling claim.
 
+### Three busy owners, one stalled observer each (#104)
+
+Apple silicon, release build, [samples](results/mac-owner-soak.csv). Run
+`cargo test --release --locked --manifest-path Experiments/PersistentTerminal/Cargo.toml -p kajo-host --test lifecycle concurrent_owner_soak -- --ignored --nocapture`
+with the pinned VT library. Each owner ran `yes`, dropped its unread viewer
+by the first sample, confirmed 120 four-byte submissions (480 bytes), then
+stopped during the flood. Times are local submission → receipt, not display
+latency or proof that the foreground program read the bytes.
+
+| Owner | RSS KiB at ~0.5 → 61 s | PTY bytes at last sample | receipt p50 / p95 / max µs | stop ms |
+|---|---:|---:|---:|---:|
+| 0 | 5152 → 5056 | 2609227706 | 136 / 1294 / 15132 | 163 |
+| 1 | 5120 → 5072 | 2610215486 | 120 / 1378 / 10582 | 117 |
+| 2 | 5040 → 5024 | 2618250518 | 126 / 566 / 4593 | 90 |
+
+The owner polls calls between PTY batches (256 KiB threshold or 2 ms
+collecting, not a deadline on parsing). Queues: 32 PTY events, 64 calls,
+four packets per viewer. A pending reply shortens the normal ten-second
+idle wait. The [ID budget](../input-receipts.md) is independent of the 64
+receipts. This minute-long stress sample does not establish days-long
+retention, idle wakeup counts or physical input latency. The lifecycle
+fixtures simulate interrupted publication on disk.
+
+Separate fault injection on macOS arm64 at `4c4f49a`: in a disposable
+source copy only, the creator RPC recorded a checkpoint then raised
+SIGKILL on itself. The unmodified CLI front end failed without returning a
+handle at all six checkpoints. A second create and inspection checked:
+
+| Interruption | Observed outcome |
+|---|---|
+| After staging mkdir, record write, or staging directory sync | Each list warned, marked partial and exited 4. Next create reclaimed staging. |
+| Just after rename, before launch | Unknown handle survived the next create. Normal remove refused; explicit lost removal succeeded. |
+| Just after owner spawn, or after receiving the owner's identity before returning a handle | The shell was running. Lost removal refused; the same PID survived. Explicit stop and cleanup followed. |
+
+This was a one-off process interruption experiment, not a power-loss
+test or a fault switch in the shipped binary.
+
 ## Reproduce
 
 ### Engine

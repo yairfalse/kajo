@@ -4,6 +4,165 @@
 // (client-app/SelfTest.swift); the tests bring their own.
 import Foundation
 
+/// One pending view invalidation, independently of the model's frame rate.
+final class PaintNotice: @unchecked Sendable {
+    private let lock = NSLock()
+    private var pending = false
+    func schedule() -> Bool {
+        lock.withLock {
+            defer { pending = true }
+            return !pending
+        }
+    }
+    func consume() { lock.withLock { pending = false } }
+}
+
+/// One lane per attachment. No lock spans a binding call. Release can follow
+/// a request for control but a stalled write must never collect more typing.
+final class ActionLane: @unchecked Sendable {
+    private let lock = NSLock()
+    private let queue = DispatchQueue(label: "kajo.phone.input", qos: .userInitiated)
+    private let write: (SessionAction) throws -> Void
+    private let close: () -> Void
+    private var retired = false
+    private var inFlight: [SessionAction] = []
+    private var screen, control, receipt, writing: ContinuousClock.Instant?
+    private var failure: SessionEvent?
+    // At most one draft is outstanding. Until the writer claims it, we
+    // can still prove that retiring the lane wrote none of its bytes.
+    private var queuedSubmission = false
+
+    init(now: ContinuousClock.Instant = .now, write: @escaping (SessionAction) throws -> Void,
+         close: @escaping () -> Void) {
+        self.write = write
+        self.close = close
+        screen = now
+    }
+
+    func offer(_ action: SessionAction) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !retired else { throw Failure(why: "Not connected.") }
+        // A release is never optional. If it cannot be ordered behind the
+        // pending actions, close the route and discard any queued reacquire.
+        let full = inFlight.count >= 3
+        if case .release = action, full || inFlight.contains(where: {
+            switch $0 {
+            case .key, .submit: return true
+            default: return false
+            }
+        }) {
+            retireLocked()
+            return
+        }
+        if let prior = inFlight.last {
+            switch (prior, action) {
+            case (_, .release), (.release, .control): break
+            // A confirmed grant can beat the worker's return from write.
+            case (.control, .key), (.control, .submit):
+                guard control == nil else { throw Failure(why: "Waiting for control.") }
+            default: throw Failure(why: "Previous action still pending.")
+            }
+        }
+        guard !full else { throw Failure(why: "Previous action still pending.") }
+        if inFlight.isEmpty { writing = .now }
+        if case .control = action { control = .now }
+        if case .submit = action {
+            receipt = .now
+            queuedSubmission = true
+        }
+        inFlight.append(action)
+        queue.async { [self] in
+            let claimed = lock.withLock {
+                guard !retired else { return false }
+                if case .submit = action { queuedSubmission = false }
+                return true
+            }
+            guard claimed else { return }
+            let result = Result { try write(action) }
+            lock.withLock {
+                inFlight.removeFirst()
+                if inFlight.isEmpty { writing = nil }
+                if case .failure(let error) = result, failure == nil {
+                    let why = (error as? Failure)?.why ?? "The session did not accept the action."
+                    // submit throws only before admission. Once admitted the
+                    // binding emits exactly one receipt, including uncertainty.
+                    if case .submit = action {
+                        guard receipt != nil else { return } // already settled on disconnect
+                        failure = SessionEvent(["event":"receipt", "state":"refused", "why":why])
+                        receipt = nil
+                    } else {
+                        // Drain the binding's ordered receipts before its disconnect.
+                        retireLocked()
+                    }
+                }
+            }
+        }
+    }
+
+    func takeFailure() -> SessionEvent? {
+        lock.withLock {
+            defer { failure = nil }
+            return failure
+        }
+    }
+
+    /// The binding queues even an uncertain receipt before disconnect for
+    /// every admitted submission. Once drained, no further admission is
+    /// possible. Settle a late rejection without waiting on the writer.
+    func finish(after event: SessionEvent) -> SessionEvent? {
+        lock.withLock {
+            retireLocked()
+            defer { failure = nil }
+            if event.drained && receipt != nil {
+                receipt = nil
+                return SessionEvent(["event":"receipt", "state":"refused",
+                                     "why":"Disconnected before sending."])
+            }
+            return failure
+        }
+    }
+
+    func observed(_ event: SessionEvent) {
+        lock.withLock {
+            switch event.kind {
+            case .screen where event.screen == .live || event.screen == .ended: screen = nil
+            case .role where event.controller: control = nil
+            case .refused where event.reason != .previous && event.reason != .lost: control = nil
+            case .receipt: receipt = nil
+            default: break
+            }
+        }
+    }
+
+    func expired(at now: ContinuousClock.Instant = .now) -> Bool {
+        lock.withLock {
+            [screen, control, receipt, writing].compactMap { $0 }.contains { now - $0 >= .seconds(10) }
+        }
+    }
+
+    func retire() {
+        lock.lock()
+        defer { lock.unlock() }
+        retireLocked()
+    }
+
+    private func retireLocked() {
+        guard !retired else { return }
+        retired = true
+        if queuedSubmission {
+            queuedSubmission = false
+            receipt = nil
+            failure = SessionEvent(["event":"receipt", "state":"refused",
+                                    "why":"Cancelled before sending."])
+        }
+        // Closing the route wakes the binding even during a blocked write.
+        DispatchQueue.global(qos: .userInitiated).async { [self] in close() }
+    }
+
+    func drainForTest() { queue.sync {} }
+}
+
 struct Composing {
     /// Something the person asked to send.
     enum Intent: Equatable {
@@ -127,7 +286,7 @@ struct Composing {
             case .key(let name, let said):
                 try act(.key(name))
                 // A key has no receipt: it was sent, nothing says it arrived.
-                message = "\(said) key sent. Look at the terminal."
+                message = "\(said) key requested. Look at the terminal."
             case .text, .enter:
                 let text: String
                 if case .text(let draft) = intent { text = draft } else { text = "\r" }

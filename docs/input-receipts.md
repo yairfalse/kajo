@@ -101,7 +101,18 @@ Three additions. `kajo.cells/1` and the meaning of `INPUT` and its ACK stay as t
 | Duplicate | 4 | Owner: the id was used before and its receipt is no longer kept. Nothing was written. |
 | Unknown | 5 | Relay: the request reached the owner's socket but its answer was lost. The client shows "may have been sent". |
 
-**Repeats (decision 2).** The owner remembers every id its terminal session has answered (eight bytes each; the session ends with the owner) and keeps the last 64 receipts. A repeated id is never written again: it gets its original receipt, flagged as a repeat, or **duplicate** once that receipt is no longer kept. A stale incarnation is refused first. A repeat gets its original receipt even without the current lease: nothing is written either way, and "refused" would say the text was not written when it may have been.
+**Repeats (decision 2).** Per incarnation the owner tracks up to 1,048,576 distinct
+submission IDs (including refused submissions; eight bytes per ID plus hash table
+overhead) and the last 64 receipts. A stale incarnation is refused first. A repeat
+gets the original receipt even without a lease, flagged as a repeat, or **duplicate**
+once that receipt is evicted. Neither writes anything.
+
+The owner reserves space before attempting a write. At capacity, or if reservation
+fails, new IDs get **refused** with zero bytes and “submission ledger full” for the
+rest of this incarnation. Those refusals are not cached; retrying cannot write.
+Previously tracked IDs still resolve as above. Observation, ordinary terminal
+input, inspection and stop remain available. Start a new execution for new
+submissions; never retry uncertain input automatically.
 
 **One in flight (decision 3).** Only the current lease holder can submit, the owner serves calls one at a time, and the relay holds at most one submission per attachment: a second is answered **busy** at once, not queued. Together that is one outstanding submission per terminal session; other terminals are unaffected. The relay makes the owner call on its own thread, so lease renewals keep flowing meanwhile; typing (`INPUT`, `KEY`, `MOUSE`) is refused until the receipt, so Enter cannot overtake the submission and run the line before it. Resizing is not refused.
 

@@ -634,6 +634,17 @@ extension KajoApp {
               (pane.accessibilityValue() as? String)?.contains(draft) == true else {
             throw KajoError("Unicode find, selection or accessibility mismatch")
         }
+        let ax = pane.accessibilitySelectedTextRange()
+        let emoji = pane.accessibilityRange(for: ax.upperBound - 1)
+        guard pane.accessibilityString(for: ax) == draft,
+              pane.accessibilityString(for: emoji) == "🙂",
+              pane.accessibilityRange(for: ax.location + 2).length == 2,
+              !pane.accessibilityFrame(for: emoji).isEmpty,
+              pane.accessibilityVisibleCharacterRange().length == pane.accessibilityNumberOfCharacters(),
+              pane.accessibilityString(for: NSRange(location: NSNotFound, length: 1)) == nil else {
+            throw KajoError("Accessibility lost a wide, combining or supplementary character")
+        }
+        print("PASS accessible UTF-16 ranges, grapheme boundaries and screen frames")
         for scale: CGFloat in [1, 2, window.backingScaleFactor] {
             pane.rebuild(scale: scale)
             try await wait("new backing canvas") { pane.renderedScale == scale && pane.presented }
@@ -1114,10 +1125,12 @@ extension KajoApp {
         @MainActor
         func open() async throws -> (TerminalSession, GhostPane) {
             GhostPane.attachment = id
-            try deck.openShell(probe: true)
+            // A coincident local checkout is not an implicit plugin target.
+            try deck.openShell(worktree: dir.path, probe: true)
             guard let tab = deck.active, let pane = tab.native else { throw KajoError("No hosted pane") }
             try await wait("hosted control") { pane.presented && pane.window === window }
             guard tab.childDirectory == nil, pane.pid == 0 else { throw KajoError("Hosted pane claimed a local shell") }
+            guard tab.worktree == nil else { throw KajoError("Hosted pane inherited a local checkout") }
             return (tab, pane)
         }
         // The helper must invoke the CLI, not a second GUI. A failed
@@ -1131,6 +1144,10 @@ extension KajoApp {
         try await wait("hosted shell") { original.content.contains("\nshell:") }
         guard let line = original.cut?.text.first(where: { $0.hasPrefix("shell:") }),
               let pid = Int(line.dropFirst(6)) else { throw KajoError("Missing hosted PID") }
+        guard original.find("shell:", forward: true), original.selection == "shell:", first.selection() == nil else {
+            throw KajoError("Hosted selection leaked into local command context or lost copy")
+        }
+        print("PASS hosted text stays copyable without local selection or worktree context")
         GhostPane.attachment = id
         try deck.openShell(probe: true)
         guard let contender = deck.active else { throw KajoError("No second attachment") }

@@ -491,6 +491,7 @@ version = "0.0.1"
 dependencies = [
  "kajo-client-core",
  "kajo-client-ssh",
+ "libc",
  "serde_json",
 ]
 

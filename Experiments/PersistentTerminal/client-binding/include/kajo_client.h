@@ -15,7 +15,8 @@ extern "C" {
 
 // {"handle": "...", "read_fd": R, "write_fd": W}: attach, observing, to the terminal
 // `handle` through a relay that writes frames to R and reads requests from W (R and W
-// may be one socket). Both must be blocking descriptors.
+// may be one socket). Hand over exclusive blocking descriptors. The binding
+// enables nonblocking I/O internally; no other user may share their flags.
 //
 // Ownership: if R or W is not a number naming an open descriptor, the answer is an
 // error and both stay the caller's. Otherwise both are handed over whatever the answer:
@@ -128,6 +129,10 @@ char *kajo_client_next_compact(uint64_t session, uint32_t timeout_ms);
 // row numbers: text, widths and runs contain ONLY these rows, in that order.
 // An empty list updates metadata alone. A stale base gets a full cut.
 char *kajo_client_next_changes(uint64_t session, uint32_t timeout_ms, uint64_t base);
+
+// Cancel transport without forgetting unread events. Drain with next, then
+// close to free the session. Cannot withdraw input already written.
+void kajo_client_cancel(uint64_t session);
 
 // Ends the session and forgets its number. Never waits on the relay: closing the
 // request side ends the relay, which releases control. Closing twice does nothing.

@@ -147,9 +147,18 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProc
         return terminal.process?.shellPid ?? 0
     }
 
+    var hosted: Bool {
+#if KAJO_NATIVE
+        return native?.attach != nil
+#else
+        return false
+#endif
+    }
+
+    /// Selection for local commands, not the pane's own Find or Copy.
     func selection() -> String? {
 #if KAJO_NATIVE
-        if let native { return native.selection }
+        if let native { return hosted ? nil : native.selection }
 #endif
         return terminal.getSelection()
     }
@@ -437,6 +446,15 @@ final class TerminalDeck: ObservableObject {
             root = inherited.worktree
             key = key ?? inherited.workspace
         }
+#if KAJO_NATIVE
+        // The next shell consumes an attachment. Do not register a local
+        // checkout in the deck, even if its path matches the host's.
+        if GhostPane.attachment != nil {
+            directory = nil
+            root = nil
+            key = nil
+        }
+#endif
         let inheritedShell = ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh"
         let shell = probe ? "/bin/zsh" : [preferences.shell, inheritedShell].compactMap { $0 }
             .first(where: Self.canLaunch) ?? "/bin/zsh"

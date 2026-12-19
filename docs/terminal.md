@@ -2,6 +2,48 @@
 
 Kajo embeds SwiftTerm on macOS and VTE GTK 4 on Linux. Both terminal hosts own the PTY, terminal state, and rendering. Kajo supplies the explicit shell or agent command and starting directory; workspace loading and Git inspection are separate from terminal I/O. SwiftTerm is pinned in `Package.swift` and `Package.resolved` and builds with the macOS Command Line Tools. For now it comes from the `kajo-2` branch of the fork yairfalse/SwiftTerm: upstream's main at 00ff034 plus the curly underline fix proposed upstream as migueldeicaza/SwiftTerm#899, and nothing else; it is the head of #899 at the time. The fork's `kajo` branch holds what Kajo pinned before (upstream b3066961 plus the same fix). These branches are the only thing that keeps the pinned commits fetchable, so they are never rewritten or deleted, even if #899 changes. Once #899 is merged, Kajo goes back to upstream. Upstream's newer SwiftTerm lets a program in the terminal set the mouse pointer over it (OSC 22), as Ghostty 1.4.0 does, and Kajo takes that (the owner's choice, 2026-12-14). A shape stays until the program sets another, leaves the alternate screen, the terminal is reset, or the pane's shell exits. Kajo refuses one shape, `none`, which would hide the pointer: SwiftTerm hides it over the whole terminal view, Kajo's find bar and palette included, which sit on top of it, and Ghostty has no such shape either. `--terminal-probe` checks that a program can set the pointer and put it back, but not hide it.
 
+## Salomoniko qualification — 19 December 2026
+
+**No default switch.** This is a development decision for
+[the candidate through 47ce7a1](https://github.com/yairfalse/kajo/pull/139),
+not a release. The product is Kajo. The three journeys in #89 are
+partially demonstrated, not accepted across all devices.
+
+| Target | Evidence in this run | Decision and blockers |
+|---|---|---|
+| macOS arm64 | Extracted ad-hoc-signed Ghostty package, 58 desktop and terminal checks. Separate SwiftTerm package, 20 desktop checks. Neither needed a developer VT path to run. | Keep Ghostty opt-in and SwiftTerm default. Need real IME and VoiceOver, controlled launch comparison, clean-machine install and a repeatable engine rebuild. |
+| Linux arm64 | GTK direct shell, keyboard and PTY resize under Xvfb; host saturation and interrupted catalogue tests. The loader required a privately staged, digest-checked SONAME. | Keep VTE default. GTK is a standalone experiment, not yet a hosted or workbench pane. No Wayland, AT-SPI or hardware latency result. |
+| Linux x86_64 / Intel Mac | No run on either CPU. The Mac build now rejects the Apple silicon archive for an Intel target. | No new target qualification. A pinned Linux hash alone does not qualify a desktop. |
+| iOS simulator | SSH to disposable local host, observe, contend, release, grant, lose connection, reconnect read-only and confirm Return. The normal controller also checks key sizes and timing retention. | Simulator only. No physical iPhone, independent host, dictation, lock/unlock or Wi-Fi/cellular handoff acceptance. |
+
+1. **Local shell and commands.** Offline direct shells need no broker.
+   The packaged Mac probes covered live splits, workspace restore, Vim,
+   less, fzf, Find and history, Unicode selection, copy/paste, synthetic
+   composition, accessibility ranges, plugin rebinding, Git Graph after
+   changing worktrees and Escape back to zsh. They do not prove one
+   uninterrupted selected-commit walkthrough on both platforms. Agent
+   panes still use SwiftTerm. Mouse, graphics and IME parity remain open.
+2. **Native instruments.** The Mac probes published JSON beside a live
+   shell and kept focus through changes of pane and repository. Hosted
+   text remained copyable without becoming local plugin input. A slow or
+   failing external plugin during a pane switch on both candidates still
+   needs an end-to-end check.
+3. **Persistent execution.** A chosen host must remain reachable for live
+   reads and writes. Mac detach and reattach preserved PID and private
+   state. The [phone](mobile-companion.md#simulator-implementation)
+   keeps an unsent draft locally while disconnected; a simulator on the
+   same Mac is not the independent desk → phone → desk journey.
+
+The Mac probe measured zsh input to NSView draw at 0.395 ms median,
+0.445 ms p95 (20 samples) and 50,000 lines through draw in 59.0 ms.
+Neither measures key-to-photon or process launch. The
+[predeclared limits](performance/README.md) require matched endpoints:
+two warm launch rounds on Mac and per-load X11 and Wayland comparisons
+on Linux. These samples cannot pass those gates. See the
+[three-owner workload](persistent-v0/validation.md#three-busy-owners-one-stalled-observer-each-104)
+for queue, retention and receipt limits, and [rollback](install.md#ghostty-desktop-build)
+for the separate builds. No migration of live processes is implied.
+
 ## Ghostty desktop on macOS
 
 On Apple silicon, provision the pinned static VT archive per the
@@ -120,6 +162,55 @@ The [backlog probe](performance/mac-backlog.md) keeps output flowing
 while a key waits to be read.
 Run `make test-desktop test-terminal`
 separately to check the shipping app.
+
+## Standalone GTK direct pane (experimental, Linux arm64)
+
+The [GTK prototype](../Experiments/PersistentTerminal/gtk-pane/src/main.rs)
+uses the same Direct owner as the Mac pane. A worker sends complete screens
+with shared unchanged rows. GTK draws Pango glyphs at host cell positions,
+never through VTE. This is a separate executable, not the desktop deck.
+Build only with the [qualified library](persistent-v0/validation.md#reproduce)
+and GTK 4 development files. From the repository root, with
+`KAJO_VT_LIB_DIR` set to the absolute library directory:
+
+```sh
+export CARGO_TARGET_DIR="$PWD/.build/gtk-candidate"
+cargo build --locked --manifest-path Experiments/PersistentTerminal/gtk-pane/Cargo.toml
+runtime=$(mktemp -d "$CARGO_TARGET_DIR/runtime.XXXXXXXX") &&
+cp "$KAJO_VT_LIB_DIR/libghostty-vt.so" "$runtime/libghostty-vt.so.1" &&
+echo "549e7781f81375a07ba811a78b472a82bd7f339464aead165da13077017e286e  $runtime/libghostty-vt.so.1" | sha256sum -c - &&
+LD_LIBRARY_PATH="$runtime" "$CARGO_TARGET_DIR/debug/kajo-gtk-pane"
+```
+
+The pinned ELF object requests the SONAME with **.1** at runtime. Merely
+linking the verified build input did not satisfy that dependency on the VM.
+Cargo tests now get a copy of the exact verified link input under that
+name in the host build's private output directory. With no loader override,
+`make test-gtk-pane` passed on Linux arm64: build, Clippy and a PTY test
+that paused reads for two seconds and checked application-mode Up after
+64 KiB of text. The standalone binary outside Cargo still needs the
+private runtime above.
+Do not install this copy system-wide. Use the standard VTE app for normal work.
+
+The pane batches adjacent text in chunks of up to 8 KiB, without moving
+it past keys or resizes. If a keystroke cannot fit in the 32 queued slots,
+input pauses, including Return. Check the incomplete line, then use Resume
+or Ctrl+Shift+R to continue; rejected keys are never replayed. A shell
+leader exiting stops writes, not the drain of its descendants' PTY output.
+
+On arm64 Xvfb, `wc -c` received 257 bytes (256 characters and Return)
+both paced and in a burst. After 200 rapid cursor keys, Return stayed
+blocked past queue drain until explicit resume. Resizing after the shell
+exited no longer cut short a child writing after three seconds: both runs
+exited successfully after the child finished.
+
+On the arm64 VM, a private Xvfb display and xdotool drove a real /bin/sh:
+type a marker, resize to 900 × 512 pixels, run `stty size` (26 × 90),
+exit. Build and Clippy passed. This checks X11 input and resize, not visual
+fidelity, Wayland, physical latency or AT-SPI (the accessibility bus was
+missing). Only direct shells, basic colors, cursor keys and IM commit are
+wired. Hosted panes, full styling, selection, clipboard, search, mouse,
+preedit, accessibility and workbench integration still need qualification.
 
 ## Terminal settings
 

@@ -1174,6 +1174,14 @@ fn leftovers_of_an_interrupted_create_or_remove_do_not_stay_in_the_catalogue() -
     // A create that died after making its directory and before publishing a record.
     let orphan = store.join("0123456789abcdef0123456789abcdef");
     fs::DirBuilder::new().mode(0o700).create(&orphan)?;
+    // All metadata can be present without permission to launch yet.
+    let staging = store.join("creating-00112233445566778899aabbccddeeff");
+    fs::DirBuilder::new().mode(0o700).create(&staging)?;
+    fs::write(staging.join("record"), b"{}")?;
+    fs::write(staging.join("incarnation"), b"partial")?;
+    let unknown = store.join("creating-11112233445566778899aabbccddeeff");
+    fs::DirBuilder::new().mode(0o700).create(&unknown)?;
+    fs::write(unknown.join("writer"), b"unknown")?;
     // A remove that died after hiding the entry.
     let retired = store.join("removed-fedcba9876543210fedcba9876543210");
     fs::DirBuilder::new().mode(0o700).create(&retired)?;
@@ -1183,6 +1191,11 @@ fn leftovers_of_an_interrupted_create_or_remove_do_not_stay_in_the_catalogue() -
     assert_eq!(partial.status.code(), Some(4));
     assert!(String::from_utf8(partial.stdout)?.contains("\"partial\":true"));
     let second = l.cli(&["create", "two", l.d.to_str().unwrap()])?;
+    assert!(!staging.exists());
+    assert!(unknown.join("writer").exists());
+    assert_eq!(l.cmd().arg("list").output()?.status.code(), Some(4));
+    fs::remove_file(unknown.join("writer"))?;
+    fs::remove_dir(unknown)?;
     let listed = l.cli(&["list"])?;
     assert!(listed.contains("\"partial\":false"), "{listed}");
     assert!(!orphan.exists() && !retired.exists());
@@ -2764,6 +2777,71 @@ fn an_answer_lost_after_the_write_leaves_one_copy_and_a_resend_is_not_written() 
     thread::sleep(Duration::from_millis(300));
     assert_eq!(l.file("cut")?, "z", "written twice");
     assert_eq!(submitted(&l, &id)?, n);
+    Ok(())
+}
+
+#[test]
+#[ignore = "one minute of three concurrent output floods; run in release with --nocapture"]
+fn concurrent_owner_soak() -> R<()> {
+    let l = lab("soak")?;
+    let first = l.cli(&["create", "one", l.d.to_str().unwrap()])?;
+    let _one = Cleanup(&l, &first);
+    let second = l.cli(&["create", "two", l.d.to_str().unwrap()])?;
+    let _two = Cleanup(&l, &second);
+    let third = l.cli(&["create", "three", l.d.to_str().unwrap()])?;
+    let _three = Cleanup(&l, &third);
+    let mut owners = vec![];
+    for id in [&first, &second, &third] {
+        let stalled = l.attach(id, "observe")?;
+        let inc = id.split(':').nth(2).unwrap();
+        let token = raw_token(&l, id, inc, &owner_key(&l, id)?, 5000)?;
+        let pid = observed(&l, id, "owner_pid")?.parse::<u32>()?;
+        assert_eq!(
+            raw(&l, id, 5, inc, &token, b"exec yes long-running-build\n")?.0,
+            10
+        );
+        owners.push((id, inc, token, pid, stalled, Vec::new()));
+    }
+    let start = Instant::now();
+    println!("session,elapsed_ms,rss_kib,bytes,clients,receipt_us");
+    for n in 1..=120 {
+        thread::sleep(Duration::from_millis(500));
+        for (i, (id, inc, key, pid, _, times)) in owners.iter_mut().enumerate() {
+            assert_eq!(raw(&l, id, 18, inc, key, &[])?.0, 10);
+            let t = Instant::now();
+            let r = raw_receipt(&l, id, inc, key, &submission(n, b"#ok\n"))?;
+            let us = t.elapsed().as_micros();
+            assert_eq!((r.id, r.outcome, r.written), (n, WRITTEN, 4));
+            times.push(us);
+            if n == 1 || n % 10 == 0 {
+                let ps = Command::new("/bin/ps")
+                    .args(["-p", &pid.to_string(), "-o", "rss="])
+                    .output()?;
+                assert!(ps.status.success());
+                let rss = String::from_utf8(ps.stdout)?.trim().parse::<u64>()?;
+                let bytes = observed(&l, id, "bytes")?.parse::<u64>()?;
+                let clients = observed(&l, id, "clients")?.parse::<usize>()?;
+                println!(
+                    "{i},{},{rss},{bytes},{clients},{us}",
+                    start.elapsed().as_millis()
+                );
+            }
+        }
+    }
+    for (i, (id, _, _, _, _, mut times)) in owners.into_iter().enumerate() {
+        assert_eq!(observed(&l, id, "submitted")?, "480");
+        assert_eq!(observed(&l, id, "clients")?, "0");
+        times.sort_unstable();
+        let t = Instant::now();
+        assert!(l.cli(&["stop", id])?.contains("reaped"));
+        println!(
+            "owner={i} receipts=120 p50_us={} p95_us={} max_us={} stop_ms={}",
+            times[59],
+            times[113],
+            times[119],
+            t.elapsed().as_millis()
+        );
+    }
     Ok(())
 }
 

@@ -492,7 +492,8 @@ extension Workshop {
     /// knows of no repository yet.
     func chooseRepository(origin: TerminalSession?, _ completion: @escaping (String) -> Void) {
         let others = terminals.sessions.filter { $0 !== origin }
-        let live = ([origin].compactMap { $0 } + others).map { $0.childDirectory ?? $0.startingDirectory }
+        let live = ([origin].compactMap { $0 } + others).filter { !$0.hosted }
+            .map { $0.childDirectory ?? $0.startingDirectory }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let found = Result { try Repositories.gather(live: live) }
             DispatchQueue.main.async {
@@ -533,6 +534,11 @@ extension Workshop {
         let follows = command.follows
         let input: PluginValue
         if command.context.needsSelection {
+            guard session?.hosted != true else {
+                status = "This command needs a selection in a local terminal."
+                terminals.focus()
+                return
+            }
             guard let text = session?.selection(), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 status = "Select text in the active terminal first."; terminals.focus(); return
             }
@@ -567,6 +573,8 @@ extension Workshop {
                         }
                     }
                 }
+            } else if session?.hosted == true {
+                chooseRepository(origin: session) { open($0) }
             } else if let worktree = session?.worktree ?? repository { open(worktree) }
             else { chooseRepository(origin: session) { open($0) } }
         } else if !command.context.needsWorktree { open(nil) }

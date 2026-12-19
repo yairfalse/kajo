@@ -26,6 +26,13 @@ The handle is three 128-bit random identifiers in hexadecimal separated by colon
 | stop | Pause the direct shell and await kernel confirmation so it cannot launch its next queued command. Force-stop the live PTY foreground group and every other process group found in the shell's session (background jobs included; the session is scanned until a pass finds nothing new, and a background job owned by another user is reported as not signalled rather than failing the stop, while such a job in the foreground still fails it; under Linux `hidepid=2` (not `hidepid=1`, which keeps process folders visible) another user's background job is not seen at all, so it is neither signalled nor reported; on macOS, a group refused because all its members have exited but are not yet reaped counts as ended), reap the direct child, send attached viewers an explicit end, and await the owner lifetime lock before reporting CLI success; for a graceful shutdown use the program’s own exit command; persist the stop fence. Cannot end a process that left the session (setsid, daemonised). Ends live memory/history. |
 | remove | Forget only confirmed stopped metadata; never stop implicitly. Explicit `remove HANDLE --lost` can forget an unconfirmed resource only if its owner lifetime lock is free. Does not signal a saved PID. |
 
+Creation writes metadata under `creating-ID`, syncs it, then renames that
+directory to the execution ID before starting the owner. Only a published ID
+can serve. Staging is reported as partial (list exits 4). The next creator
+under the catalogue lock discards only recognized staging files, never an
+unexpected lock, writer or socket. After publication even a missing socket is
+not proof that launch failed. Inspect the handle; never retry create blindly.
+
 Sources: [catalogue and operations](../../Experiments/PersistentTerminal/src/registry.rs), [PTY and local authentication](../../Experiments/PersistentTerminal/src/io.rs), [state actor and lifecycle](../../Experiments/PersistentTerminal/src/lib.rs), [Kajo CLI lookup](../../rust/cli.rs).
 
 ## Wire and rendering

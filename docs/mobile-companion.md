@@ -12,6 +12,35 @@
 
 The desktop command palette, a touch action and a hardware keyboard can invoke the same named actions. No swipe, long press, microphone or haptic is required. A person returning to the desktop finds the original worktree and execution; their **unsent phone draft is not silently synced**.
 
+## Simulator implementation
+
+The watch screen admits actions to one serial writer per attachment. A
+stalled writer cannot accumulate keystrokes or drafts. Release and a later
+control request can be ordered behind a pending grant (three actions at
+most). A second release that would exceed this bound closes the attachment
+and discards the queued reacquire. Leaving retires the writer and closes its route separately. Release
+during a blocked text or key write also retires the route; reconnect starts
+as an observer and never inherits an action.
+
+The reader checks ten-second waits for the initial live or ended screen,
+control, a write and a receipt. Unrelated output does not extend them.
+Before a grant, a draft is local. Once submitted, a missing outcome is
+uncertain, never a reason to resend. A draft cancelled while still queued
+has not been submitted and is reported as refused. A writer can also reject
+a claimed draft before admission. Every admitted draft has a receipt,
+even for uncertain delivery, before the binding reports disconnection.
+Only that event proves the queue drained, not a local display failure.
+Cancellation stops transport but keeps unread receipts until close. Even
+after a display failure the reader drains those receipts before disconnect.
+For descriptor attachments the binding waits on a cancellation pipe alongside
+both directions of I/O. It requires exclusive ownership of the socket or pipe
+ends because it enables nonblocking I/O. SSH uses its own hang-up path.
+Adjacent updates of the same screen
+status can replace one pending UI refresh, not a receipt or role change.
+Paint timings are collected only by the self-test. The simulator journey
+also checks 44-point key targets with the editor open. This is not a
+physical handoff, dictation or accessibility acceptance run.
+
 ## Portable behavior, native interaction
 
 The reusable unit is a **session with explicit actions and outcomes**, not a screen class. Do not put iOS types in the client API or choose a cross-platform renderer just for visual parity.

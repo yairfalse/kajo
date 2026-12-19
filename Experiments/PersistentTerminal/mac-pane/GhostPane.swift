@@ -769,4 +769,27 @@ final class GhostPane: NSView, NSTextInputClient {
     override func accessibilitySelectedText() -> String? { selection }
     override func accessibilitySelectedTextRange() -> NSRange { selected }
     override func accessibilityNumberOfCharacters() -> Int { grid.text.utf16.count }
+    override func accessibilityVisibleCharacterRange() -> NSRange {
+        NSRange(location: 0, length: accessibilityNumberOfCharacters())
+    }
+    override func accessibilityRange(for index: Int) -> NSRange {
+        let text = grid.text as NSString
+        guard index >= 0, index < text.length else { return NSRange(location: NSNotFound, length: 0) }
+        return text.rangeOfComposedCharacterSequence(at: index)
+    }
+    private func accessible(_ range: NSRange) -> Bool {
+        let n = accessibilityNumberOfCharacters()
+        return range.location >= 0 && range.location <= n && range.length >= 0 && range.length <= n - range.location
+    }
+    override func accessibilityString(for range: NSRange) -> String? {
+        guard accessible(range), let r = Range(range, in: grid.text) else { return nil }
+        return String(grid.text[r])
+    }
+    override func accessibilityFrame(for range: NSRange) -> NSRect {
+        guard let window, accessible(range), range.length > 0 else { return .zero }
+        let cells = grid.rects(range).reduce(NSRect.null) { $0.union($1) }
+        guard !cells.isNull else { return .zero }
+        let scale = CGAffineTransform(scaleX: painter.cell.width, y: painter.cell.height)
+        return window.convertToScreen(convert(cells.applying(scale), to: nil))
+    }
 }

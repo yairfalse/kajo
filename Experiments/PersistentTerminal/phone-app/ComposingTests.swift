@@ -58,6 +58,186 @@ func test(_ name: String, _ body: () -> Void) {
 @main
 enum PhoneLogicTests {
     static func main() {
+        test("leaving twice cannot strand a second grant behind a stalled control write") {
+            let started = DispatchSemaphore(value: 0), resume = DispatchSemaphore(value: 0)
+            let closed = DispatchSemaphore(value: 0)
+            var actions: [String] = []
+            let lane = ActionLane(write: { action in
+                actions.append(action.request["act"] as! String)
+                if actions.count == 1 {
+                    started.signal()
+                    _ = resume.wait(timeout: .now()+3)
+                }
+            }, close: { closed.signal() })
+            var composer = Bench.live().composing
+            composer.ask(.text("first"), id: 1, act: lane.offer)
+            check(started.wait(timeout: .now()+1) == .success, "writer started")
+            composer.left(act: lane.offer)
+            let grant = SessionEvent(["event":"role", "role":"controller"])
+            lane.observed(grant)
+            _ = composer.take(grant, draft: "first", inFront: true, id: 1, act: lane.offer)
+            check(composer.free, "cancelled grant settled")
+            composer.ask(.text("second"), id: 2, act: lane.offer)
+            composer.left(act: lane.offer)
+            check(closed.wait(timeout: .now()+1) == .success, "full lane must retire on release")
+            resume.signal()
+            lane.drainForTest()
+            check(actions == ["control"], "no reacquire after leaving: \(actions)")
+        }
+        test("a claimed draft rejected before admission is refused even after retirement") {
+            let started = DispatchSemaphore(value: 0), cancelled = DispatchSemaphore(value: 0)
+            let lane = ActionLane(write: { _ in
+                started.signal()
+                _ = cancelled.wait(timeout: .now()+2)
+                throw Failure(why: "not admitted")
+            }, close: { cancelled.signal() })
+            try! lane.offer(.submit(42, "draft"))
+            check(started.wait(timeout: .now()+1) == .success, "writer started")
+            try! lane.offer(.release)
+            lane.drainForTest()
+            let refusal = lane.takeFailure()
+            check(refusal?.receipt == .refused && refusal?.why == "not admitted", "lost refusal")
+            check(lane.takeFailure() == nil, "only one refusal")
+        }
+        test("a drained disconnect settles a claimed but unadmitted draft before writer return") {
+            let started = DispatchSemaphore(value: 0), resume = DispatchSemaphore(value: 0)
+            let lane = ActionLane(write: { _ in
+                started.signal()
+                _ = resume.wait(timeout: .now()+12)
+                throw Failure(why: "session ended")
+            }, close: {})
+            try! lane.offer(.submit(43, "draft"))
+            check(started.wait(timeout: .now()+1) == .success, "writer started")
+            let start = ContinuousClock.now
+            let disconnect = SessionEvent(reading: ["event":"disconnected"], over: nil)
+            let event = lane.finish(after: disconnect)
+            resume.signal()
+            lane.drainForTest()
+            check(ContinuousClock.now - start < .seconds(1), "reader waited for the writer")
+            check(event?.receipt == .refused && lane.takeFailure() == nil, "exactly one refusal")
+        }
+        test("release before the granted submission starts is definitely not sent") {
+            let started = DispatchSemaphore(value: 0), resume = DispatchSemaphore(value: 0)
+            let lane = ActionLane(write: { action in
+                guard case .control = action else { fatalError("retired draft reached the binding") }
+                started.signal()
+                _ = resume.wait(timeout: .now()+2)
+            }, close: {})
+            try! lane.offer(.control)
+            check(started.wait(timeout: .now()+1) == .success, "writer started")
+            lane.observed(SessionEvent(["event":"role","role":"controller"]))
+            try! lane.offer(.submit(1,"once"))
+            try! lane.offer(.release)
+            let answer = lane.takeFailure()
+            check(answer?.kind == .receipt && answer?.receipt == .refused, "cancelled before admission")
+            resume.signal()
+            lane.drainForTest()
+            check(lane.takeFailure() == nil, "one outcome")
+        }
+        test("only a drained binding can settle a missing admission, never a local display error") {
+            for written in [false, true] {
+                let lane = ActionLane(write: { _ in }, close: {})
+                try! lane.offer(.submit(1,"draft"))
+                lane.drainForTest()
+                let bad = SessionEvent(reading: ["event":"screen","changed":[0]], over: nil)
+                check(bad.rejectedFrame && !bad.drained, "drain after local decode failure")
+                lane.retire()
+                if written {
+                    lane.observed(SessionEvent(["event":"receipt","state":"written"]))
+                }
+                let end = written ? SessionEvent(reading: ["event":"disconnected"], over: nil) : bad
+                check(lane.finish(after: end) == nil, "do not invent a refusal")
+            }
+        }
+        test("a burst queues one view invalidation until the main thread draws") {
+            let notice = PaintNotice()
+            check(notice.schedule(), "first paint schedules")
+            for _ in 0..<1000 { check(!notice.schedule(), "coalesce outstanding paints") }
+            notice.consume()
+            check(notice.schedule(), "paint during draw schedules the next draw")
+        }
+        test("a grant may arrive before the control write returns") {
+            let started = DispatchSemaphore(value: 0), grant = DispatchSemaphore(value: 0)
+            let sent = DispatchSemaphore(value: 0)
+            let lane = ActionLane(write: { action in
+                if case .control = action {
+                    started.signal()
+                    _ = grant.wait(timeout: .now()+2)
+                } else { sent.signal() }
+            }, close: {})
+            try! lane.offer(.control)
+            check(started.wait(timeout: .now()+1) == .success, "writer started")
+            lane.observed(SessionEvent(["event":"role","role":"controller"]))
+            check((try? lane.offer(.submit(1,"once"))) != nil, "admit granted follow-up")
+            grant.signal()
+            lane.drainForTest()
+            check(sent.wait(timeout: .now()) == .success, "follow-up sent")
+        }
+        test("a failed release cannot skip a receipt already queued by the binding") {
+            let lane = ActionLane(write: { action in
+                if case .release = action { throw Failure(why: "relay closed") }
+            }, close: {})
+            try! lane.offer(.submit(1,"once"))
+            lane.drainForTest()
+            try! lane.offer(.release)
+            lane.drainForTest()
+            check(lane.takeFailure() == nil, "drain the binding, no synthetic disconnect")
+        }
+        test("release cancels a stuck submission instead of waiting behind it") {
+            let started = DispatchSemaphore(value: 0), unblock = DispatchSemaphore(value: 0)
+            let cancelled = DispatchSemaphore(value: 0)
+            let lane = ActionLane(write: { _ in
+                started.signal()
+                _ = unblock.wait(timeout: .now() + 2)
+            }, close: { cancelled.signal() })
+            try! lane.offer(.submit(42, "first"))
+            check(started.wait(timeout: .now() + 1) == .success, "writer started")
+            try! lane.offer(.release)
+            check(cancelled.wait(timeout: .now() + 1) == .success, "release retired route")
+            check(lane.takeFailure() == nil, "a started write must not be reported as unsent")
+            unblock.signal()
+            check((try? lane.offer(.control)) == nil, "retired route cannot reacquire")
+        }
+        test("a stalled writer cannot hold Back or replay a retired action") {
+            let started = DispatchSemaphore(value: 0), unblock = DispatchSemaphore(value: 0)
+            let cancelled = DispatchSemaphore(value: 0), late = DispatchSemaphore(value: 0)
+            let lane = ActionLane(write: { action in
+                if case .control = action {
+                    started.signal()
+                    _ = unblock.wait(timeout: .now() + 2)
+                } else { late.signal() }
+            }, close: { cancelled.signal() })
+            try! lane.offer(.control)
+            check(started.wait(timeout: .now() + 1) == .success, "writer started")
+            check((try? lane.offer(.key("tab"))) == nil, "no offline input behind a write")
+            try! lane.offer(.release)
+            lane.retire()
+            check(cancelled.wait(timeout: .now() + 1) == .success, "close bypassed the stalled write")
+            unblock.signal()
+            lane.drainForTest()
+            check(late.wait(timeout: .now()) == .timedOut, "retired actions discarded")
+            check((try? lane.offer(.control)) == nil, "no more admission")
+        }
+        test("screen, control and receipt deadlines do not slide on unrelated output") {
+            let start = ContinuousClock.now
+            let lane = ActionLane(now: start, write: { _ in }, close: {})
+            let later = start.advanced(by: .seconds(11))
+            check(lane.expired(at: later), "no initial screen")
+            let screen = SessionEvent(["event": "screen", "status": "live"])
+            lane.observed(screen)
+            try! lane.offer(.control)
+            lane.drainForTest()
+            lane.observed(screen)
+            check(lane.expired(at: later), "no control response")
+            lane.observed(SessionEvent(["event": "role", "role": "controller"]))
+            check(!lane.expired(at: later), "granted")
+            try! lane.offer(.submit(42,"once"))
+            lane.drainForTest()
+            lane.observed(screen)
+            check(lane.expired(at: later), "no receipt")
+            lane.observed(SessionEvent(["event": "receipt", "state": "written"]))
+            check(!lane.expired(at: later), "receipt settles the wait")
+        }
         test("native patches replace complete rows or leave the last cut intact") {
             let first: [String: Any] = [
                 "frame": 1, "columns": 3, "rows": 2, "cursor": [0, 0],
@@ -393,7 +573,7 @@ enum PhoneLogicTests {
             check(b.acts == ["control"], "\(b.acts)")
             b.granted()
             check(b.acts == ["control", "key interrupt"], "\(b.acts)")
-            check(b.composing.outcome == "Interrupt key sent. Look at the terminal.", b.composing.outcome)
+            check(b.composing.outcome == "Interrupt key requested. Look at the terminal.", b.composing.outcome)
             check(b.composing.free, "a key has no receipt to wait for")
         }
 
@@ -498,6 +678,7 @@ enum PhoneLogicTests {
             b.draft = "deploy"
             b.ask(.text("deploy"))
             let event = SessionEvent(reading: ["event": "screen", "changed": [0]], over: nil)
+            check(event.rejectedFrame && !event.drained, "a rejected patch must not end the receipt drain")
             b.take(event.raw)
             check(!b.composing.connected && !b.composing.controller, "no live control after display loss")
             check(b.composing.sending == nil && b.composing.outcome.contains("May have been sent"),
@@ -626,7 +807,7 @@ enum PhoneLogicTests {
             b.granted()
             b.ask(.key(name: "tab", said: "Tab"))
             b.take(["event": "receipt", "state": "written"])
-            check(b.composing.outcome == "Tab key sent. Look at the terminal.", b.composing.outcome)
+            check(b.composing.outcome == "Tab key requested. Look at the terminal.", b.composing.outcome)
         }
 
         test("the status line says what the screen is and why a connection failed") {

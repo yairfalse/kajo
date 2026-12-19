@@ -250,6 +250,7 @@
       "run": "make typecheck-swift",
       "inputs": [
         "Experiments/PersistentTerminal/client-app/Screen.swift",
+        "Experiments/PersistentTerminal/client-app/Session.swift",
         "Experiments/PersistentTerminal/client-app/SelfTest.swift",
         "Experiments/PersistentTerminal/client-app/SessionEvent.swift",
         "Experiments/PersistentTerminal/client-app/main.swift",
@@ -397,10 +398,13 @@
     },
     {
       "name": "persistent-static",
-      "run": "cargo fmt --check --all --manifest-path Experiments/PersistentTerminal/Cargo.toml && rustfmt --edition 2024 --check Experiments/PersistentTerminal/src/engine.rs Experiments/PersistentTerminal/validation/*.rs && cargo clippy --locked --workspace --all-targets --manifest-path Experiments/PersistentTerminal/Cargo.toml -- -D warnings",
+      "run": "make check-gtk-pane && cargo fmt --check --all --manifest-path Experiments/PersistentTerminal/Cargo.toml && rustfmt --edition 2024 --check Experiments/PersistentTerminal/src/engine.rs Experiments/PersistentTerminal/validation/*.rs && cargo clippy --locked --workspace --all-targets --manifest-path Experiments/PersistentTerminal/Cargo.toml -- -D warnings",
       "inputs": [
         "Experiments/PersistentTerminal/Cargo.lock",
         "Experiments/PersistentTerminal/Cargo.toml",
+        "Experiments/PersistentTerminal/gtk-pane/Cargo.lock",
+        "Experiments/PersistentTerminal/gtk-pane/Cargo.toml",
+        "Experiments/PersistentTerminal/gtk-pane/src/main.rs",
         "Experiments/PersistentTerminal/build.rs",
         "Experiments/PersistentTerminal/client-binding/Cargo.toml",
         "Experiments/PersistentTerminal/client-binding/src/lib.rs",
@@ -528,6 +532,7 @@
         "Experiments/PersistentTerminal/Cargo.toml",
         "Experiments/PersistentTerminal/build.rs",
         "Experiments/PersistentTerminal/client-app/Screen.swift",
+        "Experiments/PersistentTerminal/client-app/Session.swift",
         "Experiments/PersistentTerminal/client-app/SelfTest.swift",
         "Experiments/PersistentTerminal/client-app/SessionEvent.swift",
         "Experiments/PersistentTerminal/client-app/main.swift",
@@ -563,6 +568,7 @@
         "Experiments/PersistentTerminal/Cargo.toml",
         "Experiments/PersistentTerminal/build.rs",
         "Experiments/PersistentTerminal/client-app/Screen.swift",
+        "Experiments/PersistentTerminal/client-app/Session.swift",
         "Experiments/PersistentTerminal/client-app/SelfTest.swift",
         "Experiments/PersistentTerminal/client-app/SessionEvent.swift",
         "Experiments/PersistentTerminal/client-app/main.swift",

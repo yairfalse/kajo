@@ -31,6 +31,10 @@ struct SessionEvent {
     }
     let raw: [String: Any]
     private(set) var frame: ScreenFrame?
+    // A local display failure also looks like a disconnect to a view, but
+    // only a real disconnect from next() proves the receipt queue drained.
+    private(set) var rejectedFrame = false
+    private(set) var drained = false
     let kind: Kind
     let screen: ScreenState
     let controller: Bool
@@ -49,11 +53,13 @@ struct SessionEvent {
 
     init(reading raw: [String: Any], over previous: ScreenFrame?) {
         self.init(raw)
+        drained = kind == .disconnected
         if kind == .failed {
             self = .displayLost
         } else if kind == .screen {
             guard let next = ScreenFrame(raw, over: previous) else {
                 self = .displayLost
+                rejectedFrame = true
                 return
             }
             frame = next

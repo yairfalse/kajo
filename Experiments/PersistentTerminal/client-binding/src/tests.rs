@@ -963,7 +963,32 @@ fn closing_a_session_on_one_socket_ends_the_connection_for_both_ends() {
 }
 
 #[test]
+fn open_rejects_the_read_end_of_a_pipe_as_writer_before_waiting_for_space() {
+    let (read, _relay) = std::io::pipe().unwrap();
+    let (wrong, held) = std::io::pipe().unwrap();
+    let (done, answer) = std::sync::mpsc::channel();
+    let opening = std::thread::spawn(move || {
+        let request =
+            json!({"handle":"h", "read_fd":read.into_raw_fd(), "write_fd":wrong.into_raw_fd()});
+        done.send(open_with(&request.to_string())).unwrap();
+    });
+    let result = answer.recv_timeout(Duration::from_secs(2));
+    drop(held);
+    opening.join().unwrap();
+    assert!(result.expect("open blocked on a read-only fd")["error"].is_string());
+}
+
+#[test]
+fn cancel_interrupts_a_stuck_write_even_while_the_relay_keeps_both_pipes_open() {
+    stuck_pipe(kajo_client_cancel);
+}
+
+#[test]
 fn close_returns_while_a_write_is_stuck_on_a_pipe_nobody_reads() {
+    stuck_pipe(kajo_client_close);
+}
+
+fn stuck_pipe(end: extern "C" fn(u64)) {
     // Two pipes, as with a relay process: frames come in on one, requests go out on
     // the other, which this test never reads (but keeps open, so writes block).
     let (from_relay, mut relay_out) = std::io::pipe().unwrap();
@@ -986,9 +1011,33 @@ fn close_returns_while_a_write_is_stuck_on_a_pipe_nobody_reads() {
             .unwrap();
     }
     while next(s)["event"] != "role" {}
+    // Observe the last reader going away without sending a byte or closing
+    // the relay. Either action would itself wake a stuck read.
+    let reader_gone = |timeout| {
+        let mut probe = libc::pollfd {
+            fd: relay_out.as_raw_fd(),
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        let until = std::time::Instant::now() + Duration::from_millis(timeout);
+        loop {
+            // SAFETY: the single entry and relay_out live across poll.
+            assert!(unsafe { libc::poll(&mut probe, 1, 0) } >= 0);
+            if probe.revents & (libc::POLLERR | libc::POLLHUP) != 0 {
+                return true;
+            }
+            if std::time::Instant::now() >= until {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    assert!(!reader_gone(0), "reader already gone before cancellation");
+    let (done, finished) = std::sync::mpsc::channel();
     let filler = std::thread::spawn(move || {
         for _ in 0..1_000_000 {
             if act(s, json!({"act": "control"}))["error"].is_string() {
+                done.send(()).unwrap();
                 return;
             }
         }
@@ -996,17 +1045,24 @@ fn close_returns_while_a_write_is_stuck_on_a_pipe_nobody_reads() {
     std::thread::sleep(Duration::from_millis(500));
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        kajo_client_close(s);
+        end(s);
         let _ = tx.send(());
     });
     assert!(
         rx.recv_timeout(Duration::from_secs(2)).is_ok(),
         "close waited behind a stuck write"
     );
-    // The stuck write ends when the relay's side goes; then the filler stops.
+    let interrupted = finished.recv_timeout(Duration::from_secs(2)).is_ok();
+    let read_interrupted = reader_gone(2000);
     drop(to_relay_unread);
     filler.join().unwrap();
     drop(relay_out);
+    kajo_client_close(s);
+    assert!(read_interrupted, "reader waited for the relay to close");
+    assert!(
+        interrupted,
+        "writer stayed stuck until the relay reader closed"
+    );
 }
 
 fn written(id: u64, total: u32, repeat: bool) -> Vec<u8> {
@@ -1120,6 +1176,30 @@ fn a_renewal_that_cannot_be_sent_ends_the_session() {
         "{end}"
     );
     s.close();
+}
+
+#[test]
+fn cancelling_the_route_keeps_an_unread_confirmation_until_close() {
+    let (s, mut relay) = session();
+    attached(s, &mut relay, b"controller", Some(b"receipt-v1"));
+    act(s, json!({"act":"submit","id":11,"text":"abc"}));
+    expect(&mut relay, SUBMIT);
+    say(&mut relay, RECEIPT, 9, &written(11, 3, false));
+    let until = std::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let r = act(s, json!({"act":"submit","id":12,"text":"no"}));
+        if r["error"] == "read the earlier submission's receipt first" {
+            break;
+        }
+        assert_eq!(r["error"], "a submission is still outstanding");
+        assert!(std::time::Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    kajo_client_cancel(s);
+    kajo_client_cancel(s);
+    assert_eq!(next(s)["state"], "written");
+    assert_ne!(act(s, json!({"act":"control"}))["ok"], true);
+    kajo_client_close(s);
 }
 
 #[test]

@@ -21,8 +21,13 @@ final class TerminalView: UIView, TerminalDisplay {
         model = ScreenModel(font: font, scale: scale)
         super.init(frame: frame)
         isOpaque = true
+        let refresh = PaintNotice()
         model.changed = { [weak self] in
-            DispatchQueue.main.async { self?.fit() }
+            guard refresh.schedule() else { return }
+            DispatchQueue.main.async {
+                refresh.consume()
+                self?.fit()
+            }
         }
     }
 

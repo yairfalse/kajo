@@ -64,6 +64,13 @@ selection, its shortcut and default, and what a rebinding moved: a default
 another command now holds, or one this command took. **Set Shortcut…**
 there goes straight on to recording.
 
+**Inspect Commit** and **Open File Reference** use the active pane’s
+registered local worktree, not a path inferred from the text. Describe
+lists the selection required; check the worktree in the confirmation.
+On the Ghostty Mac build, hosted selections remain available to Find and
+Copy but are not passed to local commands or plugins. Choose a local
+repository explicitly to inspect it beside hosted output.
+
 To change a binding, highlight a command in the palette and use **Set
 Shortcut** (on Linux, **Alt+S**). Use **Clear Shortcut** to remove a
 binding or **Use Default** to restore the built-in key, unless another
