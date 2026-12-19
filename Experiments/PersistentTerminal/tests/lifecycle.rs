@@ -177,6 +177,28 @@ fn pane_relay_confirms_detach_when_pty_eof_already_revoked_control() -> R<()> {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn pane_relay_losing_a_renewal_before_stop_is_not_a_failed_keystroke() -> R<()> {
+    use kajo_client_core::protocol::{ACK, END, RENEW};
+    let l = lab("pfr")?;
+    let id = l.cli(&["create", "heartbeat", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    let mut p = l.relay(&id, "control", "pane-rpc")?;
+    assert_eq!(p.until(ACK)?, b"controller");
+    // Force the owner to refuse RENEW while the view is still live.
+    wait_for("the pane lease to expire", || {
+        observed(&l, &id, "controller_active").is_ok_and(|v| v == "false")
+    })?;
+    p.send(RENEW, &[])?;
+    assert_eq!(p.until(ACK)?, b"observer");
+    l.cli(&["stop", &id])?;
+    p.until(END)?;
+    drop(p.w.take());
+    assert!(p.c.wait()?.success());
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn pane_relay_accepts_end_when_stop_retires_the_owner() -> R<()> {
     use kajo_client_core::protocol::{ACK, END, ERR, INPUT, RENEW};
     let l = lab("pfs")?;

@@ -152,7 +152,8 @@ impl Hosted {
                 }
                 Event::Role(_) if cfg!(target_os = "linux") => {
                     // The owner revokes the lease at EOF. END can still be in flight.
-                    self.notice = Some("Control lost. The pane is now read-only.".into());
+                    self.notice
+                        .get_or_insert_with(|| "Control lost. The pane is now read-only.".into());
                 }
                 Event::Role(_) => return Err(bad("Control lost; input delivery unknown.")),
                 _ => (),
@@ -2770,6 +2771,13 @@ mod final_frames {
             assert_eq!(frame.notice.is_some(), end == Some(9));
             assert_eq!(pane.controls(), end.is_none());
             if !frame.ended {
+                // A failed local write may precede the reply to a renewal.
+                let _ = pane.core.intent(Intent::Release);
+                pane.notice = Some("input delivery unknown".into());
+                push(ACK, 0, b"observer".to_vec());
+                let lost = pane.read_frame().unwrap().unwrap();
+                assert!(lost.read_only);
+                assert_eq!(lost.notice.as_deref(), Some("input delivery unknown"));
                 drop(notify);
                 assert!(pane.read_frame().is_err(), "EOF is not END");
             }
