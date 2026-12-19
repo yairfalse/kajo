@@ -33,15 +33,32 @@ type Packet = Arc<Vec<u8>>;
 const PTY_WRITE: Duration = Duration::from_millis(250);
 /// Every request id this terminal session has answered, so that a repeat is never
 /// written again: it gets its original receipt while one of the last 64 is kept, and
-/// a duplicate answer after that. Ids are never forgotten (eight bytes each); the
+/// a duplicate answer after that. Ids are never forgotten or recycled; the
 /// session, and so the ledger, ends with its owner.
-#[derive(Default)]
 struct Ledger {
+    limit: usize,
     receipts: std::collections::VecDeque<Receipt>,
     ids: std::collections::HashSet<u64>,
 }
 impl Ledger {
+    const IDS: usize = 1 << 20;
     const RECEIPTS: usize = 64;
+    fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            receipts: std::collections::VecDeque::with_capacity(Self::RECEIPTS),
+            ids: Default::default(),
+        }
+    }
+    // The owner handles calls serially. Reserve before touching the PTY and
+    // latch allocation failure: a refused id must never succeed on retry.
+    fn reserve_id(&mut self) -> bool {
+        if self.ids.len() >= self.limit || self.ids.try_reserve(1).is_err() {
+            self.limit = self.ids.len();
+            return false;
+        }
+        true
+    }
     /// `None`: never seen. `Some(None)`: seen, receipt no longer kept.
     fn seen(&self, id: u64) -> Option<Option<&Receipt>> {
         if let Some(r) = self.receipts.iter().find(|r| r.id == id) {
@@ -427,7 +444,7 @@ fn new_owner(exec: Execution, inc: [u8; 16], key: [u8; 32]) -> Owner {
         dropped: 0,
         overruns: 0,
         pty_bytes: 0,
-        ledger: Ledger::default(),
+        ledger: Ledger::new(Ledger::IDS),
         submitted: 0,
     }
 }
@@ -621,6 +638,13 @@ impl Owner {
                 });
             }
             None => {}
+        }
+        if !self.ledger.reserve_id() {
+            return Ok(answer(
+                Outcome::Refused,
+                0,
+                "submission ledger full; nothing written; use a new session for submissions",
+            ));
         }
         if self
             .lease
@@ -894,6 +918,13 @@ impl Owner {
 fn serve(dir: &Path) -> Result<()> {
     io::validate_dir(dir)?;
     let dir = dir.canonicalize()?;
+    if !dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|s| io::unhex::<16>(s).is_ok())
+    {
+        return Err(bad("owner requires a published directory"));
+    }
     let _lifetime = registry::lock(&dir)?;
     let inc = io::unhex(
         std::str::from_utf8(&io::private_read(&dir.join("incarnation"), 32)?)
@@ -1131,6 +1162,42 @@ fn stop_does_not_follow_a_producer_that_keeps_refilling_the_queue() {
 #[cfg(test)]
 mod ledger {
     use super::*;
+    #[test]
+    fn saturation_never_writes_or_forgets_a_submission() -> Result<()> {
+        let exec = Execution::spawn(std::process::Command::new("/bin/cat"))?;
+        let mut owner = new_owner(exec, [1; 16], [2; 32]);
+        owner.ledger = Ledger::new(65);
+        owner.lease = Some(([3; 32], Instant::now() + Duration::from_secs(30)));
+        let (peer, _client) = UnixStream::pair()?;
+        let mut send = |id: u64| {
+            let mut data = id.to_le_bytes().to_vec();
+            data.push(b'a');
+            let r = Req {
+                inc: [1; 16],
+                op: SUBMIT,
+                key: [3; 32],
+                data,
+            };
+            owner.submit(&r, &AtomicBool::new(true), Some(&peer))
+        };
+        for id in 1..=65 {
+            assert_eq!(send(id)?.outcome, Outcome::Written);
+        }
+        for id in [66, 66, 67] {
+            let r = send(id)?;
+            assert_eq!((r.outcome, r.written), (Outcome::Refused, 0));
+            assert!(r.why.contains("ledger full"));
+        }
+        let old = send(1)?;
+        assert!(old.repeat && old.outcome == Outcome::Duplicate);
+        let recent = send(65)?;
+        assert!(recent.repeat && recent.outcome == Outcome::Written);
+        assert_eq!(owner.submitted, 65);
+        assert_eq!(owner.ledger.ids.len(), 65);
+        owner.exec.child.kill()?;
+        owner.exec.child.wait()?;
+        Ok(())
+    }
     fn written(id: u64) -> Receipt {
         Receipt {
             id,
@@ -1143,7 +1210,7 @@ mod ledger {
     }
     #[test]
     fn a_repeated_id_finds_its_receipt_then_only_its_id_and_never_nothing() {
-        let mut l = Ledger::default();
+        let mut l = Ledger::new(Ledger::IDS);
         assert_eq!(l.seen(1), None);
         l.record(written(1));
         assert_eq!(l.seen(1), Some(Some(&written(1))));

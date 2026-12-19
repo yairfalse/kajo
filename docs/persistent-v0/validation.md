@@ -450,6 +450,30 @@ Startup entries in the raw files are time to synthetic PTY readiness, two per pa
 
 [Mac samples](results/mac-metrics.raw) · [Linux samples](results/linux-metrics.raw). No observable change in cumulative owner CPU at the resolution of ps over approximately 3 seconds; **not zero CPU, idle wakeups or a battery measurement**. RSS excludes UI, shell, workload and transient relays; not memory unique to the process. Bandwidth is protocol bytes, not encrypted network traffic, and depends heavily on how writes coalesce. No general network capacity or 12-client scaling claim.
 
+### Three busy owners, one stalled observer each (#104)
+
+Apple silicon, release build, [samples](results/mac-owner-soak.csv). Run
+`cargo test --release --locked --manifest-path Experiments/PersistentTerminal/Cargo.toml -p kajo-host --test lifecycle concurrent_owner_soak -- --ignored --nocapture`
+with the pinned VT library. Each owner ran `yes`, dropped its unread viewer
+by the first sample, confirmed 120 four-byte submissions (480 bytes), then
+stopped during the flood. Times are local submission → receipt, not display
+latency or proof that the foreground program read the bytes.
+
+| Owner | RSS KiB at ~0.5 → 61 s | PTY bytes at last sample | receipt p50 / p95 / max µs | stop ms |
+|---|---:|---:|---:|---:|
+| 0 | 5152 → 5056 | 2609227706 | 136 / 1294 / 15132 | 163 |
+| 1 | 5120 → 5072 | 2610215486 | 120 / 1378 / 10582 | 117 |
+| 2 | 5040 → 5024 | 2618250518 | 126 / 566 / 4593 | 90 |
+
+The owner polls calls between PTY batches (256 KiB threshold or 2 ms
+collecting, not a deadline on parsing). Queues: 32 PTY events, 64 calls,
+four packets per viewer. A pending reply shortens the normal ten-second
+idle wait. The [ID budget](../input-receipts.md) is independent of the 64
+receipts. This minute-long stress sample does not establish days-long
+retention, idle wakeup counts or physical input latency. The lifecycle
+fixtures simulate interrupted publication on disk; they do not kill a
+creator at every process-launch checkpoint.
+
 ## Reproduce
 
 ### Engine

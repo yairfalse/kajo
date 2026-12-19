@@ -83,6 +83,36 @@ fn catalogue(p: &Path) -> Result<File> {
         }
     }
 }
+fn staging(name: &str) -> bool {
+    name.strip_prefix("creating-")
+        .is_some_and(|s| io::unhex::<16>(s).is_ok())
+}
+
+// Inspect the whole directory before removing anything. An unexpected entry
+// (including a lock, socket or writer) is evidence we cannot classify.
+fn discard_unlaunched(d: &Path, staged: bool) -> Result<()> {
+    let mut files = Vec::new();
+    for file in fs::read_dir(d)? {
+        let file = file?;
+        let known = file.file_name().to_str().is_some_and(|s| {
+            if staged {
+                matches!(s, "record" | "incarnation" | "cwd" | "owner.log")
+            } else {
+                s.strip_prefix("pending-")
+                    .is_some_and(|s| io::unhex::<16>(s).is_ok())
+            }
+        });
+        if !known || !file.file_type()?.is_file() {
+            return Err(bad("unrecognized catalogue leftover"));
+        }
+        files.push(file.path());
+    }
+    for file in files {
+        fs::remove_file(file)?;
+    }
+    fs::remove_dir(d)
+}
+
 /// Finishes what an interrupted create or remove left behind. Caller holds the
 /// catalogue lock, so nothing else is publishing.
 fn sweep(root: &Path) -> Result<()> {
@@ -94,12 +124,13 @@ fn sweep(root: &Path) -> Result<()> {
         let retired = name
             .strip_prefix("removed-")
             .is_some_and(|s| io::unhex::<16>(s).is_ok());
-        // Never launched: a directory with no record, no socket and no owner key.
-        let unborn = io::unhex::<16>(name).is_ok()
-            && !["record", "socket", "writer"]
-                .iter()
-                .any(|f| d.join(f).symlink_metadata().is_ok());
-        if !(retired || unborn) || io::validate_dir(&d).is_err() {
+        if io::validate_dir(&d).is_err() {
+            continue;
+        }
+        if !retired {
+            if staging(name) || io::unhex::<16>(name).is_ok() {
+                let _ = discard_unlaunched(&d, staging(name));
+            }
             continue;
         }
         // Best effort: one stubborn leftover must not fail every later create. It
@@ -246,26 +277,27 @@ fn manage(a: &[String], root: &Path, h: &str) -> Result<Vec<u8>> {
             if encoded.len() > RECORD_LIMIT {
                 return Err(bad("terminal record exceeds catalogue limit"));
             }
-            mkdir(&d)?;
-            let published = (|| -> Result<()> {
-                io::publish(&d, "record", &encoded)?;
-                io::create(&d.join("incarnation"), fence.as_bytes())?;
-                File::open(root)?.sync_all()?;
-                io::create(&d.join("cwd"), r.cwd.as_os_str().as_encoded_bytes())
-            })();
-            if let Err(e) = published {
-                // Nothing was launched: leave no entry that no command could remove.
-                for f in ["record", "incarnation", "cwd"] {
-                    let _ = fs::remove_file(d.join(f));
-                }
-                if let Ok(left) = fs::read_dir(&d) {
-                    for f in left.flatten() {
-                        let _ = fs::remove_file(f.path());
-                    }
-                }
-                let _ = fs::remove_dir(&d);
-                return Err(e);
-            }
+            // Only the final directory name authorizes serve. A killed creator
+            // leaves either disposable staging or an inspectable outcome.
+            let stage = root.join(format!("creating-{}", r.id));
+            mkdir(&stage)?;
+            let publish = || -> Result<File> {
+                io::create(&stage.join("record"), &encoded)?;
+                io::create(&stage.join("incarnation"), fence.as_bytes())?;
+                io::create(&stage.join("cwd"), r.cwd.as_os_str().as_encoded_bytes())?;
+                let log = OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .mode(0o600)
+                    .open(stage.join("owner.log"))?;
+                File::open(&stage)?.sync_all()?;
+                fs::rename(&stage, &d)?;
+                Ok(log)
+            };
+            let log = publish().inspect_err(|_| {
+                let _ = discard_unlaunched(&stage, true);
+            })?;
+            File::open(root)?.sync_all()?;
             // Held until the owner answers: a half-started entry must not be removable
             // as "lost". Other creates and removes wait for it; list, inspect and
             // attach never take this lock.
@@ -275,13 +307,7 @@ fn manage(a: &[String], root: &Path, h: &str) -> Result<Vec<u8>> {
                 .arg(&d)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::from(
-                    OpenOptions::new()
-                        .create_new(true)
-                        .write(true)
-                        .mode(0o600)
-                        .open(d.join("owner.log"))?,
-                ));
+                .stderr(Stdio::from(log));
             unsafe {
                 c.pre_exec(|| {
                     if libc::setsid() < 0 {
@@ -315,6 +341,14 @@ fn manage(a: &[String], root: &Path, h: &str) -> Result<Vec<u8>> {
             let mut warnings = vec![];
             for e in fs::read_dir(root)? {
                 let d = e?.path();
+                if let Some(name) = d
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| staging(s))
+                {
+                    warnings.push(format!("{name}: incomplete creation"));
+                    continue;
+                }
                 if d.file_name()
                     .and_then(|s| s.to_str())
                     .is_some_and(|s| io::unhex::<16>(s).is_ok())
