@@ -34,6 +34,7 @@ endif
 persistent-test:
 	@test -n "$(KAJO_VT_LIB_DIR)" || { echo 'Provision .build/persistent-vt with the verified engine before running the live gate.' >&2; exit 2; }
 	$(CARGO) fmt --check --all --manifest-path Experiments/PersistentTerminal/Cargo.toml
+	$(CARGO) fmt --check --manifest-path Experiments/PersistentTerminal/gtk-pane/Cargo.toml
 	rustfmt --edition 2024 --check Experiments/PersistentTerminal/src/engine.rs Experiments/PersistentTerminal/validation/*.rs
 	$(CARGO) clippy --locked --workspace --all-targets --manifest-path Experiments/PersistentTerminal/Cargo.toml -- -D warnings
 	$(CARGO) build --locked --bin kajo
