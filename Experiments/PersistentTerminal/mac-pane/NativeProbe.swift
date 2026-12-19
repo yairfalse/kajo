@@ -144,9 +144,9 @@ extension KajoApp {
         }
     }
 
-    private func wait(_ what: String, until ready: () -> Bool) async throws {
+    private func wait(_ what: String, until ready: () throws -> Bool) async throws {
         let end = ContinuousClock.now.advanced(by: .seconds(8))
-        while !ready() {
+        while try !ready() {
             if ContinuousClock.now >= end { throw KajoError("Timed out: \(what)") }
             try await Task.sleep(for: .milliseconds(2))
         }
@@ -274,7 +274,7 @@ extension KajoApp {
         }
         try await wait("sized shell") { pane.atRequestedSize && pane.presented && pane.content.contains("%") }
         let child: PaneFlood = switch load {
-        case "late": .late
+        case "late", "interrupt": .late
         case "backlog": .backlog
         case "lag": .lag
         default: .immediate
@@ -283,29 +283,46 @@ extension KajoApp {
         guard let grid = pane.cut?.screen, grid.columns >= (lag ? 84 : 64), grid.rows >= 5,
               !executable.path.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains)
         else { throw KajoError("Invalid probe grid or path") }
+        enum SampleFailure: Error { case interrupted(String) }
+        let interrupt = load == "interrupt"
+        func sameGrid() -> Bool {
+            pane.cut?.screen.columns == grid.columns && pane.cut?.screen.rows == grid.rows
+        }
+        func visible() -> Bool {
+            window.isKeyWindow && window.occlusionState.contains(.visible) && window.firstResponder === pane
+                && pane.window === window && !pane.isHiddenOrHasHiddenAncestor && sameGrid()
+        }
+        func requireForeground(_ phase: @autoclosure () -> String) throws {
+            guard visible() else {
+                throw SampleFailure.interrupted("\(phase()): key \(window.isKeyWindow), "
+                    + "visible \(window.occlusionState.contains(.visible)), focused \(window.firstResponder === pane), "
+                    + "mounted \(pane.window === window), hidden \(pane.isHiddenOrHasHiddenAncestor), "
+                    + "same grid \(sameGrid())")
+            }
+        }
+        try requireForeground("flood startup")
         let path = executable.path.replacingOccurrences(of: "'", with: "'\\''")
         pane.text("stty -icanon -echo min 0 time 0 && exec '\(path)' \(child.rawValue)\r")
         func line(_ frame: ScreenFrame) -> Int? {
             frame.text.dropFirst().dropLast().reversed().lazy.compactMap { Int($0) }.first
         }
         try await wait("scroll below echo") {
+            try requireForeground("scroll below echo")
             guard let frame = pane.cut else { return false }
             return frame.text.first == "ready" && (line(frame) ?? 0) > 10000
         }
-        func visible() -> Bool {
-            window.isKeyWindow && window.occlusionState.contains(.visible) && window.firstResponder === pane
-                && pane.window === window && pane.cut?.screen.columns == grid.columns
-                && pane.cut?.screen.rows == grid.rows
-        }
         try await Task.sleep(for: .milliseconds(300))
+        try requireForeground("flood warmup")
         guard let initial = pane.cut, var previous = line(initial) else { throw KajoError("No line counter") }
         let deadline = load == "deadline"
         let drawStages = load != "same"
-        let schedule = deadline ? "slot_us=97000 phase_us=7450:50:7800" : "period_us=97000"
-        print("same grid \(grid.columns)x\(grid.rows) start \(previous) n=40 \(schedule)")
-        let columns = "sample wake-us dispatch-us child-us worker-us decode-us main-wait-us draw-us total-us line draws"
-        print(columns + (drawStages ? " accept-to-draw-us fill-us paint-us overlays-us" : "")
-              + (lag ? " to-readable-us readable-to-read-us" : ""))
+        if !interrupt {
+            let schedule = deadline ? "slot_us=97000 phase_us=7450:50:7800" : "period_us=97000"
+            print("same grid \(grid.columns)x\(grid.rows) start \(previous) n=40 \(schedule)")
+            let columns = "sample wake-us dispatch-us child-us worker-us decode-us main-wait-us draw-us total-us line draws"
+            print(columns + (drawStages ? " accept-to-draw-us fill-us paint-us overlays-us" : "")
+                  + (lag ? " to-readable-us readable-to-read-us" : ""))
+        }
         pane.worker.beginProbe()
         let start = DispatchTime.now().uptimeNanoseconds
         defer { pane.traceHeader = nil }
@@ -318,20 +335,20 @@ extension KajoApp {
                 let anchor = end - 20_000_000
                 guard DispatchTime.now().uptimeNanoseconds < anchor else { throw KajoError("Missed anchor \(i)") }
                 _ = await inputSlot(anchor)
-                try await wait("flood frame in slot \(i)") { (pane.traceReply?.returned ?? 0) >= anchor }
+                try await wait("flood frame in slot \(i)") {
+                    try requireForeground("flood frame in slot \(i)")
+                    return (pane.traceReply?.returned ?? 0) >= anchor
+                }
                 guard let frame = pane.traceReply else { throw KajoError("Missing frame time") }
                 due = frame.returned + 7_450_000 + UInt64((i - 1) % 8) * 50_000
                 guard due <= end else { throw KajoError("Late flood frame in slot \(i)") }
             }
             guard DispatchTime.now().uptimeNanoseconds < due else { throw KajoError("Missed slot \(i)") }
             let wake = await inputSlot(due)
-            guard visible() else {
-                throw KajoError("Sample \(i): key \(window.isKeyWindow), visible \(window.occlusionState.contains(.visible)), "
-                    + "focused \(window.firstResponder === pane)")
-            }
+            try requireForeground("sample \(i)")
             let prefix = String(repeating: "x", count: i) + " "
             let draws = pane.traceCount
-            var sample: (UInt64, [UInt64], Int, Int, Bool)?
+            var sample: (UInt64, [UInt64], Int, Int, shown: Bool)?
             var readable: UInt64?
             // Capture the first actual draw, not the latest frame when
             // the main actor happens to resume the polling task.
@@ -353,7 +370,51 @@ extension KajoApp {
             }
             let sent = DispatchTime.now().uptimeNanoseconds
             pane.text("x")
-            try await wait("same-pane echo \(i)") { sample != nil }
+            if interrupt {
+                pane.isHidden = true
+                window.orderOut(nil)
+            }
+            do {
+                try await wait("same-pane echo \(i)") {
+                    if let sample {
+                        guard sample.shown else { throw SampleFailure.interrupted("draw \(i)") }
+                        return true
+                    }
+                    try requireForeground("same-pane echo \(i)")
+                    return false
+                }
+                if interrupt { throw KajoError("Accepted a hidden echo") }
+            } catch SampleFailure.interrupted where interrupt {
+                // This is a separate regression, never a latency sample.
+                // Require progress before restoring the view; don't resend.
+                var hiddenLine: Int?
+                try await wait("scroll after echo while hidden") {
+                    guard let frame = pane.cut, let header = frame.text.first,
+                          header.hasPrefix(prefix), header.hasSuffix(";"),
+                          let number = line(frame) else { return false }
+                    // Output before submission or in the echo's own frame
+                    // is not evidence that the hidden worker kept draining.
+                    if let hiddenLine { return number > hiddenLine }
+                    hiddenLine = number
+                    return false
+                }
+                sample = nil
+                pane.isHidden = false
+                window.makeKeyAndOrderFront(nil)
+                window.makeFirstResponder(pane)
+                try await wait("echo after restoring the pane") { sample != nil }
+            } catch {
+                // A received screen need not have drawn its header. Inspect
+                // the last frame only on failure, without logging its text.
+                let expected = pane.cut?.text.first.map { String($0.hasPrefix(prefix)) } ?? "unknown"
+                let progress = pane.cut.flatMap(line).map { String($0 > previous) } ?? "unknown"
+                print("echo \(i) key \(window.isKeyWindow) visible \(window.occlusionState.contains(.visible)) "
+                      + "focused \(window.firstResponder === pane) draws \(pane.traceCount - draws) "
+                      + "advanced \(progress) expected-prefix \(expected) "
+                      + "presented \(pane.presented) handoffs \(pane.worker.probeStats.handoffs) "
+                      + "queued \(pane.worker.hasQueuedText) finished \(pane.worker.finished)")
+                throw error
+            }
             pane.traceHeader = nil
             guard let (read, t, number, count, shown) = sample, shown, number > previous,
                   t.count == 7, t == t.sorted(), t[0] >= read, read >= sent, sent >= wake, wake >= due
@@ -372,6 +433,10 @@ extension KajoApp {
                 }
                 row += " \((readable - sent) / 1000) \((read - readable) / 1000)"
             }
+            if interrupt {
+                print("PASS interrupted echo rejected; worker advanced while hidden and drew the echo on return")
+                return
+            }
             print(row)
             previous = number
         }
@@ -382,7 +447,7 @@ extension KajoApp {
             try await wait("visible shell") { pane.presented && pane.content.contains("%") }
             return try await checkHandoff(pane)
         }
-        if ["same", "draw", "deadline", "lag", "backlog", "late"].contains(load) {
+        if ["same", "draw", "deadline", "lag", "backlog", "late", "interrupt"].contains(load) {
             try await verifySamePane(window, load: load)
             if let stats = model.terminals.active?.native?.worker.probeStats {
                 print("worker handoffs \(stats.handoffs) total-us \(stats.total / 1000) longest-us \(stats.longest / 1000) replaced \(stats.replaced)")
