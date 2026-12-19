@@ -634,6 +634,17 @@ extension KajoApp {
               (pane.accessibilityValue() as? String)?.contains(draft) == true else {
             throw KajoError("Unicode find, selection or accessibility mismatch")
         }
+        let ax = pane.accessibilitySelectedTextRange()
+        let emoji = pane.accessibilityRange(for: ax.upperBound - 1)
+        guard pane.accessibilityString(for: ax) == draft,
+              pane.accessibilityString(for: emoji) == "🙂",
+              pane.accessibilityRange(for: ax.location + 2).length == 2,
+              !pane.accessibilityFrame(for: emoji).isEmpty,
+              pane.accessibilityVisibleCharacterRange().length == pane.accessibilityNumberOfCharacters(),
+              pane.accessibilityString(for: NSRange(location: NSNotFound, length: 1)) == nil else {
+            throw KajoError("Accessibility lost a wide, combining or supplementary character")
+        }
+        print("PASS accessible UTF-16 ranges, grapheme boundaries and screen frames")
         for scale: CGFloat in [1, 2, window.backingScaleFactor] {
             pane.rebuild(scale: scale)
             try await wait("new backing canvas") { pane.renderedScale == scale && pane.presented }
