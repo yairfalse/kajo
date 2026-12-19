@@ -1011,6 +1011,28 @@ fn stuck_pipe(end: extern "C" fn(u64)) {
             .unwrap();
     }
     while next(s)["event"] != "role" {}
+    // Observe the last reader going away without sending a byte or closing
+    // the relay. Either action would itself wake a stuck read.
+    let reader_gone = |timeout| {
+        let mut probe = libc::pollfd {
+            fd: relay_out.as_raw_fd(),
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        let until = std::time::Instant::now() + Duration::from_millis(timeout);
+        loop {
+            // SAFETY: the single entry and relay_out live across poll.
+            assert!(unsafe { libc::poll(&mut probe, 1, 0) } >= 0);
+            if probe.revents & (libc::POLLERR | libc::POLLHUP) != 0 {
+                return true;
+            }
+            if std::time::Instant::now() >= until {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    assert!(!reader_gone(0), "reader already gone before cancellation");
     let (done, finished) = std::sync::mpsc::channel();
     let filler = std::thread::spawn(move || {
         for _ in 0..1_000_000 {
@@ -1031,10 +1053,12 @@ fn stuck_pipe(end: extern "C" fn(u64)) {
         "close waited behind a stuck write"
     );
     let interrupted = finished.recv_timeout(Duration::from_secs(2)).is_ok();
+    let read_interrupted = reader_gone(2000);
     drop(to_relay_unread);
     filler.join().unwrap();
     drop(relay_out);
     kajo_client_close(s);
+    assert!(read_interrupted, "reader waited for the relay to close");
     assert!(
         interrupted,
         "writer stayed stuck until the relay reader closed"
