@@ -2,6 +2,48 @@
 
 Kajo embeds SwiftTerm on macOS and VTE GTK 4 on Linux. Both terminal hosts own the PTY, terminal state, and rendering. Kajo supplies the explicit shell or agent command and starting directory; workspace loading and Git inspection are separate from terminal I/O. SwiftTerm is pinned in `Package.swift` and `Package.resolved` and builds with the macOS Command Line Tools. For now it comes from the `kajo-2` branch of the fork yairfalse/SwiftTerm: upstream's main at 00ff034 plus the curly underline fix proposed upstream as migueldeicaza/SwiftTerm#899, and nothing else; it is the head of #899 at the time. The fork's `kajo` branch holds what Kajo pinned before (upstream b3066961 plus the same fix). These branches are the only thing that keeps the pinned commits fetchable, so they are never rewritten or deleted, even if #899 changes. Once #899 is merged, Kajo goes back to upstream. Upstream's newer SwiftTerm lets a program in the terminal set the mouse pointer over it (OSC 22), as Ghostty 1.4.0 does, and Kajo takes that (the owner's choice, 2026-12-14). A shape stays until the program sets another, leaves the alternate screen, the terminal is reset, or the pane's shell exits. Kajo refuses one shape, `none`, which would hide the pointer: SwiftTerm hides it over the whole terminal view, Kajo's find bar and palette included, which sit on top of it, and Ghostty has no such shape either. `--terminal-probe` checks that a program can set the pointer and put it back, but not hide it.
 
+## Salomoniko qualification — 19 December 2026
+
+**No default switch.** This is a development decision for
+[the candidate through 47ce7a1](https://github.com/yairfalse/kajo/pull/139),
+not a release. The product is Kajo. The three journeys in #89 are
+partially demonstrated, not accepted across all devices.
+
+| Target | Evidence in this run | Decision and blockers |
+|---|---|---|
+| macOS arm64 | Extracted ad-hoc-signed Ghostty package, 58 desktop and terminal checks. Separate SwiftTerm package, 20 desktop checks. Neither needed a developer VT path to run. | Keep Ghostty opt-in and SwiftTerm default. Need real IME and VoiceOver, controlled launch comparison, clean-machine install and a repeatable engine rebuild. |
+| Linux arm64 | GTK direct shell, keyboard and PTY resize under Xvfb; host saturation and interrupted catalogue tests. The loader required a privately staged, digest-checked SONAME. | Keep VTE default. GTK is a standalone experiment, not yet a hosted or workbench pane. No Wayland, AT-SPI or hardware latency result. |
+| Linux x86_64 / Intel Mac | No run on either CPU. The Mac build now rejects the Apple silicon archive for an Intel target. | No new target qualification. A pinned Linux hash alone does not qualify a desktop. |
+| iOS simulator | SSH to disposable local host, observe, contend, release, grant, lose connection, reconnect read-only and confirm Return. The normal controller also checks key sizes and timing retention. | Simulator only. No physical iPhone, independent host, dictation, lock/unlock or Wi-Fi/cellular handoff acceptance. |
+
+1. **Local shell and commands.** Offline direct shells need no broker.
+   The packaged Mac probes covered live splits, workspace restore, Vim,
+   less, fzf, Find and history, Unicode selection, copy/paste, synthetic
+   composition, accessibility ranges, plugin rebinding, Git Graph after
+   changing worktrees and Escape back to zsh. They do not prove one
+   uninterrupted selected-commit walkthrough on both platforms. Agent
+   panes still use SwiftTerm. Mouse, graphics and IME parity remain open.
+2. **Native instruments.** The Mac probes published JSON beside a live
+   shell and kept focus through changes of pane and repository. Hosted
+   text remained copyable without becoming local plugin input. A slow or
+   failing external plugin during a pane switch on both candidates still
+   needs an end-to-end check.
+3. **Persistent execution.** A chosen host must remain reachable for live
+   reads and writes. Mac detach and reattach preserved PID and private
+   state. The [phone](mobile-companion.md#simulator-implementation)
+   keeps an unsent draft locally while disconnected; a simulator on the
+   same Mac is not the independent desk → phone → desk journey.
+
+The Mac probe measured zsh input to NSView draw at 0.395 ms median,
+0.445 ms p95 (20 samples) and 50,000 lines through draw in 59.0 ms.
+Neither measures key-to-photon or process launch. The
+[predeclared limits](performance/README.md) require matched endpoints:
+two warm launch rounds on Mac and per-load X11 and Wayland comparisons
+on Linux. These samples cannot pass those gates. See the
+[three-owner workload](persistent-v0/validation.md#three-busy-owners-one-stalled-observer-each-104)
+for queue, retention and receipt limits, and [rollback](install.md#ghostty-desktop-build)
+for the separate builds. No migration of live processes is implied.
+
 ## Ghostty desktop on macOS
 
 On Apple silicon, provision the pinned static VT archive per the
