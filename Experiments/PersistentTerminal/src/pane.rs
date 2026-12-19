@@ -178,6 +178,15 @@ enum Drain {
     Full,
 }
 
+impl Drain {
+    fn read(self, direct: &mut Direct) -> Result<bool> {
+        match self {
+            Self::One => direct.pump(Duration::ZERO),
+            Self::Full => direct.drain_desktop(),
+        }
+    }
+}
+
 impl Source {
     fn open(config: Launch) -> Result<Self> {
         if let Some(handle) = config.attach {
@@ -359,8 +368,6 @@ enum Damage {
 // The engine retains damage until present(); never drop a decoded delta.
 #[derive(Default)]
 struct Frames {
-    #[cfg(test)]
-    saw_single_read: bool,
     output_turns: u8,
     next: Option<Instant>,
     damage: Damage,
@@ -640,15 +647,8 @@ impl Pane {
                         }
                     }
                 }
-                changed |= match drain {
-                    Drain::One => d.pump(Duration::ZERO)?,
-                    Drain::Full => d.drain_desktop()?,
-                };
+                changed |= drain.read(d)?;
                 let ended = d.ended();
-                #[cfg(test)]
-                if drain == Drain::One && changed && !ended {
-                    self.frames.saw_single_read = true;
-                }
                 if changed {
                     self.history_sequence += 1;
                 }
@@ -877,9 +877,17 @@ mod tests {
 
     #[test]
     fn a_streaming_pane_delivers_the_final_row_and_exit() -> Result<()> {
-        let mut p = pane(shell("seq -f '%.0f' 1 50000 && printf tail && exit 23")?);
-        let (reader, _writer) = UnixStream::pair()?;
+        let mut direct = shell("seq -f '%.0f' 1 50000 && printf tail && exit 23")?;
         let deadline = Instant::now() + Duration::from_secs(8);
+        // Force one successful single-block turn without relying on the
+        // scheduler to fit four preceding turns into an 8 ms frame.
+        while !Drain::One.read(&mut direct)? {
+            assert!(Instant::now() < deadline, "missing first block");
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(!direct.ended());
+        let mut p = pane(direct);
+        let (reader, _writer) = UnixStream::pair()?;
         let mut tail = false;
         loop {
             assert!(Instant::now() < deadline, "stream never finished");
@@ -895,7 +903,6 @@ mod tests {
             if frame["status"] == "ended" {
                 assert!(tail);
                 assert_eq!(frame["exit"], 23);
-                assert!(p.frames.saw_single_read);
                 return Ok(());
             }
         }
