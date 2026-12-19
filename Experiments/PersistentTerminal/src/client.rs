@@ -152,7 +152,7 @@ impl Hosted {
                 }
                 Event::Role(_) if cfg!(target_os = "linux") => {
                     // The owner revokes the lease at EOF. END can still be in flight.
-                    self.notice = Some("Control lost; input delivery unknown.".into());
+                    self.notice = Some("Control lost. The pane is now read-only.".into());
                 }
                 Event::Role(_) => return Err(bad("Control lost; input delivery unknown.")),
                 _ => (),
@@ -393,6 +393,7 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str, pane: bool) -> Res
     let mut repeat_totals = false;
     let mut view_ended = false;
     let mut fenced = false;
+    let mut warned_unsent = false;
 
     let result = (|| {
         if token.is_some() {
@@ -403,8 +404,19 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str, pane: bool) -> Res
         let mut last_renewal = Instant::now();
         loop {
             match rx.recv_timeout(Duration::from_secs(1)) {
-                Ok(Msg::Command(..)) if view_ended || fenced => continue,
                 Ok(Msg::Command(op, flags, b)) => {
+                    // The view thread can publish END before its message
+                    // reaches this queue. Never forward a key after that cut.
+                    if view_ended
+                        || fenced
+                        || (pane && out.lock().map_err(|_| bad("output closed"))?.ended)
+                    {
+                        if pane && !warned_unsent && matches!(op, INPUT | KEY | MOUSE) {
+                            emit(&out, ERR, 0, b"queued input not sent")?;
+                            warned_unsent = true;
+                        }
+                        continue;
+                    }
                     let action = (|| -> Result<()> {
                         match op {
                             ACQUIRE if policy != "observe" && token.is_none() => {
@@ -542,6 +554,12 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str, pane: bool) -> Res
                         // After a refusal drain commands without executing them,
                         // but let the view deliver any final rows and END.
                         fenced = pane;
+                        if pane && op == RENEW {
+                            // A heartbeat racing Stop is not a failed key.
+                            // Retire control; END still wins if already sent.
+                            emit(&out, ACK, 0, b"observer")?;
+                            continue;
+                        }
                         if lease_is_gone(&e.to_string()) && token.take().is_some() {
                             emit(&out, ACK, 0, b"observer")?;
                         }
@@ -560,7 +578,9 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str, pane: bool) -> Res
                     }
                 }
                 // END completes the viewport, not the independent owner RPC.
-                Ok(Msg::ViewEnded) if outstanding => view_ended = true,
+                // A native pane closes stdin after consuming END. Keep
+                // reading until then to account for keys still in the pipe.
+                Ok(Msg::ViewEnded) if outstanding || pane => view_ended = true,
                 Ok(Msg::ViewEnded) => return Ok(()),
                 Ok(Msg::Lost) => return Err(bad("host unavailable, terminal outcome unknown")),
                 Ok(Msg::Done) | Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
@@ -2701,7 +2721,32 @@ mod final_frames {
                     let refused = pane.read_frame().unwrap().unwrap();
                     assert!(refused.read_only && !refused.ended && refused.notice.is_some());
                     assert!(pane.text(b"\r").is_err());
-                    for update in 9..seq {
+                    // A queued key is still readable. Only relay output or
+                    // viewer close can wake this read-only worker.
+                    use std::os::fd::AsFd;
+                    let (mut viewer, worker) = UnixStream::pair().unwrap();
+                    viewer.write_all(&[1]).unwrap();
+                    thread::scope(|scope| {
+                        let (done, woke) = mpsc::channel();
+                        let waiting = &mut pane;
+                        let fd = worker.as_fd();
+                        scope.spawn(move || done.send(waiting.wait_for_activity(fd)).unwrap());
+                        assert!(matches!(
+                            woke.recv_timeout(Duration::from_millis(30)),
+                            Err(mpsc::RecvTimeoutError::Timeout)
+                        ));
+                        push(
+                            ROWS,
+                            9,
+                            wire::delta([1, 1, 0, 0, 0, 0, 0, 0, 0, 0], &[(0, row(b'B'))]),
+                        );
+                        let activity = woke.recv_timeout(Duration::from_secs(2));
+                        drop(viewer);
+                        assert!(activity.unwrap().unwrap());
+                    });
+                    assert!(pane.read_frame().unwrap().unwrap().read_only);
+                    assert!(!pane.wait_for_activity(worker.as_fd()).unwrap());
+                    for update in 10..seq {
                         push(
                             ROWS,
                             update,

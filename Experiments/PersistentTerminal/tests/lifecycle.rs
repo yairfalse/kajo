@@ -178,7 +178,7 @@ fn pane_relay_confirms_detach_when_pty_eof_already_revoked_control() -> R<()> {
 #[cfg(target_os = "linux")]
 #[test]
 fn pane_relay_accepts_end_when_stop_retires_the_owner() -> R<()> {
-    use kajo_client_core::protocol::{ACK, END};
+    use kajo_client_core::protocol::{ACK, END, ERR, INPUT, RENEW};
     let l = lab("pfs")?;
     let id = l.cli(&["create", "retire", l.d.to_str().unwrap()])?;
     let _cleanup = Cleanup(&l, &id);
@@ -186,7 +186,12 @@ fn pane_relay_accepts_end_when_stop_retires_the_owner() -> R<()> {
     assert_eq!(p.until(ACK)?, b"controller");
     l.cli(&["stop", &id])?;
     p.until(END)?;
+    // The viewer may already have written these before seeing END. Only
+    // the queued key needs an undelivered-input warning, not the heartbeat.
+    p.send(RENEW, &[])?;
+    p.send(INPUT, b"\r")?;
     drop(p.w.take());
+    assert_eq!(p.until(ERR)?, b"queued input not sent");
     assert!(p.c.wait()?.success());
     Ok(())
 }
