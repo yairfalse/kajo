@@ -83,6 +83,7 @@ Kajo.app/Contents/MacOS/kajo --native-load=interrupt
 ```
 
 It hides its own pane after sending one key to the late reader. It must
-reject the interrupted sample, see the echo and advancing lines while
-hidden, then draw the echo after restoring the window. It reports no
-latency samples. Use `--native-load=late` separately for all 40 keys.
+reject the interrupted sample, see the echo, observe a later screen with
+a higher line counter while still hidden, then draw the echo after
+restoring the window. It reports no latency samples. Use
+`--native-load=late` separately for all 40 keys.

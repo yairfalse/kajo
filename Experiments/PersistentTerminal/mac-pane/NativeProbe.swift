@@ -387,9 +387,16 @@ extension KajoApp {
             } catch SampleFailure.interrupted where interrupt {
                 // This is a separate regression, never a latency sample.
                 // Require progress before restoring the view; don't resend.
-                try await wait("echo while hidden") {
-                    guard let frame = pane.cut, let header = frame.text.first else { return false }
-                    return header.hasPrefix(prefix) && header.hasSuffix(";") && (line(frame) ?? 0) > previous
+                var hiddenLine: Int?
+                try await wait("scroll after echo while hidden") {
+                    guard let frame = pane.cut, let header = frame.text.first,
+                          header.hasPrefix(prefix), header.hasSuffix(";"),
+                          let number = line(frame) else { return false }
+                    // Output before submission or in the echo's own frame
+                    // is not evidence that the hidden worker kept draining.
+                    if let hiddenLine { return number > hiddenLine }
+                    hiddenLine = number
+                    return false
                 }
                 sample = nil
                 pane.isHidden = false
