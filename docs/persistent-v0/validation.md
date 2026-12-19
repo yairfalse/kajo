@@ -471,8 +471,21 @@ four packets per viewer. A pending reply shortens the normal ten-second
 idle wait. The [ID budget](../input-receipts.md) is independent of the 64
 receipts. This minute-long stress sample does not establish days-long
 retention, idle wakeup counts or physical input latency. The lifecycle
-fixtures simulate interrupted publication on disk; they do not kill a
-creator at every process-launch checkpoint.
+fixtures simulate interrupted publication on disk.
+
+Separate fault injection on macOS arm64 at `4c4f49a`: in a disposable
+source copy only, the creator RPC recorded a checkpoint then raised
+SIGKILL on itself. The unmodified CLI front end failed without returning a
+handle at all six checkpoints. A second create and inspection checked:
+
+| Interruption | Observed outcome |
+|---|---|
+| After staging mkdir, record write, or staging directory sync | Each list warned, marked partial and exited 4. Next create reclaimed staging. |
+| Just after rename, before launch | Unknown handle survived the next create. Normal remove refused; explicit lost removal succeeded. |
+| Just after owner spawn, or after receiving the owner's identity before returning a handle | The shell was running. Lost removal refused; the same PID survived. Explicit stop and cleanup followed. |
+
+This was a one-off process interruption experiment, not a power-loss
+test or a fault switch in the shipped binary.
 
 ## Reproduce
 
