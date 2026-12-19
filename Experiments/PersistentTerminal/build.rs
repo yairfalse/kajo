@@ -1,4 +1,13 @@
 use std::{env, path::PathBuf, process::Command};
+
+// Cargo serializes builds in this OUT_DIR, but already-running dependents
+// can still have either file mapped. Never truncate a published inode.
+fn stage(source: &std::path::Path, target: &std::path::Path) -> std::io::Result<()> {
+    let pending = target.with_extension("pending");
+    std::fs::copy(source, &pending)?;
+    std::fs::rename(pending, target)
+}
+
 fn main() {
     println!("cargo:rerun-if-env-changed=KAJO_VT_LIB_DIR");
     if let Some(dir) = env::var_os("KAJO_VT_LIB_DIR") {
@@ -39,7 +48,7 @@ fn main() {
         let unique = format!("libghostty-vt-{digest}.so");
         let link_input = if linux {
             let copy = out.join(&unique);
-            std::fs::copy(&lib, &copy).expect("stage libghostty-vt for linking");
+            stage(&lib, &copy).expect("stage libghostty-vt for linking");
             copy
         } else {
             lib
@@ -65,7 +74,7 @@ fn main() {
             // name used by the linker. Cargo puts this private OUT_DIR on
             // its test/run loader path, including for dependent binaries,
             // whereas this crate's rpath does not propagate to them.
-            std::fs::copy(&link_input, out.join("libghostty-vt.so.1"))
+            stage(&link_input, &out.join("libghostty-vt.so.1"))
                 .expect("stage verified VT runtime for Cargo tests");
             println!("cargo:rustc-link-search=native={}", out.display());
             println!("cargo:rustc-link-lib=dylib:+verbatim={unique}");
