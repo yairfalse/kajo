@@ -175,6 +175,22 @@ fn pane_relay_confirms_detach_when_pty_eof_already_revoked_control() -> R<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn pane_relay_accepts_end_when_stop_retires_the_owner() -> R<()> {
+    use kajo_client_core::protocol::{ACK, END};
+    let l = lab("pfs")?;
+    let id = l.cli(&["create", "retire", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    let mut p = l.relay(&id, "control", "pane-rpc")?;
+    assert_eq!(p.until(ACK)?, b"controller");
+    l.cli(&["stop", &id])?;
+    p.until(END)?;
+    drop(p.w.take());
+    assert!(p.c.wait()?.success());
+    Ok(())
+}
+
 #[test]
 fn stop_can_be_repeated_until_its_marker_is_recorded() -> R<()> {
     let d = PathBuf::from("/tmp").join(format!("ksm{}", std::process::id()));

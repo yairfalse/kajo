@@ -33,6 +33,7 @@ enum Access {
     Connecting,
     #[default]
     Writable,
+    ReadOnly,
     Ended,
 }
 
@@ -45,8 +46,17 @@ struct Inbox {
 }
 
 impl Inbox {
+    fn check_detached(&self) -> Result<()> {
+        if self.pending.iter().any(|i| !matches!(i, Input::Resize(..))) {
+            return Err(Error::other(
+                "Detached with unsent keys. Check the line before continuing.",
+            ));
+        }
+        Ok(())
+    }
+
     fn offer(&mut self, input: Input) -> bool {
-        if self.access == Access::Ended
+        if matches!(self.access, Access::ReadOnly | Access::Ended)
             || ((self.access == Access::Connecting || self.paused)
                 && !matches!(input, Input::Resize(..)))
         {
@@ -145,8 +155,12 @@ fn attached(host: &mut Hosted, rx: Inputs, latest: Latest, mut socket: UnixStrea
                 eprintln!("{message}");
             }
             let ended = frame.ended;
-            if ended {
-                rx.lock().unwrap().access = Access::Ended;
+            if frame.read_only {
+                rx.lock().unwrap().access = if ended {
+                    Access::Ended
+                } else {
+                    Access::ReadOnly
+                };
             }
             if !publish(&latest, &mut socket, frame)? || ended {
                 return Ok(());
@@ -169,8 +183,9 @@ fn attached(host: &mut Hosted, rx: Inputs, latest: Latest, mut socket: UnixStrea
 fn run(handle: Option<String>, rx: Inputs, latest: Latest, socket: UnixStream) -> Result<()> {
     if let Some(handle) = handle {
         let mut host = Hosted::open(&handle)?;
-        let result = attached(&mut host, rx, latest, socket);
-        return result.and(host.detach());
+        let result = attached(&mut host, rx.clone(), latest, socket);
+        result.and(host.detach())?;
+        return rx.lock().unwrap().check_detached();
     }
     let shell = std::env::var_os("SHELL").unwrap_or_else(|| "/bin/sh".into());
     let mut cmd = Command::new(shell);
@@ -719,16 +734,19 @@ fn only_geometry_can_wait_for_control_and_no_input_survives_end() {
     viewer.input.lock().unwrap().access = Access::Connecting;
     assert!(!viewer.offer(Input::Text(b"ignored".to_vec())));
     assert!(viewer.offer(Input::Resize(72, 18)));
+    assert!(viewer.input.lock().unwrap().check_detached().is_ok());
     assert!(!viewer.offer(Input::Key(b'A')));
     viewer.input.lock().unwrap().access = Access::Writable;
     assert!(viewer.offer(Input::Text(vec![13])));
     let mut queue = viewer.input.lock().unwrap();
+    assert!(queue.check_detached().is_err());
     assert!(matches!(
         queue.pop(&mut worker).unwrap(),
         Some(Input::Resize(72, 18))
     ));
     assert!(matches!(queue.pop(&mut worker).unwrap(), Some(Input::Text(v)) if v == [13]));
     assert!(queue.pending.is_empty());
+    assert!(queue.check_detached().is_ok());
     queue.access = Access::Ended;
     drop(queue);
     assert!(!viewer.offer(Input::Resize(80, 24)));
@@ -900,14 +918,16 @@ fn main() -> glib::ExitCode {
         if let Some(cut) = cut {
             if hosted {
                 let mut queue = input.lock().unwrap();
-                if cut.ended || queue.access == Access::Connecting {
-                    if !cut.ended {
+                if cut.read_only || queue.access == Access::Connecting {
+                    if !cut.read_only {
                         queue.access = Access::Writable;
                     }
                     drop(queue);
                     if let Some(window) = pane.upgrade() {
                         window.set_title(Some(if cut.ended {
                             "Kajo · Hosted — Ended"
+                        } else if cut.read_only {
+                            "Kajo · Hosted — Read-only"
                         } else {
                             "Kajo · Hosted"
                         }));

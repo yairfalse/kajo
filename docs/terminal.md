@@ -213,7 +213,8 @@ detach; the host keeps the process alive. After a confirmed exit, **Hosted
 — Ended** keeps the final screen read-only until closed. A lost connection
 reports an error instead. Input is never retried automatically. If the
 host refuses a write, the local pane relay discards later queued input,
-including Return. Reattach and check the line before continuing.
+including Return. The pane becomes **Read-only** and keeps showing output
+until exit or detach. Reattach and check the line before continuing.
 
 On arm64 Xvfb a second controller was refused. The first kept control
 past the five-second lease, then detached with zero clients and no active

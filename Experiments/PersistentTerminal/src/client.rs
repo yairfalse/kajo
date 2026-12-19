@@ -94,8 +94,14 @@ impl Hosted {
             // A nonblocking write may have sent just a frame prefix. Never
             // append RELEASE (or any other frame) to that unfinished payload.
             drop(link.w.take());
+            #[cfg(target_os = "linux")]
+            {
+                self.notice = Some("Relay write failed; input delivery unknown.".into());
+                let _ = self.core.intent(Intent::Release);
+            }
             // The input pipe can close before the final screen arrives.
             // The CLI's drain checks the sequence and requires an actual END.
+            #[cfg(not(target_os = "linux"))]
             if !drain_end(&self.rx, self.generation, &mut self.core, self.generation)? {
                 return Err(bad("Relay write failed; input delivery unknown."));
             }
@@ -118,6 +124,9 @@ impl Hosted {
                 _ => return Err(bad("host disconnected; delivery unknown")),
             }
             let (n, f) = self.rx.recv().map_err(|_| bad("host disconnected"))?;
+            if n != self.generation {
+                continue;
+            }
             let (k, seq, p) = f.map_err(|_| bad("host disconnected; delivery unknown"))?;
             if k == ERR && self.core.acknowledged_role().is_none() {
                 return Err(bad(&format!("Could not take control: {}", clean(&p))));
@@ -149,7 +158,7 @@ impl Hosted {
                 _ => (),
             }
         }
-        Ok(changed && self.core.controls())
+        Ok(changed && self.core.acknowledged_role().is_some())
     }
 }
 impl Drop for Hosted {
@@ -171,6 +180,7 @@ pub struct PaneFrame {
     pub rows: Vec<Arc<view::PaintedRow>>,
     pub meta: [u16; 10],
     pub ended: bool,
+    pub read_only: bool,
     pub notice: Option<String>,
 }
 
@@ -195,15 +205,17 @@ impl Hosted {
     pub fn read_frame(&mut self) -> Result<Option<PaneFrame>> {
         let changed = self.receive()?;
         let notice = self.notice.take();
-        if let Some(message) = &notice
-            && !drain_end(&self.rx, self.generation, &mut self.core, self.generation)?
-        {
-            return Err(bad(message));
+        if notice.is_some() {
+            // The relay fenced all further commands. Retire our grant too,
+            // but keep consuming each notification with its matching frame.
+            // A descendant can outlive the shell and keep writing indefinitely.
+            let _ = self.core.intent(Intent::Release);
         }
         Ok((changed || notice.is_some()).then(|| PaneFrame {
             rows: self.core.replica.painted_rows(),
             meta: self.core.replica.grid().meta,
             ended: matches!(self.core.replica.status(), view::Status::Ended { .. }),
+            read_only: !self.controls(),
             notice,
         }))
     }
@@ -250,20 +262,22 @@ impl Hosted {
             },
         ];
         loop {
-            // A failed write can already have drained the final frame.
-            if matches!(self.core.replica.status(), view::Status::Ended { .. }) {
+            if self.notice.is_some() {
                 return Ok(true);
             }
-            let limit = if self.controls() {
+            let timeout = if self.controls() {
                 Duration::from_secs(1)
+                    .saturating_sub(self.renew.elapsed())
+                    .as_millis() as i32
+                    + 1
+            } else if self.core.acknowledged_role().is_some() {
+                -1
             } else {
-                REATTACH_LIMIT
+                let left = REATTACH_LIMIT
+                    .checked_sub(self.renew.elapsed())
+                    .ok_or_else(|| bad("host did not confirm attachment"))?;
+                left.as_millis() as i32 + 1
             };
-            let remaining = limit.saturating_sub(self.renew.elapsed());
-            if !self.controls() && remaining.is_zero() {
-                return Err(bad("host did not confirm attachment"));
-            }
-            let timeout = remaining.as_millis() as i32 + 1;
             if unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout) } >= 0 {
                 return Ok(fds[1].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) == 0);
             }
@@ -555,6 +569,11 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str, pane: bool) -> Res
         }
     })();
     if let Some(t) = token {
+        // END means the owner already revoked every lease. Stop can
+        // retire its socket before we even see that last frame.
+        if pane && out.lock().map_err(|_| bad("output closed"))?.ended {
+            return result;
+        }
         let release = query(RELEASE, t, vec![]);
         // PTY EOF revokes the lease before END reaches the relay. The
         // owner's explicit "lost" confirms this token is already inactive.
@@ -2652,7 +2671,7 @@ mod final_frames {
     #[test]
     #[cfg(target_os = "linux")]
     fn hosted_pane_requires_a_grant_for_live_rows_and_a_contiguous_end_for_final_rows() {
-        for end in [None, Some(9), Some(10)] {
+        for end in [None, Some(9), Some(10), Some(513)] {
             let (core, generation) = live_at(7);
             let (mut notify, wake) = UnixStream::pair().unwrap();
             wake.set_nonblocking(true).unwrap();
@@ -2678,6 +2697,19 @@ mod final_frames {
             if let Some(seq) = end {
                 push(ACK, 0, b"controller".to_vec());
                 push(ERR, 0, b"child ended".to_vec());
+                if seq == 513 {
+                    let refused = pane.read_frame().unwrap().unwrap();
+                    assert!(refused.read_only && !refused.ended && refused.notice.is_some());
+                    assert!(pane.text(b"\r").is_err());
+                    for update in 9..seq {
+                        push(
+                            ROWS,
+                            update,
+                            wire::delta([1, 1, 0, 0, 0, 0, 0, 0, 0, 0], &[(0, row(b'B'))]),
+                        );
+                        assert!(pane.read_frame().unwrap().unwrap().read_only);
+                    }
+                }
                 push(END, seq, b"PTY ended".to_vec());
             } else {
                 push(ACK, 0, b"controller".to_vec());
@@ -2689,7 +2721,8 @@ mod final_frames {
             let frame = pane.read_frame().unwrap().unwrap();
             assert_eq!(frame.rows[0].text, "B");
             assert_eq!(frame.ended, end.is_some());
-            assert_eq!(frame.notice.is_some(), end.is_some());
+            assert_eq!(frame.read_only, end.is_some());
+            assert_eq!(frame.notice.is_some(), end == Some(9));
             assert_eq!(pane.controls(), end.is_none());
             if !frame.ended {
                 drop(notify);
