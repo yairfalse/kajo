@@ -353,7 +353,19 @@ extension KajoApp {
             }
             let sent = DispatchTime.now().uptimeNanoseconds
             pane.text("x")
-            try await wait("same-pane echo \(i)") { sample != nil }
+            do {
+                try await wait("same-pane echo \(i)") { sample != nil }
+            } catch {
+                // A received screen need not have drawn its header. Inspect
+                // the last frame only on failure, without logging its text.
+                let expected = pane.cut?.text.first.map { String($0.hasPrefix(prefix)) } ?? "unknown"
+                let progress = pane.cut.flatMap(line).map { String($0 > previous) } ?? "unknown"
+                print("echo \(i) key \(window.isKeyWindow) visible \(window.occlusionState.contains(.visible)) "
+                      + "focused \(window.firstResponder === pane) draws \(pane.traceCount - draws) "
+                      + "advanced \(progress) expected-prefix \(expected) "
+                      + "presented \(pane.presented)")
+                throw error
+            }
             pane.traceHeader = nil
             guard let (read, t, number, count, shown) = sample, shown, number > previous,
                   t.count == 7, t == t.sorted(), t[0] >= read, read >= sent, sent >= wake, wake >= due

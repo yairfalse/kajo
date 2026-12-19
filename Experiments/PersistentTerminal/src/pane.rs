@@ -171,6 +171,13 @@ enum Source {
     Local(Direct),
     Remote(Box<Hosted>),
 }
+
+#[derive(Debug, PartialEq)]
+enum Drain {
+    One,
+    Full,
+}
+
 impl Source {
     fn open(config: Launch) -> Result<Self> {
         if let Some(handle) = config.attach {
@@ -185,7 +192,7 @@ impl Source {
         Direct::spawn(command).map(Self::Local)
     }
 
-    fn wait(&mut self, wake: RawFd, pending: bool, frames: &Frames) -> Result<()> {
+    fn wait(&mut self, wake: RawFd, pending: bool, frames: &Frames) -> Result<Drain> {
         let (fd, timeout) = match self {
             Self::Local(d) => {
                 let e = d.desktop();
@@ -238,7 +245,7 @@ impl Source {
             // never start a timer for a quiet PTY or a lone frame.
             thread::sleep(Frames::BATCH);
         }
-        Ok(())
+        Ok(Drain::Full)
     }
 
     fn act(&mut self, action: Action, pending: &mut Vec<u8>) -> Result<bool> {
@@ -303,7 +310,7 @@ impl Source {
 
 // Darwin poll takes whole milliseconds. Watch the queue edge (or its
 // closure) without consuming the byte owned by PaneWorker.
-fn wait_for_input(wake: RawFd) -> Result<()> {
+fn wait_for_input(wake: RawFd) -> Result<Drain> {
     assert!((0..libc::FD_SETSIZE as RawFd).contains(&wake));
     let mut timeout = libc::timeval {
         tv_sec: 0,
@@ -328,7 +335,10 @@ fn wait_for_input(wake: RawFd) -> Result<()> {
             return Err(e);
         }
     }
-    Ok(())
+    // Most timed batches contain one block. Leave any further bytes
+    // on the master for the next turn rather than probing an empty
+    // queue. Wake, pipe closure and EINTR keep the ordinary drain.
+    Ok(if n == 0 { Drain::One } else { Drain::Full })
 }
 
 #[derive(Default, PartialEq)]
@@ -540,6 +550,7 @@ impl Pane {
         let interactive = action.is_some() || !self.pending.is_empty() || self.serial == 0;
         let source = self.source.as_mut().map_err(|e| bad(&e.to_string()))?;
         let mut local_page = None;
+        let mut drain = Drain::Full;
         let dirty = if let Some(Action::History(older)) = action {
             match source {
                 Source::Local(_) => {
@@ -589,7 +600,7 @@ impl Pane {
             }
         } else {
             if self.serial > 0 || matches!(source, Source::Remote(_)) {
-                source.wait(wake, !self.pending.is_empty(), &self.frames)?;
+                drain = source.wait(wake, !self.pending.is_empty(), &self.frames)?;
             }
             false
         };
@@ -627,7 +638,10 @@ impl Pane {
                         }
                     }
                 }
-                changed |= d.drain_desktop()?;
+                changed |= match drain {
+                    Drain::One => d.pump(Duration::ZERO)?,
+                    Drain::Full => d.drain_desktop()?,
+                };
                 let ended = d.ended();
                 if changed {
                     self.history_sequence += 1;
@@ -840,18 +854,44 @@ mod tests {
     }
 
     #[test]
-    fn streaming_wait_leaves_the_queue_edge_for_the_owner() -> Result<()> {
+    fn only_a_streaming_timeout_limits_reads_and_leaves_the_queue_edge_alone() -> Result<()> {
         let (mut reader, mut writer) = UnixStream::pair()?;
         reader.set_nonblocking(true)?;
+        assert_eq!(wait_for_input(reader.as_raw_fd())?, Drain::One);
         writer.write_all(b"x")?;
-        wait_for_input(reader.as_raw_fd())?;
+        assert_eq!(wait_for_input(reader.as_raw_fd())?, Drain::Full);
         let mut edge = [0];
         reader.read_exact(&mut edge)?;
         assert_eq!(&edge, b"x");
         drop(writer);
-        wait_for_input(reader.as_raw_fd())?;
+        assert_eq!(wait_for_input(reader.as_raw_fd())?, Drain::Full);
         assert_eq!(reader.read(&mut edge)?, 0);
         Ok(())
+    }
+
+    #[test]
+    fn a_streaming_pane_delivers_the_final_row_and_exit() -> Result<()> {
+        let mut p = pane(shell("seq -f '%.0f' 1 50000; printf tail; exit 23")?);
+        let (reader, _writer) = UnixStream::pair()?;
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let mut tail = false;
+        loop {
+            assert!(Instant::now() < deadline, "stream never finished");
+            let Some(frame) = p.step(reader.as_raw_fd(), None)? else {
+                continue;
+            };
+            // The final event can be a status-only patch.
+            tail |= frame["text"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row == "tail");
+            if frame["status"] == "ended" {
+                assert!(tail);
+                assert_eq!(frame["exit"], 23);
+                return Ok(());
+            }
+        }
     }
 
     #[test]
