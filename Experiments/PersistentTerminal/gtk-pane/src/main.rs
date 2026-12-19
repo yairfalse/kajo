@@ -1,7 +1,7 @@
-//! Standalone Linux direct-pane candidate. No VTE parser or generated VT stream.
+//! Standalone Linux pane candidate. No VTE parser or generated VT stream.
 use gtk::{gdk, glib, pango, prelude::*};
 use kajo_client_core::view::PaintedRow;
-use kajo_host::Direct;
+use kajo_host::{Direct, Hosted, PaneFrame as Frame};
 use std::{
     cell::{Cell, RefCell},
     collections::VecDeque,
@@ -28,8 +28,17 @@ enum Input {
 const CHUNK: usize = 8192;
 const SLOTS: usize = 32;
 
+#[derive(Default, PartialEq)]
+enum Access {
+    Connecting,
+    #[default]
+    Writable,
+    Ended,
+}
+
 #[derive(Default)]
 struct Inbox {
+    access: Access,
     pending: VecDeque<Input>,
     paused: bool,
     resize: Option<(u16, u16)>,
@@ -37,7 +46,10 @@ struct Inbox {
 
 impl Inbox {
     fn offer(&mut self, input: Input) -> bool {
-        if self.paused && !matches!(input, Input::Resize(..)) {
+        if self.access == Access::Ended
+            || ((self.access == Access::Connecting || self.paused)
+                && !matches!(input, Input::Resize(..)))
+        {
             return false;
         }
         if let Input::Text(bytes) = &input {
@@ -121,22 +133,61 @@ impl Inbox {
     }
 }
 
-#[derive(Clone, Default)]
-struct Frame {
-    rows: Vec<Arc<PaintedRow>>,
-    meta: [u16; 10],
-}
-
 type Latest = Arc<Mutex<Option<Frame>>>;
 
 #[cfg(test)]
 thread_local!(static TURNS: Cell<usize> = const { Cell::new(0) });
 
-fn run(rx: Inputs, latest: Latest, socket: UnixStream) -> Result<()> {
+fn attached(host: &mut Hosted, rx: Inputs, latest: Latest, mut socket: UnixStream) -> Result<()> {
+    while host.wait_for_activity(socket.as_fd())? {
+        if let Some(mut frame) = host.read_frame()? {
+            if let Some(message) = frame.notice.take() {
+                eprintln!("{message}");
+            }
+            let ended = frame.ended;
+            if ended {
+                rx.lock().unwrap().access = Access::Ended;
+            }
+            if !publish(&latest, &mut socket, frame)? || ended {
+                return Ok(());
+            }
+        }
+        if host.controls() {
+            let next = rx.lock().unwrap().pop(&mut socket)?;
+            match next {
+                Some(Input::Resize(w, h)) => host.resize(w, h)?,
+                Some(Input::Key(key)) => host.cursor_key(key)?,
+                Some(Input::Text(text)) => host.text(&text)?,
+                None => (),
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn run(handle: Option<String>, rx: Inputs, latest: Latest, socket: UnixStream) -> Result<()> {
+    if let Some(handle) = handle {
+        let mut host = Hosted::open(&handle)?;
+        let result = attached(&mut host, rx, latest, socket);
+        return result.and(host.detach());
+    }
     let shell = std::env::var_os("SHELL").unwrap_or_else(|| "/bin/sh".into());
     let mut cmd = Command::new(shell);
     cmd.arg("-i").env("TERM", "xterm-256color");
     drive(cmd, rx, latest, socket)
+}
+
+// Replace only complete frames. Unchanged rows share their allocation.
+fn publish(latest: &Latest, socket: &mut UnixStream, frame: Frame) -> Result<bool> {
+    let notify = latest.lock().unwrap().replace(frame).is_none();
+    if notify && let Err(e) = socket.write_all(&[1]) {
+        if matches!(e.kind(), ErrorKind::BrokenPipe | ErrorKind::ConnectionReset) {
+            return Ok(false);
+        }
+        return Err(e);
+    }
+    Ok(true)
 }
 
 fn drive(cmd: Command, rx: Inputs, latest: Latest, socket: UnixStream) -> Result<()> {
@@ -205,13 +256,8 @@ fn serve(mut direct: Direct, rx: Inputs, latest: Latest, mut socket: UnixStream)
                     frame.rows[y] = row;
                 }
             }
-            // Replace only complete frames. Unchanged rows share their allocation.
-            let notify = latest.lock().unwrap().replace(frame.clone()).is_none();
-            if notify && let Err(e) = socket.write_all(&[1]) {
-                if matches!(e.kind(), ErrorKind::BrokenPipe | ErrorKind::ConnectionReset) {
-                    return Ok(());
-                }
-                return Err(e);
+            if !publish(&latest, &mut socket, frame.clone())? {
+                return Ok(());
             }
             dirty = false;
         }
@@ -579,7 +625,8 @@ fn watch_frames(
     let pending = Rc::new(Cell::new(false));
     let finished = Rc::new(Cell::new(false));
     let painting = pending.clone();
-    let last = finished.clone();
+    let quit_after_draw = Rc::new(Cell::new(false));
+    let last = quit_after_draw.clone();
     let done = loop_.clone();
     area.set_draw_func(move |area, cr, _, _| {
         let cut = if painting.replace(false) {
@@ -612,6 +659,11 @@ fn watch_frames(
                 _ => (),
             }
             ended.set(true);
+            // Only a sequence-checked END leaves a hosted screen open.
+            if receiver.input.lock().unwrap().access == Access::Ended {
+                return glib::ControlFlow::Break;
+            }
+            quit_after_draw.set(true);
             if pending.get() {
                 // A minimized window may never draw the final frame.
                 let quit = done.clone();
@@ -628,7 +680,70 @@ fn watch_frames(
     }
 }
 
+fn attachment(args: &[std::ffi::OsString]) -> Result<Option<String>> {
+    match args {
+        [] => Ok(None),
+        [flag, handle] if flag == "--attach" && !handle.is_empty() => handle
+            .to_str()
+            .map(|s| Some(s.to_owned()))
+            .ok_or_else(|| Error::other("invalid attachment handle")),
+        _ => Err(Error::other(
+            "usage: kajo-gtk-pane [--attach HOST:RESOURCE:INCARNATION]",
+        )),
+    }
+}
+
+#[test]
+fn a_malformed_attachment_never_launches_a_local_shell() {
+    assert_eq!(attachment(&[]).unwrap(), None);
+    for args in [
+        vec!["--attach"],
+        vec!["--attach", ""],
+        vec!["typo", "id"],
+        vec!["--attach", "id", "extra"],
+    ] {
+        let args: Vec<_> = args.into_iter().map(Into::into).collect();
+        assert!(attachment(&args).is_err());
+    }
+    assert_eq!(
+        attachment(&["--attach".into(), "id".into()])
+            .unwrap()
+            .as_deref(),
+        Some("id")
+    );
+}
+
+#[test]
+fn only_geometry_can_wait_for_control_and_no_input_survives_end() {
+    let (viewer, mut worker) = Viewer::pair().unwrap();
+    viewer.input.lock().unwrap().access = Access::Connecting;
+    assert!(!viewer.offer(Input::Text(b"ignored".to_vec())));
+    assert!(viewer.offer(Input::Resize(72, 18)));
+    assert!(!viewer.offer(Input::Key(b'A')));
+    viewer.input.lock().unwrap().access = Access::Writable;
+    assert!(viewer.offer(Input::Text(vec![13])));
+    let mut queue = viewer.input.lock().unwrap();
+    assert!(matches!(
+        queue.pop(&mut worker).unwrap(),
+        Some(Input::Resize(72, 18))
+    ));
+    assert!(matches!(queue.pop(&mut worker).unwrap(), Some(Input::Text(v)) if v == [13]));
+    assert!(queue.pending.is_empty());
+    queue.access = Access::Ended;
+    drop(queue);
+    assert!(!viewer.offer(Input::Resize(80, 24)));
+    assert!(!viewer.offer(Input::Text(vec![13])));
+}
+
 fn main() -> glib::ExitCode {
+    let handle = match attachment(&std::env::args_os().skip(1).collect::<Vec<_>>()) {
+        Ok(handle) => handle,
+        Err(e) => {
+            eprintln!("{e}");
+            return glib::ExitCode::FAILURE;
+        }
+    };
+    let hosted = handle.is_some();
     if let Err(e) = gtk::init() {
         eprintln!("{e}");
         return glib::ExitCode::FAILURE;
@@ -648,7 +763,11 @@ fn main() -> glib::ExitCode {
     metrics.set_font_description(Some(&pango::FontDescription::from_string("Monospace 12")));
     let (w, h) = metrics.pixel_size();
     let window = gtk::Window::builder()
-        .title("Kajo · Direct")
+        .title(if hosted {
+            "Kajo · Connecting"
+        } else {
+            "Kajo · Direct"
+        })
         .default_width(80 * w)
         .default_height(24 * h)
         .child(&content)
@@ -664,7 +783,10 @@ fn main() -> glib::ExitCode {
     };
     let tx = Rc::new(viewer);
     let rx = tx.input.clone();
-    let owner = std::thread::spawn(move || run(rx, output, socket));
+    if hosted {
+        rx.lock().unwrap().access = Access::Connecting;
+    }
+    let owner = std::thread::spawn(move || run(handle, rx, output, socket));
     let sender = tx.clone();
     let size = Cell::new((0, 0));
     area.connect_resize(move |_, width, height| {
@@ -697,6 +819,10 @@ fn main() -> glib::ExitCode {
     let sender = tx.clone();
     let banner = resume.clone();
     im.connect_commit(move |_, s| {
+        if sender.input.lock().unwrap().access != Access::Writable {
+            gdk::Display::default().unwrap().beep();
+            return;
+        }
         let accepted = if s.len() > CHUNK {
             sender.input.lock().unwrap().paused = true;
             false
@@ -709,8 +835,21 @@ fn main() -> glib::ExitCode {
         }
     });
     let sender = tx.clone();
+    let pane = window.downgrade();
     keys.connect_key_pressed(move |_, key, _, state| {
         use gdk::Key;
+        if hosted
+            && matches!(key, Key::D | Key::d)
+            && state.contains(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::SHIFT_MASK)
+        {
+            if let Some(window) = pane.upgrade() {
+                window.close();
+            }
+            return glib::Propagation::Stop;
+        }
+        if sender.input.lock().unwrap().access != Access::Writable {
+            return glib::Propagation::Stop;
+        }
         if matches!(key, Key::R | Key::r)
             && state.contains(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::SHIFT_MASK)
         {
@@ -755,8 +894,26 @@ fn main() -> glib::ExitCode {
     window.present();
     area.grab_focus();
     let visible = RefCell::new(Frame::default());
+    let pane = window.downgrade();
+    let input = tx.input.clone();
     watch_frames(&loop_, &area, &tx, latest, move |area, cr, cut| {
         if let Some(cut) = cut {
+            if hosted {
+                let mut queue = input.lock().unwrap();
+                if cut.ended || queue.access == Access::Connecting {
+                    if !cut.ended {
+                        queue.access = Access::Writable;
+                    }
+                    drop(queue);
+                    if let Some(window) = pane.upgrade() {
+                        window.set_title(Some(if cut.ended {
+                            "Kajo · Hosted — Ended"
+                        } else {
+                            "Kajo · Hosted"
+                        }));
+                    }
+                }
+            }
             im.set_cursor_location(&gdk::Rectangle::new(
                 i32::from(cut.meta[2]) * w,
                 i32::from(cut.meta[3]) * h,

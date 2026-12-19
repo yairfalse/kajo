@@ -38,135 +38,6 @@ fn history_event(page: std::result::Result<HistoryPage, HistoryError>) -> Value 
     }
 }
 
-struct Hosted {
-    link: Option<Link>,
-    wake: UnixStream,
-    rx: mpsc::Receiver<Tagged>,
-    core: Session,
-    generation: u64,
-    renew: Instant,
-    notice: Option<String>,
-    page: Option<Value>,
-    previous: Vec<Arc<view::PaintedRow>>,
-}
-impl Hosted {
-    fn open(handle: &str) -> Result<Self> {
-        let (notify, wake) = UnixStream::pair()?;
-        wake.set_nonblocking(true)?;
-        let (tx, rx) = mpsc::sync_channel(8);
-        let mut core = Session::default();
-        let generation = core.attach();
-        let mut child = Command::new(env::current_exe()?.with_file_name("kajo-host"))
-            .arg("rpc")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()?;
-        // Swift's process does not run Rust's SIGPIPE initialization. Suppress
-        // it only on our pipe, including the very first handshake write.
-        let fd = child.stdin.as_ref().unwrap().as_raw_fd();
-        if unsafe { libc::fcntl(fd, libc::F_SETNOSIGPIPE, 1) } == -1
-            || unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) } == -1
-        {
-            let err = std::io::Error::last_os_error();
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(err);
-        }
-        let mut link = link_child(child, handle, "control", generation, &tx, &notify)?;
-        core.asking_features();
-        if let Err(e) = send(link.writer(), FEATURES, ASK_HISTORY, REPEAT_TOTAL_V1) {
-            let _ = link.finish();
-            return Err(e);
-        }
-        Ok(Self {
-            link: Some(link),
-            wake,
-            rx,
-            core,
-            generation,
-            renew: Instant::now(),
-            notice: None,
-            page: None,
-            previous: Vec::new(),
-        })
-    }
-    fn send(&mut self, op: u8, bytes: &[u8]) -> Result<()> {
-        if !self.core.controls() {
-            return Err(bad("hosted pane has no control"));
-        }
-        let link = self.link.as_mut().unwrap();
-        let writer = link.w.as_mut().ok_or_else(|| bad("relay input closed"))?;
-        if send(writer, op, 0, bytes).is_err() {
-            // A nonblocking write may have sent just a frame prefix. Never
-            // append RELEASE (or any other frame) to that unfinished payload.
-            drop(link.w.take());
-            // The input pipe can close before the final screen arrives.
-            // The CLI's drain checks the sequence and requires an actual END.
-            if !drain_end(&self.rx, self.generation, &mut self.core, self.generation)? {
-                return Err(bad("Relay write failed; input delivery unknown."));
-            }
-        }
-        Ok(())
-    }
-    fn receive(&mut self) -> Result<bool> {
-        if self.core.controls() && self.renew.elapsed() >= Duration::from_secs(1) {
-            self.send(RENEW, &[])?;
-            self.renew = Instant::now();
-        }
-        if matches!(self.core.replica.status(), view::Status::Ended { .. }) {
-            return Ok(true);
-        }
-        let mut changed = false;
-        for _ in 0..8 {
-            match self.wake.read(&mut [0]) {
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                Ok(1) => (),
-                _ => return Err(bad("host disconnected; delivery unknown")),
-            }
-            let (n, f) = self.rx.recv().map_err(|_| bad("host disconnected"))?;
-            let (k, seq, p) = f.map_err(|_| bad("host disconnected; delivery unknown"))?;
-            if k == ERR && self.core.acknowledged_role().is_none() {
-                return Err(bad(&format!("Could not take control: {}", clean(&p))));
-            }
-            match self.core.frame(n, k, seq, &p) {
-                Event::Screen => changed = true,
-                Event::Features => changed = true,
-                Event::Page => {
-                    if let Some(result) = self.core.history.receive(&p, None) {
-                        self.page = Some(history_event(result));
-                    }
-                }
-                Event::Role(_) if self.core.controls() => changed = true,
-                Event::End => return Ok(true),
-                Event::Refusal(_) => {
-                    self.notice = Some(format!("Host input may be partial. {}", clean(&p)));
-                }
-                Event::Lost(_, why) => {
-                    return Err(bad(&format!(
-                        "Disconnected; input delivery unknown. {}",
-                        clean(why.as_bytes())
-                    )));
-                }
-                Event::Role(_) => return Err(bad("Control lost; input delivery unknown.")),
-                _ => (),
-            }
-        }
-        Ok(changed && self.core.controls())
-    }
-}
-impl Drop for Hosted {
-    fn drop(&mut self) {
-        if let Some(mut link) = self.link.take() {
-            if self.core.controls()
-                && let Some(writer) = link.w.as_mut()
-            {
-                let _ = send(writer, RELEASE, 0, &[]);
-            }
-            let _ = link.finish();
-        }
-    }
-}
-
 enum Source {
     Local(Direct),
     Remote(Box<Hosted>),
@@ -702,7 +573,7 @@ impl Pane {
             Source::Remote(h) => {
                 let ready = h.receive()?;
                 notice = h.notice.take();
-                page = h.page.take();
+                page = h.page.take().map(history_event);
                 if !ready {
                     return Ok((notice.is_some() || page.is_some())
                         .then(|| json!({"notice":notice,"history":page})));
