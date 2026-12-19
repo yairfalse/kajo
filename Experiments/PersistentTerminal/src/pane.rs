@@ -876,6 +876,36 @@ mod tests {
     }
 
     #[test]
+    fn a_streaming_timeout_reads_the_last_block_before_consuming_eof() -> Result<()> {
+        // Darwin can hold the shell in close until its PTY is drained.
+        // Use a stream pair to queue data and EOF together deterministically.
+        let mut direct = shell("exit 23")?;
+        let end = Instant::now() + Duration::from_secs(3);
+        while direct.status()?.is_none() {
+            assert!(Instant::now() < end);
+            thread::sleep(Duration::from_millis(1));
+        }
+        let (master, mut writer) = UnixStream::pair()?;
+        master.set_nonblocking(true)?;
+        writer.write_all(b"last")?;
+        drop(writer);
+        direct.desktop().master = std::os::fd::OwnedFd::from(master).into();
+        let mut p = pane(direct);
+        let (reader, _writer) = UnixStream::pair()?;
+        // Start inside an existing frame, with ample slack on a busy host.
+        p.serial = 1;
+        p.frames.damage = Damage::Output;
+        p.frames.output_turns = 4;
+        p.frames.next = Some(Instant::now() + Duration::from_secs(3));
+        assert!(p.step(reader.as_raw_fd(), None)?.is_none());
+        let frame = p.step(reader.as_raw_fd(), None)?.unwrap();
+        assert_eq!(frame["text"][0], "last");
+        assert_eq!(frame["status"], "ended");
+        assert_eq!(frame["exit"], 23);
+        Ok(())
+    }
+
+    #[test]
     fn a_streaming_pane_delivers_the_final_row_and_exit() -> Result<()> {
         let mut direct = shell("seq -f '%.0f' 1 50000 && printf tail && exit 23")?;
         let deadline = Instant::now() + Duration::from_secs(8);
