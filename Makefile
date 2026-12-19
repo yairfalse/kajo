@@ -27,14 +27,29 @@ persistent: cli
 	$(CARGO) build --locked --release --manifest-path Experiments/PersistentTerminal/Cargo.toml
 	install -m 755 "$(CARGO_TARGET_DIR)/release/kajo-host" .build/kajo-host
 
+.PHONY: check-gtk-pane
+GTK_PANE = Experiments/PersistentTerminal/gtk-pane/Cargo.toml
+check-gtk-pane:
+	$(CARGO) fmt --check --manifest-path $(GTK_PANE)
+ifeq ($(shell uname -s),Linux)
+	$(CARGO) clippy --locked --manifest-path $(GTK_PANE) --all-targets -- -D warnings
+
+.PHONY: test-gtk-pane
+test-gtk-pane: check-gtk-pane
+	@test -n "$(KAJO_VT_LIB_DIR)" || { echo 'Set KAJO_VT_LIB_DIR to the pinned library directory.' >&2; exit 2; }
+	$(CARGO) build --locked --manifest-path $(GTK_PANE)
+	$(CARGO) test --locked --manifest-path $(GTK_PANE)
+
+persistent-test: test-gtk-pane
+endif
+
 # On macOS the live gate also runs the small Mac app's self-test, so it builds it first.
 ifeq ($(shell uname -s),Darwin)
-persistent-test: client-app
+persistent-test: client-app check-gtk-pane
 endif
 persistent-test:
 	@test -n "$(KAJO_VT_LIB_DIR)" || { echo 'Provision .build/persistent-vt with the verified engine before running the live gate.' >&2; exit 2; }
 	$(CARGO) fmt --check --all --manifest-path Experiments/PersistentTerminal/Cargo.toml
-	$(CARGO) fmt --check --manifest-path Experiments/PersistentTerminal/gtk-pane/Cargo.toml
 	rustfmt --edition 2024 --check Experiments/PersistentTerminal/src/engine.rs Experiments/PersistentTerminal/validation/*.rs
 	$(CARGO) clippy --locked --workspace --all-targets --manifest-path Experiments/PersistentTerminal/Cargo.toml -- -D warnings
 	$(CARGO) build --locked --bin kajo

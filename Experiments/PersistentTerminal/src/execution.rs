@@ -434,6 +434,12 @@ impl Direct {
         // A pasted delimiter must never be able to end the bracket early.
         self.idle()?.paste_bytes(text)
     }
+    /// Encode a cursor key once for the same nonblocking suffix handling
+    /// as text. Never re-encode partially written keys after a mode change.
+    pub fn cursor_bytes(&mut self, key: u8) -> Result<Vec<u8>> {
+        self.idle()?.key_bytes(&[key])
+    }
+
     /// A cursor key (A/B/C/D/H/F).
     pub fn key(&mut self, key: &[u8]) -> Result<()> {
         if key.len() != 1 {

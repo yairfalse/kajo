@@ -8,7 +8,7 @@ use std::{
     process::Command,
     rc::Rc,
     sync::{Arc, Mutex, mpsc},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 enum Input {
@@ -29,12 +29,20 @@ fn run(rx: mpsc::Receiver<Input>, latest: Latest, close: mpsc::Receiver<()>) -> 
     let shell = std::env::var_os("SHELL").unwrap_or_else(|| "/bin/sh".into());
     let mut cmd = Command::new(shell);
     cmd.arg("-i").env("TERM", "xterm-256color");
+    drive(cmd, rx, latest, close)
+}
+
+fn drive(
+    cmd: Command,
+    rx: mpsc::Receiver<Input>,
+    latest: Latest,
+    close: mpsc::Receiver<()>,
+) -> Result<()> {
     let mut direct = Direct::spawn(cmd)?;
     let mut frame = Frame::default();
     let mut dirty = true;
     let mut suffix = Vec::new();
     let mut offset = 0;
-    let mut since = Instant::now();
     loop {
         if close.try_recv().is_ok() {
             return Ok(());
@@ -45,20 +53,21 @@ fn run(rx: mpsc::Receiver<Input>, latest: Latest, close: mpsc::Receiver<()>) -> 
                     direct.resize(w, h)?;
                     dirty = true;
                 }
-                Ok(Input::Key(key)) => direct.key(&[key])?,
+                Ok(Input::Key(key)) => {
+                    suffix = direct.cursor_bytes(key)?;
+                    offset = 0;
+                }
                 Ok(Input::Text(text)) => {
                     suffix = text;
                     offset = 0;
-                    since = Instant::now();
                 }
                 Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
                 Err(mpsc::TryRecvError::Empty) => (),
             }
         }
         if offset < suffix.len() {
-            if since.elapsed() >= Duration::from_secs(1) {
-                return Err(Error::other(format!("input stalled after {offset} bytes")));
-            }
+            // A busy program is not a failed shell. Keep pumping its output;
+            // bounded admission and the independent close signal still apply.
             offset += direct.try_input(&suffix[offset..])?;
         }
         dirty |= direct.pump(Duration::from_millis(5))?;
@@ -97,6 +106,49 @@ unsafe extern "C" {
     fn pango_cairo_show_layout(
         cr: *mut gtk::cairo::ffi::cairo_t,
         layout: *mut pango::ffi::PangoLayout,
+    );
+}
+
+#[test]
+fn a_shell_that_stops_reading_keeps_its_session_and_gets_one_application_cursor_key() {
+    let mut cmd = Command::new("/bin/sh");
+    // timeout normally puts dd in a background process group, where a
+    // terminal read would suspend it with SIGTTIN.
+    cmd.args(["-c", r"stty raw -echo; printf '\033[?1hREADY'; sleep 2; timeout --foreground 5 dd bs=1 count=65539 status=none | od -An -tx1"]);
+    let latest = Latest::default();
+    let output = latest.clone();
+    let (tx, rx) = mpsc::sync_channel(32);
+    let (_closing, close) = mpsc::channel();
+    let worker = std::thread::spawn(move || drive(cmd, rx, output, close));
+    let shown = |needle: &str| {
+        latest
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|frame| frame.rows.iter().any(|row| row.text.contains(needle)))
+    };
+    let until = std::time::Instant::now() + Duration::from_secs(3);
+    while !shown("READY") {
+        assert!(std::time::Instant::now() < until, "shell never ready");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    for _ in 0..8 {
+        tx.send(Input::Text(vec![b'x'; 8192])).unwrap();
+    }
+    tx.send(Input::Key(b'A')).unwrap();
+    worker.join().unwrap().unwrap();
+    assert!(
+        shown("1b 4f 41"),
+        "expected one application-mode Up after the backlogged text: {:?}",
+        latest
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .rows
+            .iter()
+            .map(|r| r.text.trim_end())
+            .collect::<Vec<_>>()
     );
 }
 

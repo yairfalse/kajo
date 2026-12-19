@@ -398,7 +398,7 @@
     },
     {
       "name": "persistent-static",
-      "run": "cargo fmt --check --manifest-path Experiments/PersistentTerminal/gtk-pane/Cargo.toml && cargo fmt --check --all --manifest-path Experiments/PersistentTerminal/Cargo.toml && rustfmt --edition 2024 --check Experiments/PersistentTerminal/src/engine.rs Experiments/PersistentTerminal/validation/*.rs && cargo clippy --locked --workspace --all-targets --manifest-path Experiments/PersistentTerminal/Cargo.toml -- -D warnings",
+      "run": "make check-gtk-pane && cargo fmt --check --all --manifest-path Experiments/PersistentTerminal/Cargo.toml && rustfmt --edition 2024 --check Experiments/PersistentTerminal/src/engine.rs Experiments/PersistentTerminal/validation/*.rs && cargo clippy --locked --workspace --all-targets --manifest-path Experiments/PersistentTerminal/Cargo.toml -- -D warnings",
       "inputs": [
         "Experiments/PersistentTerminal/Cargo.lock",
         "Experiments/PersistentTerminal/Cargo.toml",
