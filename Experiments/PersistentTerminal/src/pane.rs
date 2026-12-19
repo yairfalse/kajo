@@ -314,10 +314,43 @@ enum Damage {
 struct Frames {
     next: Option<Instant>,
     damage: Damage,
+    // Both early frames can be queued output. During a flood only,
+    // pull one more projection forward, without waking a quiet PTY.
+    recheck: Option<Instant>,
+    reserve_draw: bool,
+    last_activity: (u64, u16),
+    late_check: Option<Instant>,
 }
 
 impl Frames {
     const BATCH: Duration = Duration::from_micros(50);
+
+    // A repeating partial repaint suggests the same stream is still
+    // scrolling. A changed footprint is not an echo acknowledgement,
+    // but it's a reason to stop spending extra frames on this write.
+    fn presented(&mut self, now: Instant, rows: u64, height: u16, cursor: u16) -> bool {
+        // A cut between text and newline can include the cursor's row
+        // or leave it blank. Compare activity, not the exact paint list.
+        // A moving cursor damages both its old and new rows; require
+        // a stable cursor row too, even if those two dirty bits repeat.
+        let cursor_bit = 1u64 << cursor;
+        let rows = rows | cursor_bit;
+        let activity = (rows, cursor);
+        let previous = std::mem::replace(&mut self.last_activity, activity);
+        if activity != previous || rows == cursor_bit || rows == (1u64 << height) - 1 {
+            self.late_check = None;
+        }
+        // Scheduling is not delivery: another write can replace next
+        // before the deadline. Keep capping until due or activity changes.
+        self.late_check = self.late_check.filter(|at| now < *at);
+        if let Some(at) = self.late_check
+            && self.next.is_some_and(|next| at < next)
+        {
+            self.next = Some(at);
+            return true;
+        }
+        false
+    }
 
     fn coalesce(&self) -> bool {
         matches!(self.damage, Damage::AwaitingRead { coalesce: true, .. })
@@ -342,6 +375,17 @@ impl Frames {
     }
 
     fn after_write(&mut self, now: Instant, output: bool) -> bool {
+        self.reserve_draw = false;
+        // Only pending output establishes a flood. Writes queued behind
+        // this one must neither cancel the first check nor move it later.
+        if self.damage == Damage::Output && self.recheck.is_none_or(|at| at <= now) {
+            // A previous late check may fall before this early check.
+            // Keep both: the intervening frame can predate the new echo.
+            self.recheck = Some(now + Duration::from_millis(2));
+            if self.late_check.is_none_or(|at| at <= now) {
+                self.late_check = Some(now + Duration::from_micros(5500));
+            }
+        }
         // During a burst even a read just after writing can contain
         // older output. Pull the next frame forward to gather the echo.
         // Without a fresh read the pending damage definitely predates
@@ -389,6 +433,7 @@ impl Frames {
     }
 
     fn ready(&mut self, now: Instant, output: bool, urgent: bool) -> bool {
+        self.reserve_draw = false;
         if output {
             self.damage = match self.damage {
                 Damage::AwaitingRead { until, .. } if now < until => Damage::AfterWrite,
@@ -410,6 +455,16 @@ impl Frames {
             Damage::Output if !urgent => Some(now + Duration::from_millis(8)),
             _ => None,
         };
+        // Keep the absolute cap until it is reached, even if queued
+        // writes cause intervening projections. Never defer an immediate
+        // read or let even a short batch overrun the original check.
+        self.recheck = self.recheck.filter(|at| now < *at);
+        if let (Some(next), Some(at)) = (self.next, self.recheck)
+            && at <= next
+        {
+            self.next = Some(at);
+            self.reserve_draw = true;
+        }
         damage != Damage::Clean
     }
 }
@@ -499,6 +554,7 @@ impl Pane {
         let mut exit = None;
         let mut reaped = false;
         let mut title_changed = false;
+        let mut reserve_late = false;
         let (pid, shape, ended, m) = match source {
             Source::Local(d) => {
                 let running = d.desktop().status.is_none();
@@ -567,6 +623,8 @@ impl Pane {
                     title_changed = true;
                 }
                 let cut = d.present()?;
+                let meta = cut.grid.meta;
+                reserve_late = self.frames.presented(now, cut.damage, meta[1], meta[3]);
                 for y in cut.repaint() {
                     let row = view::PaintedRow::at(cut.grid, y)
                         .ok_or_else(|| bad("invalid paint damage"))?;
@@ -630,6 +688,11 @@ impl Pane {
         // before we've had a chance to gather the response.
         if self.frames.coalesce() {
             event["coalesce"] = true.into();
+        }
+        if reserve_late {
+            event["reserve_draw"] = "late".into();
+        } else if self.frames.reserve_draw {
+            event["reserve_draw"] = "early".into();
         }
         Ok(Some(event))
     }
@@ -799,6 +862,180 @@ mod tests {
         // full frame interval waiting for it, or unpace the whole flood.
         assert!(frames.ready(due + Duration::from_micros(100), true, false));
         assert!(!frames.ready(due + Duration::from_millis(1), true, false));
+    }
+
+    #[test]
+    fn late_reader_gets_one_more_frame_only_while_the_same_region_scrolls() {
+        let t = Instant::now();
+        let write = t + Duration::from_millis(1);
+        let at = |us| write + Duration::from_micros(us);
+        for (before, first, check, late) in [
+            (0b110, 0b110, 0b110, true),
+            (0b010, 0b110, 0b010, true),
+            (0b110, 0b010, 0b110, true),
+            (0b100, 0b100, 0b100, false),
+            (0b110, 0b111, 0b110, false),
+            (0b110, 0b110, 0b111, false),
+            (0b111, 0b111, 0b111, false),
+            (0, 0, 0, false),
+        ] {
+            let mut frames = Frames::default();
+            assert!(frames.ready(t, true, false));
+            assert!(!frames.presented(t, before, 3, 2));
+            assert!(!frames.ready(t, true, false));
+            assert!(!frames.after_write(write, true));
+            for us in [250, 700] {
+                assert!(frames.ready(at(us), true, false));
+                assert!(!frames.presented(at(us), first, 3, 2));
+            }
+            assert!(frames.ready(at(2000), true, false));
+            assert_eq!(frames.presented(at(2000), check, 3, 2), late);
+            assert_eq!(frames.timeout(at(2000), 500), 500);
+            assert!(!frames.ready(at(5499), true, false));
+            assert_eq!(frames.ready(at(5500), true, false), late);
+            if late {
+                assert!(!frames.presented(at(5500), check, 3, 2));
+                assert!(!frames.ready(at(13499), true, false));
+                assert!(frames.ready(at(13500), false, false));
+            }
+        }
+    }
+
+    #[test]
+    fn a_cursor_bouncing_between_rows_is_not_a_scrolling_region() {
+        let t = Instant::now();
+        let mut frames = Frames::default();
+        assert!(frames.ready(t, true, false));
+        assert!(!frames.presented(t, 0b110, 3, 1));
+        assert!(!frames.ready(t, true, false));
+        let write = t + Duration::from_millis(1);
+        assert!(!frames.after_write(write, true));
+        // The painter must refresh both the old and new cursor rows.
+        for (us, cursor) in [(250, 2), (700, 1), (2000, 2)] {
+            let now = write + Duration::from_micros(us);
+            assert!(frames.ready(now, true, false));
+            assert!(!frames.presented(now, 0b110, 3, cursor));
+        }
+        assert!(!frames.ready(write + Duration::from_micros(5500), true, false));
+    }
+
+    #[test]
+    fn another_write_cannot_postpone_a_reserved_late_frame() {
+        let t = Instant::now();
+        let at = |us: u64| t + Duration::from_micros(1000 + us);
+        for (pending, second) in [(false, 2100), (true, 2100), (true, 4500)] {
+            let mut frames = Frames::default();
+            assert!(frames.ready(t, true, false));
+            assert!(!frames.presented(t, 0b110, 3, 2));
+            assert!(!frames.ready(t, true, false));
+            assert!(!frames.after_write(at(0), true));
+            for us in [250, 700, 2000] {
+                assert!(frames.ready(at(us), true, false));
+                assert_eq!(frames.presented(at(us), 0b110, 3, 2), us == 2000);
+            }
+            if pending {
+                assert!(!frames.ready(at(second - 1), true, false));
+            }
+            assert!(!frames.after_write(at(second), true));
+            for us in [second + 250, second + 700] {
+                assert!(frames.ready(at(us), true, false));
+                frames.presented(at(us), 0b110, 3, 2);
+            }
+            if pending && second == 2100 {
+                assert!(frames.ready(at(4100), true, false));
+                frames.presented(at(4100), 0b110, 3, 2);
+            }
+            assert!(!frames.ready(at(5499), true, false));
+            assert!(frames.ready(at(5500), false, false));
+            assert!(!frames.presented(at(5500), 0b110, 3, 2));
+            if second == 4500 {
+                // A late frame for the first key can precede the second echo.
+                assert!(frames.reserve_draw);
+                assert!(!frames.ready(at(5800), true, false));
+                assert!(frames.ready(at(6500), false, false));
+                assert!(!frames.reserve_draw);
+            }
+        }
+    }
+
+    #[test]
+    fn two_early_flood_frames_can_both_precede_the_child_read() {
+        let t = Instant::now();
+        let mut frames = Frames::default();
+        assert!(frames.ready(t, true, false));
+        assert!(!frames.ready(t, true, false));
+        let write = t + Duration::from_millis(1);
+        assert!(!frames.after_write(write, true));
+        // The program keeps printing for a millisecond before it reads
+        // the key. Both of these frames are necessarily older output.
+        assert!(frames.ready(write + Duration::from_micros(250), true, false));
+        assert!(frames.ready(write + Duration::from_micros(700), true, false));
+        assert!(frames.reserve_draw);
+        assert_eq!(frames.timeout(write + Duration::from_millis(1), 500), 500);
+        assert!(!frames.ready(write + Duration::from_micros(1100), true, false));
+        let check = write + Duration::from_millis(2);
+        assert!(frames.ready(check, false, false));
+        assert!(!frames.reserve_draw);
+        // The extra chance is consumed once. Resume the flood limit.
+        assert!(!frames.ready(check + Duration::from_millis(7), true, false));
+        assert!(frames.ready(check + Duration::from_millis(8), false, false));
+    }
+
+    #[test]
+    fn queued_writes_keep_the_first_flood_recheck_without_renewing_it() {
+        let t = Instant::now();
+        let write = t + Duration::from_millis(1);
+        for count in 2..=16 {
+            let mut frames = Frames::default();
+            assert!(frames.ready(t, true, false));
+            assert!(!frames.ready(t, true, false));
+            assert!(!frames.after_write(write, true));
+            // A second queued action flushes the pending frame, but
+            // neither write has been read by the child yet.
+            assert!(frames.after_write(write + Duration::from_micros(100), true));
+            assert!(frames.coalesce());
+            if count == 2 {
+                assert!(frames.ready(write + Duration::from_micros(400), true, false));
+            } else {
+                for n in 3..=count {
+                    assert!(frames.after_write(write + Duration::from_micros(50 * n), true));
+                }
+            }
+            assert!(frames.ready(write + Duration::from_micros(900), true, false));
+            assert!(frames.reserve_draw, "{count} queued writes");
+            assert!(!frames.ready(write + Duration::from_micros(1500), true, false));
+            assert!(frames.ready(write + Duration::from_millis(2), false, false));
+            assert!(!frames.reserve_draw);
+        }
+    }
+
+    #[test]
+    fn a_write_after_the_draw_reservation_cannot_postpone_the_original_check() {
+        let t = Instant::now();
+        let write = t + Duration::from_millis(1);
+        for late in [false, true] {
+            let mut frames = Frames::default();
+            assert!(frames.ready(t, true, false));
+            assert!(!frames.ready(t, true, false));
+            assert!(!frames.after_write(write, true));
+            let at = |us| write + Duration::from_micros(us);
+            assert!(frames.ready(at(250), true, false));
+            assert!(frames.ready(at(700), true, false));
+            assert!(frames.reserve_draw);
+            assert!(!frames.ready(at(800), true, false));
+            if late {
+                assert!(frames.after_write(at(1900), true));
+                assert!(frames.ready(at(1990), true, false));
+            } else {
+                assert!(!frames.after_write(at(1000), true));
+                assert!(frames.ready(at(1250), true, false));
+                assert!(frames.ready(at(1500), true, false));
+            }
+            assert!(!frames.ready(at(1999), true, false));
+            assert!(frames.ready(at(2000), false, false));
+            assert!(!frames.reserve_draw);
+            assert!(!frames.ready(at(3000), true, false));
+        }
     }
 
     #[test]

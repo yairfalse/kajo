@@ -1,18 +1,44 @@
 import AppKit
 
+enum PaneFlood: String {
+    case immediate = "--pane-flood-child"
+    case lag = "--pane-lag-child"
+    case backlog = "--pane-backlog-child"
+    case late = "--pane-late-child"
+
+    func minimumWait(after keys: Int) -> UInt64 {
+        switch self {
+        case .immediate: 0
+        case .lag: 4_000_000
+        case .backlog: 1_000_000
+        // Alternate the two observed readable-to-read delays during scrolling.
+        case .late: keys.isMultiple(of: 2) ? 1_968_000 : 4_568_000
+        }
+    }
+}
+
 // Disposable foreground program for --native-load=same. One writer owns
 // the whole stream: scrolling output cannot split an echo escape sequence.
-func runPaneFloodChild(lag: Bool) throws {
+func runPaneFloodChild(_ child: PaneFlood) throws {
+    let backlog = child == .backlog || child == .late
+    let lag = child == .lag
     var mode = termios()
     guard tcgetattr(STDIN_FILENO, &mode) == 0, mode.c_lflag & tcflag_t(ICANON | ECHO) == 0,
           isatty(STDOUT_FILENO) == 1 else { throw KajoError("Expected the probe PTY") }
     let output = FileHandle.standardOutput
     try output.write(contentsOf: Data("\u{1b}[2J\u{1b}[Hready\u{1b}[2;r\u{1b}[2;1H".utf8))
     var line = 0, echo = ""
+    var pending: UInt64?
     let end = ContinuousClock.now.advanced(by: .seconds(15))
     while ContinuousClock.now < end {
         var readable: UInt64?
-        if lag {
+        if backlog, let since = pending {
+            // Keep scrolling while the key sits unread on the PTY.
+            if DispatchTime.now().uptimeNanoseconds - since >= child.minimumWait(after: echo.utf8.count) {
+                readable = since
+                pending = nil
+            }
+        } else if lag || backlog {
             // Model a busy program finishing output before servicing a key.
             // Poll rather than read so the byte stays on the PTY throughout.
             var fd = pollfd(fd: STDIN_FILENO, events: Int16(POLLIN), revents: 0)
@@ -20,14 +46,18 @@ func runPaneFloodChild(lag: Bool) throws {
             guard result >= 0 else { throw KajoError("Flood poll failed") }
             if result > 0 {
                 guard fd.revents == POLLIN else { throw KajoError("Lost probe input") }
-                readable = DispatchTime.now().uptimeNanoseconds
-                line += 1
-                try output.write(contentsOf: Data("\(line)\n".utf8))
-                Thread.sleep(forTimeInterval: 0.004)
+                if backlog {
+                    pending = DispatchTime.now().uptimeNanoseconds
+                } else {
+                    readable = DispatchTime.now().uptimeNanoseconds
+                    line += 1
+                    try output.write(contentsOf: Data("\(line)\n".utf8))
+                    Thread.sleep(forTimeInterval: 0.004)
+                }
             }
         }
         var byte: UInt8 = 0
-        let n = lag && readable == nil ? 0 : Darwin.read(STDIN_FILENO, &byte, 1)
+        let n = (lag || backlog) && readable == nil ? 0 : Darwin.read(STDIN_FILENO, &byte, 1)
         let received = DispatchTime.now().uptimeNanoseconds
         guard n >= 0, readable == nil || n == 1 else { throw KajoError("Flood read failed") }
         var batch = ""
@@ -58,6 +88,28 @@ func checkEchoDraws() throws {
             throw KajoError("Incorrect fast draw for a reader delayed by \(delay) ms")
         }
     }
+    for (delay, expected) in [(2, true), (8, false)] {
+        draws.submitted(true, direct: true, at: start)
+        guard draws.take(at: start),
+              draws.take(at: start.advanced(by: .milliseconds(1)), reserve: .early),
+              draws.take(at: start.advanced(by: .milliseconds(delay)), reserve: .early) == expected,
+              !draws.pending else { throw KajoError("Flood recheck renewed the draw window") }
+    }
+    for (delay, expected) in [(6, true), (8, false)] {
+        draws.submitted(true, direct: true, at: start)
+        guard draws.take(at: start),
+              draws.take(at: start.advanced(by: .milliseconds(1)), reserve: .early),
+              draws.take(at: start.advanced(by: .milliseconds(2)), reserve: .late),
+              draws.take(at: start.advanced(by: .milliseconds(delay)), reserve: .late) == expected,
+              !draws.pending else { throw KajoError("Incorrect late flood draw or renewed window") }
+    }
+    // A previous write's late check can precede this write's early one.
+    draws.submitted(true, direct: true, at: start)
+    guard draws.take(at: start),
+          draws.take(at: start.advanced(by: .microseconds(700)), reserve: .late),
+          draws.take(at: start.advanced(by: .milliseconds(1)), reserve: .early),
+          draws.take(at: start.advanced(by: .milliseconds(2)), reserve: .late),
+          !draws.pending else { throw KajoError("Overlapping writes lost or renewed a draw") }
     draws.submitted(true, direct: false, at: start)
     guard draws.take(at: start), !draws.take(at: start) else { throw KajoError("Hosted follow-up") }
     draws.submitted(true, direct: true, at: start)
@@ -197,13 +249,18 @@ extension KajoApp {
             throw KajoError("Missing probe pane or executable")
         }
         try await wait("sized shell") { pane.atRequestedSize && pane.presented && pane.content.contains("%") }
-        let lag = load == "lag"
+        let child: PaneFlood = switch load {
+        case "late": .late
+        case "backlog": .backlog
+        case "lag": .lag
+        default: .immediate
+        }
+        let lag = child != .immediate
         guard let grid = pane.cut?.screen, grid.columns >= (lag ? 84 : 64), grid.rows >= 5,
               !executable.path.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains)
         else { throw KajoError("Invalid probe grid or path") }
         let path = executable.path.replacingOccurrences(of: "'", with: "'\\''")
-        let child = lag ? "--pane-lag-child" : "--pane-flood-child"
-        pane.text("stty -icanon -echo min 0 time 0 && exec '\(path)' \(child)\r")
+        pane.text("stty -icanon -echo min 0 time 0 && exec '\(path)' \(child.rawValue)\r")
         func line(_ frame: ScreenFrame) -> Int? {
             frame.text.dropFirst().dropLast().reversed().lazy.compactMap { Int($0) }.first
         }
@@ -285,7 +342,7 @@ extension KajoApp {
                 for j in 3...6 { row += " \((t[j] - t[j - 1]) / 1000)" }
             }
             if lag {
-                guard let readable, readable >= sent, read >= readable + 4_000_000 else {
+                guard let readable, readable >= sent, read >= readable + child.minimumWait(after: i - 1) else {
                     throw KajoError("Invalid slow reader at \(i)")
                 }
                 row += " \((readable - sent) / 1000) \((read - readable) / 1000)"
@@ -296,7 +353,7 @@ extension KajoApp {
     }
 
     private func verifyLoad(_ window: NSWindow, _ load: String) async throws {
-        if ["same", "draw", "deadline", "lag"].contains(load) {
+        if ["same", "draw", "deadline", "lag", "backlog", "late"].contains(load) {
             return try await verifySamePane(window, load: load)
         }
         if load == "fixed" { return try await verifyFixedOutput(window) }
