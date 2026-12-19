@@ -912,7 +912,9 @@ impl Registry {
                 lines.push("From: Kajo itself".into());
                 let selection = match id {
                     "builtin.inspect-commit" => Some("hexadecimal commit ID (7–64 digits)"),
-                    "builtin.open-file-reference" => Some("file path or path:line (up to 4096 bytes)"),
+                    "builtin.open-file-reference" => {
+                        Some("file path or path:line (up to 4096 bytes)")
+                    }
                     _ => None,
                 };
                 if let Some(required) = selection {
