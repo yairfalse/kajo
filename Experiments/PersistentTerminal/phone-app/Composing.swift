@@ -4,6 +4,111 @@
 // (client-app/SelfTest.swift); the tests bring their own.
 import Foundation
 
+/// One lane per attachment. No lock spans a binding call. Release can follow
+/// a request for control but a stalled write must never collect more typing.
+final class ActionLane: @unchecked Sendable {
+    private let lock = NSLock()
+    private let queue = DispatchQueue(label: "kajo.phone.input", qos: .userInitiated)
+    private let write: (SessionAction) throws -> Void
+    private let close: () -> Void
+    private var retired = false
+    private var inFlight: [SessionAction] = []
+    private var screen, control, receipt, writing: ContinuousClock.Instant?
+    private var failure: SessionEvent?
+
+    init(now: ContinuousClock.Instant = .now, write: @escaping (SessionAction) throws -> Void,
+         close: @escaping () -> Void) {
+        self.write = write
+        self.close = close
+        screen = now
+    }
+
+    func offer(_ action: SessionAction) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !retired else { throw Failure(why: "Not connected.") }
+        if case .release = action, inFlight.contains(where: {
+            switch $0 {
+            case .key, .submit: return true
+            default: return false
+            }
+        }) {
+            retireLocked()
+            return
+        }
+        if let prior = inFlight.last {
+            switch (prior, action) {
+            case (_, .release), (.release, .control): break
+            default: throw Failure(why: "Previous action still pending.")
+            }
+        }
+        guard inFlight.count < 3 else { throw Failure(why: "Previous action still pending.") }
+        if inFlight.isEmpty { writing = .now }
+        if case .control = action { control = .now }
+        if case .submit = action { receipt = .now }
+        inFlight.append(action)
+        queue.async { [self] in
+            guard !lock.withLock({ retired }) else { return }
+            let result = Result { try write(action) }
+            lock.withLock {
+                inFlight.removeFirst()
+                if inFlight.isEmpty { writing = nil }
+                if case .failure(let error) = result, !retired, failure == nil {
+                    let why = (error as? Failure)?.why ?? "The session did not accept the action."
+                    // submit throws only before admission. Once admitted the
+                    // binding emits exactly one receipt, including uncertainty.
+                    if case .submit = action {
+                        failure = SessionEvent(["event":"receipt", "state":"refused", "why":why])
+                        receipt = nil
+                    } else {
+                        failure = SessionEvent(["event":"disconnected", "retry":"backoff", "why":why])
+                    }
+                }
+            }
+        }
+    }
+
+    func takeFailure() -> SessionEvent? {
+        lock.withLock {
+            defer { failure = nil }
+            return failure
+        }
+    }
+
+    func observed(_ event: SessionEvent) {
+        lock.withLock {
+            switch event.kind {
+            case .screen where event.screen == .live || event.screen == .ended: screen = nil
+            case .role where event.controller: control = nil
+            case .refused where event.reason != .previous && event.reason != .lost: control = nil
+            case .receipt: receipt = nil
+            default: break
+            }
+        }
+    }
+
+    func expired(at now: ContinuousClock.Instant = .now) -> Bool {
+        lock.withLock {
+            [screen, control, receipt, writing].compactMap { $0 }.contains { now - $0 >= .seconds(10) }
+        }
+    }
+
+    func retire() {
+        lock.lock()
+        defer { lock.unlock() }
+        retireLocked()
+    }
+
+    private func retireLocked() {
+        guard !retired else { return }
+        retired = true
+        // Closing the route wakes the binding even during a blocked write.
+        DispatchQueue.global(qos: .userInitiated).async { [self] in close() }
+    }
+
+    func drainForTest() { queue.sync {} }
+}
+
 struct Composing {
     /// Something the person asked to send.
     enum Intent: Equatable {
@@ -127,7 +232,7 @@ struct Composing {
             case .key(let name, let said):
                 try act(.key(name))
                 // A key has no receipt: it was sent, nothing says it arrived.
-                message = "\(said) key sent. Look at the terminal."
+                message = "\(said) key requested. Look at the terminal."
             case .text, .enter:
                 let text: String
                 if case .text(let draft) = intent { text = draft } else { text = "\r" }

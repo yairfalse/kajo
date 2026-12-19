@@ -13,6 +13,7 @@
         "Experiments/PersistentTerminal/Cargo.toml",
         "Experiments/PersistentTerminal/build.rs",
         "Experiments/PersistentTerminal/client-app/Screen.swift",
+        "Experiments/PersistentTerminal/client-app/Session.swift",
         "Experiments/PersistentTerminal/client-app/SelfTest.swift",
         "Experiments/PersistentTerminal/client-app/SessionEvent.swift",
         "Experiments/PersistentTerminal/client-app/main.swift",

@@ -564,11 +564,37 @@ final class TerminalsController: Page {
     }
 }
 
+/// At most one pending main-thread callback for consecutive visual updates.
+/// A control, receipt or status transition always starts a new group.
+private final class RefreshGroup: @unchecked Sendable {
+    let status: SessionEvent.ScreenState
+    private let lock = NSLock()
+    private var latest: (@MainActor () -> Void)?
+
+    init(_ status: SessionEvent.ScreenState) { self.status = status }
+
+    func replace(_ paint: @escaping @MainActor () -> Void) {
+        let schedule = lock.withLock {
+            defer { latest = paint }
+            return latest == nil
+        }
+        if schedule {
+            DispatchQueue.main.async { [self] in
+                let update = lock.withLock {
+                    defer { latest = nil }
+                    return latest
+                }
+                update?()
+            }
+        }
+    }
+}
+
 /// What the session thread and the screen share: the open session, and whether the
 /// screen has gone.
 private final class Shared: @unchecked Sendable {
     private let lock = NSLock()
-    private var session: Session?
+    private var lane: ActionLane?
     /// Whether and when the session thread attaches again.
     let turn = Turn()
 
@@ -576,21 +602,22 @@ private final class Shared: @unchecked Sendable {
 
     func leave() {
         turn.leave()
+        open(nil)
     }
 
-    func open(_ session: Session?) {
+    func open(_ next: ActionLane?) {
         lock.lock()
-        self.session = session
+        let old = lane
+        lane = isGone ? nil : next
         lock.unlock()
+        old?.retire()
+        if isGone { next?.retire() }
     }
 
-    /// Acts on the open session; the binding takes calls from any thread.
+    /// Only admission happens on the UI thread.
     func act(_ intent: SessionAction) throws {
-        lock.lock()
-        let session = self.session
-        lock.unlock()
-        guard let session else { throw Failure(why: "Not connected.") }
-        try session.act(intent)
+        guard let lane = lock.withLock({ self.lane }) else { throw Failure(why: "Not connected.") }
+        try lane.offer(intent)
     }
 }
 
@@ -752,7 +779,14 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
             button.addTarget(self, action: #selector(pressKey(_:)), for: .touchUpInside)
             return button
         }
-        keyRow = Page.pair(keyButtons, spacing: 6)
+        // Seven equal keys plus margins and gaps do not fit narrow screens.
+        keyRow.axis = .vertical
+        keyRow.spacing = 6
+        keyRow.addArrangedSubview(Page.pair(Array(keyButtons.prefix(3)), spacing: 6))
+        keyRow.addArrangedSubview(Page.pair(Array(keyButtons.dropFirst(3)), spacing: 6))
+        for key in keyButtons {
+            key.widthAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
+        }
         enter.said = "Press Return in the terminal"
         enter.addTarget(self, action: #selector(pressReturn), for: .touchUpInside)
         mic.addTarget(self, action: #selector(toggleMic), for: .touchUpInside)
@@ -1132,29 +1166,40 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
                         return tell(SessionEvent(["event": "failed", "why": failure?.why ?? "\(error)",
                                                   "retry": (failure?.retry ?? .stop).rawValue]))
                     }
-                    shared.open(session)
+                    let lane = ActionLane(write: session.act, close: { kajo_client_close(session.id) })
+                    shared.open(lane)
                     defer { shared.open(nil) }
+                    var refresh: RefreshGroup?
                     func disconnected(_ event: SessionEvent) {
                         drawing.withLock { model.retire() }
                         tell(event)
                     }
                     while !shared.isGone {
                         if drawing.withLock({ model.paintFailed }) { return disconnected(.displayLost) }
-                        let event = session.next(500)
+                        let event = lane.takeFailure() ?? session.next(250)
                         let kind = event.kind
                         if kind == .disconnected || kind == .failed { return disconnected(event) }
+                        if kind != .receipt && lane.expired() {
+                            return disconnected(SessionEvent(["event":"disconnected", "retry":"backoff",
+                                                              "why":"The host did not answer in time."]))
+                        }
+                        lane.observed(event)
                         if kind == .screen {
                             guard drawing.withLock({ model.show(event, decoded: session.decoded) }) else {
                                 return disconnected(.displayLost)
                             }
                             let (screen, lines) = (model.screen, model.rows)
-                            DispatchQueue.main.async {
+                            let status = event.screen
+                            let group = refresh.flatMap { $0.status == status ? $0 : nil } ?? RefreshGroup(status)
+                            refresh = group
+                            group.replace { [weak self] in
                                 self?.saw(
                                     columns: screen.columns, rows: screen.rows, cursorRow: screen.cursorY, lines: lines,
                                     live: screen.live)
+                                self?.take(SessionEvent(["event": "screen", "status": status.rawValue]))
                             }
-                            tell(SessionEvent(["event": "screen", "status": event.screen.rawValue]))
                         } else if kind != .none {
+                            refresh = nil
                             tell(event)
                         }
                     }
@@ -1227,6 +1272,12 @@ extension WatchController {
             }
         }
         try await wait("first screen") { composing.connected }
+        guard terminal.model.paints.isEmpty else { throw Failure(why: "Normal use retained paint timings") }
+        startWriting()
+        view.layoutIfNeeded()
+        guard keyButtons.allSatisfy({ $0.bounds.width >= 44 && $0.bounds.height >= 44 }) else {
+            throw Failure(why: "Terminal key target smaller than 44 points")
+        }
         try await check(false)
         let tab = Composing.Intent.key(name: "tab", said: "Tab")
         ask(tab)

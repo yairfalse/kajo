@@ -58,6 +58,60 @@ func test(_ name: String, _ body: () -> Void) {
 @main
 enum PhoneLogicTests {
     static func main() {
+        test("release cancels a stuck submission instead of waiting behind it") {
+            let started = DispatchSemaphore(value: 0), unblock = DispatchSemaphore(value: 0)
+            let cancelled = DispatchSemaphore(value: 0)
+            let lane = ActionLane(write: { _ in
+                started.signal()
+                _ = unblock.wait(timeout: .now() + 2)
+            }, close: { cancelled.signal() })
+            try! lane.offer(.submit(42, "first"))
+            check(started.wait(timeout: .now() + 1) == .success, "writer started")
+            try! lane.offer(.release)
+            check(cancelled.wait(timeout: .now() + 1) == .success, "release retired route")
+            unblock.signal()
+            check((try? lane.offer(.control)) == nil, "retired route cannot reacquire")
+        }
+        test("a stalled writer cannot hold Back or replay a retired action") {
+            let started = DispatchSemaphore(value: 0), unblock = DispatchSemaphore(value: 0)
+            let cancelled = DispatchSemaphore(value: 0), late = DispatchSemaphore(value: 0)
+            let lane = ActionLane(write: { action in
+                if case .control = action {
+                    started.signal()
+                    _ = unblock.wait(timeout: .now() + 2)
+                } else { late.signal() }
+            }, close: { cancelled.signal() })
+            try! lane.offer(.control)
+            check(started.wait(timeout: .now() + 1) == .success, "writer started")
+            check((try? lane.offer(.key("tab"))) == nil, "no offline input behind a write")
+            try! lane.offer(.release)
+            lane.retire()
+            check(cancelled.wait(timeout: .now() + 1) == .success, "close bypassed the stalled write")
+            unblock.signal()
+            lane.drainForTest()
+            check(late.wait(timeout: .now()) == .timedOut, "retired actions discarded")
+            check((try? lane.offer(.control)) == nil, "no more admission")
+        }
+        test("screen, control and receipt deadlines do not slide on unrelated output") {
+            let start = ContinuousClock.now
+            let lane = ActionLane(now: start, write: { _ in }, close: {})
+            let later = start.advanced(by: .seconds(11))
+            check(lane.expired(at: later), "no initial screen")
+            let screen = SessionEvent(["event": "screen", "status": "live"])
+            lane.observed(screen)
+            try! lane.offer(.control)
+            lane.drainForTest()
+            lane.observed(screen)
+            check(lane.expired(at: later), "no control response")
+            lane.observed(SessionEvent(["event": "role", "role": "controller"]))
+            check(!lane.expired(at: later), "granted")
+            try! lane.offer(.submit(42,"once"))
+            lane.drainForTest()
+            lane.observed(screen)
+            check(lane.expired(at: later), "no receipt")
+            lane.observed(SessionEvent(["event": "receipt", "state": "written"]))
+            check(!lane.expired(at: later), "receipt settles the wait")
+        }
         test("native patches replace complete rows or leave the last cut intact") {
             let first: [String: Any] = [
                 "frame": 1, "columns": 3, "rows": 2, "cursor": [0, 0],
@@ -393,7 +447,7 @@ enum PhoneLogicTests {
             check(b.acts == ["control"], "\(b.acts)")
             b.granted()
             check(b.acts == ["control", "key interrupt"], "\(b.acts)")
-            check(b.composing.outcome == "Interrupt key sent. Look at the terminal.", b.composing.outcome)
+            check(b.composing.outcome == "Interrupt key requested. Look at the terminal.", b.composing.outcome)
             check(b.composing.free, "a key has no receipt to wait for")
         }
 
@@ -626,7 +680,7 @@ enum PhoneLogicTests {
             b.granted()
             b.ask(.key(name: "tab", said: "Tab"))
             b.take(["event": "receipt", "state": "written"])
-            check(b.composing.outcome == "Tab key sent. Look at the terminal.", b.composing.outcome)
+            check(b.composing.outcome == "Tab key requested. Look at the terminal.", b.composing.outcome)
         }
 
         test("the status line says what the screen is and why a connection failed") {
