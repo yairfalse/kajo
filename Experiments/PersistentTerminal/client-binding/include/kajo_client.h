@@ -55,6 +55,14 @@ char *kajo_client_open(const char *request);
 // Answers {"error": "..."} otherwise.
 char *kajo_client_ssh(const char *request);
 
+// {"act":"capabilities"} answers synchronously with {ok, known, history, search}
+// (booleans). Wait for known before treating an absent capability as definitive.
+// {"act":"history"} or {"act":"search","text":"..."} asks for the newest
+// retained rows. Optional "limit": 1..32. For earlier rows pass the previous
+// "sequence" and its positive "start" as "before". One page pending or unread.
+// Search is literal, case-sensitive, 1..512 UTF-8 bytes, no control characters.
+// Neither operation needs control. An unsupported request returns an error.
+//
 // {"act": "control"} | {"act": "release"} | {"act": "submit", "id": N, "text": "..."}
 // | {"act": "key", "key": "interrupt" | "tab" | "escape" | "up" | "down" | "left" | "right"}.
 // Answers {"ok": true} or {"error": "..."}; the outcome arrives later as an event.
@@ -71,6 +79,16 @@ char *kajo_client_act(uint64_t session, const char *intent);
 
 // Waits up to timeout_ms for the next event and answers it, or {"event": "none"}:
 //   {"event": "role", "role": "controller" | "observer"}
+//   {"event":"history", "handle", "query" (null for browse),
+//    "status":"ready" | "empty" | "expired" | "unavailable"}
+// Ready/empty include "sequence", zero-based "start", "total" retained,
+// "lines", parallel "wraps" (true continues on the next row), "partial"
+// (this page alone does not cover all retained rows), "matches" (starting
+// row numbers in this page, null for browse). Page-local hits are not a
+// complete search of other pages. Page backward without skipping rows to
+// include hits spanning soft wraps. A match can continue onto the same-cut
+// live grid; the returned lines never include it. Never join handles, sessions
+// or cuts. Restart from newest after expiry. Disconnect ends pending reads.
 //   {"event": "screen", "status": "live" | "ended" | "last-seen" | ..., "sequence", "text", "widths",
 //    "lines", "cursor", "cursor_visible", ...}
 //   {"event": "receipt", "state": "written" | "partly-written" | "refused" | "busy" |

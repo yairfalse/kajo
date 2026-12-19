@@ -310,9 +310,16 @@ fn open_ssh(_: &Value) -> Result<u64, OpenFailure> {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kajo_client_act(session: u64, intent: *const c_char) -> *mut c_char {
     // SAFETY: as documented above.
-    let outcome = find(session).and_then(|s| s.act(&unsafe { read(intent) }?));
+    let outcome = find(session).and_then(|s| {
+        let intent = unsafe { read(intent) }?;
+        if intent["act"] == "capabilities" {
+            return Ok(s.capabilities());
+        }
+        s.act(&intent)?;
+        Ok(json!({"ok": true}))
+    });
     answer(match outcome {
-        Ok(()) => json!({"ok": true}),
+        Ok(value) => value,
         Err(why) => json!({"error": why}),
     })
 }

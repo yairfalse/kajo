@@ -442,13 +442,14 @@ impl Engine {
             Ok(result)
         }
     }
-    pub fn history_line(&self, y: u32) -> Result<String> {
+    pub fn history_line(&self, y: u32) -> Result<(String, bool)> {
         // A grid lookup alone can cross from scrollback into the active screen.
         let screen = self.screen()?;
         if y as usize >= screen.history {
             return Err(Error::new(ErrorKind::InvalidInput, "invalid history row"));
         }
         let mut row = String::new();
+        let mut wraps = false;
         let mut cp = [0u32; 1024];
         for x in 0..screen.cols {
             let mut r = GridRef::default();
@@ -463,6 +464,11 @@ impl Engine {
                         "history reference unavailable",
                     ));
                 }
+                if x == 0 {
+                    let mut raw_row = 0;
+                    check(ghostty_grid_ref_row(&r, &mut raw_row))?;
+                    check(ghostty_row_get(raw_row, ROW_DATA_WRAP, out(&mut wraps)))?;
+                }
                 let mut raw = 0;
                 let mut width = 0i32;
                 if ghostty_grid_ref_cell(&r, &mut raw) != 0
@@ -474,6 +480,17 @@ impl Engine {
                     ));
                 }
                 if width >= CELL_WIDE_SPACER_TAIL {
+                    continue;
+                }
+                // SGR 8 conceals the cell. Do not copy its grapheme into
+                // any history reply, even for search or accessibility.
+                let mut style = Style::default();
+                check(ghostty_grid_ref_style(&r, &mut style))?;
+                if style.flags & STYLE_FLAG_INVISIBLE as u16 != 0 {
+                    row.push(' ');
+                    if width == CELL_WIDE_WIDE {
+                        row.push(' ');
+                    }
                     continue;
                 }
                 let mut n = 0;
@@ -495,8 +512,10 @@ impl Engine {
                 }
             }
         }
-        row.truncate(row.trim_end().len());
-        Ok(row)
+        if !wraps {
+            row.truncate(row.trim_end_matches(' ').len());
+        }
+        Ok((row, wraps))
     }
 }
 // Handwritten subset of ghostty/vt.h at 2f1c682. Only the adapter calls C.
@@ -550,6 +569,8 @@ mod abi {
         RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_UTF8 = 9;
         CELL_DATA_WIDE = 3;
         CELL_WIDE_SPACER_TAIL = 2;
+        CELL_WIDE_WIDE = 1;
+        STYLE_FLAG_INVISIBLE = 32;
         POINT_TAG_HISTORY = 3;
         NO_VALUE = -4;
         UNSUPPORTED = -8;
@@ -675,6 +696,8 @@ mod abi {
         pub(super) fn ghostty_render_state_row_cells_next(s: H) -> bool;
         pub(super) fn ghostty_render_state_row_cells_get(s: H, key: i32, value: *mut c_void) -> R;
         pub(super) fn ghostty_grid_ref_cell(r: *const GridRef, cell: *mut u64) -> i32;
+        pub(super) fn ghostty_grid_ref_row(r: *const GridRef, row: *mut u64) -> i32;
+        pub(super) fn ghostty_grid_ref_style(r: *const GridRef, style: *mut Style) -> i32;
         pub(super) fn ghostty_row_get(row: u64, key: i32, out: H) -> i32;
         pub(super) fn ghostty_cell_get(cell: u64, key: i32, out: H) -> i32;
         pub(super) fn ghostty_terminal_grid_ref(t: H, p: Point, r: *mut GridRef) -> i32;

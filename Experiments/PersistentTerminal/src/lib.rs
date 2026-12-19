@@ -353,7 +353,8 @@ fn history(term: &Engine, start: u32, limit: u16) -> Result<(u32, Vec<String>)> 
     let mut lines = vec![];
     let mut bytes = 0usize;
     for y in start..(start + u32::from(limit)).min(total) {
-        let row = term.history_line(y)?;
+        let (mut row, _) = term.history_line(y)?;
+        row.truncate(row.trim_end().len());
         bytes += row.len();
         if bytes > 256 * 1024 {
             return Err(bad("request fewer history rows"));
@@ -361,6 +362,32 @@ fn history(term: &Engine, start: u32, limit: u16) -> Result<(u32, Vec<String>)> 
         lines.push(row);
     }
     Ok((total, lines))
+}
+
+// One bounded read at the owner's cut. Never move Ghostty's viewport,
+// request control, or scan the remainder in the PTY loop.
+fn history_reply(term: &Engine, sequence: u64, q: HistoryRequest) -> Vec<u8> {
+    use HistoryError::Unavailable;
+    let read = || {
+        let screen = term.screen().map_err(|_| Unavailable)?;
+        let total = u32::try_from(screen.history).map_err(|_| Unavailable)?;
+        let range = q.range(sequence, total)?;
+        let mut b = q.ticket.to_le_bytes().to_vec();
+        b.push(0);
+        b.extend(sequence.to_le_bytes());
+        b.extend(total.to_le_bytes());
+        for y in range {
+            let (line, wraps) = term.history_line(y).map_err(|_| Unavailable)?;
+            if b.len() + 3 + line.len() > HISTORY_BYTES {
+                return Err(Unavailable);
+            }
+            b.push(wraps.into());
+            b.extend((line.len() as u16).to_le_bytes());
+            b.extend(line.as_bytes());
+        }
+        Ok(b)
+    };
+    read().unwrap_or_else(|why| q.failure(why))
 }
 
 struct Owner {
@@ -723,7 +750,17 @@ impl Owner {
                 try_send(tx, frame(ACK, self.seq, b"renewed"))
             }
             CAPS => try_send(tx, frame(ACK, self.seq, PROFILE)),
+            FEATURES if r.data == HISTORY_V1 => {
+                try_send(tx, frame(ACK, self.seq, HISTORY_FEATURES))
+            }
             FEATURES => try_send(tx, frame(ACK, self.seq, RECEIPT_V1)),
+            PAGE if r.data.len() == 22 => {
+                let q = HistoryRequest::decode(&r.data).ok_or_else(|| bad("history bounds"))?;
+                try_send(
+                    tx,
+                    frame(ACK, self.seq, &history_reply(&self.exec.term, self.seq, q)),
+                )
+            }
             PAGE => {
                 if r.data.len() != 14 {
                     return Err(bad("history page arguments"));
@@ -1322,6 +1359,66 @@ mod vt_check {
         t.resize(90, 28).unwrap();
         assert!(resize_requires_retirement(&mut t, &old, 0, Ok(())));
         assert!(t.take_replies().is_empty());
+    }
+
+    #[test]
+    fn history_never_exposes_concealed_graphemes() {
+        let mut term = terminal().unwrap();
+        term.resize(20, 3).unwrap();
+        term.feed("left\x1b[8mhide界\x1b[28mright\r\nb\r\nc\r\nd".as_bytes());
+        assert_eq!(term.history_line(0).unwrap().0, "left      right");
+        let q = HistoryRequest {
+            ticket: 1,
+            sequence: u64::MAX,
+            before: u32::MAX,
+            limit: 32,
+        };
+        let page = q.read(&history_reply(&term, 1, q)).unwrap();
+        assert!(page.matches("hide").unwrap().is_empty());
+        assert_eq!(page.lines[0], "left      right");
+    }
+
+    #[test]
+    fn history_reads_soft_wraps_and_refuses_a_cut_after_eviction() {
+        let mut term = terminal().unwrap();
+        term.resize(10, 3).unwrap();
+        term.feed("abcdefgh界error\r\nnext\r\nend\r\nmore\r\n".as_bytes());
+        let q = HistoryRequest {
+            ticket: 1,
+            sequence: u64::MAX,
+            before: u32::MAX,
+            limit: 32,
+        };
+        let bytes = history_reply(&term, 2, q);
+        let page = q.read(&bytes).unwrap();
+        assert_eq!(page.lines[0], "abcdefgh界");
+        assert_eq!(page.matches("界error").unwrap(), [0]);
+        assert!(page.matches("errornext").unwrap().is_empty());
+        assert!(page.wraps[0]);
+        for n in 0..bytes.len() {
+            assert!(q.read(&bytes[..n]).is_err());
+        }
+        term.feed("gone\r\n".repeat(15000).as_bytes());
+        let current = q.read(&history_reply(&term, 3, q)).unwrap();
+        assert!(current.total < 15000);
+        let oldest = HistoryRequest {
+            sequence: 3,
+            before: 1,
+            ..q
+        };
+        assert_eq!(
+            oldest.read(&history_reply(&term, 3, oldest)).unwrap().lines,
+            ["gone"]
+        );
+        let expired = HistoryRequest {
+            sequence: 2,
+            before: 1,
+            ..q
+        };
+        assert_eq!(
+            expired.read(&history_reply(&term, 3, expired)),
+            Err(HistoryError::Expired)
+        );
     }
 
     #[test]

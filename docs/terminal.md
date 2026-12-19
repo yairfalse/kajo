@@ -62,7 +62,30 @@ engine; a hosted pane consumes a validated replica. Input wakes a blocking
 worker, not a per-frame timer. The worker bounds queued input and hands
 off one frame at a time; it never schedules a scroll's worth of redraws.
 
-Find and selection cover the visible grid. Copy joins soft-wrapped rows but
+**Scrollback.** Press Shift–Page Up to open Terminal History, or scroll up
+in a shell with retained rows. Mouse reporting and alternate-screen apps
+keep their wheel input. ⌘F starts on the live grid; a miss searches older
+output. To look only in history, open it directly and press Return in its
+search field. Search is literal and case-sensitive, newest first. Older
+and Newer browse pages. Select text to copy, then close to return to the
+running shell. A match can continue onto the next page or the same-cut
+live screen; only text on the displayed page is selected. Opening history
+does not take control or resize the terminal. Older hosts without this
+capability keep live Find and pass Shift–Page Up to the program.
+
+History is text, not a second terminal or a recording. The owner retains
+up to 512 KiB of scrollback, not the current screen or evicted rows.
+Reading keeps the displayed page and selection still as output arrives.
+If the next page would come from a different sequence, use Refresh to
+start again. An expired or unavailable search is not a negative result.
+History requires a live pane and, for an attachment, a compatible owner
+and relay. It is not saved with the workspace.
+
+On the live grid, a Find match stays on its cells across unrelated row
+updates. A change to a matched row, its run of identical rows, scrollback
+depth, grid size or active screen clears it. Find tracks visible cells,
+not the identity of log entries that look identical after a redraw.
+Copy joins soft-wrapped rows but
 keeps explicit line breaks. Use an execution created with this build. Older
 owners lack wrap information, so attachments across that boundary are refused.
 Keep the matching older client for existing executions. Shift at mouse-down selects locally
@@ -72,7 +95,7 @@ profile caps the grid at 160 × 60. The direct engine reports focus and
 provides OSC 22 shapes (unmapped shapes use a visible I-beam); the hosted
 profile does not carry pointer shape or focus reporting. A hosted pane
 has no local child PID or child directory. This slice does not provide
-scrollback browsing (#97), remote path mapping, rich keyboard protocols
+remote path mapping, rich keyboard protocols
 or a renderer cutover. Agent panes keep SwiftTerm.
 
 Run `make test-mac-pane` with the window visible, zsh, Vim, less and fzf on

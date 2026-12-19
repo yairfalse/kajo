@@ -74,6 +74,10 @@ final class PaneWorker: @unchecked Sendable {
                     let returned = tracing ? DispatchTime.now().uptimeNanoseconds : 0
                     let bytes = Data(bytes: reply, count: strlen(reply))
                     let event = (try? JSONSerialization.jsonObject(with: bytes)) as? [String: Any] ?? [:]
+                    if let page = event["history"] as? [String: Any], event["frame"] == nil {
+                        DispatchQueue.main.sync { view?.receiveHistory(page) }
+                        if event["notice"] as? String == nil { return true }
+                    }
                     if let notice = event["notice"] as? String {
                         DispatchQueue.main.sync { view?.hostNotice(notice) }
                         if event["frame"] == nil { return true }
@@ -89,6 +93,7 @@ final class PaneWorker: @unchecked Sendable {
                         }
                         if tracing { view.traceReply = (returned, decoded, DispatchTime.now().uptimeNanoseconds) }
                         view.accept(frame, event: event)
+                        if let page = event["history"] as? [String: Any] { view.receiveHistory(page) }
                         return frame.screen.live
                     }
                 }

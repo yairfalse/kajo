@@ -31,6 +31,188 @@ fn act(s: u64, intent: Value) -> Value {
 fn next(s: u64) -> Value {
     take(kajo_client_next(s, 2000))
 }
+fn wrapped_reply(relay: &mut UnixStream, seq: u64, line: &str) {
+    let q = expect(relay, protocol::PAGE);
+    let mut bytes = q[..8].to_vec();
+    bytes.push(0);
+    bytes.extend(seq.to_le_bytes());
+    bytes.extend(2u32.to_le_bytes());
+    bytes.push(1);
+    bytes.extend((line.len() as u16).to_le_bytes());
+    bytes.extend(line.as_bytes());
+    say(relay, protocol::PAGE, 0, &bytes);
+}
+
+#[test]
+fn history_browse_does_not_require_a_matching_live_frame() {
+    let (s, mut relay) = session();
+    attached(s, &mut relay, b"observer", Some(b"receipt-v1,history-v1"));
+    say(&mut relay, ROWS, 6, &first_screen());
+    assert_eq!(next(s)["sequence"], 6);
+    // History is already at 7. A browse and a retained-only match
+    // are valid; a possible match into the unseen frame is not.
+    for (ask, line, expected) in [
+        (json!({"act":"history", "limit":1}), "23", "ready"),
+        (
+            json!({"act":"search", "limit":1, "sequence":7, "before":1, "text":"123a"}),
+            "01",
+            "expired",
+        ),
+        (
+            json!({"act":"search", "limit":1, "text":"23"}),
+            "23",
+            "ready",
+        ),
+        (
+            json!({"act":"search", "limit":1, "text":"other"}),
+            "23",
+            "ready",
+        ),
+    ] {
+        assert_eq!(act(s, ask.clone())["ok"], true);
+        wrapped_reply(&mut relay, 7, line);
+        let page = next(s);
+        assert_eq!(page["status"], expected, "{page}");
+        if expected == "ready" {
+            assert_eq!(page["lines"], json!([line]));
+            if ask["text"] == "23" {
+                assert_eq!(page["matches"], json!([1]));
+            }
+        }
+    }
+    kajo_client_close(s);
+}
+
+#[test]
+fn history_browse_then_search_retains_same_cut_wrap_context() {
+    for late in [false, true] {
+        let (s, mut relay) = session();
+        attached(s, &mut relay, b"observer", Some(b"receipt-v1,history-v1"));
+        say(&mut relay, ROWS, 6, &first_screen());
+        assert_eq!(next(s)["sequence"], 6);
+        let seq = if late { 7 } else { 6 };
+        for (ask, line) in [
+            (json!({"act":"history","limit":1}), "23"),
+            (
+                json!({"act":"search","limit":1,"sequence":seq,"before":1,"text":"123a"}),
+                "01",
+            ),
+        ] {
+            assert_eq!(act(s, ask)["ok"], true);
+            wrapped_reply(&mut relay, seq, line);
+            let page = next(s);
+            assert_eq!(page["lines"], json!([line]));
+            if line == "01" {
+                assert_eq!(page["matches"], json!([0]));
+            } else if late {
+                say(&mut relay, ROWS, seq, &first_screen());
+                assert_eq!(next(s)["sequence"], seq);
+            }
+        }
+        kajo_client_close(s);
+    }
+}
+
+#[test]
+fn history_search_can_end_on_the_matching_live_grid_only() {
+    let (s, mut relay) = session();
+    attached(s, &mut relay, b"observer", Some(b"receipt-v1,history-v1"));
+    say(&mut relay, ROWS, 6, &first_screen());
+    assert_eq!(next(s)["sequence"], 6);
+    for (seq, wrap, needle, hit) in [
+        (6u64, 1u8, "界ab", Some(true)),
+        (6, 0, "界ab", Some(false)),
+        (7, 1, "界ab", None),
+        (7, 1, "界a ", Some(false)),
+    ] {
+        if needle == "界a " {
+            say(&mut relay, ROWS, 7, &viewport("a ", "cd"));
+            assert_eq!(next(s)["sequence"], 7);
+        }
+        assert_eq!(act(s, json!({"act":"search","text":needle}))["ok"], true);
+        let q = expect(&mut relay, protocol::PAGE);
+        let mut bytes = q[..8].to_vec();
+        bytes.push(0);
+        bytes.extend(seq.to_le_bytes());
+        bytes.extend(1u32.to_le_bytes());
+        bytes.extend([wrap, 3, 0]);
+        bytes.extend("界".as_bytes());
+        say(&mut relay, protocol::PAGE, 0, &bytes);
+        let page = next(s);
+        if let Some(hit) = hit {
+            assert_eq!(page["lines"], json!(["界"]));
+            assert_eq!(page["matches"], if hit { json!([0]) } else { json!([]) });
+        } else {
+            assert_eq!(page["status"], "expired");
+        }
+    }
+    kajo_client_close(s);
+}
+
+#[test]
+fn history_search_follows_only_adjacent_soft_wraps_across_pages() {
+    let (s, mut relay) = session();
+    attached(s, &mut relay, b"observer", Some(b"receipt-v1,history-v1"));
+    say(&mut relay, ROWS, 6, &first_screen());
+    assert_eq!(next(s)["sequence"], 6);
+    assert_eq!(act(s, json!({"act":"capabilities"}))["history"], true);
+    for (before, line, wrap) in [(3, "error", 0u8), (2, "界", 1), (1, "界", 0)] {
+        let mut ask = json!({"act":"search","limit":1,"text":"界error"});
+        if before != 3 {
+            ask["sequence"] = json!(6);
+            ask["before"] = json!(before);
+        }
+        assert_eq!(act(s, ask)["ok"], true);
+        let q = expect(&mut relay, protocol::PAGE);
+        let mut bytes = q[..8].to_vec();
+        bytes.push(0);
+        bytes.extend(6u64.to_le_bytes());
+        bytes.extend(3u32.to_le_bytes());
+        bytes.push(wrap);
+        bytes.extend((line.len() as u16).to_le_bytes());
+        bytes.extend(line.as_bytes());
+        say(&mut relay, protocol::PAGE, 0, &bytes);
+        let page = next(s);
+        assert_eq!(page["lines"], json!([line]));
+        assert_eq!(
+            page["matches"],
+            if before == 2 { json!([1]) } else { json!([]) }
+        );
+    }
+    kajo_client_close(s);
+}
+
+#[test]
+fn history_is_explicit_and_never_uses_control_or_the_screen_slot() {
+    let (s, mut relay) = session();
+    attached(s, &mut relay, b"observer", Some(b"receipt-v1,history-v1"));
+    // Barrier: the reader consumed the capability reply.
+    say(&mut relay, ROWS, 6, &first_screen());
+    assert_eq!(next(s)["sequence"], 6);
+    let ask = json!({"act":"search", "text":"界", "limit":2});
+    assert_eq!(act(s, ask.clone())["ok"], true);
+    let request = expect(&mut relay, protocol::PAGE);
+    assert!(act(s, ask)["error"].is_string());
+    // A broken page is not a failed live attachment or an empty result.
+    say(&mut relay, protocol::PAGE, 0, &request[..3]);
+    assert_eq!(next(s)["status"], "unavailable");
+    say(&mut relay, ROWS, 7, &first_screen());
+    assert_eq!(next(s)["sequence"], 7);
+    kajo_client_close(s);
+
+    let (s, mut relay) = session();
+    attached(s, &mut relay, b"observer", Some(b"receipt-v1"));
+    say(&mut relay, ROWS, 6, &first_screen());
+    assert_eq!(next(s)["sequence"], 6);
+    assert_eq!(
+        act(s, json!({"act":"history"}))["error"],
+        "history unavailable"
+    );
+    assert_eq!(act(s, json!({"act":"control"}))["ok"], true);
+    expect(&mut relay, ACQUIRE);
+    kajo_client_close(s);
+}
+
 #[test]
 fn native_changes_use_the_last_delivered_cut_not_the_previous_host_sequence() {
     let (s, mut relay) = session();

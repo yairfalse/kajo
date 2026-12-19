@@ -560,6 +560,7 @@ extension KajoApp {
         try await wait("original pane") { pane.pid == pid && window.firstResponder === pane && pane.presented }
         try pane.checkInk()
         print("PASS live JSON inspector, stty resize, split and tab focus, original shell preserved")
+        try await checkHistory(pane)
 
         pane.text("vim -Nu NONE -n -i NONE\r")
         try await wait("Vim") { pane.content.contains("VIM - Vi IMproved") }
@@ -581,6 +582,9 @@ extension KajoApp {
         pane.text("seq 1 50000 && printf 'finished-%d\\n' 42\r")
         try await wait("large scroll") { pane.presented && pane.content.contains("49999\n50000\nfinished-42") }
         print("PASS Vim, less, fzf; 50000 lines through draw \(Double(DispatchTime.now().uptimeNanoseconds - before)/1e6) ms")
+        try await wait("shell prompt after large scroll") {
+            pane.presented && pane.content.contains("finished-42\nK>")
+        }
         let idle = pane.drawn
         try await idleCPU()
         guard pane.drawn == idle else { throw KajoError("Unexpected output at idle") }
@@ -600,6 +604,123 @@ extension KajoApp {
             throw KajoError("Direct terminal lost its final state")
         }
         print("PASS final screen retained after direct exit")
+    }
+
+    private func checkLiveFind(_ pane: GhostPane) async throws {
+        // Keep the matches at fixed cells while unrelated rows change.
+        // The extra characters in row one shift every later UTF-16 offset.
+        let marker = "pin-97-界"
+        pane.text("printf '\\033[2J\\033[Ha\\npin-%d-界\\npin-%d-界\\n' 97 97\r")
+        try await wait("two pinned rows") { pane.content.hasPrefix("a\n\(marker)\n\(marker)\n") }
+        guard pane.find(marker, forward: true, wrap: false) else { throw KajoError("No pinned match") }
+        let location = pane.selectedRange().location
+        // Hold the prompt until the bottom of the scrolling region is
+        // observed: redrawing a prompt above it can erase the evidence.
+        pane.text("printf '\\033[4;r\\033[4;1H'; seq 1 50000; printf 'elsewhere-%d\\n' 97; "
+                  + "read -r reply; printf '\\033[rlonger\\033[6;1H'\r")
+        try await wait("50000 lines below Find") {
+            pane.presented && pane.content.contains("49999\n50000\nelsewhere-97")
+        }
+        guard pane.selection == marker, pane.selectedRange().location == location else {
+            throw KajoError("Output below the Find match cleared it")
+        }
+        pane.text("\r")
+        try await wait("output above Find") { pane.content.hasPrefix("longer\n") }
+        guard pane.selectedRange().location == location + 5, pane.accessibilitySelectedText() == marker,
+              pane.find(marker, forward: true, wrap: false),
+              pane.selectedRange().location > location + 5 else {
+            throw KajoError("Find or accessibility followed an obsolete UTF-16 offset")
+        }
+        pane.text("printf '\\0337\\033[3;1H\\033[2Kchanged\\0338'\r")
+        try await wait("replace Find row") { pane.content.hasPrefix("longer\n\(marker)\nchanged\n") }
+        guard pane.selection == nil, pane.selectedRange().location == NSNotFound else {
+            throw KajoError("Find jumped to a duplicate after its row changed")
+        }
+        // Even with no new scrollback (a partial scrolling region), the
+        // next duplicate must not inherit the previous occurrence's cursor.
+        pane.text("printf '\\033[3;1H\\033[2Kpin-%d-界\\033[6;1H' 97\r")
+        try await wait("restore duplicate") { pane.content.hasPrefix("longer\n\(marker)\n\(marker)\n") }
+        guard pane.find(marker, forward: true, wrap: false) else { throw KajoError("No duplicate") }
+        pane.text("printf '\\033[2;4r\\033[4;1H\\n\\033[r\\033[6;1H'\r")
+        try await wait("scroll one duplicate out") {
+            pane.content.hasPrefix("longer\n\(marker)\n") && pane.cut?.text[2] != marker
+        }
+        guard pane.selection == nil, pane.find(marker, forward: true, wrap: false) else {
+            throw KajoError("Find skipped a duplicate that scrolled into the same cells")
+        }
+        print("PASS live Find: 50000 lines below, UTF-16 shift above, replacement and duplicate scroll")
+    }
+
+    private func checkHistory(_ pane: GhostPane) async throws {
+        try await checkLiveFind(pane)
+        let query = "build-error-界-97"
+        pane.text("seq 1 48; printf 'build-error-界-%d\\n' 97; seq 1 112; printf 'tail-%d\\n' 97\r")
+        try await wait("retained history") { pane.content.contains("tail-97") && pane.scrollback > 100 }
+        guard let screen = pane.cut?.screen, !pane.content.contains(query) else {
+            throw KajoError("History fixture is still live")
+        }
+        // A pre-existing selection must not skip the live match; the live
+        // match must not hide an older one behind Find's wrap.
+        pane.text("printf 'build-error-界-%d\\ncenter-%d\\nbuild-error-界-%d\\naccent-%d-e\u{301}\\n' 97 97 97 97\r")
+        try await wait("live occurrences") { pane.content.contains("accent-97-e\u{301}") }
+        guard pane.find("accent-97-e", forward: true, wrap: false),
+              pane.selection == "accent-97-e\u{301}",
+              !pane.find("accent-97-e", forward: true, wrap: false) else {
+            throw KajoError("Partial grapheme made Find wrap or broke selection")
+        }
+        let deck = model.terminals
+        deck.showFind()
+        deck.findQuery = query
+        guard pane.find("center-97", forward: true) else { throw KajoError("Missing prior selection") }
+        deck.find(forward: true)
+        guard pane.selection == query else { throw KajoError("Live Find missed the first match") }
+        let first = pane.selectedRange()
+        deck.find(forward: true)
+        guard pane.selection == query, pane.selectedRange().location > first.location else {
+            throw KajoError("Live Find skipped a match")
+        }
+        deck.find(forward: true)
+        guard let reader = pane.history else { throw KajoError("No history sheet") }
+        try await wait("search older pages") { reader.text.selectedRange().length > 0 }
+        let selected = reader.text.selectedRange()
+        guard (reader.text.string as NSString).substring(with: selected) == query, reader.start > 0 else {
+            throw KajoError("Wrong retained match")
+        }
+        pane.text("printf 'while-reading-%d\\n' 97\r")
+        try await wait("live output behind history") { pane.content.contains("while-reading-97") }
+        guard reader.text.selectedRange() == selected, screen.columns == pane.cut?.screen.columns,
+              screen.rows == pane.cut?.screen.rows else { throw KajoError("Reading resized or lost selection") }
+        reader.previous()
+        try await wait("expired page") { reader.status.stringValue.contains("History changed") }
+        guard reader.text.selectedRange() == selected else { throw KajoError("Spliced expired history") }
+        reader.done()
+        try await wait("history closed") { pane.history == nil && pane.window?.firstResponder === pane }
+        // Scroll exactly the first half of a soft-wrapped line into history.
+        pane.text("printf '\\r%0\(screen.columns)djoin-%d\\n' 0 97; seq 101 \(screen.rows+98)\r")
+        try await wait("wrap at viewport boundary") { pane.content.hasPrefix("join-97\n") }
+        pane.showHistory("000join-97")
+        guard let seam = pane.history else { throw KajoError("No boundary search") }
+        try await wait("history to grid match") { seam.status.stringValue.contains("continues on live screen") }
+        guard seam.text.selectedRange().length == 3 && !seam.text.string.contains("join-97") else {
+            throw KajoError("History included live text outside its rows")
+        }
+        // Simulate an unavailable same-revision live grid after requesting
+        // the page. A retained hit must not require that continuation.
+        seam.refresh("000")
+        seam.owner = nil
+        try await wait("retained match without a live continuation") {
+            seam.text.selectedRange().length == 3 || seam.status.stringValue.contains("History changed")
+        }
+        seam.owner = pane
+        guard seam.text.selectedRange().length == 3 else {
+            throw KajoError("Lost a retained hit while the live frame advanced")
+        }
+        guard seam.status.stringValue.contains("incomplete") else {
+            throw KajoError("Retained hit hid an unchecked live boundary")
+        }
+        seam.done()
+        try await wait("boundary search closed") { pane.history == nil && pane.window?.firstResponder === pane }
+        print("PASS history: retained Unicode, stable selection, same live grid and expired continuation")
     }
 
     private func checkQueuedEcho(_ session: TerminalSession, _ frame: ScreenFrame, _ board: NSPasteboard) throws {
@@ -819,6 +940,7 @@ extension KajoApp {
         let board = NSPasteboard.withUniqueName()
         defer { board.releaseGlobally() }
         try await checkWraps(replacement, board)
+        try await checkHistory(replacement)
         // Move only the cursor. Neither row's text will force AppKit to
         // restore it, so both the old and new cursor must be invalidated.
         let pause = "dd bs=1 count=1 of=/dev/null 2>/dev/null"

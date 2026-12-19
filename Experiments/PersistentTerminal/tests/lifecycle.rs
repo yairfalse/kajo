@@ -3312,6 +3312,106 @@ impl Bound {
 }
 
 #[test]
+fn history_while_streaming_keeps_observers_read_only_and_receipts_live() -> R<()> {
+    use serde_json::json;
+    let l = lab("h97")?;
+    let id = l.cli(&["create", "history", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    let writer = bind(&l, &id)?;
+    let a = bind(&l, &id)?;
+    let b = bind(&l, &id)?;
+    for peer in [&writer, &a, &b] {
+        assert_eq!(peer.until("role")?["role"], "observer");
+        peer.settled(80)?;
+    }
+    writer.act(json!({"act":"control"}))?;
+    assert_eq!(writer.until("role")?["role"], "controller");
+    a.act(json!({"act":"history"}))?;
+    assert_eq!(a.until("history")?["status"], "empty");
+    let submit = |n: u64, text: &str| -> R<()> {
+        writer.act(json!({"act":"submit","id":n,"text":text}))?;
+        let receipt = writer.until("receipt")?;
+        assert_eq!(receipt["state"], "written", "{receipt}");
+        Ok(())
+    };
+    submit(
+        1,
+        "stty size > before; i=0; while [ $i -lt 100 ]; do echo failed-界-$i; i=$((i+1)); done; echo ready > flag\n",
+    )?;
+    l.file("flag")?;
+    a.settled(100)?;
+    let search = json!({"act":"search","text":"failed-界-","limit":16});
+    a.act(search.clone())?;
+    let first = a.until("history")?;
+    assert_eq!(first["handle"], id);
+    assert_eq!(first["partial"], true);
+    assert_eq!(first["matches"].as_array().unwrap().len(), 16, "{first}");
+    let more =
+        json!({"act":"history","sequence":first["sequence"],"before":first["start"],"limit":8});
+    a.act(more.clone())?;
+    let older = a.until("history")?;
+    assert_eq!(older["sequence"], first["sequence"]);
+    assert_eq!(
+        older["start"].as_u64().unwrap() + 8,
+        first["start"].as_u64().unwrap()
+    );
+    // An independent writer produces more scrollback until we finish measuring.
+    submit(
+        2,
+        "(while test ! -f done; do echo failed-界-stream; sleep 0.02; done) &\n",
+    )?;
+    wait_for("output stream", || {
+        a.next(100).is_ok_and(|e| {
+            e["event"] == "screen" && e["sequence"].as_u64() > first["sequence"].as_u64()
+        })
+    })?;
+    a.act(more)?;
+    assert_eq!(a.until("history")?["status"], "expired");
+    let before = a.screen.borrow().as_ref().unwrap()["sequence"]
+        .as_u64()
+        .unwrap();
+    let mut samples = vec![];
+    for i in 0..20 {
+        a.act(search.clone())?;
+        b.act(json!({"act":"history"}))?;
+        writer.act(json!({"act":"history"}))?;
+        let start = Instant::now();
+        writer.act(json!({"act":"submit","id":3+i,"text":"# still writing\n"}))?;
+        let (mut receipt, mut page) = (false, false);
+        while !receipt || !page {
+            let event = writer.next(2000)?;
+            match event["event"].as_str() {
+                Some("receipt") => {
+                    samples.push(start.elapsed().as_micros());
+                    assert_eq!(event["state"], "written");
+                    receipt = true;
+                }
+                Some("history") => {
+                    assert_eq!(event["status"], "ready");
+                    page = true;
+                }
+                Some("screen") if start.elapsed() < Duration::from_secs(8) => (),
+                _ => panic!("missing page or receipt: {event}"),
+            }
+        }
+        let result = a.until("history")?;
+        assert!(
+            !result["matches"].as_array().unwrap().is_empty(),
+            "{result}"
+        );
+        assert_eq!(b.until("history")?["status"], "ready");
+    }
+    let after = a.screen.borrow().as_ref().unwrap()["sequence"]
+        .as_u64()
+        .unwrap();
+    assert!(after > before, "live observer stalled during paging");
+    println!("history_load_receipt_us={samples:?}");
+    submit(23, "touch done; stty size > after\n")?;
+    assert_eq!(l.file("before")?, l.file("after")?);
+    Ok(())
+}
+
+#[test]
 fn through_the_binding_an_app_sees_the_screen_watch_sees_at_the_same_sequence() -> R<()> {
     let l = lab("bw")?;
     let id = l.cli(&["create", "bound", l.d.to_str().unwrap()])?;

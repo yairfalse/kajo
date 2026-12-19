@@ -59,8 +59,163 @@ pub enum Event {
 }
 
 #[derive(Default)]
+pub struct History {
+    pub available: bool,
+    ticket: u64,
+    pending: Option<HistoryRequest>,
+    cut: Option<(u64, u32)>,
+    prefix: Option<(u32, String, bool)>,
+}
+
+// Only the first logical line can continue a retained soft wrap.
+fn live_prefix(replica: &Replica) -> Result<String, HistoryError> {
+    let mut prefix = String::new();
+    let grid = replica.grid();
+    for row in &grid.rows {
+        let mut wraps = false;
+        let mut end = prefix.len();
+        crate::wire::read_cells(row, grid.meta[0], |x, width, flags, glyph, _, _| {
+            if x == 0 {
+                wraps = flags & (1 << 15) != 0;
+            }
+            if width < 2 {
+                let blank = glyph.is_empty() || flags & 32 != 0;
+                if prefix.len() < 512 {
+                    if blank {
+                        prefix.push(' ');
+                        if width == 1 {
+                            prefix.push(' ');
+                        }
+                    } else {
+                        prefix.push_str(glyph);
+                    }
+                }
+                // Scan through the last cell even after the prefix fills:
+                // a later glyph makes preceding spaces significant.
+                if !blank && !glyph.trim_end_matches(' ').is_empty() {
+                    end = prefix.len();
+                }
+            }
+        })
+        .map_err(|_| HistoryError::Unavailable)?;
+        if !wraps {
+            prefix.truncate(end);
+            break;
+        }
+        if prefix.len() >= 512 {
+            break;
+        }
+    }
+    Ok(prefix)
+}
+
+impl History {
+    pub fn request(
+        &mut self,
+        older: Option<(u64, u32)>,
+        limit: u16,
+    ) -> Result<HistoryRequest, &'static str> {
+        if !self.available {
+            return Err("history unavailable");
+        }
+        if self.pending.is_some() {
+            return Err("history request pending");
+        }
+        if let Some((seq, before)) = older
+            && !self
+                .cut
+                .is_some_and(|(cut, total)| cut == seq && before <= total)
+        {
+            return Err("history expired");
+        }
+        let (sequence, before) = older.unwrap_or((u64::MAX, u32::MAX));
+        self.ticket = self.ticket.wrapping_add(1);
+        let request = HistoryRequest {
+            ticket: self.ticket,
+            sequence,
+            before,
+            limit,
+        };
+        if !request.valid() {
+            return Err("invalid history range");
+        }
+        if older.is_none() {
+            self.cut = None;
+            self.prefix = None;
+        }
+        self.pending = Some(request);
+        Ok(request)
+    }
+
+    pub fn receive(
+        &mut self,
+        bytes: &[u8],
+        live: Option<&Replica>,
+    ) -> Option<Result<HistoryPage, HistoryError>> {
+        let request = self.pending.take()?;
+        let result = request.read(bytes).and_then(|mut page| {
+            if self
+                .cut
+                .is_some_and(|cut| cut != (page.sequence, page.total))
+            {
+                return Err(HistoryError::Expired);
+            }
+            self.cut = Some((page.sequence, page.total));
+            if let Some((at, text, missing_live)) = self.prefix.take()
+                && request.before == at
+                && page.wraps.last() == Some(&true)
+            {
+                page.continuation = text;
+                page.missing_live = missing_live;
+            }
+            // The matching frame can arrive between browsing a page and
+            // searching its predecessor. Keep the known newer rows first.
+            if let Some(replica) = live
+                && (page.missing_live || page.start + page.lines.len() as u32 == page.total)
+                && page.wraps.last() == Some(&true)
+            {
+                if replica.status() != (Status::Live { seq: page.sequence })
+                    || replica.grid().meta[4] != 0
+                {
+                    // This is still a valid browse. Defer expiry until a
+                    // search actually needs the missing part of the wrap.
+                    page.missing_live = true;
+                } else {
+                    page.continuation.push_str(&live_prefix(replica)?);
+                    page.missing_live = false;
+                }
+            }
+            // A search term is bounded to 512 UTF-8 bytes. Keep at most
+            // that many scalars before the first hard line break.
+            let mut prefix = String::new();
+            for (line, wrap) in page.lines.iter().zip(&page.wraps) {
+                prefix.push_str(line);
+                if !wrap || prefix.len() >= 512 {
+                    break;
+                }
+            }
+            let continues = page.wraps.iter().all(|w| *w);
+            if continues {
+                prefix.push_str(&page.continuation);
+            }
+            self.prefix = Some((
+                page.start,
+                prefix.chars().take(512).collect(),
+                continues && page.missing_live,
+            ));
+            Ok(page)
+        });
+        if result.is_err() {
+            self.cut = None;
+        }
+        Some(result)
+    }
+}
+
+#[derive(Default)]
 pub struct Session {
     pub replica: Replica,
+    pub history: History,
     pub composer: Composer,
     generation: u64,
     profile: bool,
@@ -74,6 +229,7 @@ impl Session {
     pub fn attach(&mut self) -> u64 {
         self.composer.lost("the connection ended before a receipt");
         self.composer.reset_features();
+        self.history = History::default();
         self.generation = self.replica.attach();
         self.profile = false;
         self.awaiting_features = false;
@@ -145,6 +301,7 @@ impl Session {
             return Event::Ignore;
         }
         self.closed = true;
+        self.history.available = false;
         self.role = None;
         self.replica.lost(generation, why);
         self.composer.lost(why);
@@ -189,6 +346,7 @@ impl Session {
             }
             FEATURES => {
                 self.awaiting_features = false;
+                self.history.available = p.split(|v| *v == b',').any(|v| v == HISTORY_V1);
                 self.composer.features(p);
                 Event::Features
             }

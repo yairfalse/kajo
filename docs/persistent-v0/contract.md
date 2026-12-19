@@ -72,6 +72,35 @@ never replayed. A host without this key refuses it; there is no fallback
 that sends the payload separately. An unbracketed shell can act on pasted
 newlines. The CLI's existing keys and the submission ledger do not change.
 
+### Native history pages (#97)
+
+The owner owns retention, the sequence and the VT row wrap flags. A relay
+that understands native history asks the owner for FEATURES with
+`history-v1` when the client sends `repeat-total-v1` with the FEATURES
+envelope sequence set to 1. Sequence zero keeps the receipt-only answer.
+Older relays ignore the sequence, preserving repeat receipt support.
+Only a supporting pair answers `receipt-v1,history-v1`. An empty probe
+keeps its existing receipt-only answer. The CLI's 14-byte PAGE is unchanged.
+
+Native PAGE is 22 bytes, little endian: ticket and sequence (u64 each),
+exclusive end row (u32), limit (u16, 1–32). Both position fields at MAX
+mean newest; otherwise the owner requires the exact sequence. The reply
+is a PAGE at envelope sequence zero: ticket, one status byte (1 expired,
+2 unavailable, 0 data). Data continues with sequence (u64), total retained
+rows (u32), then the last min(limit, end) rows before end, oldest first.
+Each row has a wrap bit in one byte, UTF-8 byte length (u16) and text.
+Continuation cells contribute no duplicate glyphs. A page over 32 KiB is
+unavailable, never a successful truncated page. Only retained rows count;
+the protocol makes no completeness claim about earlier evictions.
+
+The relay runs one native page RPC at a time outside its command loop.
+The client core validates the ticket, cut, count and text independently of
+the screen. The binding holds one request or unread page, after control
+events and receipts. See `kajo_client.h` for native paging and search.
+Direct Mac panes use the same bounded read on their engine worker, with
+a local output/resize revision rather than presentation frame numbers.
+No history operation sends input or updates live geometry.
+
 ## Trust and failure boundaries
 
 Same Unix account is the local security principal: owned 0700 catalogue, private socket and 0600 files, same-UID peer checks, owner capability, lifetime file lock. SSH uses authenticated host key, existing account, no PTY, agent/X11/port forwarding or multiplexed SSH connection. SSH config and engine installation must be trusted; a fully authorized remote shell user can run management commands separately. An observation-only view is not a sandbox for a malicious process under the owner UID. No application OSC clipboard, file-mediated graphics or remote command strings are forwarded to the local terminal. Paste/clipboard initiated by the user is different. Resource and transport bounds are not OS CPU/disk quotas.

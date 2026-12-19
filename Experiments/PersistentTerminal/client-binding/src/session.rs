@@ -60,6 +60,10 @@ struct State {
     screen: bool,
     delivery: Delivery,
     pending: VecDeque<Value>,
+    handle: String,
+    search: Option<String>,
+    history: Option<Value>,
+    last_was_history: bool,
     /// Nothing more will arrive, and why.
     gone: Option<String>,
 }
@@ -135,6 +139,7 @@ impl Session {
         writer: impl Write + Send + 'static,
     ) -> Result<Session, String> {
         let mut state = State::default();
+        state.handle = handle.to_owned();
         state.attachment = state.core.attach();
         state.core.asking_features();
         let attach = attachment(handle)?;
@@ -146,7 +151,11 @@ impl Session {
             }),
         };
         session.send(CAPS, &attach)?;
-        session.send(FEATURES, protocol::REPEAT_TOTAL_V1)?;
+        session.send_frames(&protocol::frame(
+            FEATURES,
+            protocol::ASK_HISTORY,
+            protocol::REPEAT_TOTAL_V1,
+        ))?;
         let shared = session.shared.clone();
         let writer = session.writer.clone();
         let spawned = |e: std::io::Error| format!("could not start a thread: {e}");
@@ -197,11 +206,60 @@ impl Session {
         Ok(session)
     }
 
-    /// `{"act": "control" | "release" | "submit" | "key", ...}`. Its outcome comes as an event.
+    pub fn capabilities(&self) -> Value {
+        let st = lock(&self.shared.0);
+        let available = st.core.history.available
+            && matches!(st.core.replica.status(), view::Status::Live { .. });
+        json!({"ok":true, "known":st.core.composer.features_known(), "history":available, "search":available})
+    }
+
+    /// History is read-only. One outstanding request or unread page per attachment.
+    fn history(&self, intent: &Value) -> Result<(), String> {
+        let query = if intent["act"] == "search" {
+            let text = intent["text"].as_str().ok_or("missing search text")?;
+            if text.is_empty() || text.len() > 512 || text.chars().any(char::is_control) {
+                return Err("invalid search text".into());
+            }
+            Some(text.to_owned())
+        } else {
+            None
+        };
+        let limit = match intent.get("limit") {
+            None => 32,
+            Some(v) => v
+                .as_u64()
+                .and_then(|n| u16::try_from(n).ok())
+                .ok_or("invalid history limit")?,
+        };
+        let older = match (intent.get("sequence"), intent.get("before")) {
+            (None, None) => None,
+            (Some(seq), Some(end)) => Some((
+                seq.as_u64().ok_or("invalid sequence")?,
+                end.as_u64()
+                    .and_then(|n| u32::try_from(n).ok())
+                    .ok_or("invalid history position")?,
+            )),
+            _ => return Err("history continuation needs sequence and before".into()),
+        };
+        let mut st = lock(&self.shared.0);
+        if !matches!(st.core.replica.status(), view::Status::Live { .. }) {
+            return Err("history unavailable".into());
+        }
+        if st.history.is_some() {
+            return Err("read the previous history page first".into());
+        }
+        let request = st.core.history.request(older, limit)?;
+        st.search = query;
+        drop(st);
+        self.send(protocol::PAGE, &request.encode())
+    }
+
+    /// A command's outcome comes as an event.
     /// A submission answered with an error was not sent; once accepted, its receipt
     /// event is the only outcome, "may have been sent" included.
     pub fn act(&self, intent: &Value) -> Result<(), String> {
         match intent["act"].as_str() {
+            Some("history" | "search") => self.history(intent),
             Some(action @ ("control" | "release")) => {
                 let intent = if action == "control" {
                     Intent::Control
@@ -218,7 +276,8 @@ impl Session {
                 drop(st);
                 if separate {
                     // Keep both requests on one write; do not wait for the round trip.
-                    let mut frames = protocol::frame(FEATURES, 0, protocol::REPEAT_TOTAL_V1);
+                    let mut frames =
+                        protocol::frame(FEATURES, protocol::ASK_HISTORY, protocol::REPEAT_TOTAL_V1);
                     frames.extend(protocol::frame(kind, 0, &data));
                     return self.send_frames(&frames);
                 }
@@ -246,7 +305,10 @@ impl Session {
                 Some("left") => self.send(KEY, b"D"),
                 _ => Err("unknown key: use interrupt, tab, escape, up, down, left or right".into()),
             },
-            _ => Err("unknown act: use control, release, submit or key".into()),
+            _ => Err(
+                "unknown act: use capabilities, history, search, control, release, submit or key"
+                    .into(),
+            ),
         }
     }
 
@@ -292,7 +354,17 @@ impl Session {
             if let Some(e) = st.pending.pop_front() {
                 return e;
             }
-            if st.screen && !st.core.awaiting_confirmation() {
+            // Alternate if both are ready. Neither continuous output nor a
+            // caller paging without a pause can starve the other channel.
+            let live = st.screen && !st.core.awaiting_confirmation();
+            if (!live || !st.last_was_history)
+                && let Some(page) = st.history.take()
+            {
+                st.last_was_history = true;
+                return page;
+            }
+            if live {
+                st.last_was_history = false;
                 st.screen = false;
                 // A failed bootstrap has no image. Keep the native view's last
                 // screen in place and report the failure through disconnected.
@@ -370,7 +442,33 @@ impl State {
         };
         let sending = self.core.composer.shown() == &Shown::Sending;
         match self.core.frame(self.attachment, kind, seq, &p) {
-            Event::Ignore | Event::Profile | Event::Legacy | Event::Page => {}
+            Event::Ignore | Event::Profile | Event::Legacy => {}
+            Event::Page => {
+                // A browse can be followed by a search on the next page.
+                if let Some(page) = self.core.history.receive(&p, Some(&self.core.replica)) {
+                    let result = page.and_then(|page| {
+                        let hits = self
+                            .search
+                            .as_deref()
+                            .map(|q| page.matches(q))
+                            .transpose()?;
+                        Ok((page, hits))
+                    });
+                    let mut event = match result {
+                        Err(protocol::HistoryError::Expired) => json!({"status":"expired"}),
+                        Err(protocol::HistoryError::Unavailable) => json!({"status":"unavailable"}),
+                        Ok((page, hits)) => {
+                            json!({"status":if page.total == 0 {"empty"} else {"ready"},
+                                "start":page.start, "total":page.total, "sequence":page.sequence,
+                                "partial":page.partial(), "lines":page.lines, "wraps":page.wraps, "matches":hits})
+                        }
+                    };
+                    event["event"] = json!("history");
+                    event["handle"] = json!(self.handle);
+                    event["query"] = json!(self.search.take());
+                    self.history = Some(event);
+                }
+            }
             Event::Features => {
                 self.control_replies = if self.control_replies == ControlReplies::NoFeatures
                     && self.core.acknowledged_role() == Some(Role::Controller)
