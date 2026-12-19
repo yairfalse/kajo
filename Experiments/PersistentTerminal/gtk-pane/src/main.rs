@@ -19,6 +19,8 @@ use std::{
 
 enum Input {
     Text(Vec<u8>),
+    // Empty while GTK reads the clipboard. Later keys cannot pass this slot.
+    Paste(Vec<u8>),
     Key(u8),
     Resize(u16, u16),
 }
@@ -26,6 +28,7 @@ enum Input {
 // Batch adjacent text only. Keys must be encoded using the terminal mode
 // at their position in the stream. Never hold this lock across PTY I/O.
 const CHUNK: usize = 8192;
+const MAX_PASTE: usize = CHUNK - b"paste:".len();
 const SLOTS: usize = 32;
 
 #[derive(Default, PartialEq)]
@@ -46,6 +49,38 @@ struct Inbox {
 }
 
 impl Inbox {
+    fn ready(&self) -> bool {
+        self.pending.front().is_some_and(|event| !event.waiting())
+    }
+
+    fn finish_paste(&mut self, bytes: Option<Vec<u8>>) -> bool {
+        if self.access != Access::Writable {
+            // Keep the unresolved slot and its suffix for detach accounting.
+            return false;
+        }
+        let Some(at) = self.pending.iter().position(Input::waiting) else {
+            return false;
+        };
+        if let Some(text) = bytes
+            && !text.is_empty()
+            && text.len() <= MAX_PASTE
+            && kajo_client_core::protocol::submittable(&text).is_ok()
+        {
+            self.pending[at] = Input::Paste(text);
+            return true;
+        }
+        // A rejected clipboard must never turn a queued Return into a
+        // submission of the incomplete line. Preserve only geometry.
+        let after = self.pending.split_off(at);
+        self.pending
+            .extend(after.into_iter().filter(|i| matches!(i, Input::Resize(..))));
+        if let Some((w, h)) = self.resize.take() {
+            self.pending.push_back(Input::Resize(w, h));
+        }
+        self.paused = true;
+        false
+    }
+
     fn check_detached(&self) -> Result<()> {
         if self.pending.iter().any(|i| !matches!(i, Input::Resize(..))) {
             return Err(Error::other(
@@ -60,6 +95,10 @@ impl Inbox {
             || ((self.access == Access::Connecting || self.paused)
                 && !matches!(input, Input::Resize(..)))
         {
+            return false;
+        }
+        if input.waiting() && self.pending.iter().any(Input::waiting) {
+            self.paused = true;
             return false;
         }
         if let Input::Text(bytes) = &input {
@@ -92,6 +131,12 @@ impl Inbox {
 
 type Inputs = Arc<Mutex<Inbox>>;
 
+impl Input {
+    fn waiting(&self) -> bool {
+        matches!(self, Self::Paste(bytes) if bytes.is_empty())
+    }
+}
+
 /// One byte in each direction per empty-to-ready transition. The queue
 /// and frame slot hold the data, so neither socket can fill under load.
 struct Viewer {
@@ -113,29 +158,32 @@ impl Viewer {
     }
 
     fn offer(&self, input: Input) -> bool {
+        self.update(|inbox| inbox.offer(input))
+    }
+
+    fn update(&self, change: impl FnOnce(&mut Inbox) -> bool) -> bool {
         let mut inbox = self.input.lock().unwrap();
-        let empty = inbox.pending.is_empty();
-        if !inbox.offer(input) {
-            return false;
-        }
-        if empty && (&self.socket).write_all(&[1]).is_err() {
+        let ready = inbox.ready();
+        let accepted = change(&mut inbox);
+        if !ready && inbox.ready() && (&self.socket).write_all(&[1]).is_err() {
             inbox.paused = true;
             let _ = self.socket.shutdown(Shutdown::Both);
             return false;
         }
-        true
+        accepted
     }
 }
 
 impl Inbox {
     fn pop(&mut self, socket: &mut UnixStream) -> Result<Option<Input>> {
-        let Some(next) = self.pending.pop_front() else {
+        if !self.ready() {
             return Ok(None);
-        };
+        }
+        let next = self.pending.pop_front().unwrap();
         if let Some((w, h)) = self.resize.take() {
             self.pending.push_back(Input::Resize(w, h));
         }
-        if self.pending.is_empty() {
+        if !self.ready() {
             // The producer wrote exactly one byte under this same lock.
             socket.read_exact(&mut [0])?;
         }
@@ -171,6 +219,7 @@ fn attached(host: &mut Hosted, rx: Inputs, latest: Latest, mut socket: UnixStrea
             match next {
                 Some(Input::Resize(w, h)) => host.resize(w, h)?,
                 Some(Input::Key(key)) => host.cursor_key(key)?,
+                Some(Input::Paste(text)) => host.paste(&text)?,
                 Some(Input::Text(text)) => host.text(&text)?,
                 None => (),
             }
@@ -236,6 +285,10 @@ fn serve(mut direct: Direct, rx: Inputs, latest: Latest, mut socket: UnixStream)
                             suffix = direct.cursor_bytes(key)?;
                             offset = 0;
                         }
+                        Some(Input::Paste(text)) => {
+                            suffix = direct.paste_bytes(&text)?;
+                            offset = 0;
+                        }
                         Some(Input::Text(text)) => {
                             suffix = text;
                             offset = 0;
@@ -290,6 +343,79 @@ unsafe extern "C" {
         cr: *mut gtk::cairo::ffi::cairo_t,
         layout: *mut pango::ffi::PangoLayout,
     );
+}
+
+#[test]
+fn async_paste_holds_return_and_rearms_the_worker_only_for_ready_input() {
+    let (viewer, mut worker) = Viewer::pair().unwrap();
+    worker.set_nonblocking(true).unwrap();
+    assert!(viewer.offer(Input::Text(b"before".to_vec())));
+    assert!(viewer.offer(Input::Paste(Vec::new())));
+    assert!(viewer.offer(Input::Text(vec![13])));
+    let mut pop = || viewer.input.lock().unwrap().pop(&mut worker).unwrap();
+    assert!(matches!(pop(), Some(Input::Text(v)) if v == b"before"));
+    assert!(pop().is_none());
+    assert!(viewer.update(|q| q.finish_paste(Some("界".as_bytes().to_vec()))));
+    assert!(matches!(pop(), Some(Input::Paste(v)) if v == "界".as_bytes()));
+    assert!(matches!(pop(), Some(Input::Text(v)) if v == [13]));
+    assert_eq!(
+        worker.read(&mut [0]).unwrap_err().kind(),
+        ErrorKind::WouldBlock
+    );
+}
+
+#[test]
+fn async_paste_losing_control_remains_accounted_for_at_detach() {
+    let (viewer, _) = Viewer::pair().unwrap();
+    assert!(viewer.offer(Input::Paste(Vec::new())));
+    assert!(viewer.offer(Input::Text(vec![13])));
+    viewer.input.lock().unwrap().access = Access::ReadOnly;
+    assert!(!viewer.update(|q| q.finish_paste(Some(b"data".to_vec()))));
+    let queue = viewer.input.lock().unwrap();
+    assert!(!queue.ready());
+    assert!(queue.check_detached().is_err());
+}
+
+#[test]
+fn failed_clipboard_reads_cannot_submit_a_partial_line_or_discard_resize() {
+    for bad in [
+        None,
+        Some(vec![0xff]),
+        Some(b"\x1b[201~".to_vec()),
+        Some(vec![b'x'; MAX_PASTE + 1]),
+    ] {
+        let (viewer, mut worker) = Viewer::pair().unwrap();
+        worker.set_nonblocking(true).unwrap();
+        assert!(viewer.offer(Input::Paste(Vec::new())));
+        assert!(viewer.offer(Input::Text(vec![13])));
+        assert!(viewer.offer(Input::Resize(77, 29)));
+        assert!(!viewer.update(|q| q.finish_paste(bad)));
+        assert!(!viewer.offer(Input::Text(vec![13])));
+        let mut queue = viewer.input.lock().unwrap();
+        assert!(matches!(
+            queue.pop(&mut worker).unwrap(),
+            Some(Input::Resize(77, 29))
+        ));
+        assert!(queue.pop(&mut worker).unwrap().is_none());
+    }
+}
+
+#[test]
+fn a_ready_paste_uses_one_bracket_pair_before_the_following_return() {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(["-c", r"stty raw -echo; printf '\033[?2004h'; timeout --foreground 3 dd bs=1 count=16 status=none | od -An -tx1"]);
+    let mut direct = Direct::spawn(cmd).unwrap();
+    let (tx, worker) = Viewer::pair().unwrap();
+    assert!(direct.wait_for_activity(worker.as_fd(), false).unwrap());
+    assert!(tx.offer(Input::Paste(Vec::new())));
+    assert!(tx.offer(Input::Text(vec![13])));
+    assert!(tx.update(|q| q.finish_paste(Some("界".as_bytes().to_vec()))));
+    let latest = Latest::default();
+    serve(direct, tx.input.clone(), latest.clone(), worker).unwrap();
+    assert!(shows(
+        &latest,
+        "1b 5b 32 30 30 7e e7 95 8c 1b 5b 32 30 31 7e 0d"
+    ));
 }
 
 #[test]
@@ -514,8 +640,133 @@ fn a_shell_that_stops_reading_keeps_its_session_and_gets_one_application_cursor_
     );
 }
 
-fn draw(area: &gtk::DrawingArea, cr: &gtk::cairo::Context, frame: &Frame, w: f64, h: f64) {
+// Coordinates sort in reading order. Both endpoints include the hit cell.
+type Hit = (usize, usize);
+
+#[derive(Default)]
+struct Viewport {
+    frame: Frame,
+    anchor: Option<Hit>,
+    selection: Option<(Hit, Hit)>,
+}
+
+impl Viewport {
+    fn accept(&mut self, next: Frame) {
+        let prior = &self.frame;
+        if let Some((start, end)) = self.selection.or_else(|| self.anchor.map(|p| (p, p)))
+            && (prior.meta[..2] != next.meta[..2]
+                || prior.meta[4] != next.meta[4]
+                || prior.meta[8] != next.meta[8]
+                || (start.0..=end.0).any(|y| {
+                    let (old, new) = (&prior.rows[y], &next.rows[y]);
+                    !Arc::ptr_eq(old, new) && (old.runs != new.runs || old.widths != new.widths)
+                }))
+        {
+            self.anchor = None;
+            self.selection = None;
+        }
+        self.frame = next;
+    }
+
+    fn hit(&self, x: f64, y: f64, w: f64, h: f64) -> Option<Hit> {
+        let last = self.frame.rows.len().checked_sub(1)?;
+        let right = usize::from(self.frame.meta[0]).checked_sub(1)?;
+        Some((((y / h) as usize).min(last), ((x / w) as usize).min(right)))
+    }
+
+    fn columns(&self, y: usize) -> std::ops::Range<usize> {
+        let Some(((top, left), (bottom, right))) = self.selection else {
+            return 0..0;
+        };
+        if y < top || y > bottom {
+            return 0..0;
+        }
+        let start = if y == top { left } else { 0 };
+        let end = if y == bottom {
+            right + 1
+        } else {
+            usize::from(self.frame.meta[0])
+        };
+        start..end
+    }
+
+    fn text(&self) -> Option<String> {
+        let ((top, _), (bottom, _)) = self.selection?;
+        let mut out = String::new();
+        for y in top..=bottom {
+            let row = &self.frame.rows[y];
+            out.push_str(&row.copy_columns(self.columns(y), y != bottom));
+            if y != bottom && !row.wraps() {
+                out.push('\n');
+            }
+        }
+        // A real, blank selection must replace any prior clipboard command.
+        Some(out)
+    }
+}
+
+#[test]
+fn selection_joins_only_soft_wraps_and_does_not_follow_replaced_rows() {
+    use kajo_client_core::view::Run;
+    let row = |s: &str, flags| {
+        Arc::new(PaintedRow {
+            text: s.into(),
+            widths: "000".into(),
+            runs: vec![Run {
+                x: 0,
+                text: s.into(),
+                span: None,
+                flags,
+                fg: None,
+                bg: None,
+            }],
+        })
+    };
+    let mut frame = Frame::default();
+    frame.meta[0] = 3;
+    frame.meta[1] = 4;
+    frame.rows = vec![
+        row("abc", 0x8000),
+        row("def", 0),
+        row("ghi", 0),
+        row("jkl", 0),
+    ];
+    let mut view = Viewport {
+        frame: frame.clone(),
+        selection: Some(((0, 1), (2, 0))),
+        anchor: None,
+    };
+    assert_eq!(view.text().as_deref(), Some("bcdef\ng"));
+    assert_eq!(view.hit(400., -3., 10., 20.), Some((0, 2)));
+    frame.meta[2] = 1;
+    frame.rows[3] = row("zzz", 0);
+    view.accept(frame.clone());
+    assert_eq!(view.text().as_deref(), Some("bcdef\ng"));
+    frame.rows[1] = row("new", 0);
+    view.accept(frame.clone());
+    assert!(view.text().is_none());
+    frame.rows[0] = row("abc", 32);
+    view.accept(frame.clone());
+    view.selection = Some(((0, 0), (0, 2)));
+    assert_eq!(
+        view.text().as_deref(),
+        Some(""),
+        "replace stale clipboard contents"
+    );
+    // Same visible runs, but a former word gap now holds a wrap spacer.
+    frame.rows[0] = row("ab", 0x8000);
+    view.accept(frame.clone());
+    view.selection = Some(((0, 0), (1, 2)));
+    assert_eq!(view.text().as_deref(), Some("ab new"));
+    frame.rows[0] = row("ab", 0x8000);
+    Arc::get_mut(&mut frame.rows[0]).unwrap().widths = "003".into();
+    view.accept(frame);
+    assert!(view.text().is_none());
+}
+
+fn draw(area: &gtk::DrawingArea, cr: &gtk::cairo::Context, view: &Viewport, w: f64, h: f64) {
     use glib::translate::ToGlibPtr;
+    let frame = &view.frame;
     let color =
         |[r, g, b]: [u8; 3]| cr.set_source_rgb(r as f64 / 255., g as f64 / 255., b as f64 / 255.);
     let paper = [22, 24, 28];
@@ -526,36 +777,43 @@ fn draw(area: &gtk::DrawingArea, cr: &gtk::cairo::Context, frame: &Frame, w: f64
     layout.set_font_description(Some(&pango::FontDescription::from_string("Monospace 12")));
     layout.set_auto_dir(false);
     for (y, row) in frame.rows.iter().enumerate() {
-        for run in &row.runs {
+        let selected = view.columns(y);
+        let highlight = [0x17, 0x46, 0x9e];
+        if !selected.is_empty() {
+            color(highlight);
+            cr.rectangle(
+                selected.start as f64 * w,
+                y as f64 * h,
+                selected.len() as f64 * w,
+                h,
+            );
+            let _ = cr.fill();
+        }
+        row.visit_units(|run, x, n, s| {
             let (mut fg, mut bg) = (run.fg.unwrap_or(ink), run.bg.unwrap_or(paper));
             if run.flags & 16 != 0 {
                 std::mem::swap(&mut fg, &mut bg);
             }
-            let unit = |x: usize, n: usize, s: &str| {
-                let (x, y) = (x as f64 * w, y as f64 * h);
-                let _ = cr.save();
-                cr.rectangle(x, y, n as f64 * w, h);
-                cr.clip();
-                color(bg);
-                let _ = cr.paint();
-                if run.flags & 32 == 0 && s != " " {
-                    color(fg);
-                    layout.set_text(s);
-                    cr.move_to(x, y);
-                    // SAFETY: GTK owns the context for this draw and the layout
-                    // stays live on the same thread for this synchronous call.
-                    unsafe { pango_cairo_show_layout(cr.to_raw_none(), layout.to_glib_none().0) };
-                }
-                let _ = cr.restore();
-            };
-            if let Some(span) = run.span {
-                unit(run.x.into(), span.into(), &run.text);
-            } else {
-                for (i, c) in run.text.chars().enumerate() {
-                    unit(run.x as usize + i, 1, c.encode_utf8(&mut [0; 4]));
-                }
+            if x < selected.end && x + n > selected.start {
+                bg = highlight;
+                fg = [0xf2, 0xe8, 0xd5];
             }
-        }
+            let (x, y) = (x as f64 * w, y as f64 * h);
+            let _ = cr.save();
+            cr.rectangle(x, y, n as f64 * w, h);
+            cr.clip();
+            color(bg);
+            let _ = cr.paint();
+            if run.flags & 32 == 0 && s != " " {
+                color(fg);
+                layout.set_text(s);
+                cr.move_to(x, y);
+                // SAFETY: GTK owns the context for this draw and the layout
+                // stays live on the same thread for this synchronous call.
+                unsafe { pango_cairo_show_layout(cr.to_raw_none(), layout.to_glib_none().0) };
+            }
+            let _ = cr.restore();
+        });
     }
     if frame.meta[5] == 1 {
         color(ink);
@@ -606,8 +864,17 @@ fn gtk_draws_the_final_cut_or_times_out_if_the_window_cannot_draw() {
             latest,
             move |area, cr, cut| {
                 if let Some(frame) = cut {
-                    draw(area, cr, &frame, 8., 16.);
                     seen.set(frame.rows.iter().any(|row| row.text.contains("FINAL")));
+                    draw(
+                        area,
+                        cr,
+                        &Viewport {
+                            frame,
+                            ..Default::default()
+                        },
+                        8.,
+                        16.,
+                    );
                 }
             },
         );
@@ -626,6 +893,155 @@ fn gtk_draws_the_final_cut_or_times_out_if_the_window_cannot_draw() {
         }
         window.destroy();
     }
+}
+
+#[test]
+#[ignore = "requires xvfb-run"]
+fn gtk_private_clipboards() {
+    // Never write to the developer's display, even on a Wayland desktop.
+    if std::env::var_os("KAJO_CLIPBOARD_XVFB_CHILD").is_none() {
+        let status = Command::new("xvfb-run")
+            .arg("-a")
+            .arg(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "gtk_private_clipboards"])
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("DISPLAY")
+            .env("GDK_BACKEND", "x11")
+            .env("GDK_SCALE", "1")
+            .env("GTK_IM_MODULE", "gtk-im-context-simple")
+            .env("KAJO_CLIPBOARD_XVFB_CHILD", "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    assert_eq!(std::env::var("GDK_BACKEND").as_deref(), Ok("x11"));
+    gtk::init().unwrap();
+    assert_eq!(
+        gdk::Display::default().unwrap().type_().name(),
+        "GdkX11Display"
+    );
+    let area = gtk::DrawingArea::new();
+    let primary = area.primary_clipboard();
+    let regular = area.clipboard();
+    let read = |clipboard| {
+        glib::MainContext::default().block_on(async {
+            glib::future_with_timeout(Duration::from_secs(3), clipboard_text(clipboard))
+                .await
+                .expect("clipboard timed out")
+        })
+    };
+    regular.set_text("unchanged");
+    primary.set_text("界e\u{301}\n👩‍💻");
+    assert_eq!(read(primary).unwrap(), "界e\u{301}\n👩‍💻".as_bytes());
+    assert_eq!(read(regular.clone()).unwrap(), b"unchanged");
+    regular.set_text(&"x".repeat(MAX_PASTE));
+    assert_eq!(read(regular.clone()).unwrap().len(), MAX_PASTE);
+    regular.set_text(&"x".repeat(MAX_PASTE + 1));
+    assert!(read(regular).is_none());
+    check_clipboard_controls(area, read);
+}
+
+#[cfg(test)]
+fn check_clipboard_controls(
+    area: gtk::DrawingArea,
+    read: impl Fn(gdk::Clipboard) -> Option<Vec<u8>>,
+) {
+    use kajo_client_core::view::Run;
+    let mut frame = Frame::default();
+    frame.meta[..2].copy_from_slice(&[4, 1]);
+    frame.rows.push(Arc::new(PaintedRow {
+        text: "ab界".into(),
+        widths: "0012".into(),
+        runs: vec![
+            Run {
+                x: 0,
+                text: "ab".into(),
+                span: None,
+                flags: 0,
+                fg: None,
+                bg: None,
+            },
+            Run {
+                x: 2,
+                text: "界".into(),
+                span: Some(2),
+                flags: 0,
+                fg: None,
+                bg: None,
+            },
+        ],
+    }));
+    let visible = Rc::new(RefCell::new(Viewport {
+        frame,
+        ..Default::default()
+    }));
+    let (viewer, mut worker) = Viewer::pair().unwrap();
+    worker.set_nonblocking(true).unwrap();
+    let viewer = Rc::new(viewer);
+    area.set_focusable(true);
+    let (_, im) = clipboard_controls(&area, &visible, &viewer, &gtk::Button::new(), 20., 30.);
+    let committed = Rc::new(RefCell::new(String::new()));
+    let received = committed.clone();
+    im.connect_commit(move |_, s| received.borrow_mut().push_str(s));
+    let window = gtk::Window::builder()
+        .title("KajoClipboardTest")
+        .decorated(false)
+        .default_width(160)
+        .default_height(60)
+        .child(&area)
+        .build();
+    window.present();
+    area.grab_focus();
+    let pump = |until: &dyn Fn() -> bool| {
+        glib::MainContext::default().block_on(async {
+            glib::future_with_timeout(Duration::from_secs(3), async {
+                while !until() {
+                    glib::timeout_future(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap()
+        });
+    };
+    pump(&|| area.is_mapped());
+    gdk::Display::default().unwrap().sync();
+    let drive = |args: &str| {
+        assert!(
+            Command::new("xdotool")
+                .args(args.split_ascii_whitespace())
+                .status()
+                .unwrap()
+                .success()
+        );
+    };
+    // Drag backwards from the continuation cell, then test each clipboard
+    // with different contents so a swapped source cannot pass.
+    drive(
+        "search --onlyvisible --name ^KajoClipboardTest$ windowfocus mousemove --window %1 70 15 mousedown 1",
+    );
+    pump(&|| visible.borrow().anchor == Some((0, 3)));
+    drive("mousemove_relative -- -40 0 mouseup 1");
+    pump(&|| visible.borrow().selection.is_some() && visible.borrow().anchor.is_none());
+    assert_eq!(visible.borrow().text().as_deref(), Some("b界"));
+    let old = area.clipboard().content();
+    drive("key ctrl+shift+c");
+    pump(&|| area.clipboard().content() != old);
+    assert_eq!(read(area.clipboard()).unwrap(), "b界".as_bytes());
+    area.clipboard().set_text("different");
+    drive("key ctrl+shift+v");
+    let mut take = || {
+        pump(&|| viewer.input.lock().unwrap().ready());
+        viewer.input.lock().unwrap().pop(&mut worker).unwrap()
+    };
+    assert!(matches!(take(), Some(Input::Paste(v)) if v == b"different"));
+    drive("click 2");
+    assert!(matches!(take(), Some(Input::Paste(v)) if v == "b界".as_bytes()));
+    // Holding Ctrl+Shift through Unicode entry must not steal C for Copy.
+    drive("keydown ctrl keydown shift key u key 0 key 4 key 1 key c keyup shift keyup ctrl");
+    pump(&|| committed.borrow().as_str() == "\u{041c}");
+    assert_eq!(read(area.clipboard()).unwrap(), b"different");
+    window.destroy();
 }
 
 fn watch_frames(
@@ -753,6 +1169,151 @@ fn only_geometry_can_wait_for_control_and_no_input_survives_end() {
     assert!(!viewer.offer(Input::Text(vec![13])));
 }
 
+// Read one byte past the limit to distinguish an exact fit from a prefix.
+async fn clipboard_text(clipboard: gdk::Clipboard) -> Option<Vec<u8>> {
+    let priority = glib::Priority::DEFAULT;
+    let (stream, _) = clipboard
+        .read_future(&["text/plain;charset=utf-8", "text/plain"], priority)
+        .await
+        .ok()?;
+    let mut bytes = Vec::new();
+    while bytes.len() <= MAX_PASTE {
+        let chunk = stream
+            .read_bytes_future(MAX_PASTE + 1 - bytes.len(), priority)
+            .await
+            .ok()?;
+        if chunk.is_empty() {
+            return Some(bytes);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    None
+}
+
+fn paste(clipboard: gdk::Clipboard, sender: &Rc<Viewer>, banner: &gtk::Button) {
+    if sender.input.lock().unwrap().access != Access::Writable {
+        return;
+    }
+    if !sender.offer(Input::Paste(Vec::new())) {
+        banner.set_visible(true);
+        clipboard.display().beep();
+        return;
+    }
+    let sender = sender.clone();
+    let banner = banner.clone();
+    glib::spawn_future_local(async move {
+        let text = glib::future_with_timeout(Duration::from_secs(3), clipboard_text(clipboard))
+            .await
+            .ok()
+            .flatten();
+        if !sender.update(|queue| queue.finish_paste(text))
+            && sender.input.lock().unwrap().access == Access::Writable
+        {
+            banner.set_visible(true);
+            gdk::Display::default().unwrap().beep();
+        }
+    });
+}
+
+fn clipboard_controls(
+    area: &gtk::DrawingArea,
+    visible: &Rc<RefCell<Viewport>>,
+    tx: &Rc<Viewer>,
+    resume: &gtk::Button,
+    w: f64,
+    h: f64,
+) -> (gtk::EventControllerKey, gtk::IMMulticontext) {
+    let middle = gtk::GestureClick::new();
+    middle.set_button(2);
+    let sender = tx.clone();
+    let banner = resume.clone();
+    middle.connect_pressed(move |gesture, _, _, _| {
+        if let Some(widget) = gesture.widget() {
+            paste(widget.primary_clipboard(), &sender, &banner);
+        }
+    });
+    area.add_controller(middle);
+    // The IM must filter events before either clipboard or terminal keys.
+    let keys = gtk::EventControllerKey::new();
+    let im = gtk::IMMulticontext::new();
+    im.set_client_widget(Some(area));
+    keys.set_im_context(Some(&im));
+    let focus = gtk::EventControllerFocus::new();
+    let context = im.clone();
+    focus.connect_enter(move |_| context.focus_in());
+    let context = im.clone();
+    focus.connect_leave(move |_| {
+        context.reset();
+        context.focus_out();
+    });
+    area.add_controller(focus);
+    let sender = tx.clone();
+    let resume = resume.clone();
+    let view = visible.clone();
+    keys.connect_key_pressed(move |controller, key, _, state| {
+        use gdk::Key;
+        use gdk::ModifierType as Mods;
+        let shortcut = Mods::CONTROL_MASK | Mods::SHIFT_MASK;
+        let relevant = shortcut | Mods::ALT_MASK | Mods::META_MASK | Mods::SUPER_MASK;
+        if state & relevant == shortcut
+            && let Some(widget) = controller.widget()
+        {
+            match key {
+                Key::C | Key::c => {
+                    if let Some(text) = view.borrow().text() {
+                        widget.clipboard().set_text(&text);
+                    }
+                    return glib::Propagation::Stop;
+                }
+                Key::V | Key::v => {
+                    paste(widget.clipboard(), &sender, &resume);
+                    return glib::Propagation::Stop;
+                }
+                _ => (),
+            }
+        }
+        glib::Propagation::Proceed
+    });
+    area.add_controller(keys.clone());
+    let drag = gtk::GestureDrag::new();
+    drag.set_button(1);
+    let view = visible.clone();
+    drag.connect_drag_begin(move |gesture, x, y| {
+        let Some(widget) = gesture.widget() else {
+            return;
+        };
+        widget.grab_focus();
+        let mut view = view.borrow_mut();
+        view.anchor = view.hit(x, y, w, h);
+        view.selection = None;
+        widget.queue_draw();
+    });
+    let view = visible.clone();
+    drag.connect_drag_update(move |gesture, dx, dy| {
+        let Some((x, y)) = gesture.start_point() else {
+            return;
+        };
+        let mut view = view.borrow_mut();
+        if let (Some(a), Some(b)) = (view.anchor, view.hit(x + dx, y + dy, w, h)) {
+            view.selection = Some((a.min(b), a.max(b)));
+            if let Some(widget) = gesture.widget() {
+                widget.queue_draw();
+            }
+        }
+    });
+    let view = visible.clone();
+    drag.connect_drag_end(move |gesture, _, _| {
+        view.borrow_mut().anchor = None;
+        if let Some(widget) = gesture.widget()
+            && let Some(text) = view.borrow().text()
+        {
+            widget.primary_clipboard().set_text(&text);
+        }
+    });
+    area.add_controller(drag);
+    (keys, im)
+}
+
 fn main() -> glib::ExitCode {
     let handle = match attachment(&std::env::args_os().skip(1).collect::<Vec<_>>()) {
         Ok(handle) => handle,
@@ -816,19 +1377,8 @@ fn main() -> glib::ExitCode {
             sender.offer(Input::Resize(next.0, next.1));
         }
     });
-    let keys = gtk::EventControllerKey::new();
-    let im = gtk::IMMulticontext::new();
-    im.set_client_widget(Some(&area));
-    keys.set_im_context(Some(&im));
-    let focus = gtk::EventControllerFocus::new();
-    let context = im.clone();
-    focus.connect_enter(move |_| context.focus_in());
-    let context = im.clone();
-    focus.connect_leave(move |_| {
-        context.reset();
-        context.focus_out();
-    });
-    area.add_controller(focus);
+    let visible = Rc::new(RefCell::new(Viewport::default()));
+    let (keys, im) = clipboard_controls(&area, &visible, &tx, &resume, w.into(), h.into());
     let sender = tx.clone();
     resume.connect_clicked(move |button| {
         sender.input.lock().unwrap().paused = false;
@@ -902,7 +1452,6 @@ fn main() -> glib::ExitCode {
         }
         glib::Propagation::Stop
     });
-    area.add_controller(keys);
     let loop_ = glib::MainLoop::new(None, false);
     let done = loop_.clone();
     window.connect_close_request(move |_| {
@@ -911,7 +1460,6 @@ fn main() -> glib::ExitCode {
     });
     window.present();
     area.grab_focus();
-    let visible = RefCell::new(Frame::default());
     let pane = window.downgrade();
     let input = tx.input.clone();
     watch_frames(&loop_, &area, &tx, latest, move |area, cr, cut| {
@@ -940,7 +1488,7 @@ fn main() -> glib::ExitCode {
                 w,
                 h,
             ));
-            *visible.borrow_mut() = cut;
+            visible.borrow_mut().accept(cut);
         }
         draw(area, cr, &visible.borrow(), w.into(), h.into());
     });

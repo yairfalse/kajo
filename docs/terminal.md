@@ -222,6 +222,27 @@ controller. Reopening recovered the same shell PID and unexported variable.
 Resizing to 900 × 512 gave `stty size` of 26 × 90. Both exit while attached
 and reopening after exit showed **Ended**.
 
+### Selection and clipboard
+
+This is experimental. Live GTK clipboard and pointer checks are still pending.
+
+Drag across visible cells to highlight text and copy it to the Linux
+primary selection. Middle-click pastes that selection. **Ctrl+Shift+C**
+copies the highlight to the regular clipboard; **Ctrl+Shift+V** pastes
+from it. Plain Ctrl+C still goes to the terminal. Copy works on a
+read-only or ended hosted pane, but paste requires a writable shell.
+
+Copy keeps wide and combined characters together, joins soft wraps,
+keeps explicit line breaks and omits concealed text. Changing the selected
+rows, grid size, history depth or active screen clears the highlight.
+The primary selection keeps the text from the last completed drag.
+
+Paste accepts up to 8,186 bytes of UTF-8 text. Newlines can execute
+commands. The terminal owner applies bracketed paste when the application
+requests it. A failed, oversized or non-text paste pauses input and
+discards later queued keystrokes, including Return. Check the line before
+resuming with Ctrl+Shift+R.
+
 ### Input and direct-shell exit
 
 The pane batches adjacent text in chunks of up to 8 KiB, without moving
@@ -264,10 +285,15 @@ idle wake, cursor mode changes before queued keys, notification coalescing,
 close under backpressure, deferred resize and draining through EOF.
 The additional graphical test forces the last frame and EOF to arrive
 before GTK dispatches either. It checks that a visible area paints the
-last text and that an unmapped area exits after its bounded grace period:
+last text and that an unmapped area exits after its bounded grace period.
+The clipboard test starts its own Xvfb display and requires the X11 backend
+before writing to either clipboard. It checks independent selection ownership,
+Unicode, the paste limit, and drag, shortcut and middle-click input using
+`xdotool`:
 
 ```sh
-xvfb-run -a cargo test --locked --manifest-path Experiments/PersistentTerminal/gtk-pane/Cargo.toml -- --ignored gtk_draws
+GDK_BACKEND=x11 xvfb-run -a cargo test --locked --manifest-path Experiments/PersistentTerminal/gtk-pane/Cargo.toml -- --ignored gtk_draws
+cargo test --locked --manifest-path Experiments/PersistentTerminal/gtk-pane/Cargo.toml -- --ignored gtk_private_clipboards
 ```
 
 On the arm64 VM, a private Xvfb display and xdotool drove a real /bin/sh:
@@ -275,7 +301,7 @@ type a marker, resize to 900 × 512 pixels, run `stty size` (26 × 90),
 exit. Build and Clippy passed. This checks X11 input and resize, not visual
 fidelity, Wayland, physical latency or AT-SPI (the accessibility bus was
 missing). The prototype supports direct shells and local hosted attachments,
-basic colors, cursor keys and IM commit. Full styling, selection, clipboard, search, mouse,
+basic colors, cursor keys and IM commit. Full styling, search, application mouse reporting,
 preedit, accessibility and workbench integration still need qualification.
 
 ## Terminal settings

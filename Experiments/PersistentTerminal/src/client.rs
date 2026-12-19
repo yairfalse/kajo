@@ -33,6 +33,16 @@ pub struct Hosted {
     previous: Vec<Arc<view::PaintedRow>>,
 }
 impl Hosted {
+    /// One lease check, one mode snapshot, one owner write. Older owners
+    /// reject the unknown key without typing any part of the paste.
+    pub fn paste(&mut self, text: &[u8]) -> Result<()> {
+        submittable(text).map_err(bad)?;
+        if text.is_empty() || text.len() > 8192 - b"paste:".len() {
+            return Err(bad("invalid paste length"));
+        }
+        self.send(KEY, &[b"paste:", text].concat())
+    }
+
     pub fn open(handle: &str) -> Result<Self> {
         use std::os::fd::AsRawFd;
         if handle.is_empty() || handle.len() > 512 || handle.chars().any(char::is_control) {

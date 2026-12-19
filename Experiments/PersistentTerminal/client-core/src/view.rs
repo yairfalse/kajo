@@ -271,6 +271,56 @@ pub struct PaintedRow {
 }
 
 impl PaintedRow {
+    /// Visit each painted unit at its host column and width. A run with
+    /// a span is indivisible, even when it contains several Unicode scalars.
+    pub fn visit_units(&self, mut visit: impl FnMut(&Run, usize, usize, &str)) {
+        for run in &self.runs {
+            if let Some(span) = run.span {
+                visit(run, run.x.into(), span.into(), &run.text);
+            } else {
+                for (i, c) in run.text.chars().enumerate() {
+                    visit(run, run.x as usize + i, 1, c.encode_utf8(&mut [0; 4]));
+                }
+            }
+        }
+    }
+
+    pub fn wraps(&self) -> bool {
+        self.runs
+            .first()
+            .is_some_and(|run| run.x == 0 && run.flags & 0x8000 != 0)
+    }
+
+    /// Omitted cells and concealed glyphs leave gaps, not clipboard text.
+    pub fn copy_columns(&self, columns: std::ops::Range<usize>, continues: bool) -> String {
+        if columns.is_empty() {
+            return String::new();
+        }
+        let mut next = columns.start;
+        let mut text = String::new();
+        self.visit_units(|run, x, width, glyph| {
+            if x < columns.end && x + width > columns.start && run.flags & 32 == 0 {
+                text.extend(std::iter::repeat_n(' ', x.saturating_sub(next)));
+                text.push_str(glyph);
+                next = x + width;
+            }
+        });
+        if continues && self.wraps() && columns.end >= self.widths.len() {
+            // A blank before a wrap still separates words. A spacer at
+            // the right margin for a wide glyph on the next row does not.
+            text.extend(
+                self.widths
+                    .bytes()
+                    .skip(next)
+                    .filter(|&w| w != b'3')
+                    .map(|_| ' '),
+            );
+        } else {
+            text.truncate(text.trim_end_matches(' ').len());
+        }
+        text
+    }
+
     fn from_cells(bytes: &[u8], columns: u16) -> Self {
         decode_row::<true, true, true>(bytes, columns)
     }
@@ -611,6 +661,41 @@ mod tests {
         r.frame(g, ROWS, 30, &frame(&[(0, "ab"), (1, "cd")]))
             .unwrap();
         assert_eq!((r.first_sequence(), r.updates()), (Some(30), 0));
+    }
+
+    #[test]
+    fn copying_a_soft_wrap_keeps_word_boundaries_but_not_wide_spacers() {
+        let grid = styled(&[
+            (0, 0x8000, "x", None, None),
+            (0, 0, "", None, None),
+            (0, 32, "S", None, None),
+            (3, 0, "", None, None),
+        ]);
+        let row = PaintedRow::at(&grid, 0).unwrap();
+        assert_eq!(row.copy_columns(0..4, true), "x  ");
+        assert_eq!(row.copy_columns(0..4, false), "x");
+        assert_eq!(row.copy_columns(0..1, false), "x");
+    }
+
+    #[test]
+    fn copying_host_columns_keeps_whole_clusters_and_only_visible_text() {
+        let grid = styled(&[
+            (0, 0x8000, "a", None, None),
+            (1, 0, "界", None, None),
+            (2, 0, "", None, None),
+            (0, 0, "e\u{301}", None, None),
+            (0, 0, "", None, None),
+            (0, 32, "S", None, None),
+            (0, 0, "b", None, None),
+            (0, 0, "c", None, None),
+            (0, 0, "", None, None),
+        ]);
+        let row = PaintedRow::at(&grid, 0).unwrap();
+        assert!(row.wraps());
+        assert_eq!(row.copy_columns(1..2, false), "界");
+        assert_eq!(row.copy_columns(2..7, false), "界e\u{301}  b");
+        assert_eq!(row.copy_columns(7..9, false), "c");
+        assert_eq!(row.copy_columns(3..6, false), "e\u{301}");
     }
 
     #[test]
