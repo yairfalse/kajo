@@ -9,8 +9,48 @@ final class PaneWorker: @unchecked Sendable {
     private let lock = NSLock()
     private let wake = Pipe()
     private var queue: [(bytes: Data, isText: Bool)] = []
+    struct Delivery {
+        let frame: ScreenFrame
+        var event: [String: Any]
+        let returned: UInt64
+        let decoded: UInt64
+
+        mutating func replace(_ prior: Delivery) -> Bool {
+            guard prior.event["alternate"] as? Bool == event["alternate"] as? Bool,
+                  prior.event["mouse"] as? Int == event["mouse"] as? Int else { return false }
+            // Each patch was applied to the worker's previous screen,
+            // not the view's. Repaint in full if we skip dirty rows.
+            // Two pointer-only changes must not clear a selection or
+            // consume an echo draw by inventing content damage.
+            if (prior.event["changed"] as? [NSNumber])?.isEmpty != true {
+                // A pointer-only update doesn't make the older damage
+                // an echo. Keep its draw hints until new rows arrive.
+                if (event["changed"] as? [NSNumber])?.isEmpty == true {
+                    if prior.event["coalesce"] as? Bool == true { event["coalesce"] = true }
+                    if event["reserve_draw"] == nil { event["reserve_draw"] = prior.event["reserve_draw"] }
+                }
+                event.removeValue(forKey: "changed")
+            }
+            return true
+        }
+    }
+    // Non-nil iff one main-queue callback is waiting to take this slot.
+    private var pending: Delivery?
+    @MainActor private weak var target: GhostPane?
     private var stopped = false
     private var done = false
+    // Native probe only. Measure time on the worker, including the
+    // return from the handoff, not just entry on the main queue.
+    struct ProbeStats {
+        let start = DispatchTime.now().uptimeNanoseconds
+        var handoffs = 0
+        var replaced = 0
+        var total: UInt64 = 0
+        var longest: UInt64 = 0
+    }
+    private var stats = ProbeStats()
+    var probeStats: ProbeStats { lock.withLock { stats } }
+    func beginProbe() { lock.withLock { stats = ProbeStats() } }
     var finished: Bool { lock.withLock { done } }
     var hasQueuedText: Bool { lock.withLock { queue.contains(where: \.isText) } }
 
@@ -18,6 +58,7 @@ final class PaneWorker: @unchecked Sendable {
         lock.withLock {
             guard !stopped else { return }
             stopped = true
+            pending = nil
             queue.removeAll()
             wake.fileHandleForWriting.closeFile()
         }
@@ -32,9 +73,44 @@ final class PaneWorker: @unchecked Sendable {
                 var byte: UInt8 = 1
                 guard Darwin.write(wake.fileHandleForWriting.fileDescriptor, &byte, 1) == 1 else { return false }
             }
-            queue.append((bytes, action["input"] != nil || action["paste"] != nil))
+            let text = action["input"] != nil || action["paste"] != nil
+            // The worker can dequeue this key before AppKit takes the
+            // older frame. Don't spend this key's fast draw on that frame.
+            if text { pending?.event["coalesce"] = true }
+            queue.append((bytes, text))
             return true
         }
+    }
+
+    // Only ordinary direct output may replace a waiting frame. A state
+    // transition instead follows it on the same serial queue via sync.
+    private func post(_ item: Delivery, writing: Bool, replaced: inout Bool) -> Bool {
+        lock.withLock {
+            guard !stopped else { return false }
+            var next = item
+            if writing || queue.contains(where: \.isText) { next.event["coalesce"] = true }
+            if let prior = pending {
+                guard next.replace(prior) else { return false }
+                replaced = true
+            } else {
+                DispatchQueue.main.async { self.deliver() }
+            }
+            pending = next
+            return true
+        }
+    }
+
+    @MainActor
+    private func deliver() {
+        let item = lock.withLock {
+            defer { pending = nil }
+            return pending
+        }
+        guard let view = target, let item else { return }
+        if item.decoded != 0 {
+            view.traceReply = (item.returned, item.decoded, DispatchTime.now().uptimeNanoseconds)
+        }
+        view.accept(item.frame, event: item.event)
     }
 
     @MainActor
@@ -45,6 +121,8 @@ final class PaneWorker: @unchecked Sendable {
         }
         let config = String(decoding: data, as: UTF8.self)
         let tracing = Probe.current == .native
+        target = view
+        let direct = launch["attach"] == nil
         Self.exits.enter()
         Thread.detachNewThread { [self, weak view] in
             let fd = wake.fileHandleForReading.fileDescriptor
@@ -85,6 +163,27 @@ final class PaneWorker: @unchecked Sendable {
                     let frame = ScreenFrame(event, over: last)
                     last = frame
                     let decoded = tracing ? DispatchTime.now().uptimeNanoseconds : 0
+                    var replaced = false
+                    defer {
+                        if tracing {
+                            let elapsed = DispatchTime.now().uptimeNanoseconds - decoded
+                            lock.withLock {
+                                guard decoded >= stats.start else { return }
+                                stats.handoffs += 1
+                                if replaced { stats.replaced += 1 }
+                                stats.total += elapsed
+                                stats.longest = max(stats.longest, elapsed)
+                            }
+                        }
+                    }
+                    // Keep hosted frames, geometry changes, titles, history,
+                    // errors and final rows ordered behind any pending screen.
+                    if direct, let frame, frame.screen.live, event["changed"] != nil,
+                       event["title"] == nil, event["history"] == nil,
+                       post(Delivery(frame: frame, event: event, returned: returned, decoded: decoded),
+                            writing: kajo_pane_pending(handle), replaced: &replaced) {
+                        return true
+                    }
                     return DispatchQueue.main.sync {
                         guard let view, !self.lock.withLock({ stopped }) else { return false }
                         guard let frame else {

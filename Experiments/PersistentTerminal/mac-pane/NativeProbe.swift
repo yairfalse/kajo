@@ -203,6 +203,30 @@ extension KajoApp {
         inspections += 1
     }
 
+    // Hold AppKit deliberately: the worker must still decode several
+    // successive frames and the view must catch up when released.
+    private func checkHandoff(_ pane: GhostPane) async throws {
+        // Let startup, resize and any shell title hook finish first.
+        pane.text("printf 'handoff-%d\\n' 42; read -r gate && seq 1 200000 && printf 'drained-%d\\n' 42\r")
+        try await wait("handoff gate") { pane.atRequestedSize && pane.presented && pane.content.contains("handoff-42") }
+        pane.worker.beginProbe()
+        let previous = pane.cut?.id
+        pane.text("go\r")
+        let limit = ContinuousClock.now.advanced(by: .seconds(1))
+        while pane.worker.probeStats.handoffs < 5 && ContinuousClock.now < limit {
+            usleep(1000)
+        }
+        let after = pane.worker.probeStats
+        let count = after.handoffs
+        guard count >= 5, after.replaced >= 4, pane.cut?.id == previous else {
+            throw KajoError("PTY stalled behind AppKit after \(count) completed handoffs")
+        }
+        try await wait("screen after blocked presentation") {
+            pane.presented && pane.content.contains("199999\n200000\ndrained-42")
+        }
+        print("PASS PTY decoded \(count) frames while AppKit was held and displayed the final rows")
+    }
+
     private func verifyFixedOutput(_ window: NSWindow) async throws {
         guard let pane = model.terminals.active?.native else { throw KajoError("No native pane") }
         try await wait("visible shell") {
@@ -282,6 +306,7 @@ extension KajoApp {
         let columns = "sample wake-us dispatch-us child-us worker-us decode-us main-wait-us draw-us total-us line draws"
         print(columns + (drawStages ? " accept-to-draw-us fill-us paint-us overlays-us" : "")
               + (lag ? " to-readable-us readable-to-read-us" : ""))
+        pane.worker.beginProbe()
         let start = DispatchTime.now().uptimeNanoseconds
         defer { pane.traceHeader = nil }
         for i in 1...40 {
@@ -353,8 +378,16 @@ extension KajoApp {
     }
 
     private func verifyLoad(_ window: NSWindow, _ load: String) async throws {
+        if load == "handoff", let pane = model.terminals.active?.native {
+            try await wait("visible shell") { pane.presented && pane.content.contains("%") }
+            return try await checkHandoff(pane)
+        }
         if ["same", "draw", "deadline", "lag", "backlog", "late"].contains(load) {
-            return try await verifySamePane(window, load: load)
+            try await verifySamePane(window, load: load)
+            if let stats = model.terminals.active?.native?.worker.probeStats {
+                print("worker handoffs \(stats.handoffs) total-us \(stats.total / 1000) longest-us \(stats.longest / 1000) replaced \(stats.replaced)")
+            }
+            return
         }
         if load == "fixed" { return try await verifyFixedOutput(window) }
         let deck = model.terminals
@@ -653,6 +686,7 @@ extension KajoApp {
         print("PASS clearing absent marked text did not trigger a draw")
         try checkRowRedraw()
         print("PASS no new frames during one idle second")
+        try await checkHandoff(pane)
         pane.text("printf 'exit-%d\\n' 42; exit 7\r")
         try await wait("last rows and direct child cleanup") {
             pane.worker.finished && origin.finished && pane.content.contains("exit-42")
@@ -780,6 +814,29 @@ extension KajoApp {
         print("PASS history: retained Unicode, stable selection, same live grid and expired continuation")
     }
 
+    private func disjointPatches() throws -> (Screen, PaneWorker.Delivery) {
+        // Keep both cursors on the last row: normal cursor invalidation
+        // must not accidentally cover the first patch.
+        func delivery(_ id: Int, over prior: ScreenFrame?, rows: [Int], text: [String]) throws -> PaneWorker.Delivery {
+            var event: [String: Any] = [
+                "frame": id, "columns": 40, "rows": 5, "cursor": [0, 4], "status": "live",
+                "text": text, "runs": text.map { [2, 0, $0] as NSArray },
+            ]
+            if prior != nil { event["changed"] = rows }
+            guard let frame = ScreenFrame(event, over: prior) else { throw KajoError("Bad replacement fixture") }
+            return PaneWorker.Delivery(frame: frame, event: event, returned: 0, decoded: 0)
+        }
+        let base = try delivery(1, over: nil, rows: [], text: ["old", "one", "two", "three", "old"])
+        let first = try delivery(2, over: base.frame, rows: [0], text: ["top"])
+        var last = try delivery(3, over: first.frame, rows: [4], text: ["bottom"])
+        guard last.replace(first), last.frame.text == ["top", "one", "two", "three", "bottom"],
+              last.frame.screen.lines[0] == [Run(x: 0, text: "top")],
+              last.frame.screen.lines[4] == [Run(x: 0, text: "bottom")] else {
+            throw KajoError("Disjoint patches not combined")
+        }
+        return (base.frame.screen, last)
+    }
+
     private func checkQueuedEcho(_ session: TerminalSession, _ frame: ScreenFrame, _ board: NSPasteboard) throws {
         // Leave the worker unstarted so the action cannot race out of
         // the queue. Deliver a real earlier screen during that handoff.
@@ -810,7 +867,28 @@ extension KajoApp {
             guard view.needsDisplay, view.echoDraws == queued else {
                 throw KajoError("A frame due during the write consumed a fast draw or lost damage")
             }
-            view.accept(frame, event: [:])
+            var pointer = PaneWorker.Delivery(frame: frame, event: ["changed": [Int](), "pointer": 3],
+                                              returned: 0, decoded: 0)
+            let first = pointer
+            guard pointer.replace(first) else { throw KajoError("Could not combine pointer frames") }
+            view.accept(frame, event: pointer.event)
+            guard view.shape == 3, view.echoDraws == queued else {
+                throw KajoError("Combined pointer frames spent an echo draw")
+            }
+            var dirty = first
+            dirty.event["changed"] = [0]
+            dirty.event["coalesce"] = true
+            guard pointer.replace(dirty), pointer.event["changed"] == nil else {
+                throw KajoError("Combined frames forgot earlier damage")
+            }
+            view.accept(frame, event: pointer.event)
+            guard view.echoDraws == queued else { throw KajoError("A pointer spent a newer key's echo draw") }
+            var fresh = first
+            fresh.event["changed"] = [1]
+            guard fresh.replace(pointer), fresh.event["changed"] == nil else {
+                throw KajoError("Fresh output forgot pending damage")
+            }
+            view.accept(frame, event: fresh.event)
             guard !view.echoDraws.awaitingEcho, view.echoDraws.followUpUntil == queued.followUpUntil else {
                 throw KajoError("An ordinary read did not resume fast drawing")
             }
@@ -884,7 +962,14 @@ extension KajoApp {
             try redraw(over: burst)
             try redraw(over: screen)
             guard painter.painted == 0, painter.placed == 5 else { throw KajoError("Scroll lost row cache") }
+            let (base, replacement) = try disjointPatches()
+            screen = base
+            try redraw(over: nil)
+            screen = replacement.frame.screen
+            let changed = replacement.event["changed"] as? [NSNumber]
+            try redraw(over: base, from: changed?.first?.intValue ?? 0)
         }
+        print("PASS disjoint terminal patches in one draw match full paint")
         print("PASS 1x and 2x sRGB and Display P3 burst, scroll and exposure match full paint")
     }
 
