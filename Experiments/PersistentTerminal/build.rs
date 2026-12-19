@@ -61,6 +61,12 @@ fn main() {
             println!("cargo:rustc-link-search=native={}", dir.display());
             println!("cargo:rustc-link-lib=static=ghostty-vt");
         } else {
+            // The ELF loader asks for the embedded SONAME, not the digest
+            // name used by the linker. Cargo puts this private OUT_DIR on
+            // its test/run loader path, including for dependent binaries,
+            // whereas this crate's rpath does not propagate to them.
+            std::fs::copy(&link_input, out.join("libghostty-vt.so.1"))
+                .expect("stage verified VT runtime for Cargo tests");
             println!("cargo:rustc-link-search=native={}", out.display());
             println!("cargo:rustc-link-lib=dylib:+verbatim={unique}");
             println!("cargo:rustc-link-arg=-Wl,-rpath,{}", dir.display());

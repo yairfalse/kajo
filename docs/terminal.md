@@ -184,6 +184,12 @@ LD_LIBRARY_PATH="$runtime" "$CARGO_TARGET_DIR/debug/kajo-gtk-pane"
 
 The pinned ELF object requests the SONAME with **.1** at runtime. Merely
 linking the verified build input did not satisfy that dependency on the VM.
+Cargo tests now get a copy of the exact verified link input under that
+name in the host build's private output directory. With no loader override,
+`make test-gtk-pane` passed on Linux arm64: build, Clippy and a PTY test
+that paused reads for two seconds and checked application-mode Up after
+64 KiB of text. The standalone binary outside Cargo still needs the
+private runtime above.
 Do not install this copy system-wide. Use the standard VTE app for normal work.
 
 On the arm64 VM, a private Xvfb display and xdotool drove a real /bin/sh:
