@@ -659,7 +659,7 @@ impl Viewport {
                 || prior.meta[8] != next.meta[8]
                 || (start.0..=end.0).any(|y| {
                     let (old, new) = (&prior.rows[y], &next.rows[y]);
-                    !Arc::ptr_eq(old, new) && old.runs != new.runs
+                    !Arc::ptr_eq(old, new) && (old.runs != new.runs || old.widths != new.widths)
                 }))
         {
             self.anchor = None;
@@ -700,7 +700,8 @@ impl Viewport {
                 out.push('\n');
             }
         }
-        (!out.is_empty()).then_some(out)
+        // A real, blank selection must replace any prior clipboard command.
+        Some(out)
     }
 }
 
@@ -742,6 +743,23 @@ fn selection_joins_only_soft_wraps_and_does_not_follow_replaced_rows() {
     view.accept(frame.clone());
     assert_eq!(view.text().as_deref(), Some("bcdef\ng"));
     frame.rows[1] = row("new", 0);
+    view.accept(frame.clone());
+    assert!(view.text().is_none());
+    frame.rows[0] = row("abc", 32);
+    view.accept(frame.clone());
+    view.selection = Some(((0, 0), (0, 2)));
+    assert_eq!(
+        view.text().as_deref(),
+        Some(""),
+        "replace stale clipboard contents"
+    );
+    // Same visible runs, but a former word gap now holds a wrap spacer.
+    frame.rows[0] = row("ab", 0x8000);
+    view.accept(frame.clone());
+    view.selection = Some(((0, 0), (1, 2)));
+    assert_eq!(view.text().as_deref(), Some("ab new"));
+    frame.rows[0] = row("ab", 0x8000);
+    Arc::get_mut(&mut frame.rows[0]).unwrap().widths = "003".into();
     view.accept(frame);
     assert!(view.text().is_none());
 }
@@ -919,6 +937,102 @@ fn gtk_private_clipboards() {
     assert_eq!(read(regular.clone()).unwrap().len(), MAX_PASTE);
     regular.set_text(&"x".repeat(MAX_PASTE + 1));
     assert!(read(regular).is_none());
+    check_clipboard_controls(area, read);
+}
+
+#[cfg(test)]
+fn check_clipboard_controls(
+    area: gtk::DrawingArea,
+    read: impl Fn(gdk::Clipboard) -> Option<Vec<u8>>,
+) {
+    use kajo_client_core::view::Run;
+    let mut frame = Frame::default();
+    frame.meta[..2].copy_from_slice(&[4, 1]);
+    frame.rows.push(Arc::new(PaintedRow {
+        text: "ab界".into(),
+        widths: "0012".into(),
+        runs: vec![
+            Run {
+                x: 0,
+                text: "ab".into(),
+                span: None,
+                flags: 0,
+                fg: None,
+                bg: None,
+            },
+            Run {
+                x: 2,
+                text: "界".into(),
+                span: Some(2),
+                flags: 0,
+                fg: None,
+                bg: None,
+            },
+        ],
+    }));
+    let visible = Rc::new(RefCell::new(Viewport {
+        frame,
+        ..Default::default()
+    }));
+    let (viewer, mut worker) = Viewer::pair().unwrap();
+    worker.set_nonblocking(true).unwrap();
+    let viewer = Rc::new(viewer);
+    area.set_focusable(true);
+    clipboard_controls(&area, &visible, &viewer, &gtk::Button::new(), 20., 30.);
+    let window = gtk::Window::builder()
+        .title("KajoClipboardTest")
+        .decorated(false)
+        .default_width(160)
+        .default_height(60)
+        .child(&area)
+        .build();
+    window.present();
+    area.grab_focus();
+    let pump = |until: &dyn Fn() -> bool| {
+        glib::MainContext::default().block_on(async {
+            glib::future_with_timeout(Duration::from_secs(3), async {
+                while !until() {
+                    glib::timeout_future(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap()
+        });
+    };
+    pump(&|| area.is_mapped());
+    gdk::Display::default().unwrap().sync();
+    let drive = |args: &str| {
+        assert!(
+            Command::new("xdotool")
+                .args(args.split_ascii_whitespace())
+                .status()
+                .unwrap()
+                .success()
+        );
+    };
+    // Drag backwards from the continuation cell, then test each clipboard
+    // with different contents so a swapped source cannot pass.
+    drive(
+        "search --onlyvisible --name ^KajoClipboardTest$ windowfocus mousemove --window %1 70 15 mousedown 1",
+    );
+    pump(&|| visible.borrow().anchor == Some((0, 3)));
+    drive("mousemove_relative -- -40 0 mouseup 1");
+    pump(&|| visible.borrow().selection.is_some() && visible.borrow().anchor.is_none());
+    assert_eq!(visible.borrow().text().as_deref(), Some("b界"));
+    let old = area.clipboard().content();
+    drive("key ctrl+shift+c");
+    pump(&|| area.clipboard().content() != old);
+    assert_eq!(read(area.clipboard()).unwrap(), "b界".as_bytes());
+    area.clipboard().set_text("different");
+    drive("key ctrl+shift+v");
+    let mut take = || {
+        pump(&|| viewer.input.lock().unwrap().ready());
+        viewer.input.lock().unwrap().pop(&mut worker).unwrap()
+    };
+    assert!(matches!(take(), Some(Input::Paste(v)) if v == b"different"));
+    drive("click 2");
+    assert!(matches!(take(), Some(Input::Paste(v)) if v == "b界".as_bytes()));
+    window.destroy();
 }
 
 fn watch_frames(
@@ -1092,7 +1206,54 @@ fn paste(clipboard: gdk::Clipboard, sender: &Rc<Viewer>, banner: &gtk::Button) {
     });
 }
 
-fn selection_gestures(area: &gtk::DrawingArea, visible: &Rc<RefCell<Viewport>>, w: f64, h: f64) {
+fn clipboard_controls(
+    area: &gtk::DrawingArea,
+    visible: &Rc<RefCell<Viewport>>,
+    tx: &Rc<Viewer>,
+    resume: &gtk::Button,
+    w: f64,
+    h: f64,
+) {
+    let middle = gtk::GestureClick::new();
+    middle.set_button(2);
+    let sender = tx.clone();
+    let banner = resume.clone();
+    middle.connect_pressed(move |gesture, _, _, _| {
+        if let Some(widget) = gesture.widget() {
+            paste(widget.primary_clipboard(), &sender, &banner);
+        }
+    });
+    area.add_controller(middle);
+    let keys = gtk::EventControllerKey::new();
+    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let sender = tx.clone();
+    let resume = resume.clone();
+    let view = visible.clone();
+    keys.connect_key_pressed(move |controller, key, _, state| {
+        use gdk::Key;
+        use gdk::ModifierType as Mods;
+        let shortcut = Mods::CONTROL_MASK | Mods::SHIFT_MASK;
+        let relevant = shortcut | Mods::ALT_MASK | Mods::META_MASK | Mods::SUPER_MASK;
+        if state & relevant == shortcut
+            && let Some(widget) = controller.widget()
+        {
+            match key {
+                Key::C | Key::c => {
+                    if let Some(text) = view.borrow().text() {
+                        widget.clipboard().set_text(&text);
+                    }
+                    return glib::Propagation::Stop;
+                }
+                Key::V | Key::v => {
+                    paste(widget.clipboard(), &sender, &resume);
+                    return glib::Propagation::Stop;
+                }
+                _ => (),
+            }
+        }
+        glib::Propagation::Proceed
+    });
+    area.add_controller(keys);
     let drag = gtk::GestureDrag::new();
     drag.set_button(1);
     let view = visible.clone();
@@ -1195,17 +1356,7 @@ fn main() -> glib::ExitCode {
         }
     });
     let visible = Rc::new(RefCell::new(Viewport::default()));
-    selection_gestures(&area, &visible, w.into(), h.into());
-    let middle = gtk::GestureClick::new();
-    middle.set_button(2);
-    let sender = tx.clone();
-    let banner = resume.clone();
-    middle.connect_pressed(move |gesture, _, _, _| {
-        if let Some(widget) = gesture.widget() {
-            paste(widget.primary_clipboard(), &sender, &banner);
-        }
-    });
-    area.add_controller(middle);
+    clipboard_controls(&area, &visible, &tx, &resume, w.into(), h.into());
     let keys = gtk::EventControllerKey::new();
     let im = gtk::IMMulticontext::new();
     im.set_client_widget(Some(&area));
@@ -1244,29 +1395,8 @@ fn main() -> glib::ExitCode {
     });
     let sender = tx.clone();
     let pane = window.downgrade();
-    let view = visible.clone();
-    keys.connect_key_pressed(move |controller, key, _, state| {
+    keys.connect_key_pressed(move |_, key, _, state| {
         use gdk::Key;
-        use gdk::ModifierType as Mods;
-        let shortcut = Mods::CONTROL_MASK | Mods::SHIFT_MASK;
-        let relevant = shortcut | Mods::ALT_MASK | Mods::META_MASK | Mods::SUPER_MASK;
-        if state & relevant == shortcut
-            && let Some(widget) = controller.widget()
-        {
-            match key {
-                Key::C | Key::c => {
-                    if let Some(text) = view.borrow().text() {
-                        widget.clipboard().set_text(&text);
-                    }
-                    return glib::Propagation::Stop;
-                }
-                Key::V | Key::v => {
-                    paste(widget.clipboard(), &sender, &resume);
-                    return glib::Propagation::Stop;
-                }
-                _ => (),
-            }
-        }
         if hosted
             && matches!(key, Key::D | Key::d)
             && state.contains(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::SHIFT_MASK)

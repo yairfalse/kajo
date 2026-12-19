@@ -288,7 +288,8 @@ before GTK dispatches either. It checks that a visible area paints the
 last text and that an unmapped area exits after its bounded grace period.
 The clipboard test starts its own Xvfb display and requires the X11 backend
 before writing to either clipboard. It checks independent selection ownership,
-Unicode and the paste limit:
+Unicode, the paste limit, and drag, shortcut and middle-click input using
+`xdotool`:
 
 ```sh
 GDK_BACKEND=x11 xvfb-run -a cargo test --locked --manifest-path Experiments/PersistentTerminal/gtk-pane/Cargo.toml -- --ignored gtk_draws
