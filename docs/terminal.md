@@ -121,6 +121,37 @@ while a key waits to be read.
 Run `make test-desktop test-terminal`
 separately to check the shipping app.
 
+## Standalone GTK direct pane (experimental, Linux arm64)
+
+The [GTK prototype](../Experiments/PersistentTerminal/gtk-pane/src/main.rs)
+uses the same Direct owner as the Mac pane. A worker sends complete screens
+with shared unchanged rows. GTK draws Pango glyphs at host cell positions,
+never through VTE. This is a separate executable, not the desktop deck.
+Build only with the [qualified library](persistent-v0/validation.md#reproduce)
+and GTK 4 development files. From the repository root, with
+`KAJO_VT_LIB_DIR` set to the absolute library directory:
+
+```sh
+export CARGO_TARGET_DIR="$PWD/.build/gtk-candidate"
+cargo build --locked --manifest-path Experiments/PersistentTerminal/gtk-pane/Cargo.toml
+runtime=$(mktemp -d "$CARGO_TARGET_DIR/runtime.XXXXXXXX") &&
+cp "$KAJO_VT_LIB_DIR/libghostty-vt.so" "$runtime/libghostty-vt.so.1" &&
+echo "549e7781f81375a07ba811a78b472a82bd7f339464aead165da13077017e286e  $runtime/libghostty-vt.so.1" | sha256sum -c - &&
+LD_LIBRARY_PATH="$runtime" "$CARGO_TARGET_DIR/debug/kajo-gtk-pane"
+```
+
+The pinned ELF object requests the SONAME with **.1** at runtime. Merely
+linking the verified build input did not satisfy that dependency on the VM.
+Do not install this copy system-wide. Use the standard VTE app for normal work.
+
+On the arm64 VM, a private Xvfb display and xdotool drove a real /bin/sh:
+type a marker, resize to 900 × 512 pixels, run `stty size` (26 × 90),
+exit. Build and Clippy passed. This checks X11 input and resize, not visual
+fidelity, Wayland, physical latency or AT-SPI (the accessibility bus was
+missing). Only direct shells, basic colors, cursor keys and IM commit are
+wired. Hosted panes, full styling, selection, clipboard, search, mouse,
+preedit, accessibility and workbench integration still need qualification.
+
 ## Terminal settings
 
 Open **Terminal Settings** in the palette. See [configuration](configuration.md)
