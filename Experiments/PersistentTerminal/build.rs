@@ -5,22 +5,26 @@ fn main() {
         let dir = PathBuf::from(dir);
         assert!(dir.is_absolute(), "KAJO_VT_LIB_DIR must be absolute");
         let dir = dir.canonicalize().expect("pinned libghostty-vt directory");
-        let linux = env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux");
+        let os = env::var("CARGO_CFG_TARGET_OS").expect("Cargo target OS");
+        let arch = env::var("CARGO_CFG_TARGET_ARCH").expect("Cargo target architecture");
+        let linux = os == "linux";
         let (program, args, file, digest) = if linux {
             // One qualified artifact per CPU architecture (docs/persistent-v0/validation.md).
-            let digest = match env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
-                Ok("aarch64") => "549e7781f81375a07ba811a78b472a82bd7f339464aead165da13077017e286e",
-                Ok("x86_64") => "1f5decc7f43865aed286b82d63a30b9cdc4afbdcf560d1a45b57ebb4e849f4af",
+            let digest = match arch.as_str() {
+                "aarch64" => "549e7781f81375a07ba811a78b472a82bd7f339464aead165da13077017e286e",
+                "x86_64" => "1f5decc7f43865aed286b82d63a30b9cdc4afbdcf560d1a45b57ebb4e849f4af",
                 other => panic!("no libghostty-vt is qualified for Linux on {other:?}"),
             };
             ("sha256sum", &[][..], "libghostty-vt.so", digest)
-        } else {
+        } else if os == "macos" && arch == "aarch64" {
             (
                 "shasum",
                 &["-a", "256"][..],
                 "libghostty-vt.a",
                 "b676f94d2dbb88e998fe75f15306346d380d0e7297f0fe97970c5edafae2a592",
             )
+        } else {
+            panic!("no libghostty-vt is qualified for {os} on {arch}");
         };
         let lib = dir
             .join(file)

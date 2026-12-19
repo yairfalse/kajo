@@ -93,6 +93,12 @@ Extract it to a new folder. Keep `Kajo.app`, `kajo`, `kajo-git`,
 app and host. No Ghostty.app or developer library directory is needed
 to run them. The local signature is ad hoc, not notarization.
 
+The host build checks the Cargo target OS and CPU as well as the library
+digest. A matching Apple silicon archive is not an Intel Mac build input.
+An upgrade requires a new [engine qualification](persistent-v0/validation.md#reproduce),
+including its license, ABI checks and independent rollback test; changing a
+digest to accept a local build is not qualification.
+
 For a source archive use `make KAJO_ENGINE=ghostty source` on macOS.
 The separate `kajo-VERSION-ghostty.tar.gz` vendors both the desktop
 and host Cargo workspaces. The normal distribution archive vendors
