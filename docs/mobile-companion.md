@@ -24,7 +24,10 @@ as an observer and never inherits an action.
 The reader checks ten-second waits for the initial live or ended screen,
 control, a write and a receipt. Unrelated output does not extend them.
 Before a grant, a draft is local. Once submitted, a missing outcome is
-uncertain, never a reason to resend. Adjacent updates of the same screen
+uncertain, never a reason to resend. A draft cancelled while still queued
+has not been submitted and is reported as refused. Cancelling the binding
+stops transport but keeps unread receipts until the reader closes it.
+Adjacent updates of the same screen
 status can replace one pending UI refresh, not a receipt or role change.
 Paint timings are collected only by the self-test. The simulator journey
 also checks 44-point key targets with the editor open. This is not a

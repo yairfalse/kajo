@@ -1171,6 +1171,10 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
                     defer { shared.open(nil) }
                     var refresh: RefreshGroup?
                     func disconnected(_ event: SessionEvent) {
+                        // The reader can be inside next() as cancellation
+                        // discards a queued draft. Deliver its refusal first.
+                        lane.retire()
+                        if let failure = lane.takeFailure() { tell(failure) }
                         drawing.withLock { model.retire() }
                         tell(event)
                     }

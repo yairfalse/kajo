@@ -58,6 +58,24 @@ func test(_ name: String, _ body: () -> Void) {
 @main
 enum PhoneLogicTests {
     static func main() {
+        test("release before the granted submission starts is definitely not sent") {
+            let started = DispatchSemaphore(value: 0), resume = DispatchSemaphore(value: 0)
+            let lane = ActionLane(write: { action in
+                guard case .control = action else { fatalError("retired draft reached the binding") }
+                started.signal()
+                _ = resume.wait(timeout: .now()+2)
+            }, close: {})
+            try! lane.offer(.control)
+            check(started.wait(timeout: .now()+1) == .success, "writer started")
+            lane.observed(SessionEvent(["event":"role","role":"controller"]))
+            try! lane.offer(.submit(1,"once"))
+            try! lane.offer(.release)
+            let answer = lane.takeFailure()
+            check(answer?.kind == .receipt && answer?.receipt == .refused, "cancelled before admission")
+            resume.signal()
+            lane.drainForTest()
+            check(lane.takeFailure() == nil, "one outcome")
+        }
         test("a burst queues one view invalidation until the main thread draws") {
             let notice = PaintNotice()
             check(notice.schedule(), "first paint schedules")
@@ -103,6 +121,7 @@ enum PhoneLogicTests {
             check(started.wait(timeout: .now() + 1) == .success, "writer started")
             try! lane.offer(.release)
             check(cancelled.wait(timeout: .now() + 1) == .success, "release retired route")
+            check(lane.takeFailure() == nil, "a started write must not be reported as unsent")
             unblock.signal()
             check((try? lane.offer(.control)) == nil, "retired route cannot reacquire")
         }

@@ -28,6 +28,9 @@ final class ActionLane: @unchecked Sendable {
     private var inFlight: [SessionAction] = []
     private var screen, control, receipt, writing: ContinuousClock.Instant?
     private var failure: SessionEvent?
+    // At most one draft is outstanding. Until the writer claims it, we
+    // can still prove that retiring the lane wrote none of its bytes.
+    private var queuedSubmission = false
 
     init(now: ContinuousClock.Instant = .now, write: @escaping (SessionAction) throws -> Void,
          close: @escaping () -> Void) {
@@ -61,10 +64,18 @@ final class ActionLane: @unchecked Sendable {
         guard inFlight.count < 3 else { throw Failure(why: "Previous action still pending.") }
         if inFlight.isEmpty { writing = .now }
         if case .control = action { control = .now }
-        if case .submit = action { receipt = .now }
+        if case .submit = action {
+            receipt = .now
+            queuedSubmission = true
+        }
         inFlight.append(action)
         queue.async { [self] in
-            guard !lock.withLock({ retired }) else { return }
+            let claimed = lock.withLock {
+                guard !retired else { return false }
+                if case .submit = action { queuedSubmission = false }
+                return true
+            }
+            guard claimed else { return }
             let result = Result { try write(action) }
             lock.withLock {
                 inFlight.removeFirst()
@@ -119,6 +130,12 @@ final class ActionLane: @unchecked Sendable {
     private func retireLocked() {
         guard !retired else { return }
         retired = true
+        if queuedSubmission {
+            queuedSubmission = false
+            receipt = nil
+            failure = SessionEvent(["event":"receipt", "state":"refused",
+                                    "why":"Cancelled before sending."])
+        }
         // Closing the route wakes the binding even during a blocked write.
         DispatchQueue.global(qos: .userInitiated).async { [self] in close() }
     }
