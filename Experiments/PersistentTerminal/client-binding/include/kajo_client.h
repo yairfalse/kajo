@@ -15,7 +15,8 @@ extern "C" {
 
 // {"handle": "...", "read_fd": R, "write_fd": W}: attach, observing, to the terminal
 // `handle` through a relay that writes frames to R and reads requests from W (R and W
-// may be one socket). Both must be blocking descriptors.
+// may be one socket). Hand over exclusive blocking descriptors. The binding
+// enables nonblocking I/O internally; no other user may share their flags.
 //
 // Ownership: if R or W is not a number naming an open descriptor, the answer is an
 // error and both stay the caller's. Otherwise both are handed over whatever the answer:

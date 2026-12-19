@@ -58,6 +58,64 @@ func test(_ name: String, _ body: () -> Void) {
 @main
 enum PhoneLogicTests {
     static func main() {
+        test("leaving twice cannot strand a second grant behind a stalled control write") {
+            let started = DispatchSemaphore(value: 0), resume = DispatchSemaphore(value: 0)
+            let closed = DispatchSemaphore(value: 0)
+            var actions: [String] = []
+            let lane = ActionLane(write: { action in
+                actions.append(action.request["act"] as! String)
+                if actions.count == 1 {
+                    started.signal()
+                    _ = resume.wait(timeout: .now()+3)
+                }
+            }, close: { closed.signal() })
+            var composer = Bench.live().composing
+            composer.ask(.text("first"), id: 1, act: lane.offer)
+            check(started.wait(timeout: .now()+1) == .success, "writer started")
+            composer.left(act: lane.offer)
+            let grant = SessionEvent(["event":"role", "role":"controller"])
+            lane.observed(grant)
+            _ = composer.take(grant, draft: "first", inFront: true, id: 1, act: lane.offer)
+            check(composer.free, "cancelled grant settled")
+            composer.ask(.text("second"), id: 2, act: lane.offer)
+            composer.left(act: lane.offer)
+            check(closed.wait(timeout: .now()+1) == .success, "full lane must retire on release")
+            resume.signal()
+            lane.drainForTest()
+            check(actions == ["control"], "no reacquire after leaving: \(actions)")
+        }
+        test("a claimed draft rejected before admission is refused even after retirement") {
+            let started = DispatchSemaphore(value: 0), cancelled = DispatchSemaphore(value: 0)
+            let lane = ActionLane(write: { _ in
+                started.signal()
+                _ = cancelled.wait(timeout: .now()+2)
+                throw Failure(why: "not admitted")
+            }, close: { cancelled.signal() })
+            try! lane.offer(.submit(42, "draft"))
+            check(started.wait(timeout: .now()+1) == .success, "writer started")
+            try! lane.offer(.release)
+            lane.drainForTest()
+            let refusal = lane.takeFailure()
+            check(refusal?.receipt == .refused && refusal?.why == "not admitted", "lost refusal")
+            check(lane.takeFailure() == nil, "only one refusal")
+        }
+        test("a drained disconnect settles a claimed but unadmitted draft before writer return") {
+            let started = DispatchSemaphore(value: 0), resume = DispatchSemaphore(value: 0)
+            let lane = ActionLane(write: { _ in
+                started.signal()
+                _ = resume.wait(timeout: .now()+12)
+                throw Failure(why: "session ended")
+            }, close: {})
+            try! lane.offer(.submit(43, "draft"))
+            check(started.wait(timeout: .now()+1) == .success, "writer started")
+            let start = ContinuousClock.now
+            let disconnect = SessionEvent(reading: ["event":"disconnected"], over: nil)
+            let event = lane.finish(after: disconnect)
+            resume.signal()
+            lane.drainForTest()
+            check(ContinuousClock.now - start < .seconds(1), "reader waited for the writer")
+            check(event?.receipt == .refused && lane.takeFailure() == nil, "exactly one refusal")
+        }
         test("release before the granted submission starts is definitely not sent") {
             let started = DispatchSemaphore(value: 0), resume = DispatchSemaphore(value: 0)
             let lane = ActionLane(write: { action in
@@ -75,6 +133,21 @@ enum PhoneLogicTests {
             resume.signal()
             lane.drainForTest()
             check(lane.takeFailure() == nil, "one outcome")
+        }
+        test("only a drained binding can settle a missing admission, never a local display error") {
+            for written in [false, true] {
+                let lane = ActionLane(write: { _ in }, close: {})
+                try! lane.offer(.submit(1,"draft"))
+                lane.drainForTest()
+                let bad = SessionEvent(reading: ["event":"screen","changed":[0]], over: nil)
+                check(bad.rejectedFrame && !bad.drained, "drain after local decode failure")
+                lane.retire()
+                if written {
+                    lane.observed(SessionEvent(["event":"receipt","state":"written"]))
+                }
+                let end = written ? SessionEvent(reading: ["event":"disconnected"], over: nil) : bad
+                check(lane.finish(after: end) == nil, "do not invent a refusal")
+            }
         }
         test("a burst queues one view invalidation until the main thread draws") {
             let notice = PaintNotice()
@@ -605,6 +678,7 @@ enum PhoneLogicTests {
             b.draft = "deploy"
             b.ask(.text("deploy"))
             let event = SessionEvent(reading: ["event": "screen", "changed": [0]], over: nil)
+            check(event.rejectedFrame && !event.drained, "a rejected patch must not end the receipt drain")
             b.take(event.raw)
             check(!b.composing.connected && !b.composing.controller, "no live control after display loss")
             check(b.composing.sending == nil && b.composing.outcome.contains("May have been sent"),

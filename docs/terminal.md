@@ -192,6 +192,18 @@ that paused reads for two seconds and checked application-mode Up after
 private runtime above.
 Do not install this copy system-wide. Use the standard VTE app for normal work.
 
+The pane batches adjacent text in chunks of up to 8 KiB, without moving
+it past keys or resizes. If a keystroke cannot fit in the 32 queued slots,
+input pauses, including Return. Check the incomplete line, then use Resume
+or Ctrl+Shift+R to continue; rejected keys are never replayed. A shell
+leader exiting stops writes, not the drain of its descendants' PTY output.
+
+On arm64 Xvfb, `wc -c` received 257 bytes (256 characters and Return)
+both paced and in a burst. After 200 rapid cursor keys, Return stayed
+blocked past queue drain until explicit resume. Resizing after the shell
+exited no longer cut short a child writing after three seconds: both runs
+exited successfully after the child finished.
+
 On the arm64 VM, a private Xvfb display and xdotool drove a real /bin/sh:
 type a marker, resize to 900 × 512 pixels, run `stty size` (26 × 90),
 exit. Build and Clippy passed. This checks X11 input and resize, not visual

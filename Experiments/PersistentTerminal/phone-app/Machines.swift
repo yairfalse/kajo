@@ -1170,26 +1170,39 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
                     shared.open(lane)
                     defer { shared.open(nil) }
                     var refresh: RefreshGroup?
+                    var lostDisplay = false
                     func disconnected(_ event: SessionEvent) {
                         // The reader can be inside next() as cancellation
                         // discards a queued draft. Deliver its refusal first.
-                        lane.retire()
-                        if let failure = lane.takeFailure() { tell(failure) }
+                        if let failure = lane.finish(after: event) { tell(failure) }
                         drawing.withLock { model.retire() }
-                        tell(event)
+                        tell(lostDisplay ? .displayLost : event)
                     }
                     while !shared.isGone {
-                        if drawing.withLock({ model.paintFailed }) { return disconnected(.displayLost) }
+                        if !lostDisplay && drawing.withLock({ model.paintFailed }) {
+                            lostDisplay = true
+                            lane.retire()
+                        }
                         let event = lane.takeFailure() ?? session.next(250)
                         let kind = event.kind
-                        if kind == .disconnected || kind == .failed { return disconnected(event) }
+                        if event.rejectedFrame {
+                            lostDisplay = true
+                            lane.retire()
+                            continue
+                        }
+                        if kind == .disconnected || kind == .failed {
+                            return disconnected(event)
+                        }
+                        if lostDisplay && kind != .receipt { continue }
                         // Cancel the transport, not its event queue. A written
                         // receipt may already be ahead of the disconnect.
                         if kind != .receipt && lane.expired() { lane.retire() }
                         lane.observed(event)
                         if kind == .screen {
                             guard drawing.withLock({ model.show(event, decoded: session.decoded) }) else {
-                                return disconnected(.displayLost)
+                                lostDisplay = true
+                                lane.retire()
+                                continue
                             }
                             let (screen, lines) = (model.screen, model.rows)
                             let status = event.screen

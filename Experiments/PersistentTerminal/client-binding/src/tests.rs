@@ -963,7 +963,32 @@ fn closing_a_session_on_one_socket_ends_the_connection_for_both_ends() {
 }
 
 #[test]
+fn open_rejects_the_read_end_of_a_pipe_as_writer_before_waiting_for_space() {
+    let (read, _relay) = std::io::pipe().unwrap();
+    let (wrong, held) = std::io::pipe().unwrap();
+    let (done, answer) = std::sync::mpsc::channel();
+    let opening = std::thread::spawn(move || {
+        let request =
+            json!({"handle":"h", "read_fd":read.into_raw_fd(), "write_fd":wrong.into_raw_fd()});
+        done.send(open_with(&request.to_string())).unwrap();
+    });
+    let result = answer.recv_timeout(Duration::from_secs(2));
+    drop(held);
+    opening.join().unwrap();
+    assert!(result.expect("open blocked on a read-only fd")["error"].is_string());
+}
+
+#[test]
+fn cancel_interrupts_a_stuck_write_even_while_the_relay_keeps_both_pipes_open() {
+    stuck_pipe(kajo_client_cancel);
+}
+
+#[test]
 fn close_returns_while_a_write_is_stuck_on_a_pipe_nobody_reads() {
+    stuck_pipe(kajo_client_close);
+}
+
+fn stuck_pipe(end: extern "C" fn(u64)) {
     // Two pipes, as with a relay process: frames come in on one, requests go out on
     // the other, which this test never reads (but keeps open, so writes block).
     let (from_relay, mut relay_out) = std::io::pipe().unwrap();
@@ -986,9 +1011,11 @@ fn close_returns_while_a_write_is_stuck_on_a_pipe_nobody_reads() {
             .unwrap();
     }
     while next(s)["event"] != "role" {}
+    let (done, finished) = std::sync::mpsc::channel();
     let filler = std::thread::spawn(move || {
         for _ in 0..1_000_000 {
             if act(s, json!({"act": "control"}))["error"].is_string() {
+                done.send(()).unwrap();
                 return;
             }
         }
@@ -996,17 +1023,22 @@ fn close_returns_while_a_write_is_stuck_on_a_pipe_nobody_reads() {
     std::thread::sleep(Duration::from_millis(500));
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        kajo_client_close(s);
+        end(s);
         let _ = tx.send(());
     });
     assert!(
         rx.recv_timeout(Duration::from_secs(2)).is_ok(),
         "close waited behind a stuck write"
     );
-    // The stuck write ends when the relay's side goes; then the filler stops.
+    let interrupted = finished.recv_timeout(Duration::from_secs(2)).is_ok();
     drop(to_relay_unread);
     filler.join().unwrap();
     drop(relay_out);
+    kajo_client_close(s);
+    assert!(
+        interrupted,
+        "writer stayed stuck until the relay reader closed"
+    );
 }
 
 fn written(id: u64, total: u32, repeat: bool) -> Vec<u8> {

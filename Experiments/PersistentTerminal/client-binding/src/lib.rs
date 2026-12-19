@@ -9,13 +9,14 @@
 
 mod session;
 
+use libc::{F_GETFD, SIG_IGN, SIGPIPE, fcntl, signal};
 use serde_json::{Value, json};
 pub use session::Session;
 use std::{
     collections::BTreeMap,
     ffi::{CStr, CString, c_char, c_int},
     fs::File,
-    io::Read,
+    io::{self, Read, Write},
     os::fd::{AsRawFd, FromRawFd},
     ptr,
     sync::{
@@ -25,30 +26,92 @@ use std::{
     time::Duration,
 };
 
-/// Each open session, with what ends its route when it is closed: shutting down the
-/// descriptor it reads from (kept open by this until then, so it can never reach a
-/// reused descriptor), or hanging up its SSH connection.
+/// Each session owns one cancellation signal for both directions of its route.
 type Ending = Box<dyn FnOnce() + Send>;
 type Open = BTreeMap<u64, (Arc<Session>, Option<Ending>)>;
 static SESSIONS: Mutex<Open> = Mutex::new(BTreeMap::new());
 static NEXT: AtomicU64 = AtomicU64::new(1);
 
-unsafe extern "C" {
-    fn signal(signum: c_int, handler: usize) -> usize;
-    fn shutdown(fd: c_int, how: c_int) -> c_int;
-    fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
+/// shutdown() cannot wake a pipe. Both directions wait on the same EOF
+/// signal, never consumed, so cancellation also fences a partial write.
+struct Descriptor {
+    file: File,
+    stop: Arc<io::PipeReader>,
 }
-/// SIGPIPE, SIG_IGN, SHUT_RDWR and F_GETFD, the same on macOS, iOS and Linux.
-const SIGPIPE: c_int = 13;
-const SIG_IGN: usize = 1;
-const SHUT_RDWR: c_int = 2;
-const F_GETFD: c_int = 1;
 
-/// The read side, shared between the session's reader and the table above.
-struct Reading(Arc<File>);
-impl Read for Reading {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        (&*self.0).read(buf)
+impl Descriptor {
+    fn new(file: File, stop: Arc<io::PipeReader>, access: c_int) -> io::Result<Self> {
+        let fd = file.as_raw_fd();
+        // SAFETY: file owns fd; preserve all flags other than O_NONBLOCK.
+        let flags = unsafe { fcntl(fd, libc::F_GETFL) };
+        if flags < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // Poll may wait forever for a pipe end incapable of the operation.
+        let mode = flags & libc::O_ACCMODE;
+        if mode != access && mode != libc::O_RDWR {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "wrong descriptor direction",
+            ));
+        }
+        // SAFETY: fd is still owned and flags came from this descriptor.
+        if unsafe { fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self { file, stop })
+    }
+
+    fn ready(
+        &mut self,
+        events: libc::c_short,
+        mut op: impl FnMut(&mut File) -> io::Result<usize>,
+    ) -> io::Result<usize> {
+        let mut fds = [
+            libc::pollfd {
+                fd: self.stop.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: self.file.as_raw_fd(),
+                events,
+                revents: 0,
+            },
+        ];
+        loop {
+            // SAFETY: both owned descriptors and the two entries live across poll.
+            if unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } < 0 {
+                let e = io::Error::last_os_error();
+                if e.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(e);
+            }
+            if fds[0].revents != 0 {
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "session closed"));
+            }
+            match op(&mut self.file) {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                result => return result,
+            }
+        }
+    }
+}
+
+impl Read for Descriptor {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.ready(libc::POLLIN, |f| f.read(buf))
+    }
+}
+
+impl Write for Descriptor {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.ready(libc::POLLOUT, |f| f.write(buf))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
     }
 }
 
@@ -102,7 +165,7 @@ unsafe fn open(request: *const c_char) -> Result<u64, OpenFailure> {
     unsafe { signal(SIGPIPE, SIG_IGN) };
     // From here the descriptors are ours: every error below closes them.
     // SAFETY: the caller hands these open descriptors over; nothing else closes them.
-    let reader = Arc::new(unsafe { File::from_raw_fd(rfd) });
+    let reader = unsafe { File::from_raw_fd(rfd) };
     let writer = if wfd == rfd {
         reader
             .try_clone()
@@ -117,22 +180,15 @@ unsafe fn open(request: *const c_char) -> Result<u64, OpenFailure> {
     }
     let handle = r["handle"].as_str().ok_or("the request needs a handle")?;
     session::attachment(handle)?;
-    let session = Session::open(handle, Reading(reader.clone()), writer)
-        .map_err(|e| OpenFailure(Reason::Transport, e))
-        .inspect_err(|_| {
-            // A reader may already be waiting on one socket for both directions: shut it
-            // down so the descriptors close, as promised for every error.
-            // SAFETY: `reader` keeps the descriptor open until this returns.
-            unsafe { shutdown(reader.as_raw_fd(), SHUT_RDWR) };
-        })?;
+    let transport = |e: io::Error| OpenFailure(Reason::Transport, e.to_string());
+    let (stop, cancel) = io::pipe().map_err(transport)?;
+    let stop = Arc::new(stop);
+    let reader = Descriptor::new(reader, stop.clone(), libc::O_RDONLY).map_err(transport)?;
+    let writer = Descriptor::new(writer, stop, libc::O_WRONLY).map_err(transport)?;
+    let session =
+        Session::open(handle, reader, writer).map_err(|e| OpenFailure(Reason::Transport, e))?;
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
-    let ending: Ending = Box::new(move || {
-        // One socket for both directions stays open while the reader holds its copy,
-        // and the reader waits on it: shut it down so both ends see the end. On a pipe
-        // this fails harmlessly; closing the write side ends the relay.
-        // SAFETY: `reader` keeps the descriptor open until this returns.
-        unsafe { shutdown(reader.as_raw_fd(), SHUT_RDWR) };
-    });
+    let ending: Ending = Box::new(move || drop(cancel));
     sessions().insert(id, (Arc::new(session), Some(ending)));
     Ok(id)
 }
@@ -370,8 +426,8 @@ pub extern "C" fn kajo_client_cancel(session: u64) {
     }
 }
 
-/// Ends the session and forgets it. Never waits on the relay: a write still stuck on
-/// it ends when the relay reads or goes. Closing an unknown session does nothing.
+/// Ends the session and forgets it. Never waits on the relay.
+/// Closing an unknown session does nothing.
 #[unsafe(no_mangle)]
 pub extern "C" fn kajo_client_close(session: u64) {
     let Some((s, ending)) = sessions().remove(&session) else {

@@ -43,7 +43,10 @@ final class ActionLane: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         guard !retired else { throw Failure(why: "Not connected.") }
-        if case .release = action, inFlight.contains(where: {
+        // A release is never optional. If it cannot be ordered behind the
+        // pending actions, close the route and discard any queued reacquire.
+        let full = inFlight.count >= 3
+        if case .release = action, full || inFlight.contains(where: {
             switch $0 {
             case .key, .submit: return true
             default: return false
@@ -61,7 +64,7 @@ final class ActionLane: @unchecked Sendable {
             default: throw Failure(why: "Previous action still pending.")
             }
         }
-        guard inFlight.count < 3 else { throw Failure(why: "Previous action still pending.") }
+        guard !full else { throw Failure(why: "Previous action still pending.") }
         if inFlight.isEmpty { writing = .now }
         if case .control = action { control = .now }
         if case .submit = action {
@@ -80,11 +83,12 @@ final class ActionLane: @unchecked Sendable {
             lock.withLock {
                 inFlight.removeFirst()
                 if inFlight.isEmpty { writing = nil }
-                if case .failure(let error) = result, !retired, failure == nil {
+                if case .failure(let error) = result, failure == nil {
                     let why = (error as? Failure)?.why ?? "The session did not accept the action."
                     // submit throws only before admission. Once admitted the
                     // binding emits exactly one receipt, including uncertainty.
                     if case .submit = action {
+                        guard receipt != nil else { return } // already settled on disconnect
                         failure = SessionEvent(["event":"receipt", "state":"refused", "why":why])
                         receipt = nil
                     } else {
@@ -99,6 +103,22 @@ final class ActionLane: @unchecked Sendable {
     func takeFailure() -> SessionEvent? {
         lock.withLock {
             defer { failure = nil }
+            return failure
+        }
+    }
+
+    /// The binding queues even an uncertain receipt before disconnect for
+    /// every admitted submission. Once drained, no further admission is
+    /// possible. Settle a late rejection without waiting on the writer.
+    func finish(after event: SessionEvent) -> SessionEvent? {
+        lock.withLock {
+            retireLocked()
+            defer { failure = nil }
+            if event.drained && receipt != nil {
+                receipt = nil
+                return SessionEvent(["event":"receipt", "state":"refused",
+                                     "why":"Disconnected before sending."])
+            }
             return failure
         }
     }
