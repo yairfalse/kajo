@@ -336,18 +336,63 @@ impl Direct {
         self.read_block(timeout)
     }
 
-    // The Mac worker yields to input after at most 32 nonblocking
-    // reads. Check the leader once per turn, even on a dry drain.
-    #[cfg(target_os = "macos")]
-    pub(super) fn drain_desktop(&mut self) -> Result<bool> {
+    /// Sleep until the PTY, a viewer command or a pending write needs service.
+    /// The viewer's socket is a notification only; the PTY stays with its owner.
+    /// A closed viewer must interrupt even a write waiting behind a full PTY.
+    #[cfg(target_os = "linux")]
+    pub fn wait_for_activity(
+        &mut self,
+        wake: std::os::fd::BorrowedFd<'_>,
+        writing: bool,
+    ) -> Result<bool> {
+        let e = self.inner.as_mut().unwrap();
+        let replies = self.remaining == 0 && !e.term.pending_replies().is_empty();
+        // A descendant can hold the PTY open silently after leader exit.
+        // Keep reaping bounded, but don't wake for queued keys behind a suffix.
+        let timeout = if replies {
+            e.retry_delay.as_millis() as i32
+        } else {
+            500
+        };
+        let mut fds = [
+            libc::pollfd {
+                fd: e.master.as_raw_fd(),
+                events: libc::POLLIN
+                    | if writing && !replies {
+                        libc::POLLOUT
+                    } else {
+                        0
+                    },
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: wake.as_raw_fd(),
+                events: if writing { 0 } else { libc::POLLIN },
+                revents: 0,
+            },
+        ];
+        // SAFETY: both descriptors and poll entries live across this call.
+        if unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout) } < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() != std::io::ErrorKind::Interrupted {
+                return Err(err);
+            }
+        }
+        Ok(fds[1].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) == 0)
+    }
+
+    /// Apply ready output before encoding a new key, with a bounded turn
+    /// for each desktop. Check the leader once, even on a dry drain.
+    pub fn drain_desktop(&mut self) -> Result<bool> {
         let mut changed = false;
-        for _ in 0..32 {
+        let blocks = if cfg!(target_os = "linux") { 16 } else { 32 };
+        for _ in 0..blocks {
             if !self.read_block(Duration::ZERO)? {
                 break;
             }
             changed = true;
         }
-        self.desktop().reap()?;
+        self.inner.as_mut().unwrap().reap()?;
         Ok(changed)
     }
 
