@@ -907,6 +907,8 @@ fn gtk_private_clipboards() {
             .env_remove("WAYLAND_DISPLAY")
             .env_remove("DISPLAY")
             .env("GDK_BACKEND", "x11")
+            .env("GDK_SCALE", "1")
+            .env("GTK_IM_MODULE", "gtk-im-context-simple")
             .env("KAJO_CLIPBOARD_XVFB_CHILD", "1")
             .status()
             .unwrap();
@@ -978,7 +980,10 @@ fn check_clipboard_controls(
     worker.set_nonblocking(true).unwrap();
     let viewer = Rc::new(viewer);
     area.set_focusable(true);
-    clipboard_controls(&area, &visible, &viewer, &gtk::Button::new(), 20., 30.);
+    let (_, im) = clipboard_controls(&area, &visible, &viewer, &gtk::Button::new(), 20., 30.);
+    let committed = Rc::new(RefCell::new(String::new()));
+    let received = committed.clone();
+    im.connect_commit(move |_, s| received.borrow_mut().push_str(s));
     let window = gtk::Window::builder()
         .title("KajoClipboardTest")
         .decorated(false)
@@ -1032,6 +1037,10 @@ fn check_clipboard_controls(
     assert!(matches!(take(), Some(Input::Paste(v)) if v == b"different"));
     drive("click 2");
     assert!(matches!(take(), Some(Input::Paste(v)) if v == "b界".as_bytes()));
+    // Holding Ctrl+Shift through Unicode entry must not steal C for Copy.
+    drive("keydown ctrl keydown shift key u key 0 key 4 key 1 key c keyup shift keyup ctrl");
+    pump(&|| committed.borrow().as_str() == "\u{041c}");
+    assert_eq!(read(area.clipboard()).unwrap(), b"different");
     window.destroy();
 }
 
@@ -1213,7 +1222,7 @@ fn clipboard_controls(
     resume: &gtk::Button,
     w: f64,
     h: f64,
-) {
+) -> (gtk::EventControllerKey, gtk::IMMulticontext) {
     let middle = gtk::GestureClick::new();
     middle.set_button(2);
     let sender = tx.clone();
@@ -1224,8 +1233,20 @@ fn clipboard_controls(
         }
     });
     area.add_controller(middle);
+    // The IM must filter events before either clipboard or terminal keys.
     let keys = gtk::EventControllerKey::new();
-    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let im = gtk::IMMulticontext::new();
+    im.set_client_widget(Some(area));
+    keys.set_im_context(Some(&im));
+    let focus = gtk::EventControllerFocus::new();
+    let context = im.clone();
+    focus.connect_enter(move |_| context.focus_in());
+    let context = im.clone();
+    focus.connect_leave(move |_| {
+        context.reset();
+        context.focus_out();
+    });
+    area.add_controller(focus);
     let sender = tx.clone();
     let resume = resume.clone();
     let view = visible.clone();
@@ -1253,7 +1274,7 @@ fn clipboard_controls(
         }
         glib::Propagation::Proceed
     });
-    area.add_controller(keys);
+    area.add_controller(keys.clone());
     let drag = gtk::GestureDrag::new();
     drag.set_button(1);
     let view = visible.clone();
@@ -1290,6 +1311,7 @@ fn clipboard_controls(
         }
     });
     area.add_controller(drag);
+    (keys, im)
 }
 
 fn main() -> glib::ExitCode {
@@ -1356,20 +1378,7 @@ fn main() -> glib::ExitCode {
         }
     });
     let visible = Rc::new(RefCell::new(Viewport::default()));
-    clipboard_controls(&area, &visible, &tx, &resume, w.into(), h.into());
-    let keys = gtk::EventControllerKey::new();
-    let im = gtk::IMMulticontext::new();
-    im.set_client_widget(Some(&area));
-    keys.set_im_context(Some(&im));
-    let focus = gtk::EventControllerFocus::new();
-    let context = im.clone();
-    focus.connect_enter(move |_| context.focus_in());
-    let context = im.clone();
-    focus.connect_leave(move |_| {
-        context.reset();
-        context.focus_out();
-    });
-    area.add_controller(focus);
+    let (keys, im) = clipboard_controls(&area, &visible, &tx, &resume, w.into(), h.into());
     let sender = tx.clone();
     resume.connect_clicked(move |button| {
         sender.input.lock().unwrap().paused = false;
@@ -1443,7 +1452,6 @@ fn main() -> glib::ExitCode {
         }
         glib::Propagation::Stop
     });
-    area.add_controller(keys);
     let loop_ = glib::MainLoop::new(None, false);
     let done = loop_.clone();
     window.connect_close_request(move |_| {
