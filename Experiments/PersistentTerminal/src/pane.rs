@@ -189,14 +189,21 @@ impl Source {
         let (fd, timeout) = match self {
             Self::Local(d) => {
                 let e = d.desktop();
-                let timeout = if e.term.pending_replies().is_empty() {
-                    500
-                } else {
-                    5
-                };
+                let now = Instant::now();
+                let replies = !e.term.pending_replies().is_empty();
+                // A sustained writer often wakes poll just to start the
+                // batch sleep. Wait once instead. A dry drain restores
+                // normal polling, and EOF still goes through the reader.
+                if frames.streaming(now)
+                    && !pending
+                    && !replies
+                    && (0..libc::FD_SETSIZE as RawFd).contains(&wake)
+                {
+                    return wait_for_input(wake);
+                }
                 (
                     e.master.as_raw_fd(),
-                    frames.timeout(Instant::now(), timeout),
+                    frames.timeout(now, if replies { 5 } else { 500 }),
                 )
             }
             Self::Remote(h) => (h.wake.as_raw_fd(), 500),
@@ -294,6 +301,36 @@ impl Source {
     }
 }
 
+// Darwin poll takes whole milliseconds. Watch the queue edge (or its
+// closure) without consuming the byte owned by PaneWorker.
+fn wait_for_input(wake: RawFd) -> Result<()> {
+    assert!((0..libc::FD_SETSIZE as RawFd).contains(&wake));
+    let mut timeout = libc::timeval {
+        tv_sec: 0,
+        tv_usec: Frames::BATCH.subsec_micros() as _,
+    };
+    // SAFETY: the borrowed descriptor fits fd_set and remains open
+    // on this worker. Both output buffers live until select returns.
+    let n = unsafe {
+        let mut read: libc::fd_set = std::mem::zeroed();
+        libc::FD_SET(wake, &mut read);
+        libc::select(
+            wake + 1,
+            &mut read,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut timeout,
+        )
+    };
+    if n < 0 {
+        let e = std::io::Error::last_os_error();
+        if e.kind() != std::io::ErrorKind::Interrupted {
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
 #[derive(Default, PartialEq)]
 enum Damage {
     #[default]
@@ -312,6 +349,7 @@ enum Damage {
 // The engine retains damage until present(); never drop a decoded delta.
 #[derive(Default)]
 struct Frames {
+    output_turns: u8,
     next: Option<Instant>,
     damage: Damage,
     // Both early frames can be queued output. During a flood only,
@@ -324,6 +362,14 @@ struct Frames {
 
 impl Frames {
     const BATCH: Duration = Duration::from_micros(50);
+
+    fn streaming(&self, now: Instant) -> bool {
+        self.output_turns >= 4
+            && self.damage == Damage::Output
+            && self.recheck.is_none()
+            && self.late_check.is_none()
+            && self.next.is_some_and(|next| now + Self::BATCH < next)
+    }
 
     // A repeating partial repaint suggests the same stream is still
     // scrolling. A changed footprint is not an echo acknowledgement,
@@ -375,6 +421,7 @@ impl Frames {
     }
 
     fn after_write(&mut self, now: Instant, output: bool) -> bool {
+        self.output_turns = 0;
         self.reserve_draw = false;
         // Only pending output establishes a flood. Writes queued behind
         // this one must neither cancel the first check nor move it later.
@@ -435,13 +482,17 @@ impl Frames {
     fn ready(&mut self, now: Instant, output: bool, urgent: bool) -> bool {
         self.reserve_draw = false;
         if output {
+            self.output_turns = self.output_turns.saturating_add(1);
             self.damage = match self.damage {
                 Damage::AwaitingRead { until, .. } if now < until => Damage::AfterWrite,
                 Damage::BeforeWrite | Damage::AfterWrite => Damage::AfterWrite,
                 _ => Damage::Output,
             };
-        } else if matches!(self.damage, Damage::AwaitingRead { .. }) {
-            return false;
+        } else {
+            self.output_turns = 0;
+            if matches!(self.damage, Damage::AwaitingRead { .. }) {
+                return false;
+            }
         }
         if !urgent && (self.damage == Damage::Clean || self.next.is_some_and(|next| now < next)) {
             return false;
@@ -450,6 +501,7 @@ impl Frames {
         // contain the echo; even fresh reads can be queued output. In
         // the latter case allow one fast follow-up, then pace normally.
         let damage = std::mem::take(&mut self.damage);
+        self.output_turns = 0;
         self.next = match damage {
             Damage::AfterWrite if !urgent => Some(now + Self::BATCH),
             Damage::Output if !urgent => Some(now + Duration::from_millis(8)),
@@ -575,12 +627,7 @@ impl Pane {
                         }
                     }
                 }
-                for _ in 0..32 {
-                    if !d.pump(Duration::ZERO)? {
-                        break;
-                    }
-                    changed = true;
-                }
+                changed |= d.drain_desktop()?;
                 let ended = d.ended();
                 if changed {
                     self.history_sequence += 1;
@@ -793,7 +840,66 @@ mod tests {
     }
 
     #[test]
-    fn only_a_readable_burst_can_wait_for_more_output() {
+    fn streaming_wait_leaves_the_queue_edge_for_the_owner() -> Result<()> {
+        let (mut reader, mut writer) = UnixStream::pair()?;
+        reader.set_nonblocking(true)?;
+        writer.write_all(b"x")?;
+        wait_for_input(reader.as_raw_fd())?;
+        let mut edge = [0];
+        reader.read_exact(&mut edge)?;
+        assert_eq!(&edge, b"x");
+        drop(writer);
+        wait_for_input(reader.as_raw_fd())?;
+        assert_eq!(reader.read(&mut edge)?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn desktop_drains_reap_the_shell_and_keep_its_last_row() -> Result<()> {
+        let mut d = shell("printf final; exit 23")?;
+        let end = Instant::now() + Duration::from_secs(3);
+        while !d.ended() || d.desktop().status.is_none() {
+            assert!(Instant::now() < end, "missing exit or PTY end");
+            if !d.drain_desktop()? {
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+        assert_eq!(d.desktop().status.unwrap().code(), Some(23));
+        assert_eq!(view::text(&d.snapshot()?)[0], "final");
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_sustained_stream_can_batch_before_the_next_readable_edge() {
+        let t = Instant::now();
+        let at = |us| t + Duration::from_micros(us);
+        let mut frames = Frames::default();
+        assert!(frames.ready(t, true, false));
+        assert!(!frames.ready(at(50), true, false));
+        assert!(!frames.streaming(at(50)));
+        for us in (100..=500).step_by(50) {
+            assert!(!frames.ready(at(us), true, false));
+        }
+        assert!(frames.streaming(at(500)));
+        assert!(!frames.streaming(at(7950)));
+        assert!(!frames.ready(at(550), false, false));
+        assert!(!frames.streaming(at(550)));
+        for us in (600..=1000).step_by(50) {
+            assert!(!frames.ready(at(us), true, false));
+        }
+        assert!(frames.streaming(at(1000)));
+        assert!(frames.ready(at(8000), true, false));
+        assert!(!frames.ready(at(8100), true, false));
+        assert!(!frames.streaming(at(8100)));
+        assert!(!frames.after_write(at(8110), false));
+        for us in 8111..8120 {
+            assert!(!frames.ready(at(us), true, false));
+        }
+        assert!(!frames.streaming(at(8120)));
+    }
+
+    #[test]
+    fn short_bursts_only_wait_for_more_output_when_readable() {
         let t = Instant::now();
         let mut frames = Frames::default();
         let burst = |f: &Frames| f.can_batch(t, libc::POLLIN, 0, false);
