@@ -22,6 +22,7 @@ enum MachineStoreError: Error, Equatable {
     case unreadable(String)
     case invalidAddress(String)
     case saveFailed(String)
+    case machineChanged
 }
 
 extension MachineStoreError: LocalizedError {
@@ -30,6 +31,40 @@ extension MachineStoreError: LocalizedError {
         case .unreadable(let why): return "Saved machine data is unreadable: \(why)"
         case .invalidAddress(let why): return "Invalid machine address: \(why)"
         case .saveFailed(let why): return "Could not save machine data: \(why)"
+        case .machineChanged: return "The saved machine changed."
+        }
+    }
+}
+
+/// One visit spans all automatic reattachments of a watch controller.
+struct ShortcutVisit {
+    private var finished = false
+    private var retryAfter: TimeInterval?
+    private(set) var error: Error?
+
+    mutating func reconnecting() {
+        retryAfter = nil
+    }
+
+    mutating func record(
+        in store: MachineStore, machine: Machine, handle: String, name: String,
+        now: @autoclosure () -> TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) {
+        guard !finished else { return }
+        if let retryAfter, now() < retryAfter { return }
+        do {
+            try store.keepLast(machine, handle: handle, name: name)
+            error = nil
+            finished = true
+        } catch MachineStoreError.machineChanged {
+            // A forgotten or replaced login cannot become this visit again.
+            error = MachineStoreError.machineChanged
+            finished = true
+        } catch {
+            // Retry once on the next usable frame. A busy terminal must not
+            // drive defaults writes at frame rate during a prolonged outage.
+            if self.error != nil { retryAfter = now() + 15 }
+            self.error = error
         }
     }
 }
@@ -253,7 +288,7 @@ struct MachineStore {
         // A screen queued before a login was forgotten or replaced is not
         // evidence that the route is still one of the phone's saved machines.
         guard try catalog().machines.contains(machine) else {
-            throw MachineStoreError.saveFailed("The saved machine changed.")
+            throw MachineStoreError.machineChanged
         }
         try write(
             LastTerminal(

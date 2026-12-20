@@ -718,7 +718,7 @@ private final class Shared: @unchecked Sendable {
 final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
     private let machine: Machine
     private let store: MachineStore
-    private var recordedVisit = false
+    private var visit = ShortcutVisit()
     private let handle: String
     private let called: String
     private let heading = Look.heading("", size: 30)
@@ -1082,8 +1082,10 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
         for part in [draftTitle, to, draftBox, keyRow, hands, rules] as [UIView] { show(part, writing) }
         show(write, !writing)
         show(retry, composing.again != nil)
-        outcome.text = composing.outcome
-        show(outcome, !composing.outcome.isEmpty)
+        let warning = visit.error.map { "Could not save the last-terminal shortcut. \(machineStoreMessage($0))" }
+        let message = composing.outcome
+        outcome.text = warning.map { message.isEmpty ? $0 : "\(message)\n\($0)" } ?? message
+        show(outcome, !message.isEmpty || warning != nil)
         draftTitle.set("Draft", number: "01", right: (draft.text ?? "").isEmpty ? "" : "unsent")
 
         send.isEnabled = composing.free && !(draft.text ?? "").isEmpty
@@ -1208,13 +1210,8 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
         // Opening a route is only an attempt. Remember the first usable
         // screen, not an unsuccessful visit or each automatic reattachment.
         if event.kind == .screen, composing.connected || composing.ended,
-            !recordedVisit, !shared.isGone, !isMovingFromParent {
-            recordedVisit = true
-            do {
-                try store.keepLast(machine, handle: handle, name: called)
-            } catch {
-                composing.say("Could not save the last-terminal shortcut. \(machineStoreMessage(error))")
-            }
+            !shared.isGone, !isMovingFromParent {
+            visit.record(in: store, machine: machine, handle: handle, name: called)
         }
         // The session is over: its thread waits to hear whether to attach again.
         if event.kind == .disconnected || event.kind == .failed {
@@ -1225,6 +1222,7 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
 
     /// The session thread is about to attach again.
     private func trying() {
+        visit.reconnecting()
         composing.trying()
         refresh()
     }
