@@ -1447,6 +1447,8 @@ enum Escaped {
 #[derive(Default)]
 struct Keys {
     pending: Vec<u8>,
+    // Prefix of the first pending sequence owned by a page that went away.
+    retired: usize,
     prefix: bool,
     paste: bool,
     // A standalone Esc cancels immediately. Only an exact continuation of
@@ -1469,6 +1471,7 @@ impl Keys {
         self.prefix = false;
         if !self.draft_marker(draft_open) {
             self.pending.clear();
+            self.retired = 0;
         }
         self.paste &= draft_open || self.history_paste;
     }
@@ -1510,7 +1513,6 @@ impl Keys {
             // More input before the deadline can still resolve a split key.
             input.history.escape = HistoryEscape::None;
         }
-        let mut retired = 0;
         if let Some(escaped) = self.escaped.take() {
             let rest = &PASTE_START[self.pending.len()..];
             if buf.starts_with(rest) {
@@ -1537,7 +1539,7 @@ impl Keys {
                 if !history && !input.history.opening() {
                     // Keep the prefix intact until the decoder can tell a
                     // navigation key from a mouse report or literal input.
-                    retired = owned;
+                    self.retired = owned;
                 }
             } else {
                 if matches!(escaped, Escaped::ExpiredHistory) {
@@ -1549,7 +1551,7 @@ impl Keys {
         let history = input.history.visible().is_some();
         let mut discard = self.history_paste;
         let mut pasting = self.paste;
-        let running = self.next(buf, timeout, history, retired, |op, bytes| {
+        let running = self.next(buf, timeout, history, |op, bytes| {
             if op == KEY && bytes == b"paste-start" {
                 pasting = true;
                 discard |= history;
@@ -1612,7 +1614,6 @@ impl Keys {
         buf: &[u8],
         flush: bool,
         history: bool,
-        retired: usize,
         mut op: impl FnMut(u8, &[u8]) -> Result<()>,
     ) -> Result<bool> {
         self.pending.extend_from_slice(buf);
@@ -1679,6 +1680,17 @@ impl Keys {
                 continue;
             }
             if c == 27 {
+                if !self.paste && rem.get(1) == Some(&27) {
+                    // The first Esc is a key of its own, not the prefix
+                    // of the second key (e.g. Esc followed by Delete).
+                    if i >= self.retired {
+                        raw.push(c);
+                        op(INPUT, &raw)?;
+                        raw.clear();
+                    }
+                    i += 1;
+                    continue;
+                }
                 let mut matched = false;
                 let mut wait = false;
                 for &(seq, key) in ESCAPE_KEYS {
@@ -1690,7 +1702,7 @@ impl Keys {
                             op(INPUT, &raw)?;
                             raw.clear()
                         }
-                        if i >= retired {
+                        if i >= self.retired {
                             op(KEY, key)?;
                         }
                         self.paste = key == b"paste-start";
@@ -1707,15 +1719,25 @@ impl Keys {
                 }
                 // Keep CSI/SS3 parameters with their final byte so edit_draft
                 // can skip a split Delete or function key as one sequence.
-                let incomplete = !self.paste
-                    && matches!(rem.get(1), Some(b'[' | b'O'))
-                    && rem.len() < 40
-                    && rem[2..].iter().all(|b| (0x20..=0x3f).contains(b));
-                if (wait || incomplete) && !flush {
+                if !self.paste && matches!(rem.get(1), Some(b'[' | b'O')) {
+                    let end = 2 + rem[2..]
+                        .iter()
+                        .take(38)
+                        .take_while(|b| (0x20..=0x3f).contains(*b))
+                        .count();
+                    if end == rem.len() && end < 40 && !flush {
+                        break;
+                    }
+                    if i < self.retired {
+                        i += end + usize::from(matches!(rem.get(end), Some(0x40..=0x7e)));
+                        continue;
+                    }
+                }
+                if wait && !flush {
                     break;
                 }
             }
-            if i >= retired {
+            if i >= self.retired {
                 raw.push(c);
             }
             i += 1;
@@ -1723,6 +1745,7 @@ impl Keys {
         if !raw.is_empty() {
             op(INPUT, &raw)?
         }
+        self.retired = self.retired.saturating_sub(i);
         self.pending.drain(..i);
         Ok(true)
     }
@@ -4406,7 +4429,7 @@ mod drafts {
             let mut keys = Keys::default();
             let mut events = Vec::new();
             for bytes in [&report[..cut], &report[cut..], b"\x1b[<0;;1;2M"] {
-                keys.next(bytes, false, false, 0, |op, data| {
+                keys.next(bytes, false, false, |op, data| {
                     events.push((op, data.to_vec()));
                     Ok(())
                 })
@@ -4430,6 +4453,48 @@ mod drafts {
                 assert_eq!(input.draft.bytes(), Some(&b"more\n"[..]));
                 assert!(!input.draft.send_now && !input.draft.send_when_known);
             });
+        }
+    }
+
+    #[test]
+    fn escape_before_delete_cancels_the_page_without_typing_delete() {
+        let keys = b"\x1b\x1b[3~";
+        for cut in 0..keys.len() {
+            with_draft(|input| {
+                let mut decoder = Keys::default();
+                input.history.request(10, u64::MAX);
+                if cut > 0 {
+                    decoder.read(&keys[..cut], false, input).unwrap();
+                }
+                decoder.read(&keys[cut..], false, input).unwrap();
+                assert_eq!(input.draft.bytes(), Some(&b""[..]), "split at {cut}");
+                assert!(!input.history.opening(), "split at {cut}");
+            });
+        }
+    }
+
+    #[test]
+    fn an_intervening_page_reply_cannot_turn_a_split_delete_into_text() {
+        for cut in [1, 2] {
+            for bytewise in [true, false] {
+                with_draft(|input| {
+                    let mut keys = Keys::default();
+                    input.history.request(10, u64::MAX);
+                    let key = b"\x1b[3~";
+                    keys.read(&key[..cut], false, input).unwrap();
+                    assert!(
+                        !input
+                            .history
+                            .receive(br#"{"start":10,"sequence":5,"lines":["late"]}"#)
+                            .unwrap()
+                    );
+                    for part in key[cut..].chunks(if bytewise { 1 } else { key.len() }) {
+                        keys.read(part, false, input).unwrap();
+                    }
+                    keys.read(b"ok", false, input).unwrap();
+                    assert_eq!(input.draft.bytes(), Some(&b"ok"[..]));
+                });
+            }
         }
     }
 
@@ -4739,7 +4804,7 @@ mod drafts {
         }
         for bytes in [b"\x1b[20".as_slice(), b"\x1d", b"\x1b[<1;"] {
             let mut keys = Keys::default();
-            keys.next(bytes, false, false, 0, |_, _| Ok(())).unwrap();
+            keys.next(bytes, false, false, |_, _| Ok(())).unwrap();
             keys.reattach(false);
             assert!(!keys.prefix && keys.pending.is_empty());
         }
