@@ -194,6 +194,42 @@ that paused reads for two seconds and checked application-mode Up after
 private runtime above.
 Do not install this copy system-wide. Use the standard VTE app for normal work.
 
+### Optional Wayland frame preview
+
+For the standalone direct shell only, GTK 4.18+ with Wayland and
+`wayland-client` development files can build a separate experiment:
+
+```sh
+pane=Experiments/PersistentTerminal/gtk-pane/Cargo.toml
+cargo build --release --locked --manifest-path "$pane" --features wayland-preview
+LD_LIBRARY_PATH="$runtime" "$CARGO_TARGET_DIR/release/kajo-gtk-pane"
+```
+
+Use the verified library for the target architecture. Omit the feature
+and rebuild to return to normal GTK drawing. The installed desktop and
+hosted panes are unchanged.
+
+After a key in a quiet pane, the worker's next complete screen can be
+shown on an input-transparent Wayland child while GTK waits for its
+[next frame](performance/gtk-frame-clock.md). It is actual output,
+not a prediction or confirmation of the key. GTK still draws the latest
+screen and removes the child in the same parent commit. No wait for echo.
+This costs an extra paint and memory copy. The preview skips stale,
+contended or replaced frames, active selections, changing geometry,
+non-unit scaling and surfaces over 2.1 million pixels. Its 4 ms paint
+budget is cooperative, not a hard bound on a glyph or system call.
+
+`make test-gtk-pane` also checks the feature when the development files
+are available. The additional ignored test reads pixels and clicks in
+the compositor. **Only** inside a disposable private Sway session with
+one borderless tiled window at scale 1, `grim` and `swaymsg`, run:
+
+```sh
+KAJO_PRIVATE_SWAY=1 GDK_BACKEND=wayland GSK_RENDERER=cairo \
+  cargo test --release --locked --manifest-path "$pane" --features wayland-preview \
+  -- --ignored gtk_wayland_preview
+```
+
 ### Attach to an existing local shell (#101)
 
 With no arguments the pane starts a direct shell. To take control of an

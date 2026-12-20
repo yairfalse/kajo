@@ -29,16 +29,25 @@ persistent: cli
 
 .PHONY: check-gtk-pane
 GTK_PANE = Experiments/PersistentTerminal/gtk-pane/Cargo.toml
+ifeq ($(shell uname -s),Linux)
+GTK_PREVIEW := $(shell pkg-config --exists 'gtk4-wayland >= 4.18' wayland-client && echo yes)
+endif
 check-gtk-pane:
 	$(CARGO) fmt --check --manifest-path $(GTK_PANE)
 ifeq ($(shell uname -s),Linux)
 	$(CARGO) clippy --locked --manifest-path $(GTK_PANE) --all-targets -- -D warnings
+ifeq ($(GTK_PREVIEW),yes)
+	$(CARGO) clippy --locked --manifest-path $(GTK_PANE) --features wayland-preview --all-targets -- -D warnings
+endif
 
 .PHONY: test-gtk-pane
 test-gtk-pane: check-gtk-pane
 	@test -n "$(KAJO_VT_LIB_DIR)" || { echo 'Set KAJO_VT_LIB_DIR to the pinned library directory.' >&2; exit 2; }
 	$(CARGO) build --locked --manifest-path $(GTK_PANE)
 	$(CARGO) test --locked --manifest-path $(GTK_PANE)
+ifeq ($(GTK_PREVIEW),yes)
+	$(CARGO) test --locked --manifest-path $(GTK_PANE) --features wayland-preview
+endif
 
 persistent-test: test-gtk-pane
 endif

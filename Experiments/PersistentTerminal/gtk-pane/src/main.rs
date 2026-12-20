@@ -2,6 +2,8 @@
 use gtk::{gdk, glib, pango, prelude::*};
 use kajo_client_core::view::PaintedRow;
 use kajo_host::{Direct, Hosted, PaneFrame as Frame};
+#[cfg(feature = "wayland-preview")]
+mod preview;
 use std::{
     cell::{Cell, RefCell},
     collections::VecDeque,
@@ -142,6 +144,8 @@ impl Input {
 struct Viewer {
     input: Inputs,
     socket: UnixStream,
+    #[cfg(feature = "wayland-preview")]
+    preview: RefCell<Option<preview::Layer>>,
 }
 
 impl Viewer {
@@ -152,13 +156,25 @@ impl Viewer {
             Self {
                 input: Inputs::default(),
                 socket,
+                #[cfg(feature = "wayland-preview")]
+                preview: RefCell::default(),
             },
             worker,
         ))
     }
 
     fn offer(&self, input: Input) -> bool {
-        self.update(|inbox| inbox.offer(input))
+        #[cfg(feature = "wayland-preview")]
+        let key = matches!(input, Input::Key(_) | Input::Text(_));
+        let accepted = self.update(|inbox| inbox.offer(input));
+        #[cfg(feature = "wayland-preview")]
+        if accepted
+            && key
+            && let Some(layer) = self.preview.borrow_mut().as_mut()
+        {
+            layer.arm();
+        }
+        accepted
     }
 
     fn update(&self, change: impl FnOnce(&mut Inbox) -> bool) -> bool {
@@ -850,6 +866,17 @@ fn backgrounds(
 }
 
 fn draw(area: &gtk::DrawingArea, cr: &gtk::cairo::Context, view: &Viewport, w: f64, h: f64) {
+    draw_while(area, cr, view, w, h, || true);
+}
+
+fn draw_while(
+    area: &gtk::DrawingArea,
+    cr: &gtk::cairo::Context,
+    view: &Viewport,
+    w: f64,
+    h: f64,
+    ready: impl Fn() -> bool,
+) {
     use glib::translate::ToGlibPtr;
     let frame = &view.frame;
     let color =
@@ -860,6 +887,9 @@ fn draw(area: &gtk::DrawingArea, cr: &gtk::cairo::Context, view: &Viewport, w: f
     layout.set_font_description(Some(&pango::FontDescription::from_string("Monospace 12")));
     layout.set_auto_dir(false);
     for (y, row) in frame.rows.iter().enumerate() {
+        if !ready() {
+            return;
+        }
         let selected = view.columns(y);
         backgrounds(row, selected.clone(), |columns, bg| {
             color(bg);
@@ -1139,12 +1169,18 @@ fn watch_frames(
     let quit_after_draw = Rc::new(Cell::new(false));
     let last = quit_after_draw.clone();
     let done = loop_.clone();
+    #[cfg(feature = "wayland-preview")]
+    let (viewer, mirror) = (tx.clone(), latest.clone());
     area.set_draw_func(move |area, cr, _, _| {
         let cut = if painting.replace(false) {
             latest.lock().unwrap().take()
         } else {
             None
         };
+        #[cfg(feature = "wayland-preview")]
+        if let Some(layer) = viewer.preview.borrow_mut().as_mut() {
+            layer.settle(area, cut.is_some());
+        }
         paint(area, cr, cut);
         if last.get() {
             done.quit();
@@ -1162,6 +1198,10 @@ fn watch_frames(
                 Ok(1) => {
                     pending.set(true);
                     view.queue_draw();
+                    #[cfg(feature = "wayland-preview")]
+                    if let Some(layer) = receiver.preview.borrow_mut().as_mut() {
+                        layer.show(&view, &mirror);
+                    }
                     return glib::ControlFlow::Continue;
                 }
                 Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
@@ -1540,6 +1580,14 @@ fn main() -> glib::ExitCode {
     });
     window.present();
     area.grab_focus();
+    #[cfg(feature = "wayland-preview")]
+    if !hosted {
+        *tx.preview.borrow_mut() = preview::Layer::new(&area, visible.clone(), w.into(), h.into());
+        let sender = tx.clone();
+        area.connect_unmap(move |_| {
+            sender.preview.borrow_mut().take();
+        });
+    }
     let pane = window.downgrade();
     let input = tx.input.clone();
     watch_frames(&loop_, &area, &tx, latest, move |area, cr, cut| {
