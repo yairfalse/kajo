@@ -591,6 +591,25 @@ fn gtk_wayland_preview_hands_back_to_a_newer_complete_frame() {
     assert_eq!(full_paints.get(), 1, "replacement needs a fresh paint");
 
     first.meta[2] = 5;
+    // Wait for the real release before simulating a compositor that keeps
+    // the buffer. No queued release can then race this busy interval.
+    let available = original.data::<AtomicBool>().unwrap();
+    pump("buffer release", &|| {
+        let mut layer = layer.borrow_mut();
+        let Layer { queue, globals, .. } = &mut *layer;
+        queue.dispatch_pending(globals).unwrap();
+        available.load(Ordering::Relaxed) && layer.last_draw.elapsed() >= Duration::from_millis(20)
+    });
+    available.store(false, Ordering::Relaxed);
+    *latest.lock().unwrap() = Some(first.clone());
+    layer.borrow_mut().arm();
+    assert!(
+        layer.borrow_mut().show(&area, &latest).is_none(),
+        "busy buffer reused"
+    );
+    assert_eq!(visible.borrow().frame.meta[2], 8);
+    assert_eq!(latest.lock().unwrap().take().unwrap().meta[2], 5);
+    available.store(true, Ordering::Relaxed);
     submit(&first);
     assert_eq!(buffer(), original);
     assert_eq!(pixel(44), super::INK);
