@@ -1414,6 +1414,17 @@ fn a_soft_wrap_does_not_change_cli_underlining() {
 }
 const PASTE_START: &[u8] = b"\x1b[200~";
 const PASTE_END: &[u8] = b"\x1b[201~";
+const MOUSE_START: &[u8] = b"\x1b[<";
+const MOUSE_LIMIT: usize = 40;
+
+fn mouse_fields(body: &[u8]) -> Option<(u8, u16, u16)> {
+    let mut fields = std::str::from_utf8(body).ok()?.split(';');
+    let button = fields.next()?.parse().ok()?;
+    let x = fields.next()?.parse().ok()?;
+    let y = fields.next()?.parse().ok()?;
+    (button <= 127 && fields.next().is_none()).then_some((button, x, y))
+}
+
 const ESCAPE_KEYS: &[(&[u8], &[u8])] = &[
     (PASTE_START, b"paste-start"),
     (PASTE_END, b"paste-end"),
@@ -1465,7 +1476,7 @@ impl Keys {
     fn needs_timeout(&self, history: bool, draft_open: bool) -> bool {
         // A recognized SGR report is no longer an ambiguous Esc. The
         // decoder caps this packet at 40 bytes, regardless of read timing.
-        if !self.paste && self.pending.starts_with(b"\x1b[<") {
+        if !self.paste && self.pending.starts_with(MOUSE_START) {
             return false;
         }
         !self.pending.is_empty()
@@ -1527,6 +1538,14 @@ impl Keys {
                     // Keep the prefix intact until the decoder can tell a
                     // navigation key from a mouse report or literal input.
                     retired = owned;
+                    let continues = |seq: &[u8]| {
+                        seq.strip_prefix(self.pending.as_slice())
+                            .is_some_and(|tail| buf.starts_with(tail))
+                    };
+                    if !continues(MOUSE_START) && !ESCAPE_KEYS.iter().any(|(seq, _)| continues(seq))
+                    {
+                        input.history.leave();
+                    }
                 }
             } else {
                 if matches!(escaped, Escaped::ExpiredHistory) {
@@ -1623,31 +1642,34 @@ impl Keys {
                 i += 1;
                 continue;
             }
-            if !self.paste && rem.starts_with(b"\x1b[<") {
-                if let Some(end) = rem.iter().take(40).position(|b| *b == b'M' || *b == b'm') {
-                    if let Ok(s) = std::str::from_utf8(&rem[3..end]) {
-                        let v: Vec<u16> = s.split(';').filter_map(|s| s.parse().ok()).collect();
-                        if let [button, x, y] = v[..]
-                            && button <= 127
-                        {
-                            if !raw.is_empty() {
-                                op(INPUT, &raw)?;
-                                raw.clear()
-                            }
-                            let mut b = vec![button as u8, u8::from(rem[end] == b'm')];
-                            b.extend(x.to_le_bytes());
-                            b.extend(y.to_le_bytes());
-                            op(MOUSE, &b)?;
-                        }
-                    }
-                    i += end + 1;
-                    continue;
-                } else if rem.len() < 40
-                    && !flush
-                    && rem[3..].iter().all(|b| b.is_ascii_digit() || *b == b';')
-                {
+            if !self.paste && rem.starts_with(MOUSE_START) {
+                // Stop at the first non-field byte. Looking ahead for an M/m
+                // can eat a new Escape and the start of a bracketed paste.
+                let end = MOUSE_START.len()
+                    + rem[MOUSE_START.len()..]
+                        .iter()
+                        .take(MOUSE_LIMIT - MOUSE_START.len())
+                        .take_while(|b| b.is_ascii_digit() || **b == b';')
+                        .count();
+                if end == rem.len() && end < MOUSE_LIMIT && !flush {
                     break;
                 }
+                if end >= MOUSE_LIMIT || !matches!(rem.get(end), Some(b'M' | b'm')) {
+                    i += end;
+                    continue;
+                }
+                if let Some((button, x, y)) = mouse_fields(&rem[MOUSE_START.len()..end]) {
+                    if !raw.is_empty() {
+                        op(INPUT, &raw)?;
+                        raw.clear()
+                    }
+                    let mut b = vec![button, u8::from(rem[end] == b'm')];
+                    b.extend(x.to_le_bytes());
+                    b.extend(y.to_le_bytes());
+                    op(MOUSE, &b)?;
+                }
+                i += end + 1;
+                continue;
             }
             if c == 27 {
                 let mut matched = false;
@@ -4358,6 +4380,57 @@ mod drafts {
                 );
             });
         }
+    }
+
+    #[test]
+    fn split_mouse_coordinates_are_delivered_once_without_trailing_fields() {
+        let report = b"\x1b[<32;513;7m";
+        for cut in 1..report.len() {
+            let mut keys = Keys::default();
+            let mut events = Vec::new();
+            for bytes in [&report[..cut], &report[cut..], b"\x1b[<0;;1;2M"] {
+                keys.next(bytes, false, false, 0, |op, data| {
+                    events.push((op, data.to_vec()));
+                    Ok(())
+                })
+                .unwrap();
+            }
+            assert_eq!(events, [(MOUSE, vec![32, 1, 1, 2, 7, 0])]);
+        }
+    }
+
+    #[test]
+    fn a_truncated_mouse_report_cannot_consume_the_next_paste_opener() {
+        for cut in 0..=PASTE_START.len() {
+            with_draft(|input| {
+                let mut keys = Keys::default();
+                keys.read(b"\x1b[<0;", false, input).unwrap();
+                if cut > 0 {
+                    keys.read(&PASTE_START[..cut], false, input).unwrap();
+                }
+                keys.read(&b"\x1b[200~more\r\x1b[201~"[cut..], false, input)
+                    .unwrap();
+                assert_eq!(input.draft.bytes(), Some(&b"more\n"[..]));
+                assert!(!input.draft.send_now && !input.draft.send_when_known);
+            });
+        }
+    }
+
+    #[test]
+    fn a_separate_mouse_report_cannot_undo_escape_while_history_opens() {
+        with_draft(|input| {
+            let mut keys = Keys::default();
+            input.history.request(10, u64::MAX);
+            keys.read(&[27], false, input).unwrap();
+            keys.read(b"\x1b[<0;10;5M", false, input).unwrap();
+            assert!(
+                !input
+                    .history
+                    .receive(br#"{"start":10,"sequence":5,"lines":["late"]}"#)
+                    .unwrap()
+            );
+            assert_eq!(input.draft.bytes(), Some(&b""[..]));
+        });
     }
 
     #[test]
