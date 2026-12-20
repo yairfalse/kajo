@@ -1463,6 +1463,11 @@ impl Keys {
     }
 
     fn needs_timeout(&self, history: bool, draft_open: bool) -> bool {
+        // A recognized SGR report is no longer an ambiguous Esc. The
+        // decoder caps this packet at 40 bytes, regardless of read timing.
+        if !self.paste && self.pending.starts_with(b"\x1b[<") {
+            return false;
+        }
         !self.pending.is_empty()
             && (!self.draft_marker(history || draft_open)
                 || (self.pending == [27]
@@ -1479,6 +1484,8 @@ impl Keys {
                     self.escaped = Some(Escaped::ExpiredHistory);
                     if history {
                         input.history.escape = HistoryEscape::Suspended;
+                    } else {
+                        input.history.leave();
                     }
                 } else if self.escaped.is_none()
                     && let Some(line) = input.draft.open.take()
@@ -1498,7 +1505,11 @@ impl Keys {
             if buf.starts_with(rest) {
                 match escaped {
                     Escaped::History(_) | Escaped::ExpiredHistory => {
-                        input.history.escape = HistoryEscape::None;
+                        if input.history.page.is_none() {
+                            input.history.leave();
+                        } else {
+                            input.history.escape = HistoryEscape::None;
+                        }
                         self.history_paste = true;
                     }
                     Escaped::Draft(line, outcome) => {
@@ -1555,10 +1566,9 @@ impl Keys {
             && PASTE_START.starts_with(&self.pending)
         {
             self.escaped = Some(Escaped::History(self.pending.len()));
-            if opening {
-                // Cancel even the first request before a page exists.
-                input.history.leave();
-            } else if self.pending == [27] && input.history.visible().is_some() {
+            // Retire a reply during the ambiguity, but don't cancel an
+            // unanswered request if the next bytes complete a mouse report.
+            if opening || self.pending == [27] && input.history.visible().is_some() {
                 input.history.escape = HistoryEscape::Buffered;
             }
         }
@@ -1632,7 +1642,10 @@ impl Keys {
                     }
                     i += end + 1;
                     continue;
-                } else if rem.len() < 40 && !flush {
+                } else if rem.len() < 40
+                    && !flush
+                    && rem[3..].iter().all(|b| b.is_ascii_digit() || *b == b';')
+                {
                     break;
                 }
             }
@@ -4337,8 +4350,35 @@ mod drafts {
                 keys.read(&report[cut..], false, input).unwrap();
                 keys.read(b"ok", false, input).unwrap();
                 assert_eq!(input.draft.bytes(), Some(&b"ok"[..]));
+                assert!(
+                    input
+                        .history
+                        .receive(br#"{"start":10,"sequence":5,"lines":["page"]}"#)
+                        .unwrap()
+                );
             });
         }
+    }
+
+    #[test]
+    fn a_recognized_mouse_report_can_pause_beyond_the_escape_deadline() {
+        with_draft(|input| {
+            let mut keys = Keys::default();
+            input.history.request(10, u64::MAX);
+            keys.read(b"\x1b[", false, input).unwrap();
+            keys.read(b"<0;", false, input).unwrap();
+            if keys.needs_timeout(false, true) {
+                keys.read(&[], true, input).unwrap();
+            }
+            keys.read(b"10;5Mok", false, input).unwrap();
+            assert_eq!(input.draft.bytes(), Some(&b"ok"[..]));
+            assert!(
+                input
+                    .history
+                    .receive(br#"{"start":10,"sequence":5,"lines":["page"]}"#)
+                    .unwrap()
+            );
+        });
     }
 
     #[test]
