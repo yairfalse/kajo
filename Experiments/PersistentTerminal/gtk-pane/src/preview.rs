@@ -1,20 +1,23 @@
 //! Optional one-frame overlay. GTK keeps the parent surface, input, and
 //! authoritative draw. Only the child ever commits outside GTK's clock.
-use super::{Latest, Viewport, draw_while};
+use super::{Frame, Latest, Viewport, draw_while};
 use gdk4_wayland::{WaylandDisplay, WaylandSurface, prelude::*};
 use gtk::{cairo, prelude::*};
 use std::{
     cell::RefCell,
-    io::Write,
-    os::fd::AsFd,
+    fs::File,
+    os::{fd::AsFd, unix::fs::FileExt},
     rc::Rc,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 use wayland_client::{
     Connection, Dispatch, EventQueue, Proxy, QueueHandle, delegate_noop,
     protocol::{
-        wl_buffer::WlBuffer,
+        wl_buffer::{self, WlBuffer},
         wl_region::WlRegion,
         wl_registry::{self, WlRegistry},
         wl_shm::{Format, WlShm},
@@ -56,15 +59,68 @@ delegate_noop!(Globals:ignore WlSurface);
 delegate_noop!(Globals:ignore WlShm);
 delegate_noop!(Globals:ignore WlSubcompositor);
 delegate_noop!(Globals:ignore WlSubsurface);
-delegate_noop!(Globals:ignore WlBuffer);
 delegate_noop!(Globals:ignore WlRegion);
 delegate_noop!(Globals:ignore WlShmPool);
+
+// One slot per child. GDK reads the socket; only a release dispatched on
+// this buffer's queue gives us permission to overwrite its backing file.
+impl Dispatch<WlBuffer, AtomicBool> for Globals {
+    fn event(
+        _: &mut Self,
+        _: &WlBuffer,
+        event: wl_buffer::Event,
+        available: &AtomicBool,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_buffer::Event::Release = event {
+            available.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+struct Buffer {
+    file: File,
+    wl: WlBuffer,
+}
+
+impl Buffer {
+    fn new(shm: &WlShm, q: &QueueHandle<Globals>, image: &cairo::ImageSurface) -> Option<Self> {
+        let file =
+            File::from(rustix::fs::memfd_create("kajo", rustix::fs::MemfdFlags::CLOEXEC).ok()?);
+        let size = image.height().checked_mul(image.stride())?;
+        file.set_len(size as u64).ok()?;
+        let pool = shm.create_pool(file.as_fd(), size, q, ());
+        let wl = pool.create_buffer(
+            0,
+            image.width(),
+            image.height(),
+            image.stride(),
+            Format::Argb8888,
+            q,
+            AtomicBool::new(true),
+        );
+        pool.destroy();
+        Some(Self { file, wl })
+    }
+
+    fn available(&self) -> &AtomicBool {
+        self.wl.data::<AtomicBool>().expect("preview buffer state")
+    }
+}
+
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        self.wl.destroy();
+    }
+}
 
 struct Child {
     surface: WlSurface,
     role: WlSubsurface,
     bounds: [i32; 4],
-    showing: bool,
+    preview: Option<cairo::ImageSurface>,
+    buffer: Option<Buffer>,
 }
 
 impl Drop for Child {
@@ -96,8 +152,14 @@ fn current(latest: &Latest, preview: &Viewport) -> bool {
     let Some(frame) = slot.as_ref() else {
         return false;
     };
+    same_frame(frame, preview)
+}
+
+fn same_frame(frame: &Frame, preview: &Viewport) -> bool {
     // Changed rows get a fresh Arc, even when the cursor hasn't moved.
     frame.meta == preview.frame.meta
+        && preview.anchor.is_none()
+        && preview.selection.is_none()
         && frame.rows.len() == preview.frame.rows.len()
         && frame
             .rows
@@ -188,37 +250,66 @@ impl Layer {
         self.key = Some(Instant::now());
     }
 
-    pub(super) fn settle(&mut self, area: &gtk::DrawingArea, received: bool) {
-        if received {
-            self.last_draw = Instant::now();
+    // A successful handoff still runs GTK's frame bookkeeping, but needs
+    // no second Pango layout or glyph pass.
+    pub(super) fn settle(
+        &mut self,
+        area: &gtk::DrawingArea,
+        cr: &cairo::Context,
+        cut: Option<&Frame>,
+    ) -> bool {
+        let reused = self.handoff(area, cut).is_some_and(|image| {
+            cr.set_source_surface(&image, 0., 0.)
+                .and_then(|_| cr.paint())
+                .is_ok()
+        });
+        if cut.is_some() {
+            if !reused {
+                self.last_draw = Instant::now();
+            }
             self.key = None;
         }
+        reused
+    }
+
+    fn handoff(
+        &mut self,
+        area: &gtk::DrawingArea,
+        cut: Option<&Frame>,
+    ) -> Option<cairo::ImageSurface> {
         let Some(parent) = area
             .native()
             .and_then(|n| n.surface())
             .and_then(|s| s.downcast::<WaylandSurface>().ok())
         else {
             self.child = None;
-            return;
+            return None;
         };
         // Apply removal atomically with GTK's next parent commit, including
         // cases where GTK would otherwise elide an identical repaint.
+        let rect = bounds(area);
+        let mut reuse = None;
         if let Some(child) = &mut self.child
-            && child.showing
+            && let Some(image) = child.preview.take()
         {
             child.role.set_sync();
             child.surface.attach(None, 0, 0);
             child.surface.commit();
-            child.showing = false;
             parent.force_next_commit();
+            if rect == Some(child.bounds)
+                && cut.is_some_and(|frame| same_frame(frame, &self.visible.borrow()))
+            {
+                reuse = Some(image);
+            }
         }
         if self.queue.dispatch_pending(&mut self.globals).is_err() {
             self.child = None;
-            return;
+            return None;
         }
-        if let Some(rect) = bounds(area) {
+        if let Some(rect) = rect {
             self.place(area, &parent, rect);
         }
+        reuse
     }
 
     fn place(
@@ -232,6 +323,9 @@ impl Layer {
                 return Some(());
             }
             child.role.set_position(rect[0], rect[1]);
+            if child.bounds[2..] != rect[2..] {
+                child.buffer = None;
+            }
             child.bounds = rect;
         } else {
             let parent_surface = parent.wl_surface()?;
@@ -252,7 +346,8 @@ impl Layer {
                 surface,
                 role,
                 bounds: rect,
-                showing: false,
+                preview: None,
+                buffer: None,
             });
         }
         parent.force_next_commit();
@@ -261,13 +356,20 @@ impl Layer {
 
     pub(super) fn show(&mut self, area: &gtk::DrawingArea, latest: &Latest) -> Option<()> {
         let key = self.key.take()?;
-        // Leave continuous output to GTK rather than drawing each frame twice.
+        // Leave continuous output to GTK. An identical handoff isn't new output.
         let now = Instant::now();
         if now.duration_since(self.last_draw) < Duration::from_millis(20) {
             return None;
         }
         let child = self.child.as_mut()?;
-        if child.showing || bounds(area)? != child.bounds {
+        self.queue.dispatch_pending(&mut self.globals).ok()?;
+        if child.preview.is_some()
+            || bounds(area)? != child.bounds
+            || child
+                .buffer
+                .as_ref()
+                .is_some_and(|b| !b.available().load(Ordering::Relaxed))
+        {
             return None;
         }
         let shm = self.globals.shm.as_ref()?;
@@ -283,27 +385,22 @@ impl Layer {
         if !fresh() || !current(latest, &view) {
             return None;
         }
-        // Never reuse memory still owned by the compositor. Each preview has
-        // its own anonymous file; the protocol carries a duplicate descriptor.
-        let mut file = std::fs::File::from(
-            rustix::fs::memfd_create("kajo", rustix::fs::MemfdFlags::CLOEXEC).ok()?,
-        );
-        file.write_all(&image.data().ok()?).ok()?;
+        let buffer = match &mut child.buffer {
+            Some(buffer) => buffer,
+            slot => slot.insert(Buffer::new(shm, &self.queue.handle(), &image)?),
+        };
+        buffer.file.write_all_at(&image.data().ok()?, 0).ok()?;
         let mut visible = self.visible.try_borrow_mut().ok()?;
         if !fresh() || !current(latest, &view) {
             return None;
         }
-        let q = self.queue.handle();
-        let stride = image.stride();
-        let pool = shm.create_pool(file.as_fd(), height * stride, &q, ());
-        let buffer = pool.create_buffer(0, width, height, stride, Format::Argb8888, &q, ());
-        pool.destroy();
+        buffer.available().store(false, Ordering::Relaxed);
         child.role.set_desync();
-        child.surface.attach(Some(&buffer), 0, 0);
+        child.surface.attach(Some(&buffer.wl), 0, 0);
         child.surface.damage(0, 0, width, height);
         child.surface.commit();
-        buffer.destroy();
-        child.showing = true;
+        child.preview = Some(image);
+        self.last_draw = Instant::now();
         visible.accept(view.frame);
         Some(())
     }
@@ -396,13 +493,26 @@ fn gtk_wayland_preview_hands_back_to_a_newer_complete_frame() {
     let pending = latest.clone();
     let drawing = layer.clone();
     let screen = visible.clone();
+    let full_paints = Rc::new(std::cell::Cell::new(0));
+    let paints = full_paints.clone();
     area.set_draw_func(move |area, cr, _, _| {
         let next = pending.lock().unwrap().take();
-        drawing.borrow_mut().settle(area, next.is_some());
+        let painted = drawing.borrow_mut().settle(area, cr, next.as_ref());
         if let Some(frame) = next {
+            if !painted {
+                paints.set(paints.get() + 1);
+            }
             screen.borrow_mut().accept(frame);
         }
-        super::draw(area, cr, &screen.borrow(), 8., 16.);
+        if !painted {
+            super::draw(area, cr, &screen.borrow(), 8., 16.);
+        } else {
+            // Only the parent has this marker. The opaque child covers it
+            // until the compositor applies the handoff.
+            cr.set_source_rgb(1., 0., 0.);
+            cr.rectangle(8., 12., 8., 4.);
+            cr.fill().unwrap();
+        }
     });
     let pump = |phase: &str, condition: &dyn Fn() -> bool| {
         let start = Instant::now();
@@ -437,29 +547,63 @@ fn gtk_wayland_preview_hands_back_to_a_newer_complete_frame() {
     first.meta[2] = 3;
     // A missed budget is a normal fallback. Require an actual successful
     // submission, and do not let GTK consume this frame on a failed attempt.
-    pump("preview", &|| {
-        *latest.lock().unwrap() = Some(first.clone());
-        layer.borrow_mut().arm();
-        if layer.borrow_mut().show(&area, &latest).is_some() {
-            return true;
-        }
-        latest.lock().unwrap().take();
-        false
-    });
+    let submit = |frame: &Frame| {
+        pump("preview", &|| {
+            *latest.lock().unwrap() = Some(frame.clone());
+            layer.borrow_mut().arm();
+            if layer.borrow_mut().show(&area, &latest).is_some() {
+                return true;
+            }
+            latest.lock().unwrap().take();
+            false
+        })
+    };
+    submit(&first);
+    let showing = || layer.borrow().child.as_ref().unwrap().preview.is_some();
+    let buffer = || {
+        layer
+            .borrow()
+            .child
+            .as_ref()
+            .unwrap()
+            .buffer
+            .as_ref()
+            .unwrap()
+            .wl
+            .clone()
+    };
+    let original = buffer();
     assert_eq!(visible.borrow().frame.meta[2], 3);
-    assert!(layer.borrow().child.as_ref().unwrap().showing);
+    assert!(showing());
     assert_eq!(pixel(28), super::INK);
     assert!(Command::new("swaymsg")
         .arg("seat seat0 cursor set 28 15; seat seat0 cursor press button1; seat seat0 cursor release button1")
         .status().unwrap().success());
     pump("click", &|| clicked.get());
-    assert!(layer.borrow().child.as_ref().unwrap().showing);
+    assert!(showing());
     first.meta[2] = 8;
-    assert!(latest.lock().unwrap().replace(first).is_some());
+    assert!(latest.lock().unwrap().replace(first.clone()).is_some());
     area.queue_draw();
     pump("handoff", &|| visible.borrow().frame.meta[2] == 8);
-    assert!(!layer.borrow().child.as_ref().unwrap().showing);
+    assert!(!showing());
     pump("parent pixels", &|| pixel(28) == super::PAPER);
     assert_eq!(pixel(68), super::INK);
+    assert_eq!(full_paints.get(), 1, "replacement needs a fresh paint");
+
+    first.meta[2] = 5;
+    submit(&first);
+    assert_eq!(buffer(), original);
+    assert_eq!(pixel(44), super::INK);
+    assert_eq!(pixel(28), super::PAPER);
+    assert_eq!(pixel(68), super::PAPER);
+    assert_eq!(pixel(12), super::PAPER);
+    area.queue_draw();
+    pump("identical handoff", &|| latest.lock().unwrap().is_none());
+    assert!(!showing());
+    assert_eq!(full_paints.get(), 1, "identical frame painted twice");
+    pump("parent marker", &|| pixel(12) == [255, 0, 0]);
+    assert_eq!(pixel(44), super::INK);
+    assert_eq!(pixel(28), super::PAPER);
+    assert_eq!(pixel(68), super::PAPER);
     window.destroy();
 }

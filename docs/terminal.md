@@ -212,10 +212,16 @@ hosted panes are unchanged.
 After a key in a quiet pane, the worker's next complete screen can be
 shown on an input-transparent Wayland child while GTK waits for its
 [next frame](performance/gtk-frame-clock.md). It is actual output,
-not a prediction or confirmation of the key. GTK still draws the latest
-screen and removes the child in the same parent commit. No wait for echo.
-This costs an extra paint and memory copy. The preview skips stale,
-contended or replaced frames, active selections, changing geometry,
+not a prediction or confirmation of the key. GTK removes the child in
+the same parent commit that shows the latest screen. If the rows, cursor,
+other frame metadata and geometry still match and no selection is active,
+GTK uses the preview image instead of drawing the glyphs twice. Otherwise
+it paints normally. Only new output restarts the 20 ms quiet interval.
+
+Each preview still copies pixels to a shared buffer (up to 8.4 MB).
+The pane reuses that buffer only after the compositor releases it.
+If it is busy, GTK draws normally without waiting. The preview also
+skips stale, contended or replaced frames, active selections, changing geometry,
 non-unit scaling and surfaces over 2.1 million pixels. Its 4 ms paint
 budget is cooperative, not a hard bound on a glyph or system call.
 
