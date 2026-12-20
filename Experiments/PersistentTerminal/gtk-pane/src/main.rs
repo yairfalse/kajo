@@ -764,59 +764,137 @@ fn selection_joins_only_soft_wraps_and_does_not_follow_replaced_rows() {
     assert!(view.text().is_none());
 }
 
+#[test]
+fn backgrounds_keep_cell_widths_and_selection_without_filling_each_space() {
+    use kajo_client_core::view::Run;
+    let red = [200, 30, 40];
+    let blue = [30, 40, 200];
+    let run = |x, text: &str, span, flags| Run {
+        x,
+        text: text.into(),
+        span,
+        flags,
+        fg: Some(blue),
+        bg: Some(red),
+    };
+    let row = PaintedRow {
+        text: String::new(),
+        widths: String::new(),
+        runs: vec![
+            run(0, "é   ", None, 0),
+            run(5, "e\u{301}", Some(1), 16 | 32),
+            run(6, "界", Some(2), 0),
+            run(9, " ".repeat(80).as_str(), None, 0),
+        ],
+    };
+    let mut pixels = [PAPER; 90];
+    let mut fills = 0;
+    // Start on the continuation and end inside the long run, across a gap.
+    backgrounds(&row, 7..10, |columns, color| {
+        pixels[columns].fill(color);
+        fills += 1;
+    });
+    let selected = [0x17, 0x46, 0x9e];
+    assert_eq!(&pixels[..6], &[red, red, red, red, PAPER, blue]);
+    assert_eq!(&pixels[6..10], &[selected; 4]);
+    assert_eq!(&pixels[10..89], &[red; 79]);
+    assert_eq!(pixels[89], PAPER);
+    assert!(
+        fills <= 5,
+        "expected at most one fill per run plus selection"
+    );
+}
+
+const PAPER: [u8; 3] = [22, 24, 28];
+const INK: [u8; 3] = [232, 232, 226];
+
+fn colors(run: &kajo_client_core::view::Run) -> ([u8; 3], [u8; 3]) {
+    let (fg, bg) = (run.fg.unwrap_or(INK), run.bg.unwrap_or(PAPER));
+    if run.flags & 16 != 0 {
+        (bg, fg)
+    } else {
+        (fg, bg)
+    }
+}
+
+// Paint the row in layers: run backgrounds, selection (including gaps),
+// then individually clipped glyphs. The whole surface already has PAPER.
+fn backgrounds(
+    row: &PaintedRow,
+    mut selected: std::ops::Range<usize>,
+    mut fill: impl FnMut(std::ops::Range<usize>, [u8; 3]),
+) {
+    for run in &row.runs {
+        let bg = colors(run).1;
+        if bg == PAPER && run.span.is_none() {
+            continue;
+        }
+        let start = usize::from(run.x);
+        let width = run
+            .span
+            .map(usize::from)
+            .unwrap_or_else(|| run.text.chars().count());
+        let end = start + width;
+        if bg != PAPER {
+            fill(start..end, bg);
+        }
+        // A span is one indivisible glyph, even when only its tail is selected.
+        if run.span.is_some() && start < selected.end && end > selected.start {
+            selected.start = selected.start.min(start);
+            selected.end = selected.end.max(end);
+        }
+    }
+    if !selected.is_empty() {
+        fill(selected, [0x17, 0x46, 0x9e]);
+    }
+}
+
 fn draw(area: &gtk::DrawingArea, cr: &gtk::cairo::Context, view: &Viewport, w: f64, h: f64) {
     use glib::translate::ToGlibPtr;
     let frame = &view.frame;
     let color =
         |[r, g, b]: [u8; 3]| cr.set_source_rgb(r as f64 / 255., g as f64 / 255., b as f64 / 255.);
-    let paper = [22, 24, 28];
-    let ink = [232, 232, 226];
-    color(paper);
+    color(PAPER);
     let _ = cr.paint();
     let layout = area.create_pango_layout(None);
     layout.set_font_description(Some(&pango::FontDescription::from_string("Monospace 12")));
     layout.set_auto_dir(false);
     for (y, row) in frame.rows.iter().enumerate() {
         let selected = view.columns(y);
-        let highlight = [0x17, 0x46, 0x9e];
-        if !selected.is_empty() {
-            color(highlight);
+        backgrounds(row, selected.clone(), |columns, bg| {
+            color(bg);
             cr.rectangle(
-                selected.start as f64 * w,
+                columns.start as f64 * w,
                 y as f64 * h,
-                selected.len() as f64 * w,
+                columns.len() as f64 * w,
                 h,
             );
             let _ = cr.fill();
-        }
+        });
         row.visit_units(|run, x, n, s| {
-            let (mut fg, mut bg) = (run.fg.unwrap_or(ink), run.bg.unwrap_or(paper));
-            if run.flags & 16 != 0 {
-                std::mem::swap(&mut fg, &mut bg);
+            if run.flags & 32 != 0 || s == " " {
+                return;
             }
-            if x < selected.end && x + n > selected.start {
-                bg = highlight;
-                fg = [0xf2, 0xe8, 0xd5];
-            }
+            let fg = if x < selected.end && x + n > selected.start {
+                [0xf2, 0xe8, 0xd5]
+            } else {
+                colors(run).0
+            };
             let (x, y) = (x as f64 * w, y as f64 * h);
             let _ = cr.save();
             cr.rectangle(x, y, n as f64 * w, h);
             cr.clip();
-            color(bg);
-            let _ = cr.paint();
-            if run.flags & 32 == 0 && s != " " {
-                color(fg);
-                layout.set_text(s);
-                cr.move_to(x, y);
-                // SAFETY: GTK owns the context for this draw and the layout
-                // stays live on the same thread for this synchronous call.
-                unsafe { pango_cairo_show_layout(cr.to_raw_none(), layout.to_glib_none().0) };
-            }
+            color(fg);
+            layout.set_text(s);
+            cr.move_to(x, y);
+            // SAFETY: GTK owns the context for this draw and the layout
+            // stays live on the same thread for this synchronous call.
+            unsafe { pango_cairo_show_layout(cr.to_raw_none(), layout.to_glib_none().0) };
             let _ = cr.restore();
         });
     }
     if frame.meta[5] == 1 {
-        color(ink);
+        color(INK);
         cr.rectangle(
             frame.meta[2] as f64 * w,
             frame.meta[3] as f64 * h + h - 2.,
