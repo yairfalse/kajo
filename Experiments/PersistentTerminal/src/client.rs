@@ -1561,6 +1561,10 @@ impl Keys {
             if op == KEY && bytes == b"paste-start" {
                 pasting = true;
                 discard |= history;
+                if input.history.opening() {
+                    input.history.leave();
+                    discard = true;
+                }
             }
             if pasting {
                 let ignore = discard;
@@ -1573,12 +1577,26 @@ impl Keys {
                 }
             } else if history {
                 return input.history_key(op, bytes);
+            } else if op == INPUT
+                && input.history.opening()
+                && let Some(at) = bytes.iter().position(|&b| b == 27)
+            {
+                // A second key in the same read already disambiguated Esc.
+                // Cancel the pending page, not the draft underneath it.
+                input.history.leave();
+                if at != 0 {
+                    input.handle(INPUT, &bytes[..at])?;
+                }
+                if at + 1 == bytes.len() {
+                    return Ok(());
+                }
+                return input.handle(INPUT, &bytes[at + 1..]);
             }
             input.handle(op, bytes)
         })?;
         self.history_paste = discard;
         // A refusal can close this page before we even see the full opener.
-        let opening = input.history.page.is_none() && input.history.target.is_some();
+        let opening = input.history.opening();
         if (history || opening)
             && !self.paste
             && !self.pending.is_empty()
@@ -2352,6 +2370,10 @@ struct CliHistory {
     pending: usize,
 }
 impl CliHistory {
+    fn opening(&self) -> bool {
+        self.page.is_none() && self.target.is_some()
+    }
+
     fn visible(&self) -> Option<&CliHistoryPage> {
         self.page
             .as_ref()
@@ -4320,7 +4342,7 @@ mod drafts {
     #[test]
     fn escape_cancels_the_first_history_request_before_a_page_is_visible() {
         for refused in [true, false] {
-            for cut in 1..PASTE_START.len() {
+            for cut in 1..=PASTE_START.len() {
                 with_draft(|input| {
                     let mut keys = Keys::default();
                     input.history.request(10, u64::MAX);
@@ -4418,19 +4440,24 @@ mod drafts {
 
     #[test]
     fn a_separate_mouse_report_cannot_undo_escape_while_history_opens() {
-        with_draft(|input| {
-            let mut keys = Keys::default();
-            input.history.request(10, u64::MAX);
-            keys.read(&[27], false, input).unwrap();
-            keys.read(b"\x1b[<0;10;5M", false, input).unwrap();
-            assert!(
-                !input
-                    .history
-                    .receive(br#"{"start":10,"sequence":5,"lines":["late"]}"#)
-                    .unwrap()
-            );
-            assert_eq!(input.draft.bytes(), Some(&b""[..]));
-        });
+        let bytes = b"\x1b\x1b[<0;10;5M";
+        for cut in 0..bytes.len() {
+            with_draft(|input| {
+                let mut keys = Keys::default();
+                input.history.request(10, u64::MAX);
+                if cut != 0 {
+                    keys.read(&bytes[..cut], false, input).unwrap();
+                }
+                keys.read(&bytes[cut..], false, input).unwrap();
+                assert!(
+                    !input
+                        .history
+                        .receive(br#"{"start":10,"sequence":5,"lines":["late"]}"#)
+                        .unwrap()
+                );
+                assert_eq!(input.draft.bytes(), Some(&b""[..]));
+            });
+        }
     }
 
     #[test]
