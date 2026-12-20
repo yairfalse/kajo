@@ -1398,13 +1398,60 @@ fn a_soft_wrap_does_not_change_cli_underlining() {
     assert_eq!(render(0x80), render(0));
     assert_ne!(render(0x81), render(0x80));
 }
+const PASTE_START: &[u8] = b"\x1b[200~";
+const PASTE_END: &[u8] = b"\x1b[201~";
+
 #[derive(Default)]
 struct Keys {
     pending: Vec<u8>,
     prefix: bool,
     paste: bool,
+    // A standalone Esc cancels immediately. Only an exact continuation of
+    // that same Esc into a paste opener can put this line back.
+    escaped: Option<Draft>,
 }
 impl Keys {
+    fn draft_marker(&self, draft_open: bool) -> bool {
+        let marker = if self.paste { PASTE_END } else { PASTE_START };
+        (draft_open || self.escaped.is_some()) && marker.starts_with(&self.pending)
+    }
+
+    fn reattach(&mut self, draft_open: bool) {
+        // A local draft outlives the transport. Keep its framing, never a
+        // pending command prefix or bytes destined for the previous PTY.
+        self.prefix = false;
+        if !self.draft_marker(draft_open) {
+            self.pending.clear();
+        }
+        self.paste &= draft_open;
+    }
+
+    fn needs_timeout(&self, draft_open: bool) -> bool {
+        !self.pending.is_empty()
+            && (!self.draft_marker(draft_open)
+                || (self.pending == [27] && !self.paste && self.escaped.is_none()))
+    }
+
+    fn read(&mut self, buf: &[u8], timeout: bool, input: &mut InputContext<'_>) -> Result<bool> {
+        if timeout && self.draft_marker(input.draft.is_open()) {
+            if self.pending == [27] && !self.paste && input.draft.is_open() {
+                self.escaped = input.draft.open.take();
+                input.cancel_draft();
+            }
+            return Ok(true);
+        }
+        if self.escaped.is_some() {
+            let rest = &PASTE_START[self.pending.len()..];
+            if buf.starts_with(rest) {
+                input.draft.open = self.escaped.take();
+            } else if !rest.starts_with(buf) {
+                self.escaped = None;
+                self.pending.remove(0); // Esc already cancelled; process the rest normally.
+            }
+        }
+        self.next(buf, timeout, |op, bytes| input.handle(op, bytes))
+    }
+
     fn next(
         &mut self,
         buf: &[u8],
@@ -1468,8 +1515,8 @@ impl Keys {
                 let mut matched = false;
                 let mut wait = false;
                 for (seq, key) in [
-                    (b"\x1b[200~".as_slice(), b"paste-start".as_slice()),
-                    (b"\x1b[201~", b"paste-end"),
+                    (PASTE_START, b"paste-start".as_slice()),
+                    (PASTE_END, b"paste-end"),
                     (b"\x1b[A", b"A"),
                     (b"\x1b[B", b"B"),
                     (b"\x1b[C", b"C"),
@@ -2260,24 +2307,27 @@ impl InputContext<'_> {
         self.draft.begin();
     }
 
+    fn cancel_draft(&mut self) {
+        self.draft.cancel();
+        self.draft.send_when_known = false;
+        self.draft.status_changed = true;
+        // Cancelling a new draft cannot settle an older send.
+        if self
+            .last_outcome
+            .as_ref()
+            .is_some_and(|s| *s != submit::Shown::Sending && !unresolved(s))
+        {
+            *self.last_outcome = None;
+        }
+        if self.live && !self.ended {
+            *self.notice = status_of(&*self.role, self.last_outcome.as_ref(), self.can_control);
+        }
+    }
+
     fn handle_draft(&mut self, op: u8, b: &[u8]) -> Result<()> {
         match self.draft.edit(op, b) {
             Some(Edit::Keep) => self.draft.note = None,
-            Some(Edit::Cancel) => {
-                self.draft.cancel();
-                // Cancelling a new draft cannot settle an older send.
-                if self
-                    .last_outcome
-                    .as_ref()
-                    .is_some_and(|s| *s != submit::Shown::Sending && !unresolved(s))
-                {
-                    *self.last_outcome = None;
-                }
-                if self.live && !self.ended {
-                    *self.notice =
-                        status_of(&*self.role, self.last_outcome.as_ref(), self.can_control);
-                }
-            }
+            Some(Edit::Cancel) => self.cancel_draft(),
             Some(Edit::Send) => {
                 let connected = self.live && !*self.write_failed && !self.ended;
                 let note = if !connected {
@@ -2511,9 +2561,7 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
                     if draft.take_send_when_known() {
                         draft.note = Some("not sent; Enter again");
                     }
-                    // Nothing typed while cut off carries over: not a half-typed escape
-                    // sequence, not a Ctrl-] waiting for its command key.
-                    keys = Keys::default();
+                    keys.reattach(draft.is_open());
                     notice = "Reattached; observing | Ctrl-] d detach".into();
                     old = Some(Default::default());
                     redraw = true;
@@ -2762,7 +2810,7 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
         let Some((n, timeout)) = terminal_input(
             &mut wake,
             ended && session.composer.shown() != &submit::Shown::Sending,
-            !keys.pending.is_empty(),
+            keys.needs_timeout(draft.is_open()),
             &mut bytes,
         )?
         else {
@@ -2807,7 +2855,7 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
                 last,
                 limit,
             };
-            keys.next(&bytes[..n], timeout, |op, b| input.handle(op, b))?
+            keys.read(&bytes[..n], timeout, &mut input)?
         };
         if !running {
             return done(link, phase);
@@ -3940,6 +3988,35 @@ mod phase_tests {
 #[cfg(test)]
 mod drafts {
     use super::*;
+    #[test]
+    fn reattach_preserves_only_local_draft_paste_framing() {
+        for marker in [b"\x1b[200~", b"\x1b[201~"] {
+            for cut in 1..marker.len() {
+                let mut keys = Keys::default();
+                let mut draft = DraftState::default();
+                draft.begin();
+                let mut edit = |op, bytes: &[u8]| {
+                    draft.edit(op, bytes);
+                    Ok(())
+                };
+                if marker.ends_with(b"1~") {
+                    keys.next(b"\x1b[200~", false, &mut edit).unwrap();
+                }
+                keys.next(&marker[..cut], false, &mut edit).unwrap();
+                keys.reattach(true);
+                keys.next(&marker[cut..], false, &mut edit).unwrap();
+                assert_eq!(draft.bytes(), Some(&b""[..]));
+                assert_eq!(draft.open.unwrap().paste.on, marker.ends_with(b"0~"));
+            }
+        }
+        for bytes in [b"\x1b[20".as_slice(), b"\x1d", b"\x1b[<1;"] {
+            let mut keys = Keys::default();
+            keys.next(bytes, false, |_, _| Ok(())).unwrap();
+            keys.reattach(false);
+            assert!(!keys.prefix && keys.pending.is_empty());
+        }
+    }
+
     #[test]
     fn typing_edits_the_draft_and_enter_sends_it_except_inside_a_paste() {
         let mut d = Vec::new();

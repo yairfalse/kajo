@@ -2325,6 +2325,60 @@ fn leaving_history_restores_the_live_grid_draft_and_delayed_receipt() -> R<()> {
 }
 
 #[test]
+fn delays_inside_paste_markers_never_send_or_cancel_a_draft() -> R<()> {
+    let l = lab("marker")?;
+    let dir = l.d.display().to_string();
+    let watched = l.cli(&["create", "watched", &dir])?;
+    let _watched = Cleanup(&l, &watched);
+    let viewer = l.cli(&["create", "viewer", &dir])?;
+    let _viewer = Cleanup(&l, &viewer);
+    let store = l.d.join("store").display().to_string();
+    // 80 columns: a whole pasted draft and its key hints fit on the status line.
+    let (mut w, mut v) = view_terminals_wide(&l, &watched, &viewer, 80)?;
+    watched_and_free(&l, &watched, &mut w)?;
+    type_in_view(
+        &mut v,
+        format!(
+            "KAJO_HOST_HOME='{store}' '{}' attach {watched} --control\n",
+            l.bin
+        )
+        .as_bytes(),
+    )?;
+    status_reads(&l, &viewer, "controller  |", Duration::from_secs(8))?;
+    view_knows_about_receipts(&l, &viewer, &mut v)?;
+    for (before, after) in [
+        (b"\x1b[20".as_slice(), b"0~a\rb\x1b[201~".as_slice()),
+        (b"\x1b", b"[200~a\rb\x1b[201~"),
+        (b"\x1b[200~a\rb\x1b[20", b"1~"),
+        (b"\x1b[200~a\rb\x1b", b"[201~"),
+    ] {
+        type_in_view(&mut v, b"echo demo")?;
+        status_reads(&l, &viewer, "Send: echo demo_", Duration::from_secs(3))?;
+        type_in_view(&mut v, before)?;
+        thread::sleep(Duration::from_millis(125));
+        type_in_view(&mut v, after)?;
+        status_reads(&l, &viewer, "Send: echo demoa·b_", Duration::from_secs(3))?;
+        type_in_view(&mut v, b"\x03")?;
+        status_reads(&l, &viewer, "controller  |", Duration::from_secs(3))?;
+        assert_eq!(submitted(&l, &watched)?, 0);
+        assert!(
+            !host_text(&l, &watched)?
+                .iter()
+                .any(|r| r.contains("demo") || r.contains("200~"))
+        );
+        type_in_view(&mut v, &[29, b's'])?;
+    }
+    // A real standalone Escape still cancels; the next ordinary key is live.
+    type_in_view(&mut v, b"discard")?;
+    type_in_view(&mut v, b"\x1b")?;
+    status_reads(&l, &viewer, "controller  |", Duration::from_secs(3))?;
+    type_in_view(&mut v, b"echo back-$((1+1))\r")?;
+    wait_for("normal input after cancellation", || {
+        rows_reading(&l, &watched, "back-2").is_ok_and(|n| n == 1)
+    })
+}
+
+#[test]
 fn in_the_view_a_line_is_sent_once_with_its_receipt_and_only_with_control() -> R<()> {
     let l = lab("vd")?;
     let dir = l.d.display().to_string();
