@@ -63,6 +63,10 @@ Run the last two probes on each build in both orders.
 
 ## Linux — Ubuntu 24.04.5 arm64 VM, 4 vCPU, 6 GB, GTK4/VTE 0.76
 
+For the later experimental pane on Fedora x86_64, see
+[GTK input and frame scheduling](gtk-frame-clock.md). Different machine
+and renderer; do not compare absolute times with this baseline.
+
 XTest key injection to a verified alternating pixel, **microseconds**.
 X11 is Xvfb; Wayland is a native Wayland client under Cage with pixman
 nested in Xvfb, including compositor overhead. Neither measures physical
