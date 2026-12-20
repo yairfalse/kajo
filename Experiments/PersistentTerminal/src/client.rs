@@ -1429,6 +1429,8 @@ enum Escaped {
     Draft(Draft, Option<submit::Shown>),
     // Number of pending bytes read while history owned the key.
     History(usize),
+    // The timer already acted on Esc. Only a paste can reclaim it.
+    ExpiredHistory,
 }
 
 #[derive(Default)]
@@ -1465,23 +1467,19 @@ impl Keys {
             && (!self.draft_marker(history || draft_open)
                 || (self.pending == [27]
                     && !self.paste
-                    && (self.escaped.is_none()
-                        || history && matches!(self.escaped, Some(Escaped::History(_))))))
+                    && matches!(self.escaped, None | Some(Escaped::History(_)))))
     }
 
-    fn read(
-        &mut self,
-        mut buf: &[u8],
-        timeout: bool,
-        input: &mut InputContext<'_>,
-    ) -> Result<bool> {
+    fn read(&mut self, buf: &[u8], timeout: bool, input: &mut InputContext<'_>) -> Result<bool> {
         let history = input.history.visible().is_some();
         if timeout && self.draft_marker(history || input.draft.is_open()) {
             if self.pending == [27] && !self.paste {
-                if history {
+                if history || matches!(self.escaped, Some(Escaped::History(_))) {
                     // The page may have arrived after the Esc was buffered.
-                    self.escaped = Some(Escaped::History(1));
-                    input.history.escape = HistoryEscape::Suspended;
+                    self.escaped = Some(Escaped::ExpiredHistory);
+                    if history {
+                        input.history.escape = HistoryEscape::Suspended;
+                    }
                 } else if self.escaped.is_none()
                     && let Some(line) = input.draft.open.take()
                 {
@@ -1494,11 +1492,12 @@ impl Keys {
             // More input before the deadline can still resolve a split key.
             input.history.escape = HistoryEscape::None;
         }
+        let mut retired = 0;
         if let Some(escaped) = self.escaped.take() {
             let rest = &PASTE_START[self.pending.len()..];
             if buf.starts_with(rest) {
                 match escaped {
-                    Escaped::History(_) => {
+                    Escaped::History(_) | Escaped::ExpiredHistory => {
                         input.history.escape = HistoryEscape::None;
                         self.history_paste = true;
                     }
@@ -1513,29 +1512,22 @@ impl Keys {
             } else if rest.starts_with(buf) {
                 self.escaped = Some(escaped);
             } else if let Escaped::History(owned) = escaped {
-                if input.history.escape == HistoryEscape::Suspended {
-                    input.history.leave();
-                    self.pending.drain(..owned);
-                } else if !history {
-                    // Finish a split navigation key locally, without consuming
-                    // ordinary text that followed it in the same read.
-                    if let Some(tail) = ESCAPE_KEYS.iter().find_map(|(seq, _)| {
-                        buf.strip_prefix(seq.strip_prefix(self.pending.as_slice())?)
-                    }) {
-                        buf = tail;
-                        self.pending.clear();
-                    } else {
-                        self.pending.drain(..owned);
-                    }
+                if !history {
+                    // Keep the prefix intact until the decoder can tell a
+                    // navigation key from a mouse report or literal input.
+                    retired = owned;
                 }
             } else {
+                if matches!(escaped, Escaped::ExpiredHistory) {
+                    input.history.leave();
+                }
                 self.pending.remove(0); // Esc already cancelled; process the rest normally.
             }
         }
         let history = input.history.visible().is_some();
         let mut discard = self.history_paste;
         let mut pasting = self.paste;
-        let running = self.next(buf, timeout, history, |op, bytes| {
+        let running = self.next(buf, timeout, history, retired, |op, bytes| {
             if op == KEY && bytes == b"paste-start" {
                 pasting = true;
                 discard |= history;
@@ -1584,6 +1576,7 @@ impl Keys {
         buf: &[u8],
         flush: bool,
         history: bool,
+        retired: usize,
         mut op: impl FnMut(u8, &[u8]) -> Result<()>,
     ) -> Result<bool> {
         self.pending.extend_from_slice(buf);
@@ -1655,7 +1648,9 @@ impl Keys {
                             op(INPUT, &raw)?;
                             raw.clear()
                         }
-                        op(KEY, key)?;
+                        if i >= retired {
+                            op(KEY, key)?;
+                        }
                         self.paste = key == b"paste-start";
                         i += seq.len();
                         matched = true;
@@ -1672,7 +1667,9 @@ impl Keys {
                     break;
                 }
             }
-            raw.push(c);
+            if i >= retired {
+                raw.push(c);
+            }
             i += 1;
         }
         if !raw.is_empty() {
@@ -4317,6 +4314,34 @@ mod drafts {
     }
 
     #[test]
+    fn a_refusal_after_the_escape_deadline_cannot_swallow_literal_arrow_text() {
+        in_history(|input| {
+            let mut keys = Keys::default();
+            input.history.navigate(b"[", 1, 20);
+            keys.read(&[27], false, input).unwrap();
+            keys.read(&[], true, input).unwrap();
+            assert!(!input.history.refuse());
+            keys.read(b"[A", false, input).unwrap();
+            assert_eq!(input.draft.bytes(), Some(&b"[A"[..]));
+        });
+    }
+
+    #[test]
+    fn a_split_mouse_report_while_opening_history_never_becomes_text() {
+        let report = b"\x1b[<0;10;5M";
+        for cut in 1..report.len() {
+            with_draft(|input| {
+                let mut keys = Keys::default();
+                input.history.request(10, u64::MAX);
+                keys.read(&report[..cut], false, input).unwrap();
+                keys.read(&report[cut..], false, input).unwrap();
+                keys.read(b"ok", false, input).unwrap();
+                assert_eq!(input.draft.bytes(), Some(&b"ok"[..]));
+            });
+        }
+    }
+
+    #[test]
     fn literal_input_after_history_exit_survives_a_partial_paste_match() {
         for cut in 2..PASTE_START.len() {
             in_history(|input| {
@@ -4557,7 +4582,7 @@ mod drafts {
         }
         for bytes in [b"\x1b[20".as_slice(), b"\x1d", b"\x1b[<1;"] {
             let mut keys = Keys::default();
-            keys.next(bytes, false, false, |_, _| Ok(())).unwrap();
+            keys.next(bytes, false, false, 0, |_, _| Ok(())).unwrap();
             keys.reattach(false);
             assert!(!keys.prefix && keys.pending.is_empty());
         }
