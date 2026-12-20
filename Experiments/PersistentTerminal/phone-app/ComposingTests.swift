@@ -1015,6 +1015,36 @@ enum PhoneLogicTests {
             check(b.composing.again == 1, "\(String(describing: b.composing.again))")
         }
 
+        test("a live screen retires offline notes but not outstanding receipt warnings") {
+            for kind in ["local", "request", "return", "partial", "uncertain"] {
+                let b = Bench.live()
+                b.draft = kind == "return" ? "" : "demo"
+                if kind == "return" { b.ask(.enter) }
+                if kind == "request" { b.ask(.text(b.draft)) }
+                if kind == "partial" || kind == "uncertain" {
+                    b.granted()
+                    b.ask(.text(b.draft))
+                    b.take(["event": "receipt", "written": 2, "of": 4,
+                            "state": kind == "partial" ? "partly-written" : "may-have-been-sent"])
+                }
+                let outcome = b.composing.outcome
+                let actions = b.acts
+                if kind != "return" { b.take(["event": "screen", "status": "last-seen"]) }
+                b.take(["event": "disconnected"])
+                b.composing.trying()
+                b.take(["event": "screen", "status": "live"])
+                b.take(["event": "role", "role": "observer"])
+                check(b.composing.free && !b.composing.controller && b.acts == actions, "unexpected retry")
+                if kind == "partial" || kind == "uncertain" {
+                    check(b.composing.outcome == outcome, "lost \(kind) receipt")
+                } else {
+                    check(!b.composing.outcome.contains("Offline") && !b.composing.outcome.contains("Asking"),
+                          "\(kind): \(b.composing.outcome)")
+                    check(kind == "return" || b.draft == "demo", "draft lost")
+                }
+            }
+        }
+
         test("a connection that could not be made is tried again too") {
             let b = Bench()
             b.take(["event": "failed", "retry": "backoff", "why": "open: could not connect: No route to host"])
@@ -1178,6 +1208,13 @@ enum PhoneLogicTests {
             check(!Listing.read(["error": "the host refused the key"]).whole, "an error")
             check(!Listing.read(["nothing": 1]).whole, "not a list")
             check(!Listing.read(["list": ["terminals": [one], "partial": true]]).whole, "partial")
+            for list: [String: Any] in [
+                ["terminals": []], ["terminals": [], "partial": "unknown"],
+                ["terminals": [], "partial": false, "warnings": "missing"],
+            ] {
+                let result = Listing.read(["list": list])
+                check(!result.whole && !result.note.isEmpty, "missing completeness was counted as empty")
+            }
             check(!Listing.read(["list": ["terminals": [one, ["name": "lost"]]]]).whole, "an entry not shown")
             check(!Listing.read(["list": ["terminals": [one], "warnings": ["w"]]]).whole, "a warning")
         }

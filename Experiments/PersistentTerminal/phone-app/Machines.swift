@@ -496,6 +496,8 @@ final class TerminalsController: Page {
     private let list = UIStackView()
     private let count = Line()
     private let note = Note("", edge: Look.quiet)
+    private let storageWarning = Note("", edge: Look.signal)
+    private var currentRequest: UUID?
     private let again = Press("Ask again", .outline)
     private let forget = Press("Forget this machine", .outline)
     private let sure = Note("", edge: Look.signal, color: Look.text)
@@ -520,6 +522,8 @@ final class TerminalsController: Page {
         add(title)
         add(Look.rule(Look.text))
         add(count)
+        add(storageWarning)
+        show(storageWarning, false)
         add(note)
         list.axis = .vertical
         list.spacing = 6
@@ -544,15 +548,23 @@ final class TerminalsController: Page {
         asking(false)
         again.isEnabled = false
         bar.set("Asking", machine.address)
+        // Returning from a terminal starts a new request even if Ask again
+        // is still in flight. Only the newest answer belongs to this page.
+        let request = UUID()
+        currentRequest = request
         let machine = self.machine
-        DispatchQueue.global(qos: .userInitiated).async {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let reply: [String: Any]
             do {
                 reply = askSSH(["ask": "terminals", "ssh": try machine.route()])
             } catch {
                 reply = ["error": (error as? Failure)?.why ?? "\(error)"]
             }
-            DispatchQueue.main.async { self.fill(reply) }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.currentRequest == request else { return }
+                self.currentRequest = nil
+                self.fill(reply)
+            }
         }
     }
 
@@ -590,12 +602,23 @@ final class TerminalsController: Page {
 
     @objc private func forgetForGood() {
         guard !sure.isHidden else { return }
+        let store = machineStore()
         do {
-            try machineStore().forget(machine)
+            try store.forget(machine)
+            currentRequest = nil
             navigationController?.popViewController(animated: true)
         } catch {
             asking(false)
-            say(machineStoreMessage(error))
+            storageWarning.text = machineStoreMessage(error)
+            show(storageWarning, true)
+            // A failed write is not proof the old login is still saved.
+            guard (try? store.catalog().machines.contains(machine)) == true else {
+                currentRequest = nil
+                fill(["error": "Go back to check the saved machines."])
+                again.isEnabled = false
+                forget.isEnabled = false
+                return
+            }
         }
     }
 
@@ -962,7 +985,8 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
             self.cursorRow = cursorRow
             if well.zoomScale <= well.minimumZoomScale + 0.01 { settle() }
         }
-        if live { lastLive = Date() }
+        // A last-seen frame need not be the last frame we painted live.
+        lastLive = live ? Date() : nil
         tail.text = Listing.tail(lines, most: 3).joined(separator: "\n")
     }
 

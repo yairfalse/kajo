@@ -217,8 +217,10 @@ struct Composing {
         status = "\(shown == .live ? "Live" : shown.rawValue) · \(controller ? "You have control" : "Read only")"
     }
     private var message = ""
+    private var offlineDraft = false
     private var dictationNote: String?
     var outcome: String {
+        if offlineDraft && unresolved == nil { return "Offline · Draft not sent." }
         guard let unresolved else { return message }
         return unresolved + (dictationNote.map { " " + $0 } ?? "")
     }
@@ -233,6 +235,7 @@ struct Composing {
     }
 
     mutating func say(_ line: String) {
+        offlineDraft = false
         dictationNote = line
         message = line
     }
@@ -326,10 +329,12 @@ struct Composing {
             connected = event.screen == .live
             shown = event.screen
             if connected { tries = 0 }
+            if connected || ended { offlineDraft = false }
             sayRole()
             if !connected, waiting != nil {
                 waiting = nil
-                message = "Not sent: the terminal is no longer live."
+                message = ended ? "Not sent: the terminal is no longer live."
+                    : "Not sent: the terminal went offline before control was granted."
             }
         case .role:
             if cancelledRequest, event.controller {
@@ -424,6 +429,7 @@ struct Composing {
             connected = false
             cancelledRequest = false
             granted = false
+            if waiting != nil { message = "Not sent: disconnected before control was granted." }
             waiting = nil
             if ended {
                 sayRole()
@@ -438,7 +444,8 @@ struct Composing {
                     "May have been sent: \(sent.isReturn ? "Return" : "“\(Listing.quoted(sent.text))”"). It is not sent again."
             } else if !ended, !draft.isEmpty, unresolved == nil {
                 // Never over an uncertain outcome: that one is the news.
-                message = "Offline · Draft not sent."
+                message = ""
+                offlineDraft = true
             }
         case .failed:
             let why = Listing.said(event.why, or: "Could not connect.")
@@ -610,6 +617,10 @@ enum Listing {
         notes += warnings.prefix(100)
         if warnings.count > 100 {
             notes.append("and \(warnings.count - 100) more warning\(warnings.count == 101 ? "" : "s")")
+        }
+        if notes.isEmpty && (list["partial"] as? Bool != false
+            || (list["warnings"] != nil && !(list["warnings"] is [Any]))) {
+            notes.append("The machine did not confirm that its list is complete.")
         }
         let whole = notes.isEmpty
         if listed.isEmpty, notes.isEmpty { notes.append("This machine has no terminals.") }
