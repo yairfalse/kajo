@@ -1534,18 +1534,10 @@ impl Keys {
             } else if rest.starts_with(buf) {
                 self.escaped = Some(escaped);
             } else if let Escaped::History(owned) = escaped {
-                if !history {
+                if !history && !input.history.opening() {
                     // Keep the prefix intact until the decoder can tell a
                     // navigation key from a mouse report or literal input.
                     retired = owned;
-                    let continues = |seq: &[u8]| {
-                        seq.strip_prefix(self.pending.as_slice())
-                            .is_some_and(|tail| buf.starts_with(tail))
-                    };
-                    if !continues(MOUSE_START) && !ESCAPE_KEYS.iter().any(|(seq, _)| continues(seq))
-                    {
-                        input.history.leave();
-                    }
                 }
             } else {
                 if matches!(escaped, Escaped::ExpiredHistory) {
@@ -1579,18 +1571,15 @@ impl Keys {
                 return input.history_key(op, bytes);
             } else if op == INPUT
                 && input.history.opening()
-                && let Some(at) = bytes.iter().position(|&b| b == 27)
+                && let Some(before) = bytes.strip_suffix(&[27])
             {
                 // A second key in the same read already disambiguated Esc.
                 // Cancel the pending page, not the draft underneath it.
                 input.history.leave();
-                if at != 0 {
-                    input.handle(INPUT, &bytes[..at])?;
-                }
-                if at + 1 == bytes.len() {
+                if before.is_empty() {
                     return Ok(());
                 }
-                return input.handle(INPUT, &bytes[at + 1..]);
+                return input.handle(INPUT, before);
             }
             input.handle(op, bytes)
         })?;
@@ -1716,7 +1705,13 @@ impl Keys {
                 if matched {
                     continue;
                 }
-                if wait && !flush {
+                // Keep CSI/SS3 parameters with their final byte so edit_draft
+                // can skip a split Delete or function key as one sequence.
+                let incomplete = !self.paste
+                    && matches!(rem.get(1), Some(b'[' | b'O'))
+                    && rem.len() < 40
+                    && rem[2..].iter().all(|b| (0x20..=0x3f).contains(b));
+                if (wait || incomplete) && !flush {
                     break;
                 }
             }
@@ -4435,6 +4430,28 @@ mod drafts {
                 assert_eq!(input.draft.bytes(), Some(&b"more\n"[..]));
                 assert!(!input.draft.send_now && !input.draft.send_when_known);
             });
+        }
+    }
+
+    #[test]
+    fn opening_history_keeps_draft_escape_sequences_intact() {
+        for key in [b"\x1b[3~".as_slice(), b"\x1bOP", b"\x1bx"] {
+            for cut in 0..key.len() {
+                with_draft(|input| {
+                    let mut keys = Keys::default();
+                    input.history.request(10, u64::MAX);
+                    if cut != 0 {
+                        keys.read(&key[..cut], false, input).unwrap();
+                    }
+                    keys.read(&key[cut..], false, input).unwrap();
+                    assert_eq!(
+                        input.draft.bytes(),
+                        Some(&b""[..]),
+                        "key {key:?}, cut {cut}"
+                    );
+                    assert!(input.history.opening());
+                });
+            }
         }
     }
 
