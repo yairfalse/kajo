@@ -1401,6 +1401,11 @@ fn a_soft_wrap_does_not_change_cli_underlining() {
 const PASTE_START: &[u8] = b"\x1b[200~";
 const PASTE_END: &[u8] = b"\x1b[201~";
 
+enum Escaped {
+    Draft(Draft, Option<submit::Shown>),
+    History,
+}
+
 #[derive(Default)]
 struct Keys {
     pending: Vec<u8>,
@@ -1408,12 +1413,16 @@ struct Keys {
     paste: bool,
     // A standalone Esc cancels immediately. Only an exact continuation of
     // that same Esc into a paste opener can put this line back.
-    escaped: Option<(Draft, Option<submit::Shown>)>,
+    escaped: Option<Escaped>,
+    // History is read-only. Consume a paste there through its closing marker,
+    // even if the page goes away in the meantime.
+    history_paste: bool,
 }
 impl Keys {
     fn draft_marker(&self, draft_open: bool) -> bool {
         let marker = if self.paste { PASTE_END } else { PASTE_START };
-        (draft_open || self.escaped.is_some()) && marker.starts_with(&self.pending)
+        (draft_open || self.history_paste || self.escaped.is_some())
+            && marker.starts_with(&self.pending)
     }
 
     fn reattach(&mut self, draft_open: bool) {
@@ -1423,7 +1432,7 @@ impl Keys {
         if !self.draft_marker(draft_open) {
             self.pending.clear();
         }
-        self.paste &= draft_open;
+        self.paste &= draft_open || self.history_paste;
     }
 
     fn needs_timeout(&self, draft_open: bool) -> bool {
@@ -1433,30 +1442,59 @@ impl Keys {
     }
 
     fn read(&mut self, buf: &[u8], timeout: bool, input: &mut InputContext<'_>) -> Result<bool> {
-        if timeout && self.draft_marker(input.draft.is_open()) {
-            if self.pending == [27]
-                && !self.paste
-                && let Some(line) = input.draft.open.take()
-            {
-                self.escaped = Some((line, input.cancel_draft()));
+        let history = input.history.page.is_some();
+        if timeout && self.draft_marker(history || input.draft.is_open()) {
+            if self.pending == [27] && !self.paste && self.escaped.is_none() {
+                if history {
+                    input.history.leave();
+                    self.escaped = Some(Escaped::History);
+                } else if let Some(line) = input.draft.open.take() {
+                    self.escaped = Some(Escaped::Draft(line, input.cancel_draft()));
+                }
             }
             return Ok(true);
         }
-        if let Some((line, outcome)) = self.escaped.take() {
+        if let Some(escaped) = self.escaped.take() {
             let rest = &PASTE_START[self.pending.len()..];
             if buf.starts_with(rest) {
-                input.draft.open = Some(line);
-                // A receipt that arrived during the pause always wins.
-                if input.last_outcome.is_none() {
-                    *input.last_outcome = outcome;
+                match escaped {
+                    Escaped::History => self.history_paste = true,
+                    Escaped::Draft(line, outcome) => {
+                        input.draft.open = Some(line);
+                        // A receipt that arrived during the pause always wins.
+                        if input.last_outcome.is_none() {
+                            *input.last_outcome = outcome;
+                        }
+                    }
                 }
             } else if rest.starts_with(buf) {
-                self.escaped = Some((line, outcome));
+                self.escaped = Some(escaped);
             } else {
                 self.pending.remove(0); // Esc already cancelled; process the rest normally.
             }
         }
-        let running = self.next(buf, timeout, |op, bytes| input.handle(op, bytes))?;
+        let mut discard = self.history_paste;
+        let mut pasting = self.paste;
+        let running = self.next(buf, timeout, |op, bytes| {
+            if op == KEY && bytes == b"paste-start" {
+                pasting = true;
+                discard |= history;
+            }
+            if pasting {
+                let ignore = discard;
+                if op == KEY && bytes == b"paste-end" {
+                    pasting = false;
+                    discard = false;
+                }
+                if ignore {
+                    return Ok(());
+                }
+            } else if history {
+                return input.history_key(op, bytes);
+            }
+            input.handle(op, bytes)
+        })?;
+        self.history_paste = discard;
         // An incomplete key has not reached DraftState::edit yet. A FEATURES
         // reply before the next read must not send and close its destination.
         if (!self.pending.is_empty() || self.prefix) && input.draft.take_send_when_known() {
@@ -2134,15 +2172,16 @@ fn submit_open_draft(
 /// A wake-up from the relay is not a keystroke. A timeout lets Keys
 /// finish an escape sequence. EOF alone asks to detach.
 fn terminal_input(
+    stdin: &mut (impl Read + std::os::fd::AsRawFd),
     wake: &mut UnixStream,
     ended: bool,
-    pending: bool,
+    deadline: Option<Instant>,
     bytes: &mut [u8],
 ) -> Result<Option<(usize, bool)>> {
     use std::os::fd::AsRawFd;
     let mut f = [
         libc::pollfd {
-            fd: 0,
+            fd: stdin.as_raw_fd(),
             events: libc::POLLIN,
             revents: 0,
         },
@@ -2152,7 +2191,15 @@ fn terminal_input(
             revents: 0,
         },
     ];
-    let rc = unsafe { libc::poll(f.as_mut_ptr(), 2, if !pending { 250 } else { 18 }) };
+    // Output may keep wake readable indefinitely. Measure from the last
+    // keyboard read, not the most recent trip through the relay loop.
+    let wait = deadline.map_or(250, |at| {
+        at.saturating_duration_since(Instant::now())
+            .as_nanos()
+            .div_ceil(1_000_000)
+            .min(250) as i32
+    });
+    let rc = unsafe { libc::poll(f.as_mut_ptr(), 2, wait) };
     if rc < 0 {
         if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
             return Ok(Some((0, false)));
@@ -2165,7 +2212,7 @@ fn terminal_input(
         let _ = wake.read(&mut b);
     }
     let n = if f[0].revents != 0 {
-        let n = std::io::stdin().read(bytes)?;
+        let n = stdin.read(bytes)?;
         if n == 0 {
             return Ok(None);
         }
@@ -2174,10 +2221,44 @@ fn terminal_input(
         0
     };
 
-    Ok(Some((n, rc == 0)))
+    Ok(Some((
+        n,
+        n == 0 && deadline.is_some_and(|at| Instant::now() >= at),
+    )))
 }
 
 type CliHistoryPage = (u32, u64, Vec<String>);
+#[derive(Default)]
+struct CliHistory {
+    page: Option<CliHistoryPage>,
+    wanted: bool,
+    // The CLI's short PAGE requests are answered in order. A refresh
+    // already on the wire can arrive after q and another Ctrl-] h.
+    pending: usize,
+}
+impl CliHistory {
+    fn request(&mut self) {
+        self.pending += 1;
+        self.wanted = true;
+    }
+
+    fn receive(&mut self, data: &[u8]) -> Result<bool> {
+        if self.pending == 0 {
+            return Ok(false);
+        }
+        self.pending -= 1;
+        if !self.wanted || self.pending != 0 {
+            return Ok(false);
+        }
+        self.page = Some(read_page(data)?);
+        Ok(true)
+    }
+
+    fn leave(&mut self) {
+        self.page = None;
+        self.wanted = false;
+    }
+}
 fn read_page(p: &[u8]) -> Result<CliHistoryPage> {
     let v: serde_json::Value = serde_json::from_slice(p)?;
     let lines: Vec<String> = serde_json::from_value(v["lines"].clone())?;
@@ -2274,6 +2355,7 @@ fn probe_features(link: &mut Link, session: &mut Session) -> Result<()> {
 /// State needed to apply one decoded key. The interactive loop keeps the connection
 /// and painting orchestration; this context keeps key handling out of that loop.
 struct InputContext<'a> {
+    history: &'a mut CliHistory,
     session: &'a mut Session,
     link: &'a mut Option<Link>,
     draft: &'a mut DraftState,
@@ -2291,6 +2373,39 @@ struct InputContext<'a> {
 }
 
 impl InputContext<'_> {
+    fn history_key(&mut self, op: u8, bytes: &[u8]) -> Result<()> {
+        let Some((start, cut, _)) = self.history.page.as_ref() else {
+            return Ok(());
+        };
+        if op != INPUT {
+            return Ok(());
+        }
+        let mut start = *start;
+        let mut cut = *cut;
+        let mut request = false;
+        for key in bytes {
+            match key {
+                b'q' | 27 => {
+                    self.history.leave();
+                    return Ok(());
+                }
+                b'[' => start = start.saturating_sub(self.limit as u32),
+                b']' => start = start.saturating_add(self.limit as u32).min(self.last),
+                b'R' => {
+                    start = self.last;
+                    cut = u64::MAX;
+                }
+                _ => continue,
+            }
+            request = true;
+        }
+        if request && let Some(l) = self.link.as_mut() {
+            self.history.request();
+            *self.write_failed |= page_request(l.writer(), start, self.limit, cut).is_err();
+        }
+        Ok(())
+    }
+
     fn handle(&mut self, op: u8, b: &[u8]) -> Result<()> {
         if op == SUBMIT {
             self.handle_submit();
@@ -2390,6 +2505,7 @@ impl InputContext<'_> {
             return Ok(());
         };
         if op == PAGE && !self.ended {
+            self.history.request();
             *self.write_failed = page_request(l.writer(), self.last, self.limit, u64::MAX).is_err();
             return Ok(());
         }
@@ -2475,8 +2591,10 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
     let mut geo = geometry();
 
     let mut notice = "Connecting".to_owned();
-    let mut page: Option<CliHistoryPage> = None;
+    let mut history = CliHistory::default();
+    let mut history_painted = false;
     let mut keys = Keys::default();
+    let mut last_key_at = Instant::now();
     let mut heartbeat = Instant::now();
     let mut ended = false;
     let mut features_asked = Instant::now();
@@ -2590,7 +2708,7 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
             }
             // History hides live changes. On return we repaint the whole
             // grid, so no old grid is needed for a cell-by-cell diff.
-            if k == ROWS && page.is_none() {
+            if k == ROWS && history.page.is_none() {
                 old.get_or_insert_with(|| session.replica.grid().clone());
             }
             match session.frame(attachment, k, n, &p) {
@@ -2620,8 +2738,7 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
                     redraw = true
                 }
                 Event::Page => {
-                    page = Some(read_page(&p)?);
-                    new_page = true;
+                    new_page |= history.receive(&p)?;
                 }
                 // A relay older than receipts refuses the question about them as an
                 // unknown operation: Send stays off, and that is no news to show.
@@ -2637,7 +2754,7 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
                         draft.send_when_known = false;
                     }
                     notice = command_notice(&p, last_outcome.as_ref());
-                    page = None;
+                    history = CliHistory::default();
                     old = Some(Default::default());
                     redraw = true
                 }
@@ -2721,7 +2838,7 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
                 if draft.take_send_when_known() {
                     draft.note = Some("not sent; Enter again");
                 }
-                page = None;
+                history.leave();
                 old = Some(Default::default());
                 redraw = true;
             }
@@ -2759,13 +2876,13 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
             link = None;
 
             write_failed = false;
-            page = None;
+            history = CliHistory::default();
             phase.schedule_retry(Instant::now());
             notice = lost_notice(refusal.as_deref(), keys_unconfirmed, last_outcome.as_ref());
             old = Some(Default::default());
             redraw = true;
         }
-        let desired = if session.controls() && !ended && page.is_none() {
+        let desired = if session.controls() && !ended && history.page.is_none() {
             session.replica.grid().meta[9]
         } else {
             0
@@ -2799,9 +2916,12 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
                 continue;
             }
         }
-        // Returning from history and ordinary updates show the same draft,
-        // including a receipt that arrived while the history was visible.
-        let paint_view = |fresh| {
+        let in_history = history.page.is_some();
+        if let Some((start, _, lines)) = &history.page {
+            if new_page || changed {
+                paint_history(*start, lines, geo)?;
+            }
+        } else if redraw || changed || history_painted {
             let status = draft.status(phase.is_live() && !ended, geo.0, last_outcome.as_ref());
             let grid = session.replica.grid();
             paint(
@@ -2809,50 +2929,33 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
                 grid,
                 status.as_deref().unwrap_or(&notice),
                 geo,
-                fresh,
-            )
-        };
-        if let Some((start, _, lines)) = &page {
-            if new_page || changed {
-                paint_history(*start, lines, geo)?;
-            }
-        } else if redraw || changed {
-            paint_view(changed)?;
+                changed || history_painted,
+            )?;
         }
+        history_painted = in_history;
         let mut bytes = [0; 4096];
         let Some((n, timeout)) = terminal_input(
+            &mut std::io::stdin(),
             &mut wake,
             ended && session.composer.shown() != &submit::Shown::Sending,
-            keys.needs_timeout(draft.is_open()),
+            keys.needs_timeout(in_history || draft.is_open())
+                .then(|| last_key_at + Duration::from_millis(18)),
             &mut bytes,
         )?
         else {
             return done(link, phase);
         };
-        let limit = geo.1.saturating_sub(1).clamp(1, 64);
-        let last = (session.replica.grid().meta[8] as u32).saturating_sub(limit as u32);
-        if let Some((start, cut, _)) = &page {
-            if n > 0 {
-                let (s, t) = match bytes[0] {
-                    b'q' | 27 => {
-                        page = None;
-                        paint_view(true)?;
-                        continue;
-                    }
-                    b'[' => (start.saturating_sub(limit as u32), *cut),
-                    b']' => (start.saturating_add(limit as u32).min(last), *cut),
-                    b'R' => (last, u64::MAX),
-                    _ => continue,
-                };
-                if let Some(l) = link.as_mut() {
-                    write_failed = page_request(l.writer(), s, limit, t).is_err();
-                }
-            }
+        if n > 0 {
+            last_key_at = Instant::now();
+        } else if !timeout {
             continue;
         }
+        let limit = geo.1.saturating_sub(1).clamp(1, 64);
+        let last = (session.replica.grid().meta[8] as u32).saturating_sub(limit as u32);
         let live = phase.is_live();
         let running = {
             let mut input = InputContext {
+                history: &mut history,
                 session: &mut session,
                 link: &mut link,
                 draft: &mut draft,
@@ -4002,6 +4105,42 @@ mod phase_tests {
 mod drafts {
     use super::*;
     #[test]
+    fn reopening_history_skips_the_previous_views_delayed_refresh() {
+        let mut history = CliHistory::default();
+        let old = br#"{"start":10,"sequence":5,"lines":["old"]}"#;
+        let new = br#"{"start":20,"sequence":6,"lines":["new"]}"#;
+        history.request();
+        assert!(history.receive(old).unwrap());
+        history.request();
+        history.leave();
+        history.request();
+        assert!(!history.receive(old).unwrap());
+        assert!(history.page.is_none());
+        assert!(history.receive(new).unwrap());
+        assert_eq!(history.page.unwrap().0, 20);
+    }
+
+    #[test]
+    fn relay_activity_does_not_postpone_a_pending_escape() {
+        let (mut keyboard, mut user) = UnixStream::pair().unwrap();
+        let (mut wake, mut relay) = UnixStream::pair().unwrap();
+        let mut bytes = [0; 8];
+        let deadline = Instant::now();
+        relay.write_all(b"screen").unwrap();
+        assert_eq!(
+            terminal_input(&mut keyboard, &mut wake, false, Some(deadline), &mut bytes).unwrap(),
+            Some((0, true))
+        );
+        user.write_all(b"[").unwrap();
+        relay.write_all(b"screen").unwrap();
+        assert_eq!(
+            terminal_input(&mut keyboard, &mut wake, false, Some(deadline), &mut bytes).unwrap(),
+            Some((1, false))
+        );
+        assert_eq!(bytes[0], b'[');
+    }
+
+    #[test]
     fn reattach_preserves_only_local_draft_paste_framing() {
         for marker in [PASTE_START, PASTE_END] {
             for cut in 1..marker.len() {
@@ -4009,6 +4148,7 @@ mod drafts {
                 let mut draft = DraftState::default();
                 draft.begin();
                 let mut input = InputContext {
+                    history: &mut CliHistory::default(),
                     session: &mut Session::default(),
                     link: &mut None,
                     draft: &mut draft,

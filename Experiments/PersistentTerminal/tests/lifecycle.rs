@@ -2325,6 +2325,42 @@ fn leaving_history_restores_the_live_grid_draft_and_delayed_receipt() -> R<()> {
 }
 
 #[test]
+fn pasting_in_history_neither_navigates_nor_edits_the_hidden_draft() -> R<()> {
+    let l = lab("hpa")?;
+    let dir = l.d.display().to_string();
+    let watched = l.cli(&["create", "watched", &dir])?;
+    let _watched = Cleanup(&l, &watched);
+    let viewer = l.cli(&["create", "viewer", &dir])?;
+    let _viewer = Cleanup(&l, &viewer);
+    let (mut w, mut v) = view_terminals_wide(&l, &watched, &viewer, 80)?;
+    watched_and_free(&l, &watched, &mut w)?;
+    type_in_view(
+        &mut v,
+        format!(
+            "KAJO_HOST_HOME='{dir}/store' '{}' attach {watched} --control\n",
+            l.bin
+        )
+        .as_bytes(),
+    )?;
+    let wait = Duration::from_secs(3);
+    status_reads(&l, &viewer, "controller  |", wait)?;
+    type_in_view(&mut v, b"\x1dsdraft\x1dh")?;
+    status_reads(&l, &viewer, "History from row", wait)?;
+    for chunk in [b"\x1b[20".as_slice(), b"0~qR", b"[]\x1b[20", b"1~"] {
+        type_in_view(&mut v, chunk)?;
+        thread::sleep(Duration::from_millis(80));
+        assert!(host_text(&l, &viewer)?[10].starts_with("History from row"));
+    }
+    // Both navigation keys may arrive in the same PTY read.
+    type_in_view(&mut v, b"Rq")?;
+    status_reads(&l, &viewer, "Send: draft_", wait)?;
+    type_in_view(&mut v, b"ed")?;
+    status_reads(&l, &viewer, "Send: drafted_", wait)?;
+    assert_eq!(submitted(&l, &watched)?, 0);
+    Ok(())
+}
+
+#[test]
 fn delays_inside_paste_markers_never_send_or_cancel_a_draft() -> R<()> {
     let l = lab("marker")?;
     let dir = l.d.display().to_string();
