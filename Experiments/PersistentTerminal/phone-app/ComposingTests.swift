@@ -1207,6 +1207,11 @@ enum PhoneLogicTests {
         }
 
         test("only a list the machine read in full, with every entry shown, counts as whole") {
+            for (value, whole) in [("false", true), ("true", false), ("0", false), ("1", false), ("null", false)] {
+                let json = Data(#"{"list":{"terminals":[],"partial":\#(value),"warnings":[]}}"#.utf8)
+                let reply = try! JSONSerialization.jsonObject(with: json) as! [String: Any]
+                check(Listing.read(reply).whole == whole, "incorrect list completeness for \(value)")
+            }
             let one: [String: Any] = ["handle": "a:b:c"]
             check(Listing.read(["list": ["terminals": [one], "partial": false]]).whole, "a full list")
             check(Listing.read(["list": ["terminals": [], "partial": false]]).whole, "an empty machine is whole too")

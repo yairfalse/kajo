@@ -607,7 +607,12 @@ enum Listing {
                 "\(missing) terminal\(missing == 1 ? " is" : "s are") not shown: the machine gave "
                     + "\(missing == 1 ? "it" : "them") no handle.")
         }
-        if list["partial"] as? Bool == true {
+        // JSONSerialization also bridges numeric zero to Bool(false).
+        // Only the JSON Boolean false confirms a complete list.
+        let partial = (list["partial"] as? NSNumber).flatMap {
+            CFGetTypeID($0) == CFBooleanGetTypeID() ? $0.boolValue : nil
+        }
+        if partial == true {
             notes.append("The machine could not read all of its terminals.")
         }
         // The machine's own warnings, with or without the partial mark.
@@ -617,7 +622,7 @@ enum Listing {
         if warnings.count > 100 {
             notes.append("and \(warnings.count - 100) more warning\(warnings.count == 101 ? "" : "s")")
         }
-        if notes.isEmpty && (list["partial"] as? Bool != false
+        if notes.isEmpty && (partial != false
             || (list["warnings"] != nil && !(list["warnings"] is [Any]))) {
             notes.append("The machine did not confirm that its list is complete.")
         }
