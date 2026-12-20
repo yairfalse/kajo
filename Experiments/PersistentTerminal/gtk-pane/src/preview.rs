@@ -1,0 +1,465 @@
+//! Optional one-frame overlay. GTK keeps the parent surface, input, and
+//! authoritative draw. Only the child ever commits outside GTK's clock.
+use super::{Latest, Viewport, draw_while};
+use gdk4_wayland::{WaylandDisplay, WaylandSurface, prelude::*};
+use gtk::{cairo, prelude::*};
+use std::{
+    cell::RefCell,
+    io::Write,
+    os::fd::AsFd,
+    rc::Rc,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use wayland_client::{
+    Connection, Dispatch, EventQueue, Proxy, QueueHandle, delegate_noop,
+    protocol::{
+        wl_buffer::WlBuffer,
+        wl_region::WlRegion,
+        wl_registry::{self, WlRegistry},
+        wl_shm::{Format, WlShm},
+        wl_shm_pool::WlShmPool,
+        wl_subcompositor::WlSubcompositor,
+        wl_subsurface::WlSubsurface,
+        wl_surface::WlSurface,
+    },
+};
+
+#[derive(Default)]
+struct Globals {
+    sub: Option<WlSubcompositor>,
+    shm: Option<WlShm>,
+}
+
+impl Dispatch<WlRegistry, ()> for Globals {
+    fn event(
+        s: &mut Self,
+        r: &WlRegistry,
+        e: wl_registry::Event,
+        _: &(),
+        _: &Connection,
+        q: &QueueHandle<Self>,
+    ) {
+        if let wl_registry::Event::Global {
+            name, interface, ..
+        } = e
+        {
+            match interface.as_str() {
+                "wl_subcompositor" => s.sub = Some(r.bind(name, 1, q, ())),
+                "wl_shm" => s.shm = Some(r.bind(name, 1, q, ())),
+                _ => (),
+            }
+        }
+    }
+}
+delegate_noop!(Globals:ignore WlSurface);
+delegate_noop!(Globals:ignore WlShm);
+delegate_noop!(Globals:ignore WlSubcompositor);
+delegate_noop!(Globals:ignore WlSubsurface);
+delegate_noop!(Globals:ignore WlBuffer);
+delegate_noop!(Globals:ignore WlRegion);
+delegate_noop!(Globals:ignore WlShmPool);
+
+struct Child {
+    surface: WlSurface,
+    role: WlSubsurface,
+    bounds: [i32; 4],
+    showing: bool,
+}
+
+impl Drop for Child {
+    fn drop(&mut self) {
+        self.role.destroy();
+        self.surface.destroy();
+    }
+}
+
+pub(super) struct Layer {
+    queue: EventQueue<Globals>,
+    globals: Globals,
+    child: Option<Child>,
+    visible: Rc<RefCell<Viewport>>,
+    cell: (f64, f64),
+    key: Option<Instant>,
+    last_draw: Instant,
+}
+
+// Speculative work is optional. Leave late replies and expensive frames
+// to the already queued GTK draw instead of holding up the next input.
+const KEY_WINDOW: Duration = Duration::from_millis(12);
+const PAINT_BUDGET: Duration = Duration::from_millis(4);
+
+fn current(latest: &Latest, preview: &Viewport) -> bool {
+    let Ok(slot) = latest.try_lock() else {
+        return false;
+    };
+    let Some(frame) = slot.as_ref() else {
+        return false;
+    };
+    // Changed rows get a fresh Arc, even when the cursor hasn't moved.
+    frame.meta == preview.frame.meta
+        && frame.rows.len() == preview.frame.rows.len()
+        && frame
+            .rows
+            .iter()
+            .zip(&preview.frame.rows)
+            .all(|(a, b)| Arc::ptr_eq(a, b))
+}
+
+// A key is an opportunity, not an acknowledgement. Never wait for the
+// worker or take its slot: another complete frame can replace this one.
+fn snapshot(
+    latest: &Latest,
+    visible: &Viewport,
+    key: Option<Instant>,
+    now: Instant,
+) -> Option<Viewport> {
+    if now.duration_since(key?) > KEY_WINDOW
+        || visible.anchor.is_some()
+        || visible.selection.is_some()
+    {
+        return None;
+    }
+    let frame = latest.try_lock().ok()?.clone()?;
+    if frame.meta[..2] != visible.frame.meta[..2] {
+        return None;
+    }
+    Some(Viewport {
+        frame,
+        ..Default::default()
+    })
+}
+
+// Subsurfaces aren't clipped to the parent. Only cover an allocated,
+// unscaled rectangle fully inside the current native window.
+fn bounds(area: &gtk::DrawingArea) -> Option<[i32; 4]> {
+    let win = area.native()?.downcast::<gtk::Window>().ok()?;
+    let surface = win.surface()?;
+    let (sx, sy) = win.surface_transform();
+    let p = area.compute_point(&win, &gtk::graphene::Point::new(0., 0.))?;
+    let (x, y) = (
+        (p.x() as f64 + sx).round() as i32,
+        (p.y() as f64 + sy).round() as i32,
+    );
+    let (w, h) = (area.width(), area.height());
+    if !area.is_mapped()
+        || surface.scale() != 1.0
+        || x < 0
+        || y < 0
+        || w <= 0
+        || h <= 0
+        || x.checked_add(w)? > surface.width()
+        || y.checked_add(h)? > surface.height()
+        || w.checked_mul(h)? > 2_100_000
+    {
+        return None;
+    }
+    Some([x, y, w, h])
+}
+
+impl Layer {
+    pub(super) fn new(
+        area: &gtk::DrawingArea,
+        visible: Rc<RefCell<Viewport>>,
+        w: f64,
+        h: f64,
+    ) -> Option<Self> {
+        let display = area
+            .display()
+            .downcast::<WaylandDisplay>()
+            .ok()?
+            .wl_display()?;
+        let conn = Connection::from_backend(display.backend().upgrade()?);
+        let queue = conn.new_event_queue();
+        // GDK owns the socket. Collect globals asynchronously, never roundtrip.
+        display.get_registry(&queue.handle(), ());
+        Some(Self {
+            queue,
+            globals: Globals::default(),
+            child: None,
+            visible,
+            cell: (w, h),
+            key: None,
+            last_draw: Instant::now(),
+        })
+    }
+
+    pub(super) fn arm(&mut self) {
+        self.key = Some(Instant::now());
+    }
+
+    pub(super) fn settle(&mut self, area: &gtk::DrawingArea, received: bool) {
+        if received {
+            self.last_draw = Instant::now();
+            self.key = None;
+        }
+        let Some(parent) = area
+            .native()
+            .and_then(|n| n.surface())
+            .and_then(|s| s.downcast::<WaylandSurface>().ok())
+        else {
+            self.child = None;
+            return;
+        };
+        // Apply removal atomically with GTK's next parent commit, including
+        // cases where GTK would otherwise elide an identical repaint.
+        if let Some(child) = &mut self.child
+            && child.showing
+        {
+            child.role.set_sync();
+            child.surface.attach(None, 0, 0);
+            child.surface.commit();
+            child.showing = false;
+            parent.force_next_commit();
+        }
+        if self.queue.dispatch_pending(&mut self.globals).is_err() {
+            self.child = None;
+            return;
+        }
+        if let Some(rect) = bounds(area) {
+            self.place(area, &parent, rect);
+        }
+    }
+
+    fn place(
+        &mut self,
+        area: &gtk::DrawingArea,
+        parent: &WaylandSurface,
+        rect: [i32; 4],
+    ) -> Option<()> {
+        if let Some(child) = &mut self.child {
+            if child.bounds == rect {
+                return Some(());
+            }
+            child.role.set_position(rect[0], rect[1]);
+            child.bounds = rect;
+        } else {
+            let parent_surface = parent.wl_surface()?;
+            let compositor = area
+                .display()
+                .downcast::<WaylandDisplay>()
+                .ok()?
+                .wl_compositor()?;
+            let sub = self.globals.sub.as_ref()?;
+            let q = self.queue.handle();
+            let surface = compositor.create_surface(&q, ());
+            let empty = compositor.create_region(&q, ());
+            surface.set_input_region(Some(&empty));
+            empty.destroy();
+            let role = sub.get_subsurface(&surface, &parent_surface, &q, ());
+            role.set_position(rect[0], rect[1]);
+            self.child = Some(Child {
+                surface,
+                role,
+                bounds: rect,
+                showing: false,
+            });
+        }
+        parent.force_next_commit();
+        Some(())
+    }
+
+    pub(super) fn show(&mut self, area: &gtk::DrawingArea, latest: &Latest) -> Option<()> {
+        let key = self.key.take()?;
+        // Leave continuous output to GTK rather than drawing each frame twice.
+        let now = Instant::now();
+        if now.duration_since(self.last_draw) < Duration::from_millis(20) {
+            return None;
+        }
+        let child = self.child.as_mut()?;
+        if child.showing || bounds(area)? != child.bounds {
+            return None;
+        }
+        let shm = self.globals.shm.as_ref()?;
+        let view = snapshot(latest, &*self.visible.try_borrow().ok()?, Some(key), now)?;
+        let fresh = || now.elapsed() < PAINT_BUDGET && key.elapsed() <= KEY_WINDOW;
+        let [_, _, width, height] = child.bounds;
+        let mut image = cairo::ImageSurface::create(cairo::Format::ARgb32, width, height).ok()?;
+        {
+            let cr = cairo::Context::new(&image).ok()?;
+            draw_while(area, &cr, &view, self.cell.0, self.cell.1, fresh);
+            cr.status().ok()?;
+        }
+        if !fresh() || !current(latest, &view) {
+            return None;
+        }
+        // Never reuse memory still owned by the compositor. Each preview has
+        // its own anonymous file; the protocol carries a duplicate descriptor.
+        let mut file = std::fs::File::from(
+            rustix::fs::memfd_create("kajo", rustix::fs::MemfdFlags::CLOEXEC).ok()?,
+        );
+        file.write_all(&image.data().ok()?).ok()?;
+        let mut visible = self.visible.try_borrow_mut().ok()?;
+        if !fresh() || !current(latest, &view) {
+            return None;
+        }
+        let q = self.queue.handle();
+        let stride = image.stride();
+        let pool = shm.create_pool(file.as_fd(), height * stride, &q, ());
+        let buffer = pool.create_buffer(0, width, height, stride, Format::Argb8888, &q, ());
+        pool.destroy();
+        child.role.set_desync();
+        child.surface.attach(Some(&buffer), 0, 0);
+        child.surface.damage(0, 0, width, height);
+        child.surface.commit();
+        buffer.destroy();
+        child.showing = true;
+        visible.accept(view.frame);
+        Some(())
+    }
+}
+
+impl Drop for Layer {
+    fn drop(&mut self) {
+        self.child = None;
+        if let Some(sub) = self.globals.sub.take() {
+            sub.destroy()
+        }
+    }
+}
+
+#[test]
+fn preview_neither_consumes_nor_waits_for_the_latest_frame() {
+    let latest = Latest::default();
+    let mut visible = Viewport::default();
+    visible.frame.meta[..2].copy_from_slice(&[80, 24]);
+    let mut frame = visible.frame.clone();
+    frame.meta[2] = 4;
+    *latest.lock().unwrap() = Some(frame);
+    let now = Instant::now();
+    let candidate = |view: &Viewport, key| snapshot(&latest, view, key, now);
+
+    assert!(candidate(&visible, None).is_none());
+    assert!(candidate(&visible, Some(now - Duration::from_secs(1))).is_none());
+    visible.anchor = Some((0, 0));
+    assert!(candidate(&visible, Some(now)).is_none());
+    visible.anchor = None;
+    visible.selection = Some(((0, 0), (0, 1)));
+    assert!(candidate(&visible, Some(now)).is_none());
+    visible.selection = None;
+    let preview = candidate(&visible, Some(now)).unwrap();
+    assert_eq!(preview.frame.meta[2], 4);
+    assert!(current(&latest, &preview));
+
+    let mut slot = latest.lock().unwrap();
+    assert!(candidate(&visible, Some(now)).is_none());
+    slot.as_mut().unwrap().meta[0] = 120;
+    drop(slot);
+    assert!(!current(&latest, &preview));
+    assert!(candidate(&visible, Some(now)).is_none());
+    assert_eq!(latest.lock().unwrap().take().unwrap().meta[0], 120);
+
+    // A flood can replace text without changing any cursor metadata.
+    let row = || {
+        Arc::new(super::PaintedRow {
+            text: String::new(),
+            widths: "0".repeat(80),
+            runs: Vec::new(),
+        })
+    };
+    let mut same_cursor = preview.frame.clone();
+    same_cursor.rows.push(row());
+    *latest.lock().unwrap() = Some(same_cursor);
+    let old = candidate(&visible, Some(now)).unwrap();
+    latest.lock().unwrap().as_mut().unwrap().rows[0] = row();
+    assert!(!current(&latest, &old));
+}
+
+/// Requires private Sway at scale 1, borderless with this window alone.
+#[test]
+#[ignore = "requires isolated Wayland"]
+fn gtk_wayland_preview_hands_back_to_a_newer_complete_frame() {
+    use std::process::Command;
+    assert_eq!(std::env::var("KAJO_PRIVATE_SWAY").as_deref(), Ok("1"));
+    gtk::init().unwrap();
+    let area = gtk::DrawingArea::new();
+    let clicked = Rc::new(std::cell::Cell::new(false));
+    let seen = clicked.clone();
+    let click = gtk::GestureClick::new();
+    click.connect_pressed(move |_, _, _, _| seen.set(true));
+    area.add_controller(click);
+    let window = gtk::Window::builder()
+        .decorated(false)
+        .child(&area)
+        .default_width(400)
+        .default_height(180)
+        .build();
+    let visible = Rc::new(RefCell::new(Viewport::default()));
+    let mut first = super::Frame::default();
+    first.meta[..2].copy_from_slice(&[50, 10]);
+    first.meta[5] = 1;
+    visible.borrow_mut().accept(first.clone());
+    let layer = Rc::new(RefCell::new(
+        Layer::new(&area, visible.clone(), 8., 16.).expect("Wayland display"),
+    ));
+    let latest = Latest::default();
+    let pending = latest.clone();
+    let drawing = layer.clone();
+    let screen = visible.clone();
+    area.set_draw_func(move |area, cr, _, _| {
+        let next = pending.lock().unwrap().take();
+        drawing.borrow_mut().settle(area, next.is_some());
+        if let Some(frame) = next {
+            screen.borrow_mut().accept(frame);
+        }
+        super::draw(area, cr, &screen.borrow(), 8., 16.);
+    });
+    let pump = |phase: &str, condition: &dyn Fn() -> bool| {
+        let start = Instant::now();
+        while !condition() {
+            assert!(
+                start.elapsed() < Duration::from_secs(3),
+                "GTK timed out during {phase}: {:?}",
+                bounds(&area)
+            );
+            gtk::glib::MainContext::default().iteration(false);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    window.present();
+    pump("map", &|| {
+        if layer.borrow().child.is_none() {
+            area.queue_draw();
+        }
+        window.is_active() && area.is_mapped() && layer.borrow().child.is_some()
+    });
+    let pixel = |x: i32| {
+        area.display().flush();
+        let out = Command::new("grim")
+            .args(["-t", "ppm", "-g", &format!("{x},15 1x1"), "-"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "grim: {:?}", out.stderr);
+        assert!(out.stdout.starts_with(b"P6\n1 1\n255\n"));
+        <[u8; 3]>::try_from(&out.stdout[out.stdout.len() - 3..]).unwrap()
+    };
+    pump("initial pixels", &|| pixel(28) == super::PAPER);
+    first.meta[2] = 3;
+    // A missed budget is a normal fallback. Require an actual successful
+    // submission, and do not let GTK consume this frame on a failed attempt.
+    pump("preview", &|| {
+        *latest.lock().unwrap() = Some(first.clone());
+        layer.borrow_mut().arm();
+        if layer.borrow_mut().show(&area, &latest).is_some() {
+            return true;
+        }
+        latest.lock().unwrap().take();
+        false
+    });
+    assert_eq!(visible.borrow().frame.meta[2], 3);
+    assert!(layer.borrow().child.as_ref().unwrap().showing);
+    assert_eq!(pixel(28), super::INK);
+    assert!(Command::new("swaymsg")
+        .arg("seat seat0 cursor set 28 15; seat seat0 cursor press button1; seat seat0 cursor release button1")
+        .status().unwrap().success());
+    pump("click", &|| clicked.get());
+    assert!(layer.borrow().child.as_ref().unwrap().showing);
+    first.meta[2] = 8;
+    assert!(latest.lock().unwrap().replace(first).is_some());
+    area.queue_draw();
+    pump("handoff", &|| visible.borrow().frame.meta[2] == 8);
+    assert!(!layer.borrow().child.as_ref().unwrap().showing);
+    pump("parent pixels", &|| pixel(28) == super::PAPER);
+    assert_eq!(pixel(68), super::INK);
+    window.destroy();
+}

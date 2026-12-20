@@ -405,6 +405,7 @@
         "Experiments/PersistentTerminal/gtk-pane/Cargo.lock",
         "Experiments/PersistentTerminal/gtk-pane/Cargo.toml",
         "Experiments/PersistentTerminal/gtk-pane/src/main.rs",
+        "Experiments/PersistentTerminal/gtk-pane/src/preview.rs",
         "Experiments/PersistentTerminal/build.rs",
         "Experiments/PersistentTerminal/client-binding/Cargo.toml",
         "Experiments/PersistentTerminal/client-binding/src/lib.rs",

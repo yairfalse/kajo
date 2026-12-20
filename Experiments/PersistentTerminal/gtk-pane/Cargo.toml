@@ -7,7 +7,13 @@ publish = false
 # Independent prototype: no change to the CLI, host or VTE release graph.
 [workspace]
 
+[features]
+wayland-preview = ["dep:gdk4-wayland", "dep:wayland-client", "dep:rustix"]
+
 [dependencies]
+gdk4-wayland = { version = "0.9", features = ["wayland_crate", "v4_18"], optional = true }
+wayland-client = { version = "0.31", optional = true }
+rustix = { version = "1", features = ["fs"], optional = true }
 gtk = { package = "gtk4", version = "0.9" }
 kajo-host = { path = ".." }
 kajo-client-core = { path = "../client-core" }
