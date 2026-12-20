@@ -82,8 +82,8 @@ extension Machine {
 
 /// The binding owns address canonicalization. This closure is local and synchronous for
 /// `ask: address`; network questions still go through the background controllers.
-private func machineStore() -> MachineStore {
-    MachineStore(defaults: .standard) { typed in
+private func machineStore(defaults: UserDefaults = .standard) -> MachineStore {
+    MachineStore(defaults: defaults) { typed in
         let reply = askSSH(["ask": "address", "typed": typed])
         guard let address = reply["address"] as? String else {
             throw MachineStoreError.invalidAddress(
@@ -717,6 +717,8 @@ private final class Shared: @unchecked Sendable {
 /// sent again. A lost connection is made again by itself, to observe only.
 final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
     private let machine: Machine
+    private let store: MachineStore
+    private var recordedVisit = false
     private let handle: String
     private let called: String
     private let heading = Look.heading("", size: 30)
@@ -777,8 +779,9 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
     /// and lose the draft, where the way back on the screen only closes the draft.
     override var swipesBack: Bool { !writing }
 
-    init(machine: Machine, handle: String, name: String) {
+    init(machine: Machine, handle: String, name: String, store: MachineStore = machineStore()) {
         self.machine = machine
+        self.store = store
         self.handle = handle
         called = name
         super.init(nibName: nil, bundle: nil)
@@ -788,15 +791,6 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        do {
-#if targetEnvironment(simulator)
-            if probeRoute == nil { try machineStore().keepLast(machine, handle: handle, name: called) }
-#else
-            try machineStore().keepLast(machine, handle: handle, name: called)
-#endif
-        } catch {
-            composing.say("Could not save the last-terminal shortcut. \(machineStoreMessage(error))")
-        }
         Look.title(heading, called, size: 30)
         add(heading)
         add(strip)
@@ -1211,6 +1205,17 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
             event, draft: draft.text ?? "", inFront: UIApplication.shared.applicationState != .background,
             id: WatchController.freshID(), act: shared.act)
         if clear { draft.text = "" }
+        // Opening a route is only an attempt. Remember the first usable
+        // screen, not an unsuccessful visit or each automatic reattachment.
+        if event.kind == .screen, composing.connected || composing.ended,
+            !recordedVisit, !shared.isGone, !isMovingFromParent {
+            recordedVisit = true
+            do {
+                try store.keepLast(machine, handle: handle, name: called)
+            } catch {
+                composing.say("Could not save the last-terminal shortcut. \(machineStoreMessage(error))")
+            }
+        }
         // The session is over: its thread waits to hear whether to attach again.
         if event.kind == .disconnected || event.kind == .failed {
             shared.turn.decide(composing.again)
@@ -1321,18 +1326,29 @@ extension WatchController {
     static func probe(in window: UIWindow, arguments a: [String]) {
         guard a.count == 8 else { exit(2) }
         let machine = Machine(address: a[3], user: a[4], hostKey: a[6])
-        let page = WatchController(machine: machine, handle: a[2], name: "Cursor")
+        let suite = "kajo.watch.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suite) else { exit(2) }
+        let store = machineStore(defaults: defaults)
+        let page = WatchController(machine: machine, handle: a[2], name: "Cursor", store: store)
         page.probeRoute = ["address": a[3], "user": a[4], "key_file": a[5], "host_key": a[6], "command": a[7]]
-        window.rootViewController = page
         Task { @MainActor in
             do {
+                defer { defaults.removePersistentDomain(forName: suite) }
+                try store.pin(machine)
+                try store.keepLast(machine, handle: "previous", name: "Previous")
+                window.rootViewController = page
+                page.loadViewIfNeeded()
+                // Still in the same main-thread turn: no screen could have been delivered.
+                guard try store.last()?.last.handle == "previous" else {
+                    throw Failure(why: "Opening a terminal replaced the shortcut before its first screen")
+                }
                 try await page.checkControl(released: a[5] + ".released")
                 fputs("watch: passed\n", stderr)
-                exit(0)
             } catch {
                 fputs("watch: failed \(error)\n", stderr)
                 exit(1)
             }
+            exit(0)
         }
     }
 
@@ -1375,6 +1391,9 @@ extension WatchController {
             }
         }
         try await wait("first screen") { composing.connected }
+        guard let recent = try store.last()?.last, recent.handle == handle else {
+            throw Failure(why: "First live screen did not save its shortcut")
+        }
         guard terminal.model.paints.isEmpty else { throw Failure(why: "Normal use retained paint timings") }
         startWriting()
         view.layoutIfNeeded()
@@ -1409,6 +1428,7 @@ extension WatchController {
             throw Failure(why: "stale cursor or control")
         }
         try await wait("reconnect") { composing.connected }
+        guard try store.last()?.last == recent else { throw Failure(why: "Reconnect rewrote the shortcut") }
         try await check(false)
         ask(.enter)
         try await wait("Return receipt") { composing.controller && composing.free }

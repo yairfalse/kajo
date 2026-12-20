@@ -250,6 +250,11 @@ struct MachineStore {
 
     func keepLast(_ machine: Machine, handle: String, name: String) throws {
         let machine = try canonicalMachine(machine)
+        // A screen queued before a login was forgotten or replaced is not
+        // evidence that the route is still one of the phone's saved machines.
+        guard try catalog().machines.contains(machine) else {
+            throw MachineStoreError.saveFailed("The saved machine changed.")
+        }
         try write(
             LastTerminal(
                 address: machine.address, user: machine.user, handle: handle, name: name, at: Date()

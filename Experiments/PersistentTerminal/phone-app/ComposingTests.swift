@@ -1345,6 +1345,7 @@ enum PhoneLogicTests {
             let a = Machine(address: "BOXI.EXAMPLE.", user: "a", hostKey: "one")
             let b = Machine(address: "boxi.example:22", user: "a", hostKey: "two")
             let other = Machine(address: "other", user: "b", hostKey: "three")
+            try! store.pin(b)
             try! store.keepLast(b, handle: "h", name: "test")
             for rows in [[a, b, other], [b, a, other]] {
                 storage.values[MachineStore.machinesKey] = try! JSONEncoder().encode(rows)
@@ -1363,6 +1364,19 @@ enum PhoneLogicTests {
             check(try! store.catalog().machines == [other], "conflict hidden by different login")
             try! store.pin(b)
             check(try! store.catalog().machines.count == 3, "replacement dropped other logins")
+        }
+
+        test("a late screen for a removed login cannot replace the last terminal") {
+            let store = memoryMachineStore(MemoryMachineStorage())
+            let old = Machine(address: "lab", user: "a", hostKey: "one")
+            let current = Machine(address: "other", user: "b", hostKey: "two")
+            try! store.pin(old)
+            try! store.pin(current)
+            try! store.keepLast(current, handle: "new", name: "Current")
+            try! store.forget(old)
+            check((try? store.keepLast(old, handle: "late", name: "Old")) == nil, "saved a removed login")
+            try! store.pin(old)
+            check(try! store.last()?.last.handle == "new", "late frame overwrote current shortcut")
         }
 
         test("forget never strands a shortcut and tolerates a broken recent entry") {
