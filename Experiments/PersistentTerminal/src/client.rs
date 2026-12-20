@@ -2301,8 +2301,9 @@ impl CliHistory {
         if !self.completes_target() {
             return false;
         }
+        let show_error = !self.suspended;
         self.leave();
-        true
+        show_error
     }
 
     fn navigate(&mut self, bytes: &[u8], limit: u16, last: u32) -> Option<(u32, u64)> {
@@ -4239,6 +4240,21 @@ mod drafts {
             let visible = input.history.visible().is_some();
             assert!(!keys.needs_timeout(visible, input.draft.is_open()));
             assert!(!visible);
+        });
+    }
+
+    #[test]
+    fn escape_retires_a_late_page_error_without_replacing_live_status() {
+        in_history(|input| {
+            let mut keys = Keys::default();
+            input.history.navigate(b"[", 1, 20);
+            keys.read(&[27], false, input).unwrap();
+            keys.read(&[], true, input).unwrap();
+            assert!(!input.history.refuse());
+            assert_eq!(input.history.pending, 0);
+            keys.read(b"[200~notes\x1b[201~", false, input).unwrap();
+            assert!(input.history.visible().is_none());
+            assert_eq!(input.draft.bytes(), Some(&b""[..]));
         });
     }
 
