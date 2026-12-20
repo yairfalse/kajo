@@ -215,8 +215,11 @@ shown on an input-transparent Wayland child while GTK waits for its
 not a prediction or confirmation of the key. GTK removes the child in
 the same parent commit that shows the latest screen. If the rows, cursor,
 other frame metadata and geometry still match and no selection is active,
-GTK uses the preview image instead of drawing the glyphs twice. Only
-new output restarts the 20 ms quiet interval.
+GTK uses the preview image instead of drawing the glyphs twice. If a
+complete image misses the preview deadline, GTK can still use it on
+the next draw under the same checks. It does not appear early or change
+the active cursor or selection before that draw. Partial images are
+discarded. Only new output restarts the 20 ms quiet interval.
 
 Within one image the pane can copy a repeated printable ASCII cell
 when both colors match. It draws cursor cells, partial cells, wide

@@ -877,7 +877,7 @@ fn draw_while(
     h: f64,
     ready: impl Fn() -> bool,
     mut defer: impl FnMut(&kajo_client_core::view::Run, usize, usize, &str) -> bool,
-) {
+) -> bool {
     use glib::translate::ToGlibPtr;
     let frame = &view.frame;
     let color =
@@ -889,7 +889,7 @@ fn draw_while(
     layout.set_auto_dir(false);
     for (y, row) in frame.rows.iter().enumerate() {
         if !ready() {
-            return;
+            return false;
         }
         let selected = view.columns(y);
         backgrounds(row, selected.clone(), |columns, bg| {
@@ -934,6 +934,7 @@ fn draw_while(
         );
         let _ = cr.fill();
     }
+    true
 }
 
 /// Run on an isolated display: xvfb-run -a cargo test --locked

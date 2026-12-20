@@ -115,11 +115,17 @@ impl Drop for Buffer {
     }
 }
 
+enum Preview {
+    Shown(cairo::ImageSurface),
+    // GTK may still use the pixels, but input must target the old viewport.
+    Late(cairo::ImageSurface, Viewport),
+}
+
 struct Child {
     surface: WlSurface,
     role: WlSubsurface,
     bounds: [i32; 4],
-    preview: Option<cairo::ImageSurface>,
+    preview: Option<Preview>,
     buffer: Option<Buffer>,
 }
 
@@ -152,19 +158,17 @@ fn current(latest: &Latest, preview: &Viewport) -> bool {
     let Some(frame) = slot.as_ref() else {
         return false;
     };
-    same_frame(frame, preview)
+    same_frame(frame, &preview.frame)
 }
 
-fn same_frame(frame: &Frame, preview: &Viewport) -> bool {
+fn same_frame(frame: &Frame, preview: &Frame) -> bool {
     // Changed rows get a fresh Arc, even when the cursor hasn't moved.
-    frame.meta == preview.frame.meta
-        && preview.anchor.is_none()
-        && preview.selection.is_none()
-        && frame.rows.len() == preview.frame.rows.len()
+    frame.meta == preview.meta
+        && frame.rows.len() == preview.rows.len()
         && frame
             .rows
             .iter()
-            .zip(&preview.frame.rows)
+            .zip(&preview.rows)
             .all(|(a, b)| Arc::ptr_eq(a, b))
 }
 
@@ -240,7 +244,7 @@ fn paint_cells(
     let mut first = [None; 94];
     let mut copies = Vec::new();
     let cr = cairo::Context::new(&*image).ok()?;
-    draw_while(
+    let complete = draw_while(
         area,
         &cr,
         view,
@@ -270,6 +274,9 @@ fn paint_cells(
             false
         },
     );
+    if !complete {
+        return None;
+    }
     cr.status().ok()?;
     drop(cr);
     let mut data = image.data().ok()?;
@@ -328,8 +335,11 @@ impl Layer {
         cut: Option<&Frame>,
     ) -> bool {
         let preview = self.handoff(area, cut);
-        let same = preview.is_some();
+        let already_visible = matches!(preview, Some(Preview::Shown(_)));
         let painted = preview
+            .map(|p| match p {
+                Preview::Shown(image) | Preview::Late(image, _) => image,
+            })
             .or_else(|| self.dense_frame(area, cut?))
             .is_some_and(|image| {
                 cr.set_source_surface(&image, 0., 0.)
@@ -337,7 +347,7 @@ impl Layer {
                     .is_ok()
             });
         if cut.is_some() {
-            if !same || !painted {
+            if !already_visible || !painted {
                 self.last_draw = Instant::now();
             }
             self.key = None;
@@ -371,11 +381,7 @@ impl Layer {
         Some(image)
     }
 
-    fn handoff(
-        &mut self,
-        area: &gtk::DrawingArea,
-        cut: Option<&Frame>,
-    ) -> Option<cairo::ImageSurface> {
+    fn handoff(&mut self, area: &gtk::DrawingArea, cut: Option<&Frame>) -> Option<Preview> {
         let Some(parent) = area
             .native()
             .and_then(|n| n.surface())
@@ -389,16 +395,25 @@ impl Layer {
         let rect = bounds(area);
         let mut reuse = None;
         if let Some(child) = &mut self.child
-            && let Some(image) = child.preview.take()
+            && let Some(preview) = child.preview.take()
         {
-            child.role.set_sync();
-            child.surface.attach(None, 0, 0);
-            child.surface.commit();
-            parent.force_next_commit();
+            let visible = self.visible.borrow();
+            let source = match &preview {
+                Preview::Shown(_) => {
+                    child.role.set_sync();
+                    child.surface.attach(None, 0, 0);
+                    child.surface.commit();
+                    parent.force_next_commit();
+                    &*visible
+                }
+                Preview::Late(_, view) => view,
+            };
             if rect == Some(child.bounds)
-                && cut.is_some_and(|frame| same_frame(frame, &self.visible.borrow()))
+                && visible.anchor.is_none()
+                && visible.selection.is_none()
+                && cut.is_some_and(|frame| same_frame(frame, &source.frame))
             {
-                reuse = Some(image);
+                reuse = Some(preview);
             }
         }
         if self.queue.dispatch_pending(&mut self.globals).is_err() {
@@ -454,6 +469,16 @@ impl Layer {
     }
 
     pub(super) fn show(&mut self, area: &gtk::DrawingArea, latest: &Latest) -> Option<()> {
+        let start = Instant::now();
+        self.show_with_budget(area, latest, || start.elapsed() < PAINT_BUDGET)
+    }
+
+    fn show_with_budget(
+        &mut self,
+        area: &gtk::DrawingArea,
+        latest: &Latest,
+        in_budget: impl Fn() -> bool,
+    ) -> Option<()> {
         let key = self.key.take()?;
         // Leave continuous output to GTK. An identical handoff isn't new output.
         let now = Instant::now();
@@ -473,11 +498,15 @@ impl Layer {
         }
         let shm = self.globals.shm.as_ref()?;
         let view = snapshot(latest, &*self.visible.try_borrow().ok()?, Some(key), now)?;
-        let fresh = || now.elapsed() < PAINT_BUDGET && key.elapsed() <= KEY_WINDOW;
+        let fresh = || in_budget() && key.elapsed() <= KEY_WINDOW;
         let [_, _, width, height] = child.bounds;
         let mut image = cairo::ImageSurface::create(cairo::Format::ARgb32, width, height).ok()?;
         paint_cells(area, &mut image, &view, self.cell, fresh)?;
-        if !fresh() || !current(latest, &view) {
+        if !fresh() {
+            child.preview = Some(Preview::Late(image, view));
+            return None;
+        }
+        if !current(latest, &view) {
             return None;
         }
         let buffer = match &mut child.buffer {
@@ -485,8 +514,12 @@ impl Layer {
             slot => slot.insert(Buffer::new(shm, &self.queue.handle(), &image)?),
         };
         buffer.file.write_all_at(&image.data().ok()?, 0).ok()?;
+        if !fresh() {
+            child.preview = Some(Preview::Late(image, view));
+            return None;
+        }
         let mut visible = self.visible.try_borrow_mut().ok()?;
-        if !fresh() || !current(latest, &view) {
+        if !current(latest, &view) {
             return None;
         }
         buffer.available().store(false, Ordering::Relaxed);
@@ -494,7 +527,7 @@ impl Layer {
         child.surface.attach(Some(&buffer.wl), 0, 0);
         child.surface.damage(0, 0, width, height);
         child.surface.commit();
-        child.preview = Some(image);
+        child.preview = Some(Preview::Shown(image));
         self.last_draw = Instant::now();
         visible.accept(view.frame);
         Some(())
@@ -607,6 +640,10 @@ fn check_preview_pixels(area: &gtk::DrawingArea) {
         let different = a.iter().zip(b.iter()).position(|(a, b)| a != b);
         assert_eq!(different, None, "first differing byte with cursor {cursor}");
     }
+
+    // No deferred copies: a timeout at the first row still aborts the image.
+    let mut sparse = cairo::ImageSurface::create(cairo::Format::ARgb32, 115, 55).unwrap();
+    assert!(paint_cells(area, &mut sparse, &view, (10., 20.), || false).is_none());
 
     // Enough repeats for several batches. Allow the row and one batch,
     // then expire the budget. A partly filled image must not be submitted.
@@ -731,12 +768,19 @@ fn gtk_wayland_preview_hands_back_to_a_newer_complete_frame() {
             if layer.borrow_mut().show(&area, &latest).is_some() {
                 return true;
             }
+            // Discard the whole failed trial, including any late image.
+            layer.borrow_mut().child.as_mut().unwrap().preview.take();
             latest.lock().unwrap().take();
             false
         })
     };
     submit(&first);
-    let showing = || layer.borrow().child.as_ref().unwrap().preview.is_some();
+    let showing = || {
+        matches!(
+            layer.borrow().child.as_ref().unwrap().preview,
+            Some(Preview::Shown(_))
+        )
+    };
     let buffer = || {
         layer
             .borrow()
@@ -771,12 +815,16 @@ fn gtk_wayland_preview_hands_back_to_a_newer_complete_frame() {
     // Wait for the real release before simulating a compositor that keeps
     // the buffer. No queued release can then race this busy interval.
     let available = original.data::<AtomicBool>().unwrap();
-    pump("buffer release", &|| {
-        let mut layer = layer.borrow_mut();
-        let Layer { queue, globals, .. } = &mut *layer;
-        queue.dispatch_pending(globals).unwrap();
-        available.load(Ordering::Relaxed) && layer.last_draw.elapsed() >= Duration::from_millis(20)
-    });
+    let wait_available = || {
+        pump("buffer release", &|| {
+            let mut layer = layer.borrow_mut();
+            let Layer { queue, globals, .. } = &mut *layer;
+            queue.dispatch_pending(globals).unwrap();
+            available.load(Ordering::Relaxed)
+                && layer.last_draw.elapsed() >= Duration::from_millis(20)
+        })
+    };
+    wait_available();
     available.store(false, Ordering::Relaxed);
     *latest.lock().unwrap() = Some(first.clone());
     layer.borrow_mut().arm();
@@ -802,15 +850,68 @@ fn gtk_wayland_preview_hands_back_to_a_newer_complete_frame() {
     assert_eq!(pixel(28), super::PAPER);
     assert_eq!(pixel(68), super::PAPER);
 
-    // No key, no child commit. GTK should still use the cell painter for
-    // a dense frame, then draw normally if a selection is in progress.
-    let mut dense = first;
-    dense.meta[2] = 8;
-    dense.rows.push(Arc::new(super::PaintedRow {
+    // Let one blank row and its cursor finish rasterizing and copying,
+    // then expire before submission. GTK alone should present this cut.
+    first.rows.push(Arc::new(super::PaintedRow {
         text: String::new(),
         widths: "0".repeat(50),
         runs: vec![],
     }));
+    let late = |frame: &Frame| {
+        wait_available();
+        *latest.lock().unwrap() = Some(frame.clone());
+        let checks = std::cell::Cell::new(0);
+        layer.borrow_mut().arm();
+        assert!(
+            layer
+                .borrow_mut()
+                .show_with_budget(&area, &latest, || {
+                    checks.set(checks.get() + 1);
+                    checks.get() <= 2
+                })
+                .is_none()
+        );
+        assert_eq!(checks.get(), 3);
+        assert!(matches!(
+            layer.borrow().child.as_ref().unwrap().preview,
+            Some(Preview::Late(..))
+        ));
+        assert!(available.load(Ordering::Relaxed));
+    };
+    first.meta[2] = 6;
+    late(&first);
+    assert_eq!(visible.borrow().frame.meta[2], 5);
+    assert_eq!(pixel(52), super::PAPER);
+    let before = Instant::now();
+    area.queue_draw();
+    pump("late handoff", &|| pixel(52) == super::INK);
+    assert_eq!(full_paints.get(), 1, "late frame painted twice");
+    assert!(layer.borrow().last_draw >= before);
+
+    first.meta[2] = 7;
+    late(&first);
+    first.meta[2] = 9;
+    assert!(latest.lock().unwrap().replace(first.clone()).is_some());
+    area.queue_draw();
+    pump("replacement of late frame", &|| pixel(76) == super::INK);
+    assert_eq!(pixel(60), super::PAPER);
+    assert_eq!(full_paints.get(), 2);
+
+    first.meta[2] = 7;
+    late(&first);
+    visible.borrow_mut().selection = Some(((0, 3), (0, 4)));
+    area.queue_draw();
+    pump("selection over late frame", &|| {
+        pixel(28) == [0x17, 0x46, 0x9e]
+    });
+    assert_eq!(pixel(60), super::INK);
+    assert_eq!(full_paints.get(), 3);
+    visible.borrow_mut().selection = None;
+
+    // No key, no child commit. GTK should still use the cell painter for
+    // a dense frame, then draw normally if a selection is in progress.
+    let mut dense = first;
+    dense.meta[2] = 8;
     let text = "M".repeat(50);
     let row = Arc::new(super::PaintedRow {
         widths: "0".repeat(50),
@@ -829,11 +930,11 @@ fn gtk_wayland_preview_hands_back_to_a_newer_complete_frame() {
     area.queue_draw();
     pump("scheduled dense frame", &|| pixel(68) == super::INK);
     assert!(!showing());
-    assert_eq!(full_paints.get(), 1);
+    assert_eq!(full_paints.get(), 3);
     visible.borrow_mut().selection = Some(((0, 3), (0, 4)));
     *latest.lock().unwrap() = Some(dense);
     area.queue_draw();
     pump("selected dense frame", &|| pixel(28) == [0x17, 0x46, 0x9e]);
-    assert_eq!(full_paints.get(), 2);
+    assert_eq!(full_paints.get(), 4);
     window.destroy();
 }
