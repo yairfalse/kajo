@@ -215,12 +215,19 @@ shown on an input-transparent Wayland child while GTK waits for its
 not a prediction or confirmation of the key. GTK removes the child in
 the same parent commit that shows the latest screen. If the rows, cursor,
 other frame metadata and geometry still match and no selection is active,
-GTK uses the preview image instead of drawing the glyphs twice. Otherwise
-it paints normally. Only new output restarts the 20 ms quiet interval.
+GTK uses the preview image instead of drawing the glyphs twice. Only
+new output restarts the 20 ms quiet interval.
+
+Within one image the pane can copy a repeated printable ASCII cell
+when both colors match. It draws cursor cells, partial cells, wide
+characters and combining sequences individually. Continuous output
+stays on GTK's clock. For an unselected frame with at least 256 visible
+ASCII glyphs, GTK can use the same cell copying on its scheduled draw
+without submitting a preview.
 
 Each preview still copies pixels to a shared buffer (up to 8.4 MB).
 The pane reuses that buffer only after the compositor releases it.
-If it is busy, GTK draws normally without waiting. The preview also
+If it is busy, GTK draws without waiting. The preview also
 skips stale, contended or replaced frames, active selections, changing geometry,
 non-unit scaling and surfaces over 2.1 million pixels. Its 4 ms paint
 budget is cooperative, not a hard bound on a glyph or system call.

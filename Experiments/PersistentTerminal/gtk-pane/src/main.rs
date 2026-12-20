@@ -866,7 +866,7 @@ fn backgrounds(
 }
 
 fn draw(area: &gtk::DrawingArea, cr: &gtk::cairo::Context, view: &Viewport, w: f64, h: f64) {
-    draw_while(area, cr, view, w, h, || true);
+    draw_while(area, cr, view, w, h, || true, |_, _, _, _| false);
 }
 
 fn draw_while(
@@ -876,6 +876,7 @@ fn draw_while(
     w: f64,
     h: f64,
     ready: impl Fn() -> bool,
+    mut defer: impl FnMut(&kajo_client_core::view::Run, usize, usize, &str) -> bool,
 ) {
     use glib::translate::ToGlibPtr;
     let frame = &view.frame;
@@ -902,7 +903,7 @@ fn draw_while(
             let _ = cr.fill();
         });
         row.visit_units(|run, x, n, s| {
-            if run.flags & 32 != 0 || s == " " {
+            if run.flags & 32 != 0 || s == " " || (n == 1 && defer(run, x, y, s)) {
                 return;
             }
             let fg = if x < selected.end && x + n > selected.start {

@@ -219,6 +219,75 @@ fn bounds(area: &gtk::DrawingArea) -> Option<[i32; 4]> {
     Some([x, y, w, h])
 }
 
+// The preview is an unscaled, opaque image on an integer cell grid.
+// Pango still paints each distinct glyph. Defer exact repeats until Cairo
+// has finished, then copy only from cells that were actually painted.
+fn paint_cells(
+    area: &gtk::DrawingArea,
+    image: &mut cairo::ImageSurface,
+    view: &Viewport,
+    cell: (f64, f64),
+    fresh: impl Fn() -> bool,
+) -> Option<()> {
+    let (w, h) = (cell.0 as usize, cell.1 as usize);
+    if w == 0 || h == 0 || (w as f64, h as f64) != cell || view.selection.is_some() {
+        return None;
+    }
+    let cols = image.width() as usize / w;
+    let rows = image.height() as usize / h;
+    let stride = image.stride() as usize;
+    let meta = &view.frame.meta;
+    let mut first = [None; 94];
+    let mut copies = Vec::new();
+    let cr = cairo::Context::new(&*image).ok()?;
+    draw_while(
+        area,
+        &cr,
+        view,
+        cell.0,
+        cell.1,
+        &fresh,
+        |run, x, y, text| {
+            let [c @ b'!'..=b'~'] = text.as_bytes() else {
+                return false;
+            };
+            if x >= cols
+                || y >= rows
+                || (meta[5] == 1 && (x, y) == (meta[2] as usize, meta[3] as usize))
+            {
+                return false;
+            }
+            let offset = y * h * stride + x * w * 4;
+            let colors = super::colors(run);
+            let slot = &mut first[(c - b'!') as usize];
+            if let Some((ink, source)) = *slot
+                && ink == colors
+            {
+                copies.push((source, offset));
+                return true;
+            }
+            *slot = Some((colors, offset));
+            false
+        },
+    );
+    cr.status().ok()?;
+    drop(cr);
+    let mut data = image.data().ok()?;
+    for batch in copies.chunks(64) {
+        if !fresh() {
+            return None;
+        }
+        for &(source, dest) in batch {
+            for line in 0..h {
+                let offset = line * stride;
+                let start = source + offset;
+                data.copy_within(start..start + w * 4, dest + offset);
+            }
+        }
+    }
+    Some(())
+}
+
 impl Layer {
     pub(super) fn new(
         area: &gtk::DrawingArea,
@@ -258,18 +327,48 @@ impl Layer {
         cr: &cairo::Context,
         cut: Option<&Frame>,
     ) -> bool {
-        let reused = self.handoff(area, cut).is_some_and(|image| {
-            cr.set_source_surface(&image, 0., 0.)
-                .and_then(|_| cr.paint())
-                .is_ok()
-        });
+        let preview = self.handoff(area, cut);
+        let same = preview.is_some();
+        let painted = preview
+            .or_else(|| self.dense_frame(area, cut?))
+            .is_some_and(|image| {
+                cr.set_source_surface(&image, 0., 0.)
+                    .and_then(|_| cr.paint())
+                    .is_ok()
+            });
         if cut.is_some() {
-            if !reused {
+            if !same || !painted {
                 self.last_draw = Instant::now();
             }
             self.key = None;
         }
-        reused
+        painted
+    }
+
+    // A flood stays on GTK's clock. Once GTK has chosen the latest frame,
+    // avoid a second expensive glyph pass even if speculation timed out.
+    // Sparse frames don't repay allocating and compositing a whole image.
+    fn dense_frame(&self, area: &gtk::DrawingArea, cut: &Frame) -> Option<cairo::ImageSurface> {
+        const MIN_GLYPHS: usize = 256;
+        let visible = self.visible.try_borrow().ok()?;
+        if visible.selection.is_some() || visible.anchor.is_some() {
+            return None;
+        }
+        cut.rows
+            .iter()
+            .flat_map(|row| &row.runs)
+            .filter(|run| run.span.is_none() && run.flags & 32 == 0)
+            .flat_map(|run| run.text.bytes())
+            .filter(u8::is_ascii_graphic)
+            .nth(MIN_GLYPHS - 1)?;
+        let [_, _, width, height] = bounds(area)?;
+        let view = Viewport {
+            frame: cut.clone(),
+            ..Default::default()
+        };
+        let mut image = cairo::ImageSurface::create(cairo::Format::ARgb32, width, height).ok()?;
+        paint_cells(area, &mut image, &view, self.cell, || true)?;
+        Some(image)
     }
 
     fn handoff(
@@ -377,11 +476,7 @@ impl Layer {
         let fresh = || now.elapsed() < PAINT_BUDGET && key.elapsed() <= KEY_WINDOW;
         let [_, _, width, height] = child.bounds;
         let mut image = cairo::ImageSurface::create(cairo::Format::ARgb32, width, height).ok()?;
-        {
-            let cr = cairo::Context::new(&image).ok()?;
-            draw_while(area, &cr, &view, self.cell.0, self.cell.1, fresh);
-            cr.status().ok()?;
-        }
+        paint_cells(area, &mut image, &view, self.cell, fresh)?;
         if !fresh() || !current(latest, &view) {
             return None;
         }
@@ -462,6 +557,87 @@ fn preview_neither_consumes_nor_waits_for_the_latest_frame() {
     assert!(!current(&latest, &old));
 }
 
+// Use the normal GTK painter as the oracle, including the final partial
+// column and row. A cursor in the source or destination must not travel.
+#[cfg(test)]
+fn check_preview_pixels(area: &gtk::DrawingArea) {
+    use kajo_client_core::view::Run;
+    let run = |x, text: &str, span, flags, fg, bg| Run {
+        x,
+        text: text.into(),
+        span,
+        flags,
+        fg,
+        bg,
+    };
+    let accent = Some([10, 90, 160]);
+    let row = Arc::new(super::PaintedRow {
+        text: "AAABAAAA界e\u{301}A".into(),
+        widths: "000000000300".into(),
+        runs: vec![
+            run(0, "AAAB", None, 0, None, None),
+            run(4, "A", None, 0, accent, None),
+            run(5, "A", None, 0, None, accent),
+            run(6, "A", None, 16, None, None),
+            run(7, "A", None, 32, None, None),
+            run(8, "界", Some(2), 0, None, None),
+            run(10, "e\u{301}", Some(1), 0, None, None),
+            run(11, "A", None, 0, None, None),
+        ],
+    });
+    let mut view = Viewport::default();
+    view.frame.meta[..2].copy_from_slice(&[12, 3]);
+    view.frame.meta[5] = 1;
+    view.frame.rows = vec![row; 3];
+    for cursor in [0, 1, 4, 11] {
+        view.frame.meta[2] = cursor;
+        let surface = || cairo::ImageSurface::create(cairo::Format::ARgb32, 115, 55).unwrap();
+        let mut expected = surface();
+        let mut actual = surface();
+        super::draw(
+            area,
+            &cairo::Context::new(&expected).unwrap(),
+            &view,
+            10.,
+            20.,
+        );
+        paint_cells(area, &mut actual, &view, (10., 20.), || true).unwrap();
+        let a = actual.data().unwrap();
+        let b = expected.data().unwrap();
+        let different = a.iter().zip(b.iter()).position(|(a, b)| a != b);
+        assert_eq!(different, None, "first differing byte with cursor {cursor}");
+    }
+
+    // Enough repeats for several batches. Allow the row and one batch,
+    // then expire the budget. A partly filled image must not be submitted.
+    let text = "M".repeat(160);
+    view.frame.meta[..2].copy_from_slice(&[160, 1]);
+    view.frame.meta[5] = 0;
+    view.frame.rows = vec![Arc::new(super::PaintedRow {
+        widths: "0".repeat(text.len()),
+        runs: vec![run(0, &text, None, 0, None, None)],
+        text,
+    })];
+    let mut image = cairo::ImageSurface::create(cairo::Format::ARgb32, 1600, 20).unwrap();
+    let remaining = std::cell::Cell::new(2usize);
+    let fresh = || {
+        let n = remaining.get();
+        remaining.set(n.saturating_sub(1));
+        n > 0
+    };
+    assert!(
+        paint_cells(area, &mut image, &view, (10., 20.), fresh).is_none(),
+        "unfinished batch accepted"
+    );
+    let data = image.data().unwrap();
+    let mut unfinished = false;
+    for row in data.chunks_exact(1600 * 4) {
+        assert_eq!(&row[..40], &row[40..80]);
+        unfinished |= row[..40] != row[row.len() - 40..];
+    }
+    assert!(unfinished, "deadline ignored until all cells were copied");
+}
+
 /// Requires private Sway at scale 1, borderless with this window alone.
 #[test]
 #[ignore = "requires isolated Wayland"]
@@ -470,6 +646,7 @@ fn gtk_wayland_preview_hands_back_to_a_newer_complete_frame() {
     assert_eq!(std::env::var("KAJO_PRIVATE_SWAY").as_deref(), Ok("1"));
     gtk::init().unwrap();
     let area = gtk::DrawingArea::new();
+    check_preview_pixels(&area);
     let clicked = Rc::new(std::cell::Cell::new(false));
     let seen = clicked.clone();
     let click = gtk::GestureClick::new();
@@ -624,5 +801,39 @@ fn gtk_wayland_preview_hands_back_to_a_newer_complete_frame() {
     assert_eq!(pixel(44), super::INK);
     assert_eq!(pixel(28), super::PAPER);
     assert_eq!(pixel(68), super::PAPER);
+
+    // No key, no child commit. GTK should still use the cell painter for
+    // a dense frame, then draw normally if a selection is in progress.
+    let mut dense = first;
+    dense.meta[2] = 8;
+    dense.rows.push(Arc::new(super::PaintedRow {
+        text: String::new(),
+        widths: "0".repeat(50),
+        runs: vec![],
+    }));
+    let text = "M".repeat(50);
+    let row = Arc::new(super::PaintedRow {
+        widths: "0".repeat(50),
+        runs: vec![kajo_client_core::view::Run {
+            x: 0,
+            text: text.clone(),
+            span: None,
+            flags: 0,
+            fg: None,
+            bg: None,
+        }],
+        text,
+    });
+    dense.rows.resize(10, row);
+    *latest.lock().unwrap() = Some(dense.clone());
+    area.queue_draw();
+    pump("scheduled dense frame", &|| pixel(68) == super::INK);
+    assert!(!showing());
+    assert_eq!(full_paints.get(), 1);
+    visible.borrow_mut().selection = Some(((0, 3), (0, 4)));
+    *latest.lock().unwrap() = Some(dense);
+    area.queue_draw();
+    pump("selected dense frame", &|| pixel(28) == [0x17, 0x46, 0x9e]);
+    assert_eq!(full_paints.get(), 2);
     window.destroy();
 }
