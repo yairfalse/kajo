@@ -594,6 +594,7 @@
         "Experiments/PersistentTerminal/phone-app/Dictation.swift",
         "Experiments/PersistentTerminal/phone-app/Info.plist",
         "Experiments/PersistentTerminal/phone-app/Look.swift",
+        "Experiments/PersistentTerminal/phone-app/MachineStore.swift",
         "Experiments/PersistentTerminal/phone-app/Machines.swift",
         "Experiments/PersistentTerminal/phone-app/main.swift",
         "Makefile",

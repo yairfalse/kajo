@@ -241,16 +241,33 @@ fn a_host_that_is_not_there_says_so() {
 }
 
 #[test]
+fn canonical_addresses_are_idempotent() {
+    for typed in [
+        "BOXI.EXAMPLE.",
+        "192.0.2.7:8022",
+        "0:0:0:0:0:0:0:1",
+        "[2001:0DB8:0:0:0:0:0:7]:2222",
+    ] {
+        let once = address(typed).unwrap();
+        assert_eq!(address(&once).as_deref(), Ok(once.as_str()), "{typed}");
+    }
+}
+
+#[test]
 fn a_typed_address_gets_its_port_and_ipv6_its_brackets() {
     for (typed, wanted) in [
         ("boxi", "boxi:22"),
         (" boxi.example:2222 ", "boxi.example:2222"),
+        ("BOXI.EXAMPLE", "boxi.example:22"),
+        ("boxi.example.", "boxi.example:22"),
         ("192.0.2.7", "192.0.2.7:22"),
         ("192.0.2.7:8022", "192.0.2.7:8022"),
         ("2001:db8::7", "[2001:db8::7]:22"),
+        ("2001:0DB8:0:0:0:0:0:7", "[2001:db8::7]:22"),
         ("[2001:db8::7]", "[2001:db8::7]:22"),
         ("[2001:db8::7]:2222", "[2001:db8::7]:2222"),
         ("::1", "[::1]:22"),
+        ("0:0:0:0:0:0:0:1", "[::1]:22"),
     ] {
         assert_eq!(address(typed).as_deref(), Ok(wanted), "{typed}");
     }
@@ -265,6 +282,8 @@ fn a_typed_address_gets_its_port_and_ipv6_its_brackets() {
         "bo xi",
         "user@boxi",
         "boxi;rm",
+        ".",
+        "boxi..",
         ":22",
     ] {
         assert!(address(typed).is_err(), "{typed}");

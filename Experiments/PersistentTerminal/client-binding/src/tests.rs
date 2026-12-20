@@ -1293,6 +1293,14 @@ fn a_seed_answers_its_public_key_and_a_bad_one_an_error() {
         "[2001:db8::7]:22"
     );
     assert_eq!(
+        ask(json!({"ask": "address", "typed": "0:0:0:0:0:0:0:1"}))["address"],
+        "[::1]:22"
+    );
+    assert_eq!(
+        ask(json!({"ask": "address", "typed": "BOXI.EXAMPLE."}))["address"],
+        "boxi.example:22"
+    );
+    assert_eq!(
         ask(json!({"ask": "address", "typed": "user@boxi"}))["error"],
         "the address is a name or an IP address"
     );

@@ -7,14 +7,15 @@
 // machine lists its terminals; one of them is watched, and written to from a draft.
 // The screens are made of the parts in Look.swift.
 //
-// Every decision is the binding's (address, keys, pinning, the list): this file draws,
-// stores and asks. Text that comes from a host is shown as text and nothing else.
+// The binding owns address and key decisions; MachineStore owns saved identity and pin
+// rules. This file draws and asks. Text from a host is shown as text and nothing else.
 import KajoClient
 import Security
 import UIKit
 
-/// One question to the binding about SSH; may block for seconds, so never on the main
-/// thread.
+/// One question to the binding about SSH. Network questions may block for seconds, so
+/// keep those on background threads. `ask: address` is a pure local parse and is the
+/// synchronous exception used by `MachineStore`.
 func askSSH(_ question: [String: Any]) -> [String: Any] {
     json(question).withCString { answer(kajo_client_ssh($0)) }
 }
@@ -66,15 +67,9 @@ enum DeviceKey {
     }
 }
 
-/// A machine this phone may reach. Nothing here is secret.
-struct Machine: Codable, Equatable {
+extension Machine {
     /// What the machine's login shell runs for this phone: Kajo's relay.
     static let relay = "kajo-host rpc"
-
-    var address: String
-    var user: String
-    /// The machine's key as the person confirmed it; the only one accepted.
-    var hostKey: String
 
     /// The route the binding takes, with this phone's key.
     func route() throws -> [String: Any] {
@@ -83,42 +78,23 @@ struct Machine: Codable, Equatable {
             "host_key": hostKey, "command": Machine.relay,
         ]
     }
+}
 
-    private static let stored = "machines"
-
-    static func all() -> [Machine] {
-        guard let data = UserDefaults.standard.data(forKey: stored) else { return [] }
-        return (try? JSONDecoder().decode([Machine].self, from: data)) ?? []
-    }
-
-    static func save(_ machines: [Machine]) {
-        UserDefaults.standard.set(try? JSONEncoder().encode(machines), forKey: stored)
+/// The binding owns address canonicalization. This closure is local and synchronous for
+/// `ask: address`; network questions still go through the background controllers.
+private func machineStore() -> MachineStore {
+    MachineStore(defaults: .standard) { typed in
+        let reply = askSSH(["ask": "address", "typed": typed])
+        guard let address = reply["address"] as? String else {
+            throw MachineStoreError.invalidAddress(
+                Listing.plain("\(reply["error"] ?? "The address was rejected.")", most: 300))
+        }
+        return address
     }
 }
 
-/// The terminal this phone looked at last, to open again in one tap. Nothing secret.
-struct LastTerminal: Codable {
-    var address: String
-    var user: String
-    var handle: String
-    var name: String
-    var at: Date
-
-    private static let stored = "last-terminal"
-
-    /// The last terminal and its machine, while that machine is still known.
-    static func read() -> (last: LastTerminal, machine: Machine)? {
-        guard let data = UserDefaults.standard.data(forKey: stored),
-            let last = try? JSONDecoder().decode(LastTerminal.self, from: data),
-            let machine = Machine.all().first(where: { $0.address == last.address && $0.user == last.user })
-        else { return nil }
-        return (last, machine)
-    }
-
-    static func keep(_ machine: Machine, handle: String, name: String) {
-        let last = LastTerminal(address: machine.address, user: machine.user, handle: handle, name: name, at: Date())
-        UserDefaults.standard.set(try? JSONEncoder().encode(last), forKey: stored)
-    }
+private func machineStoreMessage(_ error: Error) -> String {
+    Listing.plain("Machine storage: \(error)", most: 300)
 }
 
 
@@ -127,6 +103,7 @@ final class HomeController: Page {
     private let list = UIStackView()
     private let add = Press("Add a machine", .outline)
     private var machines: [Machine] = []
+    private var storageError: String?
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -171,9 +148,21 @@ final class HomeController: Page {
         fill()
     }
 
-    /// Draws the sections again from what is stored.
+    /// Draws the sections again from what is stored. An unreadable store is an error,
+    /// not an empty machine list, and no stale row remains actionable.
     private func fill() {
-        machines = Machine.all()
+        var lastTerminal: (last: LastTerminal, machine: Machine)?
+        do {
+            let store = machineStore()
+            machines = try store.all()
+            lastTerminal = try store.last()
+            storageError = nil
+        } catch {
+            machines = []
+            lastTerminal = nil
+            storageError = machineStoreMessage(error)
+        }
+        add.isEnabled = storageError == nil
         list.arrangedSubviews.forEach { $0.removeFromSuperview() }
         var number = 0
         func section(_ name: String, right: String) {
@@ -183,7 +172,7 @@ final class HomeController: Page {
             line.set(name, number: String(format: "%02d", number), right: right)
             list.addArrangedSubview(line)
         }
-        if let (last, _) = LastTerminal.read() {
+        if let (last, _) = lastTerminal {
             section("Where you were", right: Look.time(last.at))
             let row = Row(last.name, under: last.address, state: "")
             row.addTarget(self, action: #selector(openLast), for: .touchUpInside)
@@ -192,32 +181,44 @@ final class HomeController: Page {
             open.addTarget(self, action: #selector(openLast), for: .touchUpInside)
             list.addArrangedSubview(open)
         }
-        section("Machines", right: "\(machines.count)")
+        section("Machines", right: storageError == nil ? "\(machines.count)" : "unavailable")
         for (at, machine) in machines.enumerated() {
             let row = Row(machine.address, under: machine.user, machine: true)
             row.tag = at
             row.addTarget(self, action: #selector(openMachine(_:)), for: .touchUpInside)
             list.addArrangedSubview(row)
         }
-        if machines.isEmpty {
+        if let storageError {
+            list.addArrangedSubview(Note(storageError))
+        } else if machines.isEmpty {
             list.addArrangedSubview(Note("No machines yet. Add one by its address to watch its terminals."))
         }
-        index.set("Kajo / Phone", right: "\(machines.count) machine\(machines.count == 1 ? "" : "s") / 00")
-        bar.set("Kajo", machines.isEmpty ? "no machines yet" : "\(machines.count) machine\(machines.count == 1 ? "" : "s")")
+        index.set("Kajo / Phone", right: storageError == nil ? "\(machines.count) machine\(machines.count == 1 ? "" : "s") / 00" : "storage unavailable")
+        bar.set(
+            "Kajo",
+            storageError ?? (machines.isEmpty ? "no machines yet" : "\(machines.count) machine\(machines.count == 1 ? "" : "s")"),
+            attention: storageError != nil)
     }
 
     @objc private func addMachine() {
+        guard storageError == nil else { return fill() }
         navigationController?.pushViewController(AddMachineController(), animated: true)
     }
 
     @objc private func openLast() {
-        guard let (last, machine) = LastTerminal.read() else { return fill() }
-        navigationController?.pushViewController(
-            WatchController(machine: machine, handle: last.handle, name: last.name), animated: true)
+        guard storageError == nil else { return fill() }
+        do {
+            guard let (last, machine) = try machineStore().last() else { return fill() }
+            navigationController?.pushViewController(
+                WatchController(machine: machine, handle: last.handle, name: last.name), animated: true)
+        } catch {
+            storageError = machineStoreMessage(error)
+            fill()
+        }
     }
 
     @objc private func openMachine(_ row: UIControl) {
-        guard machines.indices.contains(row.tag) else { return }
+        guard storageError == nil, machines.indices.contains(row.tag) else { return }
         navigationController?.pushViewController(TerminalsController(machine: machines[row.tag]), animated: true)
     }
 }
@@ -325,21 +326,35 @@ final class AddMachineController: Page, UITextFieldDelegate {
     }
 
     /// Whether a machine already pinned at the offered address had another key.
-    private var keyChanged: Bool {
-        guard let offered else { return false }
-        // Whatever the user name: the key is the machine's.
-        return Machine.all().contains { $0.address == offered.address && $0.hostKey != offered.hostKey }
-    }
+    private var keyChanged = false
+    private var storageError: String?
 
     private func refresh() {
+        // Once an error is shown, keep it until the person edits or asks again. A
+        // timer must not make a failed save look successful by clearing the warning.
+        if let offered, storageError == nil {
+            do {
+                // Whatever the user name: the key is the machine's.
+                keyChanged = try machineStore().keyChanged(for: offered)
+            } catch {
+                keyChanged = false
+                storageError = machineStoreMessage(error)
+                offered = nil
+                shown = nil
+            }
+        } else if offered == nil {
+            keyChanged = false
+        }
         let isChanged = keyChanged
+        let blocked = storageError != nil
         show(fingerprint, offered != nil)
-        show(changed, isChanged)
+        show(changed, isChanged && !blocked)
         show(ask, offered == nil)
-        show(pin, offered != nil && !isChanged)
-        show(replace, isChanged)
+        show(pin, offered != nil && !isChanged && !blocked)
+        show(replace, offered != nil && isChanged && !blocked)
+        if let storageError { status.text = storageError }
         show(status, !status.text.isEmpty)
-        let ready = Listing.canPin(shown: shown, now: Date())
+        let ready = Listing.canPin(shown: shown, now: Date()) && !blocked
         pin.isEnabled = ready
         replace.isEnabled = ready
         if let offered {
@@ -347,20 +362,22 @@ final class AddMachineController: Page, UITextFieldDelegate {
             changed.text =
                 "This machine's key has changed. You pinned a different key for \(offered.address) before. "
                 + "A changed key can mean someone is between you and the machine. Replace the pin only "
-                + "if you changed the machine's key yourself."
+                + "if you changed the machine's key yourself. Every saved login for this address will use the replacement key."
             compare.text =
                 "\(offered.address) offers this key. On the machine, "
                 + "ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub prints its own. Pin it only if they are the same."
-            bar.set("New", "step 2 of 2 · compare, then pin", attention: isChanged)
+            bar.set("New", "step 2 of 2 · compare, then pin", attention: isChanged || blocked)
         } else {
             compare.text = "Ask the machine for its key, then compare it with what the machine prints itself."
-            bar.set("New", "step 1 of 2 · nothing is saved yet")
+            bar.set("New", "step 1 of 2 · nothing is saved yet", attention: blocked)
         }
     }
 
     /// The address or the user was changed: the key that was offered was another machine's.
     @objc private func edited() {
-        guard offered != nil else { return }
+        let wasBlocked = storageError != nil
+        storageError = nil
+        guard offered != nil || wasBlocked else { return }
         offered = nil
         shown = nil
         status.text = "Changed: ask the machine for its key again."
@@ -381,6 +398,7 @@ final class AddMachineController: Page, UITextFieldDelegate {
 
     @objc private func askForKey() {
         view.endEditing(true)
+        storageError = nil
         let typed = address.text ?? ""
         let user = (self.user.text ?? "").trimmingCharacters(in: .whitespaces)
         guard !user.isEmpty else {
@@ -414,6 +432,7 @@ final class AddMachineController: Page, UITextFieldDelegate {
                 self.status.text = ""
                 self.fingerprint.text = Listing.plain(fingerprint, most: 120)
                 let machine = Machine(address: address, user: user, hostKey: key)
+                self.storageError = nil
                 self.offered = machine
                 self.shown = Date()
                 self.refresh()
@@ -427,11 +446,18 @@ final class AddMachineController: Page, UITextFieldDelegate {
 
     /// The person has compared the fingerprint: the machine is saved with that key.
     @objc private func pinKey() {
-        guard let machine = offered, Listing.canPin(shown: shown, now: Date()) else { return }
-        var machines = Machine.all().filter { $0.address != machine.address || $0.user != machine.user }
-        machines.append(machine)
-        Machine.save(machines)
-        navigationController?.popViewController(animated: true)
+        guard let machine = offered, storageError == nil,
+            Listing.canPin(shown: shown, now: Date())
+        else { return }
+        do {
+            try machineStore().pin(machine)
+            navigationController?.popViewController(animated: true)
+        } catch {
+            storageError = machineStoreMessage(error)
+            offered = nil
+            shown = nil
+            refresh()
+        }
     }
 }
 
@@ -527,7 +553,7 @@ final class TerminalsController: Page {
     }
 
     private func asking(_ on: Bool) {
-        sure.text = "Forget \(Listing.plain(machine.address, most: 80))? Its terminals keep running; "
+        sure.text = "Forget \(Listing.plain(machine.address, most: 80)) and every saved login for it? Its terminals keep running; "
             + "to come back you add it and compare its key again."
         sure.isHidden = !on
         yes.isHidden = !on
@@ -536,8 +562,13 @@ final class TerminalsController: Page {
 
     @objc private func forgetForGood() {
         guard !sure.isHidden else { return }
-        Machine.save(Machine.all().filter { $0 != machine })
-        navigationController?.popViewController(animated: true)
+        do {
+            try machineStore().forget(machine)
+            navigationController?.popViewController(animated: true)
+        } catch {
+            asking(false)
+            say(machineStoreMessage(error))
+        }
     }
 
     /// The machine's note, above the rows and as tall as its text.
@@ -706,11 +737,15 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
 
     override func viewDidLoad() {
         super.viewDidLoad()
+        do {
 #if targetEnvironment(simulator)
-        if probeRoute == nil { LastTerminal.keep(machine, handle: handle, name: called) }
+            if probeRoute == nil { try machineStore().keepLast(machine, handle: handle, name: called) }
 #else
-        LastTerminal.keep(machine, handle: handle, name: called)
+            try machineStore().keepLast(machine, handle: handle, name: called)
 #endif
+        } catch {
+            composing.say("Could not save the last-terminal shortcut. \(machineStoreMessage(error))")
+        }
         Look.title(heading, called, size: 30)
         add(heading)
         add(strip)

@@ -416,8 +416,24 @@ struct Pane {
     history_sequence: u64,
 }
 
+/// Action and wait work completed before a frame is rendered. `interactive` is
+/// captured before an action can change the pending input suffix.
+struct PreparedStep {
+    interactive: bool,
+    dirty: bool,
+    drain: Drain,
+    local_page: Option<HistoryRequest>,
+}
+
+/// Remote history can finish without rendering a frame: either its request was
+/// written directly, or it already has an error page to return.
+enum StepStart {
+    Run(PreparedStep),
+    Reply(Option<Value>),
+}
+
 impl Pane {
-    fn step(&mut self, wake: RawFd, action: Option<Action>) -> Result<Option<Value>> {
+    fn prepare(&mut self, wake: RawFd, action: Option<Action>) -> Result<StepStart> {
         let interactive = action.is_some() || !self.pending.is_empty() || self.serial == 0;
         let source = self.source.as_mut().map_err(|e| bad(&e.to_string()))?;
         let mut local_page = None;
@@ -443,7 +459,7 @@ impl Pane {
                             if let Some(w) = h.link.as_mut().and_then(|l| l.w.as_mut())
                                 && w.write(&bytes).is_ok_and(|n| n == bytes.len())
                             {
-                                return Ok(None);
+                                return Ok(StepStart::Reply(None));
                             }
                             let _ = h.core.history.receive(&[], None);
                             Err(HistoryError::Unavailable)
@@ -451,7 +467,9 @@ impl Pane {
                         Err("history expired") => Err(HistoryError::Expired),
                         Err(_) => Err(HistoryError::Unavailable),
                     };
-                    return Ok(Some(json!({"history":history_event(result)})));
+                    return Ok(StepStart::Reply(Some(
+                        json!({"history":history_event(result)}),
+                    )));
                 }
             }
         } else if let Some(action) = action {
@@ -475,6 +493,25 @@ impl Pane {
             }
             false
         };
+        Ok(StepStart::Run(PreparedStep {
+            interactive,
+            dirty,
+            drain,
+            local_page,
+        }))
+    }
+
+    fn step(&mut self, wake: RawFd, action: Option<Action>) -> Result<Option<Value>> {
+        let PreparedStep {
+            interactive,
+            dirty,
+            drain,
+            local_page,
+        } = match self.prepare(wake, action)? {
+            StepStart::Run(prepared) => prepared,
+            StepStart::Reply(reply) => return Ok(reply),
+        };
+        let source = self.source.as_mut().map_err(|e| bad(&e.to_string()))?;
         let mut indices = Vec::new();
         let mut notice = None;
         let mut page = None;

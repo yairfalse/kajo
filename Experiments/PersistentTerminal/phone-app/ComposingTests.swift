@@ -4,6 +4,40 @@
 import Foundation
 import CoreText
 
+private final class MemoryMachineStorage {
+    var values: [String: Data] = [:]
+    var failWrites = false
+}
+
+private func memoryMachineStore(
+    _ storage: MemoryMachineStorage,
+    canonicalize: @escaping (String) throws -> String = { $0 }
+) -> MachineStore {
+    MachineStore(
+        read: { storage.values[$0] },
+        store: { key, data in
+            if storage.failWrites { throw MachineStoreError.saveFailed("test write") }
+            if let data {
+                storage.values[key] = data
+            } else {
+                storage.values.removeValue(forKey: key)
+            }
+        },
+        canonicalize: canonicalize
+    )
+}
+
+private func canonicalTestAddress(_ typed: String) throws -> String {
+    switch typed {
+    case "::1", "0:0:0:0:0:0:0:1", "[::1]:22", "[0:0:0:0:0:0:0:1]:22":
+        return "[::1]:22"
+    case "BOXI.EXAMPLE", "boxi.example", "BOXI.EXAMPLE.", "boxi.example:22":
+        return "boxi.example:22"
+    default:
+        return typed
+    }
+}
+
 struct Failure: Error {
     let why: String
 }
@@ -1160,6 +1194,89 @@ enum PhoneLogicTests {
             let tail = Listing.tail(rows, most: 3)
             check(tail.first == "a[31mbc", "\(tail.first ?? "")")
             check(tail.last?.count == 400, "\(tail.last?.count ?? 0)")
+        }
+
+        test("machine storage canonicalizes legacy identities for warnings and last terminal") {
+            let storage = MemoryMachineStorage()
+            storage.values[MachineStore.machinesKey] = try! JSONEncoder().encode([
+                Machine(address: "0:0:0:0:0:0:0:1", user: "alice", hostKey: "old"),
+                Machine(address: "BOXI.EXAMPLE.", user: "bob", hostKey: "same"),
+            ])
+            storage.values[MachineStore.lastTerminalKey] = try! JSONEncoder().encode(
+                LastTerminal(
+                    address: "[0:0:0:0:0:0:0:1]:22", user: "alice", handle: "h", name: "n",
+                    at: Date(timeIntervalSince1970: 1)))
+            let store = memoryMachineStore(storage, canonicalize: canonicalTestAddress)
+            let machines = try! store.all()
+            check(
+                machines.map { $0.address } == ["[::1]:22", "boxi.example:22"],
+                "legacy addresses were not canonicalized: \(machines)")
+            check(
+                try! store.keyChanged(for: Machine(address: "::1", user: "bob", hostKey: "new")),
+                "an equivalent IPv6 spelling hid a changed key")
+            check(
+                !(try! store.keyChanged(for: Machine(address: "boxi.example", user: "alice", hostKey: "same"))),
+                "an equivalent DNS spelling invented a changed key")
+            if let last = try! store.last() {
+                check(
+                    last.last.address == "[::1]:22" && last.machine.address == "[::1]:22",
+                    "last terminal did not use the canonical identity")
+            } else {
+                check(false, "last terminal was lost during canonicalization")
+            }
+        }
+
+        test("replacing a host key updates every user and forget revokes the machine") {
+            let storage = MemoryMachineStorage()
+            storage.values[MachineStore.machinesKey] = try! JSONEncoder().encode([
+                Machine(address: "0:0:0:0:0:0:0:1", user: "alice", hostKey: "old"),
+            ])
+            storage.values[MachineStore.lastTerminalKey] = try! JSONEncoder().encode(
+                LastTerminal(
+                    address: "::1", user: "alice", handle: "h", name: "n",
+                    at: Date(timeIntervalSince1970: 1)))
+            let store = memoryMachineStore(storage, canonicalize: canonicalTestAddress)
+            let offered = Machine(address: "::1", user: "bob", hostKey: "new")
+            try! store.pin(offered)
+            try! store.pin(offered)
+            let machines = try! store.all()
+            check(machines.count == 2, "pin duplicated a user: \(machines)")
+            check(
+                machines.first { $0.user == "alice" }?.hostKey == "new"
+                    && machines.first { $0.user == "bob" }?.hostKey == "new",
+                "replacement left an old key trusted: \(machines)")
+            try! store.forget(Machine(address: "[::1]:22", user: "alice", hostKey: "new"))
+            check(try! store.all().isEmpty, "forget left another user's key behind")
+            check(storage.values[MachineStore.lastTerminalKey] == nil, "forget left a last-terminal shortcut")
+        }
+
+        test("corrupt machine data and failed writes never become an empty store or a silent save") {
+            let storage = MemoryMachineStorage()
+            let corrupt = Data("not json".utf8)
+            storage.values[MachineStore.machinesKey] = corrupt
+            let store = memoryMachineStore(storage, canonicalize: canonicalTestAddress)
+            do {
+                _ = try store.all()
+                check(false, "corrupt data was accepted as a machine list")
+            } catch {
+                check(true, "corrupt data was reported")
+            }
+            do {
+                try store.pin(Machine(address: "::1", user: "bob", hostKey: "new"))
+                check(false, "a pin overwrote corrupt data")
+            } catch {
+                check(true, "a pin was blocked by corrupt data")
+            }
+            check(storage.values[MachineStore.machinesKey] == corrupt, "failed pin changed the stored bytes")
+            storage.values.removeValue(forKey: MachineStore.machinesKey)
+            storage.failWrites = true
+            do {
+                try store.save([Machine(address: "::1", user: "bob", hostKey: "new")])
+                check(false, "a failed write was reported as success")
+            } catch {
+                check(true, "a failed write was reported")
+            }
+            check(storage.values[MachineStore.machinesKey] == nil, "failed write published data")
         }
 
         print(failures == 0 ? "phone logic: all passed" : "phone logic: \(failures) failed")

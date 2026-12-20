@@ -724,6 +724,19 @@ impl Owner {
             try_send(tx, frame(RECEIPT, self.seq, &receipt.encode()));
             return Ok(Action::Continue);
         }
+        let now = self.authorize(&r)?;
+        self.exec.reap()?;
+        if (self.exec.status.is_some() || self.exec.eof)
+            && matches!(r.op, INPUT | KEY | MOUSE | SIZE | INTERRUPT)
+        {
+            return Err(bad("child ended"));
+        }
+        self.dispatch(r, tx, alive, now)
+    }
+
+    /// ID and SUBMIT have their own authentication and receipt rules. Every other
+    /// operation passes these checks in this order before touching the terminal.
+    fn authorize(&mut self, r: &Req) -> Result<Instant> {
         if r.inc != self.inc {
             return Err(bad("stale execution incarnation"));
         }
@@ -743,34 +756,18 @@ impl Owner {
                 &ControlRefusal::Lost.tag("current controller lease required")
             ));
         }
-        self.exec.reap()?;
-        if (self.exec.status.is_some() || self.exec.eof)
-            && matches!(r.op, INPUT | KEY | MOUSE | SIZE | INTERRUPT)
-        {
-            return Err(bad("child ended"));
-        }
+        Ok(now)
+    }
+
+    fn dispatch(
+        &mut self,
+        r: Req,
+        tx: &Tx,
+        alive: Arc<AtomicBool>,
+        now: Instant,
+    ) -> Result<Action> {
         match r.op {
-            ACQUIRE => {
-                if self.stop_outcome.is_some() {
-                    return Err(bad("terminal stopping"));
-                }
-                if self.exec.eof {
-                    return Err(bad("terminal stream ended"));
-                }
-                if self.lease.is_some() {
-                    return Err(bad(&ControlRefusal::Busy.tag("controller busy")));
-                }
-                if self.exec.status.is_some() {
-                    return Err(bad("child ended"));
-                }
-                let ttl = u32::from_le_bytes(r.data.try_into().map_err(|_| bad("lease duration"))?);
-                if !(100..=5000).contains(&ttl) {
-                    return Err(bad("lease duration out of bounds"));
-                }
-                let token = io::random()?;
-                self.lease = Some((token, now + Duration::from_millis(ttl.into())));
-                try_send(tx, frame(ACK, self.seq, &token));
-            }
+            ACQUIRE => self.acquire(&r, tx, now)?,
             RENEW => {
                 self.lease = Some((r.key, now + Duration::from_secs(5)));
                 try_send(tx, frame(ACK, self.seq, b"renewed"))
@@ -780,29 +777,7 @@ impl Owner {
                 try_send(tx, frame(ACK, self.seq, HISTORY_FEATURES))
             }
             FEATURES => try_send(tx, frame(ACK, self.seq, RECEIPT_V1)),
-            PAGE if r.data.len() == 22 => {
-                let q = HistoryRequest::decode(&r.data).ok_or_else(|| bad("history bounds"))?;
-                try_send(
-                    tx,
-                    frame(ACK, self.seq, &history_reply(&self.exec.term, self.seq, q)),
-                )
-            }
-            PAGE => {
-                if r.data.len() != 14 {
-                    return Err(bad("history page arguments"));
-                }
-                let cut = u64::from_le_bytes(r.data[..8].try_into().unwrap());
-                if cut != u64::MAX && cut != self.seq {
-                    return Err(bad("history changed; request a fresh cut"));
-                }
-                let start = u32::from_le_bytes(r.data[8..12].try_into().unwrap());
-                let limit = u16::from_le_bytes(r.data[12..].try_into().unwrap());
-                let (total, lines) = history(&self.exec.term, start, limit)?;
-                let b = serde_json::to_vec(
-                    &serde_json::json!({"sequence":self.seq,"start":start,"total":total,"lines":lines}),
-                )?;
-                try_send(tx, frame(ACK, self.seq, &b))
-            }
+            PAGE => self.page(&r, tx)?,
             MOUSE => {
                 if r.data.len() != 6 {
                     return Err(bad("invalid pointer"));
@@ -821,56 +796,8 @@ impl Owner {
                 self.lease = None;
                 try_send(tx, frame(ACK, self.seq, b"released"))
             }
-            INSPECT => {
-                let m = self.exec.term.screen()?;
-                let msg = format!(
-                    "incarnation={} pid={} seq={} cols={} rows={} history={} running={} eof={} clients={} owner_pid={} dropped={} bytes={} reply_drops={} paste={} overruns={} controller_active={} exit={} submitted={}",
-                    hex(&self.inc),
-                    self.exec.child.id(),
-                    self.seq,
-                    m.cols,
-                    m.rows,
-                    metadata(&m)[8],
-                    self.exec.status.is_none(),
-                    self.exec.eof,
-                    self.views.len(),
-                    std::process::id(),
-                    self.dropped,
-                    self.pty_bytes,
-                    self.exec.term.omitted_replies(),
-                    self.exec.term.paste()?,
-                    self.overruns,
-                    self.lease.is_some(),
-                    self.exec
-                        .status
-                        .map(|s| s.to_string().replace(' ', "_"))
-                        .unwrap_or_else(|| "unknown".into()),
-                    self.submitted
-                );
-                try_send(tx, frame(ACK, self.seq, msg.as_bytes()));
-            }
-            B => {
-                let frames = u32::from_le_bytes(
-                    r.data
-                        .as_slice()
-                        .try_into()
-                        .map_err(|_| bad("invalid attach frame count"))?,
-                );
-                if frames != u32::MAX && !(1..=65536).contains(&frames) {
-                    return Err(bad("invalid attach frame count"));
-                }
-                if self.views.len() >= 12 {
-                    return Err(bad("subscriber limit"));
-                }
-                let (k, data) = (ROWS, self.render(true)?);
-                try_send(tx, frame(k, self.seq, &data));
-                if frames > 1 && self.exec.eof {
-                    try_send(tx, frame(END, self.seq, b"PTY ended"));
-                    self.ended_at_attach = true;
-                } else if frames > 1 {
-                    self.views.push((r.op, tx.clone(), frames - 1, alive, None));
-                }
-            }
+            INSPECT => self.inspect(tx)?,
+            B => self.attach_view(&r, tx, alive)?,
             INPUT => {
                 if r.data.is_empty() {
                     return Err(bad("empty input"));
@@ -881,25 +808,7 @@ impl Owner {
                     frame(ACK, self.seq, b"accepted by PTY; app delivery unconfirmed"),
                 )
             }
-            SIZE => {
-                if r.data.len() != 4 {
-                    return Err(bad("invalid size"));
-                }
-                let c = u16::from_le_bytes(r.data[..2].try_into().unwrap());
-                let rows = u16::from_le_bytes(r.data[2..].try_into().unwrap());
-                if let Err(e) = self.exec.resize(c, rows) {
-                    if !self.exec.retired {
-                        return Err(e);
-                    }
-                    try_send(
-                        tx,
-                        frame(ERR, self.seq, b"resize failed; terminal outcome unknown"),
-                    );
-                    return Ok(Action::Retire);
-                }
-                self.event(RESIZE, &r.data);
-                try_send(tx, frame(ACK, self.seq, b"resized"))
-            }
+            SIZE => return self.resize_terminal(&r, tx),
             STOP => return self.begin_stop().map(Action::Stop),
             INTERRUPT => {
                 self.exec.input(&[3])?;
@@ -914,6 +823,135 @@ impl Owner {
             }
             _ => return Err(bad("unsupported operation")),
         }
+        Ok(Action::Continue)
+    }
+
+    fn acquire(&mut self, r: &Req, tx: &Tx, now: Instant) -> Result<()> {
+        if self.stop_outcome.is_some() {
+            return Err(bad("terminal stopping"));
+        }
+        if self.exec.eof {
+            return Err(bad("terminal stream ended"));
+        }
+        if self.lease.is_some() {
+            return Err(bad(&ControlRefusal::Busy.tag("controller busy")));
+        }
+        if self.exec.status.is_some() {
+            return Err(bad("child ended"));
+        }
+        let ttl = u32::from_le_bytes(
+            r.data
+                .as_slice()
+                .try_into()
+                .map_err(|_| bad("lease duration"))?,
+        );
+        if !(100..=5000).contains(&ttl) {
+            return Err(bad("lease duration out of bounds"));
+        }
+        let token = io::random()?;
+        self.lease = Some((token, now + Duration::from_millis(ttl.into())));
+        try_send(tx, frame(ACK, self.seq, &token));
+        Ok(())
+    }
+
+    fn page(&mut self, r: &Req, tx: &Tx) -> Result<()> {
+        if r.data.len() == 22 {
+            let q = HistoryRequest::decode(&r.data).ok_or_else(|| bad("history bounds"))?;
+            try_send(
+                tx,
+                frame(ACK, self.seq, &history_reply(&self.exec.term, self.seq, q)),
+            );
+            return Ok(());
+        }
+        if r.data.len() != 14 {
+            return Err(bad("history page arguments"));
+        }
+        let cut = u64::from_le_bytes(r.data[..8].try_into().unwrap());
+        if cut != u64::MAX && cut != self.seq {
+            return Err(bad("history changed; request a fresh cut"));
+        }
+        let start = u32::from_le_bytes(r.data[8..12].try_into().unwrap());
+        let limit = u16::from_le_bytes(r.data[12..].try_into().unwrap());
+        let (total, lines) = history(&self.exec.term, start, limit)?;
+        let b = serde_json::to_vec(
+            &serde_json::json!({"sequence":self.seq,"start":start,"total":total,"lines":lines}),
+        )?;
+        try_send(tx, frame(ACK, self.seq, &b));
+        Ok(())
+    }
+
+    fn inspect(&mut self, tx: &Tx) -> Result<()> {
+        let m = self.exec.term.screen()?;
+        let msg = format!(
+            "incarnation={} pid={} seq={} cols={} rows={} history={} running={} eof={} clients={} owner_pid={} dropped={} bytes={} reply_drops={} paste={} overruns={} controller_active={} exit={} submitted={}",
+            hex(&self.inc),
+            self.exec.child.id(),
+            self.seq,
+            m.cols,
+            m.rows,
+            metadata(&m)[8],
+            self.exec.status.is_none(),
+            self.exec.eof,
+            self.views.len(),
+            std::process::id(),
+            self.dropped,
+            self.pty_bytes,
+            self.exec.term.omitted_replies(),
+            self.exec.term.paste()?,
+            self.overruns,
+            self.lease.is_some(),
+            self.exec
+                .status
+                .map(|s| s.to_string().replace(' ', "_"))
+                .unwrap_or_else(|| "unknown".into()),
+            self.submitted
+        );
+        try_send(tx, frame(ACK, self.seq, msg.as_bytes()));
+        Ok(())
+    }
+
+    fn attach_view(&mut self, r: &Req, tx: &Tx, alive: Arc<AtomicBool>) -> Result<()> {
+        let frames = u32::from_le_bytes(
+            r.data
+                .as_slice()
+                .try_into()
+                .map_err(|_| bad("invalid attach frame count"))?,
+        );
+        if frames != u32::MAX && !(1..=65536).contains(&frames) {
+            return Err(bad("invalid attach frame count"));
+        }
+        if self.views.len() >= 12 {
+            return Err(bad("subscriber limit"));
+        }
+        let (k, data) = (ROWS, self.render(true)?);
+        try_send(tx, frame(k, self.seq, &data));
+        if frames > 1 && self.exec.eof {
+            try_send(tx, frame(END, self.seq, b"PTY ended"));
+            self.ended_at_attach = true;
+        } else if frames > 1 {
+            self.views.push((r.op, tx.clone(), frames - 1, alive, None));
+        }
+        Ok(())
+    }
+
+    fn resize_terminal(&mut self, r: &Req, tx: &Tx) -> Result<Action> {
+        if r.data.len() != 4 {
+            return Err(bad("invalid size"));
+        }
+        let c = u16::from_le_bytes(r.data[..2].try_into().unwrap());
+        let rows = u16::from_le_bytes(r.data[2..].try_into().unwrap());
+        if let Err(e) = self.exec.resize(c, rows) {
+            if !self.exec.retired {
+                return Err(e);
+            }
+            try_send(
+                tx,
+                frame(ERR, self.seq, b"resize failed; terminal outcome unknown"),
+            );
+            return Ok(Action::Retire);
+        }
+        self.event(RESIZE, &r.data);
+        try_send(tx, frame(ACK, self.seq, b"resized"));
         Ok(Action::Continue)
     }
 }

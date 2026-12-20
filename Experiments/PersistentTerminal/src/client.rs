@@ -1624,6 +1624,71 @@ enum Phase {
         delay: Duration,
     },
 }
+
+impl Phase {
+    fn is_live(self) -> bool {
+        matches!(self, Self::Live)
+    }
+
+    /// The delay to use when a waiting connection is due to be retried.
+    fn due(self, now: Instant) -> Option<Duration> {
+        match self {
+            Self::Waiting { at, delay } if now >= at => Some(delay),
+            _ => None,
+        }
+    }
+
+    fn timed_out(self, now: Instant) -> bool {
+        matches!(self, Self::Reattaching { since, .. } if now.saturating_duration_since(since) > REATTACH_LIMIT)
+    }
+
+    fn retry_delay(self) -> Duration {
+        match self {
+            Self::Reattaching { delay, .. } => (delay * 2).min(LAST_RETRY),
+            _ => FIRST_RETRY,
+        }
+    }
+
+    fn schedule_retry(&mut self, now: Instant) {
+        let delay = self.retry_delay();
+        *self = Self::Waiting {
+            at: now + delay,
+            delay,
+        };
+    }
+
+    /// Classify a frame before the session sees it. `Ready` means the caller may
+    /// install a fresh attachment and apply the whole screen; it does not change the
+    /// phase until that screen has been accepted.
+    fn frame(&mut self, kind: u8, payload: &[u8]) -> PhaseFrame {
+        match self {
+            Self::Reattaching { profile, .. }
+                if !*profile && kind == CAPS && payload == PROFILE =>
+            {
+                *profile = true;
+                PhaseFrame::Profile
+            }
+            Self::Reattaching { profile: true, .. } if kind == ROWS => PhaseFrame::Ready,
+            Self::Reattaching { .. } => PhaseFrame::Refused(match kind {
+                ERR => clean(payload),
+                CAPS => "incompatible attachment profile".into(),
+                _ => "its answer was not a screen".into(),
+            }),
+            Self::Waiting { .. } => PhaseFrame::Wait,
+            Self::Live => PhaseFrame::Live,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PhaseFrame {
+    Live,
+    Wait,
+    Profile,
+    Ready,
+    Refused(String),
+}
+
 const FIRST_RETRY: Duration = Duration::from_secs(1);
 /// A host that has not said within this whether it confirms sends is said not to have.
 const FEATURES_LIMIT: Duration = Duration::from_secs(5);
@@ -1890,6 +1955,121 @@ fn edit_draft(draft: &mut Vec<u8>, bytes: &[u8], paste: &mut Paste) -> Edit {
     }
     Edit::Keep
 }
+
+/// The editable line and the state that belongs to it. Keeping these fields together
+/// prevents a paste or a deferred Enter from outliving the draft that created it.
+#[derive(Default)]
+struct Draft {
+    bytes: Vec<u8>,
+    paste: Paste,
+}
+
+#[derive(Default)]
+struct DraftState {
+    open: Option<Draft>,
+    send_when_known: bool,
+    send_now: bool,
+    note: Option<&'static str>,
+    status_changed: bool,
+}
+
+impl DraftState {
+    fn is_open(&self) -> bool {
+        self.open.is_some()
+    }
+
+    fn bytes(&self) -> Option<&[u8]> {
+        self.open.as_ref().map(|draft| draft.bytes.as_slice())
+    }
+
+    fn begin(&mut self) {
+        if self.open.is_none() {
+            self.open = Some(Draft::default());
+            self.note = None;
+            self.status_changed = true;
+        }
+    }
+
+    /// Apply one decoded key to the open draft. `None` means a paste marker or an
+    /// operation which does not edit text; every key still withdraws a deferred Enter.
+    fn edit(&mut self, op: u8, bytes: &[u8]) -> Option<Edit> {
+        self.open.as_ref()?;
+        self.status_changed = true;
+        self.send_when_known = false;
+        let draft = self.open.as_mut().unwrap();
+        match (op, bytes) {
+            (KEY, b"paste-start") => {
+                draft.paste = Paste {
+                    on: true,
+                    after_cr: false,
+                };
+                None
+            }
+            (KEY, b"paste-end") => {
+                draft.paste = Paste::default();
+                None
+            }
+            (INPUT, _) => Some(edit_draft(&mut draft.bytes, bytes, &mut draft.paste)),
+            _ => None,
+        }
+    }
+
+    fn cancel(&mut self) {
+        self.open = None;
+        self.note = None;
+    }
+
+    fn sent(&mut self) {
+        self.open = None;
+        self.note = None;
+    }
+
+    fn take_send_when_known(&mut self) -> bool {
+        std::mem::take(&mut self.send_when_known)
+    }
+
+    fn take_send_now(&mut self) -> bool {
+        std::mem::take(&mut self.send_now)
+    }
+
+    fn take_status_changed(&mut self) -> bool {
+        std::mem::take(&mut self.status_changed)
+    }
+
+    fn status(&self, live: bool, cols: u16, last: Option<&submit::Shown>) -> Option<String> {
+        self.open.as_ref().map(|draft| {
+            let note = held_note(self.send_when_known, self.note)
+                .map(String::from)
+                .or_else(|| last.map(send_short));
+            draft_line(&draft.bytes, live, note.as_deref(), cols)
+        })
+    }
+}
+
+/// Submit the open line once and clear it only after the core accepts the request.
+/// Both the immediate Enter path and the deferred features path use this cleanup.
+fn submit_open_draft(
+    draft: &mut DraftState,
+    session: &mut Session,
+    link: &mut Link,
+    write_failed: &mut bool,
+) -> Result<std::result::Result<submit::Shown, submit::Blocked>> {
+    let result = {
+        let bytes = draft
+            .bytes()
+            .ok_or_else(|| bad("draft closed while submitting"))?;
+        submit_draft(session, link, bytes, write_failed)?
+    };
+    match result {
+        Ok(()) => {
+            let shown = session.composer.shown().clone();
+            draft.sent();
+            Ok(Ok(shown))
+        }
+        Err(why) => Ok(Err(why)),
+    }
+}
+
 /// A wake-up from the relay is not a keystroke. A timeout lets Keys
 /// finish an escape sequence. EOF alone asks to detach.
 fn terminal_input(
@@ -2030,6 +2210,147 @@ fn probe_features(link: &mut Link, session: &mut Session) -> Result<()> {
     send(link.writer(), FEATURES, 0, REPEAT_TOTAL_V1)
 }
 
+/// State needed to apply one decoded key. The interactive loop keeps the connection
+/// and painting orchestration; this context keeps key handling out of that loop.
+struct InputContext<'a> {
+    session: &'a mut Session,
+    link: &'a mut Option<Link>,
+    draft: &'a mut DraftState,
+    last_outcome: &'a mut Option<submit::Shown>,
+    role: &'a mut String,
+    notice: &'a mut String,
+    write_failed: &'a mut bool,
+    keys_unconfirmed: &'a mut bool,
+    live: bool,
+    can_control: bool,
+    ended: bool,
+    features_asked: Instant,
+    last: u32,
+    limit: u16,
+}
+
+impl InputContext<'_> {
+    fn handle(&mut self, op: u8, b: &[u8]) -> Result<()> {
+        if op == SUBMIT {
+            self.handle_submit();
+            return Ok(());
+        }
+        // An open draft takes every key but the Ctrl-] commands; nothing typed into
+        // it reaches the terminal as typed.
+        if self.draft.is_open() && !matches!(op, ACQUIRE | RELEASE | PAGE) {
+            return self.handle_draft(op, b);
+        }
+        self.handle_live(op, b)
+    }
+
+    fn handle_submit(&mut self) {
+        // An attachment asked for with --observe can never send: no draft.
+        if !self.can_control {
+            // The role is drawn only while live: after a loss or an end, the
+            // notice keeps saying so.
+            if self.live && !self.ended {
+                *self.notice =
+                    format!("{}  |  this view only observes; it cannot send", *self.role);
+                self.draft.status_changed = true;
+            }
+            return;
+        }
+        // A draft keeps showing the last send's outcome as its note, so a
+        // receipt that arrives while typing is seen before the next send.
+        self.draft.begin();
+    }
+
+    fn handle_draft(&mut self, op: u8, b: &[u8]) -> Result<()> {
+        match self.draft.edit(op, b) {
+            Some(Edit::Keep) => self.draft.note = None,
+            Some(Edit::Cancel) => {
+                self.draft.cancel();
+                // Cancelling a new draft cannot settle an older send.
+                if self
+                    .last_outcome
+                    .as_ref()
+                    .is_some_and(|s| *s != submit::Shown::Sending && !unresolved(s))
+                {
+                    *self.last_outcome = None;
+                }
+                if self.live && !self.ended {
+                    *self.notice =
+                        status_of(&*self.role, self.last_outcome.as_ref(), self.can_control);
+                }
+            }
+            Some(Edit::Send) => {
+                let connected = self.live && !*self.write_failed && !self.ended;
+                let note = if !connected {
+                    Some("offline; the draft is kept")
+                } else if !self.session.controls() {
+                    Some("take control first: Ctrl-] a")
+                } else if let Some(l) = self.link.as_mut() {
+                    match submit_open_draft(
+                        &mut *self.draft,
+                        &mut *self.session,
+                        l,
+                        &mut *self.write_failed,
+                    )? {
+                        Ok(shown) => {
+                            *self.last_outcome = Some(shown);
+                            *self.notice = status_of(
+                                &*self.role,
+                                self.last_outcome.as_ref(),
+                                self.can_control,
+                            );
+                            None
+                        }
+                        Err(submit::Blocked::AwaitingFeatures) => {
+                            if self.features_asked.elapsed() > FEATURES_LIMIT {
+                                Some("the host gave no receipts answer")
+                            } else {
+                                self.draft.send_when_known = true;
+                                None
+                            }
+                        }
+                        Err(why) => Some(refusal_short(why)),
+                    }
+                } else {
+                    Some("offline; the draft is kept")
+                };
+                self.draft.note = note;
+            }
+            None => {}
+        }
+        Ok(())
+    }
+
+    fn handle_live(&mut self, op: u8, b: &[u8]) -> Result<()> {
+        // Not connected: dropped here, never kept to send later.
+        let connected = self.live && !*self.write_failed;
+        let Some(l) = self.link.as_mut().filter(|_| connected) else {
+            return Ok(());
+        };
+        if op == PAGE && !self.ended {
+            *self.write_failed = page_request(l.writer(), self.last, self.limit, u64::MAX).is_err();
+            return Ok(());
+        }
+        if !self.ended {
+            if op == ACQUIRE || op == RELEASE {
+                let intent = if op == ACQUIRE {
+                    Intent::Control
+                } else {
+                    Intent::Release
+                };
+                let (kind, data) = self
+                    .session
+                    .intent(intent)
+                    .map_err(|why| bad(why.detail()))?;
+                *self.write_failed = send(l.writer(), kind, 0, &data).is_err();
+            } else if self.session.controls() {
+                *self.write_failed = send(l.writer(), op, 0, b).is_err();
+                *self.keys_unconfirmed |= *self.write_failed;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// The attached view. After a lost connection it reattaches on its own, always as an
 /// observer, keeping the last screen until a whole new one arrives; what was typed
 /// meanwhile is dropped, never sent later. A refusal is shown and retried, since a
@@ -2099,21 +2420,11 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
     let mut write_failed = probe_features(&mut initial, &mut session).is_err();
     let mut link = Some(initial);
     let mut mouse_mode = 0u16;
-    // Sending from the view: the open draft, whether a paste is arriving, what this
-    // attachment's host says about receipts, and the last send's outcome in words.
-    let mut draft: Option<Vec<u8>> = None;
-    let mut paste = Paste::default();
-
-    // Enter was pressed before the host said whether it confirms sends: the draft is
-    // sent once it says yes, unless the draft changes, the connection goes, or the
-    // answer does not come within FEATURES_LIMIT.
-    let mut send_when_known = false;
-    let mut send_now = false;
+    // The draft owns its paste state, deferred Enter and status invalidation. The
+    // last receipt remains separate: it is evidence about the terminal, not editor state.
+    let mut draft = DraftState::default();
     let mut last_outcome: Option<submit::Shown> = None;
     let mut role = String::new();
-    // Why Enter did not send the open draft, shown in place of its key hints.
-    let mut draft_note: Option<&str> = None;
-    let mut status_changed = false;
     paint(
         &Default::default(),
         session.replica.grid(),
@@ -2127,11 +2438,9 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
         }
         let mut old = None;
         // A draft or a send's outcome changed with the last keys: draw the status line.
-        let mut redraw = std::mem::take(&mut status_changed);
+        let mut redraw = draft.take_status_changed();
         let mut new_page = false;
-        if let Phase::Waiting { at, delay } = phase
-            && Instant::now() >= at
-        {
+        if let Some(delay) = phase.due(Instant::now()) {
             number += 1;
             match self::link(alias, handle, again, number, &tx, &notify) {
                 Ok(l) => {
@@ -2153,8 +2462,7 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
         }
         let was_ended = ended;
         let had_control = session.controls();
-        let mut lost =
-            matches!(phase, Phase::Reattaching { since, .. } if since.elapsed() > REATTACH_LIMIT);
+        let mut lost = phase.timed_out(Instant::now());
         // The host's reason when it refused a reattachment; shown while retrying.
         let mut refusal = None;
         let finished = ended && session.composer.shown() != &submit::Shown::Sending;
@@ -2180,21 +2488,11 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
                 }
                 continue;
             }
-            match phase {
-                Phase::Reattaching {
-                    since,
-                    profile: false,
-                    delay,
-                } if k == CAPS && p == PROFILE => {
-                    phase = Phase::Reattaching {
-                        since,
-                        profile: true,
-                        delay,
-                    };
-                    continue;
-                }
-                // Reattached: a whole new screen replaces the kept one.
-                Phase::Reattaching { profile: true, .. } if k == ROWS => {
+            match phase.frame(k, &p) {
+                PhaseFrame::Profile => continue,
+                // Reattached: a whole new screen replaces the kept one. The phase
+                // becomes Live only after that screen has been accepted.
+                PhaseFrame::Ready => {
                     attachment = session.attach();
                     session.frame(attachment, CAPS, 0, PROFILE);
                     if let Event::Lost(_, why) = session.frame(attachment, ROWS, n, &p) {
@@ -2210,8 +2508,8 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
                         write_failed = probe_features(l, &mut session).is_err();
                     }
 
-                    if std::mem::take(&mut send_when_known) {
-                        draft_note = Some("not sent; Enter again");
+                    if draft.take_send_when_known() {
+                        draft.note = Some("not sent; Enter again");
                     }
                     // Nothing typed while cut off carries over: not a half-typed escape
                     // sequence, not a Ctrl-] waiting for its command key.
@@ -2221,17 +2519,13 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
                     redraw = true;
                     continue;
                 }
-                Phase::Reattaching { .. } => {
-                    refusal = Some(match k {
-                        ERR => clean(&p),
-                        CAPS => "incompatible attachment profile".into(),
-                        _ => "its answer was not a screen".into(),
-                    });
+                PhaseFrame::Refused(why) => {
+                    refusal = Some(why);
                     lost = true;
                     break;
                 }
-                Phase::Waiting { .. } => continue,
-                Phase::Live => {}
+                PhaseFrame::Wait => continue,
+                PhaseFrame::Live => {}
             }
             // History hides live changes. On return we repaint the whole
             // grid, so no old grid is needed for a cell-by-cell diff.
@@ -2271,15 +2565,15 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
                 // A relay older than receipts refuses the question about them as an
                 // unknown operation: Send stays off, and that is no news to show.
                 Event::Legacy => {
-                    if std::mem::take(&mut send_when_known) {
-                        draft_note = Some(refusal_short(submit::Blocked::Unsupported));
+                    if draft.take_send_when_known() {
+                        draft.note = Some(refusal_short(submit::Blocked::Unsupported));
                         redraw = true;
                     }
                 }
                 Event::Refusal(reason) => {
                     if reason == ControlRefusal::Lost {
                         role = "observer".into();
-                        send_when_known = false;
+                        draft.send_when_known = false;
                     }
                     notice = command_notice(&p, last_outcome.as_ref());
                     page = None;
@@ -2292,11 +2586,11 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
                 }
                 Event::Features => {
                     // Within the limit only: past it the Enter is withdrawn, and says so.
-                    if std::mem::take(&mut send_when_known) {
+                    if draft.take_send_when_known() {
                         if features_asked.elapsed() <= FEATURES_LIMIT {
-                            send_now = true;
+                            draft.send_now = true;
                         } else {
-                            draft_note = Some("not sent; Enter again");
+                            draft.note = Some("not sent; Enter again");
                             redraw = true;
                         }
                     }
@@ -2304,7 +2598,7 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
                 // Only a receipt for the outstanding submission counts.
                 Event::Receipt => {
                     last_outcome = Some(session.composer.shown().clone());
-                    draft_note = None;
+                    draft.note = None;
                     notice = status_of(&role, last_outcome.as_ref(), can_control);
                     redraw = true;
                 }
@@ -2318,13 +2612,12 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
         }
         // The host said it confirms sends after Enter waited for it: send the draft now,
         // if this view still holds control on this connection.
-        if std::mem::take(&mut send_now) && !lost {
-            draft_note = match (draft.as_deref(), link.as_mut()) {
-                (Some(d), Some(l)) if session.controls() && !ended && !write_failed => {
-                    match submit_draft(&mut session, l, d, &mut write_failed)? {
-                        Ok(()) => {
-                            draft = None;
-                            last_outcome = Some(session.composer.shown().clone());
+        if draft.take_send_now() && !lost {
+            draft.note = match link.as_mut() {
+                Some(l) if draft.is_open() && session.controls() && !ended && !write_failed => {
+                    match submit_open_draft(&mut draft, &mut session, l, &mut write_failed)? {
+                        Ok(shown) => {
+                            last_outcome = Some(shown);
                             notice = status_of(&role, last_outcome.as_ref(), can_control);
                             None
                         }
@@ -2335,9 +2628,9 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
             };
             redraw = true;
         }
-        if send_when_known && features_asked.elapsed() > FEATURES_LIMIT {
-            send_when_known = false;
-            draft_note = Some("the host gave no receipts answer");
+        if draft.send_when_known && features_asked.elapsed() > FEATURES_LIMIT {
+            draft.send_when_known = false;
+            draft.note = Some("the host gave no receipts answer");
             redraw = true;
         }
         if !ended
@@ -2364,8 +2657,8 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
                 redraw = true;
             }
             if !was_ended {
-                if std::mem::take(&mut send_when_known) {
-                    draft_note = Some("not sent; Enter again");
+                if draft.take_send_when_known() {
+                    draft.note = Some("not sent; Enter again");
                 }
                 page = None;
                 old = Some(Default::default());
@@ -2375,7 +2668,7 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
                 && session.composer.shown() != &submit::Shown::Sending
             {
                 last_outcome = Some(session.composer.shown().clone());
-                draft_note = None;
+                draft.note = None;
             }
             if redraw {
                 notice = final_notice(
@@ -2388,8 +2681,8 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
             // Never resend: keys typed while in control may or may not have arrived. The
             // warning outlives failed attempts, until this view holds control again.
             keys_unconfirmed |= had_control || session.controls() || write_failed;
-            if std::mem::take(&mut send_when_known) {
-                draft_note = Some("not sent; Enter again");
+            if draft.take_send_when_known() {
+                draft.note = Some("not sent; Enter again");
             }
             // A submission without its receipt may have been sent: say so, never resend.
             let sending = matches!(last_outcome, Some(submit::Shown::Sending));
@@ -2400,20 +2693,13 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
             );
             if sending {
                 last_outcome = Some(session.composer.shown().clone());
-                draft_note = None;
+                draft.note = None;
             }
-            let delay = match phase {
-                Phase::Reattaching { delay, .. } => (delay * 2).min(LAST_RETRY),
-                _ => FIRST_RETRY,
-            };
             link = None;
 
             write_failed = false;
             page = None;
-            phase = Phase::Waiting {
-                at: Instant::now() + delay,
-                delay,
-            };
+            phase.schedule_retry(Instant::now());
             notice = lost_notice(refusal.as_deref(), keys_unconfirmed, last_outcome.as_ref());
             old = Some(Default::default());
             redraw = true;
@@ -2455,17 +2741,7 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
         // Returning from history and ordinary updates show the same draft,
         // including a receipt that arrived while the history was visible.
         let paint_view = |fresh| {
-            let status = draft.as_deref().map(|d| {
-                draft_line(
-                    d,
-                    matches!(phase, Phase::Live) && !ended,
-                    held_note(send_when_known, draft_note)
-                        .map(String::from)
-                        .or_else(|| last_outcome.as_ref().map(send_short))
-                        .as_deref(),
-                    geo.0,
-                )
-            });
+            let status = draft.status(phase.is_live() && !ended, geo.0, last_outcome.as_ref());
             let grid = session.replica.grid();
             paint(
                 old.as_ref().unwrap_or(grid),
@@ -2513,120 +2789,27 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
             }
             continue;
         }
-        let live = matches!(phase, Phase::Live);
-        if !keys.next(&bytes[..n], timeout, |op, b| {
-            if op == SUBMIT {
-                // An attachment asked for with --observe can never send: no draft.
-                if !can_control {
-                    // The role is drawn only while live: after a loss or an end, the
-                    // notice keeps saying so.
-                    if live && !ended {
-                        notice = format!("{role}  |  this view only observes; it cannot send");
-                        status_changed = true;
-                    }
-                    return Ok(());
-                }
-                // A draft keeps showing the last send's outcome as its note, so a
-                // receipt that arrives while typing is seen before the next send.
-                if draft.is_none() {
-                    draft = Some(Vec::new());
-                    draft_note = None;
-                    status_changed = true;
-                }
-                return Ok(());
-            }
-            // An open draft takes every key but the Ctrl-] commands; nothing typed into
-            // it reaches the terminal as typed.
-            if let Some(d) = draft.as_mut()
-                && !matches!(op, ACQUIRE | RELEASE | PAGE)
-            {
-                status_changed = true;
-                // Any key, a paste marker too, withdraws an Enter waiting for the host;
-                // only Enter itself holds it again.
-                send_when_known = false;
-                match (op, b) {
-                    (KEY, b"paste-start") => {
-                        paste = Paste {
-                            on: true,
-                            after_cr: false,
-                        }
-                    }
-                    (KEY, b"paste-end") => paste = Paste::default(),
-                    (INPUT, _) => match edit_draft(d, b, &mut paste) {
-                        Edit::Keep => draft_note = None,
-                        Edit::Cancel => {
-                            draft = None;
-                            paste = Paste::default();
-                            // Cancelling a new draft cannot settle an older send.
-                            if last_outcome
-                                .as_ref()
-                                .is_some_and(|s| *s != submit::Shown::Sending && !unresolved(s))
-                            {
-                                last_outcome = None;
-                            }
-                            if live && !ended {
-                                notice = status_of(&role, last_outcome.as_ref(), can_control);
-                            }
-                        }
-                        Edit::Send => {
-                            let connected = live && !write_failed && !ended;
-                            draft_note = if !connected {
-                                Some("offline; the draft is kept")
-                            } else if !session.controls() {
-                                Some("take control first: Ctrl-] a")
-                            } else if let Some(l) = link.as_mut() {
-                                match submit_draft(&mut session, l, d, &mut write_failed)? {
-                                    Ok(()) => {
-                                        draft = None;
-                                        last_outcome = Some(session.composer.shown().clone());
-                                        draft_note = None;
-                                        notice =
-                                            status_of(&role, last_outcome.as_ref(), can_control);
-                                        None
-                                    }
-                                    Err(submit::Blocked::AwaitingFeatures) => {
-                                        if features_asked.elapsed() > FEATURES_LIMIT {
-                                            Some("the host gave no receipts answer")
-                                        } else {
-                                            send_when_known = true;
-                                            None
-                                        }
-                                    }
-                                    Err(why) => Some(refusal_short(why)),
-                                }
-                            } else {
-                                Some("offline; the draft is kept")
-                            };
-                        }
-                    },
-                    _ => {}
-                }
-                return Ok(());
-            }
-            // Not connected: dropped here, never kept to send later.
-            let Some(l) = link.as_mut().filter(|_| live && !write_failed) else {
-                return Ok(());
+        let live = phase.is_live();
+        let running = {
+            let mut input = InputContext {
+                session: &mut session,
+                link: &mut link,
+                draft: &mut draft,
+                last_outcome: &mut last_outcome,
+                role: &mut role,
+                notice: &mut notice,
+                write_failed: &mut write_failed,
+                keys_unconfirmed: &mut keys_unconfirmed,
+                live,
+                can_control,
+                ended,
+                features_asked,
+                last,
+                limit,
             };
-            if op == PAGE && !ended {
-                write_failed = page_request(l.writer(), last, limit, u64::MAX).is_err();
-                return Ok(());
-            }
-            if !ended {
-                if op == ACQUIRE || op == RELEASE {
-                    let intent = if op == ACQUIRE {
-                        Intent::Control
-                    } else {
-                        Intent::Release
-                    };
-                    let (kind, data) = session.intent(intent).map_err(|why| bad(why.detail()))?;
-                    write_failed = send(l.writer(), kind, 0, &data).is_err();
-                } else if session.controls() {
-                    write_failed = send(l.writer(), op, 0, b).is_err();
-                    keys_unconfirmed |= write_failed;
-                }
-            }
-            Ok(())
-        })? {
+            keys.next(&bytes[..n], timeout, |op, b| input.handle(op, b))?
+        };
+        if !running {
             return done(link, phase);
         }
     }
@@ -3678,6 +3861,83 @@ mod renewal {
     }
 }
 #[cfg(test)]
+mod phase_tests {
+    use super::*;
+
+    fn reattaching(profile: bool, delay: Duration) -> Phase {
+        Phase::Reattaching {
+            since: Instant::now(),
+            profile,
+            delay,
+        }
+    }
+
+    #[test]
+    fn reattachment_accepts_profile_then_a_whole_screen_without_going_live_early() {
+        let mut phase = reattaching(false, FIRST_RETRY);
+        assert_eq!(phase.frame(CAPS, PROFILE), PhaseFrame::Profile);
+        assert!(matches!(phase, Phase::Reattaching { profile: true, .. }));
+        assert_eq!(phase.frame(ROWS, b"screen"), PhaseFrame::Ready);
+        assert!(!phase.is_live(), "Ready is not acceptance of the screen");
+        assert_eq!(
+            phase.frame(CAPS, PROFILE),
+            PhaseFrame::Refused("incompatible attachment profile".into())
+        );
+    }
+
+    #[test]
+    fn reattachment_refuses_the_wrong_answer_and_waiting_ignores_frames() {
+        let mut phase = reattaching(false, FIRST_RETRY);
+        assert_eq!(
+            phase.frame(ROWS, b"too early"),
+            PhaseFrame::Refused("its answer was not a screen".into())
+        );
+        assert_eq!(
+            phase.frame(ERR, b"bad\x1b[2Jnews"),
+            PhaseFrame::Refused("bad[2Jnews".into())
+        );
+
+        let mut phase = Phase::Waiting {
+            at: Instant::now(),
+            delay: FIRST_RETRY,
+        };
+        assert_eq!(phase.frame(ROWS, b"stale"), PhaseFrame::Wait);
+        let mut phase = Phase::Live;
+        assert_eq!(phase.frame(ROWS, b"live"), PhaseFrame::Live);
+    }
+
+    #[test]
+    fn retry_due_backoff_cap_and_timeout_are_explicit() {
+        let now = Instant::now();
+        let mut phase = Phase::Live;
+        phase.schedule_retry(now);
+        assert_eq!(phase.due(now), None);
+        assert_eq!(phase.due(now + FIRST_RETRY), Some(FIRST_RETRY));
+        assert!(matches!(
+            phase,
+            Phase::Waiting { at, delay }
+                if at == now + FIRST_RETRY && delay == FIRST_RETRY
+        ));
+
+        let mut phase = reattaching(false, Duration::from_secs(6));
+        phase.schedule_retry(now);
+        assert!(matches!(
+            phase,
+            Phase::Waiting { at, delay }
+                if at == now + LAST_RETRY && delay == LAST_RETRY
+        ));
+
+        let phase = Phase::Reattaching {
+            since: now,
+            profile: false,
+            delay: FIRST_RETRY,
+        };
+        assert!(!phase.timed_out(now + REATTACH_LIMIT));
+        assert!(phase.timed_out(now + REATTACH_LIMIT + Duration::from_nanos(1)));
+    }
+}
+
+#[cfg(test)]
 mod drafts {
     use super::*;
     #[test]
@@ -3833,5 +4093,58 @@ mod drafts {
             assert!(said.starts_with("Not sent"), "{said}");
             assert!(!said.chars().any(char::is_control), "{said:?}");
         }
+    }
+
+    #[test]
+    fn draft_state_withdraws_deferred_enter_and_keeps_paste_with_its_line() {
+        let mut state = DraftState::default();
+        assert_eq!(state.edit(INPUT, b"ignored"), None);
+        state.begin();
+        state.begin();
+        assert!(state.take_status_changed());
+        assert!(!state.take_status_changed());
+
+        assert_eq!(state.edit(INPUT, b"a"), Some(Edit::Keep));
+        state.send_when_known = true;
+        assert_eq!(state.edit(KEY, b"paste-start"), None);
+        assert!(!state.send_when_known, "any key withdraws a held Enter");
+        assert!(state.take_status_changed());
+        // A CR LF split across reads is one line break, and paste controls do not send.
+        assert_eq!(state.edit(INPUT, b"\r"), Some(Edit::Keep));
+        assert_eq!(state.edit(INPUT, b"\n"), Some(Edit::Keep));
+        assert_eq!(state.edit(INPUT, b"\x03"), Some(Edit::Keep));
+        assert_eq!(state.bytes(), Some(&b"a\n"[..]));
+        assert_eq!(state.edit(KEY, b"paste-end"), None);
+        assert_eq!(state.edit(INPUT, b"\r"), Some(Edit::Send));
+
+        state.send_now = true;
+        assert!(state.take_send_now());
+        assert!(!state.take_send_now());
+    }
+
+    #[test]
+    fn draft_state_cancel_and_sent_close_the_line_and_its_note() {
+        let mut state = DraftState::default();
+        state.begin();
+        assert_eq!(state.edit(INPUT, b"echo"), Some(Edit::Keep));
+        state.note = Some("not sent; Enter again");
+        assert!(
+            state
+                .status(true, 80, None)
+                .unwrap()
+                .contains("not sent; Enter again")
+        );
+        state.cancel();
+        assert!(!state.is_open());
+        assert_eq!(state.bytes(), None);
+        assert!(state.status(true, 80, None).is_none());
+
+        state.begin();
+        assert_eq!(state.edit(INPUT, b"next"), Some(Edit::Keep));
+        state.note = Some("host cannot confirm sends");
+        state.sent();
+        assert!(!state.is_open());
+        assert_eq!(state.bytes(), None);
+        assert!(state.status(true, 80, None).is_none());
     }
 }
