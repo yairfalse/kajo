@@ -1477,9 +1477,9 @@ impl Keys {
     }
 
     fn needs_timeout(&self, history: bool, draft_open: bool) -> bool {
-        // A recognized SGR report is no longer an ambiguous Esc. The
-        // decoder caps this packet at 40 bytes, regardless of read timing.
-        if !self.paste && self.pending.starts_with(MOUSE_START) {
+        // A history-owned control sequence or recognized SGR report is
+        // no longer an ambiguous Esc. Both are bounded to 40 bytes.
+        if self.retired != 0 || (!self.paste && self.pending.starts_with(MOUSE_START)) {
             return false;
         }
         !self.pending.is_empty()
@@ -4501,6 +4501,9 @@ mod drafts {
                 input.history.navigate(b"[", 1, 20);
                 keys.read(prefix, false, input).unwrap();
                 assert!(input.history.refuse());
+                if keys.needs_timeout(false, false) {
+                    keys.read(&[], true, input).unwrap();
+                }
                 let mut events = Vec::new();
                 keys.next(tail, false, false, |op, bytes| {
                     events.push((op, bytes.to_vec()));
