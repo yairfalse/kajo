@@ -1435,20 +1435,21 @@ impl Keys {
         self.paste &= draft_open || self.history_paste;
     }
 
-    fn needs_timeout(&self, draft_open: bool) -> bool {
+    fn needs_timeout(&self, history: bool, draft_open: bool) -> bool {
         !self.pending.is_empty()
-            && (!self.draft_marker(draft_open)
-                || (self.pending == [27] && !self.paste && self.escaped.is_none()))
+            && (!self.draft_marker(history || draft_open)
+                || (self.pending == [27] && !self.paste && (history || self.escaped.is_none())))
     }
 
     fn read(&mut self, buf: &[u8], timeout: bool, input: &mut InputContext<'_>) -> Result<bool> {
-        let history = input.history.page.is_some();
+        let history = input.history.visible().is_some();
         if timeout && self.draft_marker(history || input.draft.is_open()) {
-            if self.pending == [27] && !self.paste && self.escaped.is_none() {
-                if history {
-                    input.history.leave();
-                    self.escaped = Some(Escaped::History);
-                } else if let Some(line) = input.draft.open.take() {
+            if self.pending == [27] && !self.paste {
+                if history && matches!(self.escaped, Some(Escaped::History)) {
+                    input.history.suspended = true;
+                } else if self.escaped.is_none()
+                    && let Some(line) = input.draft.open.take()
+                {
                     self.escaped = Some(Escaped::Draft(line, input.cancel_draft()));
                 }
             }
@@ -1458,7 +1459,10 @@ impl Keys {
             let rest = &PASTE_START[self.pending.len()..];
             if buf.starts_with(rest) {
                 match escaped {
-                    Escaped::History => self.history_paste = true,
+                    Escaped::History => {
+                        input.history.suspended = false;
+                        self.history_paste = true;
+                    }
                     Escaped::Draft(line, outcome) => {
                         input.draft.open = Some(line);
                         // A receipt that arrived during the pause always wins.
@@ -1469,13 +1473,22 @@ impl Keys {
                 }
             } else if rest.starts_with(buf) {
                 self.escaped = Some(escaped);
+            } else if matches!(escaped, Escaped::History) {
+                if input.history.suspended {
+                    input.history.leave();
+                    self.pending.remove(0);
+                } else if !history {
+                    // A refused or disconnected page owns these bytes.
+                    self.pending.clear();
+                }
             } else {
                 self.pending.remove(0); // Esc already cancelled; process the rest normally.
             }
         }
+        let history = input.history.visible().is_some();
         let mut discard = self.history_paste;
         let mut pasting = self.paste;
-        let running = self.next(buf, timeout, |op, bytes| {
+        let running = self.next(buf, timeout, history, |op, bytes| {
             if op == KEY && bytes == b"paste-start" {
                 pasting = true;
                 discard |= history;
@@ -1495,6 +1508,14 @@ impl Keys {
             input.handle(op, bytes)
         })?;
         self.history_paste = discard;
+        // A refusal can close this page before we even see the full opener.
+        if history
+            && !self.paste
+            && !self.pending.is_empty()
+            && PASTE_START.starts_with(&self.pending)
+        {
+            self.escaped = Some(Escaped::History);
+        }
         // An incomplete key has not reached DraftState::edit yet. A FEATURES
         // reply before the next read must not send and close its destination.
         if (!self.pending.is_empty() || self.prefix) && input.draft.take_send_when_known() {
@@ -1508,6 +1529,7 @@ impl Keys {
         &mut self,
         buf: &[u8],
         flush: bool,
+        history: bool,
         mut op: impl FnMut(u8, &[u8]) -> Result<()>,
     ) -> Result<bool> {
         self.pending.extend_from_slice(buf);
@@ -1516,6 +1538,10 @@ impl Keys {
         while i < self.pending.len() {
             let rem = &self.pending[i..];
             let c = rem[0];
+            // A command prefix must never consume the Esc of a paste opener.
+            if history || c == 27 {
+                self.prefix = false;
+            }
             if self.prefix {
                 self.prefix = false;
                 i += 1;
@@ -1536,7 +1562,7 @@ impl Keys {
                     op(INPUT, &raw)?;
                     raw.clear()
                 }
-                self.prefix = true;
+                self.prefix = !history;
                 i += 1;
                 continue;
             }
@@ -2231,15 +2257,56 @@ type CliHistoryPage = (u32, u64, Vec<String>);
 #[derive(Default)]
 struct CliHistory {
     page: Option<CliHistoryPage>,
-    wanted: bool,
+    // Hide on a lone Esc, but keep the page until the next bytes rule
+    // out a delayed paste opener.
+    suspended: bool,
+    target: Option<(u32, u64)>,
     // The CLI's short PAGE requests are answered in order. A refresh
     // already on the wire can arrive after q and another Ctrl-] h.
     pending: usize,
 }
 impl CliHistory {
-    fn request(&mut self) {
+    fn visible(&self) -> Option<&CliHistoryPage> {
+        self.page.as_ref().filter(|_| !self.suspended)
+    }
+
+    fn refuse(&mut self) {
+        self.pending = self.pending.saturating_sub(1);
+        if self.pending == 0 {
+            self.leave();
+        }
+    }
+
+    fn navigate(&mut self, bytes: &[u8], limit: u16, last: u32) -> Option<(u32, u64)> {
+        self.visible()?;
+        let (mut start, mut cut) = self.target?;
+        let mut request = false;
+        for key in bytes {
+            match key {
+                b'q' | 27 => {
+                    self.leave();
+                    return None;
+                }
+                b'[' => start = start.saturating_sub(limit as u32),
+                b']' => start = start.saturating_add(limit as u32).min(last),
+                b'R' => {
+                    start = last;
+                    cut = u64::MAX;
+                }
+                _ => continue,
+            }
+            request = true;
+        }
+        if request {
+            self.request(start, cut);
+            return Some((start, cut));
+        }
+        None
+    }
+
+    fn request(&mut self, start: u32, cut: u64) {
         self.pending += 1;
-        self.wanted = true;
+        self.target = Some((start, cut));
     }
 
     fn receive(&mut self, data: &[u8]) -> Result<bool> {
@@ -2247,16 +2314,19 @@ impl CliHistory {
             return Ok(false);
         }
         self.pending -= 1;
-        if !self.wanted || self.pending != 0 {
+        if self.target.is_none() || self.pending != 0 {
             return Ok(false);
         }
-        self.page = Some(read_page(data)?);
+        let page = read_page(data)?;
+        self.target = Some((page.0, page.1));
+        self.page = Some(page);
         Ok(true)
     }
 
     fn leave(&mut self) {
         self.page = None;
-        self.wanted = false;
+        self.suspended = false;
+        self.target = None;
     }
 }
 fn read_page(p: &[u8]) -> Result<CliHistoryPage> {
@@ -2374,33 +2444,10 @@ struct InputContext<'a> {
 
 impl InputContext<'_> {
     fn history_key(&mut self, op: u8, bytes: &[u8]) -> Result<()> {
-        let Some((start, cut, _)) = self.history.page.as_ref() else {
-            return Ok(());
-        };
-        if op != INPUT {
-            return Ok(());
-        }
-        let mut start = *start;
-        let mut cut = *cut;
-        let mut request = false;
-        for key in bytes {
-            match key {
-                b'q' | 27 => {
-                    self.history.leave();
-                    return Ok(());
-                }
-                b'[' => start = start.saturating_sub(self.limit as u32),
-                b']' => start = start.saturating_add(self.limit as u32).min(self.last),
-                b'R' => {
-                    start = self.last;
-                    cut = u64::MAX;
-                }
-                _ => continue,
-            }
-            request = true;
-        }
-        if request && let Some(l) = self.link.as_mut() {
-            self.history.request();
+        if op == INPUT
+            && let Some((start, cut)) = self.history.navigate(bytes, self.limit, self.last)
+            && let Some(l) = self.link.as_mut()
+        {
             *self.write_failed |= page_request(l.writer(), start, self.limit, cut).is_err();
         }
         Ok(())
@@ -2505,7 +2552,7 @@ impl InputContext<'_> {
             return Ok(());
         };
         if op == PAGE && !self.ended {
-            self.history.request();
+            self.history.request(self.last, u64::MAX);
             *self.write_failed = page_request(l.writer(), self.last, self.limit, u64::MAX).is_err();
             return Ok(());
         }
@@ -2708,7 +2755,7 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
             }
             // History hides live changes. On return we repaint the whole
             // grid, so no old grid is needed for a cell-by-cell diff.
-            if k == ROWS && history.page.is_none() {
+            if k == ROWS && history.visible().is_none() {
                 old.get_or_insert_with(|| session.replica.grid().clone());
             }
             match session.frame(attachment, k, n, &p) {
@@ -2754,7 +2801,11 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
                         draft.send_when_known = false;
                     }
                     notice = command_notice(&p, last_outcome.as_ref());
-                    history = CliHistory::default();
+                    if reason == ControlRefusal::Other {
+                        history.refuse();
+                    } else {
+                        history.leave();
+                    }
                     old = Some(Default::default());
                     redraw = true
                 }
@@ -2882,7 +2933,7 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
             old = Some(Default::default());
             redraw = true;
         }
-        let desired = if session.controls() && !ended && history.page.is_none() {
+        let desired = if session.controls() && !ended && history.visible().is_none() {
             session.replica.grid().meta[9]
         } else {
             0
@@ -2916,9 +2967,9 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
                 continue;
             }
         }
-        let in_history = history.page.is_some();
-        if let Some((start, _, lines)) = &history.page {
-            if new_page || changed {
+        let in_history = history.visible().is_some();
+        if let Some((start, _, lines)) = history.visible() {
+            if new_page || changed || !history_painted {
                 paint_history(*start, lines, geo)?;
             }
         } else if redraw || changed || history_painted {
@@ -2938,7 +2989,7 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
             &mut std::io::stdin(),
             &mut wake,
             ended && session.composer.shown() != &submit::Shown::Sending,
-            keys.needs_timeout(in_history || draft.is_open())
+            keys.needs_timeout(in_history, draft.is_open())
                 .then(|| last_key_at + Duration::from_millis(18)),
             &mut bytes,
         )?
@@ -4104,16 +4155,110 @@ mod phase_tests {
 #[cfg(test)]
 mod drafts {
     use super::*;
+    fn with_draft(run: impl FnOnce(&mut InputContext<'_>)) {
+        let mut draft = DraftState::default();
+        draft.begin();
+        let mut input = InputContext {
+            history: &mut CliHistory::default(),
+            session: &mut Session::default(),
+            link: &mut None,
+            draft: &mut draft,
+            last_outcome: &mut Some(submit::Shown::Written { bytes: 3 }),
+            role: &mut String::new(),
+            notice: &mut String::new(),
+            write_failed: &mut false,
+            keys_unconfirmed: &mut false,
+            live: true,
+            can_control: true,
+            ended: false,
+            features_asked: Instant::now(),
+            last: 0,
+            limit: 1,
+        };
+        run(&mut input);
+    }
+
+    fn in_history(run: impl FnOnce(&mut InputContext<'_>)) {
+        with_draft(|input| {
+            input.history.request(10, u64::MAX);
+            input
+                .history
+                .receive(br#"{"start":10,"sequence":5,"lines":["old"]}"#)
+                .unwrap();
+            run(input);
+        });
+    }
+
+    #[test]
+    fn a_partial_history_paste_stays_local_if_the_page_is_refused() {
+        for cut in 1..PASTE_START.len() {
+            in_history(|input| {
+                let mut keys = Keys::default();
+                input.history.navigate(b"[", 1, 20);
+                keys.read(&PASTE_START[..cut], false, input).unwrap();
+                input.history.refuse();
+                keys.read(&PASTE_START[cut..], false, input).unwrap();
+                keys.read(b"notes\x1b[201~", false, input).unwrap();
+                assert_eq!(input.draft.bytes(), Some(&b""[..]));
+                assert!(input.history.visible().is_none());
+            });
+        }
+    }
+
+    #[test]
+    fn history_ignores_command_prefixes_before_paste() {
+        in_history(|input| {
+            let mut keys = Keys::default();
+            keys.read(&[29], false, input).unwrap();
+            keys.read(b"\x1b[200~q", false, input).unwrap();
+            assert!(input.history.visible().is_some());
+        });
+    }
+
+    #[test]
+    fn a_delayed_opener_restores_the_history_page_not_the_draft() {
+        in_history(|input| {
+            let mut keys = Keys::default();
+            keys.read(&[27], false, input).unwrap();
+            keys.read(&[], true, input).unwrap();
+            assert!(input.history.visible().is_none());
+            keys.read(b"[200~qR\x1b[201~", false, input).unwrap();
+            assert!(input.history.visible().is_some());
+            assert_eq!(input.draft.bytes(), Some(&b""[..]));
+        });
+    }
+    #[test]
+    fn paging_twice_before_a_reply_moves_two_pages() {
+        in_history(|input| {
+            assert_eq!(input.history.navigate(b"[", 1, 20), Some((9, 5)));
+            assert_eq!(input.history.navigate(b"[", 1, 20), Some((8, 5)));
+        });
+    }
+
+    #[test]
+    fn reopening_history_skips_the_previous_views_delayed_refusal() {
+        let mut history = CliHistory::default();
+        history.request(10, 5);
+        history.leave();
+        history.request(20, u64::MAX);
+        history.refuse();
+        assert!(
+            history
+                .receive(br#"{"start":20,"sequence":6,"lines":["new"]}"#)
+                .unwrap()
+        );
+    }
+
     #[test]
     fn reopening_history_skips_the_previous_views_delayed_refresh() {
         let mut history = CliHistory::default();
         let old = br#"{"start":10,"sequence":5,"lines":["old"]}"#;
         let new = br#"{"start":20,"sequence":6,"lines":["new"]}"#;
-        history.request();
+        history.request(10, u64::MAX);
         assert!(history.receive(old).unwrap());
-        history.request();
+        history.request(10, 5);
         history.leave();
-        history.request();
+        history.request(20, u64::MAX);
         assert!(!history.receive(old).unwrap());
         assert!(history.page.is_none());
         assert!(history.receive(new).unwrap());
@@ -4144,55 +4289,38 @@ mod drafts {
     fn reattach_preserves_only_local_draft_paste_framing() {
         for marker in [PASTE_START, PASTE_END] {
             for cut in 1..marker.len() {
-                let mut keys = Keys::default();
-                let mut draft = DraftState::default();
-                draft.begin();
-                let mut input = InputContext {
-                    history: &mut CliHistory::default(),
-                    session: &mut Session::default(),
-                    link: &mut None,
-                    draft: &mut draft,
-                    last_outcome: &mut Some(submit::Shown::Written { bytes: 3 }),
-                    role: &mut String::new(),
-                    notice: &mut String::new(),
-                    write_failed: &mut false,
-                    keys_unconfirmed: &mut false,
-                    live: true,
-                    can_control: true,
-                    ended: false,
-                    features_asked: Instant::now(),
-                    last: 0,
-                    limit: 1,
-                };
-                if marker == PASTE_END {
-                    keys.read(PASTE_START, false, &mut input).unwrap();
-                }
-                keys.read(&marker[..cut], false, &mut input).unwrap();
-                keys.read(&[], true, &mut input).unwrap();
-                keys.reattach(input.draft.is_open());
-                keys.read(&marker[cut..], false, &mut input).unwrap();
-                assert_eq!(input.draft.bytes(), Some(&b""[..]));
-                assert_eq!(
-                    input.draft.open.as_ref().unwrap().paste.on,
-                    marker == PASTE_START
-                );
-                assert_eq!(
-                    *input.last_outcome,
-                    Some(submit::Shown::Written { bytes: 3 })
-                );
-                if marker == PASTE_END {
-                    input.draft.send_when_known = true;
-                    keys.read(&PASTE_START[..cut], false, &mut input).unwrap();
-                    assert!(
-                        !input.draft.send_when_known,
-                        "new input did not withdraw Enter"
+                with_draft(|input| {
+                    let mut keys = Keys::default();
+                    if marker == PASTE_END {
+                        keys.read(PASTE_START, false, input).unwrap();
+                    }
+                    keys.read(&marker[..cut], false, input).unwrap();
+                    keys.read(&[], true, input).unwrap();
+                    keys.reattach(input.draft.is_open());
+                    keys.read(&marker[cut..], false, input).unwrap();
+                    assert_eq!(input.draft.bytes(), Some(&b""[..]));
+                    assert_eq!(
+                        input.draft.open.as_ref().unwrap().paste.on,
+                        marker == PASTE_START
                     );
-                }
+                    assert_eq!(
+                        *input.last_outcome,
+                        Some(submit::Shown::Written { bytes: 3 })
+                    );
+                    if marker == PASTE_END {
+                        input.draft.send_when_known = true;
+                        keys.read(&PASTE_START[..cut], false, input).unwrap();
+                        assert!(
+                            !input.draft.send_when_known,
+                            "new input did not withdraw Enter"
+                        );
+                    }
+                });
             }
         }
         for bytes in [b"\x1b[20".as_slice(), b"\x1d", b"\x1b[<1;"] {
             let mut keys = Keys::default();
-            keys.next(bytes, false, |_, _| Ok(())).unwrap();
+            keys.next(bytes, false, false, |_, _| Ok(())).unwrap();
             keys.reattach(false);
             assert!(!keys.prefix && keys.pending.is_empty());
         }

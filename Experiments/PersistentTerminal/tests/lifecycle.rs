@@ -2351,6 +2351,11 @@ fn pasting_in_history_neither_navigates_nor_edits_the_hidden_draft() -> R<()> {
         thread::sleep(Duration::from_millis(80));
         assert!(host_text(&l, &viewer)?[10].starts_with("History from row"));
     }
+    // Let a lone Escape actually close history before completing the opener.
+    type_in_view(&mut v, b"\x1d\x1b")?;
+    status_reads(&l, &viewer, "Send: draft_", wait)?;
+    type_in_view(&mut v, b"[200~qR\r\x1b[201~")?;
+    status_reads(&l, &viewer, "History from row", wait)?;
     // Both navigation keys may arrive in the same PTY read.
     type_in_view(&mut v, b"Rq")?;
     status_reads(&l, &viewer, "Send: draft_", wait)?;
