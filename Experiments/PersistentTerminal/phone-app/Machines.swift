@@ -152,10 +152,18 @@ final class HomeController: Page {
     /// not an empty machine list, and no stale row remains actionable.
     private func fill() {
         var lastTerminal: (last: LastTerminal, machine: Machine)?
+        var shortcutFailed = false
+        var conflicts: [String] = []
         do {
             let store = machineStore()
-            machines = try store.all()
-            lastTerminal = try store.last()
+            let catalog = try store.catalog()
+            machines = catalog.machines
+            conflicts = catalog.conflicts
+            do {
+                lastTerminal = try store.last(in: catalog)
+            } catch {
+                shortcutFailed = true
+            }
             storageError = nil
         } catch {
             machines = []
@@ -181,7 +189,17 @@ final class HomeController: Page {
             open.addTarget(self, action: #selector(openLast), for: .touchUpInside)
             list.addArrangedSubview(open)
         }
-        section("Machines", right: storageError == nil ? "\(machines.count)" : "unavailable")
+        if shortcutFailed {
+            list.addArrangedSubview(Note("The last terminal shortcut is unreadable. Your machines are still available."))
+            let clear = Press("Clear broken shortcut", .outline)
+            clear.addTarget(self, action: #selector(clearShortcut), for: .touchUpInside)
+            list.addArrangedSubview(clear)
+        }
+        let count = storageError != nil ? "unavailable" : conflicts.isEmpty ? "\(machines.count)" : "\(machines.count) shown"
+        section("Machines", right: count)
+        for address in conflicts {
+            list.addArrangedSubview(Note("Saved keys disagree for \(Listing.plain(address, most: 260)). Add this machine again and compare its key before opening it."))
+        }
         for (at, machine) in machines.enumerated() {
             let row = Row(machine.address, under: machine.user, machine: true)
             row.tag = at
@@ -190,14 +208,24 @@ final class HomeController: Page {
         }
         if let storageError {
             list.addArrangedSubview(Note(storageError))
-        } else if machines.isEmpty {
+        } else if machines.isEmpty && conflicts.isEmpty {
             list.addArrangedSubview(Note("No machines yet. Add one by its address to watch its terminals."))
         }
-        index.set("Kajo / Phone", right: storageError == nil ? "\(machines.count) machine\(machines.count == 1 ? "" : "s") / 00" : "storage unavailable")
+        let summary = conflicts.isEmpty ? "\(machines.count) machine\(machines.count == 1 ? "" : "s")" : count
+        index.set("Kajo / Phone", right: storageError == nil ? "\(summary) / 00" : "storage unavailable")
         bar.set(
             "Kajo",
-            storageError ?? (machines.isEmpty ? "no machines yet" : "\(machines.count) machine\(machines.count == 1 ? "" : "s")"),
-            attention: storageError != nil)
+            storageError ?? (machines.isEmpty && conflicts.isEmpty ? "no machines yet" : summary),
+            attention: storageError != nil || shortcutFailed || !conflicts.isEmpty)
+    }
+
+    @objc private func clearShortcut() {
+        do {
+            try machineStore().clearLast()
+            fill()
+        } catch {
+            bar.set("Kajo", "Could not clear the shortcut.", attention: true)
+        }
     }
 
     @objc private func addMachine() {
