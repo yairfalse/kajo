@@ -2184,17 +2184,7 @@ fn view_knows_about_receipts(l: &Lab, viewer: &str, v: &mut Peer) -> R<()> {
     })
 }
 
-/// Submit the line through the interactive viewer, but leave its real
-/// receipt with the test so it can choose when the viewer gets it.
-fn view_with_held_receipt(
-    l: &Lab,
-    watched: &str,
-    viewer: &str,
-    line: &[u8],
-) -> R<(Peer, std::os::unix::net::UnixStream, Vec<u8>)> {
-    use kajo_client_core::protocol::{Req, frame, read};
-    use std::os::unix::net::{UnixListener, UnixStream};
-
+fn controlled_view(l: &Lab, watched: &str, viewer: &str) -> R<Peer> {
     let dir = l.d.display().to_string();
     let (mut w, mut v) = view_terminals_wide(l, watched, viewer, 100)?;
     watched_and_free(l, watched, &mut w)?;
@@ -2207,10 +2197,20 @@ fn view_with_held_receipt(
         .as_bytes(),
     )?;
     status_reads(l, viewer, "controller  |", Duration::from_secs(8))?;
-    view_knows_about_receipts(l, viewer, &mut v)?;
+    Ok(v)
+}
 
-    // Leave the real view stream alone. Interpose only on new RPCs in
-    // this lab until the submission arrives, forwarding any renewals.
+/// Hold one real owner reply without delaying the view stream or renewals.
+fn held_reply(
+    l: &Lab,
+    watched: &str,
+    v: &mut Peer,
+    keys: &[u8],
+    op: u8,
+) -> R<(std::os::unix::net::UnixStream, Vec<u8>)> {
+    use kajo_client_core::protocol::{Req, frame, read};
+    use std::os::unix::net::{UnixListener, UnixStream};
+
     let socket = resource(l, watched).join("socket");
     let owner = socket.with_file_name("owner");
     let delay = socket.with_file_name("delay");
@@ -2219,7 +2219,7 @@ fn view_with_held_receipt(
     fs::rename(&socket, &owner)?;
     let intercept = || -> R<(UnixStream, Req)> {
         fs::rename(&delay, &socket)?;
-        type_in_view(&mut v, line)?;
+        type_in_view(v, keys)?;
         let start = Instant::now();
         while start.elapsed() < Duration::from_secs(5) {
             let (mut caller, _) = match listener.accept() {
@@ -2232,7 +2232,7 @@ fn view_with_held_receipt(
             };
             caller.set_read_timeout(Some(Duration::from_secs(2)))?;
             let request = Req::read(&mut caller)?;
-            if request.op == SUBMIT {
+            if request.op == op {
                 return Ok((caller, request));
             }
             let mut upstream = UnixStream::connect(&owner)?;
@@ -2241,7 +2241,7 @@ fn view_with_held_receipt(
             let (kind, seq, body) = read(&mut upstream)?;
             caller.write_all(&frame(kind, seq, &body))?;
         }
-        Err("the view did not submit the line".into())
+        Err(format!("the view did not issue operation {op}").into())
     }();
     fs::rename(&owner, &socket)?;
     let (caller, request) = intercept?;
@@ -2249,9 +2249,22 @@ fn view_with_held_receipt(
     upstream.set_read_timeout(Some(Duration::from_secs(3)))?;
     request.write(&mut upstream)?;
     let (kind, seq, body) = read(&mut upstream)?;
+    Ok((caller, frame(kind, seq, &body)))
+}
+
+fn view_with_held_receipt(
+    l: &Lab,
+    watched: &str,
+    viewer: &str,
+    line: &[u8],
+) -> R<(Peer, std::os::unix::net::UnixStream, Vec<u8>)> {
+    let mut v = controlled_view(l, watched, viewer)?;
+    view_knows_about_receipts(l, viewer, &mut v)?;
+    let (caller, answer) = held_reply(l, watched, &mut v, line, SUBMIT)?;
+    let (kind, _, body) = kajo_client_core::protocol::read(&mut answer.as_slice())?;
     assert_eq!(kind, RECEIPT);
     assert_eq!(receipt(&body)?.written as usize, line.len());
-    Ok((v, caller, frame(kind, seq, &body)))
+    Ok((v, caller, answer))
 }
 
 #[test]
@@ -2321,6 +2334,42 @@ fn leaving_history_restores_the_live_grid_draft_and_delayed_receipt() -> R<()> {
     )?;
     view_shows(&l, &watched, &viewer, "result-42")?;
     assert_eq!(submitted(&l, &watched)?, line.len() as u64);
+    Ok(())
+}
+
+#[test]
+fn a_delayed_history_refusal_does_not_replace_live_status_after_quit() -> R<()> {
+    use kajo_client_core::protocol::{ERR, PAGE, read};
+    let l = lab("hpr")?;
+    let dir = l.d.display().to_string();
+    let watched = l.cli(&["create", "watched", &dir])?;
+    let _watched = Cleanup(&l, &watched);
+    let viewer = l.cli(&["create", "viewer", &dir])?;
+    let _viewer = Cleanup(&l, &viewer);
+    let mut v = controlled_view(&l, &watched, &viewer)?;
+    let wait = Duration::from_secs(5);
+    type_in_view(
+        &mut v,
+        b"until test -f go; do sleep 0.05; done; echo moved-$((6*7))\r",
+    )?;
+    type_in_view(&mut v, b"\x1dh")?;
+    status_reads(&l, &viewer, "History from row", wait)?;
+    fs::write(l.d.join("go"), b"")?;
+    wait_for("the history cut to expire", || {
+        rows_reading(&l, &watched, "moved-42").is_ok_and(|n| n == 1)
+    })?;
+    let (mut caller, refusal) = held_reply(&l, &watched, &mut v, b"[", PAGE)?;
+    let (kind, _, reason) = read(&mut refusal.as_slice())?;
+    assert_eq!(kind, ERR);
+    assert!(reason.starts_with(b"history changed"));
+    type_in_view(&mut v, b"q")?;
+    status_reads(&l, &viewer, "controller  |", wait)?;
+    caller.write_all(&refusal)?;
+    // A second round trip proves the viewer consumed the delayed error.
+    type_in_view(&mut v, b"\x1dh")?;
+    status_reads(&l, &viewer, "History from row", wait)?;
+    type_in_view(&mut v, b"q")?;
+    status_reads(&l, &viewer, "controller  |", wait)?;
     Ok(())
 }
 
