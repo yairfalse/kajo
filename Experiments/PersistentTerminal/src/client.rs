@@ -402,6 +402,7 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str, pane: bool) -> Res
     let mut outstanding = false;
     let mut reading_history = false;
     let mut repeat_totals = false;
+    let mut cli_refusals = false;
     let mut view_ended = false;
     let mut fenced = false;
     let mut warned_unsent = false;
@@ -492,6 +493,7 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str, pane: bool) -> Res
                             }
                             FEATURES => {
                                 repeat_totals = b == REPEAT_TOTAL_V1;
+                                cli_refusals = repeat_totals && flags == ASK_CLI_REFUSALS;
                                 let history = repeat_totals && flags == ASK_HISTORY;
                                 let ask = if history { HISTORY_V1.to_vec() } else { vec![] };
                                 let offered = query(FEATURES, [0; 32], ask).unwrap_or_default();
@@ -574,7 +576,19 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str, pane: bool) -> Res
                         if lease_is_gone(&e.to_string()) && token.take().is_some() {
                             emit(&out, ACK, 0, b"observer")?;
                         }
-                        emit(&out, ERR, 0, e.to_string().as_bytes())?
+                        let why = e.to_string();
+                        let mut reply = Vec::new();
+                        if cli_refusals
+                            && ControlRefusal::parse(why.as_bytes()) == ControlRefusal::Other
+                        {
+                            reply.extend_from_slice(if op == PAGE {
+                                PAGE_REFUSAL
+                            } else {
+                                OTHER_REFUSAL
+                            });
+                        }
+                        reply.extend_from_slice(why.as_bytes());
+                        emit(&out, ERR, 0, &reply)?
                     }
                 }
                 Ok(Msg::History(page)) => {
@@ -1438,14 +1452,19 @@ impl Keys {
     fn needs_timeout(&self, history: bool, draft_open: bool) -> bool {
         !self.pending.is_empty()
             && (!self.draft_marker(history || draft_open)
-                || (self.pending == [27] && !self.paste && (history || self.escaped.is_none())))
+                || (self.pending == [27]
+                    && !self.paste
+                    && (self.escaped.is_none()
+                        || history && matches!(self.escaped, Some(Escaped::History)))))
     }
 
     fn read(&mut self, buf: &[u8], timeout: bool, input: &mut InputContext<'_>) -> Result<bool> {
         let history = input.history.visible().is_some();
         if timeout && self.draft_marker(history || input.draft.is_open()) {
             if self.pending == [27] && !self.paste {
-                if history && matches!(self.escaped, Some(Escaped::History)) {
+                if history {
+                    // The page may have arrived after the Esc was buffered.
+                    self.escaped = Some(Escaped::History);
                     input.history.suspended = true;
                 } else if self.escaped.is_none()
                     && let Some(line) = input.draft.open.take()
@@ -2270,11 +2289,20 @@ impl CliHistory {
         self.page.as_ref().filter(|_| !self.suspended)
     }
 
-    fn refuse(&mut self) {
-        self.pending = self.pending.saturating_sub(1);
+    fn completes_target(&mut self) -> bool {
         if self.pending == 0 {
-            self.leave();
+            return false;
         }
+        self.pending -= 1;
+        self.pending == 0 && self.target.is_some()
+    }
+
+    fn refuse(&mut self) -> bool {
+        if !self.completes_target() {
+            return false;
+        }
+        self.leave();
+        true
     }
 
     fn navigate(&mut self, bytes: &[u8], limit: u16, last: u32) -> Option<(u32, u64)> {
@@ -2310,11 +2338,7 @@ impl CliHistory {
     }
 
     fn receive(&mut self, data: &[u8]) -> Result<bool> {
-        if self.pending == 0 {
-            return Ok(false);
-        }
-        self.pending -= 1;
-        if self.target.is_none() || self.pending != 0 {
+        if !self.completes_target() {
             return Ok(false);
         }
         let page = read_page(data)?;
@@ -2417,9 +2441,15 @@ fn lost_notice(
     }
 }
 
+// Opt in only for this CLI. Older relays ignore the FEATURES sequence.
+// Neither tag conveys a lease decision; Busy and Lost keep their own tags.
+const ASK_CLI_REFUSALS: u64 = 2;
+const PAGE_REFUSAL: &[u8] = b"\x1f\x03";
+const OTHER_REFUSAL: &[u8] = b"\x1f\x04";
+
 fn probe_features(link: &mut Link, session: &mut Session) -> Result<()> {
     session.asking_features();
-    send(link.writer(), FEATURES, 0, REPEAT_TOTAL_V1)
+    send(link.writer(), FEATURES, ASK_CLI_REFUSALS, REPEAT_TOTAL_V1)
 }
 
 /// State needed to apply one decoded key. The interactive loop keeps the connection
@@ -2796,16 +2826,21 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
                     }
                 }
                 Event::Refusal(reason) => {
+                    if p.starts_with(PAGE_REFUSAL) {
+                        if !history.refuse() {
+                            continue;
+                        }
+                    } else if reason == ControlRefusal::Other && !p.starts_with(OTHER_REFUSAL) {
+                        // Older relays cannot distinguish a failed short PAGE
+                        // from another command. Never hide an untagged error.
+                        history.refuse();
+                    }
                     if reason == ControlRefusal::Lost {
                         role = "observer".into();
                         draft.send_when_known = false;
-                    }
-                    notice = command_notice(&p, last_outcome.as_ref());
-                    if reason == ControlRefusal::Other {
-                        history.refuse();
-                    } else {
                         history.leave();
                     }
+                    notice = command_notice(&p, last_outcome.as_ref());
                     old = Some(Default::default());
                     redraw = true
                 }
@@ -4190,6 +4225,24 @@ mod drafts {
     }
 
     #[test]
+    fn a_page_arriving_during_escape_cannot_leave_an_expired_poll_deadline() {
+        with_draft(|input| {
+            input.draft.cancel();
+            let mut keys = Keys::default();
+            keys.read(&[27], false, input).unwrap();
+            input.history.request(10, u64::MAX);
+            input
+                .history
+                .receive(br#"{"start":10,"sequence":5,"lines":["old"]}"#)
+                .unwrap();
+            keys.read(&[], true, input).unwrap();
+            let visible = input.history.visible().is_some();
+            assert!(!keys.needs_timeout(visible, input.draft.is_open()));
+            assert!(!visible);
+        });
+    }
+
+    #[test]
     fn a_partial_history_paste_stays_local_if_the_page_is_refused() {
         for cut in 1..PASTE_START.len() {
             in_history(|input| {
@@ -4241,7 +4294,10 @@ mod drafts {
         history.request(10, 5);
         history.leave();
         history.request(20, u64::MAX);
-        history.refuse();
+        assert!(
+            !history.refuse(),
+            "a superseded failure must not overwrite live status"
+        );
         assert!(
             history
                 .receive(br#"{"start":20,"sequence":6,"lines":["new"]}"#)

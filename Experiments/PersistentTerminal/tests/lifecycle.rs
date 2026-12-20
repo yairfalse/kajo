@@ -2344,7 +2344,8 @@ fn pasting_in_history_neither_navigates_nor_edits_the_hidden_draft() -> R<()> {
     )?;
     let wait = Duration::from_secs(3);
     status_reads(&l, &viewer, "controller  |", wait)?;
-    type_in_view(&mut v, b"\x1dsdraft\x1dh")?;
+    // The relay refuses the redundant acquisition before answering history.
+    type_in_view(&mut v, b"\x1da\x1dsdraft\x1dh")?;
     status_reads(&l, &viewer, "History from row", wait)?;
     for chunk in [b"\x1b[20".as_slice(), b"0~qR", b"[]\x1b[20", b"1~"] {
         type_in_view(&mut v, chunk)?;
