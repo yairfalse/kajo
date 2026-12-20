@@ -339,7 +339,7 @@ final class AddMachineController: Page, UITextFieldDelegate {
             } catch {
                 keyChanged = false
                 storageError = machineStoreMessage(error)
-                offered = nil
+                self.offered = nil
                 shown = nil
             }
         } else if offered == nil {
