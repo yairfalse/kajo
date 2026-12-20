@@ -2,7 +2,7 @@ import Foundation
 
 /// A machine this phone may reach. Nothing here is secret. Addresses are canonicalized
 /// by `MachineStore` at every storage and comparison boundary.
-struct Machine: Codable, Equatable {
+struct Machine: Codable, Hashable {
     var address: String
     var user: String
     /// The machine's key as the person confirmed it; the only one accepted.
@@ -41,12 +41,12 @@ struct MachineStore {
     static let machinesKey = "machines"
     static let lastTerminalKey = "last-terminal"
 
-    private let read: (String) -> Data?
+    private let read: (String) throws -> Data?
     private let store: (String, Data?) throws -> Void
     private let canonicalize: (String) throws -> String
 
     init(
-        read: @escaping (String) -> Data?,
+        read: @escaping (String) throws -> Data?,
         store: @escaping (String, Data?) throws -> Void,
         canonicalize: @escaping (String) throws -> String
     ) {
@@ -57,7 +57,11 @@ struct MachineStore {
 
     init(defaults: UserDefaults = .standard, canonicalize: @escaping (String) throws -> String) {
         self.init(
-            read: { defaults.data(forKey: $0) },
+            read: { key in
+                guard let value = defaults.object(forKey: key) else { return nil }
+                guard let data = value as? Data else { throw MachineStoreError.unreadable(key) }
+                return data
+            },
             store: { key, data in
                 // `UserDefaults.set` cannot throw. Verify the exact value came back
                 // instead of treating an encoding or backend failure as success.
@@ -68,7 +72,7 @@ struct MachineStore {
                     }
                 } else {
                     defaults.removeObject(forKey: key)
-                    guard defaults.data(forKey: key) == nil else {
+                    guard defaults.object(forKey: key) == nil else {
                         throw MachineStoreError.saveFailed(key)
                     }
                 }
@@ -78,7 +82,7 @@ struct MachineStore {
     }
 
     private func decode<T: Decodable>(_ type: T.Type, key: String) throws -> T? {
-        guard let data = read(key) else { return nil }
+        guard let data = try read(key) else { return nil }
         do {
             return try JSONDecoder().decode(type, from: data)
         } catch {
@@ -128,7 +132,27 @@ struct MachineStore {
     /// All saved machines, or an error. Missing data alone means an empty store.
     func all() throws -> [Machine] {
         guard let machines = try decode([Machine].self, key: Self.machinesKey) else { return [] }
-        return try machines.map { try canonicalStoredMachine($0) }
+        var seen = Set<Machine>()
+        return try machines.map { try canonicalStoredMachine($0) }.filter { seen.insert($0).inserted }
+    }
+
+    /// Keep conflicting records for the replacement comparison, never for opening.
+    /// A disagreement affects the host, even if the two logins differ.
+    struct Catalog {
+        let machines: [Machine]
+        let conflicts: [String]
+    }
+
+    func catalog() throws -> Catalog {
+        let machines = try all()
+        var keys: [String: String] = [:]
+        var conflicts = Set<String>()
+        for machine in machines {
+            if let key = keys.updateValue(machine.hostKey, forKey: machine.address), key != machine.hostKey {
+                conflicts.insert(machine.address)
+            }
+        }
+        return Catalog(machines: machines.filter { !conflicts.contains($0.address) }, conflicts: conflicts.sorted())
     }
 
     /// Save only after every address and the complete encoding have succeeded.
@@ -176,23 +200,34 @@ struct MachineStore {
     /// Forget the machine, not just one login: no other user may retain its old key.
     func forget(_ machine: Machine) throws {
         let machine = try canonicalMachine(machine)
-        let last = try decode(LastTerminal.self, key: Self.lastTerminalKey)
-        var clearLast = false
-        if let last {
-            do {
-                let lastAddress = try canonicalize(last.address)
-                clearLast = lastAddress == machine.address
-            } catch {
-                throw MachineStoreError.unreadable("\(Self.lastTerminalKey): \(error)")
-            }
-        }
         let remaining = try all().filter { $0.address != machine.address }
-        try save(remaining)
-        if clearLast { try remove(key: Self.lastTerminalKey) }
+        let last: LastTerminal?
+        do {
+            last = try recent()
+        } catch MachineStoreError.unreadable {
+            // A broken convenience shortcut must not prevent forgetting a login.
+            try clearLast()
+            return try save(remaining)
+        }
+        guard let last, last.address == machine.address else { return try save(remaining) }
+        // Clear first so a failure cannot leave a shortcut that revives on re-add.
+        // Restore it only if the failed list write actually left the login in place.
+        try clearLast()
+        do {
+            try save(remaining)
+        } catch {
+            if try all().contains(where: { $0.address == last.address && $0.user == last.user }) {
+                try write(last, key: Self.lastTerminalKey)
+            }
+            throw error
+        }
     }
 
-    /// The last terminal and its machine, while that machine is still known.
-    func last() throws -> (last: LastTerminal, machine: Machine)? {
+    func clearLast() throws {
+        try remove(key: Self.lastTerminalKey)
+    }
+
+    private func recent() throws -> LastTerminal? {
         guard let decoded = try decode(LastTerminal.self, key: Self.lastTerminalKey) else { return nil }
         var last = decoded
         do {
@@ -200,8 +235,14 @@ struct MachineStore {
         } catch {
             throw MachineStoreError.unreadable("\(Self.lastTerminalKey): \(error)")
         }
-        let machines = try all()
-        guard let machine = machines.first(where: {
+        return last
+    }
+
+    /// The last terminal and its machine, while that machine is still unambiguous.
+    func last(in known: Catalog? = nil) throws -> (last: LastTerminal, machine: Machine)? {
+        guard let last = try recent() else { return nil }
+        let known = try known ?? catalog()
+        guard let machine = known.machines.first(where: {
             $0.address == last.address && $0.user == last.user
         }) else { return nil }
         return (last, machine)
@@ -209,6 +250,11 @@ struct MachineStore {
 
     func keepLast(_ machine: Machine, handle: String, name: String) throws {
         let machine = try canonicalMachine(machine)
+        // A screen queued before a login was forgotten or replaced is not
+        // evidence that the route is still one of the phone's saved machines.
+        guard try catalog().machines.contains(machine) else {
+            throw MachineStoreError.saveFailed("The saved machine changed.")
+        }
         try write(
             LastTerminal(
                 address: machine.address, user: machine.user, handle: handle, name: name, at: Date()
