@@ -1447,7 +1447,7 @@ enum Escaped {
 #[derive(Default)]
 struct Keys {
     pending: Vec<u8>,
-    // Prefix of the first pending sequence owned by a page that went away.
+    // History owns this prefix. Suppress it only if the page goes away.
     retired: usize,
     prefix: bool,
     paste: bool,
@@ -1557,6 +1557,11 @@ impl Keys {
             }
         }
         let history = input.history.visible().is_some();
+        if history {
+            // The original destination is still here. Decode the key just
+            // as if all its bytes had arrived together.
+            self.retired = 0;
+        }
         let mut discard = self.history_paste;
         let mut pasting = self.paste;
         let running = self.next(buf, timeout, history, |op, bytes| {
@@ -4487,6 +4492,25 @@ mod drafts {
                 assert_eq!(input.draft.bytes(), Some(&b""[..]), "split at {cut}");
                 assert!(!input.history.opening(), "split at {cut}");
             });
+        }
+    }
+
+    #[test]
+    fn delete_in_visible_history_is_independent_of_read_boundaries() {
+        let delete = b"\x1b[3~";
+        let remains_visible = |cut| {
+            let mut visible = false;
+            in_history(|input| {
+                let mut keys = Keys::default();
+                keys.read(&delete[..cut], false, input).unwrap();
+                keys.read(&delete[cut..], false, input).unwrap();
+                visible = input.history.visible().is_some();
+            });
+            visible
+        };
+        let whole = remains_visible(delete.len());
+        for cut in 1..delete.len() {
+            assert_eq!(remains_visible(cut), whole, "split at {cut}");
         }
     }
 
