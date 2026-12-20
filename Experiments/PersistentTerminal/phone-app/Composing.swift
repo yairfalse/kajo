@@ -444,7 +444,6 @@ struct Composing {
                     "May have been sent: \(sent.isReturn ? "Return" : "“\(Listing.quoted(sent.text))”"). It is not sent again."
             } else if !ended, !draft.isEmpty, unresolved == nil {
                 // Never over an uncertain outcome: that one is the news.
-                message = ""
                 offlineDraft = true
             }
         case .failed:

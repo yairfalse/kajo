@@ -1408,7 +1408,7 @@ struct Keys {
     paste: bool,
     // A standalone Esc cancels immediately. Only an exact continuation of
     // that same Esc into a paste opener can put this line back.
-    escaped: Option<Draft>,
+    escaped: Option<(Draft, Option<submit::Shown>)>,
 }
 impl Keys {
     fn draft_marker(&self, draft_open: bool) -> bool {
@@ -1434,22 +1434,36 @@ impl Keys {
 
     fn read(&mut self, buf: &[u8], timeout: bool, input: &mut InputContext<'_>) -> Result<bool> {
         if timeout && self.draft_marker(input.draft.is_open()) {
-            if self.pending == [27] && !self.paste && input.draft.is_open() {
-                self.escaped = input.draft.open.take();
-                input.cancel_draft();
+            if self.pending == [27]
+                && !self.paste
+                && let Some(line) = input.draft.open.take()
+            {
+                self.escaped = Some((line, input.cancel_draft()));
             }
             return Ok(true);
         }
-        if self.escaped.is_some() {
+        if let Some((line, outcome)) = self.escaped.take() {
             let rest = &PASTE_START[self.pending.len()..];
             if buf.starts_with(rest) {
-                input.draft.open = self.escaped.take();
-            } else if !rest.starts_with(buf) {
-                self.escaped = None;
+                input.draft.open = Some(line);
+                // A receipt that arrived during the pause always wins.
+                if input.last_outcome.is_none() {
+                    *input.last_outcome = outcome;
+                }
+            } else if rest.starts_with(buf) {
+                self.escaped = Some((line, outcome));
+            } else {
                 self.pending.remove(0); // Esc already cancelled; process the rest normally.
             }
         }
-        self.next(buf, timeout, |op, bytes| input.handle(op, bytes))
+        let running = self.next(buf, timeout, |op, bytes| input.handle(op, bytes))?;
+        // An incomplete key has not reached DraftState::edit yet. A FEATURES
+        // reply before the next read must not send and close its destination.
+        if (!self.pending.is_empty() || self.prefix) && input.draft.take_send_when_known() {
+            input.draft.status_changed = true;
+            input.draft.note = Some("not sent; Enter again");
+        }
+        Ok(running)
     }
 
     fn next(
@@ -2307,27 +2321,26 @@ impl InputContext<'_> {
         self.draft.begin();
     }
 
-    fn cancel_draft(&mut self) {
+    fn cancel_draft(&mut self) -> Option<submit::Shown> {
         self.draft.cancel();
         self.draft.send_when_known = false;
         self.draft.status_changed = true;
         // Cancelling a new draft cannot settle an older send.
-        if self
+        let dismissed = self
             .last_outcome
-            .as_ref()
-            .is_some_and(|s| *s != submit::Shown::Sending && !unresolved(s))
-        {
-            *self.last_outcome = None;
-        }
+            .take_if(|s| *s != submit::Shown::Sending && !unresolved(s));
         if self.live && !self.ended {
             *self.notice = status_of(&*self.role, self.last_outcome.as_ref(), self.can_control);
         }
+        dismissed
     }
 
     fn handle_draft(&mut self, op: u8, b: &[u8]) -> Result<()> {
         match self.draft.edit(op, b) {
             Some(Edit::Keep) => self.draft.note = None,
-            Some(Edit::Cancel) => self.cancel_draft(),
+            Some(Edit::Cancel) => {
+                self.cancel_draft();
+            }
             Some(Edit::Send) => {
                 let connected = self.live && !*self.write_failed && !self.ended;
                 let note = if !connected {
@@ -3990,23 +4003,51 @@ mod drafts {
     use super::*;
     #[test]
     fn reattach_preserves_only_local_draft_paste_framing() {
-        for marker in [b"\x1b[200~", b"\x1b[201~"] {
+        for marker in [PASTE_START, PASTE_END] {
             for cut in 1..marker.len() {
                 let mut keys = Keys::default();
                 let mut draft = DraftState::default();
                 draft.begin();
-                let mut edit = |op, bytes: &[u8]| {
-                    draft.edit(op, bytes);
-                    Ok(())
+                let mut input = InputContext {
+                    session: &mut Session::default(),
+                    link: &mut None,
+                    draft: &mut draft,
+                    last_outcome: &mut Some(submit::Shown::Written { bytes: 3 }),
+                    role: &mut String::new(),
+                    notice: &mut String::new(),
+                    write_failed: &mut false,
+                    keys_unconfirmed: &mut false,
+                    live: true,
+                    can_control: true,
+                    ended: false,
+                    features_asked: Instant::now(),
+                    last: 0,
+                    limit: 1,
                 };
-                if marker.ends_with(b"1~") {
-                    keys.next(b"\x1b[200~", false, &mut edit).unwrap();
+                if marker == PASTE_END {
+                    keys.read(PASTE_START, false, &mut input).unwrap();
                 }
-                keys.next(&marker[..cut], false, &mut edit).unwrap();
-                keys.reattach(true);
-                keys.next(&marker[cut..], false, &mut edit).unwrap();
-                assert_eq!(draft.bytes(), Some(&b""[..]));
-                assert_eq!(draft.open.unwrap().paste.on, marker.ends_with(b"0~"));
+                keys.read(&marker[..cut], false, &mut input).unwrap();
+                keys.read(&[], true, &mut input).unwrap();
+                keys.reattach(input.draft.is_open());
+                keys.read(&marker[cut..], false, &mut input).unwrap();
+                assert_eq!(input.draft.bytes(), Some(&b""[..]));
+                assert_eq!(
+                    input.draft.open.as_ref().unwrap().paste.on,
+                    marker == PASTE_START
+                );
+                assert_eq!(
+                    *input.last_outcome,
+                    Some(submit::Shown::Written { bytes: 3 })
+                );
+                if marker == PASTE_END {
+                    input.draft.send_when_known = true;
+                    keys.read(&PASTE_START[..cut], false, &mut input).unwrap();
+                    assert!(
+                        !input.draft.send_when_known,
+                        "new input did not withdraw Enter"
+                    );
+                }
             }
         }
         for bytes in [b"\x1b[20".as_slice(), b"\x1d", b"\x1b[<1;"] {

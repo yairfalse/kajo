@@ -1016,10 +1016,15 @@ enum PhoneLogicTests {
         }
 
         test("a live screen retires offline notes but not outstanding receipt warnings") {
-            for kind in ["local", "request", "return", "partial", "uncertain"] {
+            for kind in ["local", "request", "return", "written-return", "partial", "uncertain"] {
                 let b = Bench.live()
                 b.draft = kind == "return" ? "" : "demo"
                 if kind == "return" { b.ask(.enter) }
+                if kind == "written-return" {
+                    b.granted()
+                    b.ask(.enter)
+                    b.take(["event": "receipt", "state": "written"])
+                }
                 if kind == "request" { b.ask(.text(b.draft)) }
                 if kind == "partial" || kind == "uncertain" {
                     b.granted()
@@ -1035,8 +1040,8 @@ enum PhoneLogicTests {
                 b.take(["event": "screen", "status": "live"])
                 b.take(["event": "role", "role": "observer"])
                 check(b.composing.free && !b.composing.controller && b.acts == actions, "unexpected retry")
-                if kind == "partial" || kind == "uncertain" {
-                    check(b.composing.outcome == outcome, "lost \(kind) receipt")
+                if kind == "partial" || kind == "uncertain" || kind == "written-return" {
+                    check(!outcome.isEmpty && b.composing.outcome == outcome, "lost \(kind) receipt")
                 } else {
                     check(!b.composing.outcome.contains("Offline") && !b.composing.outcome.contains("Asking"),
                           "\(kind): \(b.composing.outcome)")
