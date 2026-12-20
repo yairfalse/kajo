@@ -1465,7 +1465,7 @@ impl Keys {
                 if history {
                     // The page may have arrived after the Esc was buffered.
                     self.escaped = Some(Escaped::History);
-                    input.history.suspended = true;
+                    input.history.escape = HistoryEscape::Suspended;
                 } else if self.escaped.is_none()
                     && let Some(line) = input.draft.open.take()
                 {
@@ -1474,12 +1474,16 @@ impl Keys {
             }
             return Ok(true);
         }
+        if input.history.escape == HistoryEscape::Buffered {
+            // More input before the deadline can still resolve a split key.
+            input.history.escape = HistoryEscape::None;
+        }
         if let Some(escaped) = self.escaped.take() {
             let rest = &PASTE_START[self.pending.len()..];
             if buf.starts_with(rest) {
                 match escaped {
                     Escaped::History => {
-                        input.history.suspended = false;
+                        input.history.escape = HistoryEscape::None;
                         self.history_paste = true;
                     }
                     Escaped::Draft(line, outcome) => {
@@ -1493,7 +1497,7 @@ impl Keys {
             } else if rest.starts_with(buf) {
                 self.escaped = Some(escaped);
             } else if matches!(escaped, Escaped::History) {
-                if input.history.suspended {
+                if input.history.escape == HistoryEscape::Suspended {
                     input.history.leave();
                     self.pending.remove(0);
                 } else if !history {
@@ -1534,6 +1538,9 @@ impl Keys {
             && PASTE_START.starts_with(&self.pending)
         {
             self.escaped = Some(Escaped::History);
+            if self.pending == [27] && input.history.visible().is_some() {
+                input.history.escape = HistoryEscape::Buffered;
+            }
         }
         // An incomplete key has not reached DraftState::edit yet. A FEATURES
         // reply before the next read must not send and close its destination.
@@ -2273,12 +2280,21 @@ fn terminal_input(
 }
 
 type CliHistoryPage = (u32, u64, Vec<String>);
+// A lone Esc retires incoming page replies immediately. Keep showing
+// the current page until the key deadline, then hide it until we know
+// whether this was the start of a delayed paste.
+#[derive(Default, PartialEq)]
+enum HistoryEscape {
+    #[default]
+    None,
+    Buffered,
+    Suspended,
+}
+
 #[derive(Default)]
 struct CliHistory {
     page: Option<CliHistoryPage>,
-    // Hide on a lone Esc, but keep the page until the next bytes rule
-    // out a delayed paste opener.
-    suspended: bool,
+    escape: HistoryEscape,
     target: Option<(u32, u64)>,
     // The CLI's short PAGE requests are answered in order. A refresh
     // already on the wire can arrive after q and another Ctrl-] h.
@@ -2286,7 +2302,9 @@ struct CliHistory {
 }
 impl CliHistory {
     fn visible(&self) -> Option<&CliHistoryPage> {
-        self.page.as_ref().filter(|_| !self.suspended)
+        self.page
+            .as_ref()
+            .filter(|_| self.escape != HistoryEscape::Suspended)
     }
 
     fn completes_target(&mut self) -> bool {
@@ -2301,7 +2319,7 @@ impl CliHistory {
         if !self.completes_target() {
             return false;
         }
-        let show_error = !self.suspended;
+        let show_error = self.escape == HistoryEscape::None;
         self.leave();
         show_error
     }
@@ -2342,6 +2360,11 @@ impl CliHistory {
         if !self.completes_target() {
             return Ok(false);
         }
+        if self.escape != HistoryEscape::None {
+            // A split arrow or paste resumes at the page we actually showed.
+            self.target = self.page.as_ref().map(|p| (p.0, p.1));
+            return Ok(false);
+        }
         let page = read_page(data)?;
         self.target = Some((page.0, page.1));
         self.page = Some(page);
@@ -2350,7 +2373,7 @@ impl CliHistory {
 
     fn leave(&mut self) {
         self.page = None;
-        self.suspended = false;
+        self.escape = HistoryEscape::None;
         self.target = None;
     }
 }
@@ -4240,6 +4263,68 @@ mod drafts {
             let visible = input.history.visible().is_some();
             assert!(!keys.needs_timeout(visible, input.draft.is_open()));
             assert!(!visible);
+        });
+    }
+
+    #[test]
+    fn buffered_escape_retires_a_refusal_before_the_timeout() {
+        in_history(|input| {
+            let mut keys = Keys::default();
+            input.history.navigate(b"[", 1, 20);
+            keys.read(&[27], false, input).unwrap();
+            assert!(
+                !input.history.refuse(),
+                "replaced live status before timeout"
+            );
+            assert_eq!(input.history.pending, 0);
+            assert!(input.history.visible().is_none());
+            keys.read(b"[200~q\r\x1b[201~", false, input).unwrap();
+            assert_eq!(input.draft.bytes(), Some(&b""[..]));
+        });
+    }
+
+    #[test]
+    fn buffered_escape_retires_a_page_before_the_timeout() {
+        in_history(|input| {
+            let mut keys = Keys::default();
+            input.history.navigate(b"[", 1, 20);
+            keys.read(&[27], false, input).unwrap();
+            let reply = br#"{"start":9,"sequence":5,"lines":["late"]}"#;
+            assert!(
+                !input.history.receive(reply).unwrap(),
+                "painted a cancelled page"
+            );
+            assert_eq!(input.history.pending, 0);
+            assert_eq!(input.history.visible().unwrap().0, 10);
+            keys.read(&[], true, input).unwrap();
+            assert!(input.history.visible().is_none());
+            keys.read(b"[200~q\r\x1b[201~", false, input).unwrap();
+            assert_eq!(input.draft.bytes(), Some(&b""[..]));
+            assert_eq!(input.history.visible().unwrap().0, 10);
+            assert_eq!(input.history.navigate(b"[", 1, 20), Some((9, 5)));
+        });
+    }
+
+    #[test]
+    fn a_split_arrow_leaves_history_navigation_on_the_displayed_page() {
+        in_history(|input| {
+            let mut keys = Keys::default();
+            input.history.navigate(b"[", 1, 20);
+            keys.read(&[27], false, input).unwrap();
+            assert!(
+                !input
+                    .history
+                    .receive(br#"{"start":9,"sequence":5,"lines":["late"]}"#)
+                    .unwrap()
+            );
+            keys.read(b"[A", false, input).unwrap();
+            assert_eq!(input.history.navigate(b"[", 1, 20), Some((9, 5)));
+            assert!(
+                input
+                    .history
+                    .receive(br#"{"start":9,"sequence":5,"lines":["new"]}"#)
+                    .unwrap()
+            );
         });
     }
 
