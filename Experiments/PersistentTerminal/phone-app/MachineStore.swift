@@ -40,6 +40,7 @@ extension MachineStoreError: LocalizedError {
 struct ShortcutVisit {
     private var finished = false
     private var retryAfter: TimeInterval?
+    private var checkedCatalog: Data?
     private(set) var error: Error?
 
     mutating func reconnecting() {
@@ -51,10 +52,21 @@ struct ShortcutVisit {
         now: @autoclosure () -> TimeInterval = ProcessInfo.processInfo.systemUptime
     ) {
         guard !finished else { return }
-        if let retryAfter, now() < retryAfter { return }
+        let waiting = retryAfter.map { now() < $0 } ?? false
         do {
+            if waiting {
+                // Back off writes, not revocation. Recheck the login only
+                // when the stored list changes, not on every painted row.
+                let data = try store.machineData()
+                if data == nil || data != checkedCatalog {
+                    _ = try store.savedMachine(machine)
+                    checkedCatalog = data
+                }
+                return
+            }
             try store.keepLast(machine, handle: handle, name: name)
             error = nil
+            checkedCatalog = nil
             finished = true
         } catch MachineStoreError.machineChanged {
             // A forgotten or replaced login cannot become this visit again.
@@ -63,7 +75,7 @@ struct ShortcutVisit {
         } catch {
             // Retry once on the next usable frame. A busy terminal must not
             // drive defaults writes at frame rate during a prolonged outage.
-            if self.error != nil { retryAfter = now() + 15 }
+            if !waiting && self.error != nil { retryAfter = now() + 15 }
             self.error = error
         }
     }
@@ -283,13 +295,22 @@ struct MachineStore {
         return (last, machine)
     }
 
-    func keepLast(_ machine: Machine, handle: String, name: String) throws {
+    fileprivate func machineData() throws -> Data? {
+        try read(Self.machinesKey)
+    }
+
+    fileprivate func savedMachine(_ machine: Machine) throws -> Machine {
         let machine = try canonicalMachine(machine)
         // A screen queued before a login was forgotten or replaced is not
         // evidence that the route is still one of the phone's saved machines.
         guard try catalog().machines.contains(machine) else {
             throw MachineStoreError.machineChanged
         }
+        return machine
+    }
+
+    func keepLast(_ machine: Machine, handle: String, name: String) throws {
+        let machine = try savedMachine(machine)
         try write(
             LastTerminal(
                 address: machine.address, user: machine.user, handle: handle, name: name, at: Date()

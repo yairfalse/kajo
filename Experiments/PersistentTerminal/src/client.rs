@@ -1414,6 +1414,16 @@ fn a_soft_wrap_does_not_change_cli_underlining() {
 }
 const PASTE_START: &[u8] = b"\x1b[200~";
 const PASTE_END: &[u8] = b"\x1b[201~";
+const ESCAPE_KEYS: &[(&[u8], &[u8])] = &[
+    (PASTE_START, b"paste-start"),
+    (PASTE_END, b"paste-end"),
+    (b"\x1b[A", b"A"),
+    (b"\x1b[B", b"B"),
+    (b"\x1b[C", b"C"),
+    (b"\x1b[D", b"D"),
+    (b"\x1b[H", b"H"),
+    (b"\x1b[F", b"F"),
+];
 
 enum Escaped {
     Draft(Draft, Option<submit::Shown>),
@@ -1458,7 +1468,12 @@ impl Keys {
                         || history && matches!(self.escaped, Some(Escaped::History)))))
     }
 
-    fn read(&mut self, buf: &[u8], timeout: bool, input: &mut InputContext<'_>) -> Result<bool> {
+    fn read(
+        &mut self,
+        mut buf: &[u8],
+        timeout: bool,
+        input: &mut InputContext<'_>,
+    ) -> Result<bool> {
         let history = input.history.visible().is_some();
         if timeout && self.draft_marker(history || input.draft.is_open()) {
             if self.pending == [27] && !self.paste {
@@ -1497,11 +1512,17 @@ impl Keys {
             } else if rest.starts_with(buf) {
                 self.escaped = Some(escaped);
             } else if matches!(escaped, Escaped::History) {
-                if input.history.escape == HistoryEscape::Suspended {
-                    input.history.leave();
-                    self.pending.remove(0);
-                } else if !history {
-                    // A refused or disconnected page owns these bytes.
+                if !history {
+                    // Finish a split navigation key locally, without consuming
+                    // ordinary text that followed it in the same read.
+                    if let Some(tail) = ESCAPE_KEYS.iter().find_map(|(seq, _)| {
+                        buf.strip_prefix(seq.strip_prefix(self.pending.as_slice())?)
+                    }) {
+                        buf = tail;
+                    }
+                    if input.history.escape == HistoryEscape::Suspended {
+                        input.history.leave();
+                    }
                     self.pending.clear();
                 }
             } else {
@@ -1532,14 +1553,19 @@ impl Keys {
         })?;
         self.history_paste = discard;
         // A refusal can close this page before we even see the full opener.
-        if history
+        if (history || input.history.target.is_some() && self.pending == [27])
             && !self.paste
             && !self.pending.is_empty()
             && PASTE_START.starts_with(&self.pending)
         {
             self.escaped = Some(Escaped::History);
-            if self.pending == [27] && input.history.visible().is_some() {
-                input.history.escape = HistoryEscape::Buffered;
+            if self.pending == [27] {
+                if input.history.visible().is_some() {
+                    input.history.escape = HistoryEscape::Buffered;
+                } else {
+                    // Cancel even the first request before a page exists.
+                    input.history.leave();
+                }
             }
         }
         // An incomplete key has not reached DraftState::edit yet. A FEATURES
@@ -1618,16 +1644,7 @@ impl Keys {
             if c == 27 {
                 let mut matched = false;
                 let mut wait = false;
-                for (seq, key) in [
-                    (PASTE_START, b"paste-start".as_slice()),
-                    (PASTE_END, b"paste-end"),
-                    (b"\x1b[A", b"A"),
-                    (b"\x1b[B", b"B"),
-                    (b"\x1b[C", b"C"),
-                    (b"\x1b[D", b"D"),
-                    (b"\x1b[H", b"H"),
-                    (b"\x1b[F", b"F"),
-                ] {
+                for &(seq, key) in ESCAPE_KEYS {
                     if self.paste && key != b"paste-end" {
                         continue;
                     }
@@ -4264,6 +4281,49 @@ mod drafts {
             assert!(!keys.needs_timeout(visible, input.draft.is_open()));
             assert!(!visible);
         });
+    }
+
+    #[test]
+    fn escape_cancels_the_first_history_request_before_a_page_is_visible() {
+        for refused in [true, false] {
+            with_draft(|input| {
+                let mut keys = Keys::default();
+                input.history.request(10, u64::MAX);
+                keys.read(&[27], false, input).unwrap();
+                if refused {
+                    assert!(
+                        !input.history.refuse(),
+                        "initial refusal replaced the notice"
+                    );
+                } else {
+                    assert!(
+                        !input
+                            .history
+                            .receive(br#"{"start":10,"sequence":5,"lines":["late"]}"#)
+                            .unwrap()
+                    );
+                }
+                assert_eq!(input.history.pending, 0);
+                assert!(input.history.visible().is_none());
+                keys.read(b"[200~q\r\x1b[201~", false, input).unwrap();
+                assert_eq!(input.draft.bytes(), Some(&b""[..]));
+            });
+        }
+    }
+
+    #[test]
+    fn a_refusal_cannot_redirect_a_split_arrow_into_the_draft() {
+        for cut in 1..3 {
+            in_history(|input| {
+                let mut keys = Keys::default();
+                let arrow = b"\x1b[A";
+                input.history.navigate(b"[", 1, 20);
+                keys.read(&arrow[..cut], false, input).unwrap();
+                input.history.refuse();
+                keys.read(&b"\x1b[Aok"[cut..], false, input).unwrap();
+                assert_eq!(input.draft.bytes(), Some(&b"ok"[..]));
+            });
+        }
     }
 
     #[test]

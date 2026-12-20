@@ -1410,6 +1410,25 @@ enum PhoneLogicTests {
             check(storage.shortcutWrites == 4, "reconnect rewrote a saved shortcut")
         }
 
+        test("forget during shortcut backoff retires the visit even if the login is pinned again") {
+            let storage = MemoryMachineStorage()
+            let store = memoryMachineStore(storage)
+            let machine = Machine(address: "lab", user: "a", hostKey: "one")
+            try! store.pin(machine)
+            var visit = ShortcutVisit()
+            storage.failingKey = MachineStore.lastTerminalKey
+            for _ in 0..<2 {
+                visit.record(in: store, machine: machine, handle: "late", name: "Old", now: 0)
+            }
+            storage.failingKey = nil
+            try! store.forget(machine)
+            visit.record(in: store, machine: machine, handle: "late", name: "Old", now: 1)
+            try! store.pin(machine)
+            try! store.keepLast(machine, handle: "new", name: "Current")
+            visit.record(in: store, machine: machine, handle: "late", name: "Old", now: 20)
+            check(try! store.last()?.last.handle == "new", "retired visit overwrote current shortcut")
+        }
+
         test("a late screen for a removed login cannot replace the last terminal") {
             let store = memoryMachineStore(MemoryMachineStorage())
             let old = Machine(address: "lab", user: "a", hostKey: "one")
