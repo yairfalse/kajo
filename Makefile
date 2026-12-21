@@ -385,6 +385,8 @@ test-desktop: build .build/kajo-tests
 test-terminal: build
 ifeq ($(KAJO_ENGINE),ghostty)
 	cmp $(CLI) $(DESKTOP_BIN)/kajo-cli
+	rustc --edition 2024 --test Experiments/PersistentTerminal/validation/launch.rs -o .build/launch-tests
+	.build/launch-tests
 	KAJO_PROBE_OWN_SHELL=0 $(DESKTOP_BIN)/kajo --launch-probe
 	$(DESKTOP_BIN)/kajo --workspace-probe
 	$(DESKTOP_BIN)/kajo --repository-probe

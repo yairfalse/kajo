@@ -15,8 +15,7 @@ extension KajoApp {
     /// is the probes' `zsh -dfi`, so no startup file adds to it, or with
     /// KAJO_PROBE_OWN_SHELL=1 your own login shell, whose first output may come before its
     /// prompt. It fails if the launch did not bind the publication socket, or if the
-    /// shell launch was not requested before AppKit finished launching.
-    /// Report the kernel's child creation time, not that request time.
+    /// shell was not requested and created before AppKit finished launching.
     @MainActor
     func runLaunchProbe(began: Date, appKitFinished: Date) {
         let finished = Date()
@@ -64,12 +63,14 @@ extension KajoApp {
             // The usual launch binds the publication socket before the shell starts.
             var socket = stat()
             let socketPath = (ProcessInfo.processInfo.environment["KAJO_DATA_DIR"] ?? "") + "/socket"
+            let child = session.shellPID > 0 ? Self.processStart(session.shellPID) : nil
             if stat(socketPath, &socket) != 0 || socket.st_mode & S_IFMT != S_IFSOCK {
                 fputs("FAIL: The launch did not bind the publication socket.\n", stderr)
             } else if let requested = session.processStartedAt, requested >= appKitFinished {
                 fputs("FAIL: The first shell was requested after AppKit finished launching.\n", stderr)
-            } else if session.processStartedAt != nil, let firstFrame, session.shellPID > 0,
-                      let shell = Self.processStart(session.shellPID), let output = session.firstOutputAt,
+            } else if let child, child >= appKitFinished {
+                fputs("FAIL: The first shell started after AppKit finished launching.\n", stderr)
+            } else if session.processStartedAt != nil, let firstFrame, let shell = child, let output = session.firstOutputAt,
                       let shown = outputFrame() {
                 func ms(_ date: Date) -> Double { date.timeIntervalSince(started) * 1000 }
                 print(String(format: "Launch: main %.1f ms, launch handling %.1f to %.1f ms, shell started %.1f ms, "

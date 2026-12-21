@@ -46,6 +46,11 @@ fn sample(app: &str, expected: Option<&str>) -> io::Result<(String, f64)> {
         .recv_timeout(deadline.saturating_duration_since(Instant::now()))
         .map_err(io::Error::other)?
         .ok_or_else(|| io::Error::other("no launch output"))??;
+    let ms = output_ms(&line, expected)?;
+    Ok((line, ms))
+}
+
+fn output_ms(line: &str, expected: Option<&str>) -> io::Result<f64> {
     let (details, timing) = line
         .trim_end()
         .strip_prefix("Launch: ")
@@ -54,16 +59,26 @@ fn sample(app: &str, expected: Option<&str>) -> io::Result<(String, f64)> {
     if let Some(renderer) = expected
         && details.rsplit_once(", renderer ").map(|(_, r)| r) != Some(renderer)
     {
-        return Err(io::Error::other(format!(
-            "expected renderer {renderer} from {app}"
-        )));
+        return Err(io::Error::other(format!("expected renderer {renderer}")));
     }
-    let ms = timing
+    timing
         .strip_suffix(" ms")
         .and_then(|v| v.parse::<f64>().ok())
         .filter(|v| v.is_finite() && *v > 0.0)
-        .ok_or_else(|| io::Error::other("missing or invalid output frame"))?;
-    Ok((line, ms))
+        .ok_or_else(|| io::Error::other("missing or invalid output frame"))
+}
+
+#[test]
+fn strict_comparison_rejects_unlabelled_and_swapped_samples() {
+    let old = "Launch: main 7 ms, output frame 100 ms";
+    let baseline = "Launch: main 7 ms, renderer SwiftTerm, output frame 100 ms";
+    let candidate = "Launch: main 7 ms, renderer Ghostty, output frame 102 ms";
+    assert_eq!(output_ms(old, None).unwrap(), 100.0);
+    assert_eq!(output_ms(baseline, Some("SwiftTerm")).unwrap(), 100.0);
+    assert_eq!(output_ms(candidate, Some("Ghostty")).unwrap(), 102.0);
+    assert!(output_ms(old, Some("Ghostty")).is_err());
+    assert!(output_ms(baseline, Some("Ghostty")).is_err());
+    assert!(output_ms(candidate, Some("SwiftTerm")).is_err());
 }
 
 fn main() -> io::Result<()> {
