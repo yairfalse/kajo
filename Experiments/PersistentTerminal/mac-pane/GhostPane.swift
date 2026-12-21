@@ -520,6 +520,16 @@ final class GhostPane: NSView, NSTextInputClient {
                 .backgroundColor: NSColor(rgb: palette.background), .underlineStyle: NSUnderlineStyle.single.rawValue])
         }
         if traceReply != nil { traceCount += 1 }
+        // A later exposure of the same cut can be the first draw that
+        // actually covers text. Do not count an adjacent dirty rectangle.
+        if probingLaunch {
+            let now = Date()
+            if launchFirstFrame == nil { launchFirstFrame = now }
+            if screen.live, pid > 0, drawsText(screen, in: dirtyRect) {
+                launchOutputFrame = now
+                probingLaunch = false
+            }
+        }
         guard drawn != cut.id else { return }
         drawn = cut.id
         drawTime = DispatchTime.now().uptimeNanoseconds
@@ -529,18 +539,21 @@ final class GhostPane: NSView, NSTextInputClient {
             if dirtyRect.minY < painter.cell.height { traceHeader?(cut, traceDraw) }
         }
         if firstDraw == nil { firstDraw = drawTime }
-        if probingLaunch {
-            let now = Date()
-            if launchFirstFrame == nil { launchFirstFrame = now }
-            if screen.live, pid > 0, cut.text.enumerated().contains(where: { row, text in
-                let y = CGFloat(row) * painter.cell.height
-                return dirtyRect.minY < y + painter.cell.height && dirtyRect.maxY > y
-                    && !text.allSatisfy(\.isWhitespace)
-            }) {
-                launchOutputFrame = now
-                probingLaunch = false
+    }
+
+    private func drawsText(_ screen: Screen, in dirty: NSRect) -> Bool {
+        let cell = painter.cell
+        for (row, runs) in screen.lines.enumerated() {
+            for run in runs where run.flags & 32 == 0 {
+                for (offset, scalar) in run.text.unicodeScalars.enumerated() where !scalar.properties.isWhitespace {
+                    let column = run.x + (run.span == nil ? offset : 0)
+                    let rect = NSRect(x: CGFloat(column) * cell.width, y: CGFloat(row) * cell.height,
+                                      width: CGFloat(run.span ?? 1) * cell.width, height: cell.height)
+                    if dirty.intersects(rect) && needsToDraw(rect) { return true }
+                }
             }
         }
+        return false
     }
 
     @discardableResult

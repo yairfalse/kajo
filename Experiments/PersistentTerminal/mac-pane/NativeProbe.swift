@@ -569,6 +569,27 @@ extension KajoApp {
         }
     }
 
+    // Hold AppKit through initial publication. A direct shell must be able
+    // to read and publish the next output without waiting for the first draw.
+    private func checkStartupHandoff(_ session: TerminalSession) async throws {
+        let view = GhostPane(session: session, attach: nil)
+        view.session = nil
+        view.rebuild()
+        defer { view.worker.close() }
+        view.start("/bin/sh", ["-c", "read x; echo ready-42; read y"], "/private/tmp", [:])
+        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+        while view.worker.probeStats.handoffs == 0 && ContinuousClock.now < deadline { usleep(1000) }
+        guard view.worker.probeStats.handoffs > 0, view.worker.enqueue(["input": "go\r"]) else {
+            throw KajoError("Initial direct frame blocked the PTY worker behind AppKit")
+        }
+        while view.worker.probeStats.replaced == 0 && ContinuousClock.now < deadline { usleep(1000) }
+        guard view.worker.probeStats.replaced > 0, view.cut == nil else {
+            throw KajoError("Startup output did not replace the waiting initial frame")
+        }
+        try await wait("initial shell output") { view.content.contains("ready-42") }
+        print("PASS direct worker read startup output while AppKit was busy")
+    }
+
     private func verifyNative(_ window: NSWindow) async throws {
         let deck = model.terminals
         guard let origin = deck.active, let pane = origin.native else { throw KajoError("No native pane") }
@@ -577,6 +598,7 @@ extension KajoApp {
                 && window.occlusionState.contains(.visible) && pane.content.contains("%")
         }
         let pid = pane.pid
+        try await checkStartupHandoff(origin)
         guard origin.childDirectory == "/private/tmp", let start = Self.mainStarted else {
             throw KajoError("Wrong shell directory or no start time")
         }

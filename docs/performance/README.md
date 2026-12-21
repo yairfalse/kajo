@@ -71,6 +71,9 @@ Ghostty records acceptance of a nonblank grid and completion of an AppKit
 draw covering a nonblank row of a live shell with a PID. A blank initial
 grid is not output. These are renderer completion times, not scanout.
 The typing probe still uses SwiftTerm; it is not a Ghostty comparison.
+The early-launch check requires the shell request before AppKit finishes
+launching. The reported shell start is now the kernel's creation time for
+the child PID, not the request timestamp in the older baseline.
 
 ## Linux — Ubuntu 24.04.5 arm64 VM, 4 vCPU, 6 GB, GTK4/VTE 0.76
 
