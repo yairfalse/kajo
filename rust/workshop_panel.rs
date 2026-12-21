@@ -154,6 +154,17 @@ pub(crate) struct Panel {
 }
 
 impl Panel {
+    pub(crate) fn beside(&self, surface: &gtk::Overlay) -> gtk::Paned {
+        let split = gtk::Paned::new(gtk::Orientation::Horizontal);
+        split.set_start_child(Some(surface));
+        split.set_end_child(Some(&self.layout));
+        split.set_resize_start_child(true);
+        split.set_resize_end_child(false);
+        split.set_shrink_end_child(false);
+        split.set_vexpand(true);
+        split
+    }
+
     pub(crate) fn build() -> Self {
         let layout = gtk::Box::new(gtk::Orientation::Vertical, 8);
         layout.add_css_class("kajo-instrument");
@@ -171,10 +182,12 @@ impl Panel {
             line.append(&gtk::Label::new(Some(label)));
             let combo = gtk::ComboBoxText::new();
             combo.set_hexpand(true);
+            // Constrain the closed selector, not the list of alternatives.
+            // Two paths may differ only in their middle components.
+            combo.set_popup_fixed_width(false);
             for cell in combo.cells() {
                 if let Ok(text) = cell.downcast::<gtk::CellRendererText>() {
                     text.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
-                    text.set_max_width_chars(24);
                 }
             }
             combo.connect_changed(|combo| combo.set_tooltip_text(combo.active_text().as_deref()));
@@ -278,10 +291,25 @@ fn long_names_leave_room_for_the_terminal_beside_the_inspector() {
         panel.project.append_text(&"project ".repeat(50));
         panel.project.set_active(Some(0));
         panel.inspector.title.set_text(&path);
-        let (minimum, natural, _, _) = panel.layout.measure(gtk::Orientation::Horizontal, -1);
+        let terminal = gtk::Overlay::new();
+        let split = panel.beside(&terminal);
+        split.add_css_class("kajo-window");
+        let display = split.display();
+        let style = gtk::CssProvider::new();
+        let palette = kajo::theme::Palette::resolve(&Default::default());
+        style.load_from_data(&crate::chrome::css(&palette.chrome));
+        gtk::style_context_add_provider_for_display(
+            &display,
+            &style,
+            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+        split.allocate(900, 580, -1, None);
+        gtk::style_context_remove_provider_for_display(&display, &style);
         assert!(
-            minimum <= 450 && natural <= 450,
-            "panel widths {minimum}/{natural} in a 900px window"
+            terminal.width() >= 450 && panel.layout.width() >= 320,
+            "terminal {} / inspector {} in a 900px window",
+            terminal.width(),
+            panel.layout.width()
         );
         assert_eq!(panel.repo.active_id().as_deref(), Some(path.as_str()));
     });
