@@ -71,6 +71,10 @@ pub fn public_line(seed: &[u8; 32]) -> String {
 /// What a person typed as a machine's address, as [`Route::address`] takes it: a name or
 /// an IPv4 or IPv6 address, with port 22 unless one is given. An IPv6 address with a port
 /// needs brackets, as in `[2001:db8::7]:2222`; without them it is all address.
+///
+/// The returned form is the machine identity used by callers: IP addresses are
+/// canonical, DNS names are lowercase, and one final DNS root dot is removed. Thus
+/// equivalent spellings cannot become different saved machines or pinned keys.
 pub fn address(typed: &str) -> Result<String, String> {
     let typed = typed.trim();
     let port = |text: &str| {
@@ -105,9 +109,18 @@ pub fn address(typed: &str) -> Result<String, String> {
         && host
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'));
-    match host.parse::<std::net::Ipv6Addr>() {
-        Ok(_) => Ok(format!("[{host}]:{port}")),
-        Err(_) if name => Ok(format!("{host}:{port}")),
+    match host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V6(ip)) => Ok(format!("[{ip}]:{port}")),
+        Ok(std::net::IpAddr::V4(ip)) => Ok(format!("{ip}:{port}")),
+        Err(_) if name => {
+            // A single final dot is the DNS root, not a different machine. Reject
+            // empty or repeated root dots rather than silently rewriting them.
+            let host = host.strip_suffix('.').unwrap_or(host);
+            if host.is_empty() || host.ends_with('.') {
+                return Err("the address is a name or an IP address".into());
+            }
+            Ok(format!("{}:{port}", host.to_ascii_lowercase()))
+        }
         Err(_) => Err("the address is a name or an IP address".into()),
     }
 }

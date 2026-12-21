@@ -89,6 +89,15 @@ Older relays ignore the sequence, preserving repeat receipt support.
 Only a supporting pair answers `receipt-v1,history-v1`. An empty probe
 keeps its existing receipt-only answer. The CLI's 14-byte PAGE is unchanged.
 
+The interactive CLI sends `repeat-total-v1` with FEATURES envelope sequence
+2 to distinguish short PAGE errors from other commands. The relay keeps
+the receipt-only answer and prefixes generic command ERR diagnostics at
+sequence zero with `0x1f 0x03` for PAGE or `0x1f 0x04` for other commands.
+These tags never change control; busy and lost lease keep their existing
+tags. Short PAGE replies are ordered. Only a failure of the latest wanted
+page displaces the live status. Older relays ignore the opt-in; untagged
+errors are always displayed and may be ambiguous when commands overlap.
+
 Native PAGE is 22 bytes, little endian: ticket and sequence (u64 each),
 exclusive end row (u32), limit (u16, 1–32). Both position fields at MAX
 mean newest; otherwise the owner requires the exact sequence. The reply

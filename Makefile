@@ -117,6 +117,7 @@ phone-logic-test:
 	xcrun swiftc -swift-version 5 -warnings-as-errors \
 		Experiments/PersistentTerminal/client-app/Screen.swift \
 		Experiments/PersistentTerminal/client-app/SessionEvent.swift \
+		Experiments/PersistentTerminal/phone-app/MachineStore.swift \
 		Experiments/PersistentTerminal/phone-app/Composing.swift \
 		Experiments/PersistentTerminal/phone-app/ComposingTests.swift -o .build/phone-logic-test
 	.build/phone-logic-test
@@ -138,6 +139,7 @@ phone-app: phone-logic-test
 		-I Experiments/PersistentTerminal/client-binding/include \
 		Experiments/PersistentTerminal/phone-app/main.swift \
 		Experiments/PersistentTerminal/phone-app/Look.swift \
+		Experiments/PersistentTerminal/phone-app/MachineStore.swift \
 		Experiments/PersistentTerminal/phone-app/Machines.swift \
 		Experiments/PersistentTerminal/phone-app/Composing.swift \
 		Experiments/PersistentTerminal/phone-app/Dictation.swift \

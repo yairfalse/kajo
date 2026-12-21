@@ -4,6 +4,43 @@
 import Foundation
 import CoreText
 
+private final class MemoryMachineStorage {
+    var values: [String: Data] = [:]
+    var shortcutWrites = 0
+    var failWrites = false
+    var failingKey: String?
+}
+
+private func memoryMachineStore(
+    _ storage: MemoryMachineStorage,
+    canonicalize: @escaping (String) throws -> String = { $0 }
+) -> MachineStore {
+    MachineStore(
+        read: { storage.values[$0] },
+        store: { key, data in
+            if key == MachineStore.lastTerminalKey { storage.shortcutWrites += 1 }
+            if storage.failWrites || storage.failingKey == key { throw MachineStoreError.saveFailed(key) }
+            if let data {
+                storage.values[key] = data
+            } else {
+                storage.values.removeValue(forKey: key)
+            }
+        },
+        canonicalize: canonicalize
+    )
+}
+
+private func canonicalTestAddress(_ typed: String) throws -> String {
+    switch typed {
+    case "::1", "0:0:0:0:0:0:0:1", "[::1]:22", "[0:0:0:0:0:0:0:1]:22":
+        return "[::1]:22"
+    case "BOXI.EXAMPLE", "boxi.example", "BOXI.EXAMPLE.", "boxi.example:22":
+        return "boxi.example:22"
+    default:
+        return typed
+    }
+}
+
 struct Failure: Error {
     let why: String
 }
@@ -980,6 +1017,41 @@ enum PhoneLogicTests {
             check(b.composing.again == 1, "\(String(describing: b.composing.again))")
         }
 
+        test("a live screen retires offline notes but not outstanding receipt warnings") {
+            for kind in ["local", "request", "return", "written-return", "partial", "uncertain"] {
+                let b = Bench.live()
+                b.draft = kind == "return" ? "" : "demo"
+                if kind == "return" { b.ask(.enter) }
+                if kind == "written-return" {
+                    b.granted()
+                    b.ask(.enter)
+                    b.take(["event": "receipt", "state": "written"])
+                }
+                if kind == "request" { b.ask(.text(b.draft)) }
+                if kind == "partial" || kind == "uncertain" {
+                    b.granted()
+                    b.ask(.text(b.draft))
+                    b.take(["event": "receipt", "written": 2, "of": 4,
+                            "state": kind == "partial" ? "partly-written" : "may-have-been-sent"])
+                }
+                let outcome = b.composing.outcome
+                let actions = b.acts
+                if kind != "return" { b.take(["event": "screen", "status": "last-seen"]) }
+                b.take(["event": "disconnected"])
+                b.composing.trying()
+                b.take(["event": "screen", "status": "live"])
+                b.take(["event": "role", "role": "observer"])
+                check(b.composing.free && !b.composing.controller && b.acts == actions, "unexpected retry")
+                if kind == "partial" || kind == "uncertain" || kind == "written-return" {
+                    check(!outcome.isEmpty && b.composing.outcome == outcome, "lost \(kind) receipt")
+                } else {
+                    check(!b.composing.outcome.contains("Offline") && !b.composing.outcome.contains("Asking"),
+                          "\(kind): \(b.composing.outcome)")
+                    check(kind == "return" || b.draft == "demo", "draft lost")
+                }
+            }
+        }
+
         test("a connection that could not be made is tried again too") {
             let b = Bench()
             b.take(["event": "failed", "retry": "backoff", "why": "open: could not connect: No route to host"])
@@ -1137,12 +1209,24 @@ enum PhoneLogicTests {
         }
 
         test("only a list the machine read in full, with every entry shown, counts as whole") {
+            for (value, whole) in [("false", true), ("true", false), ("0", false), ("1", false), ("null", false)] {
+                let json = Data(#"{"list":{"terminals":[],"partial":\#(value),"warnings":[]}}"#.utf8)
+                let reply = try! JSONSerialization.jsonObject(with: json) as! [String: Any]
+                check(Listing.read(reply).whole == whole, "incorrect list completeness for \(value)")
+            }
             let one: [String: Any] = ["handle": "a:b:c"]
             check(Listing.read(["list": ["terminals": [one], "partial": false]]).whole, "a full list")
             check(Listing.read(["list": ["terminals": [], "partial": false]]).whole, "an empty machine is whole too")
             check(!Listing.read(["error": "the host refused the key"]).whole, "an error")
             check(!Listing.read(["nothing": 1]).whole, "not a list")
             check(!Listing.read(["list": ["terminals": [one], "partial": true]]).whole, "partial")
+            for list: [String: Any] in [
+                ["terminals": []], ["terminals": [], "partial": "unknown"],
+                ["terminals": [], "partial": false, "warnings": "missing"],
+            ] {
+                let result = Listing.read(["list": list])
+                check(!result.whole && !result.note.isEmpty, "missing completeness was counted as empty")
+            }
             check(!Listing.read(["list": ["terminals": [one, ["name": "lost"]]]]).whole, "an entry not shown")
             check(!Listing.read(["list": ["terminals": [one], "warnings": ["w"]]]).whole, "a warning")
         }
@@ -1160,6 +1244,225 @@ enum PhoneLogicTests {
             let tail = Listing.tail(rows, most: 3)
             check(tail.first == "a[31mbc", "\(tail.first ?? "")")
             check(tail.last?.count == 400, "\(tail.last?.count ?? 0)")
+        }
+
+        test("machine storage canonicalizes legacy identities for warnings and last terminal") {
+            let storage = MemoryMachineStorage()
+            storage.values[MachineStore.machinesKey] = try! JSONEncoder().encode([
+                Machine(address: "0:0:0:0:0:0:0:1", user: "alice", hostKey: "old"),
+                Machine(address: "BOXI.EXAMPLE.", user: "bob", hostKey: "same"),
+            ])
+            storage.values[MachineStore.lastTerminalKey] = try! JSONEncoder().encode(
+                LastTerminal(
+                    address: "[0:0:0:0:0:0:0:1]:22", user: "alice", handle: "h", name: "n",
+                    at: Date(timeIntervalSince1970: 1)))
+            let store = memoryMachineStore(storage, canonicalize: canonicalTestAddress)
+            let machines = try! store.all()
+            check(
+                machines.map { $0.address } == ["[::1]:22", "boxi.example:22"],
+                "legacy addresses were not canonicalized: \(machines)")
+            check(
+                try! store.keyChanged(for: Machine(address: "::1", user: "bob", hostKey: "new")),
+                "an equivalent IPv6 spelling hid a changed key")
+            check(
+                !(try! store.keyChanged(for: Machine(address: "boxi.example", user: "alice", hostKey: "same"))),
+                "an equivalent DNS spelling invented a changed key")
+            if let last = try! store.last() {
+                check(
+                    last.last.address == "[::1]:22" && last.machine.address == "[::1]:22",
+                    "last terminal did not use the canonical identity")
+            } else {
+                check(false, "last terminal was lost during canonicalization")
+            }
+        }
+
+        test("replacing a host key updates every user and forget revokes the machine") {
+            let storage = MemoryMachineStorage()
+            storage.values[MachineStore.machinesKey] = try! JSONEncoder().encode([
+                Machine(address: "0:0:0:0:0:0:0:1", user: "alice", hostKey: "old"),
+            ])
+            storage.values[MachineStore.lastTerminalKey] = try! JSONEncoder().encode(
+                LastTerminal(
+                    address: "::1", user: "alice", handle: "h", name: "n",
+                    at: Date(timeIntervalSince1970: 1)))
+            let store = memoryMachineStore(storage, canonicalize: canonicalTestAddress)
+            let offered = Machine(address: "::1", user: "bob", hostKey: "new")
+            try! store.pin(offered)
+            try! store.pin(offered)
+            let machines = try! store.all()
+            check(machines.count == 2, "pin duplicated a user: \(machines)")
+            check(
+                machines.first { $0.user == "alice" }?.hostKey == "new"
+                    && machines.first { $0.user == "bob" }?.hostKey == "new",
+                "replacement left an old key trusted: \(machines)")
+            try! store.forget(Machine(address: "[::1]:22", user: "alice", hostKey: "new"))
+            check(try! store.all().isEmpty, "forget left another user's key behind")
+            check(storage.values[MachineStore.lastTerminalKey] == nil, "forget left a last-terminal shortcut")
+        }
+
+        test("corrupt machine data and failed writes never become an empty store or a silent save") {
+            let storage = MemoryMachineStorage()
+            let corrupt = Data("not json".utf8)
+            storage.values[MachineStore.machinesKey] = corrupt
+            let store = memoryMachineStore(storage, canonicalize: canonicalTestAddress)
+            do {
+                _ = try store.all()
+                check(false, "corrupt data was accepted as a machine list")
+            } catch {
+                check(true, "corrupt data was reported")
+            }
+            do {
+                try store.pin(Machine(address: "::1", user: "bob", hostKey: "new"))
+                check(false, "a pin overwrote corrupt data")
+            } catch {
+                check(true, "a pin was blocked by corrupt data")
+            }
+            check(storage.values[MachineStore.machinesKey] == corrupt, "failed pin changed the stored bytes")
+            storage.values.removeValue(forKey: MachineStore.machinesKey)
+            storage.failWrites = true
+            do {
+                try store.save([Machine(address: "::1", user: "bob", hostKey: "new")])
+                check(false, "a failed write was reported as success")
+            } catch {
+                check(true, "a failed write was reported")
+            }
+            check(storage.values[MachineStore.machinesKey] == nil, "failed write published data")
+        }
+
+        test("unexpected defaults types are not missing records") {
+            let suite = "kajo.tests.\(UUID().uuidString)"
+            let defaults = UserDefaults(suiteName: suite)!
+            defer { defaults.removePersistentDomain(forName: suite) }
+            defaults.set("wrong type", forKey: MachineStore.machinesKey)
+            let store = MachineStore(defaults: defaults) { $0 }
+            let machine = Machine(address: "lab", user: "a", hostKey: "one")
+            check((try? store.all()) == nil, "invalid type treated as empty")
+            check((try? store.pin(machine)) == nil, "invalid type overwritten")
+            check(defaults.string(forKey: MachineStore.machinesKey) == "wrong type", "original lost")
+        }
+
+        test("equivalent saved addresses cannot select a conflicting record by order") {
+            let storage = MemoryMachineStorage()
+            let store = memoryMachineStore(storage, canonicalize: canonicalTestAddress)
+            let a = Machine(address: "BOXI.EXAMPLE.", user: "a", hostKey: "one")
+            let b = Machine(address: "boxi.example:22", user: "a", hostKey: "two")
+            let other = Machine(address: "other", user: "b", hostKey: "three")
+            try! store.pin(b)
+            try! store.keepLast(b, handle: "h", name: "test")
+            for rows in [[a, b, other], [b, a, other]] {
+                storage.values[MachineStore.machinesKey] = try! JSONEncoder().encode(rows)
+                let catalog = try! store.catalog()
+                check(catalog.machines == [other] && catalog.conflicts == [b.address], "ambiguous machine exposed")
+                check(try! store.last() == nil, "shortcut chose by array order")
+                check(try! store.keyChanged(for: b), "replacement warning lost")
+                try! store.pin(b)
+                check(try! store.last()?.machine == b, "explicit comparison did not resolve conflict")
+            }
+            try! store.save([b, b, other])
+            check(try! store.all() == [b, other], "duplicate login remained")
+            var another = a
+            another.user = "another"
+            try! store.save([b, another, other])
+            check(try! store.catalog().machines == [other], "conflict hidden by different login")
+            try! store.pin(b)
+            check(try! store.catalog().machines.count == 3, "replacement dropped other logins")
+        }
+
+        test("a failed shortcut write retries on the next usable screen and succeeds just once") {
+            let storage = MemoryMachineStorage()
+            let store = memoryMachineStore(storage)
+            let machine = Machine(address: "lab", user: "a", hostKey: "one")
+            try! store.pin(machine)
+            try! store.keepLast(machine, handle: "previous", name: "Previous")
+            var visit = ShortcutVisit()
+            storage.failingKey = MachineStore.lastTerminalKey
+            visit.record(in: store, machine: machine, handle: "current", name: "Current")
+            check(visit.error != nil, "failed shortcut write was hidden")
+            check(try! store.last()?.last.handle == "previous", "failed write lost the previous shortcut")
+            storage.failingKey = nil
+            for _ in 0..<10 {
+                visit.record(in: store, machine: machine, handle: "current", name: "Current")
+            }
+            check(visit.error == nil, "recovered shortcut still reports failure")
+            check(try! store.last()?.last.handle == "current", "shortcut did not recover")
+            check(storage.shortcutWrites == 3, "expected seed, failure and one successful retry")
+        }
+
+        test("a persistent shortcut failure is throttled until time passes or the watch reconnects") {
+            let storage = MemoryMachineStorage()
+            let store = memoryMachineStore(storage)
+            let machine = Machine(address: "lab", user: "a", hostKey: "one")
+            try! store.pin(machine)
+            var visit = ShortcutVisit()
+            storage.failingKey = MachineStore.lastTerminalKey
+            for _ in 0..<100 {
+                visit.record(in: store, machine: machine, handle: "h", name: "Current", now: 0)
+            }
+            check(storage.shortcutWrites == 2, "retried at frame rate")
+            visit.record(in: store, machine: machine, handle: "h", name: "Current", now: 15)
+            check(storage.shortcutWrites == 3, "never retried during a long visit")
+            storage.failingKey = nil
+            visit.reconnecting()
+            visit.record(in: store, machine: machine, handle: "h", name: "Current", now: 16)
+            check(try! store.last()?.last.handle == "h", "reconnect did not retry")
+            visit.reconnecting()
+            visit.record(in: store, machine: machine, handle: "h", name: "Current", now: 17)
+            check(storage.shortcutWrites == 4, "reconnect rewrote a saved shortcut")
+        }
+
+        test("forget during shortcut backoff retires the visit even if the login is pinned again") {
+            let storage = MemoryMachineStorage()
+            let store = memoryMachineStore(storage)
+            let machine = Machine(address: "lab", user: "a", hostKey: "one")
+            try! store.pin(machine)
+            var visit = ShortcutVisit()
+            storage.failingKey = MachineStore.lastTerminalKey
+            for _ in 0..<2 {
+                visit.record(in: store, machine: machine, handle: "late", name: "Old", now: 0)
+            }
+            storage.failingKey = nil
+            try! store.forget(machine)
+            visit.record(in: store, machine: machine, handle: "late", name: "Old", now: 1)
+            try! store.pin(machine)
+            try! store.keepLast(machine, handle: "new", name: "Current")
+            visit.record(in: store, machine: machine, handle: "late", name: "Old", now: 20)
+            check(try! store.last()?.last.handle == "new", "retired visit overwrote current shortcut")
+        }
+
+        test("a late screen for a removed login cannot replace the last terminal") {
+            let store = memoryMachineStore(MemoryMachineStorage())
+            let old = Machine(address: "lab", user: "a", hostKey: "one")
+            let current = Machine(address: "other", user: "b", hostKey: "two")
+            try! store.pin(old)
+            try! store.pin(current)
+            try! store.keepLast(current, handle: "new", name: "Current")
+            try! store.forget(old)
+            check((try? store.keepLast(old, handle: "late", name: "Old")) == nil, "saved a removed login")
+            var visit = ShortcutVisit()
+            visit.record(in: store, machine: old, handle: "late", name: "Old")
+            try! store.pin(old)
+            visit.reconnecting()
+            visit.record(in: store, machine: old, handle: "late", name: "Old")
+            check(try! store.last()?.last.handle == "new", "late frame overwrote current shortcut")
+        }
+
+        test("forget never strands a shortcut and tolerates a broken recent entry") {
+            let storage = MemoryMachineStorage()
+            let store = memoryMachineStore(storage)
+            let a = Machine(address: "lab", user: "a", hostKey: "one")
+            try! store.pin(a)
+            try! store.keepLast(a, handle: "h", name: "test")
+            for key in [MachineStore.lastTerminalKey, MachineStore.machinesKey] {
+                storage.failingKey = key
+                check((try? store.forget(a)) == nil, "failure was hidden")
+                check(try! store.last()?.machine == a, "failed forget left inconsistent storage")
+                storage.failingKey = nil
+                try! store.pin(a)
+            }
+            storage.values[MachineStore.lastTerminalKey] = Data("bad".utf8)
+            check((try? store.forget(a)) != nil, "damaged shortcut blocked forget")
+            check(try! store.all().isEmpty, "machine still there")
+            check(storage.values[MachineStore.lastTerminalKey] == nil, "unreadable shortcut retained")
         }
 
         print(failures == 0 ? "phone logic: all passed" : "phone logic: \(failures) failed")
