@@ -10,7 +10,7 @@ use std::{
 
 const N: usize = 20;
 
-fn sample(app: &str) -> io::Result<(String, f64)> {
+fn sample(app: &str, expected: Option<&str>) -> io::Result<(String, f64)> {
     let mut child = Command::new(app)
         .arg("--launch-probe")
         .env_remove("KAJO_PROBE_OWN_SHELL")
@@ -46,11 +46,20 @@ fn sample(app: &str) -> io::Result<(String, f64)> {
         .recv_timeout(deadline.saturating_duration_since(Instant::now()))
         .map_err(io::Error::other)?
         .ok_or_else(|| io::Error::other("no launch output"))??;
-    let ms = line
+    let (details, timing) = line
         .trim_end()
         .strip_prefix("Launch: ")
         .and_then(|s| s.rsplit_once(", output frame "))
-        .and_then(|(_, s)| s.strip_suffix(" ms"))
+        .ok_or_else(|| io::Error::other("missing output frame"))?;
+    if let Some(renderer) = expected
+        && details.rsplit_once(", renderer ").map(|(_, r)| r) != Some(renderer)
+    {
+        return Err(io::Error::other(format!(
+            "expected renderer {renderer} from {app}"
+        )));
+    }
+    let ms = timing
+        .strip_suffix(" ms")
         .and_then(|v| v.parse::<f64>().ok())
         .filter(|v| v.is_finite() && *v > 0.0)
         .ok_or_else(|| io::Error::other("missing or invalid output frame"))?;
@@ -59,10 +68,18 @@ fn sample(app: &str) -> io::Result<(String, f64)> {
 
 fn main() -> io::Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
-    let [base, candidate, limit] = args.as_slice() else {
-        return Err(io::Error::other("usage: launch BASE CANDIDATE MARGIN_MS"));
+    let (paths, renderers) = match args.as_slice() {
+        [_, _, _] => (&args[..], [None, None]),
+        [_, _, _, mode] if mode == "--ghostty" => {
+            (&args[..3], [Some("SwiftTerm"), Some("Ghostty")])
+        }
+        _ => {
+            return Err(io::Error::other(
+                "usage: launch BASE CANDIDATE MARGIN_MS [--ghostty]",
+            ));
+        }
     };
-    let margin = limit
+    let margin = paths[2]
         .parse::<f64>()
         .ok()
         .filter(|n| n.is_finite() && *n >= 0.0)
@@ -72,7 +89,7 @@ fn main() -> io::Result<()> {
         let mut times = [[0.0; N]; 2];
         for i in 0..=N {
             for side in [i % 2, 1 - i % 2] {
-                let (line, ms) = sample([base, candidate][side])?;
+                let (line, ms) = sample(&paths[side], renderers[side])?;
                 println!("{round},{i},{side},{}", line.trim_end());
                 if i > 0 {
                     times[side][i - 1] = ms;

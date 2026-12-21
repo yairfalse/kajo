@@ -7,7 +7,7 @@ import SwiftTerm
 /// menu bar and the keyboard.
 extension KajoApp {
     /// `--launch-probe`: times, from the kernel starting this process, the shell starting,
-    /// the first terminal frame, the shell's first output once SwiftTerm has parsed it, and
+    /// the first terminal frame, the shell's first output, and
     /// the first frame completed after that output (the output frame). A frame already being
     /// drawn when the output came can complete after it without showing it, so the output
     /// can appear up to one frame later than the output frame. The launch takes the usual
@@ -20,27 +20,41 @@ extension KajoApp {
     func runLaunchProbe(began: Date, appKitFinished: Date) {
         let finished = Date()
         NSApplication.shared.activate(ignoringOtherApps: true)
-        let frames = OSAllocatedUnfairLock(initialState: [Date]())
-        TerminalView.onFramePresented = {
-            let now = Date()
-            frames.withLock { if $0.count < 256 { $0.append(now) } }
-        }
         guard let session = model.terminals.active, let started = Self.processStart(),
               let main = Self.mainStarted else {
             fputs("FAIL: The launch probe has no shell or no start time.\n", stderr)
             exit(1)
         }
+#if KAJO_NATIVE
+        guard let pane = session.native, !session.hosted else {
+            fputs("FAIL: Expected a direct Ghostty pane for the launch probe.\n", stderr)
+            exit(1)
+        }
+        let renderer = "Ghostty"
+        func outputFrame() -> Date? { pane.launchOutputFrame }
+#else
+        let renderer = "SwiftTerm"
+        let frames = OSAllocatedUnfairLock(initialState: [Date]())
+        TerminalView.onFramePresented = {
+            let now = Date()
+            frames.withLock { if $0.count < 256 { $0.append(now) } }
+        }
+        func outputFrame() -> Date? {
+            guard let output = session.firstOutputAt else { return nil }
+            return frames.withLock { $0.first { $0 > output } }
+        }
+#endif
         Task { @MainActor in
-            @MainActor func outputFrame() -> Date? {
-                guard let output = session.firstOutputAt else { return nil }
-                return frames.withLock { $0.first { $0 > output } }
-            }
             let deadline = ContinuousClock.now.advanced(by: .seconds(4))
             while outputFrame() == nil && ContinuousClock.now < deadline {
                 try? await Task.sleep(for: .milliseconds(10))
             }
+#if KAJO_NATIVE
+            let firstFrame = pane.launchFirstFrame
+#else
             TerminalView.onFramePresented = nil
             let firstFrame = frames.withLock { $0.first }
+#endif
             var status: Int32 = 1
             // The usual launch binds the publication socket before the shell starts.
             var socket = stat()
@@ -53,7 +67,7 @@ extension KajoApp {
                       let shown = outputFrame() {
                 func ms(_ date: Date) -> Double { date.timeIntervalSince(started) * 1000 }
                 print(String(format: "Launch: main %.1f ms, launch handling %.1f to %.1f ms, shell started %.1f ms, "
-                             + "first frame %.1f ms, shell output %.1f ms, output frame %.1f ms",
+                             + "first frame %.1f ms, shell output %.1f ms, renderer \(renderer), output frame %.1f ms",
                              ms(main), ms(began), ms(finished), ms(shell), ms(firstFrame), ms(output), ms(shown)))
                 status = 0
             } else {
@@ -61,7 +75,7 @@ extension KajoApp {
                     : firstFrame == nil ? "No terminal frame was drawn"
                     : session.firstOutputAt == nil ? "The shell printed nothing"
                     : "No frame was drawn after the shell's output"
-                let screen = session.terminal.isOnScreen ? "" : " The window is off screen."
+                let screen = session.surface.window?.occlusionState.contains(.visible) == true ? "" : " The window is off screen."
                 fputs("FAIL: \(missing) within 4 seconds of launch.\(screen)\n", stderr)
             }
             model.terminals.stopAll()

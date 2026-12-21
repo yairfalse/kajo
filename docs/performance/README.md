@@ -61,6 +61,17 @@ driver alternates AB/BA with fresh profiles and `zsh -dfi`; each line is
 round, pair (0 = discarded warm-up), side (A=0), original timing line.
 Run the last two probes on each build in both orders.
 
+For the Apple silicon comparison, build both packages from one checkout
+and set `a` and `b` to the extracted SwiftTerm and Ghostty executables.
+Run `.build/launch "$a" "$b" 10 --ghostty` to require the expected
+renderer in every sample, including warm-ups. Older Ghostty builds
+forced SwiftTerm for this probe and cannot supply candidate measurements.
+SwiftTerm records first parse and the next completed renderer frame.
+Ghostty records acceptance of a nonblank grid and completion of an AppKit
+draw covering a nonblank row of a live shell with a PID. A blank initial
+grid is not output. These are renderer completion times, not scanout.
+The typing probe still uses SwiftTerm; it is not a Ghostty comparison.
+
 ## Linux — Ubuntu 24.04.5 arm64 VM, 4 vCPU, 6 GB, GTK4/VTE 0.76
 
 For the later experimental pane on Fedora x86_64, see

@@ -250,6 +250,9 @@ final class GhostPane: NSView, NSTextInputClient {
     private(set) var drawn: UInt64 = 0
     private(set) var drawTime: UInt64 = 0
     private(set) var firstDraw: UInt64?
+    private var probingLaunch = Probe.current == .launch
+    private(set) var launchFirstFrame: Date?
+    private(set) var launchOutputFrame: Date?
     // Only the native probe supplies these monotonic timestamps. The first
     // draw of a frame, not a later exposure, ends an echo measurement.
     var traceReply: (returned: UInt64, decoded: UInt64, accepted: UInt64)?
@@ -389,7 +392,10 @@ final class GhostPane: NSView, NSTextInputClient {
             shape = pointer
             window?.invalidateCursorRects(for: self)
         }
-        session?.receivedOutput()
+        // The worker can publish an empty initial grid before any PTY bytes.
+        if !probingLaunch || next.text.contains(where: { !$0.allSatisfy(\.isWhitespace) }) {
+            session?.receivedOutput()
+        }
         if attach == nil, let title = event["title"] as? String { session?.onTitle?(title) }
         // ScreenFrame validated the delta indices in increasing order.
         // Include both cursor rows, even on a cursor-only hosted frame.
@@ -523,6 +529,18 @@ final class GhostPane: NSView, NSTextInputClient {
             if dirtyRect.minY < painter.cell.height { traceHeader?(cut, traceDraw) }
         }
         if firstDraw == nil { firstDraw = drawTime }
+        if probingLaunch {
+            let now = Date()
+            if launchFirstFrame == nil { launchFirstFrame = now }
+            if screen.live, pid > 0, cut.text.enumerated().contains(where: { row, text in
+                let y = CGFloat(row) * painter.cell.height
+                return dirtyRect.minY < y + painter.cell.height && dirtyRect.maxY > y
+                    && !text.allSatisfy(\.isWhitespace)
+            }) {
+                launchOutputFrame = now
+                probingLaunch = false
+            }
+        }
     }
 
     @discardableResult

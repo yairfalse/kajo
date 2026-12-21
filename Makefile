@@ -385,6 +385,7 @@ test-desktop: build .build/kajo-tests
 test-terminal: build
 ifeq ($(KAJO_ENGINE),ghostty)
 	cmp $(CLI) $(DESKTOP_BIN)/kajo-cli
+	KAJO_PROBE_OWN_SHELL=0 $(DESKTOP_BIN)/kajo --launch-probe
 	$(DESKTOP_BIN)/kajo --workspace-probe
 	$(DESKTOP_BIN)/kajo --repository-probe
 	$(DESKTOP_BIN)/kajo --shortcut-probe
