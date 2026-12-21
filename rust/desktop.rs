@@ -414,11 +414,24 @@ mod tests {
             let shown = palette.shown();
             let titles: Vec<_> = shown.iter().map(|(title, _)| title.as_str()).collect();
             assert_eq!(titles, ["live-repo", "recent-repo", "Choose Folder…"]);
+            // TMPDIR may be a private build directory inside the user's home.
+            let shown_root = std::env::var_os("HOME")
+                .and_then(|home| root.strip_prefix(home).ok())
+                .map_or_else(
+                    || root.clone(),
+                    |relative| std::path::Path::new("~").join(relative),
+                );
             assert_eq!(
                 shown[0].1,
-                format!("main · {} · Open in a shell", live.display())
+                format!(
+                    "main · {}/live-repo · Open in a shell",
+                    shown_root.display()
+                )
             );
-            assert_eq!(shown[1].1, format!("main · {} · Recent", recent.display()));
+            assert_eq!(
+                shown[1].1,
+                format!("main · {}/recent-repo · Recent", shown_root.display())
+            );
             palette.activate_row(1);
             assert_eq!(*opened.borrow(), [recent.to_str().unwrap()]);
             assert!(!palette.is_open());
