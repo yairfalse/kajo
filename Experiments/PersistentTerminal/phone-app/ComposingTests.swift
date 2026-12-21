@@ -6,6 +6,7 @@ import CoreText
 
 private final class MemoryMachineStorage {
     var values: [String: Data] = [:]
+    var shortcutWrites = 0
     var failWrites = false
     var failingKey: String?
 }
@@ -17,6 +18,7 @@ private func memoryMachineStore(
     MachineStore(
         read: { storage.values[$0] },
         store: { key, data in
+            if key == MachineStore.lastTerminalKey { storage.shortcutWrites += 1 }
             if storage.failWrites || storage.failingKey == key { throw MachineStoreError.saveFailed(key) }
             if let data {
                 storage.values[key] = data
@@ -1366,6 +1368,67 @@ enum PhoneLogicTests {
             check(try! store.catalog().machines.count == 3, "replacement dropped other logins")
         }
 
+        test("a failed shortcut write retries on the next usable screen and succeeds just once") {
+            let storage = MemoryMachineStorage()
+            let store = memoryMachineStore(storage)
+            let machine = Machine(address: "lab", user: "a", hostKey: "one")
+            try! store.pin(machine)
+            try! store.keepLast(machine, handle: "previous", name: "Previous")
+            var visit = ShortcutVisit()
+            storage.failingKey = MachineStore.lastTerminalKey
+            visit.record(in: store, machine: machine, handle: "current", name: "Current")
+            check(visit.error != nil, "failed shortcut write was hidden")
+            check(try! store.last()?.last.handle == "previous", "failed write lost the previous shortcut")
+            storage.failingKey = nil
+            for _ in 0..<10 {
+                visit.record(in: store, machine: machine, handle: "current", name: "Current")
+            }
+            check(visit.error == nil, "recovered shortcut still reports failure")
+            check(try! store.last()?.last.handle == "current", "shortcut did not recover")
+            check(storage.shortcutWrites == 3, "expected seed, failure and one successful retry")
+        }
+
+        test("a persistent shortcut failure is throttled until time passes or the watch reconnects") {
+            let storage = MemoryMachineStorage()
+            let store = memoryMachineStore(storage)
+            let machine = Machine(address: "lab", user: "a", hostKey: "one")
+            try! store.pin(machine)
+            var visit = ShortcutVisit()
+            storage.failingKey = MachineStore.lastTerminalKey
+            for _ in 0..<100 {
+                visit.record(in: store, machine: machine, handle: "h", name: "Current", now: 0)
+            }
+            check(storage.shortcutWrites == 2, "retried at frame rate")
+            visit.record(in: store, machine: machine, handle: "h", name: "Current", now: 15)
+            check(storage.shortcutWrites == 3, "never retried during a long visit")
+            storage.failingKey = nil
+            visit.reconnecting()
+            visit.record(in: store, machine: machine, handle: "h", name: "Current", now: 16)
+            check(try! store.last()?.last.handle == "h", "reconnect did not retry")
+            visit.reconnecting()
+            visit.record(in: store, machine: machine, handle: "h", name: "Current", now: 17)
+            check(storage.shortcutWrites == 4, "reconnect rewrote a saved shortcut")
+        }
+
+        test("forget during shortcut backoff retires the visit even if the login is pinned again") {
+            let storage = MemoryMachineStorage()
+            let store = memoryMachineStore(storage)
+            let machine = Machine(address: "lab", user: "a", hostKey: "one")
+            try! store.pin(machine)
+            var visit = ShortcutVisit()
+            storage.failingKey = MachineStore.lastTerminalKey
+            for _ in 0..<2 {
+                visit.record(in: store, machine: machine, handle: "late", name: "Old", now: 0)
+            }
+            storage.failingKey = nil
+            try! store.forget(machine)
+            visit.record(in: store, machine: machine, handle: "late", name: "Old", now: 1)
+            try! store.pin(machine)
+            try! store.keepLast(machine, handle: "new", name: "Current")
+            visit.record(in: store, machine: machine, handle: "late", name: "Old", now: 20)
+            check(try! store.last()?.last.handle == "new", "retired visit overwrote current shortcut")
+        }
+
         test("a late screen for a removed login cannot replace the last terminal") {
             let store = memoryMachineStore(MemoryMachineStorage())
             let old = Machine(address: "lab", user: "a", hostKey: "one")
@@ -1375,7 +1438,11 @@ enum PhoneLogicTests {
             try! store.keepLast(current, handle: "new", name: "Current")
             try! store.forget(old)
             check((try? store.keepLast(old, handle: "late", name: "Old")) == nil, "saved a removed login")
+            var visit = ShortcutVisit()
+            visit.record(in: store, machine: old, handle: "late", name: "Old")
             try! store.pin(old)
+            visit.reconnecting()
+            visit.record(in: store, machine: old, handle: "late", name: "Old")
             check(try! store.last()?.last.handle == "new", "late frame overwrote current shortcut")
         }
 

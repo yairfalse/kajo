@@ -1414,15 +1414,41 @@ fn a_soft_wrap_does_not_change_cli_underlining() {
 }
 const PASTE_START: &[u8] = b"\x1b[200~";
 const PASTE_END: &[u8] = b"\x1b[201~";
+const MOUSE_START: &[u8] = b"\x1b[<";
+const MOUSE_LIMIT: usize = 40;
+
+fn mouse_fields(body: &[u8]) -> Option<(u8, u16, u16)> {
+    let mut fields = std::str::from_utf8(body).ok()?.split(';');
+    let button = fields.next()?.parse().ok()?;
+    let x = fields.next()?.parse().ok()?;
+    let y = fields.next()?.parse().ok()?;
+    (button <= 127 && fields.next().is_none()).then_some((button, x, y))
+}
+
+const ESCAPE_KEYS: &[(&[u8], &[u8])] = &[
+    (PASTE_START, b"paste-start"),
+    (PASTE_END, b"paste-end"),
+    (b"\x1b[A", b"A"),
+    (b"\x1b[B", b"B"),
+    (b"\x1b[C", b"C"),
+    (b"\x1b[D", b"D"),
+    (b"\x1b[H", b"H"),
+    (b"\x1b[F", b"F"),
+];
 
 enum Escaped {
     Draft(Draft, Option<submit::Shown>),
-    History,
+    // Number of pending bytes read while history owned the key.
+    History(usize),
+    // The timer already acted on Esc. Only a paste can reclaim it.
+    ExpiredHistory,
 }
 
 #[derive(Default)]
 struct Keys {
     pending: Vec<u8>,
+    // History owns this prefix. Suppress it only if the page goes away.
+    retired: usize,
     prefix: bool,
     paste: bool,
     // A standalone Esc cancels immediately. Only an exact continuation of
@@ -1445,27 +1471,36 @@ impl Keys {
         self.prefix = false;
         if !self.draft_marker(draft_open) {
             self.pending.clear();
+            self.retired = 0;
         }
         self.paste &= draft_open || self.history_paste;
     }
 
     fn needs_timeout(&self, history: bool, draft_open: bool) -> bool {
+        // A history-owned control sequence or recognized SGR report is
+        // no longer an ambiguous Esc. Both are bounded to 40 bytes.
+        if self.retired != 0 || (!self.paste && self.pending.starts_with(MOUSE_START)) {
+            return false;
+        }
         !self.pending.is_empty()
             && (!self.draft_marker(history || draft_open)
                 || (self.pending == [27]
                     && !self.paste
-                    && (self.escaped.is_none()
-                        || history && matches!(self.escaped, Some(Escaped::History)))))
+                    && matches!(self.escaped, None | Some(Escaped::History(_)))))
     }
 
     fn read(&mut self, buf: &[u8], timeout: bool, input: &mut InputContext<'_>) -> Result<bool> {
         let history = input.history.visible().is_some();
         if timeout && self.draft_marker(history || input.draft.is_open()) {
             if self.pending == [27] && !self.paste {
-                if history {
+                if history || matches!(self.escaped, Some(Escaped::History(_))) {
                     // The page may have arrived after the Esc was buffered.
-                    self.escaped = Some(Escaped::History);
-                    input.history.suspended = true;
+                    self.escaped = Some(Escaped::ExpiredHistory);
+                    if history {
+                        input.history.escape = HistoryEscape::Suspended;
+                    } else {
+                        input.history.leave();
+                    }
                 } else if self.escaped.is_none()
                     && let Some(line) = input.draft.open.take()
                 {
@@ -1474,12 +1509,28 @@ impl Keys {
             }
             return Ok(true);
         }
+        if input.history.escape == HistoryEscape::Buffered {
+            // More input before the deadline can still resolve a split key.
+            input.history.escape = HistoryEscape::None;
+        } else if input.history.escape == HistoryEscape::Deferred {
+            // The first page arrived while Esc or Esc-[ could still be a
+            // mouse prefix. Only that same report can reveal the page.
+            match MOUSE_START.strip_prefix(self.pending.as_slice()) {
+                Some(rest) if buf.starts_with(rest) => input.history.escape = HistoryEscape::None,
+                Some(rest) if rest.starts_with(buf) => {}
+                _ => input.history.leave(),
+            }
+        }
         if let Some(escaped) = self.escaped.take() {
             let rest = &PASTE_START[self.pending.len()..];
             if buf.starts_with(rest) {
                 match escaped {
-                    Escaped::History => {
-                        input.history.suspended = false;
+                    Escaped::History(_) | Escaped::ExpiredHistory => {
+                        if input.history.page.is_none() {
+                            input.history.leave();
+                        } else {
+                            input.history.escape = HistoryEscape::None;
+                        }
                         self.history_paste = true;
                     }
                     Escaped::Draft(line, outcome) => {
@@ -1492,25 +1543,35 @@ impl Keys {
                 }
             } else if rest.starts_with(buf) {
                 self.escaped = Some(escaped);
-            } else if matches!(escaped, Escaped::History) {
-                if input.history.suspended {
-                    input.history.leave();
-                    self.pending.remove(0);
-                } else if !history {
-                    // A refused or disconnected page owns these bytes.
-                    self.pending.clear();
+            } else if let Escaped::History(owned) = escaped {
+                if !history && !input.history.opening() {
+                    // Keep the prefix intact until the decoder can tell a
+                    // navigation key from a mouse report or literal input.
+                    self.retired = owned;
                 }
             } else {
+                if matches!(escaped, Escaped::ExpiredHistory) {
+                    input.history.leave();
+                }
                 self.pending.remove(0); // Esc already cancelled; process the rest normally.
             }
         }
         let history = input.history.visible().is_some();
+        if history {
+            // The original destination is still here. Decode the key just
+            // as if all its bytes had arrived together.
+            self.retired = 0;
+        }
         let mut discard = self.history_paste;
         let mut pasting = self.paste;
         let running = self.next(buf, timeout, history, |op, bytes| {
             if op == KEY && bytes == b"paste-start" {
                 pasting = true;
                 discard |= history;
+                if input.history.opening() {
+                    input.history.leave();
+                    discard = true;
+                }
             }
             if pasting {
                 let ignore = discard;
@@ -1523,17 +1584,38 @@ impl Keys {
                 }
             } else if history {
                 return input.history_key(op, bytes);
+            } else if op == INPUT
+                && input.history.opening()
+                && let Some(before) = bytes.strip_suffix(&[27])
+            {
+                // A second key in the same read already disambiguated Esc.
+                // Cancel the pending page, not the draft underneath it.
+                input.history.leave();
+                if before.is_empty() {
+                    return Ok(());
+                }
+                return input.handle(INPUT, before);
             }
             input.handle(op, bytes)
         })?;
         self.history_paste = discard;
         // A refusal can close this page before we even see the full opener.
-        if history
+        let opening = input.history.opening();
+        if (history || opening)
             && !self.paste
             && !self.pending.is_empty()
             && PASTE_START.starts_with(&self.pending)
         {
-            self.escaped = Some(Escaped::History);
+            self.escaped = Some(Escaped::History(self.pending.len()));
+            // Retire a reply during the ambiguity, but don't cancel an
+            // unanswered request if the next bytes complete a mouse report.
+            if opening || self.pending == [27] && input.history.visible().is_some() {
+                input.history.escape = HistoryEscape::Buffered;
+            }
+        } else if history && !self.paste && !self.pending.is_empty() {
+            // No longer a possible paste. Finish consuming this sequence
+            // locally even if a refusal closes history between reads.
+            self.retired = self.pending.len();
         }
         // An incomplete key has not reached DraftState::edit yet. A FEATURES
         // reply before the next read must not send and close its destination.
@@ -1585,42 +1667,52 @@ impl Keys {
                 i += 1;
                 continue;
             }
-            if !self.paste && rem.starts_with(b"\x1b[<") {
-                if let Some(end) = rem.iter().take(40).position(|b| *b == b'M' || *b == b'm') {
-                    if let Ok(s) = std::str::from_utf8(&rem[3..end]) {
-                        let v: Vec<u16> = s.split(';').filter_map(|s| s.parse().ok()).collect();
-                        if let [button, x, y] = v[..]
-                            && button <= 127
-                        {
-                            if !raw.is_empty() {
-                                op(INPUT, &raw)?;
-                                raw.clear()
-                            }
-                            let mut b = vec![button as u8, u8::from(rem[end] == b'm')];
-                            b.extend(x.to_le_bytes());
-                            b.extend(y.to_le_bytes());
-                            op(MOUSE, &b)?;
-                        }
-                    }
-                    i += end + 1;
-                    continue;
-                } else if rem.len() < 40 && !flush {
+            if !self.paste && rem.starts_with(MOUSE_START) {
+                // Stop at the first non-field byte. Looking ahead for an M/m
+                // can eat a new Escape and the start of a bracketed paste.
+                let end = MOUSE_START.len()
+                    + rem[MOUSE_START.len()..]
+                        .iter()
+                        .take(MOUSE_LIMIT - MOUSE_START.len())
+                        .take_while(|b| b.is_ascii_digit() || **b == b';')
+                        .count();
+                if end == rem.len() && end < MOUSE_LIMIT && !flush {
                     break;
                 }
+                if end >= MOUSE_LIMIT || !matches!(rem.get(end), Some(b'M' | b'm')) {
+                    i += end;
+                    continue;
+                }
+                if i >= self.retired
+                    && let Some((button, x, y)) = mouse_fields(&rem[MOUSE_START.len()..end])
+                {
+                    if !raw.is_empty() {
+                        op(INPUT, &raw)?;
+                        raw.clear()
+                    }
+                    let mut b = vec![button, u8::from(rem[end] == b'm')];
+                    b.extend(x.to_le_bytes());
+                    b.extend(y.to_le_bytes());
+                    op(MOUSE, &b)?;
+                }
+                i += end + 1;
+                continue;
             }
             if c == 27 {
+                if !self.paste && rem.get(1) == Some(&27) {
+                    // The first Esc is a key of its own, not the prefix
+                    // of the second key (e.g. Esc followed by Delete).
+                    if i >= self.retired {
+                        raw.push(c);
+                        op(INPUT, &raw)?;
+                        raw.clear();
+                    }
+                    i += 1;
+                    continue;
+                }
                 let mut matched = false;
                 let mut wait = false;
-                for (seq, key) in [
-                    (PASTE_START, b"paste-start".as_slice()),
-                    (PASTE_END, b"paste-end"),
-                    (b"\x1b[A", b"A"),
-                    (b"\x1b[B", b"B"),
-                    (b"\x1b[C", b"C"),
-                    (b"\x1b[D", b"D"),
-                    (b"\x1b[H", b"H"),
-                    (b"\x1b[F", b"F"),
-                ] {
+                for &(seq, key) in ESCAPE_KEYS {
                     if self.paste && key != b"paste-end" {
                         continue;
                     }
@@ -1629,7 +1721,9 @@ impl Keys {
                             op(INPUT, &raw)?;
                             raw.clear()
                         }
-                        op(KEY, key)?;
+                        if i >= self.retired {
+                            op(KEY, key)?;
+                        }
                         self.paste = key == b"paste-start";
                         i += seq.len();
                         matched = true;
@@ -1642,16 +1736,35 @@ impl Keys {
                 if matched {
                     continue;
                 }
+                // Keep CSI/SS3 parameters with their final byte so edit_draft
+                // can skip a split Delete or function key as one sequence.
+                if !self.paste && matches!(rem.get(1), Some(b'[' | b'O')) {
+                    let end = 2 + rem[2..]
+                        .iter()
+                        .take(38)
+                        .take_while(|b| (0x20..=0x3f).contains(*b))
+                        .count();
+                    if end == rem.len() && end < 40 && !flush {
+                        break;
+                    }
+                    if i < self.retired {
+                        i += end + usize::from(matches!(rem.get(end), Some(0x40..=0x7e)));
+                        continue;
+                    }
+                }
                 if wait && !flush {
                     break;
                 }
             }
-            raw.push(c);
+            if i >= self.retired {
+                raw.push(c);
+            }
             i += 1;
         }
         if !raw.is_empty() {
             op(INPUT, &raw)?
         }
+        self.retired = self.retired.saturating_sub(i);
         self.pending.drain(..i);
         Ok(true)
     }
@@ -2273,20 +2386,36 @@ fn terminal_input(
 }
 
 type CliHistoryPage = (u32, u64, Vec<String>);
+// A lone Esc retires incoming page replies immediately. Keep showing
+// the current page until the key deadline, then hide it until we know
+// whether this was the start of a delayed paste.
+#[derive(Default, PartialEq)]
+enum HistoryEscape {
+    #[default]
+    None,
+    Buffered,
+    Deferred,
+    Suspended,
+}
+
 #[derive(Default)]
 struct CliHistory {
     page: Option<CliHistoryPage>,
-    // Hide on a lone Esc, but keep the page until the next bytes rule
-    // out a delayed paste opener.
-    suspended: bool,
+    escape: HistoryEscape,
     target: Option<(u32, u64)>,
     // The CLI's short PAGE requests are answered in order. A refresh
     // already on the wire can arrive after q and another Ctrl-] h.
     pending: usize,
 }
 impl CliHistory {
+    fn opening(&self) -> bool {
+        self.page.is_none() && self.target.is_some()
+    }
+
     fn visible(&self) -> Option<&CliHistoryPage> {
-        self.page.as_ref().filter(|_| !self.suspended)
+        self.page
+            .as_ref()
+            .filter(|_| matches!(self.escape, HistoryEscape::None | HistoryEscape::Buffered))
     }
 
     fn completes_target(&mut self) -> bool {
@@ -2301,7 +2430,7 @@ impl CliHistory {
         if !self.completes_target() {
             return false;
         }
-        let show_error = !self.suspended;
+        let show_error = self.escape == HistoryEscape::None;
         self.leave();
         show_error
     }
@@ -2342,15 +2471,22 @@ impl CliHistory {
         if !self.completes_target() {
             return Ok(false);
         }
+        if self.escape == HistoryEscape::Buffered && self.page.is_none() {
+            self.escape = HistoryEscape::Deferred;
+        } else if self.escape != HistoryEscape::None {
+            // A split arrow or paste resumes at the page we actually showed.
+            self.target = self.page.as_ref().map(|p| (p.0, p.1));
+            return Ok(false);
+        }
         let page = read_page(data)?;
         self.target = Some((page.0, page.1));
         self.page = Some(page);
-        Ok(true)
+        Ok(self.visible().is_some())
     }
 
     fn leave(&mut self) {
         self.page = None;
-        self.suspended = false;
+        self.escape = HistoryEscape::None;
         self.target = None;
     }
 }
@@ -4240,6 +4376,372 @@ mod drafts {
             let visible = input.history.visible().is_some();
             assert!(!keys.needs_timeout(visible, input.draft.is_open()));
             assert!(!visible);
+        });
+    }
+
+    #[test]
+    fn escape_cancels_the_first_history_request_before_a_page_is_visible() {
+        for refused in [true, false] {
+            for cut in 1..=PASTE_START.len() {
+                with_draft(|input| {
+                    let mut keys = Keys::default();
+                    input.history.request(10, u64::MAX);
+                    keys.read(&PASTE_START[..cut], false, input).unwrap();
+                    if refused {
+                        assert!(
+                            !input.history.refuse(),
+                            "initial refusal replaced the notice"
+                        );
+                    } else {
+                        assert!(
+                            !input
+                                .history
+                                .receive(br#"{"start":10,"sequence":5,"lines":["late"]}"#)
+                                .unwrap()
+                        );
+                    }
+                    assert_eq!(input.history.pending, 0);
+                    assert!(input.history.visible().is_none());
+                    keys.read(&b"\x1b[200~q\r\x1b[201~"[cut..], false, input)
+                        .unwrap();
+                    assert_eq!(input.draft.bytes(), Some(&b""[..]));
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn a_refusal_after_the_escape_deadline_cannot_swallow_literal_arrow_text() {
+        in_history(|input| {
+            let mut keys = Keys::default();
+            input.history.navigate(b"[", 1, 20);
+            keys.read(&[27], false, input).unwrap();
+            keys.read(&[], true, input).unwrap();
+            assert!(!input.history.refuse());
+            keys.read(b"[A", false, input).unwrap();
+            assert_eq!(input.draft.bytes(), Some(&b"[A"[..]));
+        });
+    }
+
+    #[test]
+    fn a_split_mouse_report_while_opening_history_never_becomes_text() {
+        let report = b"\x1b[<0;10;5M";
+        for cut in 1..report.len() {
+            with_draft(|input| {
+                let mut keys = Keys::default();
+                input.history.request(10, u64::MAX);
+                keys.read(&report[..cut], false, input).unwrap();
+                keys.read(&report[cut..], false, input).unwrap();
+                keys.read(b"ok", false, input).unwrap();
+                assert_eq!(input.draft.bytes(), Some(&b"ok"[..]));
+                assert!(
+                    input
+                        .history
+                        .receive(br#"{"start":10,"sequence":5,"lines":["page"]}"#)
+                        .unwrap()
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn split_mouse_coordinates_are_delivered_once_without_trailing_fields() {
+        let report = b"\x1b[<32;513;7m";
+        for cut in 1..report.len() {
+            let mut keys = Keys::default();
+            let mut events = Vec::new();
+            for bytes in [&report[..cut], &report[cut..], b"\x1b[<0;;1;2M"] {
+                keys.next(bytes, false, false, |op, data| {
+                    events.push((op, data.to_vec()));
+                    Ok(())
+                })
+                .unwrap();
+            }
+            assert_eq!(events, [(MOUSE, vec![32, 1, 1, 2, 7, 0])]);
+        }
+    }
+
+    #[test]
+    fn a_truncated_mouse_report_cannot_consume_the_next_paste_opener() {
+        for cut in 0..=PASTE_START.len() {
+            with_draft(|input| {
+                let mut keys = Keys::default();
+                keys.read(b"\x1b[<0;", false, input).unwrap();
+                if cut > 0 {
+                    keys.read(&PASTE_START[..cut], false, input).unwrap();
+                }
+                keys.read(&b"\x1b[200~more\r\x1b[201~"[cut..], false, input)
+                    .unwrap();
+                assert_eq!(input.draft.bytes(), Some(&b"more\n"[..]));
+                assert!(!input.draft.send_now && !input.draft.send_when_known);
+            });
+        }
+    }
+
+    #[test]
+    fn escape_before_delete_cancels_the_page_without_typing_delete() {
+        let keys = b"\x1b\x1b[3~";
+        for cut in 0..keys.len() {
+            with_draft(|input| {
+                let mut decoder = Keys::default();
+                input.history.request(10, u64::MAX);
+                if cut > 0 {
+                    decoder.read(&keys[..cut], false, input).unwrap();
+                }
+                decoder.read(&keys[cut..], false, input).unwrap();
+                assert_eq!(input.draft.bytes(), Some(&b""[..]), "split at {cut}");
+                assert!(!input.history.opening(), "split at {cut}");
+            });
+        }
+    }
+
+    #[test]
+    fn delete_in_visible_history_is_independent_of_read_boundaries() {
+        let delete = b"\x1b[3~";
+        let remains_visible = |cut| {
+            let mut visible = false;
+            in_history(|input| {
+                let mut keys = Keys::default();
+                keys.read(&delete[..cut], false, input).unwrap();
+                keys.read(&delete[cut..], false, input).unwrap();
+                visible = input.history.visible().is_some();
+            });
+            visible
+        };
+        let whole = remains_visible(delete.len());
+        for cut in 1..delete.len() {
+            assert_eq!(remains_visible(cut), whole, "split at {cut}");
+        }
+    }
+
+    #[test]
+    fn a_refusal_cannot_redirect_a_partial_history_key_to_the_live_pty() {
+        for (prefix, tail) in [
+            (b"\x1b[3".as_slice(), b"~ok".as_slice()),
+            (b"\x1b[<0;", b"10;5Mok"),
+        ] {
+            in_history(|input| {
+                let mut keys = Keys::default();
+                input.history.navigate(b"[", 1, 20);
+                keys.read(prefix, false, input).unwrap();
+                assert!(input.history.refuse());
+                if keys.needs_timeout(false, false) {
+                    keys.read(&[], true, input).unwrap();
+                }
+                let mut events = Vec::new();
+                keys.next(tail, false, false, |op, bytes| {
+                    events.push((op, bytes.to_vec()));
+                    Ok(())
+                })
+                .unwrap();
+                assert_eq!(events, [(INPUT, b"ok".to_vec())]);
+            });
+        }
+    }
+
+    #[test]
+    fn a_page_arriving_inside_a_mouse_prefix_still_opens_history() {
+        let report = b"\x1b[<0;10;5M";
+        for cut in 1..MOUSE_START.len() {
+            with_draft(|input| {
+                let mut keys = Keys::default();
+                input.history.request(10, u64::MAX);
+                keys.read(&report[..cut], false, input).unwrap();
+                assert!(
+                    !input
+                        .history
+                        .receive(br#"{"start":10,"sequence":5,"lines":["page"]}"#)
+                        .unwrap()
+                );
+                assert!(input.history.visible().is_none());
+                for byte in report[cut..].chunks(1) {
+                    keys.read(byte, false, input).unwrap();
+                }
+                assert_eq!(input.history.visible().unwrap().0, 10);
+                assert_eq!(input.history.navigate(b"[", 1, 20), Some((9, 5)));
+            });
+        }
+    }
+
+    #[test]
+    fn an_intervening_page_reply_cannot_turn_a_split_delete_into_text() {
+        for cut in [1, 2] {
+            for bytewise in [true, false] {
+                with_draft(|input| {
+                    let mut keys = Keys::default();
+                    input.history.request(10, u64::MAX);
+                    let key = b"\x1b[3~";
+                    keys.read(&key[..cut], false, input).unwrap();
+                    assert!(
+                        !input
+                            .history
+                            .receive(br#"{"start":10,"sequence":5,"lines":["late"]}"#)
+                            .unwrap()
+                    );
+                    for part in key[cut..].chunks(if bytewise { 1 } else { key.len() }) {
+                        keys.read(part, false, input).unwrap();
+                    }
+                    keys.read(b"ok", false, input).unwrap();
+                    assert_eq!(input.draft.bytes(), Some(&b"ok"[..]));
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn opening_history_keeps_draft_escape_sequences_intact() {
+        for key in [b"\x1b[3~".as_slice(), b"\x1bOP", b"\x1bx"] {
+            for cut in 0..key.len() {
+                with_draft(|input| {
+                    let mut keys = Keys::default();
+                    input.history.request(10, u64::MAX);
+                    if cut != 0 {
+                        keys.read(&key[..cut], false, input).unwrap();
+                    }
+                    keys.read(&key[cut..], false, input).unwrap();
+                    assert_eq!(
+                        input.draft.bytes(),
+                        Some(&b""[..]),
+                        "key {key:?}, cut {cut}"
+                    );
+                    assert!(input.history.opening());
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn a_separate_mouse_report_cannot_undo_escape_while_history_opens() {
+        let bytes = b"\x1b\x1b[<0;10;5M";
+        for cut in 0..bytes.len() {
+            with_draft(|input| {
+                let mut keys = Keys::default();
+                input.history.request(10, u64::MAX);
+                if cut != 0 {
+                    keys.read(&bytes[..cut], false, input).unwrap();
+                }
+                keys.read(&bytes[cut..], false, input).unwrap();
+                assert!(
+                    !input
+                        .history
+                        .receive(br#"{"start":10,"sequence":5,"lines":["late"]}"#)
+                        .unwrap()
+                );
+                assert_eq!(input.draft.bytes(), Some(&b""[..]));
+            });
+        }
+    }
+
+    #[test]
+    fn a_recognized_mouse_report_can_pause_beyond_the_escape_deadline() {
+        with_draft(|input| {
+            let mut keys = Keys::default();
+            input.history.request(10, u64::MAX);
+            keys.read(b"\x1b[", false, input).unwrap();
+            keys.read(b"<0;", false, input).unwrap();
+            if keys.needs_timeout(false, true) {
+                keys.read(&[], true, input).unwrap();
+            }
+            keys.read(b"10;5Mok", false, input).unwrap();
+            assert_eq!(input.draft.bytes(), Some(&b"ok"[..]));
+            assert!(
+                input
+                    .history
+                    .receive(br#"{"start":10,"sequence":5,"lines":["page"]}"#)
+                    .unwrap()
+            );
+        });
+    }
+
+    #[test]
+    fn literal_input_after_history_exit_survives_a_partial_paste_match() {
+        for cut in 2..PASTE_START.len() {
+            in_history(|input| {
+                let mut keys = Keys::default();
+                keys.read(&[27], false, input).unwrap();
+                keys.read(&[], true, input).unwrap();
+                let text = &PASTE_START[1..cut];
+                keys.read(text, false, input).unwrap();
+                keys.read(b"x", false, input).unwrap();
+                assert_eq!(input.draft.bytes().unwrap(), [text, b"x"].concat());
+            });
+        }
+    }
+
+    #[test]
+    fn a_refusal_cannot_redirect_a_split_arrow_into_the_draft() {
+        for cut in 1..3 {
+            in_history(|input| {
+                let mut keys = Keys::default();
+                let arrow = b"\x1b[A";
+                input.history.navigate(b"[", 1, 20);
+                keys.read(&arrow[..cut], false, input).unwrap();
+                input.history.refuse();
+                keys.read(&b"\x1b[Aok"[cut..], false, input).unwrap();
+                assert_eq!(input.draft.bytes(), Some(&b"ok"[..]));
+            });
+        }
+    }
+
+    #[test]
+    fn buffered_escape_retires_a_refusal_before_the_timeout() {
+        in_history(|input| {
+            let mut keys = Keys::default();
+            input.history.navigate(b"[", 1, 20);
+            keys.read(&[27], false, input).unwrap();
+            assert!(
+                !input.history.refuse(),
+                "replaced live status before timeout"
+            );
+            assert_eq!(input.history.pending, 0);
+            assert!(input.history.visible().is_none());
+            keys.read(b"[200~q\r\x1b[201~", false, input).unwrap();
+            assert_eq!(input.draft.bytes(), Some(&b""[..]));
+        });
+    }
+
+    #[test]
+    fn buffered_escape_retires_a_page_before_the_timeout() {
+        in_history(|input| {
+            let mut keys = Keys::default();
+            input.history.navigate(b"[", 1, 20);
+            keys.read(&[27], false, input).unwrap();
+            let reply = br#"{"start":9,"sequence":5,"lines":["late"]}"#;
+            assert!(
+                !input.history.receive(reply).unwrap(),
+                "painted a cancelled page"
+            );
+            assert_eq!(input.history.pending, 0);
+            assert_eq!(input.history.visible().unwrap().0, 10);
+            keys.read(&[], true, input).unwrap();
+            assert!(input.history.visible().is_none());
+            keys.read(b"[200~q\r\x1b[201~", false, input).unwrap();
+            assert_eq!(input.draft.bytes(), Some(&b""[..]));
+            assert_eq!(input.history.visible().unwrap().0, 10);
+            assert_eq!(input.history.navigate(b"[", 1, 20), Some((9, 5)));
+        });
+    }
+
+    #[test]
+    fn a_split_arrow_leaves_history_navigation_on_the_displayed_page() {
+        in_history(|input| {
+            let mut keys = Keys::default();
+            input.history.navigate(b"[", 1, 20);
+            keys.read(&[27], false, input).unwrap();
+            assert!(
+                !input
+                    .history
+                    .receive(br#"{"start":9,"sequence":5,"lines":["late"]}"#)
+                    .unwrap()
+            );
+            keys.read(b"[A", false, input).unwrap();
+            assert_eq!(input.history.navigate(b"[", 1, 20), Some((9, 5)));
+            assert!(
+                input
+                    .history
+                    .receive(br#"{"start":9,"sequence":5,"lines":["new"]}"#)
+                    .unwrap()
+            );
         });
     }
 
