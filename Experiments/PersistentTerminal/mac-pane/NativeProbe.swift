@@ -598,7 +598,6 @@ extension KajoApp {
                 && window.occlusionState.contains(.visible) && pane.content.contains("%")
         }
         let pid = pane.pid
-        try await checkStartupHandoff(origin)
         guard origin.childDirectory == "/private/tmp", let start = Self.mainStarted else {
             throw KajoError("Wrong shell directory or no start time")
         }
@@ -785,6 +784,7 @@ extension KajoApp {
         try checkRowRedraw()
         print("PASS no new frames during one idle second")
         try await checkHandoff(pane)
+        try await checkStartupHandoff(origin)
         pane.text("printf 'exit-%d\\n' 42; exit 7\r")
         try await wait("last rows and direct child cleanup") {
             pane.worker.finished && origin.finished && pane.content.contains("exit-42")
