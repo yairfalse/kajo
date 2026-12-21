@@ -866,7 +866,7 @@ fn backgrounds(
 }
 
 fn draw(area: &gtk::DrawingArea, cr: &gtk::cairo::Context, view: &Viewport, w: f64, h: f64) {
-    draw_while(area, cr, view, w, h, || true);
+    draw_while(area, cr, view, w, h, || true, |_, _, _, _| false);
 }
 
 fn draw_while(
@@ -876,7 +876,8 @@ fn draw_while(
     w: f64,
     h: f64,
     ready: impl Fn() -> bool,
-) {
+    mut defer: impl FnMut(&kajo_client_core::view::Run, usize, usize, &str) -> bool,
+) -> bool {
     use glib::translate::ToGlibPtr;
     let frame = &view.frame;
     let color =
@@ -888,7 +889,7 @@ fn draw_while(
     layout.set_auto_dir(false);
     for (y, row) in frame.rows.iter().enumerate() {
         if !ready() {
-            return;
+            return false;
         }
         let selected = view.columns(y);
         backgrounds(row, selected.clone(), |columns, bg| {
@@ -902,7 +903,7 @@ fn draw_while(
             let _ = cr.fill();
         });
         row.visit_units(|run, x, n, s| {
-            if run.flags & 32 != 0 || s == " " {
+            if run.flags & 32 != 0 || s == " " || (n == 1 && defer(run, x, y, s)) {
                 return;
             }
             let fg = if x < selected.end && x + n > selected.start {
@@ -933,6 +934,7 @@ fn draw_while(
         );
         let _ = cr.fill();
     }
+    true
 }
 
 /// Run on an isolated display: xvfb-run -a cargo test --locked
@@ -970,7 +972,7 @@ fn gtk_draws_the_final_cut_or_times_out_if_the_window_cannot_draw() {
             &area,
             &Rc::new(viewer),
             latest,
-            move |area, cr, cut| {
+            move |area, cr, cut, _| {
                 if let Some(frame) = cut {
                     seen.set(frame.rows.iter().any(|row| row.text.contains("FINAL")));
                     draw(
@@ -1159,7 +1161,7 @@ fn watch_frames(
     area: &gtk::DrawingArea,
     tx: &Rc<Viewer>,
     latest: Latest,
-    paint: impl Fn(&gtk::DrawingArea, &gtk::cairo::Context, Option<Frame>) + 'static,
+    paint: impl Fn(&gtk::DrawingArea, &gtk::cairo::Context, Option<Frame>, bool) + 'static,
 ) {
     // Do not empty the slot in the fd callback. While GTK waits for its
     // next frame, newer complete screens replace the same pending cut.
@@ -1178,10 +1180,14 @@ fn watch_frames(
             None
         };
         #[cfg(feature = "wayland-preview")]
-        if let Some(layer) = viewer.preview.borrow_mut().as_mut() {
-            layer.settle(area, cut.is_some());
-        }
-        paint(area, cr, cut);
+        let painted = viewer
+            .preview
+            .borrow_mut()
+            .as_mut()
+            .is_some_and(|layer| layer.settle(area, cr, cut.as_ref()));
+        #[cfg(not(feature = "wayland-preview"))]
+        let painted = false;
+        paint(area, cr, cut, painted);
         if last.get() {
             done.quit();
         }
@@ -1590,7 +1596,7 @@ fn main() -> glib::ExitCode {
     }
     let pane = window.downgrade();
     let input = tx.input.clone();
-    watch_frames(&loop_, &area, &tx, latest, move |area, cr, cut| {
+    watch_frames(&loop_, &area, &tx, latest, move |area, cr, cut, painted| {
         if let Some(cut) = cut {
             if hosted {
                 let mut queue = input.lock().unwrap();
@@ -1618,7 +1624,9 @@ fn main() -> glib::ExitCode {
             ));
             visible.borrow_mut().accept(cut);
         }
-        draw(area, cr, &visible.borrow(), w.into(), h.into());
+        if !painted {
+            draw(area, cr, &visible.borrow(), w.into(), h.into());
+        }
     });
     let _ = tx.socket.shutdown(Shutdown::Both);
     window.set_child(None::<&gtk::Widget>);
