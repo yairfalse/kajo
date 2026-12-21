@@ -214,7 +214,7 @@ shown on an input-transparent Wayland child while GTK waits for its
 [next frame](performance/gtk-frame-clock.md). It is actual output,
 not a prediction or confirmation of the key. GTK removes the child in
 the same parent commit that shows the latest screen. If the rows, cursor,
-other frame metadata and geometry still match and no selection is active,
+other frame metadata, geometry and font settings still match and no selection is active,
 GTK uses the preview image instead of drawing the glyphs twice. If a
 complete image misses the preview deadline, GTK can still use it on
 the next draw under the same checks. It does not appear early or change

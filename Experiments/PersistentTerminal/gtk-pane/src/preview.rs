@@ -115,10 +115,18 @@ impl Drop for Buffer {
     }
 }
 
+// Pango serials are local to a context. The same terminal frame can
+// need new glyphs after a font change, even at identical geometry.
+struct Raster {
+    image: cairo::ImageSurface,
+    context: gtk::pango::Context,
+    serial: u32,
+}
+
 enum Preview {
-    Shown(cairo::ImageSurface),
+    Shown(Raster),
     // GTK may still use the pixels, but input must target the old viewport.
-    Late(cairo::ImageSurface, Viewport),
+    Late(Raster, Viewport),
 }
 
 struct Child {
@@ -338,7 +346,7 @@ impl Layer {
         let already_visible = matches!(preview, Some(Preview::Shown(_)));
         let painted = preview
             .map(|p| match p {
-                Preview::Shown(image) | Preview::Late(image, _) => image,
+                Preview::Shown(raster) | Preview::Late(raster, _) => raster.image,
             })
             .or_else(|| self.dense_frame(area, cut?))
             .is_some_and(|image| {
@@ -398,17 +406,19 @@ impl Layer {
             && let Some(preview) = child.preview.take()
         {
             let visible = self.visible.borrow();
-            let source = match &preview {
-                Preview::Shown(_) => {
+            let (raster, source) = match &preview {
+                Preview::Shown(raster) => {
                     child.role.set_sync();
                     child.surface.attach(None, 0, 0);
                     child.surface.commit();
                     parent.force_next_commit();
-                    &*visible
+                    (raster, &*visible)
                 }
-                Preview::Late(_, view) => view,
+                Preview::Late(raster, view) => (raster, view),
             };
             if rect == Some(child.bounds)
+                && raster.context == area.pango_context()
+                && raster.serial == raster.context.serial()
                 && visible.anchor.is_none()
                 && visible.selection.is_none()
                 && cut.is_some_and(|frame| same_frame(frame, &source.frame))
@@ -500,10 +510,15 @@ impl Layer {
         let view = snapshot(latest, &*self.visible.try_borrow().ok()?, Some(key), now)?;
         let fresh = || in_budget() && key.elapsed() <= KEY_WINDOW;
         let [_, _, width, height] = child.bounds;
-        let mut image = cairo::ImageSurface::create(cairo::Format::ARgb32, width, height).ok()?;
-        paint_cells(area, &mut image, &view, self.cell, fresh)?;
+        let context = area.pango_context();
+        let mut raster = Raster {
+            image: cairo::ImageSurface::create(cairo::Format::ARgb32, width, height).ok()?,
+            serial: context.serial(),
+            context,
+        };
+        paint_cells(area, &mut raster.image, &view, self.cell, fresh)?;
         if !fresh() {
-            child.preview = Some(Preview::Late(image, view));
+            child.preview = Some(Preview::Late(raster, view));
             return None;
         }
         if !current(latest, &view) {
@@ -511,11 +526,14 @@ impl Layer {
         }
         let buffer = match &mut child.buffer {
             Some(buffer) => buffer,
-            slot => slot.insert(Buffer::new(shm, &self.queue.handle(), &image)?),
+            slot => slot.insert(Buffer::new(shm, &self.queue.handle(), &raster.image)?),
         };
-        buffer.file.write_all_at(&image.data().ok()?, 0).ok()?;
+        buffer
+            .file
+            .write_all_at(&raster.image.data().ok()?, 0)
+            .ok()?;
         if !fresh() {
-            child.preview = Some(Preview::Late(image, view));
+            child.preview = Some(Preview::Late(raster, view));
             return None;
         }
         let mut visible = self.visible.try_borrow_mut().ok()?;
@@ -527,7 +545,7 @@ impl Layer {
         child.surface.attach(Some(&buffer.wl), 0, 0);
         child.surface.damage(0, 0, width, height);
         child.surface.commit();
-        child.preview = Some(Preview::Shown(image));
+        child.preview = Some(Preview::Shown(raster));
         self.last_draw = Instant::now();
         visible.accept(view.frame);
         Some(())
@@ -910,7 +928,7 @@ fn gtk_wayland_preview_hands_back_to_a_newer_complete_frame() {
 
     // No key, no child commit. GTK should still use the cell painter for
     // a dense frame, then draw normally if a selection is in progress.
-    let mut dense = first;
+    let mut dense = first.clone();
     dense.meta[2] = 8;
     let text = "M".repeat(50);
     let row = Arc::new(super::PaintedRow {
@@ -925,7 +943,7 @@ fn gtk_wayland_preview_hands_back_to_a_newer_complete_frame() {
         }],
         text,
     });
-    dense.rows.resize(10, row);
+    dense.rows.resize(10, row.clone());
     *latest.lock().unwrap() = Some(dense.clone());
     area.queue_draw();
     pump("scheduled dense frame", &|| pixel(68) == super::INK);
@@ -936,5 +954,22 @@ fn gtk_wayland_preview_hands_back_to_a_newer_complete_frame() {
     area.queue_draw();
     pump("selected dense frame", &|| pixel(28) == [0x17, 0x46, 0x9e]);
     assert_eq!(full_paints.get(), 4);
+
+    // Keep the frame and geometry fixed but invalidate the glyphs between
+    // rendering and handoff. Neither kind of preview is reusable now.
+    visible.borrow_mut().selection = None;
+    first.rows[0] = row;
+    for shown in [true, false] {
+        if shown {
+            submit(&first);
+        } else {
+            late(&first);
+        }
+        let before = full_paints.get();
+        area.pango_context().changed();
+        area.queue_draw();
+        pump("font change", &|| latest.lock().unwrap().is_none());
+        assert_eq!(full_paints.get(), before + 1, "stale glyphs, shown={shown}");
+    }
     window.destroy();
 }
