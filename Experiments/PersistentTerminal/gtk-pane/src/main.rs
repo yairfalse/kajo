@@ -1,0 +1,1634 @@
+//! Standalone Linux pane candidate. No VTE parser or generated VT stream.
+use gtk::{gdk, glib, pango, prelude::*};
+use kajo_client_core::view::PaintedRow;
+use kajo_host::{Direct, Hosted, PaneFrame as Frame};
+#[cfg(feature = "wayland-preview")]
+mod preview;
+use std::{
+    cell::{Cell, RefCell},
+    collections::VecDeque,
+    io::{Error, ErrorKind, Read, Result, Write},
+    net::Shutdown,
+    os::{
+        fd::{AsFd, AsRawFd},
+        unix::net::UnixStream,
+    },
+    process::Command,
+    rc::Rc,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+enum Input {
+    Text(Vec<u8>),
+    // Empty while GTK reads the clipboard. Later keys cannot pass this slot.
+    Paste(Vec<u8>),
+    Key(u8),
+    Resize(u16, u16),
+}
+
+// Batch adjacent text only. Keys must be encoded using the terminal mode
+// at their position in the stream. Never hold this lock across PTY I/O.
+const CHUNK: usize = 8192;
+const MAX_PASTE: usize = CHUNK - b"paste:".len();
+const SLOTS: usize = 32;
+
+#[derive(Default, PartialEq)]
+enum Access {
+    Connecting,
+    #[default]
+    Writable,
+    ReadOnly,
+    Ended,
+}
+
+#[derive(Default)]
+struct Inbox {
+    access: Access,
+    pending: VecDeque<Input>,
+    paused: bool,
+    resize: Option<(u16, u16)>,
+}
+
+impl Inbox {
+    fn ready(&self) -> bool {
+        self.pending.front().is_some_and(|event| !event.waiting())
+    }
+
+    fn finish_paste(&mut self, bytes: Option<Vec<u8>>) -> bool {
+        if self.access != Access::Writable {
+            // Keep the unresolved slot and its suffix for detach accounting.
+            return false;
+        }
+        let Some(at) = self.pending.iter().position(Input::waiting) else {
+            return false;
+        };
+        if let Some(text) = bytes
+            && !text.is_empty()
+            && text.len() <= MAX_PASTE
+            && kajo_client_core::protocol::submittable(&text).is_ok()
+        {
+            self.pending[at] = Input::Paste(text);
+            return true;
+        }
+        // A rejected clipboard must never turn a queued Return into a
+        // submission of the incomplete line. Preserve only geometry.
+        let after = self.pending.split_off(at);
+        self.pending
+            .extend(after.into_iter().filter(|i| matches!(i, Input::Resize(..))));
+        if let Some((w, h)) = self.resize.take() {
+            self.pending.push_back(Input::Resize(w, h));
+        }
+        self.paused = true;
+        false
+    }
+
+    fn check_detached(&self) -> Result<()> {
+        if self.pending.iter().any(|i| !matches!(i, Input::Resize(..))) {
+            return Err(Error::other(
+                "Detached with unsent keys. Check the line before continuing.",
+            ));
+        }
+        Ok(())
+    }
+
+    fn offer(&mut self, input: Input) -> bool {
+        if matches!(self.access, Access::ReadOnly | Access::Ended)
+            || ((self.access == Access::Connecting || self.paused)
+                && !matches!(input, Input::Resize(..)))
+        {
+            return false;
+        }
+        if input.waiting() && self.pending.iter().any(Input::waiting) {
+            self.paused = true;
+            return false;
+        }
+        if let Input::Text(bytes) = &input {
+            if bytes.len() > CHUNK {
+                self.paused = true;
+                return false;
+            }
+            if self.resize.is_none()
+                && let Some(Input::Text(tail)) = self.pending.back_mut()
+                && bytes.len() <= CHUNK - tail.len()
+            {
+                tail.extend_from_slice(bytes);
+                return true;
+            }
+        }
+        if self.pending.len() == SLOTS {
+            // GTK may not send another resize. Reserve the latest geometry
+            // for the next free slot, ahead of any later keyboard input.
+            if let Input::Resize(w, h) = input {
+                self.resize = Some((w, h));
+            } else {
+                self.paused = true;
+            }
+            return false;
+        }
+        self.pending.push_back(input);
+        true
+    }
+}
+
+type Inputs = Arc<Mutex<Inbox>>;
+
+impl Input {
+    fn waiting(&self) -> bool {
+        matches!(self, Self::Paste(bytes) if bytes.is_empty())
+    }
+}
+
+/// One byte in each direction per empty-to-ready transition. The queue
+/// and frame slot hold the data, so neither socket can fill under load.
+struct Viewer {
+    input: Inputs,
+    socket: UnixStream,
+    #[cfg(feature = "wayland-preview")]
+    preview: RefCell<Option<preview::Layer>>,
+}
+
+impl Viewer {
+    fn pair() -> Result<(Self, UnixStream)> {
+        let (socket, worker) = UnixStream::pair()?;
+        socket.set_nonblocking(true)?;
+        Ok((
+            Self {
+                input: Inputs::default(),
+                socket,
+                #[cfg(feature = "wayland-preview")]
+                preview: RefCell::default(),
+            },
+            worker,
+        ))
+    }
+
+    fn offer(&self, input: Input) -> bool {
+        #[cfg(feature = "wayland-preview")]
+        let key = matches!(input, Input::Key(_) | Input::Text(_));
+        let accepted = self.update(|inbox| inbox.offer(input));
+        #[cfg(feature = "wayland-preview")]
+        if accepted
+            && key
+            && let Some(layer) = self.preview.borrow_mut().as_mut()
+        {
+            layer.arm();
+        }
+        accepted
+    }
+
+    fn update(&self, change: impl FnOnce(&mut Inbox) -> bool) -> bool {
+        let mut inbox = self.input.lock().unwrap();
+        let ready = inbox.ready();
+        let accepted = change(&mut inbox);
+        if !ready && inbox.ready() && (&self.socket).write_all(&[1]).is_err() {
+            inbox.paused = true;
+            let _ = self.socket.shutdown(Shutdown::Both);
+            return false;
+        }
+        accepted
+    }
+}
+
+impl Inbox {
+    fn pop(&mut self, socket: &mut UnixStream) -> Result<Option<Input>> {
+        if !self.ready() {
+            return Ok(None);
+        }
+        let next = self.pending.pop_front().unwrap();
+        if let Some((w, h)) = self.resize.take() {
+            self.pending.push_back(Input::Resize(w, h));
+        }
+        if !self.ready() {
+            // The producer wrote exactly one byte under this same lock.
+            socket.read_exact(&mut [0])?;
+        }
+        Ok(Some(next))
+    }
+}
+
+type Latest = Arc<Mutex<Option<Frame>>>;
+
+#[cfg(test)]
+thread_local!(static TURNS: Cell<usize> = const { Cell::new(0) });
+
+fn attached(host: &mut Hosted, rx: Inputs, latest: Latest, mut socket: UnixStream) -> Result<()> {
+    while host.wait_for_activity(socket.as_fd())? {
+        if let Some(mut frame) = host.read_frame()? {
+            if let Some(message) = frame.notice.take() {
+                eprintln!("{message}");
+            }
+            let ended = frame.ended;
+            if frame.read_only {
+                rx.lock().unwrap().access = if ended {
+                    Access::Ended
+                } else {
+                    Access::ReadOnly
+                };
+            }
+            if !publish(&latest, &mut socket, frame)? || ended {
+                return Ok(());
+            }
+        }
+        if host.controls() {
+            let next = rx.lock().unwrap().pop(&mut socket)?;
+            match next {
+                Some(Input::Resize(w, h)) => host.resize(w, h)?,
+                Some(Input::Key(key)) => host.cursor_key(key)?,
+                Some(Input::Paste(text)) => host.paste(&text)?,
+                Some(Input::Text(text)) => host.text(&text)?,
+                None => (),
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn run(handle: Option<String>, rx: Inputs, latest: Latest, socket: UnixStream) -> Result<()> {
+    if let Some(handle) = handle {
+        let mut host = Hosted::open(&handle)?;
+        let result = attached(&mut host, rx.clone(), latest, socket);
+        result.and(host.detach())?;
+        return rx.lock().unwrap().check_detached();
+    }
+    let shell = std::env::var_os("SHELL").unwrap_or_else(|| "/bin/sh".into());
+    let mut cmd = Command::new(shell);
+    cmd.arg("-i").env("TERM", "xterm-256color");
+    drive(cmd, rx, latest, socket)
+}
+
+// Replace only complete frames. Unchanged rows share their allocation.
+fn publish(latest: &Latest, socket: &mut UnixStream, frame: Frame) -> Result<bool> {
+    let notify = latest.lock().unwrap().replace(frame).is_none();
+    if notify && let Err(e) = socket.write_all(&[1]) {
+        if matches!(e.kind(), ErrorKind::BrokenPipe | ErrorKind::ConnectionReset) {
+            return Ok(false);
+        }
+        return Err(e);
+    }
+    Ok(true)
+}
+
+fn drive(cmd: Command, rx: Inputs, latest: Latest, socket: UnixStream) -> Result<()> {
+    serve(Direct::spawn(cmd)?, rx, latest, socket)
+}
+
+fn serve(mut direct: Direct, rx: Inputs, latest: Latest, mut socket: UnixStream) -> Result<()> {
+    let mut frame = Frame::default();
+    let mut dirty = true;
+    let mut suffix = Vec::new();
+    let mut offset = 0;
+    let mut draining = false;
+    loop {
+        #[cfg(test)]
+        TURNS.set(TURNS.get() + 1);
+        dirty |= direct.drain_desktop()?;
+        let next = if draining || offset == suffix.len() {
+            rx.lock().unwrap().pop(&mut socket)?
+        } else {
+            None
+        };
+        if !draining && !direct.ended() {
+            let input = (|| -> Result<()> {
+                if offset == suffix.len() {
+                    match next {
+                        Some(Input::Resize(w, h)) => {
+                            direct.resize(w, h)?;
+                            dirty = true;
+                        }
+                        Some(Input::Key(key)) => {
+                            suffix = direct.cursor_bytes(key)?;
+                            offset = 0;
+                        }
+                        Some(Input::Paste(text)) => {
+                            suffix = direct.paste_bytes(&text)?;
+                            offset = 0;
+                        }
+                        Some(Input::Text(text)) => {
+                            suffix = text;
+                            offset = 0;
+                        }
+                        None => (),
+                    }
+                }
+                if offset < suffix.len() {
+                    offset += direct.try_input(&suffix[offset..])?;
+                }
+                Ok(())
+            })();
+            if let Err(error) = input {
+                // A resize or write can race the leader exiting. Its
+                // descendants can still have a live PTY and output.
+                if direct.status()?.is_none() {
+                    return Err(error);
+                }
+                draining = true;
+            }
+        }
+        if dirty {
+            let cut = direct.present()?;
+            frame.meta = cut.grid.meta;
+            frame.rows.truncate(cut.grid.rows.len());
+            for y in cut.repaint() {
+                let row = Arc::new(
+                    PaintedRow::at(cut.grid, y).ok_or_else(|| Error::other("invalid row"))?,
+                );
+                if y == frame.rows.len() {
+                    frame.rows.push(row);
+                } else {
+                    frame.rows[y] = row;
+                }
+            }
+            if !publish(&latest, &mut socket, frame.clone())? {
+                return Ok(());
+            }
+            dirty = false;
+        }
+        if direct.ended()
+            || !direct.wait_for_activity(socket.as_fd(), !draining && offset < suffix.len())?
+        {
+            return Ok(());
+        }
+    }
+}
+
+#[link(name = "pangocairo-1.0")]
+unsafe extern "C" {
+    fn pango_cairo_show_layout(
+        cr: *mut gtk::cairo::ffi::cairo_t,
+        layout: *mut pango::ffi::PangoLayout,
+    );
+}
+
+#[test]
+fn async_paste_holds_return_and_rearms_the_worker_only_for_ready_input() {
+    let (viewer, mut worker) = Viewer::pair().unwrap();
+    worker.set_nonblocking(true).unwrap();
+    assert!(viewer.offer(Input::Text(b"before".to_vec())));
+    assert!(viewer.offer(Input::Paste(Vec::new())));
+    assert!(viewer.offer(Input::Text(vec![13])));
+    let mut pop = || viewer.input.lock().unwrap().pop(&mut worker).unwrap();
+    assert!(matches!(pop(), Some(Input::Text(v)) if v == b"before"));
+    assert!(pop().is_none());
+    assert!(viewer.update(|q| q.finish_paste(Some("界".as_bytes().to_vec()))));
+    assert!(matches!(pop(), Some(Input::Paste(v)) if v == "界".as_bytes()));
+    assert!(matches!(pop(), Some(Input::Text(v)) if v == [13]));
+    assert_eq!(
+        worker.read(&mut [0]).unwrap_err().kind(),
+        ErrorKind::WouldBlock
+    );
+}
+
+#[test]
+fn async_paste_losing_control_remains_accounted_for_at_detach() {
+    let (viewer, _) = Viewer::pair().unwrap();
+    assert!(viewer.offer(Input::Paste(Vec::new())));
+    assert!(viewer.offer(Input::Text(vec![13])));
+    viewer.input.lock().unwrap().access = Access::ReadOnly;
+    assert!(!viewer.update(|q| q.finish_paste(Some(b"data".to_vec()))));
+    let queue = viewer.input.lock().unwrap();
+    assert!(!queue.ready());
+    assert!(queue.check_detached().is_err());
+}
+
+#[test]
+fn failed_clipboard_reads_cannot_submit_a_partial_line_or_discard_resize() {
+    for bad in [
+        None,
+        Some(vec![0xff]),
+        Some(b"\x1b[201~".to_vec()),
+        Some(vec![b'x'; MAX_PASTE + 1]),
+    ] {
+        let (viewer, mut worker) = Viewer::pair().unwrap();
+        worker.set_nonblocking(true).unwrap();
+        assert!(viewer.offer(Input::Paste(Vec::new())));
+        assert!(viewer.offer(Input::Text(vec![13])));
+        assert!(viewer.offer(Input::Resize(77, 29)));
+        assert!(!viewer.update(|q| q.finish_paste(bad)));
+        assert!(!viewer.offer(Input::Text(vec![13])));
+        let mut queue = viewer.input.lock().unwrap();
+        assert!(matches!(
+            queue.pop(&mut worker).unwrap(),
+            Some(Input::Resize(77, 29))
+        ));
+        assert!(queue.pop(&mut worker).unwrap().is_none());
+    }
+}
+
+#[test]
+fn a_ready_paste_uses_one_bracket_pair_before_the_following_return() {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(["-c", r"stty raw -echo; printf '\033[?2004h'; timeout --foreground 3 dd bs=1 count=16 status=none | od -An -tx1"]);
+    let mut direct = Direct::spawn(cmd).unwrap();
+    let (tx, worker) = Viewer::pair().unwrap();
+    assert!(direct.wait_for_activity(worker.as_fd(), false).unwrap());
+    assert!(tx.offer(Input::Paste(Vec::new())));
+    assert!(tx.offer(Input::Text(vec![13])));
+    assert!(tx.update(|q| q.finish_paste(Some("界".as_bytes().to_vec()))));
+    let latest = Latest::default();
+    serve(direct, tx.input.clone(), latest.clone(), worker).unwrap();
+    assert!(shows(
+        &latest,
+        "1b 5b 32 30 30 7e e7 95 8c 1b 5b 32 30 31 7e 0d"
+    ));
+}
+
+#[test]
+fn a_ready_mode_change_precedes_a_simultaneously_ready_cursor_key() {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(["-c", r"stty raw -echo; printf '\033[?1h'; timeout --foreground 3 dd bs=1 count=3 status=none | od -An -tx1"]);
+    let mut direct = Direct::spawn(cmd).unwrap();
+    let (tx, worker) = Viewer::pair().unwrap();
+    // Let both sources become readable before the first worker turn.
+    assert!(direct.wait_for_activity(worker.as_fd(), false).unwrap());
+    assert!(tx.offer(Input::Key(b'A')));
+    let latest = Latest::default();
+    serve(direct, tx.input.clone(), latest.clone(), worker).unwrap();
+    assert!(
+        shows(&latest, "1b 4f 41"),
+        "Up used stale normal cursor mode"
+    );
+}
+
+#[cfg(test)]
+fn shows(latest: &Latest, needle: &str) -> bool {
+    latest
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|frame| frame.rows.iter().any(|row| row.text.contains(needle)))
+}
+
+#[cfg(test)]
+fn wait_for(latest: &Latest, needle: &str) {
+    let until = std::time::Instant::now() + Duration::from_secs(3);
+    while !shows(latest, needle) {
+        assert!(std::time::Instant::now() < until, "missing {needle}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn slow_draw_coalesces_notices_and_rearms_for_the_final_frame() {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args([
+        "-c",
+        "stty -echo; printf FIRST; read a; printf SECOND; read b; printf FINAL",
+    ]);
+    let (mut viewer, worker) = Viewer::pair().unwrap();
+    let latest = Latest::default();
+    let output = latest.clone();
+    let rx = viewer.input.clone();
+    let owner = std::thread::spawn(move || drive(cmd, rx, output, worker));
+    viewer.socket.set_nonblocking(false).unwrap();
+    viewer
+        .socket
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    viewer.socket.read_exact(&mut [0]).unwrap();
+    wait_for(&latest, "FIRST");
+    assert!(viewer.offer(Input::Text(vec![13])));
+    wait_for(&latest, "SECOND");
+    viewer.socket.set_nonblocking(true).unwrap();
+    assert_eq!(
+        viewer.socket.read(&mut [0]).unwrap_err().kind(),
+        ErrorKind::WouldBlock
+    );
+    latest.lock().unwrap().take(); // draw, rearming the slot
+    assert!(viewer.offer(Input::Text(vec![13])));
+    owner.join().unwrap().unwrap();
+    viewer.socket.read_exact(&mut [0]).unwrap();
+    assert!(shows(&latest, "FINAL"));
+    assert_eq!(
+        viewer.socket.read(&mut [0]).unwrap(),
+        0,
+        "EOF after one notice"
+    );
+}
+
+#[test]
+fn idle_worker_sleeps_but_still_receives_spontaneous_output() {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(["-c", "sleep 1; echo AWAKE"]);
+    let latest = Latest::default();
+    let (viewer, socket) = Viewer::pair().unwrap();
+    TURNS.set(0);
+    drive(cmd, viewer.input.clone(), latest.clone(), socket).unwrap();
+    assert!(
+        latest
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .rows
+            .iter()
+            .any(|r| r.text.contains("AWAKE"))
+    );
+    assert!(
+        TURNS.get() < 12,
+        "{} worker turns for a quiet second",
+        TURNS.get()
+    );
+}
+
+#[test]
+fn a_burst_of_character_commits_preserves_every_byte_before_return() {
+    let mut input = Inbox::default();
+    for _ in 0..256 {
+        assert!(input.offer(Input::Text(vec![b'x'])));
+    }
+    assert!(input.offer(Input::Text(vec![13])));
+    let mut bytes = vec![];
+    while let Some(Input::Text(chunk)) = input.pending.pop_front() {
+        bytes.extend(chunk);
+    }
+    assert_eq!(bytes, [vec![b'x'; 256], vec![13]].concat());
+}
+
+#[test]
+fn losing_a_key_fences_return_even_after_drain_but_resizes_can_retry() {
+    let (viewer, mut worker) = Viewer::pair().unwrap();
+    for _ in 1..SLOTS {
+        assert!(viewer.offer(Input::Key(b'A')));
+    }
+    assert!(viewer.offer(Input::Text(vec![b'y'])));
+    assert!(!viewer.offer(Input::Resize(80, 24)));
+    assert!(!viewer.offer(Input::Resize(91, 28)));
+    assert!(!viewer.input.lock().unwrap().paused);
+    assert!(
+        !viewer.offer(Input::Text(vec![b'x'])),
+        "text crossed deferred resize"
+    );
+    let mut pop = || viewer.input.lock().unwrap().pop(&mut worker).unwrap();
+    for _ in 1..SLOTS {
+        assert!(matches!(pop(), Some(Input::Key(b'A'))));
+    }
+    assert!(matches!(pop(), Some(Input::Text(b)) if b == b"y"));
+    assert!(matches!(pop(), Some(Input::Resize(91, 28))));
+    assert!(pop().is_none());
+    assert!(
+        viewer.offer(Input::Resize(40, 20)),
+        "the pause banner needs space"
+    );
+    assert!(matches!(pop(), Some(Input::Resize(40, 20))));
+    assert!(!viewer.offer(Input::Text(vec![13])));
+    assert!(viewer.input.lock().unwrap().paused);
+}
+
+#[test]
+fn closing_a_backlogged_pane_wakes_the_worker_without_spinning_on_queued_keys() {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(["-c", "stty raw -echo; printf READY; exec sleep 5"]);
+    let (tx, socket) = Viewer::pair().unwrap();
+    let rx = tx.input.clone();
+    let latest = Latest::default();
+    let output = latest.clone();
+    let worker = std::thread::spawn(move || {
+        drive(cmd, rx, output, socket).unwrap();
+        TURNS.get()
+    });
+    wait_for(&latest, "READY");
+    for _ in 0..8 {
+        assert!(tx.offer(Input::Text(vec![b'a'; CHUNK])));
+    }
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(!tx.input.lock().unwrap().pending.is_empty());
+    let start = std::time::Instant::now();
+    tx.socket.shutdown(Shutdown::Both).unwrap();
+    let turns = worker.join().unwrap();
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "close did not interrupt wait"
+    );
+    assert!(turns < 100, "spun for {turns} turns while blocked");
+}
+
+#[test]
+fn resize_and_typing_after_leader_exit_do_not_discard_descendant_output() {
+    for event in [Input::Resize(91, 27), Input::Text(vec![b'x'])] {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            "trap '' HUP; (sleep .2; echo DRAINING; sleep .4; echo FINAL) & exit",
+        ]);
+        let latest = Latest::default();
+        let output = latest.clone();
+        let (tx, socket) = Viewer::pair().unwrap();
+        let rx = tx.input.clone();
+        let worker = std::thread::spawn(move || drive(cmd, rx, output, socket));
+        wait_for(&latest, "DRAINING");
+        assert!(tx.offer(event));
+        worker.join().unwrap().unwrap();
+        assert!(shows(&latest, "FINAL"), "lost the final child output");
+    }
+}
+
+#[test]
+fn a_shell_that_stops_reading_keeps_its_session_and_gets_one_application_cursor_key() {
+    let mut cmd = Command::new("/bin/sh");
+    // timeout normally puts dd in a background process group, where a
+    // terminal read would suspend it with SIGTTIN.
+    cmd.args(["-c", r"stty raw -echo; printf '\033[?1hREADY'; sleep 2; timeout --foreground 5 dd bs=1 count=65539 status=none | od -An -tx1"]);
+    let latest = Latest::default();
+    let output = latest.clone();
+    let (tx, socket) = Viewer::pair().unwrap();
+    let rx = tx.input.clone();
+    let worker = std::thread::spawn(move || drive(cmd, rx, output, socket));
+    wait_for(&latest, "READY");
+    for _ in 0..8 {
+        assert!(tx.offer(Input::Text(vec![b'x'; 8192])));
+    }
+    assert!(tx.offer(Input::Key(b'A')));
+    worker.join().unwrap().unwrap();
+    assert!(
+        shows(&latest, "1b 4f 41"),
+        "expected one application-mode Up after the backlogged text: {:?}",
+        latest
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .rows
+            .iter()
+            .map(|r| r.text.trim_end())
+            .collect::<Vec<_>>()
+    );
+}
+
+// Coordinates sort in reading order. Both endpoints include the hit cell.
+type Hit = (usize, usize);
+
+#[derive(Default)]
+struct Viewport {
+    frame: Frame,
+    anchor: Option<Hit>,
+    selection: Option<(Hit, Hit)>,
+}
+
+impl Viewport {
+    fn accept(&mut self, next: Frame) {
+        let prior = &self.frame;
+        if let Some((start, end)) = self.selection.or_else(|| self.anchor.map(|p| (p, p)))
+            && (prior.meta[..2] != next.meta[..2]
+                || prior.meta[4] != next.meta[4]
+                || prior.meta[8] != next.meta[8]
+                || (start.0..=end.0).any(|y| {
+                    let (old, new) = (&prior.rows[y], &next.rows[y]);
+                    !Arc::ptr_eq(old, new) && (old.runs != new.runs || old.widths != new.widths)
+                }))
+        {
+            self.anchor = None;
+            self.selection = None;
+        }
+        self.frame = next;
+    }
+
+    fn hit(&self, x: f64, y: f64, w: f64, h: f64) -> Option<Hit> {
+        let last = self.frame.rows.len().checked_sub(1)?;
+        let right = usize::from(self.frame.meta[0]).checked_sub(1)?;
+        Some((((y / h) as usize).min(last), ((x / w) as usize).min(right)))
+    }
+
+    fn columns(&self, y: usize) -> std::ops::Range<usize> {
+        let Some(((top, left), (bottom, right))) = self.selection else {
+            return 0..0;
+        };
+        if y < top || y > bottom {
+            return 0..0;
+        }
+        let start = if y == top { left } else { 0 };
+        let end = if y == bottom {
+            right + 1
+        } else {
+            usize::from(self.frame.meta[0])
+        };
+        start..end
+    }
+
+    fn text(&self) -> Option<String> {
+        let ((top, _), (bottom, _)) = self.selection?;
+        let mut out = String::new();
+        for y in top..=bottom {
+            let row = &self.frame.rows[y];
+            out.push_str(&row.copy_columns(self.columns(y), y != bottom));
+            if y != bottom && !row.wraps() {
+                out.push('\n');
+            }
+        }
+        // A real, blank selection must replace any prior clipboard command.
+        Some(out)
+    }
+}
+
+#[test]
+fn selection_joins_only_soft_wraps_and_does_not_follow_replaced_rows() {
+    use kajo_client_core::view::Run;
+    let row = |s: &str, flags| {
+        Arc::new(PaintedRow {
+            text: s.into(),
+            widths: "000".into(),
+            runs: vec![Run {
+                x: 0,
+                text: s.into(),
+                span: None,
+                flags,
+                fg: None,
+                bg: None,
+            }],
+        })
+    };
+    let mut frame = Frame::default();
+    frame.meta[0] = 3;
+    frame.meta[1] = 4;
+    frame.rows = vec![
+        row("abc", 0x8000),
+        row("def", 0),
+        row("ghi", 0),
+        row("jkl", 0),
+    ];
+    let mut view = Viewport {
+        frame: frame.clone(),
+        selection: Some(((0, 1), (2, 0))),
+        anchor: None,
+    };
+    assert_eq!(view.text().as_deref(), Some("bcdef\ng"));
+    assert_eq!(view.hit(400., -3., 10., 20.), Some((0, 2)));
+    frame.meta[2] = 1;
+    frame.rows[3] = row("zzz", 0);
+    view.accept(frame.clone());
+    assert_eq!(view.text().as_deref(), Some("bcdef\ng"));
+    frame.rows[1] = row("new", 0);
+    view.accept(frame.clone());
+    assert!(view.text().is_none());
+    frame.rows[0] = row("abc", 32);
+    view.accept(frame.clone());
+    view.selection = Some(((0, 0), (0, 2)));
+    assert_eq!(
+        view.text().as_deref(),
+        Some(""),
+        "replace stale clipboard contents"
+    );
+    // Same visible runs, but a former word gap now holds a wrap spacer.
+    frame.rows[0] = row("ab", 0x8000);
+    view.accept(frame.clone());
+    view.selection = Some(((0, 0), (1, 2)));
+    assert_eq!(view.text().as_deref(), Some("ab new"));
+    frame.rows[0] = row("ab", 0x8000);
+    Arc::get_mut(&mut frame.rows[0]).unwrap().widths = "003".into();
+    view.accept(frame);
+    assert!(view.text().is_none());
+}
+
+#[test]
+fn backgrounds_keep_cell_widths_and_selection_without_filling_each_space() {
+    use kajo_client_core::view::Run;
+    let red = [200, 30, 40];
+    let blue = [30, 40, 200];
+    let run = |x, text: &str, span, flags| Run {
+        x,
+        text: text.into(),
+        span,
+        flags,
+        fg: Some(blue),
+        bg: Some(red),
+    };
+    let row = PaintedRow {
+        text: String::new(),
+        widths: String::new(),
+        runs: vec![
+            run(0, "é   ", None, 0),
+            run(5, "e\u{301}", Some(1), 16 | 32),
+            run(6, "界", Some(2), 0),
+            run(9, " ".repeat(80).as_str(), None, 0),
+        ],
+    };
+    let mut pixels = [PAPER; 90];
+    let mut fills = 0;
+    // Start on the continuation and end inside the long run, across a gap.
+    backgrounds(&row, 7..10, |columns, color| {
+        pixels[columns].fill(color);
+        fills += 1;
+    });
+    let selected = [0x17, 0x46, 0x9e];
+    assert_eq!(&pixels[..6], &[red, red, red, red, PAPER, blue]);
+    assert_eq!(&pixels[6..10], &[selected; 4]);
+    assert_eq!(&pixels[10..89], &[red; 79]);
+    assert_eq!(pixels[89], PAPER);
+    assert!(
+        fills <= 5,
+        "expected at most one fill per run plus selection"
+    );
+}
+
+const PAPER: [u8; 3] = [22, 24, 28];
+const INK: [u8; 3] = [232, 232, 226];
+
+fn colors(run: &kajo_client_core::view::Run) -> ([u8; 3], [u8; 3]) {
+    let (fg, bg) = (run.fg.unwrap_or(INK), run.bg.unwrap_or(PAPER));
+    if run.flags & 16 != 0 {
+        (bg, fg)
+    } else {
+        (fg, bg)
+    }
+}
+
+// Paint the row in layers: run backgrounds, selection (including gaps),
+// then individually clipped glyphs. The whole surface already has PAPER.
+fn backgrounds(
+    row: &PaintedRow,
+    mut selected: std::ops::Range<usize>,
+    mut fill: impl FnMut(std::ops::Range<usize>, [u8; 3]),
+) {
+    for run in &row.runs {
+        let bg = colors(run).1;
+        if bg == PAPER && run.span.is_none() {
+            continue;
+        }
+        let start = usize::from(run.x);
+        let width = run
+            .span
+            .map(usize::from)
+            .unwrap_or_else(|| run.text.chars().count());
+        let end = start + width;
+        if bg != PAPER {
+            fill(start..end, bg);
+        }
+        // A span is one indivisible glyph, even when only its tail is selected.
+        if run.span.is_some() && start < selected.end && end > selected.start {
+            selected.start = selected.start.min(start);
+            selected.end = selected.end.max(end);
+        }
+    }
+    if !selected.is_empty() {
+        fill(selected, [0x17, 0x46, 0x9e]);
+    }
+}
+
+fn draw(area: &gtk::DrawingArea, cr: &gtk::cairo::Context, view: &Viewport, w: f64, h: f64) {
+    draw_while(area, cr, view, w, h, || true);
+}
+
+fn draw_while(
+    area: &gtk::DrawingArea,
+    cr: &gtk::cairo::Context,
+    view: &Viewport,
+    w: f64,
+    h: f64,
+    ready: impl Fn() -> bool,
+) {
+    use glib::translate::ToGlibPtr;
+    let frame = &view.frame;
+    let color =
+        |[r, g, b]: [u8; 3]| cr.set_source_rgb(r as f64 / 255., g as f64 / 255., b as f64 / 255.);
+    color(PAPER);
+    let _ = cr.paint();
+    let layout = area.create_pango_layout(None);
+    layout.set_font_description(Some(&pango::FontDescription::from_string("Monospace 12")));
+    layout.set_auto_dir(false);
+    for (y, row) in frame.rows.iter().enumerate() {
+        if !ready() {
+            return;
+        }
+        let selected = view.columns(y);
+        backgrounds(row, selected.clone(), |columns, bg| {
+            color(bg);
+            cr.rectangle(
+                columns.start as f64 * w,
+                y as f64 * h,
+                columns.len() as f64 * w,
+                h,
+            );
+            let _ = cr.fill();
+        });
+        row.visit_units(|run, x, n, s| {
+            if run.flags & 32 != 0 || s == " " {
+                return;
+            }
+            let fg = if x < selected.end && x + n > selected.start {
+                [0xf2, 0xe8, 0xd5]
+            } else {
+                colors(run).0
+            };
+            let (x, y) = (x as f64 * w, y as f64 * h);
+            let _ = cr.save();
+            cr.rectangle(x, y, n as f64 * w, h);
+            cr.clip();
+            color(fg);
+            layout.set_text(s);
+            cr.move_to(x, y);
+            // SAFETY: GTK owns the context for this draw and the layout
+            // stays live on the same thread for this synchronous call.
+            unsafe { pango_cairo_show_layout(cr.to_raw_none(), layout.to_glib_none().0) };
+            let _ = cr.restore();
+        });
+    }
+    if frame.meta[5] == 1 {
+        color(INK);
+        cr.rectangle(
+            frame.meta[2] as f64 * w,
+            frame.meta[3] as f64 * h + h - 2.,
+            w,
+            2.,
+        );
+        let _ = cr.fill();
+    }
+}
+
+/// Run on an isolated display: xvfb-run -a cargo test --locked
+/// --manifest-path Experiments/PersistentTerminal/gtk-pane/Cargo.toml
+/// -- --ignored gtk_draws
+#[test]
+#[ignore = "requires a private GTK display"]
+fn gtk_draws_the_final_cut_or_times_out_if_the_window_cannot_draw() {
+    gtk::init().unwrap();
+    for mapped in [true, false] {
+        let area = gtk::DrawingArea::new();
+        let window = gtk::Window::builder()
+            .child(&area)
+            .default_width(400)
+            .default_height(180)
+            .build();
+        let (viewer, socket) = Viewer::pair().unwrap();
+        let latest = Latest::default();
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "printf FINAL"]);
+        // Both the last notification and EOF precede the very first GTK dispatch.
+        drive(cmd, viewer.input.clone(), latest.clone(), socket).unwrap();
+        assert!(shows(&latest, "FINAL"));
+        let drawn = Rc::new(Cell::new(false));
+        let seen = drawn.clone();
+        let main = glib::MainLoop::new(None, false);
+        let guard = main.clone();
+        let watchdog = glib::timeout_add_local_once(Duration::from_secs(3), move || guard.quit());
+        if mapped {
+            window.present();
+        }
+        let start = std::time::Instant::now();
+        watch_frames(
+            &main,
+            &area,
+            &Rc::new(viewer),
+            latest,
+            move |area, cr, cut| {
+                if let Some(frame) = cut {
+                    seen.set(frame.rows.iter().any(|row| row.text.contains("FINAL")));
+                    draw(
+                        area,
+                        cr,
+                        &Viewport {
+                            frame,
+                            ..Default::default()
+                        },
+                        8.,
+                        16.,
+                    );
+                }
+            },
+        );
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "GTK did not finish before watchdog"
+        );
+        watchdog.remove();
+        assert_eq!(drawn.get(), mapped, "final frame draw for mapped={mapped}");
+        if !mapped {
+            assert!(
+                elapsed >= Duration::from_millis(200),
+                "no grace for a pending frame"
+            );
+        }
+        window.destroy();
+    }
+}
+
+#[test]
+#[ignore = "requires xvfb-run"]
+fn gtk_private_clipboards() {
+    // Never write to the developer's display, even on a Wayland desktop.
+    if std::env::var_os("KAJO_CLIPBOARD_XVFB_CHILD").is_none() {
+        let status = Command::new("xvfb-run")
+            .arg("-a")
+            .arg(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "gtk_private_clipboards"])
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("DISPLAY")
+            .env("GDK_BACKEND", "x11")
+            .env("GDK_SCALE", "1")
+            .env("GTK_IM_MODULE", "gtk-im-context-simple")
+            .env("KAJO_CLIPBOARD_XVFB_CHILD", "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    assert_eq!(std::env::var("GDK_BACKEND").as_deref(), Ok("x11"));
+    gtk::init().unwrap();
+    assert_eq!(
+        gdk::Display::default().unwrap().type_().name(),
+        "GdkX11Display"
+    );
+    let area = gtk::DrawingArea::new();
+    let primary = area.primary_clipboard();
+    let regular = area.clipboard();
+    let read = |clipboard| {
+        glib::MainContext::default().block_on(async {
+            glib::future_with_timeout(Duration::from_secs(3), clipboard_text(clipboard))
+                .await
+                .expect("clipboard timed out")
+        })
+    };
+    regular.set_text("unchanged");
+    primary.set_text("界e\u{301}\n👩‍💻");
+    assert_eq!(read(primary).unwrap(), "界e\u{301}\n👩‍💻".as_bytes());
+    assert_eq!(read(regular.clone()).unwrap(), b"unchanged");
+    regular.set_text(&"x".repeat(MAX_PASTE));
+    assert_eq!(read(regular.clone()).unwrap().len(), MAX_PASTE);
+    regular.set_text(&"x".repeat(MAX_PASTE + 1));
+    assert!(read(regular).is_none());
+    check_clipboard_controls(area, read);
+}
+
+#[cfg(test)]
+fn check_clipboard_controls(
+    area: gtk::DrawingArea,
+    read: impl Fn(gdk::Clipboard) -> Option<Vec<u8>>,
+) {
+    use kajo_client_core::view::Run;
+    let mut frame = Frame::default();
+    frame.meta[..2].copy_from_slice(&[4, 1]);
+    frame.rows.push(Arc::new(PaintedRow {
+        text: "ab界".into(),
+        widths: "0012".into(),
+        runs: vec![
+            Run {
+                x: 0,
+                text: "ab".into(),
+                span: None,
+                flags: 0,
+                fg: None,
+                bg: None,
+            },
+            Run {
+                x: 2,
+                text: "界".into(),
+                span: Some(2),
+                flags: 0,
+                fg: None,
+                bg: None,
+            },
+        ],
+    }));
+    let visible = Rc::new(RefCell::new(Viewport {
+        frame,
+        ..Default::default()
+    }));
+    let (viewer, mut worker) = Viewer::pair().unwrap();
+    worker.set_nonblocking(true).unwrap();
+    let viewer = Rc::new(viewer);
+    area.set_focusable(true);
+    let (_, im) = clipboard_controls(&area, &visible, &viewer, &gtk::Button::new(), 20., 30.);
+    let committed = Rc::new(RefCell::new(String::new()));
+    let received = committed.clone();
+    im.connect_commit(move |_, s| received.borrow_mut().push_str(s));
+    let window = gtk::Window::builder()
+        .title("KajoClipboardTest")
+        .decorated(false)
+        .default_width(160)
+        .default_height(60)
+        .child(&area)
+        .build();
+    window.present();
+    area.grab_focus();
+    let pump = |until: &dyn Fn() -> bool| {
+        glib::MainContext::default().block_on(async {
+            glib::future_with_timeout(Duration::from_secs(3), async {
+                while !until() {
+                    glib::timeout_future(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap()
+        });
+    };
+    // GTK can map the window before allocating the drawing area. Wait
+    // until the first drag point below is actually inside the widget.
+    pump(&|| area.is_mapped() && area.width() > 70 && area.height() > 15);
+    gdk::Display::default().unwrap().sync();
+    let drive = |args: &str| {
+        assert!(
+            Command::new("xdotool")
+                .args(args.split_ascii_whitespace())
+                .status()
+                .unwrap()
+                .success()
+        );
+    };
+    // Drag backwards from the continuation cell, then test each clipboard
+    // with different contents so a swapped source cannot pass.
+    drive(
+        "search --onlyvisible --name ^KajoClipboardTest$ windowfocus mousemove --window %1 70 15 mousedown 1",
+    );
+    pump(&|| visible.borrow().anchor == Some((0, 3)));
+    drive("mousemove_relative -- -40 0 mouseup 1");
+    pump(&|| visible.borrow().selection.is_some() && visible.borrow().anchor.is_none());
+    assert_eq!(visible.borrow().text().as_deref(), Some("b界"));
+    let old = area.clipboard().content();
+    drive("key ctrl+shift+c");
+    pump(&|| area.clipboard().content() != old);
+    assert_eq!(read(area.clipboard()).unwrap(), "b界".as_bytes());
+    area.clipboard().set_text("different");
+    drive("key ctrl+shift+v");
+    let mut take = || {
+        pump(&|| viewer.input.lock().unwrap().ready());
+        viewer.input.lock().unwrap().pop(&mut worker).unwrap()
+    };
+    assert!(matches!(take(), Some(Input::Paste(v)) if v == b"different"));
+    drive("click 2");
+    assert!(matches!(take(), Some(Input::Paste(v)) if v == "b界".as_bytes()));
+    // Holding Ctrl+Shift through Unicode entry must not steal C for Copy.
+    drive("keydown ctrl keydown shift key u key 0 key 4 key 1 key c keyup shift keyup ctrl");
+    pump(&|| committed.borrow().as_str() == "\u{041c}");
+    assert_eq!(read(area.clipboard()).unwrap(), b"different");
+    window.destroy();
+}
+
+fn watch_frames(
+    loop_: &glib::MainLoop,
+    area: &gtk::DrawingArea,
+    tx: &Rc<Viewer>,
+    latest: Latest,
+    paint: impl Fn(&gtk::DrawingArea, &gtk::cairo::Context, Option<Frame>) + 'static,
+) {
+    // Do not empty the slot in the fd callback. While GTK waits for its
+    // next frame, newer complete screens replace the same pending cut.
+    let pending = Rc::new(Cell::new(false));
+    let finished = Rc::new(Cell::new(false));
+    let painting = pending.clone();
+    let quit_after_draw = Rc::new(Cell::new(false));
+    let last = quit_after_draw.clone();
+    let done = loop_.clone();
+    #[cfg(feature = "wayland-preview")]
+    let (viewer, mirror) = (tx.clone(), latest.clone());
+    area.set_draw_func(move |area, cr, _, _| {
+        let cut = if painting.replace(false) {
+            latest.lock().unwrap().take()
+        } else {
+            None
+        };
+        #[cfg(feature = "wayland-preview")]
+        if let Some(layer) = viewer.preview.borrow_mut().as_mut() {
+            layer.settle(area, cut.is_some());
+        }
+        paint(area, cr, cut);
+        if last.get() {
+            done.quit();
+        }
+    });
+    let done = loop_.clone();
+    let receiver = tx.clone();
+    let view = area.clone();
+    let ended = finished.clone();
+    let source = glib::source::unix_fd_add_local(
+        tx.socket.as_raw_fd(),
+        glib::IOCondition::IN | glib::IOCondition::HUP | glib::IOCondition::ERR,
+        move |_, _| {
+            match (&receiver.socket).read(&mut [0]) {
+                Ok(1) => {
+                    pending.set(true);
+                    view.queue_draw();
+                    #[cfg(feature = "wayland-preview")]
+                    if let Some(layer) = receiver.preview.borrow_mut().as_mut() {
+                        layer.show(&view, &mirror);
+                    }
+                    return glib::ControlFlow::Continue;
+                }
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
+                    return glib::ControlFlow::Continue;
+                }
+                _ => (),
+            }
+            ended.set(true);
+            // Only a sequence-checked END leaves a hosted screen open.
+            if receiver.input.lock().unwrap().access == Access::Ended {
+                return glib::ControlFlow::Break;
+            }
+            quit_after_draw.set(true);
+            if pending.get() {
+                // A minimized window may never draw the final frame.
+                let quit = done.clone();
+                glib::timeout_add_local_once(Duration::from_millis(250), move || quit.quit());
+            } else {
+                done.quit();
+            }
+            glib::ControlFlow::Break
+        },
+    );
+    loop_.run();
+    if !finished.get() {
+        source.remove();
+    }
+}
+
+fn attachment(args: &[std::ffi::OsString]) -> Result<Option<String>> {
+    match args {
+        [] => Ok(None),
+        [flag, handle] if flag == "--attach" && !handle.is_empty() => handle
+            .to_str()
+            .map(|s| Some(s.to_owned()))
+            .ok_or_else(|| Error::other("invalid attachment handle")),
+        _ => Err(Error::other(
+            "usage: kajo-gtk-pane [--attach HOST:RESOURCE:INCARNATION]",
+        )),
+    }
+}
+
+#[test]
+fn a_malformed_attachment_never_launches_a_local_shell() {
+    assert_eq!(attachment(&[]).unwrap(), None);
+    for args in [
+        vec!["--attach"],
+        vec!["--attach", ""],
+        vec!["typo", "id"],
+        vec!["--attach", "id", "extra"],
+    ] {
+        let args: Vec<_> = args.into_iter().map(Into::into).collect();
+        assert!(attachment(&args).is_err());
+    }
+    assert_eq!(
+        attachment(&["--attach".into(), "id".into()])
+            .unwrap()
+            .as_deref(),
+        Some("id")
+    );
+}
+
+#[test]
+fn only_geometry_can_wait_for_control_and_no_input_survives_end() {
+    let (viewer, mut worker) = Viewer::pair().unwrap();
+    viewer.input.lock().unwrap().access = Access::Connecting;
+    assert!(!viewer.offer(Input::Text(b"ignored".to_vec())));
+    assert!(viewer.offer(Input::Resize(72, 18)));
+    assert!(viewer.input.lock().unwrap().check_detached().is_ok());
+    assert!(!viewer.offer(Input::Key(b'A')));
+    viewer.input.lock().unwrap().access = Access::Writable;
+    assert!(viewer.offer(Input::Text(vec![13])));
+    let mut queue = viewer.input.lock().unwrap();
+    assert!(queue.check_detached().is_err());
+    assert!(matches!(
+        queue.pop(&mut worker).unwrap(),
+        Some(Input::Resize(72, 18))
+    ));
+    assert!(matches!(queue.pop(&mut worker).unwrap(), Some(Input::Text(v)) if v == [13]));
+    assert!(queue.pending.is_empty());
+    assert!(queue.check_detached().is_ok());
+    queue.access = Access::Ended;
+    drop(queue);
+    assert!(!viewer.offer(Input::Resize(80, 24)));
+    assert!(!viewer.offer(Input::Text(vec![13])));
+}
+
+// Read one byte past the limit to distinguish an exact fit from a prefix.
+async fn clipboard_text(clipboard: gdk::Clipboard) -> Option<Vec<u8>> {
+    let priority = glib::Priority::DEFAULT;
+    let (stream, _) = clipboard
+        .read_future(&["text/plain;charset=utf-8", "text/plain"], priority)
+        .await
+        .ok()?;
+    let mut bytes = Vec::new();
+    while bytes.len() <= MAX_PASTE {
+        let chunk = stream
+            .read_bytes_future(MAX_PASTE + 1 - bytes.len(), priority)
+            .await
+            .ok()?;
+        if chunk.is_empty() {
+            return Some(bytes);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    None
+}
+
+fn paste(clipboard: gdk::Clipboard, sender: &Rc<Viewer>, banner: &gtk::Button) {
+    if sender.input.lock().unwrap().access != Access::Writable {
+        return;
+    }
+    if !sender.offer(Input::Paste(Vec::new())) {
+        banner.set_visible(true);
+        clipboard.display().beep();
+        return;
+    }
+    let sender = sender.clone();
+    let banner = banner.clone();
+    glib::spawn_future_local(async move {
+        let text = glib::future_with_timeout(Duration::from_secs(3), clipboard_text(clipboard))
+            .await
+            .ok()
+            .flatten();
+        if !sender.update(|queue| queue.finish_paste(text))
+            && sender.input.lock().unwrap().access == Access::Writable
+        {
+            banner.set_visible(true);
+            gdk::Display::default().unwrap().beep();
+        }
+    });
+}
+
+fn clipboard_controls(
+    area: &gtk::DrawingArea,
+    visible: &Rc<RefCell<Viewport>>,
+    tx: &Rc<Viewer>,
+    resume: &gtk::Button,
+    w: f64,
+    h: f64,
+) -> (gtk::EventControllerKey, gtk::IMMulticontext) {
+    let middle = gtk::GestureClick::new();
+    middle.set_button(2);
+    let sender = tx.clone();
+    let banner = resume.clone();
+    middle.connect_pressed(move |gesture, _, _, _| {
+        if let Some(widget) = gesture.widget() {
+            paste(widget.primary_clipboard(), &sender, &banner);
+        }
+    });
+    area.add_controller(middle);
+    // The IM must filter events before either clipboard or terminal keys.
+    let keys = gtk::EventControllerKey::new();
+    let im = gtk::IMMulticontext::new();
+    im.set_client_widget(Some(area));
+    keys.set_im_context(Some(&im));
+    let focus = gtk::EventControllerFocus::new();
+    let context = im.clone();
+    focus.connect_enter(move |_| context.focus_in());
+    let context = im.clone();
+    focus.connect_leave(move |_| {
+        context.reset();
+        context.focus_out();
+    });
+    area.add_controller(focus);
+    let sender = tx.clone();
+    let resume = resume.clone();
+    let view = visible.clone();
+    keys.connect_key_pressed(move |controller, key, _, state| {
+        use gdk::Key;
+        use gdk::ModifierType as Mods;
+        let shortcut = Mods::CONTROL_MASK | Mods::SHIFT_MASK;
+        let relevant = shortcut | Mods::ALT_MASK | Mods::META_MASK | Mods::SUPER_MASK;
+        if state & relevant == shortcut
+            && let Some(widget) = controller.widget()
+        {
+            match key {
+                Key::C | Key::c => {
+                    if let Some(text) = view.borrow().text() {
+                        widget.clipboard().set_text(&text);
+                    }
+                    return glib::Propagation::Stop;
+                }
+                Key::V | Key::v => {
+                    paste(widget.clipboard(), &sender, &resume);
+                    return glib::Propagation::Stop;
+                }
+                _ => (),
+            }
+        }
+        glib::Propagation::Proceed
+    });
+    area.add_controller(keys.clone());
+    let drag = gtk::GestureDrag::new();
+    drag.set_button(1);
+    let view = visible.clone();
+    drag.connect_drag_begin(move |gesture, x, y| {
+        let Some(widget) = gesture.widget() else {
+            return;
+        };
+        widget.grab_focus();
+        let mut view = view.borrow_mut();
+        view.anchor = view.hit(x, y, w, h);
+        view.selection = None;
+        widget.queue_draw();
+    });
+    let view = visible.clone();
+    drag.connect_drag_update(move |gesture, dx, dy| {
+        let Some((x, y)) = gesture.start_point() else {
+            return;
+        };
+        let mut view = view.borrow_mut();
+        if let (Some(a), Some(b)) = (view.anchor, view.hit(x + dx, y + dy, w, h)) {
+            view.selection = Some((a.min(b), a.max(b)));
+            if let Some(widget) = gesture.widget() {
+                widget.queue_draw();
+            }
+        }
+    });
+    let view = visible.clone();
+    drag.connect_drag_end(move |gesture, _, _| {
+        view.borrow_mut().anchor = None;
+        if let Some(widget) = gesture.widget()
+            && let Some(text) = view.borrow().text()
+        {
+            widget.primary_clipboard().set_text(&text);
+        }
+    });
+    area.add_controller(drag);
+    (keys, im)
+}
+
+fn main() -> glib::ExitCode {
+    let handle = match attachment(&std::env::args_os().skip(1).collect::<Vec<_>>()) {
+        Ok(handle) => handle,
+        Err(e) => {
+            eprintln!("{e}");
+            return glib::ExitCode::FAILURE;
+        }
+    };
+    let hosted = handle.is_some();
+    if let Err(e) = gtk::init() {
+        eprintln!("{e}");
+        return glib::ExitCode::FAILURE;
+    }
+    let area = gtk::DrawingArea::builder()
+        .focusable(true)
+        .vexpand(true)
+        .build();
+    let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    let resume =
+        gtk::Button::with_label("Input paused: check the incomplete line. Resume (Ctrl+Shift+R)");
+    resume.set_visible(false);
+    resume.set_focusable(false);
+    content.append(&resume);
+    content.append(&area);
+    let metrics = area.create_pango_layout(Some("M"));
+    metrics.set_font_description(Some(&pango::FontDescription::from_string("Monospace 12")));
+    let (w, h) = metrics.pixel_size();
+    let window = gtk::Window::builder()
+        .title(if hosted {
+            "Kajo · Connecting"
+        } else {
+            "Kajo · Direct"
+        })
+        .default_width(80 * w)
+        .default_height(24 * h)
+        .child(&content)
+        .build();
+    let latest = Latest::default();
+    let output = latest.clone();
+    let (viewer, socket) = match Viewer::pair() {
+        Ok(pair) => pair,
+        Err(e) => {
+            eprintln!("{e}");
+            return glib::ExitCode::FAILURE;
+        }
+    };
+    let tx = Rc::new(viewer);
+    let rx = tx.input.clone();
+    if hosted {
+        rx.lock().unwrap().access = Access::Connecting;
+    }
+    let owner = std::thread::spawn(move || run(handle, rx, output, socket));
+    let sender = tx.clone();
+    let size = Cell::new((0, 0));
+    area.connect_resize(move |_, width, height| {
+        let next = (
+            (width / w).clamp(10, 160) as u16,
+            (height / h).clamp(2, 60) as u16,
+        );
+        if size.replace(next) != next {
+            sender.offer(Input::Resize(next.0, next.1));
+        }
+    });
+    let visible = Rc::new(RefCell::new(Viewport::default()));
+    let (keys, im) = clipboard_controls(&area, &visible, &tx, &resume, w.into(), h.into());
+    let sender = tx.clone();
+    resume.connect_clicked(move |button| {
+        sender.input.lock().unwrap().paused = false;
+        button.set_visible(false);
+    });
+    let sender = tx.clone();
+    let banner = resume.clone();
+    im.connect_commit(move |_, s| {
+        if sender.input.lock().unwrap().access != Access::Writable {
+            gdk::Display::default().unwrap().beep();
+            return;
+        }
+        let accepted = if s.len() > CHUNK {
+            sender.input.lock().unwrap().paused = true;
+            false
+        } else {
+            sender.offer(Input::Text(s.as_bytes().to_vec()))
+        };
+        if !accepted {
+            banner.set_visible(true);
+            gdk::Display::default().unwrap().beep();
+        }
+    });
+    let sender = tx.clone();
+    let pane = window.downgrade();
+    keys.connect_key_pressed(move |_, key, _, state| {
+        use gdk::Key;
+        if hosted
+            && matches!(key, Key::D | Key::d)
+            && state.contains(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::SHIFT_MASK)
+        {
+            if let Some(window) = pane.upgrade() {
+                window.close();
+            }
+            return glib::Propagation::Stop;
+        }
+        if sender.input.lock().unwrap().access != Access::Writable {
+            return glib::Propagation::Stop;
+        }
+        if matches!(key, Key::R | Key::r)
+            && state.contains(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::SHIFT_MASK)
+        {
+            let mut queue = sender.input.lock().unwrap();
+            if queue.paused {
+                queue.paused = false;
+                drop(queue);
+                resume.set_visible(false);
+                return glib::Propagation::Stop;
+            }
+        }
+        let input = match key {
+            Key::Return | Key::KP_Enter => Input::Text(vec![13]),
+            Key::BackSpace => Input::Text(vec![127]),
+            Key::Tab => Input::Text(vec![9]),
+            Key::Escape => Input::Text(vec![27]),
+            Key::Up => Input::Key(b'A'),
+            Key::Down => Input::Key(b'B'),
+            Key::Right => Input::Key(b'C'),
+            Key::Left => Input::Key(b'D'),
+            _ if state.contains(gdk::ModifierType::CONTROL_MASK) => {
+                let Some(c) = key.to_unicode().filter(char::is_ascii_alphabetic) else {
+                    return glib::Propagation::Proceed;
+                };
+                Input::Text(vec![(c as u8) & 31])
+            }
+            _ => return glib::Propagation::Proceed,
+        };
+        if !sender.offer(input) {
+            resume.set_visible(true);
+            gdk::Display::default().unwrap().beep();
+        }
+        glib::Propagation::Stop
+    });
+    let loop_ = glib::MainLoop::new(None, false);
+    let done = loop_.clone();
+    window.connect_close_request(move |_| {
+        done.quit();
+        glib::Propagation::Proceed
+    });
+    window.present();
+    area.grab_focus();
+    #[cfg(feature = "wayland-preview")]
+    if !hosted {
+        *tx.preview.borrow_mut() = preview::Layer::new(&area, visible.clone(), w.into(), h.into());
+        let sender = tx.clone();
+        area.connect_unmap(move |_| {
+            sender.preview.borrow_mut().take();
+        });
+    }
+    let pane = window.downgrade();
+    let input = tx.input.clone();
+    watch_frames(&loop_, &area, &tx, latest, move |area, cr, cut| {
+        if let Some(cut) = cut {
+            if hosted {
+                let mut queue = input.lock().unwrap();
+                if cut.read_only || queue.access == Access::Connecting {
+                    if !cut.read_only {
+                        queue.access = Access::Writable;
+                    }
+                    drop(queue);
+                    if let Some(window) = pane.upgrade() {
+                        window.set_title(Some(if cut.ended {
+                            "Kajo · Hosted — Ended"
+                        } else if cut.read_only {
+                            "Kajo · Hosted — Read-only"
+                        } else {
+                            "Kajo · Hosted"
+                        }));
+                    }
+                }
+            }
+            im.set_cursor_location(&gdk::Rectangle::new(
+                i32::from(cut.meta[2]) * w,
+                i32::from(cut.meta[3]) * h,
+                w,
+                h,
+            ));
+            visible.borrow_mut().accept(cut);
+        }
+        draw(area, cr, &visible.borrow(), w.into(), h.into());
+    });
+    let _ = tx.socket.shutdown(Shutdown::Both);
+    window.set_child(None::<&gtk::Widget>);
+    drop(area);
+    match owner.join() {
+        Ok(Ok(())) => glib::ExitCode::SUCCESS,
+        Ok(Err(e)) => {
+            eprintln!("{e}");
+            glib::ExitCode::FAILURE
+        }
+        Err(_) => glib::ExitCode::FAILURE,
+    }
+}

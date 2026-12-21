@@ -4,6 +4,165 @@
 // (client-app/SelfTest.swift); the tests bring their own.
 import Foundation
 
+/// One pending view invalidation, independently of the model's frame rate.
+final class PaintNotice: @unchecked Sendable {
+    private let lock = NSLock()
+    private var pending = false
+    func schedule() -> Bool {
+        lock.withLock {
+            defer { pending = true }
+            return !pending
+        }
+    }
+    func consume() { lock.withLock { pending = false } }
+}
+
+/// One lane per attachment. No lock spans a binding call. Release can follow
+/// a request for control but a stalled write must never collect more typing.
+final class ActionLane: @unchecked Sendable {
+    private let lock = NSLock()
+    private let queue = DispatchQueue(label: "kajo.phone.input", qos: .userInitiated)
+    private let write: (SessionAction) throws -> Void
+    private let close: () -> Void
+    private var retired = false
+    private var inFlight: [SessionAction] = []
+    private var screen, control, receipt, writing: ContinuousClock.Instant?
+    private var failure: SessionEvent?
+    // At most one draft is outstanding. Until the writer claims it, we
+    // can still prove that retiring the lane wrote none of its bytes.
+    private var queuedSubmission = false
+
+    init(now: ContinuousClock.Instant = .now, write: @escaping (SessionAction) throws -> Void,
+         close: @escaping () -> Void) {
+        self.write = write
+        self.close = close
+        screen = now
+    }
+
+    func offer(_ action: SessionAction) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !retired else { throw Failure(why: "Not connected.") }
+        // A release is never optional. If it cannot be ordered behind the
+        // pending actions, close the route and discard any queued reacquire.
+        let full = inFlight.count >= 3
+        if case .release = action, full || inFlight.contains(where: {
+            switch $0 {
+            case .key, .submit: return true
+            default: return false
+            }
+        }) {
+            retireLocked()
+            return
+        }
+        if let prior = inFlight.last {
+            switch (prior, action) {
+            case (_, .release), (.release, .control): break
+            // A confirmed grant can beat the worker's return from write.
+            case (.control, .key), (.control, .submit):
+                guard control == nil else { throw Failure(why: "Waiting for control.") }
+            default: throw Failure(why: "Previous action still pending.")
+            }
+        }
+        guard !full else { throw Failure(why: "Previous action still pending.") }
+        if inFlight.isEmpty { writing = .now }
+        if case .control = action { control = .now }
+        if case .submit = action {
+            receipt = .now
+            queuedSubmission = true
+        }
+        inFlight.append(action)
+        queue.async { [self] in
+            let claimed = lock.withLock {
+                guard !retired else { return false }
+                if case .submit = action { queuedSubmission = false }
+                return true
+            }
+            guard claimed else { return }
+            let result = Result { try write(action) }
+            lock.withLock {
+                inFlight.removeFirst()
+                if inFlight.isEmpty { writing = nil }
+                if case .failure(let error) = result, failure == nil {
+                    let why = (error as? Failure)?.why ?? "The session did not accept the action."
+                    // submit throws only before admission. Once admitted the
+                    // binding emits exactly one receipt, including uncertainty.
+                    if case .submit = action {
+                        guard receipt != nil else { return } // already settled on disconnect
+                        failure = SessionEvent(["event":"receipt", "state":"refused", "why":why])
+                        receipt = nil
+                    } else {
+                        // Drain the binding's ordered receipts before its disconnect.
+                        retireLocked()
+                    }
+                }
+            }
+        }
+    }
+
+    func takeFailure() -> SessionEvent? {
+        lock.withLock {
+            defer { failure = nil }
+            return failure
+        }
+    }
+
+    /// The binding queues even an uncertain receipt before disconnect for
+    /// every admitted submission. Once drained, no further admission is
+    /// possible. Settle a late rejection without waiting on the writer.
+    func finish(after event: SessionEvent) -> SessionEvent? {
+        lock.withLock {
+            retireLocked()
+            defer { failure = nil }
+            if event.drained && receipt != nil {
+                receipt = nil
+                return SessionEvent(["event":"receipt", "state":"refused",
+                                     "why":"Disconnected before sending."])
+            }
+            return failure
+        }
+    }
+
+    func observed(_ event: SessionEvent) {
+        lock.withLock {
+            switch event.kind {
+            case .screen where event.screen == .live || event.screen == .ended: screen = nil
+            case .role where event.controller: control = nil
+            case .refused where event.reason != .previous && event.reason != .lost: control = nil
+            case .receipt: receipt = nil
+            default: break
+            }
+        }
+    }
+
+    func expired(at now: ContinuousClock.Instant = .now) -> Bool {
+        lock.withLock {
+            [screen, control, receipt, writing].compactMap { $0 }.contains { now - $0 >= .seconds(10) }
+        }
+    }
+
+    func retire() {
+        lock.lock()
+        defer { lock.unlock() }
+        retireLocked()
+    }
+
+    private func retireLocked() {
+        guard !retired else { return }
+        retired = true
+        if queuedSubmission {
+            queuedSubmission = false
+            receipt = nil
+            failure = SessionEvent(["event":"receipt", "state":"refused",
+                                    "why":"Cancelled before sending."])
+        }
+        // Closing the route wakes the binding even during a blocked write.
+        DispatchQueue.global(qos: .userInitiated).async { [self] in close() }
+    }
+
+    func drainForTest() { queue.sync {} }
+}
+
 struct Composing {
     /// Something the person asked to send.
     enum Intent: Equatable {
@@ -21,15 +180,21 @@ struct Composing {
     ]
 
     /// An act for the session; throws with the reason when it was not sent.
-    typealias Act = ([String: Any]) throws -> Void
+    typealias Act = (SessionAction) throws -> Void
 
     /// Whether the screen shown is the host's live one. Only then may anything be sent:
     /// an ended, lost or not yet whole screen is not what a command would meet.
     private(set) var connected = false
-    /// Whether the outcome line holds a submission's uncertain or partial outcome, which
-    /// a later disconnect must not write over.
-    private var unsettled = false
-    private(set) var controller = false
+    // Until the next deliberate send, a command error cannot replace a warning
+    // about bytes that may already have reached the terminal.
+    private var unresolved: String?
+    // A grant can precede the first screen or outlive the last. Remember it
+    // for release, but only offer control on a live screen.
+    private var granted = false
+    var controller: Bool { connected && granted }
+    // The relay answers requests in order but does not tag grants with an
+    // intent. Consume the cancelled request's answer before accepting another.
+    private var cancelledRequest = false
     /// The submission whose receipt has not come.
     private(set) var sending: (id: UInt64, text: String, isReturn: Bool)?
     /// What waits for control to be granted.
@@ -44,17 +209,25 @@ struct Composing {
     private var tries = 0
     /// The screen's state in the host's word, "Live" for the live one; nil until a
     /// screen has come, when the status line still says it is connecting.
-    private var shown: String?
+    private var shown: SessionEvent.ScreenState?
+    var ended: Bool { shown == .ended }
 
     private mutating func sayRole() {
         guard let shown else { return }
-        status = "\(shown) · \(controller ? "You have control" : "Read only")"
+        status = "\(shown == .live ? "Live" : shown.rawValue) · \(controller ? "You have control" : "Read only")"
     }
-    private(set) var outcome = ""
+    private var message = ""
+    private var offlineDraft = false
+    private var dictationNote: String?
+    var outcome: String {
+        if offlineDraft && unresolved == nil { return "Offline · Draft not sent." }
+        guard let unresolved else { return message }
+        return unresolved + (dictationNote.map { " " + $0 } ?? "")
+    }
 
     /// Whether anything may be sent now. The host types nothing while a submission is
     /// outstanding, so neither do the keys.
-    var free: Bool { connected && sending == nil && waiting == nil }
+    var free: Bool { connected && sending == nil && waiting == nil && !cancelledRequest }
 
     /// The line breaks in a draft: each is a Return in the terminal, said before sending.
     static func lineBreaks(in draft: String) -> Int {
@@ -62,11 +235,26 @@ struct Composing {
     }
 
     mutating func say(_ line: String) {
-        outcome = line
+        offlineDraft = false
+        dictationNote = line
+        message = line
+    }
+
+    // A role repaint can fail on the main thread while next() is waiting.
+    // Stop input immediately. Still accept an in-flight receipt before the
+    // session thread reports disconnection and decides any uncertain send.
+    private var displayLost = false
+    mutating func lostDisplay() {
+        displayLost = true
+        connected = false
+        granted = false
+        waiting = nil
+        status = "Could not update the terminal screen."
     }
 
     /// A new attachment is being made.
     mutating func trying() {
+        displayLost = false
         again = nil
         status = "Reconnecting…"
     }
@@ -82,15 +270,16 @@ struct Composing {
     mutating func ask(_ intent: Intent, id: UInt64, act: Act) {
         if case .text(let text) = intent, text.isEmpty { return }
         guard free else { return }
-        unsettled = false
+        unresolved = nil
+        dictationNote = nil
         if controller { return send(intent, id: id, act: act) }
         waiting = intent
-        outcome = "Asking for control…"
+        message = "Asking for control…"
         do {
-            try act(["act": "control"])
+            try act(.control)
         } catch {
             waiting = nil
-            outcome = "Not sent: \(Composing.why(error))"
+            message = "Not sent: \(Composing.why(error))"
         }
     }
 
@@ -98,19 +287,19 @@ struct Composing {
         do {
             switch intent {
             case .key(let name, let said):
-                try act(["act": "key", "key": name])
+                try act(.key(name))
                 // A key has no receipt: it was sent, nothing says it arrived.
-                outcome = "\(said) key sent. Look at the terminal."
+                message = "\(said) key requested. Look at the terminal."
             case .text, .enter:
                 let text: String
                 if case .text(let draft) = intent { text = draft } else { text = "\r" }
                 // An error here means it was not sent; after this only its receipt speaks.
-                try act(["act": "submit", "id": id, "text": text])
+                try act(.submit(id, text))
                 sending = (id, text, intent == .enter)
-                outcome = "Sending…"
+                message = "Sending…"
             }
         } catch {
-            outcome = "Not sent: \(Composing.why(error))"
+            message = "Not sent: \(Composing.why(error))"
         }
     }
 
@@ -120,110 +309,152 @@ struct Composing {
     /// an observer, so the next send asks again whatever the host has answered by then.
     mutating func left(act: Act) {
         let waited = waiting != nil
-        if waited { outcome = "Not sent: you left before control was granted." }
+        if waited { message = "Not sent: you left before control was granted." }
         waiting = nil
-        guard controller || waited else { return }
-        try? act(["act": "release"])
-        controller = false
+        guard granted || waited else { return }
+        cancelledRequest = waited
+        try? act(.release)
+        granted = false
         sayRole()
     }
 
     /// An event from the session. `inFront` is whether the app is on screen, not in the background;
     /// `id` is for a submission that was waiting for control. Answers whether the draft
     /// (`draft`, as it is now) is to be cleared.
-    mutating func take(_ event: [String: Any], draft: String, inFront: Bool, id: UInt64, act: Act) -> Bool {
+    mutating func take(_ event: SessionEvent, draft: String, inFront: Bool, id: UInt64, act: Act) -> Bool {
+        if displayLost && (event.kind == .role || event.kind == .screen) { return false }
         var clear = false
-        switch event["event"] as? String {
-        case "screen":
-            let live = event["status"] as? String ?? ""
-            connected = live == "live"
-            shown = connected ? "Live" : live
+        switch event.kind {
+        case .screen:
+            connected = event.screen == .live
+            shown = event.screen
             if connected { tries = 0 }
+            if connected || ended { offlineDraft = false }
             sayRole()
             if !connected, waiting != nil {
                 waiting = nil
-                outcome = "Not sent: the terminal is no longer live."
+                message = ended ? "Not sent: the terminal is no longer live."
+                    : "Not sent: the terminal went offline before control was granted."
             }
-        case "role":
-            controller = event["role"] as? String == "controller"
+        case .role:
+            if cancelledRequest, event.controller {
+                cancelledRequest = false
+                break // left() already sent the release
+            }
+            granted = event.controller
             sayRole()
-            guard controller else { break }
+            guard granted else { break }
             if !inFront {
                 // Granted while the app is not in front: given straight back, nothing sent.
-                if waiting != nil { outcome = "Not sent: you left before control was granted." }
+                if waiting != nil { message = "Not sent: you left before control was granted." }
                 waiting = nil
-                try? act(["act": "release"])
-                controller = false
+                try? act(.release)
+                granted = false
                 sayRole()
-            } else if let next = waiting {
+            } else if controller, let next = waiting {
                 waiting = nil
                 send(next, id: id, act: act)
             }
-        case "refused":
-            let why = Listing.said(event["why"], or: "no reason given")
+        case .refused:
+            if event.reason == .previous && (waiting != nil || cancelledRequest) { break }
+            if event.reason == .lost {
+                // This reports the previous grant. A newer control request
+                // (even a cancelled one) still needs its own answer.
+                granted = false
+                sayRole()
+                if waiting == nil && !cancelledRequest && sending == nil {
+                    message = "Control expired. Ask for control again."
+                }
+                break
+            }
+            if cancelledRequest {
+                cancelledRequest = false
+                break
+            }
+            let why = Listing.said(event.why, or: "no reason given")
             let reason =
-                why.contains("controller busy") ? "Another device has control." : "The host refused: \(why)."
+                event.reason == .busy ? "Another device has control." : "The host refused: \(why)."
             switch waiting {
-            case .key: outcome = "\(reason) The key was not sent."
-            case .text, .enter: outcome = "\(reason) Your draft was not sent."
-            case nil: outcome = reason
+            case .key: message = "\(reason) The key was not sent."
+            case .text, .enter: message = "\(reason) Your draft was not sent."
+            case nil: message = reason
             }
             waiting = nil
-        case "receipt":
+        case .receipt:
             guard let sent = sending else { break }
             sending = nil
             let what = sent.isReturn ? "The Return key" : "Your text"
-            switch event["state"] as? String {
-            case "written":
-                outcome = "\(what) reached the terminal."
-                clear = !sent.isReturn && draft == sent.text
-            case "partly-written":
-                unsettled = true
-                outcome =
-                    "Only \(Listing.said(event["written"], or: "part")) of \(Listing.said(event["of"], or: "it")) bytes were written. "
+            if event.repeated {
+                let earlier = "Not sent again. The earlier submission"
+                switch event.receipt {
+                case .written:
+                    message = "\(earlier) wrote \(Listing.said(event.written, or: "all")) bytes."
+                case .partly:
+                    unresolved = "\(earlier) wrote only \(Listing.said(event.written, or: "part")) of \(Listing.said(event.total, or: "it")) bytes. Check the command line."
+                case .uncertain:
+                    unresolved = "\(earlier) may have been sent. Look at the terminal."
+                case .busy:
+                    message = "\(earlier) was not written: terminal busy."
+                case .refused:
+                    message = "\(earlier) was refused: \(Listing.said(event.why, or: "no reason given"))."
+                case .duplicate:
+                    message = "Not sent again. The earlier outcome is no longer available. Look at the terminal."
+                }
+                return false
+            }
+            // Swift String equality folds canonically equivalent spellings.
+            // A terminal receipt accounts for the exact UTF-8 bytes we sent.
+            let sameDraft = !sent.isReturn && draft.utf8.elementsEqual(sent.text.utf8)
+            switch event.receipt {
+            case .written:
+                message = "\(what) reached the terminal."
+                clear = sameDraft
+            case .partly:
+                unresolved =
+                    "Only \(Listing.said(event.written, or: "part")) of \(Listing.said(event.total, or: "it")) bytes were written. "
                     + "Look at the command line; the rest is not sent again."
-            case "may-have-been-sent":
-                unsettled = true
-                outcome =
+            case .uncertain:
+                unresolved =
                     "May have been sent: \(sent.isReturn ? "Return" : "“\(Listing.quoted(sent.text))”"). "
                     + "Look at the terminal; it is not sent again."
-                clear = !sent.isReturn && draft == sent.text
-            case "busy":
-                outcome = "Not sent: another submission to this terminal is still outstanding."
-            case "duplicate":
-                outcome = "Not sent again. Look at the terminal."
+                clear = sameDraft
+            case .busy:
+                message = "Not sent: another submission to this terminal is still outstanding."
+            case .duplicate:
+                message = "Not sent again. Look at the terminal."
             default:
-                outcome = "Not sent: \(Listing.said(event["why"], or: "the host refused it"))."
+                message = "Not sent: \(Listing.said(event.why, or: "the host refused it"))."
             }
-        case "disconnected":
+        case .disconnected:
             connected = false
-            controller = false
+            cancelledRequest = false
+            granted = false
+            if waiting != nil { message = "Not sent: disconnected before control was granted." }
             waiting = nil
-            status = "Disconnected: \(Listing.said(event["why"], or: "the connection ended"))"
-            // A terminal that ended has nothing more to show.
-            if shown != "ended" { tryAgain() }
+            if ended {
+                sayRole()
+                again = nil
+            } else {
+                status = "Disconnected: \(Listing.said(event.why, or: "the connection ended"))"
+                if event.retry == .backoff { tryAgain() }
+            }
             if let sent = sending {
                 sending = nil
-                outcome =
+                unresolved =
                     "May have been sent: \(sent.isReturn ? "Return" : "“\(Listing.quoted(sent.text))”"). It is not sent again."
-                unsettled = true
-            } else if !draft.isEmpty, !unsettled {
+            } else if !ended, !draft.isEmpty, unresolved == nil {
                 // Never over an uncertain outcome: that one is the news.
-                outcome = "Offline · Draft not sent."
+                offlineDraft = true
             }
-        case "failed":
-            let why = Listing.said(event["why"], or: "Could not connect.")
+        case .failed:
+            let why = Listing.said(event.why, or: "Could not connect.")
             status = why
-            // A machine that is not the pinned one, or that refuses this phone's key, is
-            // a matter for the person: asking again would only ask the wrong machine again.
-            if !why.hasPrefix("open:") {
-                // A failure on the phone itself, before a machine was asked: its key
-                // cannot be read while the phone is locked. Tried when the person is back.
-                again = .infinity
-            } else if !why.contains("not the pinned one"), !why.contains("refused the key") {
-                tryAgain()
+            switch event.retry {
+            case .foreground: again = .infinity
+            case .backoff: tryAgain()
+            case .stop: again = nil
             }
-        default:
+        case .none:
             break
         }
         return clear
@@ -376,7 +607,12 @@ enum Listing {
                 "\(missing) terminal\(missing == 1 ? " is" : "s are") not shown: the machine gave "
                     + "\(missing == 1 ? "it" : "them") no handle.")
         }
-        if list["partial"] as? Bool == true {
+        // JSONSerialization also bridges numeric zero to Bool(false).
+        // Only the JSON Boolean false confirms a complete list.
+        let partial = (list["partial"] as? NSNumber).flatMap {
+            CFGetTypeID($0) == CFBooleanGetTypeID() ? $0.boolValue : nil
+        }
+        if partial == true {
             notes.append("The machine could not read all of its terminals.")
         }
         // The machine's own warnings, with or without the partial mark.
@@ -385,6 +621,10 @@ enum Listing {
         notes += warnings.prefix(100)
         if warnings.count > 100 {
             notes.append("and \(warnings.count - 100) more warning\(warnings.count == 101 ? "" : "s")")
+        }
+        if notes.isEmpty && (partial != false
+            || (list["warnings"] != nil && !(list["warnings"] is [Any]))) {
+            notes.append("The machine did not confirm that its list is complete.")
         }
         let whole = notes.isEmpty
         if listed.isEmpty, notes.isEmpty { notes.append("This machine has no terminals.") }

@@ -1,0 +1,82 @@
+// The only interpretation of the binding's JSON for the app and its live probe.
+// The raw screen is for the painter; diagnostics are for display, never decisions.
+import Foundation
+
+enum SessionAction {
+    case control, release, key(String), submit(UInt64, String)
+
+    var request: [String: Any] {
+        switch self {
+        case .control: return ["act": "control"]
+        case .release: return ["act": "release"]
+        case .key(let name): return ["act": "key", "key": name]
+        case .submit(let id, let text): return ["act": "submit", "id": id, "text": text]
+        }
+    }
+}
+
+enum Retry: String { case foreground, backoff, stop }
+
+struct SessionEvent {
+    enum Kind: String { case screen, role, receipt, refused, disconnected, failed, none }
+    enum ScreenState: String {
+        case live, ended, lastSeen = "last-seen", synchronizing, unavailable, disconnected
+    }
+    enum Outcome: String {
+        case written, partly = "partly-written", uncertain = "may-have-been-sent"
+        case refused, busy, duplicate
+    }
+    enum Refusal: String {
+        case busy = "control-busy", lost = "lease-lost", previous = "previous-control"
+    }
+    let raw: [String: Any]
+    private(set) var frame: ScreenFrame?
+    // A local display failure also looks like a disconnect to a view, but
+    // only a real disconnect from next() proves the receipt queue drained.
+    private(set) var rejectedFrame = false
+    private(set) var drained = false
+    let kind: Kind
+    let screen: ScreenState
+    let controller: Bool
+    let receipt: Outcome
+    let repeated: Bool
+    let written: Int?
+    let total: Int?
+    let reason: Refusal?
+    let why: String?
+    let retry: Retry
+
+    /// A broken display ends an existing attachment, not an attempt to open it.
+    static var displayLost: SessionEvent {
+        SessionEvent(["event": "disconnected", "retry": "backoff", "why": "Could not update the terminal screen."])
+    }
+
+    init(reading raw: [String: Any], over previous: ScreenFrame?) {
+        self.init(raw)
+        drained = kind == .disconnected
+        if kind == .failed {
+            self = .displayLost
+        } else if kind == .screen {
+            guard let next = ScreenFrame(raw, over: previous) else {
+                self = .displayLost
+                rejectedFrame = true
+                return
+            }
+            frame = next
+        }
+    }
+
+    init(_ raw: [String: Any]) {
+        self.raw = raw
+        kind = Kind(rawValue: raw["event"] as? String ?? "") ?? .failed
+        screen = ScreenState(rawValue: raw["status"] as? String ?? "") ?? .unavailable
+        controller = raw["role"] as? String == "controller"
+        receipt = Outcome(rawValue: raw["state"] as? String ?? "") ?? .uncertain
+        repeated = raw["repeat"] as? Bool ?? false
+        written = raw["written"] as? Int
+        total = raw["of"] as? Int
+        reason = Refusal(rawValue: raw["reason"] as? String ?? "")
+        why = raw["why"] as? String ?? raw["error"] as? String
+        retry = Retry(rawValue: raw["retry"] as? String ?? "") ?? (kind == .disconnected ? .backoff : .stop)
+    }
+}

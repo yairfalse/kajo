@@ -1,5 +1,8 @@
 # Launch to the shell's first output on screen (macOS)
 
+For the matched Kajo baseline, Linux workloads and comparison rules, see
+[Salomoniko desktop measurements](performance/README.md).
+
 Measured on 2026-12-14, macOS 27.2.1 on an M4 Pro, display at 2×, with `kajo
 --launch-probe`. It takes the usual launch path (settings, the publication socket, a
 regular app) in a new temporary data folder of its own, and prints, in milliseconds from the kernel's

@@ -3,19 +3,17 @@
 //! file only carries frames between a relay and the core and turns the core's state
 //! into events.
 use kajo_client_core::{
-    protocol::{
-        self, ACK, ACQUIRE, CAPS, ERR, FEATURES, INPUT, KEY, PAGE, PROFILE, RECEIPT, RELEASE,
-        RENEW, Receipt, SUBMIT,
-    },
-    submit::{Composer, Shown},
-    view::{self, Replica, Status},
+    protocol::{self, CAPS, ControlRefusal, FEATURES, INPUT, KEY, RENEW},
+    session::{Event, Intent, Reason, Role, Session as Core},
+    submit::Shown,
+    view,
 };
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
     io::{Read, Write},
     sync::{
-        Arc, Condvar, Mutex, MutexGuard, TryLockError,
+        Arc, Condvar, Mutex, MutexGuard, TryLockError, Weak,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -41,19 +39,31 @@ struct WriteSide {
 }
 type Writer = Arc<WriteSide>;
 
+/// A relay may send a diagnostic *after* its observer ACK. Once control
+/// has been held, use the next FEATURES reply as an ordering boundary.
+#[derive(Default, PartialEq)]
+enum ControlReplies {
+    #[default]
+    NoFeatures,
+    Ready,
+    Previous,
+    Separating,
+}
+
 #[derive(Default)]
 struct State {
-    replica: Replica,
+    core: Core,
+    control_replies: ControlReplies,
     attachment: u64,
-    composer: Composer,
-    profile: bool,
-    /// The relay's latest word on control; `None` until it says.
-    controller: Option<bool>,
-    /// The relay has answered `FEATURES`, or refused it.
-    features: bool,
+    final_screen: bool,
     /// The screen changed since the app last read it.
     screen: bool,
+    delivery: Delivery,
     pending: VecDeque<Value>,
+    handle: String,
+    search: Option<String>,
+    history: Option<Value>,
+    last_was_history: bool,
     /// Nothing more will arrive, and why.
     gone: Option<String>,
 }
@@ -73,6 +83,53 @@ pub struct Session {
     writer: Writer,
 }
 
+pub(crate) enum Lines {
+    Objects,
+    Compact,
+    Changes(u64),
+}
+
+/// One reference per delivered row. Weak identities prevent address reuse
+/// without keeping old strings and runs alive while the viewer falls behind.
+#[derive(Default)]
+struct Delivery {
+    frame: u64,
+    previous: Vec<Weak<view::PaintedRow>>,
+}
+
+impl Delivery {
+    fn select(
+        &mut self,
+        base: u64,
+        rows: &mut Vec<Arc<view::PaintedRow>>,
+    ) -> (u64, Option<Vec<usize>>) {
+        let current: Vec<_> = rows.iter().map(Arc::downgrade).collect();
+        let previous = std::mem::replace(&mut self.previous, current);
+        let matched = base != 0 && base == self.frame && previous.len() == rows.len();
+        self.frame = self.frame.wrapping_add(1).max(1);
+        if !matched {
+            return (self.frame, None);
+        }
+        let changed: Vec<_> = self
+            .previous
+            .iter()
+            .zip(previous)
+            .enumerate()
+            .filter_map(|(y, (new, old))| (!new.ptr_eq(&old)).then_some(y))
+            .collect();
+        // A geometry change replaces every decoded row. Use a full cut for
+        // this and for dense updates that would carry every index.
+        if changed.len() == rows.len() {
+            return (self.frame, None);
+        }
+        for (i, &y) in changed.iter().enumerate() {
+            rows.swap(i, y);
+        }
+        rows.truncate(changed.len());
+        (self.frame, Some(changed))
+    }
+}
+
 impl Session {
     /// Attaches to `handle`, observing, through a relay that reads requests from
     /// `writer` and writes frames to `reader`.
@@ -82,7 +139,9 @@ impl Session {
         writer: impl Write + Send + 'static,
     ) -> Result<Session, String> {
         let mut state = State::default();
-        state.attachment = state.replica.attach();
+        state.handle = handle.to_owned();
+        state.attachment = state.core.attach();
+        state.core.asking_features();
         let attach = attachment(handle)?;
         let session = Session {
             shared: Arc::new((Mutex::new(state), Condvar::new())),
@@ -92,14 +151,18 @@ impl Session {
             }),
         };
         session.send(CAPS, &attach)?;
-        session.send(FEATURES, &[])?;
+        session.send_frames(&protocol::frame(
+            FEATURES,
+            protocol::ASK_HISTORY,
+            protocol::REPEAT_TOTAL_V1,
+        ))?;
         let shared = session.shared.clone();
+        let writer = session.writer.clone();
         let spawned = |e: std::io::Error| format!("could not start a thread: {e}");
         thread::Builder::new()
             .spawn(move || {
                 loop {
                     let frame = protocol::read(&mut reader);
-                    let done = frame.is_err();
                     let (m, cv) = &*shared;
                     let mut st = lock(m);
                     if st.gone.is_some() {
@@ -107,7 +170,10 @@ impl Session {
                     }
                     st.take(frame);
                     cv.notify_all();
-                    if done {
+                    if st.gone.is_some() {
+                        // Fence requests (including renewals) already queued behind a
+                        // write. Never wait for another read or for the writer lock.
+                        writer.closing.store(true, Ordering::SeqCst);
                         break;
                     }
                 }
@@ -119,7 +185,7 @@ impl Session {
                 thread::sleep(RENEW_EVERY);
                 let (controller, gone) = {
                     let st = lock(&shared.0);
-                    (st.controller == Some(true), st.gone.is_some())
+                    (st.core.controls(), st.gone.is_some())
                 };
                 if gone {
                     break;
@@ -140,25 +206,91 @@ impl Session {
         Ok(session)
     }
 
-    /// `{"act": "control" | "release" | "submit" | "key", ...}`. Its outcome comes as an event.
+    pub fn capabilities(&self) -> Value {
+        let st = lock(&self.shared.0);
+        let available = st.core.history.available
+            && matches!(st.core.replica.status(), view::Status::Live { .. });
+        json!({"ok":true, "known":st.core.composer.features_known(), "history":available, "search":available})
+    }
+
+    /// History is read-only. One outstanding request or unread page per attachment.
+    fn history(&self, intent: &Value) -> Result<(), String> {
+        let query = if intent["act"] == "search" {
+            let text = intent["text"].as_str().ok_or("missing search text")?;
+            if text.is_empty() || text.len() > 512 || text.chars().any(char::is_control) {
+                return Err("invalid search text".into());
+            }
+            Some(text.to_owned())
+        } else {
+            None
+        };
+        let limit = match intent.get("limit") {
+            None => 32,
+            Some(v) => v
+                .as_u64()
+                .and_then(|n| u16::try_from(n).ok())
+                .ok_or("invalid history limit")?,
+        };
+        let older = match (intent.get("sequence"), intent.get("before")) {
+            (None, None) => None,
+            (Some(seq), Some(end)) => Some((
+                seq.as_u64().ok_or("invalid sequence")?,
+                end.as_u64()
+                    .and_then(|n| u32::try_from(n).ok())
+                    .ok_or("invalid history position")?,
+            )),
+            _ => return Err("history continuation needs sequence and before".into()),
+        };
+        let mut st = lock(&self.shared.0);
+        if !matches!(st.core.replica.status(), view::Status::Live { .. }) {
+            return Err("history unavailable".into());
+        }
+        if st.history.is_some() {
+            return Err("read the previous history page first".into());
+        }
+        let request = st.core.history.request(older, limit)?;
+        st.search = query;
+        drop(st);
+        self.send(protocol::PAGE, &request.encode())
+    }
+
+    /// A command's outcome comes as an event.
     /// A submission answered with an error was not sent; once accepted, its receipt
     /// event is the only outcome, "may have been sent" included.
     pub fn act(&self, intent: &Value) -> Result<(), String> {
         match intent["act"].as_str() {
-            Some("control") => self.send(ACQUIRE, &[]),
-            Some("release") => self.send(RELEASE, &[]),
+            Some("history" | "search") => self.history(intent),
+            Some(action @ ("control" | "release")) => {
+                let intent = if action == "control" {
+                    Intent::Control
+                } else {
+                    Intent::Release
+                };
+                let mut st = lock(&self.shared.0);
+                let (kind, data) = st.core.intent(intent).map_err(|why| why.detail())?;
+                let separate =
+                    kind == protocol::ACQUIRE && st.control_replies == ControlReplies::Previous;
+                if separate {
+                    st.control_replies = ControlReplies::Separating;
+                }
+                drop(st);
+                if separate {
+                    // Keep both requests on one write; do not wait for the round trip.
+                    let mut frames =
+                        protocol::frame(FEATURES, protocol::ASK_HISTORY, protocol::REPEAT_TOTAL_V1);
+                    frames.extend(protocol::frame(kind, 0, &data));
+                    return self.send_frames(&frames);
+                }
+                self.send(kind, &data)
+            }
             Some("submit") => {
                 let id = intent["id"]
                     .as_u64()
                     .ok_or("a submission needs a numeric id")?;
                 let text = intent["text"].as_str().ok_or("a submission needs text")?;
-                let data = self.compose(id, text.as_bytes())?;
-                if self.send(SUBMIT, &data).is_err() {
-                    // Part of it may have reached the relay: never call it unsent.
-                    let mut st = lock(&self.shared.0);
-                    st.lose_submission("the connection ended while submitting");
-                    self.shared.1.notify_all();
-                }
+                let (kind, data) = self.compose(id, text.as_bytes())?;
+                // Accepted: any failure is now reported by the single receipt event.
+                let _ = self.send(kind, &data);
                 Ok(())
             }
             // The keys a phone keyboard lacks, by name: never free bytes. They take the
@@ -173,13 +305,16 @@ impl Session {
                 Some("left") => self.send(KEY, b"D"),
                 _ => Err("unknown key: use interrupt, tab, escape, up, down, left or right".into()),
             },
-            _ => Err("unknown act: use control, release, submit or key".into()),
+            _ => Err(
+                "unknown act: use capabilities, history, search, control, release, submit or key"
+                    .into(),
+            ),
         }
     }
 
     /// The composer's request for `text`, once the relay has said whether it confirms
     /// submissions (asked when the session opened).
-    fn compose(&self, id: u64, text: &[u8]) -> Result<Vec<u8>, String> {
+    fn compose(&self, id: u64, text: &[u8]) -> Result<(u8, Vec<u8>), String> {
         let deadline = Instant::now() + FEATURES_WAIT;
         let (m, cv) = &*self.shared;
         let mut st = lock(m);
@@ -192,8 +327,11 @@ impl Session {
             if st.pending.iter().any(|e| e["event"] == "receipt") {
                 return Err("read the earlier submission's receipt first".into());
             }
-            if st.features || Instant::now() >= deadline {
-                return st.composer.submit(id, text).map_err(String::from);
+            if st.core.composer.features_known() || Instant::now() >= deadline {
+                return st
+                    .core
+                    .intent(Intent::Submit { id, text })
+                    .map_err(|why| why.detail().into());
             }
             let left = deadline.saturating_duration_since(Instant::now());
             st = cv
@@ -205,6 +343,10 @@ impl Session {
 
     /// The next event, waiting up to `timeout`; `{"event": "none"}` if there is none.
     pub fn next(&self, timeout: Duration) -> Value {
+        self.next_with(timeout, Lines::Objects)
+    }
+
+    pub(crate) fn next_with(&self, timeout: Duration, lines: Lines) -> Value {
         let deadline = Instant::now() + timeout;
         let (m, cv) = &*self.shared;
         let mut st = lock(m);
@@ -212,12 +354,36 @@ impl Session {
             if let Some(e) = st.pending.pop_front() {
                 return e;
             }
-            if st.screen {
+            // Alternate if both are ready. Neither continuous output nor a
+            // caller paging without a pause can starve the other channel.
+            let live = st.screen && !st.core.awaiting_confirmation();
+            if (!live || !st.last_was_history)
+                && let Some(page) = st.history.take()
+            {
+                st.last_was_history = true;
+                return page;
+            }
+            if live {
+                st.last_was_history = false;
                 st.screen = false;
-                return screen(&st.replica);
+                // A failed bootstrap has no image. Keep the native view's last
+                // screen in place and report the failure through disconnected.
+                if st.core.replica.first_sequence().is_some() {
+                    // Snapshot one sequence under the lock. The relay can apply
+                    // the next update while we build the much larger JSON tree.
+                    let state = st.core.replica.status();
+                    let meta = st.core.replica.grid().meta;
+                    let mut rows = st.core.replica.painted_rows();
+                    let delivery = match lines {
+                        Lines::Changes(base) => Some(st.delivery.select(base, &mut rows)),
+                        _ => None,
+                    };
+                    drop(st);
+                    return screen(state, meta, rows, lines, delivery);
+                }
             }
             if let Some(why) = &st.gone {
-                return json!({"event": "disconnected", "why": why});
+                return json!({"event": "disconnected", "why": why, "retry": if st.final_screen { "stop" } else { "backoff" }});
             }
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
@@ -235,7 +401,7 @@ impl Session {
         {
             let mut st = lock(&self.shared.0);
             if st.gone.is_none() {
-                st.gone = Some("closed".into());
+                st.broken("closed");
             }
         }
         self.shared.1.notify_all();
@@ -256,7 +422,11 @@ impl Session {
         if data.len() > protocol::MAX {
             return Err("a request too large to send".into());
         }
-        write(&self.writer, kind, data).inspect_err(|why| {
+        self.send_frames(&protocol::frame(kind, 0, data))
+    }
+
+    fn send_frames(&self, frames: &[u8]) -> Result<(), String> {
+        write_frames(&self.writer, frames).inspect_err(|why| {
             lock(&self.shared.0).broken(why);
             self.shared.1.notify_all();
         })
@@ -266,87 +436,103 @@ impl Session {
 impl State {
     /// One frame from the relay, or the end of its stream.
     fn take(&mut self, frame: std::io::Result<(u8, u64, Vec<u8>)>) {
-        let attachment = self.attachment;
-        match frame {
-            Ok((CAPS, _, p)) if !self.profile && p == PROFILE => self.profile = true,
-            Ok((kind, _, p)) if !self.profile => {
-                let why = if kind == ERR {
-                    clean(&p)
+        let Ok((kind, seq, p)) = frame else {
+            self.broken("connection lost; execution outcome unknown");
+            return;
+        };
+        let sending = self.core.composer.shown() == &Shown::Sending;
+        match self.core.frame(self.attachment, kind, seq, &p) {
+            Event::Ignore | Event::Profile | Event::Legacy => {}
+            Event::Page => {
+                // A browse can be followed by a search on the next page.
+                if let Some(page) = self.core.history.receive(&p, Some(&self.core.replica)) {
+                    let result = page.and_then(|page| {
+                        let hits = self
+                            .search
+                            .as_deref()
+                            .map(|q| page.matches(q))
+                            .transpose()?;
+                        Ok((page, hits))
+                    });
+                    let mut event = match result {
+                        Err(protocol::HistoryError::Expired) => json!({"status":"expired"}),
+                        Err(protocol::HistoryError::Unavailable) => json!({"status":"unavailable"}),
+                        Ok((page, hits)) => {
+                            json!({"status":if page.total == 0 {"empty"} else {"ready"},
+                                "start":page.start, "total":page.total, "sequence":page.sequence,
+                                "partial":page.partial(), "lines":page.lines, "wraps":page.wraps, "matches":hits})
+                        }
+                    };
+                    event["event"] = json!("history");
+                    event["handle"] = json!(self.handle);
+                    event["query"] = json!(self.search.take());
+                    self.history = Some(event);
+                }
+            }
+            Event::Features => {
+                self.control_replies = if self.control_replies == ControlReplies::NoFeatures
+                    && self.core.acknowledged_role() == Some(Role::Controller)
+                {
+                    ControlReplies::Previous
                 } else {
-                    "incompatible or missing attachment profile".into()
+                    ControlReplies::Ready
                 };
-                self.replica.lost(attachment, &why);
-                self.screen = true;
-                self.end(why);
             }
-            Ok((ACK, _, p)) => {
-                let now = match p.as_slice() {
-                    b"controller" => true,
-                    b"observer" => false,
-                    _ => return,
-                };
-                if self.controller != Some(now) {
-                    self.controller = Some(now);
-                    let role = if now { "controller" } else { "observer" };
-                    self.push(json!({"event": "role", "role": role}));
-                }
-            }
-            Ok((FEATURES, _, p)) => {
-                self.composer.features(&p);
-                self.features = true;
-            }
-            // `FEATURES` is the first request after attaching, so the first refusal
-            // after the attachment's acknowledgement answers it: a relay that predates
-            // receipts. Send stays off.
-            Ok((ERR, 0, _)) if !self.features && self.controller.is_some() => {
-                self.composer.legacy();
-                self.features = true;
-            }
-            Ok((RECEIPT, seq, p)) => {
-                if self.composer.receipt(&p) {
-                    // The earlier outcome of a reused id is not a new write: say so.
-                    let repeat = Receipt::decode(&p).is_some_and(|r| r.repeat);
-                    let e = receipt(self.composer.shown(), Some(seq), repeat);
-                    self.push(e);
-                }
-            }
-            Ok((PAGE, _, _)) => {}
-            Ok((kind, seq, p)) => {
-                let before = self.replica.status();
-                let _ = self.replica.frame(attachment, kind, seq, &p);
-                if kind == ERR && seq == 0 && self.replica.status() == before {
-                    // An answer to a request, such as taking control; the view goes on.
-                    self.push(json!({"event": "refused", "why": clean(&p)}));
+            Event::Role(role) => {
+                let role = if role == Role::Controller {
+                    if self.control_replies != ControlReplies::NoFeatures {
+                        self.control_replies = ControlReplies::Previous;
+                    }
+                    "controller"
                 } else {
-                    self.screen = true;
+                    "observer"
+                };
+                self.push(json!({"event": "role", "role": role}));
+            }
+            Event::Receipt => self.push(receipt(self.core.composer.shown(), Some(seq))),
+            Event::Screen | Event::End => self.screen = true,
+            Event::Refusal(code) => {
+                let mut event = json!({"event":"refused", "why":clean(&p)});
+                match code {
+                    ControlRefusal::Busy => event["reason"] = json!("control-busy"),
+                    ControlRefusal::Lost => event["reason"] = json!("lease-lost"),
+                    ControlRefusal::Other
+                        if matches!(
+                            self.control_replies,
+                            ControlReplies::Previous | ControlReplies::Separating
+                        ) =>
+                    {
+                        event["reason"] = json!("previous-control");
+                    }
+                    ControlRefusal::Other => {}
                 }
+                self.push(event);
             }
-            Err(_) => {
-                self.replica
-                    .lost(attachment, "connection lost; execution outcome unknown");
-                self.screen = true;
-                self.lose_submission("the connection ended before a receipt");
-                self.end("the connection ended".into());
-            }
+            Event::Lost(reason, why) => self.finish(reason, &clean(why.as_bytes()), sending),
         }
     }
 
-    /// A submission without its receipt may have been sent; say so, once.
-    fn lose_submission(&mut self, why: &str) {
-        if self.composer.shown() == &Shown::Sending {
-            self.composer.lost(why);
-            let e = receipt(self.composer.shown(), None, false);
-            self.push(e);
-        }
-    }
-
-    /// The session cannot go on: the view is lost, an outstanding submission may have
-    /// been sent, and nothing more will arrive.
     fn broken(&mut self, why: &str) {
-        self.replica.lost(self.attachment, why);
+        let sending = self.core.composer.shown() == &Shown::Sending;
+        if let Event::Lost(reason, _) = self.core.lost(self.attachment, Reason::Transport, why) {
+            self.finish(reason, why, sending);
+        }
+    }
+
+    fn finish(&mut self, reason: Reason, why: &str, sending: bool) {
         self.screen = true;
-        self.lose_submission(why);
-        self.end(why.into());
+        if sending {
+            self.push(receipt(self.core.composer.shown(), None));
+        }
+        self.final_screen = reason == Reason::Final;
+        self.gone = Some(
+            if self.final_screen {
+                "terminal stream ended"
+            } else {
+                why
+            }
+            .into(),
+        );
     }
 
     fn push(&mut self, e: Value) {
@@ -359,26 +545,22 @@ impl State {
         }
         self.pending.push_back(e);
     }
-
-    fn end(&mut self, why: String) {
-        if self.gone.is_none() {
-            self.gone = Some(why);
-        }
-    }
 }
 
 fn write(side: &WriteSide, kind: u8, data: &[u8]) -> Result<(), String> {
     if data.len() > protocol::MAX {
         return Err("a request too large to send".into());
     }
+    write_frames(side, &protocol::frame(kind, 0, data))
+}
+
+fn write_frames(side: &WriteSide, frames: &[u8]) -> Result<(), String> {
     let mut guard = lock(&side.w);
     if side.closing.load(Ordering::SeqCst) {
         guard.take();
     }
     let w = guard.as_mut().ok_or("the session is closed")?;
-    let written = w
-        .write_all(&protocol::frame(kind, 0, data))
-        .and_then(|_| w.flush());
+    let written = w.write_all(frames).and_then(|_| w.flush());
     if side.closing.load(Ordering::SeqCst) {
         guard.take();
     }
@@ -386,39 +568,133 @@ fn write(side: &WriteSide, kind: u8, data: &[u8]) -> Result<(), String> {
 }
 
 /// The screen as `kajo terminal watch` prints it, with `"event": "screen"`.
-fn screen(r: &Replica) -> Value {
-    let g = r.grid();
-    let (status, sequence, why) = match r.status() {
-        Status::Disconnected => ("disconnected", None, None),
-        Status::Synchronizing => ("synchronizing", None, None),
-        Status::Live { seq } => ("live", Some(seq), None),
-        Status::Ended { seq } => ("ended", Some(seq), None),
-        Status::LastSeen { seq, why } => ("last-seen", Some(seq), Some(why)),
-        Status::Unavailable { why } => ("unavailable", None, Some(why)),
-    };
-    json!({
+fn screen(
+    state: view::Status,
+    meta: [u16; 10],
+    rows: Vec<Arc<view::PaintedRow>>,
+    lines: Lines,
+    delivery: Option<(u64, Option<Vec<usize>>)>,
+) -> Value {
+    let (status, sequence, why) = state.fields();
+    let mut event = json!({
         "event": "screen",
         "status": status,
         "sequence": sequence,
         "why": why.map(|w| clean(w.as_bytes())),
-        "columns": g.meta[0],
-        "rows": g.meta[1],
-        "cursor": [g.meta[2], g.meta[3]],
-        "alternate_screen": g.meta[4] == 1,
-        "cursor_visible": g.meta[5] == 1,
-        "text": view::text(g),
-        "widths": view::widths(g),
-        "lines": view::runs(g)
-            .iter()
-            .map(|row| row.iter().map(run).collect())
-            .collect::<Vec<Vec<Value>>>(),
-    })
+        "columns": meta[0],
+        "rows": meta[1],
+        "cursor": [meta[2], meta[3]],
+        "alternate_screen": meta[4] == 1,
+        "cursor_visible": meta[5] == 1,
+    });
+    if let Some((frame, changed)) = delivery {
+        event["frame"] = frame.into();
+        if let Some(indices) = changed {
+            event["changed"] = indices.into();
+        }
+    }
+    // The event owns its strings. The replica can keep the decoded runs.
+    event["text"] = rows.iter().map(|r| Value::String(r.text.clone())).collect();
+    event["widths"] = rows
+        .iter()
+        .map(|r| Value::String(r.widths.clone()))
+        .collect();
+    let rows = rows.iter().map(|r| r.runs.as_slice());
+    match lines {
+        Lines::Objects => {
+            event["lines"] = rows
+                .map(|row| Value::Array(row.iter().map(run).collect()))
+                .collect()
+        }
+        Lines::Compact | Lines::Changes(_) => event["runs"] = rows.map(compact_row).collect(),
+    }
+    event
 }
 
-/// One run for painting: `x` and `text` always; `span`, `flags`, `fg` and `bg` only when
-/// they say something (a unit grapheme, a style, a colour override).
+#[test]
+#[ignore = "release native bridge stage measurements"]
+fn native_bridge_stages() {
+    for step in [120, 8] {
+        let row = |letter: char| {
+            Arc::new(view::PaintedRow {
+                text: letter.to_string().repeat(120),
+                widths: "0".repeat(120),
+                runs: (0..120)
+                    .step_by(step)
+                    .map(|x| view::Run {
+                        x,
+                        text: letter.to_string().repeat(step),
+                        span: None,
+                        flags: if step == 120 { 0 } else { (x / 8) % 4 },
+                        fg: (step == 8).then_some([13, 15, x as u8]),
+                        bg: None,
+                    })
+                    .collect(),
+            })
+        };
+        let mut rows: Vec<_> = (0..40).map(|_| row('a')).collect();
+        for sparse in [false, true] {
+            let mut delivery = Delivery::default();
+            let edits = [row('b'), row('c')];
+            for i in 0..221 {
+                rows[5] = edits[i % 2].clone();
+                let start = Instant::now();
+                let mut cut = rows.clone();
+                let change = sparse.then(|| delivery.select(delivery.frame, &mut cut));
+                let event = screen(
+                    view::Status::Live { seq: i as u64 },
+                    [120, 40, 4, 5, 0, 1, 0, 0, 0, 0],
+                    cut,
+                    Lines::Compact,
+                    change,
+                );
+                let built = start.elapsed();
+                let start = Instant::now();
+                let json = std::ffi::CString::new(event.to_string()).unwrap();
+                let encoded = start.elapsed();
+                if i >= 20 {
+                    println!(
+                        "run_width={step},changed={sparse},{i},{},{},{}",
+                        built.as_nanos(),
+                        encoded.as_nanos(),
+                        json.as_bytes().len()
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// A row uses one stride throughout, including any plain runs between styles.
+fn compact_row(runs: &[view::Run]) -> Value {
+    let plain = runs
+        .iter()
+        .all(|r| r.span.is_none() && r.flags == 0 && r.fg.is_none() && r.bg.is_none());
+    let stride = if plain { 2 } else { 6 };
+    let mut row = Vec::with_capacity(1 + stride * runs.len());
+    row.push(stride.into());
+    for r in runs {
+        row.push(r.x.into());
+        row.push(r.text.clone().into());
+        if !plain {
+            row.push(r.span.unwrap_or(0).into());
+            row.push(r.flags.into());
+            for color in [r.fg, r.bg] {
+                row.push(
+                    color
+                        .map_or(-1, |[r, g, b]| i32::from_be_bytes([0, r, g, b]))
+                        .into(),
+                );
+            }
+        }
+    }
+    Value::Array(row)
+}
+
+/// One run for painting: omit defaults.
 fn run(r: &view::Run) -> Value {
-    let mut o = json!({"x": r.x, "text": r.text});
+    let mut o = json!({"x": r.x});
+    o["text"] = Value::String(r.text.clone());
     if let Some(span) = r.span {
         o["span"] = json!(span);
     }
@@ -427,24 +703,20 @@ fn run(r: &view::Run) -> Value {
     }
     for (key, color) in [("fg", r.fg), ("bg", r.bg)] {
         if let Some([red, green, blue]) = color {
-            o[key] = json!(format!("#{red:02x}{green:02x}{blue:02x}"));
+            o[key] = Value::String(format!("#{red:02x}{green:02x}{blue:02x}"));
         }
     }
     o
 }
 
-fn receipt(shown: &Shown, sequence: Option<u64>, repeat: bool) -> Value {
-    let (state, written, of, why): (_, Option<u32>, Option<u32>, Option<&str>) = match shown {
-        Shown::Draft | Shown::Sending => ("sending", None, None, None),
-        Shown::Written { bytes } => ("written", Some(*bytes), Some(*bytes), None),
-        Shown::Partly { written, of, why } => {
-            ("partly-written", Some(*written), Some(*of), Some(why))
-        }
-        Shown::Refused { why } => ("refused", Some(0), None, Some(why)),
-        Shown::Busy { why } => ("busy", Some(0), None, Some(why)),
-        Shown::Duplicate { why } => ("duplicate", Some(0), None, Some(why)),
-        Shown::MayHaveBeenSent { why } => ("may-have-been-sent", None, None, Some(why)),
-    };
+fn receipt(shown: &Shown, sequence: Option<u64>) -> Value {
+    let kajo_client_core::submit::Report {
+        state,
+        written,
+        of,
+        why,
+        repeat,
+    } = shown.report();
     json!({
         "event": "receipt",
         "state": state,

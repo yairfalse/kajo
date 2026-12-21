@@ -152,7 +152,7 @@ final class Workshop: ObservableObject {
                 let origin = request.pane.flatMap(terminals.pane)
                 showPublication(view, from: origin ?? terminals.active)
                 return origin.flatMap {
-                    $0.finished || ($0.terminal.process?.shellPid ?? 0) <= 0 ? nil :
+                    $0.finished || $0.shellPID <= 0 ? nil :
                         ($0.workspaceKey, ContextSource(terminal: $0.sourceID, receipt: nil))
                 }
             }
@@ -242,7 +242,7 @@ final class Workshop: ObservableObject {
     }
 
     func renameTab(_ session: TerminalSession) {
-        guard let window = terminals.active?.terminal.window, window.attachedSheet == nil else { return }
+        guard let window = terminals.active?.surface.window, window.attachedSheet == nil else { return }
         let alert = NSAlert()
         alert.messageText = "Rename Tab"
         alert.informativeText = "Leave the name blank to use the shell title."
@@ -269,7 +269,7 @@ final class Workshop: ObservableObject {
             terminals.focus()
             return
         }
-        guard let window = session.terminal.window ?? NSApp.keyWindow, window.attachedSheet == nil else { return }
+        guard let window = session.surface.window ?? NSApp.keyWindow, window.attachedSheet == nil else { return }
         let alert = NSAlert()
         alert.messageText = "Close this terminal and its local session?"
         alert.addButton(withTitle: "Cancel")
@@ -327,7 +327,7 @@ final class Workshop: ObservableObject {
     }
 
     func returnShells(in workspace: String) -> [ReturnPane.LiveShell] {
-        terminals.sessions.filter { $0.workspaceKey == workspace && !$0.finished && ($0.terminal.process?.shellPid ?? 0) > 0 }
+        terminals.sessions.filter { $0.workspaceKey == workspace && !$0.finished && $0.shellPID > 0 }
             .map { ReturnPane.LiveShell(id: $0.id, sourceID: $0.sourceID, title: terminals.returnTitle(for: $0)) }
     }
 
@@ -508,7 +508,7 @@ final class Workshop: ObservableObject {
             status = "Open a worktree shell before resolving a terminal reference."
             return
         }
-        guard let selection = session.terminal.getSelection(), !selection.isEmpty,
+        guard let selection = session.selection(), !selection.isEmpty,
               selection.utf8.count <= 4096 else {
             status = "Select a file path or path:line in the terminal first."
             return
@@ -571,7 +571,7 @@ final class Workshop: ObservableObject {
             status = "Open a shell in a registered worktree first."
             return
         }
-        let hash = session.terminal.getSelection()?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let hash = session.selection()?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         guard (7...64).contains(hash.utf8.count), hash.utf8.allSatisfy({
             (48...57).contains($0) || (65...70).contains($0) || (97...102).contains($0)
         }) else { status = "Select only the hexadecimal Git commit ID."; return }

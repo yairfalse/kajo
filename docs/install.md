@@ -84,6 +84,50 @@ that prefix's `bin` directory on `PATH` for the menu entry to appear.
 `cargo-1.97` from noble-updates), and `homebrew/kajo.rb` for the tap, whose
 checksum `packaging/cask.sh` fills in.
 
+## Ghostty desktop build
+
+On Apple silicon, [build the Ghostty desktop](terminal.md#ghostty-desktop-on-macos)
+to produce `.build/kajo-VERSION-macos-arm64-ghostty.tar.gz`.
+Extract it to a new folder. Keep `Kajo.app`, `kajo`, `kajo-git`,
+`kajo-workflow` and `kajo-host` together. The engine is linked into the
+app and host. No Ghostty.app or developer library directory is needed
+to run them. The local signature is ad hoc, not notarization.
+
+The host build checks the Cargo target OS and CPU as well as the library
+digest. A matching Apple silicon archive is not an Intel Mac build input.
+An upgrade requires a new [engine qualification](persistent-v0/validation.md#reproduce),
+including its license, ABI checks and independent rollback test; changing a
+digest to accept a local build is not qualification.
+
+For a source archive use `make KAJO_ENGINE=ghostty source` on macOS.
+The separate `kajo-VERSION-ghostty.tar.gz` vendors both the desktop
+and host Cargo workspaces. The normal distribution archive vendors
+only the former. Building from source still requires SwiftTerm and the
+qualified VT archive; neither is fetched by Cargo.
+
+To try it without installing, quit Kajo, then run `./kajo open` in the
+extracted folder. A local shell closes when its pane closes; do not
+expect switching builds to transfer live processes. For a side-by-side
+install use `make KAJO_ENGINE=ghostty install PREFIX="$HOME/Applications/Kajo-Ghostty"`.
+This puts the app and matching tools together under `PREFIX/bin` so
+that `kajo open` selects the right bundle. Choose a fresh prefix; the
+install refuses to overwrite an existing app or tools. Leave `APPLICATIONS`
+unset. In the shell where you want these commands, including new shells
+inside Kajo, put the matching tools first:
+
+```sh
+export PATH="$HOME/Applications/Kajo-Ghostty/bin:$PATH"
+command -v kajo
+```
+
+For a lasting change, add the export to your shell startup file. Remove
+it when rolling back and start a fresh shell.
+
+To roll back, quit the Ghostty build and run the original app and CLI
+together. `make KAJO_ENGINE=swiftterm package` builds the original
+archive independently. Keep the matching host and CLI for persistent
+executions. No profile migration or removal is needed.
+
 ## Remove Kajo
 
 Quit Kajo first. Remove only the installed files if you no longer need them:

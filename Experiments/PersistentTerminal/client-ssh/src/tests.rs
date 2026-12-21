@@ -169,6 +169,14 @@ fn over_ipv6_the_host_key_is_reported_and_a_seed_key_runs_the_command() {
 }
 
 #[test]
+fn a_refusal_to_run_the_relay_is_not_a_transport_failure() {
+    assert!(matches!(
+        relay_started(Some(ChannelMsg::Failure), &mut Vec::new()),
+        Err(ConnectError::Configuration(_))
+    ));
+}
+
+#[test]
 fn a_key_the_host_does_not_know_is_refused() {
     let s = sshd("unknown", &public_line(&secret()));
     let pinned = host_key(&format!("[::1]:{}", s.port), Duration::from_secs(5))
@@ -184,6 +192,25 @@ fn a_key_the_host_does_not_know_is_refused() {
 #[test]
 fn a_host_whose_key_is_not_the_pinned_one_is_refused_before_anything_is_sent() {
     let s = sshd("other-host", &public_line(&secret()));
+    // A valid but unsupported pin is a local configuration problem, not
+    // an outage. Generate it in the server's disposable fixture directory.
+    let path = s.dir.join("unsupported");
+    assert!(
+        Command::new("ssh-keygen")
+            .args(["-q", "-t", "ecdsa", "-N", "", "-f"])
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let unsupported = fs::read_to_string(path.with_extension("pub")).unwrap();
+    assert!(matches!(
+        connect_classified(
+            &route(&s, Key::Seed(secret()), unsupported),
+            Duration::from_secs(5)
+        ),
+        Err(ConnectError::Configuration(_))
+    ));
     // A real ed25519 key, the phone's own, but not this host's: the right user key
     // and an authorized line do not help.
     let not_this_host = public_line(&SEED);
@@ -214,16 +241,33 @@ fn a_host_that_is_not_there_says_so() {
 }
 
 #[test]
+fn canonical_addresses_are_idempotent() {
+    for typed in [
+        "BOXI.EXAMPLE.",
+        "192.0.2.7:8022",
+        "0:0:0:0:0:0:0:1",
+        "[2001:0DB8:0:0:0:0:0:7]:2222",
+    ] {
+        let once = address(typed).unwrap();
+        assert_eq!(address(&once).as_deref(), Ok(once.as_str()), "{typed}");
+    }
+}
+
+#[test]
 fn a_typed_address_gets_its_port_and_ipv6_its_brackets() {
     for (typed, wanted) in [
         ("boxi", "boxi:22"),
         (" boxi.example:2222 ", "boxi.example:2222"),
+        ("BOXI.EXAMPLE", "boxi.example:22"),
+        ("boxi.example.", "boxi.example:22"),
         ("192.0.2.7", "192.0.2.7:22"),
         ("192.0.2.7:8022", "192.0.2.7:8022"),
         ("2001:db8::7", "[2001:db8::7]:22"),
+        ("2001:0DB8:0:0:0:0:0:7", "[2001:db8::7]:22"),
         ("[2001:db8::7]", "[2001:db8::7]:22"),
         ("[2001:db8::7]:2222", "[2001:db8::7]:2222"),
         ("::1", "[::1]:22"),
+        ("0:0:0:0:0:0:0:1", "[::1]:22"),
     ] {
         assert_eq!(address(typed).as_deref(), Ok(wanted), "{typed}");
     }
@@ -238,6 +282,8 @@ fn a_typed_address_gets_its_port_and_ipv6_its_brackets() {
         "bo xi",
         "user@boxi",
         "boxi;rm",
+        ".",
+        "boxi..",
         ":22",
     ] {
         assert!(address(typed).is_err(), "{typed}");

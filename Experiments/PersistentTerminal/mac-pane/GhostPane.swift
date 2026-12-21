@@ -1,0 +1,795 @@
+import AppKit
+
+// A PTY read can predate the echo. A direct pane has one follow-up
+// and can reserve one draw per distinct flood check, in either order.
+struct EchoDraws: Equatable {
+    enum Check: String { case none, early, late }
+    private(set) var awaitingEcho = false
+    private(set) var followUpUntil: ContinuousClock.Instant?
+    private var earlyReserved = false
+    private var lateReserved = false
+    var pending: Bool { awaitingEcho || followUpUntil != nil }
+
+    mutating func submitted(_ queued: Bool, direct: Bool, at now: ContinuousClock.Instant = .now) {
+        awaitingEcho = queued
+        earlyReserved = false
+        lateReserved = false
+        followUpUntil = queued && direct ? now.advanced(by: .milliseconds(8)) : nil
+    }
+
+    mutating func take(at now: ContinuousClock.Instant = .now, reserve: Check = .none) -> Bool {
+        if awaitingEcho {
+            awaitingEcho = false
+            return true
+        }
+        let valid = followUpUntil.map { now < $0 } ?? false
+        if valid && reserve == .early && !earlyReserved {
+            earlyReserved = true
+        } else if valid && reserve == .late && !lateReserved {
+            lateReserved = true
+        } else {
+            followUpUntil = nil
+        }
+        return valid
+    }
+}
+
+/// A read-only sheet owns its text and selection. No scroll or search
+/// command here goes to the PTY; the live pane continues accepting frames.
+@MainActor
+final class HistoryReader: NSObject {
+    weak var owner: GhostPane?
+    let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 580, height: 390),
+                        styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+    let query = NSSearchField()
+    let status = NSTextField(labelWithString: "")
+    let text: NSTextView
+    private let older = NSButton()
+    private let newer = NSButton()
+    private let refreshButton = NSButton()
+    private var sequence: UInt64 = 0
+    private(set) var start = 0
+    private var end = 0
+    private var total = 0
+    private var needle = ""
+    private var scanning = false
+    private var busy = false
+    private var valid = false
+    private var suffix = ""
+    private var boundaryUnchecked = false
+    private var stopped = false
+
+    init(_ owner: GhostPane, font: NSFont, palette: CorePalette) {
+        self.owner = owner
+        let scroll = NSTextView.scrollableTextView()
+        text = scroll.documentView as! NSTextView
+        super.init()
+        panel.title = "Terminal History"
+        panel.isReleasedWhenClosed = false
+        panel.minSize = NSSize(width: 440, height: 240)
+        text.isEditable = false
+        text.isSelectable = true
+        text.isRichText = false
+        text.font = font
+        text.backgroundColor = NSColor(rgb: palette.background)
+        text.textColor = NSColor(rgb: palette.foreground)
+        text.textContainerInset = NSSize(width: 10, height: 8)
+        text.setAccessibilityLabel("Retained output")
+        query.placeholderString = "Search retained output"
+        query.setAccessibilityLabel("Search retained output")
+        query.sendsSearchStringImmediately = false
+        query.sendsWholeSearchString = true
+        query.target = self
+        query.action = #selector(search)
+        status.lineBreakMode = .byTruncatingTail
+        status.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        status.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        let close = NSButton()
+        for (button, title, action) in [(older,"Older",#selector(previous)), (newer,"Newer",#selector(next)),
+                                         (refreshButton,"Refresh",#selector(reload)), (close,"Close",#selector(done))] {
+            button.title = title
+            button.bezelStyle = .rounded
+            button.target = self
+            button.action = action
+        }
+        close.keyEquivalent = "\u{1b}"
+        let top = NSStackView(views: [query, older, newer, refreshButton])
+        let bottom = NSStackView(views: [status, close])
+        let stack = NSStackView(views: [top, scroll, bottom])
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 8
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        let content = panel.contentView!
+        content.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 12),
+            stack.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -12),
+            stack.topAnchor.constraint(equalTo: content.topAnchor, constant: 12),
+            stack.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -12),
+            top.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            bottom.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            scroll.widthAnchor.constraint(equalTo: stack.widthAnchor),
+        ])
+        panel.initialFirstResponder = query
+    }
+
+    @objc func done() { panel.sheetParent?.endSheet(panel) }
+    @objc private func search() { refresh(query.stringValue) }
+    @objc private func reload() { refresh(query.stringValue) }
+    @objc func previous() { browse(start) }
+    @objc private func next() { browse(min(total, end + 32)) }
+
+    private func browse(_ before: Int) {
+        guard valid, !busy, before > 0 else { return }
+        scanning = false
+        suffix = ""
+        request([sequence, UInt64(before)])
+    }
+
+    func refresh(_ value: String) {
+        guard !busy && !stopped else { return }
+        query.stringValue = value
+        guard value.utf8.count <= 512 else { report("Search is limited to 512 UTF-8 bytes."); return }
+        needle = value
+        scanning = !needle.isEmpty
+        suffix = ""
+        boundaryUnchecked = false
+        valid = false
+        text.string = ""
+        request(nil)
+    }
+
+    private func report(_ message: String) {
+        status.stringValue = message
+        status.toolTip = message
+        older.isEnabled = !busy && valid && start > 0
+        newer.isEnabled = !busy && valid && end < total
+        refreshButton.isEnabled = !busy && !stopped
+        query.isEnabled = !busy && !stopped
+    }
+
+    func ended() {
+        stopped = true
+        busy = false
+        valid = false
+        report("Terminal ended or disconnected. Showing earlier output.")
+    }
+
+    private func request(_ before: [UInt64]?) {
+        guard !stopped else { return }
+        busy = owner?.requestHistory(self, before: before) == true
+        if !busy { valid = false }
+        report(busy ? (scanning ? "Searching retained rows…" : "Reading history…") : "History unavailable.")
+    }
+
+    func receive(_ page: [String:Any]) {
+        guard busy, !stopped else { return }
+        busy = false
+        valid = false
+        guard page["status"] as? String == "ready",
+              let cut = page["sequence"] as? NSNumber, let first = page["start"] as? Int,
+              let count = page["total"] as? Int, let rows = page["lines"] as? [String],
+              let wraps = page["wraps"] as? [Bool], rows.count == wraps.count else {
+            switch page["status"] as? String {
+            case "empty": report("No retained rows.")
+            case "expired": report("History changed. Refresh to search the current rows.")
+            default: report("History unavailable. Search incomplete.")
+            }
+            return
+        }
+        sequence = cut.uint64Value
+        start = first
+        end = first + rows.count
+        total = count
+        valid = true
+        var output = ""
+        for (i, row) in rows.enumerated() {
+            output += row
+            if !wraps[i] && i + 1 < rows.count { output += "\n" }
+        }
+        // Only a known wrap can carry a match across two pages of this cut.
+        if scanning && wraps.last == true && end == total {
+            // A missing live frame cannot invalidate a retained hit. Keep
+            // looking, but never turn an unchecked boundary into a miss.
+            let prefix = owner?.livePrefix(at: sequence)
+            boundaryUnchecked = prefix == nil
+            suffix = prefix ?? ""
+        }
+        // Never allow a match starting wholly outside this page.
+        let overlap = suffix.unicodeScalars.prefix(max(0, needle.unicodeScalars.count - 1))
+        let searchable = scanning && wraps.last == true ? output + String(overlap) : output
+        let match = (searchable as NSString).range(of: needle, options: [.literal,.backwards])
+        let hit = !needle.isEmpty && match.location < output.utf16.count
+        if scanning && !hit && start > 0 {
+            suffix = String(searchable.unicodeScalars.prefix(512))
+            request([sequence, UInt64(start)])
+            return
+        }
+        let missed = scanning && !hit
+        let incomplete = scanning && boundaryUnchecked
+        scanning = false
+        text.string = output
+        // A hit can cross a page boundary. Only select/copy rows we actually
+        // show; the rest of that match is on the newer page.
+        let range = hit ? NSIntersectionRange(match, NSRange(location: 0, length: output.utf16.count))
+                        : NSRange(location: end == total ? output.utf16.count : 0, length: 0)
+        text.setSelectedRange(range)
+        text.scrollRangeToVisible(range)
+        let warning = incomplete ? "Search incomplete at the live screen · " : ""
+        let position = "\(warning)Rows \(start + 1)–\(end) of \(total) retained"
+        if missed && incomplete {
+            report("Search incomplete at the live screen. Refresh to try again.")
+        } else if hit && range.length < match.length {
+            let whereNext = end == total ? "live screen" : "newer page"
+            report("\(position) · match continues on \(whereNext)")
+        } else {
+            report(missed ? "No match in \(total) retained rows." : position)
+        }
+    }
+}
+
+/// AppKit owns interaction; only the execution owner interprets VT output.
+final class GhostPane: NSView, NSTextInputClient {
+    static var attachment: String? = {
+        let args = CommandLine.arguments
+        return args.count == 3 && args[1] == "--attach" ? args[2] : nil
+    }()
+    static func takeAttachment() -> String? {
+        defer { attachment = nil }
+        return attachment
+    }
+
+    weak var session: TerminalSession?
+    let worker = PaneWorker()
+    let attach: String?
+    var shouldFocus: (() -> Bool)?
+    var clicked: (() -> Void)?
+    private(set) var pid: pid_t = 0
+    private(set) var cut: ScreenFrame?
+    private(set) var drawn: UInt64 = 0
+    private(set) var drawTime: UInt64 = 0
+    private(set) var firstDraw: UInt64?
+    // Only the native probe supplies these monotonic timestamps. The first
+    // draw of a frame, not a later exposure, ends an echo measurement.
+    var traceReply: (returned: UInt64, decoded: UInt64, accepted: UInt64)?
+    private(set) var traceDraw: [UInt64] = []
+    var traceHeader: ((ScreenFrame, [UInt64]) -> Void)?
+    private(set) var traceCount = 0
+    private(set) var traceRect = NSRect.zero
+    private(set) var shape = 8
+    private(set) var mouseMode = 0
+    private(set) var scrollback = 0
+    private(set) var historyAvailable = false
+    private var revision: UInt64?
+    func livePrefix(at sequence: UInt64) -> String? {
+        guard revision == sequence, !alternate else { return nil }
+        return String(grid.text.unicodeScalars.prefix(512))
+    }
+    private var alternate = false
+    private(set) var history: HistoryReader?
+    private weak var pageTarget: HistoryReader?
+    private var pagePending = false
+
+    func showHistory(_ query: String = "") {
+        guard let window, window.attachedSheet == nil, history == nil else { return }
+        let reader = HistoryReader(self, font: font, palette: palette)
+        history = reader
+        window.beginSheet(reader.panel) { [weak self] _ in
+            guard let self else { return }
+            self.history = nil
+            if self.shouldFocus?() == true { self.window?.makeFirstResponder(self) }
+        }
+        reader.refresh(query)
+    }
+
+    func requestHistory(_ reader: HistoryReader, before: [UInt64]?) -> Bool {
+        guard history === reader, !pagePending, cut?.screen.live == true else { return false }
+        let value: Any = before.map { $0 as Any } ?? NSNull()
+        guard send("history", value) else { return false }
+        pageTarget = reader
+        pagePending = true
+        return true
+    }
+
+    func receiveHistory(_ page: [String:Any]) {
+        let target = pageTarget
+        pageTarget = nil
+        pagePending = false
+        if target === history { target?.receive(page) }
+    }
+    private var sentSize: [Int] = []
+    var atRequestedSize: Bool {
+        guard let cut else { return false }
+        return sentSize == [cut.screen.columns, cut.screen.rows]
+    }
+    private var focused = false
+    private var font = InstrumentStyle.defaultFont()
+    private var palette = CorePalette.fallback
+    private var painter: Painter!
+    private var painted: Screen?
+    private var selectionRange = NSRange(location: NSNotFound, length: 0)
+    private var findMatch: GridText.Match?
+    private var selected: NSRange {
+        if let match = findMatch { return grid.range(of: match) }
+        return selectionRange
+    }
+    private var anchor: NSRange?
+    private var reportLeft = false
+    private var reportRight = false
+    private(set) var echoDraws = EchoDraws()
+    private var paintFailed = false
+    private var marked = ""
+    private var insertion = NSRange(location: 0, length: 0)
+    private var tracking: NSTrackingArea?
+    private var mapped: GridText?
+    private var grid: GridText {
+        if let mapped { return mapped }
+        let value = GridText(cut?.screen ?? Screen())
+        mapped = value
+        return value
+    }
+
+    init(session: TerminalSession, attach: String?) {
+        self.session = session
+        self.attach = attach
+        super.init(frame: NSRect(x: 0, y: 0, width: 560, height: 350))
+        setAccessibilityElement(true)
+        setAccessibilityRole(.textArea)
+        setAccessibilityLabel(attach == nil ? "Terminal" : "Hosted terminal")
+    }
+    required init?(coder: NSCoder) { nil }
+    deinit { worker.close() }
+    override var isFlipped: Bool { true }
+    override var acceptsFirstResponder: Bool { true }
+
+    func start(_ program: String, _ args: [String], _ directory: String, _ environment: [String:String]) {
+        var config: [String:Any] = ["program":program, "args":args, "directory":directory, "environment":environment]
+        if let attach { config["attach"] = attach }
+        worker.start(config, view: self)
+    }
+
+    func finish(_ why: String?, exitCode: Int32? = nil, reaped: Bool = false) {
+        history?.ended()
+        worker.close()
+        pid = 0
+        shape = 8
+        window?.invalidateCursorRects(for: self)
+        session?.failure = why
+        session?.ended(exitCode, observed: attach == nil && reaped)
+        needsDisplay = true
+    }
+
+    func accept(_ next: ScreenFrame, event: [String: Any]) {
+        let rows = event["changed"] as? [NSNumber]
+        let changed = rows?.isEmpty != true
+        let prior = cut?.screen
+        cut = next
+        let depth = event["scrollback"] as? Int ?? 0
+        let moved = scrollback != depth || alternate != (event["alternate"] as? Bool ?? false)
+        if changed || moved {
+            mapped = nil
+            anchor = nil
+            // Rebase the text range lazily on copy, accessibility or Find
+            // Next. Painting can reuse the same cells even during a flood.
+            if moved || findMatch?.survives(from: prior, to: next.screen) != true {
+                clearSelection()
+            }
+            NSAccessibility.post(element: self, notification: .valueChanged)
+        }
+        pid = (event["pid"] as? NSNumber)?.int32Value ?? 0
+        mouseMode = event["mouse"] as? Int ?? 0
+        scrollback = depth
+        historyAvailable = event["history_available"] as? Bool == true
+        revision = (event["history_sequence"] as? NSNumber)?.uint64Value
+        alternate = event["alternate"] as? Bool ?? false
+        if mouseMode == 0 { reportLeft = false; reportRight = false }
+        let pointer = event["pointer"] as? Int ?? 8
+        if pointer != shape {
+            shape = pointer
+            window?.invalidateCursorRects(for: self)
+        }
+        session?.receivedOutput()
+        if attach == nil, let title = event["title"] as? String { session?.onTitle?(title) }
+        // ScreenFrame validated the delta indices in increasing order.
+        // Include both cursor rows, even on a cursor-only hosted frame.
+        if let rows, let prior, !hasMarkedText() {
+            let first = min(prior.cursorY, next.screen.cursorY, rows.first?.intValue ?? prior.cursorY)
+            let last = max(prior.cursorY, next.screen.cursorY, rows.last?.intValue ?? prior.cursorY)
+            let h = painter.cell.height
+            setNeedsDisplay(NSRect(x: 0, y: CGFloat(first) * h, width: bounds.width, height: CGFloat(last - first + 1) * h))
+        } else {
+            needsDisplay = true
+        }
+        if !next.screen.live {
+            finish(nil, exitCode: (event["exit"] as? NSNumber)?.int32Value, reaped: event["reaped"] as? Bool == true)
+            return
+        }
+        // A queued key cannot have echoed yet. A frame due during the
+        // write can also be older output. Apply both, but leave painting
+        // to AppKit and save the fast draws for subsequent reads.
+        if changed && echoDraws.pending
+            && (attach != nil || (!worker.hasQueuedText && event["coalesce"] as? Bool != true))
+            && echoDraws.take(reserve: EchoDraws.Check(rawValue: event["reserve_draw"] as? String ?? "") ?? .none)
+            && window?.firstResponder === self && window?.occlusionState.contains(.visible) == true {
+            displayIfNeeded()
+        }
+        resizeOwner()
+    }
+
+    func configure(_ preferences: TerminalPreferences, _ colors: CorePalette) {
+        font = preferences.font(at: CGFloat(preferences.fontSize))
+        palette = colors
+        rebuild()
+    }
+    func zoom(_ step: Int?, _ preferences: TerminalPreferences) {
+        let size = step.map { font.pointSize + CGFloat($0) } ?? CGFloat(preferences.fontSize)
+        font = preferences.font(at: TerminalSession.clampedFontSize(size))
+        rebuild()
+    }
+    var renderedScale: CGFloat? { painted == nil ? nil : painter.scale }
+    var ground: RGB { painter.theme.ground }
+    func rebuild(scale: CGFloat? = nil) {
+        let theme = Theme(ground: RGB(packed: Int(palette.background))!, text: RGB(packed: Int(palette.foreground))!,
+                          cursor: RGB(packed: Int(palette.cursor))!)
+        painter = Painter(font: font as CTFont, scale: scale ?? window?.backingScaleFactor ?? 2, theme: theme)
+        painted = nil
+        needsDisplay = true
+        resizeOwner()
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        rebuild()
+    }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        updateFocus(false)
+        NotificationCenter.default.removeObserver(self, name: NSWindow.didBecomeKeyNotification, object: window)
+        NotificationCenter.default.removeObserver(self, name: NSWindow.didResignKeyNotification, object: window)
+        super.viewWillMove(toWindow: newWindow)
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        drawn = 0
+        needsDisplay = true
+        guard let window else { return }
+        for name in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification] {
+            NotificationCenter.default.addObserver(self, selector: #selector(windowFocusChanged), name: name, object: window)
+        }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, let window = self.window, !self.isHiddenOrHasHiddenAncestor else { return }
+            if self.shouldFocus?() == true { window.makeFirstResponder(self) }
+            self.session?.start()
+            if self.painter.scale != window.backingScaleFactor { self.rebuild() }
+            self.resizeOwner()
+        }
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        resizeOwner()
+    }
+
+    func hostNotice(_ message: String) {
+        session?.failure = message
+        // A queued request is not an acknowledgement. Reconcile from the
+        // next live viewport, not a tight retry loop on the refusal itself.
+        sentSize = []
+    }
+
+    private func resizeOwner() {
+        guard cut?.screen.live == true, window != nil, bounds.width > 0, bounds.height > 0 else { return }
+        let size = [min(160, max(10, Int(bounds.width / painter.cell.width))),
+                    min(60, max(2, Int(bounds.height / painter.cell.height)))]
+        if size != sentSize && send("size", size) { sentSize = size }
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let begin = traceReply == nil ? 0 : DispatchTime.now().uptimeNanoseconds
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+        ctx.setFillColor(painter.theme.ground.cg)
+        ctx.fill(dirtyRect)
+        guard let cut, !paintFailed else { return }
+        var screen = cut.screen
+        if session?.finished == true { screen.live = false }
+        let filled = traceReply == nil ? 0 : DispatchTime.now().uptimeNanoseconds
+        guard painter.paint(screen, role: .controller, in: ctx, over: painted, redrawing: dirtyRect,
+                            streaming: attach == nil) else {
+            paintFailed = true
+            finish("Unable to draw the terminal.")
+            return
+        }
+        painted = screen
+        let prepared = traceReply == nil ? 0 : DispatchTime.now().uptimeNanoseconds
+        if selectionRange.length > 0 {
+            NSColor(rgb: palette.selection).withAlphaComponent(0.55).setFill()
+            let scale = CGAffineTransform(scaleX: painter.cell.width, y: painter.cell.height)
+            for rect in findMatch?.rects ?? grid.rects(selected) { rect.applying(scale).fill() }
+        }
+        if !marked.isEmpty {
+            (marked as NSString).draw(at: cursor.origin, withAttributes: [
+                .font: font, .foregroundColor: NSColor(rgb: palette.foreground),
+                .backgroundColor: NSColor(rgb: palette.background), .underlineStyle: NSUnderlineStyle.single.rawValue])
+        }
+        if traceReply != nil { traceCount += 1 }
+        guard drawn != cut.id else { return }
+        drawn = cut.id
+        drawTime = DispatchTime.now().uptimeNanoseconds
+        if let (reply, decoded, accepted) = traceReply {
+            traceDraw = [reply, decoded, accepted, begin, filled, prepared, drawTime]
+            traceRect = dirtyRect
+            if dirtyRect.minY < painter.cell.height { traceHeader?(cut, traceDraw) }
+        }
+        if firstDraw == nil { firstDraw = drawTime }
+    }
+
+    @discardableResult
+    func send(_ key: String, _ value: Any) -> Bool {
+        guard session?.finished == false, attach == nil || cut?.screen.live == true,
+              worker.enqueue([key: value]) else {
+            NSSound.beep()
+            return false
+        }
+        return true
+    }
+
+    @objc private func windowFocusChanged(_ note: Notification) {
+        updateFocus(window?.isKeyWindow == true && window?.firstResponder === self)
+    }
+
+    private func updateFocus(_ value: Bool) {
+        guard attach == nil, focused != value, session?.finished == false else { return }
+        if send("focus", value) { focused = value }
+    }
+    override func becomeFirstResponder() -> Bool {
+        updateFocus(window?.isKeyWindow == true)
+        return true
+    }
+    override func resignFirstResponder() -> Bool {
+        updateFocus(false)
+        return true
+    }
+
+    private func type(_ text: String, paste: Bool = false) {
+        guard !text.isEmpty else { return }
+        guard text.utf8.count <= (paste ? 8186 : 8192), !paste || text.unicodeScalars.allSatisfy({
+            $0.properties.generalCategory != .control || "\n\r\t".unicodeScalars.contains($0)
+        }) else { NSSound.beep(); return }
+        let queued = send(paste ? "paste" : "input", text)
+        echoDraws.submitted(queued, direct: attach == nil)
+    }
+
+    override func keyDown(with event: NSEvent) {
+        let flags = event.modifierFlags
+        if hasMarkedText() { interpretKeyEvents([event]); return }
+        if flags.contains(.command) { super.keyDown(with: event); return }
+        if historyAvailable && event.keyCode == 116 && flags.intersection([.shift,.option,.control]) == .shift {
+            showHistory()
+            return
+        }
+        let modifier = 1 + (flags.contains(.shift) ? 1 : 0) + (flags.contains(.option) ? 2 : 0)
+            + (flags.contains(.control) ? 4 : 0)
+        if let key = [126:"A",125:"B",124:"C",123:"D",115:"H",119:"F"][Int(event.keyCode)] {
+            if modifier == 1 { send("key", key) } else { type("\u{1b}[1;\(modifier)\(key)") }
+            return
+        }
+        if let key = [116:5,121:6,117:3,114:2][Int(event.keyCode)] {
+            type("\u{1b}[\(key)" + (modifier == 1 ? "" : ";\(modifier)") + "~")
+            return
+        }
+        switch event.keyCode {
+        case 36, 76: type("\r")
+        case 48: type(flags.contains(.shift) ? "\u{1b}[Z" : "\t")
+        case 51: type(flags.contains(.option) ? "\u{1b}\u{7f}" : "\u{7f}")
+        case 53: type("\u{1b}")
+        default:
+            if flags.contains(.control), let char = event.charactersIgnoringModifiers?.uppercased().utf8.first,
+               (64...95).contains(char) || char == 32 {
+                type((flags.contains(.option) ? "\u{1b}" : "") + String(UnicodeScalar(char & 31)))
+            } else {
+                interpretKeyEvents([event])
+            }
+        }
+    }
+
+    private func plain(_ value: Any) -> String {
+        (value as? NSAttributedString)?.string ?? value as? String ?? ""
+    }
+    // The IME owns the marked buffer, not the foreground program's line
+    // editor. Never guess how to delete already committed PTY input.
+    private func replacing(_ range: NSRange, with replacement: String) -> String? {
+        if range.location == NSNotFound { return replacement }
+        guard let r = Range(range, in: marked) else { NSSound.beep(); return nil }
+        return marked.replacingCharacters(in: r, with: replacement)
+    }
+    func insertText(_ string: Any, replacementRange: NSRange) {
+        guard let text = replacing(replacementRange, with: plain(string)) else { return }
+        unmarkText()
+        type(text)
+    }
+    func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
+        guard let text = replacing(replacementRange, with: plain(string)) else { return }
+        marked = text
+        insertion = selectedRange
+        needsDisplay = true
+    }
+    func hasMarkedText() -> Bool { !marked.isEmpty }
+    func unmarkText() {
+        // Every text commit calls this, even ordinary typing. Painting the
+        // unchanged screen here can block the arriving PTY echo.
+        guard hasMarkedText() else { return }
+        marked = ""
+        needsDisplay = true
+    }
+    func markedRange() -> NSRange {
+        NSRange(location: marked.isEmpty ? NSNotFound : 0, length: marked.utf16.count)
+    }
+    func selectedRange() -> NSRange { hasMarkedText() ? insertion : selected }
+    func validAttributesForMarkedText() -> [NSAttributedString.Key] { [.underlineStyle] }
+    func attributedSubstring(forProposedRange range: NSRange, actualRange: NSRangePointer?) -> NSAttributedString? {
+        guard let r = Range(range, in: marked) else { return nil }
+        actualRange?.pointee = range
+        return NSAttributedString(string: String(marked[r]))
+    }
+    var cursor: NSRect {
+        let cell = painter.cell
+        return NSRect(x: CGFloat(cut?.screen.cursorX ?? 0) * cell.width,
+                      y: CGFloat(cut?.screen.cursorY ?? 0) * cell.height, width: cell.width, height: cell.height)
+    }
+    func firstRect(forCharacterRange range: NSRange, actualRange: NSRangePointer?) -> NSRect {
+        actualRange?.pointee = range
+        return window?.convertToScreen(convert(cursor, to: nil)) ?? .zero
+    }
+    func characterIndex(for point: NSPoint) -> Int {
+        guard let window else { return NSNotFound }
+        return grid.cell(convert(window.convertPoint(fromScreen: point), from: nil), painter.cell).location
+    }
+
+    override func resetCursorRects() {
+        let pointer: NSCursor = switch shape {
+        case 0: .arrow
+        case 3: .pointingHand
+        case 6, 7: .crosshair
+        case 11: .dragCopy
+        case 13, 14: .operationNotAllowed
+        case 15: .openHand
+        case 16: .closedHand
+        case 18, 28: .resizeLeftRight
+        case 19, 29: .resizeUpDown
+        default: .iBeam
+        }
+        addCursorRect(visibleRect, cursor: pointer)
+    }
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let tracking { removeTrackingArea(tracking) }
+        let area = NSTrackingArea(rect: .zero, options: [.activeInKeyWindow,.mouseMoved,.inVisibleRect], owner: self)
+        addTrackingArea(area)
+        tracking = area
+    }
+    private func pointer(_ event: NSEvent, button: Int, up: Bool = false) -> Bool {
+        guard mouseMode > 0, let screen = cut?.screen else { return false }
+        let point = convert(event.locationInWindow, from: nil)
+        let x = min(screen.columns, max(1, Int(point.x / painter.cell.width) + 1))
+        let y = min(screen.rows, max(1, Int(point.y / painter.cell.height) + 1))
+        let code = button + (event.modifierFlags.contains(.control) ? 16 : 0)
+            + (event.modifierFlags.contains(.option) ? 8 : 0)
+        return send("mouse", [code, up, x, y] as [Any])
+    }
+    override func mouseMoved(with event: NSEvent) {
+        if mouseMode == 3 && !event.modifierFlags.contains(.shift) { _ = pointer(event, button: 35) }
+    }
+    override func scrollWheel(with event: NSEvent) {
+        if event.scrollingDeltaY > 0, historyAvailable, scrollback > 0, !alternate, mouseMode == 0,
+           event.momentumPhase.isEmpty {
+            showHistory()
+            return
+        }
+        if event.scrollingDeltaY != 0 && (event.modifierFlags.contains(.shift)
+            || !pointer(event, button: event.scrollingDeltaY > 0 ? 64 : 65)) {
+            super.scrollWheel(with: event)
+        }
+    }
+    override func mouseDown(with event: NSEvent) {
+        clicked?()
+        window?.makeFirstResponder(self)
+        // Shift chooses selection at mouse-down, never mid-gesture.
+        reportLeft = !event.modifierFlags.contains(.shift) && pointer(event, button: 0)
+        guard !reportLeft else { anchor = nil; return }
+        let hit = grid.cell(convert(event.locationInWindow, from: nil), painter.cell)
+        anchor = hit
+        select(event.clickCount > 1 ? hit : NSRange(location: hit.location, length: 0))
+    }
+    override func mouseDragged(with event: NSEvent) {
+        if reportLeft {
+            if mouseMode >= 2 { _ = pointer(event, button: 32) }
+            return
+        }
+        guard let anchor else { return }
+        select(anchor.union(grid.cell(convert(event.locationInWindow, from: nil), painter.cell)))
+    }
+    override func mouseUp(with event: NSEvent) {
+        anchor = nil
+        if reportLeft { _ = pointer(event, button: 0, up: true) }
+        reportLeft = false
+    }
+    override func rightMouseDown(with event: NSEvent) {
+        reportRight = !event.modifierFlags.contains(.shift) && pointer(event, button: 2)
+    }
+    override func rightMouseUp(with event: NSEvent) {
+        if reportRight { _ = pointer(event, button: 2, up: true) }
+        reportRight = false
+    }
+
+    private func select(_ range: NSRange, query: String? = nil) {
+        findMatch = query.flatMap { grid.match($0, range) }
+        selectionRange = range
+        needsDisplay = true
+        NSAccessibility.post(element: self, notification: .selectedTextChanged)
+    }
+    func clearSelection() {
+        if selectionRange.location != NSNotFound { select(NSRange(location: NSNotFound, length: 0)) }
+    }
+    var selection: String? {
+        guard selected.length > 0, let r = Range(selected, in: grid.text) else { return nil }
+        return String(grid.text[r])
+    }
+    @objc func copy(_ sender: Any?) { copySelection(to: .general) }
+    func copySelection(to board: NSPasteboard) {
+        guard let selection else { return }
+        board.clearContents()
+        board.setString(selection, forType: .string)
+    }
+    @objc func paste(_ sender: Any?) { pasteText(from: .general) }
+    func pasteText(from board: NSPasteboard) {
+        if let text = board.string(forType: .string) { type(text, paste: true) }
+    }
+    override func selectAll(_ sender: Any?) { select(NSRange(location: 0, length: grid.text.utf16.count)) }
+    func find(_ query: String, forward: Bool, wrap: Bool = true) -> Bool {
+        let text = grid.text as NSString
+        let all = NSRange(location: 0, length: text.length)
+        let options: NSString.CompareOptions = forward ? [.literal] : [.literal, .backwards]
+        var range = all
+        // A pre-existing mouse selection is not a Find cursor. When a
+        // history search follows, visit the entire grid before paging.
+        if selected.location != NSNotFound && (wrap || findMatch?.query.utf8.elementsEqual(query.utf8) == true) {
+            range = forward ? NSRange(location: selected.upperBound, length: text.length - selected.upperBound)
+                            : NSRange(location: 0, length: selected.location)
+        }
+        var result = text.range(of: query, options: options, range: range)
+        if wrap && result.location == NSNotFound { result = text.range(of: query, options: options, range: all) }
+        guard result.location != NSNotFound else { clearSelection(); return false }
+        select(text.rangeOfComposedCharacterSequences(for: result), query: query)
+        return true
+    }
+
+    override func accessibilityValue() -> Any? { grid.text }
+    override func accessibilitySelectedText() -> String? { selection }
+    override func accessibilitySelectedTextRange() -> NSRange { selected }
+    override func accessibilityNumberOfCharacters() -> Int { grid.text.utf16.count }
+    override func accessibilityVisibleCharacterRange() -> NSRange {
+        NSRange(location: 0, length: accessibilityNumberOfCharacters())
+    }
+    override func accessibilityRange(for index: Int) -> NSRange {
+        let text = grid.text as NSString
+        guard index >= 0, index < text.length else { return NSRange(location: NSNotFound, length: 0) }
+        return text.rangeOfComposedCharacterSequence(at: index)
+    }
+    private func accessible(_ range: NSRange) -> Bool {
+        let n = accessibilityNumberOfCharacters()
+        return range.location >= 0 && range.location <= n && range.length >= 0 && range.length <= n - range.location
+    }
+    override func accessibilityString(for range: NSRange) -> String? {
+        guard accessible(range), let r = Range(range, in: grid.text) else { return nil }
+        return String(grid.text[r])
+    }
+    override func accessibilityFrame(for range: NSRange) -> NSRect {
+        guard let window, accessible(range), range.length > 0 else { return .zero }
+        let cells = grid.rects(range).reduce(NSRect.null) { $0.union($1) }
+        guard !cells.isNull else { return .zero }
+        let scale = CGAffineTransform(scaleX: painter.cell.width, y: painter.cell.height)
+        return window.convertToScreen(convert(cells.applying(scale), to: nil))
+    }
+}

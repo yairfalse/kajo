@@ -26,13 +26,27 @@ The handle is three 128-bit random identifiers in hexadecimal separated by colon
 | stop | Pause the direct shell and await kernel confirmation so it cannot launch its next queued command. Force-stop the live PTY foreground group and every other process group found in the shell's session (background jobs included; the session is scanned until a pass finds nothing new, and a background job owned by another user is reported as not signalled rather than failing the stop, while such a job in the foreground still fails it; under Linux `hidepid=2` (not `hidepid=1`, which keeps process folders visible) another user's background job is not seen at all, so it is neither signalled nor reported; on macOS, a group refused because all its members have exited but are not yet reaped counts as ended), reap the direct child, send attached viewers an explicit end, and await the owner lifetime lock before reporting CLI success; for a graceful shutdown use the program’s own exit command; persist the stop fence. Cannot end a process that left the session (setsid, daemonised). Ends live memory/history. |
 | remove | Forget only confirmed stopped metadata; never stop implicitly. Explicit `remove HANDLE --lost` can forget an unconfirmed resource only if its owner lifetime lock is free. Does not signal a saved PID. |
 
-Sources: [catalogue and operations](../../Experiments/PersistentTerminal/src/registry.rs), [PTY and local authentication](../../Experiments/PersistentTerminal/src/io.rs), [state actor and lifecycle](../../Experiments/PersistentTerminal/src/main.rs), [Kajo CLI lookup](../../rust/cli.rs).
+Creation writes metadata under `creating-ID`, syncs it, then renames that
+directory to the execution ID before starting the owner. Only a published ID
+can serve. Staging is reported as partial (list exits 4). The next creator
+under the catalogue lock discards only recognized staging files, never an
+unexpected lock, writer or socket. After publication even a missing socket is
+not proof that launch failed. Inspect the handle; never retry create blindly.
+
+Sources: [catalogue and operations](../../Experiments/PersistentTerminal/src/registry.rs), [PTY and local authentication](../../Experiments/PersistentTerminal/src/io.rs), [state actor and lifecycle](../../Experiments/PersistentTerminal/src/lib.rs), [Kajo CLI lookup](../../rust/cli.rs).
 
 ## Wire and rendering
 
 [Framing / opcodes](../../Experiments/PersistentTerminal/client-core/src/protocol.rs), [cell codec](../../Experiments/PersistentTerminal/client-core/src/wire.rs), [pinned engine adapter](../../Experiments/PersistentTerminal/src/engine.rs), [SSH, presenter and key decoding](../../Experiments/PersistentTerminal/src/client.rs) are the normative experimental encoding. Two distinct boundaries: the local owner accepts 55-byte request headers (magic, opcode, 16-byte incarnation, 32-byte capability, LE u16 length, at most 8192 payload bytes); the attachment/SSH stream uses a 17-byte header (KPT1, kind, LE u64 sequence, LE u32 length, at most 4 MiB). Capability keys never go in handles. The RPC envelope carries management arguments as data, not shell source.
 
-Negotiate exact `kajo.cells/1:rows,rgb,style,width,grapheme,history,key-v1,mouse-v1`. Capabilities beyond the cell profile are asked for separately with `FEATURES` (op 23), so peers that never ask are unchanged; `SUBMIT` is op 24 and `RECEIPT` frame kind 25. Ten LE u16 projection fields precede replacement rows: dimensions, cursor position, active screen, visibility, pending wrap, keyboard flags, history depth, mouse mode. Every row carries its index and byte length; each column has a host width tag, style flags, UTF-8 grapheme and optional RGB foreground/background. Full state on new geometry; incremental rows thereafter. Reject duplicate row indices, incomplete geometry changes, control text and missing/out-of-order sequences. Attributes are inline: no dynamic dictionary, generic compression, accumulated unbounded deltas, or persistent resumption cursor. These are choices to revisit against bandwidth and actual rich workloads.
+Negotiate exact `kajo.cells/1:rows,rgb,style,width,grapheme,history,key-v1,mouse-v1,wrap-v1`. Capabilities beyond the cell profile are asked for separately with `FEATURES` (op 23), so peers that never ask are unchanged; `SUBMIT` is op 24 and `RECEIPT` frame kind 25. Ten LE u16 projection fields precede replacement rows: dimensions, cursor position, active screen, visibility, pending wrap, keyboard flags, history depth, mouse mode. Every row carries its index and byte length; each column has a host width tag, style flags, UTF-8 grapheme and optional RGB foreground/background. Full state on new geometry; incremental rows thereafter. Reject duplicate row indices, incomplete geometry changes, control text and missing/out-of-order sequences. Attributes are inline: no dynamic dictionary, generic compression, accumulated unbounded deltas, or persistent resumption cursor. These are choices to revisit against bandwidth and actual rich workloads.
+
+At column zero, bit 15 of the style word marks a soft wrap **to the next row**.
+It travels with the row, including in deltas, and is not a paint attribute.
+This differs from the cursor's pending wrap: a full last column alone does
+not imply continuation. Owners, relays and clients must all agree on
+`wrap-v1`. Older executions keep running but require their matching tools;
+the new relay rejects an older owner before acquiring control.
 
 The owner coalesces adjacent PTY reads within a bounded 2 ms/256 KiB batch, never across a command fence. Observer queues are bounded; disconnect a slow observer rather than stalling the PTY. Reattach starts a fresh full cut. Only the host emulator answers terminal queries. The client interprets local gestures, translates supported keys/pointer events into typed requests; the host encodes mode-dependent keys, mouse and bracketed paste. Plain typed text travels as terminal input. A PTY write acknowledgment is not delivery to a foreground application. No client automatically retries uncertain input.
 
@@ -55,6 +69,54 @@ sequenceDiagram
   Note over B,O: Missing owner is unknown, never a restarted shell.
 ```
 
+The opt-in Mac pane sends a whole clipboard paste as one `KEY` request:
+ASCII `paste:` followed by at most 8,186 bytes of UTF-8 text with the
+same character restrictions as submission. Under a single control check
+the owner validates the text and samples bracketed-paste mode before
+writing the complete encoding (including both delimiters when enabled).
+This is typing, not a submission: partial delivery is possible and is
+never replayed. A host without this key refuses it; there is no fallback
+that sends the payload separately. An unbracketed shell can act on pasted
+newlines. The CLI's existing keys and the submission ledger do not change.
+
+### Native history pages (#97)
+
+The owner owns retention, the sequence and the VT row wrap flags. A relay
+that understands native history asks the owner for FEATURES with
+`history-v1` when the client sends `repeat-total-v1` with the FEATURES
+envelope sequence set to 1. Sequence zero keeps the receipt-only answer.
+Older relays ignore the sequence, preserving repeat receipt support.
+Only a supporting pair answers `receipt-v1,history-v1`. An empty probe
+keeps its existing receipt-only answer. The CLI's 14-byte PAGE is unchanged.
+
+The interactive CLI sends `repeat-total-v1` with FEATURES envelope sequence
+2 to distinguish short PAGE errors from other commands. The relay keeps
+the receipt-only answer and prefixes generic command ERR diagnostics at
+sequence zero with `0x1f 0x03` for PAGE or `0x1f 0x04` for other commands.
+These tags never change control; busy and lost lease keep their existing
+tags. Short PAGE replies are ordered. Only a failure of the latest wanted
+page displaces the live status. Older relays ignore the opt-in; untagged
+errors are always displayed and may be ambiguous when commands overlap.
+
+Native PAGE is 22 bytes, little endian: ticket and sequence (u64 each),
+exclusive end row (u32), limit (u16, 1–32). Both position fields at MAX
+mean newest; otherwise the owner requires the exact sequence. The reply
+is a PAGE at envelope sequence zero: ticket, one status byte (1 expired,
+2 unavailable, 0 data). Data continues with sequence (u64), total retained
+rows (u32), then the last min(limit, end) rows before end, oldest first.
+Each row has a wrap bit in one byte, UTF-8 byte length (u16) and text.
+Continuation cells contribute no duplicate glyphs. A page over 32 KiB is
+unavailable, never a successful truncated page. Only retained rows count;
+the protocol makes no completeness claim about earlier evictions.
+
+The relay runs one native page RPC at a time outside its command loop.
+The client core validates the ticket, cut, count and text independently of
+the screen. The binding holds one request or unread page, after control
+events and receipts. See `kajo_client.h` for native paging and search.
+Direct Mac panes use the same bounded read on their engine worker, with
+a local output/resize revision rather than presentation frame numbers.
+No history operation sends input or updates live geometry.
+
 ## Trust and failure boundaries
 
 Same Unix account is the local security principal: owned 0700 catalogue, private socket and 0600 files, same-UID peer checks, owner capability, lifetime file lock. SSH uses authenticated host key, existing account, no PTY, agent/X11/port forwarding or multiplexed SSH connection. SSH config and engine installation must be trusted; a fully authorized remote shell user can run management commands separately. An observation-only view is not a sandbox for a malicious process under the owner UID. No application OSC clipboard, file-mediated graphics or remote command strings are forwarded to the local terminal. Paste/clipboard initiated by the user is different. Resource and transport bounds are not OS CPU/disk quotas.
@@ -67,5 +129,5 @@ Same Unix account is the local security principal: owned 0700 catalogue, private
 | Kill owner / host reboot / logout policy kills owner | Cannot restore live PTY or memory. Catalogue may remain; report unknown, not an invented exit. The stopped marker requires explicit successful stop. |
 | Client laptop sleeps | Local workload cannot make progress during system sleep. Independent remote host may continue; VM on that laptop is not independent power. |
 | Owner busy | A call that cannot be queued is answered "owner busy; nothing was done; retry". Control calls have their own queue and are served between bounded batches of output, so output cannot starve them. A failed lease renewal that is not the owner's refusal leaves control held. |
-| Program not reading its terminal | Input waits up to 250 ms in total, then fails with the number of bytes that reached the terminal. Never resend. The emulator's own answers to terminal queries get one attempt and are counted as missed. |
+| Program not reading its terminal | User input waits up to 250 ms in total and reports the number of bytes that reached the terminal. Never resend. The owner retries only the unwritten suffix of terminal replies, including resize reports, without waiting on the program. While replies are pending, input is refused with zero bytes written, never queued. New reports that do not fit the 8 KiB buffer are omitted whole. A hard reply write error disables input; inspection and Stop remain available. `reply_drops` counts omitted reports and abandoned batches, not short writes. |
 | Permanent host loss, disk full, incomplete metadata | No backup guarantee. Incomplete catalogue means partial/unknown. A Git remote backs up only what was pushed. No automatic execution from metadata or application output. |

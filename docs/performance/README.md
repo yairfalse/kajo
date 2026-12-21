@@ -1,0 +1,173 @@
+# Kajo before an engine change
+
+Partial baseline for [#90](https://github.com/yairfalse/kajo/issues/90), Kajo
+`ff553ad`, release builds, Rust 1.97.1. No engine replaced. The files here
+are probe output, not performance promises. Keep the two runs separate.
+Paired numbers below are nearest-rank p50 / p95 unless labelled otherwise.
+
+## Mac — M4 Pro, macOS 27.2.1, SwiftTerm
+
+Time from process start to the first completed frame after parsed shell
+output. An in-flight frame can finish before the text is visible; allow
+one more frame. [First process after build](mac-first.raw): 890.7 ms
+(one observation, not a controlled cold-cache distribution).
+
+| Warm output frame, ms (20 per side per round) | Round 1 | Round 2 |
+|---|---:|---:|
+| [Same app](mac-baseline.raw), A | 138.3 / 142.1 | 139.5 / 142.6 |
+| Same app, B | 139.8 / 142.4 | 138.5 / 141.8 |
+| [Control](mac-delay.raw), A | 138.9 / 143.2 | 139.0 / 143.5 |
+| Delayed copy, B | 304.8 / 313.8 | 309.0 / 312.0 |
+| [Same app, final driver](mac-baseline-final.raw), A | 147.9 / 182.1 | 145.0 / 156.6 |
+| Same app, final driver, B | 145.9 / 163.4 | 145.0 / 154.1 |
+| [Control, final driver](mac-delay-final.raw), A | 147.7 / 158.6 | 148.2 / 165.7 |
+| Delayed copy, final driver, B | 320.4 / 332.0 | 320.7 / 337.0 |
+
+For the control only, add a 150 ms Rust thread sleep at entry to
+`Listener::bind` in a disposable copy of `rust/bridge.rs`, rebuild the
+release core and relink the app with that copy. The unmodified pair
+passed; the delayed pair failed both rounds (exit 1). Repeated after
+adding an independent 10 s launch timeout. Both verdicts held, even
+though absolute timings moved. Compare within a run, not across sessions.
+
+* [Metal PTY input to echo draw](mac-echo.raw), 20 samples each:
+  reported medians 2.58 and 2.39 ms, maxima 3.18 and 2.98 ms.
+* [⌘K to palette focus](mac-palette.raw): 36.8 and 39.2 ms;
+  Workspaces focus: 18.4 and 19.7 ms. Two observations each.
+* [Same-app comparison](mac-resources.raw), five launches per side,
+  32 × 110 grid: median PTY ready 74.7 vs 70.2 ms; 1,040 KiB write/drain
+  12.1 vs 11.7 ms (not paint time); idle CPU 0.01% of one core on both;
+  app footprint idle 156.6 vs 156.3 MiB, after output 165.9 vs 166.2 MiB.
+  Excludes children and peak. macOS logged sandbox extension failures;
+  both sets completed. These probes print summaries, not individual samples.
+
+From the repository root in an active desktop session:
+
+```sh
+make build .build/kajo-tests
+v=Experiments/PersistentTerminal/validation
+rustc --edition 2024 "$v/launch.rs" -o .build/launch
+a=.build/Kajo.app/Contents/MacOS/kajo
+b=$a
+"$a" --launch-probe
+.build/launch "$a" "$b" 10 > .build/launch.raw
+.build/kajo-tests --compare-kajo "$a" "$b"
+"$a" --typing-probe
+"$a" --repository-probe
+```
+
+Set `b` to the other release executable for a comparison. The launch
+driver alternates AB/BA with fresh profiles and `zsh -dfi`; each line is
+round, pair (0 = discarded warm-up), side (A=0), original timing line.
+Run the last two probes on each build in both orders.
+
+## Linux — Ubuntu 24.04.5 arm64 VM, 4 vCPU, 6 GB, GTK4/VTE 0.76
+
+For the later experimental pane on Fedora x86_64, see
+[GTK input and frame scheduling](gtk-frame-clock.md). Different machine
+and renderer; do not compare absolute times with this baseline.
+
+XTest key injection to a verified alternating pixel, **microseconds**.
+X11 is Xvfb; Wayland is a native Wayland client under Cage with pixman
+nested in Xvfb, including compositor overhead. Neither measures physical
+keys or scanout. Two trials per load per run, first four keys per trial
+excluded, 100 measured keys per cell. Flood writes 64 copies of a
+cursor-positioned line on the same PTY then sleeps 3 ms, repeatedly.
+
+| Direct terminal | Run 1 | Run 2 |
+|---|---:|---:|
+| X11 quiet | [18953 / 25202](x11-1.raw) | [18513 / 24970](x11-2.raw) |
+| X11 flood | 20135 / 23743 | 19283 / 23183 |
+| Wayland quiet | [20698 / 31250](wayland-1.raw) | [20232 / 31678](wayland-2.raw) |
+| Wayland flood | 34645 / 40576 | 34340 / 40853 |
+
+Separate GTK test, **microseconds**, 20 commands per column per run.
+First pane runs `seq 1 1000` to exit; second runs `seq 1 8000000`.
+Split is one observation from dispatch until the second cursor passes row
+100, before the plugin starts. For each sample require more flood output
+and an outstanding plugin invocation (sleep 2 s off the GTK thread;
+check the same child PID with `pgrep` before and after the samples).
+Time showing 32 prebuilt entries to palette focus, moving focus to the
+exited pane, then setting a query and finding a verified match in its
+scrollback. These are synchronous widget operations, not input queues,
+command discovery, plugin scheduling or painted frames.
+
+| Display/run | Split | Palette | Switch | Search |
+|---|---:|---:|---:|---:|
+| [X11 1](x11-work-1.raw) | 30983 | 6897 / 8204 | 304 / 531 | 292 / 347 |
+| [X11 2](x11-work-2.raw) | 22053 | 12075 / 13566 | 576 / 680 | 347 / 395 |
+| [Wayland 1](wayland-work-1.raw) | 20308 | 2262 / 2607 | 45 / 51 | 215 / 248 |
+| [Wayland 2](wayland-work-2.raw) | 21796 | 2358 / 2637 | 46 / 50 | 220 / 239 |
+
+Only measurement rows retained. Warnings included unavailable accessibility
+bus and DRI3/EGL acceleration, Mesa Zink failure, missing XWayland,
+wlroots X11 op 18 code 5, and display disconnects at teardown.
+Check exit status as well as row counts. Pixel `startup` rows measure
+fixture PTY readiness, including Cage startup on Wayland, not a draw.
+
+Resource runs use five fresh app processes per file. After 1.1 s to
+settle, read the shell's parent (Kajo) user + system CPU ticks from
+`/proc` over two seconds and resident memory before and 500 ms after
+the same 1,040 KiB payload as the Mac workload (raw PTY, 32 writes
+and `tcdrain`). This is neither paint time nor macOS physical footprint.
+Here `getconf CLK_TCK` was 100; one tick is about 0.5% of one core
+over the interval. Zero observed ticks cannot establish zero usage.
+Use medians, not tail estimates, for these small sets.
+
+| Display/run | Grid | Idle ticks | Idle RSS KiB | Drain µs | After RSS KiB |
+|---|---|---:|---:|---:|---:|
+| [X11 1](x11-resources-1.raw) | 22×87 | 1 | 188212 | 26349 | 189860 |
+| [X11 2](x11-resources-2.raw) | 22×87 | 1 | 188356 | 29357 | 189800 |
+| [Wayland 1](wayland-resources-1.raw) | 31×100 | 1 | 201240 | 32277 | 202948 |
+| [Wayland 2](wayland-resources-2.raw) | 31×100 | 2 | 201484 | 25330 | 203036 |
+
+On Linux with Xvfb, xdotool, XTest, dbus-run-session, Cage and a private
+runtime directory, build on target and use a **new** trial directory each
+time. Never point XTest at a personal display.
+
+```sh
+make build
+v=Experiments/PersistentTerminal/validation
+rustc --edition 2024 -O "$v/xframe.rs" -o .build/xframe
+rustc --edition 2024 "$v/quantiles.rs" -o .build/quantiles
+FRAME_PRIVATE_XVFB=1 KPT_DIRECT_ONLY=1 GDK_BACKEND=x11 dbus-run-session -- \
+  xvfb-run -a .build/xframe "$PWD/.build/kajo-desktop" "$PWD/.build/x1" > .build/x1.raw
+.build/quantiles direct-x11 .build/x1.raw
+FRAME_PRIVATE_XVFB=1 KPT_DIRECT_ONLY=1 KPT_TEST_CAGE=cage dbus-run-session -- \
+  xvfb-run -a .build/xframe "$PWD/.build/kajo-desktop" "$PWD/.build/w1" > .build/w1.raw
+.build/quantiles direct-wayland .build/w1.raw
+FRAME_PRIVATE_XVFB=1 KPT_RESOURCE_ONLY=1 GDK_BACKEND=x11 dbus-run-session -- \
+  xvfb-run -a .build/xframe "$PWD/.build/kajo-desktop" "$PWD/.build/rx1" > .build/rx1.raw
+FRAME_PRIVATE_XVFB=1 KPT_RESOURCE_ONLY=1 KPT_TEST_CAGE=cage dbus-run-session -- \
+  xvfb-run -a .build/xframe "$PWD/.build/kajo-desktop" "$PWD/.build/rw1" > .build/rw1.raw
+export CARGO_TARGET_DIR="$PWD/.build/cargo"
+GDK_BACKEND=x11 dbus-run-session -- xvfb-run -a cargo test --locked --release \
+  --features linux-desktop --bin kajo-desktop measure_workbench -- --ignored --nocapture
+GDK_BACKEND=wayland WLR_BACKENDS=x11 WLR_RENDERER=pixman dbus-run-session -- \
+  xvfb-run -a cage -- cargo test --locked --release --features linux-desktop \
+  --bin kajo-desktop measure_workbench -- --ignored --nocapture
+```
+
+## Rules for the next comparison
+
+Use the same hardware, display stack, shell, font and settings. Repeat
+each workload A/B then B/A. Reject incorrect or stalled commands,
+including waiting on the sleeping plugin. Do not pass incomplete data:
+`quantiles` exits 4 on missing samples. Compare like endpoints only.
+
+* Mac: the launch driver fails if B's p50 increases by **more than 10 ms**
+  in both rounds (same-app gap at most 2 ms). Review a repeated
+  p95 increase over 10 ms too; a single pair differed by 18.7 ms.
+  Repeat the other probes before drawing
+  conclusions; the small summaries above are context, not gates.
+* Linux: block a repeated p50 or p95 key-to-pixel increase over **2 ms
+  X11** or **3 ms nested Wayland**, per load. Same-app p50 and p95
+  drift was under 1 ms; tails were noisier (Wayland quiet p99 reached
+  58.5 ms). For GTK commands block a repeated increase over **1 ms**
+  per command and display, except the X11 palette: the same app varied
+  by 5.4 ms at p95, so investigate that variance before using it as a
+  gate. These are manual comparison limits. Split needs more samples.
+
+Pending: physical iPhone attach and draw (device untouched), physical
+key-to-display and controlled cold launches. No Mac busy-pane command
+distribution yet. No inference about Ghostty from the delayed control.

@@ -15,7 +15,8 @@ extern "C" {
 
 // {"handle": "...", "read_fd": R, "write_fd": W}: attach, observing, to the terminal
 // `handle` through a relay that writes frames to R and reads requests from W (R and W
-// may be one socket). Both must be blocking descriptors.
+// may be one socket). Hand over exclusive blocking descriptors. The binding
+// enables nonblocking I/O internally; no other user may share their flags.
 //
 // Ownership: if R or W is not a number naming an open descriptor, the answer is an
 // error and both stay the caller's. Otherwise both are handed over whatever the answer:
@@ -33,12 +34,14 @@ extern "C" {
 // descriptors closed, as above).
 //
 // Ignores SIGPIPE for the process, so a vanished relay is an error, not a crash.
-// Answers {"session": N} or {"error": "..."}.
+// Answers {"session": N} or {"error": "...", "retry": "backoff" | "stop"}.
 char *kajo_client_open(const char *request);
 // In a build with the ssh feature, what an app asks before it has a route:
 //   {"ask": "address", "typed": "..."} answers {"address": "host:port" | "[v6]:port"}:
-//   what a person typed as a machine's address, with port 22 unless one is given. An
-//   IPv6 address with a port needs brackets.
+//   the canonical machine identity for what a person typed, with port 22 unless one is
+//   given. IP addresses are canonical, DNS names are lowercase and lose one final root
+//   dot. An IPv6 address with a port needs brackets. This question is a pure local parse
+//   and does not perform network I/O.
 //   {"ask": "public-key", "key_seed": "<64 hex digits>"} answers {"public_key":
 //   "ssh-ed25519 AAAA…"}: the line a host puts in authorized_keys. The seed is 32 random
 //   bytes from the platform's secure generator, kept in the platform's key store; the
@@ -55,6 +58,14 @@ char *kajo_client_open(const char *request);
 // Answers {"error": "..."} otherwise.
 char *kajo_client_ssh(const char *request);
 
+// {"act":"capabilities"} answers synchronously with {ok, known, history, search}
+// (booleans). Wait for known before treating an absent capability as definitive.
+// {"act":"history"} or {"act":"search","text":"..."} asks for the newest
+// retained rows. Optional "limit": 1..32. For earlier rows pass the previous
+// "sequence" and its positive "start" as "before". One page pending or unread.
+// Search is literal, case-sensitive, 1..512 UTF-8 bytes, no control characters.
+// Neither operation needs control. An unsupported request returns an error.
+//
 // {"act": "control"} | {"act": "release"} | {"act": "submit", "id": N, "text": "..."}
 // | {"act": "key", "key": "interrupt" | "tab" | "escape" | "up" | "down" | "left" | "right"}.
 // Answers {"ok": true} or {"error": "..."}; the outcome arrives later as an event.
@@ -71,24 +82,59 @@ char *kajo_client_act(uint64_t session, const char *intent);
 
 // Waits up to timeout_ms for the next event and answers it, or {"event": "none"}:
 //   {"event": "role", "role": "controller" | "observer"}
+//   {"event":"history", "handle", "query" (null for browse),
+//    "status":"ready" | "empty" | "expired" | "unavailable"}
+// Ready/empty include "sequence", zero-based "start", "total" retained,
+// "lines", parallel "wraps" (true continues on the next row), "partial"
+// (this page alone does not cover all retained rows), "matches" (starting
+// row numbers in this page, null for browse). Page-local hits are not a
+// complete search of other pages. Page backward without skipping rows to
+// include hits spanning soft wraps. A match can continue onto the same-cut
+// live grid; the returned lines never include it. Never join handles, sessions
+// or cuts. Restart from newest after expiry. Disconnect ends pending reads.
 //   {"event": "screen", "status": "live" | "ended" | "last-seen" | ..., "sequence", "text", "widths",
 //    "lines", "cursor", "cursor_visible", ...}
 //   {"event": "receipt", "state": "written" | "partly-written" | "refused" | "busy" |
 //    "duplicate" | "may-have-been-sent", "written", "of", "sequence", "repeat", "why"}
-//   {"event": "refused", "why"}: the host refused a request, such as taking control
-//   {"event": "disconnected", "why"}: nothing more will arrive; still call close
+//   {"event": "refused", "why", "reason"?: "control-busy" | "lease-lost" | "previous-control"}
+// A lease-lost or previous-control notice cannot answer a new request for control.
+//   {"event": "disconnected", "why", "retry": "backoff" | "stop"}: still call close
+// A repeat is an earlier outcome, never a new write. Never parse "why" for policy.
 // "text" is each row as plain text, for checks and accessibility; "lines" is each row as
 // runs for painting: {"x", "text", "span"?, "flags"?, "fg"?, "bg"?}. Without "span", a
 // run is one cell per Unicode scalar of its text from column x; with it, the text is one
 // grapheme to place as a unit over span cells. "flags": bit 0 bold, 1 italic, 2 faint,
 // 3 blink, 4 inverse, 5 invisible, 6 strikethrough, 7 overline; bits 8-10 the underline
-// (1 single, 2 double, 3 curly, 4 dotted, 5 dashed). "fg" and "bg" are "#rrggbb"
+// (1 single, 2 double, 3 curly, 4 dotted, 5 dashed). Bit 15 at x=0 means the row
+// soft-wraps to the next row, not a paint style. "fg" and "bg" are "#rrggbb"
 // overrides; absent means the app's own colours. Cells that show nothing have no run.
 // The screen event is always the latest screen: intermediate ones are not queued, and
 // its order relative to other events is not promised. An app that leaves 256 other
 // events unread loses the session (disconnected) rather than losing events; a receipt
 // is never dropped, and an outstanding submission is then "may-have-been-sent".
 char *kajo_client_next(uint64_t session, uint32_t timeout_ms);
+
+// Reads the same queue, consuming one event just like kajo_client_next.
+// Only screen events differ: "runs" replaces "lines". Each row is a flat
+// array starting with its stride. [2, x, text, ...] is plain narrow text;
+// [6, x, text, span, flags, fg, bg, ...] carries styles or unit graphemes.
+// A span of zero means one cell per Unicode scalar, 1 or 2 a single unit.
+// Colours are 0xRRGGBB integers, or -1 for the default. Empty row: [2].
+// The whole grid, including "text" and "widths", is present on every screen.
+char *kajo_client_next_compact(uint64_t session, uint32_t timeout_ms);
+
+// Same queue and ownership. For one serial viewer, pass 0 initially or to
+// request a full cut on the next screen. Otherwise pass the last accepted
+// screen's "frame" (opaque, local to this session, not the host sequence).
+// Every screen has a new frame and complete metadata. If "changed" is absent,
+// replace all rows as in next_compact. Otherwise it lists increasing zero-based
+// row numbers: text, widths and runs contain ONLY these rows, in that order.
+// An empty list updates metadata alone. A stale base gets a full cut.
+char *kajo_client_next_changes(uint64_t session, uint32_t timeout_ms, uint64_t base);
+
+// Cancel transport without forgetting unread events. Drain with next, then
+// close to free the session. Cannot withdraw input already written.
+void kajo_client_cancel(uint64_t session);
 
 // Ends the session and forgets its number. Never waits on the relay: closing the
 // request side ends the relay, which releases control. Closing twice does nothing.

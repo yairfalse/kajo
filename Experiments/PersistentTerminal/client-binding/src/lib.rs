@@ -1,6 +1,6 @@
 //! The narrow binding a native app uses to show a persistent terminal and send to it
-//! (docs/platform-boundary.md; the C declarations are in include/kajo_client.h). Five
-//! functions, open, act, next, close and free, take and return JSON. Every answer is an
+//! (docs/platform-boundary.md; the C declarations are in include/kajo_client.h).
+//! Both event readers consume the same queue. Every JSON answer is an
 //! owned string the app frees with `kajo_client_free`: the app never holds a file
 //! descriptor of ours, a pointer into our state, or a callback. Not a frozen ABI.
 //!
@@ -9,13 +9,14 @@
 
 mod session;
 
+use libc::{F_GETFD, SIG_IGN, SIGPIPE, fcntl, signal};
 use serde_json::{Value, json};
 pub use session::Session;
 use std::{
     collections::BTreeMap,
     ffi::{CStr, CString, c_char, c_int},
     fs::File,
-    io::Read,
+    io::{self, Read, Write},
     os::fd::{AsRawFd, FromRawFd},
     ptr,
     sync::{
@@ -25,30 +26,105 @@ use std::{
     time::Duration,
 };
 
-/// Each open session, with what ends its route when it is closed: shutting down the
-/// descriptor it reads from (kept open by this until then, so it can never reach a
-/// reused descriptor), or hanging up its SSH connection.
+/// Each session owns one cancellation signal for both directions of its route.
 type Ending = Box<dyn FnOnce() + Send>;
-type Open = BTreeMap<u64, (Arc<Session>, Ending)>;
+type Open = BTreeMap<u64, (Arc<Session>, Option<Ending>)>;
 static SESSIONS: Mutex<Open> = Mutex::new(BTreeMap::new());
 static NEXT: AtomicU64 = AtomicU64::new(1);
 
-unsafe extern "C" {
-    fn signal(signum: c_int, handler: usize) -> usize;
-    fn shutdown(fd: c_int, how: c_int) -> c_int;
-    fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
+/// shutdown() cannot wake a pipe. Both directions wait on the same EOF
+/// signal, never consumed, so cancellation also fences a partial write.
+struct Descriptor {
+    file: File,
+    stop: Arc<io::PipeReader>,
 }
-/// SIGPIPE, SIG_IGN, SHUT_RDWR and F_GETFD, the same on macOS, iOS and Linux.
-const SIGPIPE: c_int = 13;
-const SIG_IGN: usize = 1;
-const SHUT_RDWR: c_int = 2;
-const F_GETFD: c_int = 1;
 
-/// The read side, shared between the session's reader and the table above.
-struct Reading(Arc<File>);
-impl Read for Reading {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        (&*self.0).read(buf)
+impl Descriptor {
+    fn new(file: File, stop: Arc<io::PipeReader>, access: c_int) -> io::Result<Self> {
+        let fd = file.as_raw_fd();
+        // SAFETY: file owns fd; preserve all flags other than O_NONBLOCK.
+        let flags = unsafe { fcntl(fd, libc::F_GETFL) };
+        if flags < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // Poll may wait forever for a pipe end incapable of the operation.
+        let mode = flags & libc::O_ACCMODE;
+        if mode != access && mode != libc::O_RDWR {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "wrong descriptor direction",
+            ));
+        }
+        // SAFETY: fd is still owned and flags came from this descriptor.
+        if unsafe { fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self { file, stop })
+    }
+
+    fn ready(
+        &mut self,
+        events: libc::c_short,
+        mut op: impl FnMut(&mut File) -> io::Result<usize>,
+    ) -> io::Result<usize> {
+        let mut fds = [
+            libc::pollfd {
+                fd: self.stop.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: self.file.as_raw_fd(),
+                events,
+                revents: 0,
+            },
+        ];
+        loop {
+            // SAFETY: both owned descriptors and the two entries live across poll.
+            if unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } < 0 {
+                let e = io::Error::last_os_error();
+                if e.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(e);
+            }
+            if fds[0].revents != 0 {
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "session closed"));
+            }
+            match op(&mut self.file) {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                result => return result,
+            }
+        }
+    }
+}
+
+impl Read for Descriptor {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.ready(libc::POLLIN, |f| f.read(buf))
+    }
+}
+
+impl Write for Descriptor {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.ready(libc::POLLOUT, |f| f.write(buf))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+
+use kajo_client_core::session::{Reason, Retry};
+struct OpenFailure(Reason, String);
+impl From<String> for OpenFailure {
+    fn from(why: String) -> Self {
+        Self(Reason::Configuration, why)
+    }
+}
+impl From<&str> for OpenFailure {
+    fn from(why: &str) -> Self {
+        Self::from(why.to_owned())
     }
 }
 
@@ -63,11 +139,13 @@ pub unsafe extern "C" fn kajo_client_open(request: *const c_char) -> *mut c_char
     // SAFETY: as documented above.
     answer(match unsafe { open(request) } {
         Ok(id) => json!({"session": id}),
-        Err(why) => json!({"error": why}),
+        Err(OpenFailure(reason, why)) => json!({"error":why, "retry":match reason.retry() {
+            Retry::Stop => "stop", Retry::Backoff => "backoff", Retry::Foreground => "foreground",
+        }}),
     })
 }
 
-unsafe fn open(request: *const c_char) -> Result<u64, String> {
+unsafe fn open(request: *const c_char) -> Result<u64, OpenFailure> {
     // SAFETY: the caller's promise, passed on.
     let r = unsafe { read(request) }?;
     let descriptors = !r["read_fd"].is_null() || !r["write_fd"].is_null();
@@ -79,7 +157,7 @@ unsafe fn open(request: *const c_char) -> Result<u64, String> {
         // Adopting a number that names nothing would close someone else's later.
         // SAFETY: F_GETFD only reads the descriptor's flags.
         if unsafe { fcntl(f, F_GETFD) } < 0 {
-            return Err(format!("descriptor {f} is not open"));
+            return Err(format!("descriptor {f} is not open").into());
         }
     }
     // A relay that vanished must be an error on write, not a signal that ends the app.
@@ -87,9 +165,11 @@ unsafe fn open(request: *const c_char) -> Result<u64, String> {
     unsafe { signal(SIGPIPE, SIG_IGN) };
     // From here the descriptors are ours: every error below closes them.
     // SAFETY: the caller hands these open descriptors over; nothing else closes them.
-    let reader = Arc::new(unsafe { File::from_raw_fd(rfd) });
+    let reader = unsafe { File::from_raw_fd(rfd) };
     let writer = if wfd == rfd {
-        reader.try_clone().map_err(|e| e.to_string())?
+        reader
+            .try_clone()
+            .map_err(|e| OpenFailure(Reason::Transport, e.to_string()))?
     } else {
         // SAFETY: as above.
         unsafe { File::from_raw_fd(wfd) }
@@ -99,21 +179,17 @@ unsafe fn open(request: *const c_char) -> Result<u64, String> {
         return Err("a request takes descriptors or an ssh route, not both".into());
     }
     let handle = r["handle"].as_str().ok_or("the request needs a handle")?;
-    let session = Session::open(handle, Reading(reader.clone()), writer).inspect_err(|_| {
-        // A reader may already be waiting on one socket for both directions: shut it
-        // down so the descriptors close, as promised for every error.
-        // SAFETY: `reader` keeps the descriptor open until this returns.
-        unsafe { shutdown(reader.as_raw_fd(), SHUT_RDWR) };
-    })?;
+    session::attachment(handle)?;
+    let transport = |e: io::Error| OpenFailure(Reason::Transport, e.to_string());
+    let (stop, cancel) = io::pipe().map_err(transport)?;
+    let stop = Arc::new(stop);
+    let reader = Descriptor::new(reader, stop.clone(), libc::O_RDONLY).map_err(transport)?;
+    let writer = Descriptor::new(writer, stop, libc::O_WRONLY).map_err(transport)?;
+    let session =
+        Session::open(handle, reader, writer).map_err(|e| OpenFailure(Reason::Transport, e))?;
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
-    let ending: Ending = Box::new(move || {
-        // One socket for both directions stays open while the reader holds its copy,
-        // and the reader waits on it: shut it down so both ends see the end. On a pipe
-        // this fails harmlessly; closing the write side ends the relay.
-        // SAFETY: `reader` keeps the descriptor open until this returns.
-        unsafe { shutdown(reader.as_raw_fd(), SHUT_RDWR) };
-    });
-    sessions().insert(id, (Arc::new(session), ending));
+    let ending: Ending = Box::new(move || drop(cancel));
+    sessions().insert(id, (Arc::new(session), Some(ending)));
     Ok(id)
 }
 
@@ -252,23 +328,37 @@ pub unsafe extern "C" fn kajo_client_ssh(request: *const c_char) -> *mut c_char 
 /// "command"}}`: the binding reaches the host itself, over SSH in its own process, and
 /// runs the relay there (docs/platform-boundary.md, decision 2).
 #[cfg(feature = "ssh")]
-fn open_ssh(r: &Value) -> Result<u64, String> {
+fn open_ssh(r: &Value) -> Result<u64, OpenFailure> {
     let handle = r["handle"].as_str().ok_or("the request needs a handle")?;
     // Before connecting: a handle that cannot be attached ends here, not after SSH.
     session::attachment(handle)?;
     let route = route(&r["ssh"])?;
     // SAFETY: signal() with a valid signal number and SIG_IGN.
     unsafe { signal(SIGPIPE, SIG_IGN) };
-    let connection = kajo_client_ssh::connect(&route, Duration::from_secs(10))?;
+    let connection =
+        kajo_client_ssh::connect_classified(&route, Duration::from_secs(10)).map_err(|error| {
+            use kajo_client_ssh::ConnectError;
+            let reason = match &error {
+                ConnectError::HostIdentity => Reason::Identity,
+                ConnectError::Authorization => Reason::Authorization,
+                ConnectError::Configuration(_) => Reason::Configuration,
+                ConnectError::Transport(_) => Reason::Transport,
+            };
+            OpenFailure(reason, error.message())
+        })?;
     let hang_up = connection.hang_up.clone();
     let session = Session::open(handle, connection.output, connection.input)
+        .map_err(|e| OpenFailure(Reason::Transport, e))
         .inspect_err(|_| hang_up.hang_up())?;
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
-    sessions().insert(id, (Arc::new(session), Box::new(move || hang_up.hang_up())));
+    sessions().insert(
+        id,
+        (Arc::new(session), Some(Box::new(move || hang_up.hang_up()))),
+    );
     Ok(id)
 }
 #[cfg(not(feature = "ssh"))]
-fn open_ssh(_: &Value) -> Result<u64, String> {
+fn open_ssh(_: &Value) -> Result<u64, OpenFailure> {
     Err("this build has no ssh route".into())
 }
 
@@ -279,9 +369,16 @@ fn open_ssh(_: &Value) -> Result<u64, String> {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kajo_client_act(session: u64, intent: *const c_char) -> *mut c_char {
     // SAFETY: as documented above.
-    let outcome = find(session).and_then(|s| s.act(&unsafe { read(intent) }?));
+    let outcome = find(session).and_then(|s| {
+        let intent = unsafe { read(intent) }?;
+        if intent["act"] == "capabilities" {
+            return Ok(s.capabilities());
+        }
+        s.act(&intent)?;
+        Ok(json!({"ok": true}))
+    });
     answer(match outcome {
-        Ok(()) => json!({"ok": true}),
+        Ok(value) => value,
         Err(why) => json!({"error": why}),
     })
 }
@@ -289,21 +386,57 @@ pub unsafe extern "C" fn kajo_client_act(session: u64, intent: *const c_char) ->
 /// The session's next event, waiting up to `timeout_ms`.
 #[unsafe(no_mangle)]
 pub extern "C" fn kajo_client_next(session: u64, timeout_ms: u32) -> *mut c_char {
+    next_event(session, timeout_ms, session::Lines::Objects)
+}
+
+/// Same queue and ownership as kajo_client_next, with flat screen rows.
+#[unsafe(no_mangle)]
+pub extern "C" fn kajo_client_next_compact(session: u64, timeout_ms: u32) -> *mut c_char {
+    next_event(session, timeout_ms, session::Lines::Compact)
+}
+
+/// As compact, with changed rows relative to the caller's last accepted frame.
+#[unsafe(no_mangle)]
+pub extern "C" fn kajo_client_next_changes(
+    session: u64,
+    timeout_ms: u32,
+    base: u64,
+) -> *mut c_char {
+    next_event(session, timeout_ms, session::Lines::Changes(base))
+}
+
+fn next_event(session: u64, timeout_ms: u32, lines: session::Lines) -> *mut c_char {
     answer(match find(session) {
-        Ok(s) => s.next(Duration::from_millis(timeout_ms.into())),
+        Ok(s) => s.next_with(Duration::from_millis(timeout_ms.into()), lines),
         Err(why) => json!({"error": why}),
     })
 }
 
-/// Ends the session and forgets it. Never waits on the relay: a write still stuck on
-/// it ends when the relay reads or goes. Closing an unknown session does nothing.
+/// Interrupt transport, preserving pending events until the reader closes.
+#[unsafe(no_mangle)]
+pub extern "C" fn kajo_client_cancel(session: u64) {
+    let route = sessions()
+        .get_mut(&session)
+        .map(|(s, ending)| (s.clone(), ending.take()));
+    if let Some((s, ending)) = route {
+        if let Some(end) = ending {
+            end();
+        }
+        s.close();
+    }
+}
+
+/// Ends the session and forgets it. Never waits on the relay.
+/// Closing an unknown session does nothing.
 #[unsafe(no_mangle)]
 pub extern "C" fn kajo_client_close(session: u64) {
     let Some((s, ending)) = sessions().remove(&session) else {
         return;
     };
     // First the route, so a write stuck on it fails now and the reader sees the end.
-    ending();
+    if let Some(end) = ending {
+        end();
+    }
     s.close();
 }
 

@@ -24,7 +24,7 @@ extension KajoApp {
                 result = 1
             }
             model.terminals.stopAll()
-            exit(result)
+            exitDesktopProbe(result)
         }
     }
 
@@ -44,10 +44,10 @@ extension KajoApp {
             return path
         }
         @MainActor
-        func waitFor(_ description: String, _ condition: () -> Bool) async throws {
+        func waitFor(_ description: @autoclosure () -> String, _ condition: () -> Bool) async throws {
             let deadline = ContinuousClock.now.advanced(by: .seconds(5))
             while !condition() {
-                guard ContinuousClock.now < deadline else { throw KajoError(description) }
+                guard ContinuousClock.now < deadline else { throw KajoError(description()) }
                 try await Task.sleep(for: .milliseconds(20))
             }
         }
@@ -66,16 +66,23 @@ extension KajoApp {
             throw KajoError("Opening a folder alias did not use the canonical workspace key.")
         }
         try await waitFor("The initial workspace PTY did not start.") { first.hasOutput }
-        let oldPID = first.terminal.process.shellPid
-        first.terminal.send(txt: "cd ../elsewhere\r")
+        let oldPID = first.shellPID
+        first.probeType("cd ../elsewhere\r")
         try await waitFor("The real shell did not enter the external directory.") { first.childDirectory == outside }
         try deck.openShell(directory: split, probe: true, split: true, workspaceKey: root, stacked: true)
         guard let peer = deck.active else { throw KajoError("Could not open a live split.") }
         try await waitFor("The split shell did not start in its directory.") { peer.childDirectory == split }
-        try await waitFor("Split Below did not place both live panes on the vertical axis.") {
-            let top = first.terminal.convert(first.terminal.bounds, to: nil)
-            let bottom = peer.terminal.convert(peer.terminal.bounds, to: nil)
+        @MainActor
+        func visiblyStacked(_ upper: NSView, _ lower: NSView) -> Bool {
+            guard upper.window === window, lower.window === window,
+                  !upper.isHiddenOrHasHiddenAncestor, !lower.isHiddenOrHasHiddenAncestor,
+                  !upper.visibleRect.isEmpty, !lower.visibleRect.isEmpty else { return false }
+            let top = upper.convert(upper.bounds, to: nil)
+            let bottom = lower.convert(lower.bounds, to: nil)
             return top.midY > bottom.midY + 50 && abs(top.midX - bottom.midX) < 20
+        }
+        try await waitFor("Split Below did not place both live panes on the vertical axis.") {
+            visiblyStacked(first.surface, peer.surface)
         }
         deck.setTabName("Primary", for: peer)
         try deck.openShell(directory: additional, probe: true, workspaceKey: root)
@@ -91,7 +98,7 @@ extension KajoApp {
         }
         moveLeft.action()
         guard deck.tabs.filter({ $0.workspaceKey == root }).map(\.id) == [second.id, first.id, unavailable.id],
-              deck.active === second, first.terminal.process.shellPid == oldPID else {
+              deck.active === second, first.shellPID == oldPID else {
             throw KajoError("Moving the active tab reordered panes or replaced a running shell.")
         }
         moveRight.action()
@@ -124,7 +131,7 @@ extension KajoApp {
             throw KajoError("The navigator did not preserve the saved name and recent order.")
         }
         try await model.openWorkspace(entry, probe: true)
-        guard deck.active === peer, deck.sessions.count == count, first.terminal.process.shellPid == oldPID,
+        guard deck.active === peer, deck.sessions.count == count, first.shellPID == oldPID,
               first.childDirectory == outside else {
             throw KajoError("Opening a saved workspace replaced its live layout or process.")
         }
@@ -144,15 +151,26 @@ extension KajoApp {
             throw KajoError("Saved layout did not restore a named split with the original key and a missing-pane notice.")
         }
         // The tab shown started at the restore itself; the hidden tab waits until shown.
-        let hiddenPID = restoredTabs[1].terminal.process.shellPid
-        guard restored.terminal.process.shellPid > 0, restoredPeer.terminal.process.shellPid > 0, hiddenPID == 0 else {
+        guard restored.probeStarted, restoredPeer.probeStarted else {
+            throw KajoError("Restoring a visible tab did not start both panes.")
+        }
+        try await waitFor("Both restored PTYs must start.") { restored.shellPID > 0 && restoredPeer.shellPID > 0 }
+        let hiddenPID = restoredTabs[1].shellPID
+        guard hiddenPID == 0, restoredTabs[1].processStartedAt == nil else {
             throw KajoError("A restore must start the tab it shows and leave the hidden tab (shell \(hiddenPID)) to start when shown.")
         }
-        try await waitFor("Restored terminals did not start fresh PTYs in the saved directories.") {
-            restored.hasOutput && restoredPeer.hasOutput && restored.childDirectory == outside
-                && restoredPeer.childDirectory == split && restored.terminal.process.shellPid != oldPID
-                && window.firstResponder === restored.terminal
+        @MainActor
+        func restoreFailure() -> String? {
+            guard restored.hasOutput, restoredPeer.hasOutput, restored.childDirectory == outside,
+                  restoredPeer.childDirectory == split, restored.shellPID != oldPID else {
+                return "Restored terminals did not start fresh PTYs in the saved directories."
+            }
+            guard visiblyStacked(restored.surface, restoredPeer.surface) else {
+                return "The restored split did not show both terminals on the vertical axis."
+            }
+            return window.firstResponder === restored.surface ? nil : "The restored primary pane did not receive focus."
         }
+        try await waitFor(restoreFailure() ?? "Workspace restore timed out.") { restoreFailure() == nil }
         let restoredSecond = restoredTabs[1]
         deck.activate(restoredSecond)
         try await waitFor("The second restored tab did not start in its saved directory.") {

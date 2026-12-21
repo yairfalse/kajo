@@ -1,10 +1,11 @@
 #!/bin/sh
 # Write the source archive the distribution builds use: the committed tree
 # at HEAD, its crates vendored, and a cargo configuration that reads them, so
-# `make build` needs no network. Usage: packaging/source.sh VERSION OUTPUT
+# `make build` needs no network. Usage: packaging/source.sh VERSION OUTPUT [--sync MANIFEST]
 set -eu
 version=$1
 output=$2
+shift 2
 case "$output" in /*) ;; *) echo "OUTPUT must be an absolute path" >&2; exit 2 ;; esac
 # The archive is HEAD: refuse a working tree that differs from it, and a
 # version HEAD's Cargo.toml does not give.
@@ -15,7 +16,7 @@ stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 tree="$stage/kajo-$version"
 git archive --format=tar --prefix="kajo-$version/" HEAD | tar -x -C "$stage"
-(cd "$tree" && "${CARGO:-cargo}" vendor --locked --versioned-dirs vendor > /dev/null)
+(cd "$tree" && "${CARGO:-cargo}" vendor --locked --versioned-dirs "$@" vendor > /dev/null)
 mkdir -p "$tree/.cargo"
 cat > "$tree/.cargo/config.toml" <<'CONFIG'
 [source.crates-io]

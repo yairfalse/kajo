@@ -17,150 +17,6 @@ import Foundation
 import ImageIO
 import KajoClient
 
-struct Failure: Error {
-    let why: String
-}
-
-/// One answer from the binding as a JSON object, freed at once.
-func answer(_ p: UnsafeMutablePointer<CChar>?) -> [String: Any] {
-    guard let p else { return ["error": "no answer"] }
-    defer { kajo_client_free(p) }
-    let object = try? JSONSerialization.jsonObject(with: Data(bytes: p, count: strlen(p)))
-    return object as? [String: Any] ?? ["error": "the answer is not a JSON object"]
-}
-
-func json(_ object: [String: Any]) -> String {
-    let data = (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])) ?? Data()
-    return String(decoding: data, as: UTF8.self)
-}
-
-/// One attachment through the binding; closed when it goes away.
-final class Session {
-    let id: UInt64
-
-    /// `route` is either the descriptors to use or `["ssh": …]`.
-    init(handle: String, route: [String: Any]) throws {
-        let request = json(route.merging(["handle": handle]) { _, new in new })
-        let reply = request.withCString { answer(kajo_client_open($0)) }
-        guard let id = (reply["session"] as? NSNumber)?.uint64Value else {
-            throw Failure(why: "open: \(reply["error"] ?? reply)")
-        }
-        self.id = id
-    }
-
-    func act(_ intent: [String: Any]) throws {
-        let reply = json(intent).withCString { answer(kajo_client_act(id, $0)) }
-        if let why = reply["error"] {
-            throw Failure(why: "\(intent["act"] ?? "act"): \(why)")
-        }
-    }
-
-    /// Milliseconds the last answer took to decode from JSON.
-    private(set) var decoded: Double = 0
-
-    func next(_ milliseconds: UInt32) -> [String: Any] {
-        let p = kajo_client_next(id, milliseconds)
-        let start = DispatchTime.now().uptimeNanoseconds
-        let event = answer(p)
-        decoded = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
-        return event
-    }
-
-    deinit {
-        kajo_client_close(id)
-    }
-}
-
-/// The latest screen and its painting, shared by the Mac and phone views: the painter
-/// (Screen.swift) paints each screen when it arrives, as an app would, into a canvas kept
-/// between screens; a view takes an image of it when it draws, on its own thread.
-final class ScreenModel {
-    let painter: Painter
-    private(set) var screen = Screen()
-    private(set) var rows: [String] = []
-    private(set) var sequence: Int = -1
-    /// What the client may say about the rows: live, ended, last-seen, …
-    private(set) var status = ""
-    /// Milliseconds each screen took from its JSON to painted pixels, in order: decoding
-    /// (`decoded`, measured by the caller), reading and painting. The binding's own
-    /// building of the JSON, interleaved with waiting for the host, is not included.
-    private(set) var paints: [Double] = []
-    /// Guarded by `lock`: painted on the model's thread, read by a view's.
-    private var canvas: CGContext?
-    private let lock = NSLock()
-    /// Called after each paint, on the painting thread.
-    var changed: () -> Void = {}
-
-    var role = Role.observer {
-        didSet { paint() }
-    }
-
-    init(font: CTFont, scale: CGFloat, theme: Theme = Theme()) {
-        painter = Painter(font: font, scale: scale, theme: theme)
-    }
-
-    /// The size of the last painted screen, in points; nil before the first.
-    var painted: CGSize? {
-        lock.lock()
-        defer { lock.unlock() }
-        guard let canvas else { return nil }
-        return CGSize(width: CGFloat(canvas.width) / painter.scale, height: CGFloat(canvas.height) / painter.scale)
-    }
-
-    /// The last painted screen, for a view to draw. Taken when drawing, not after each
-    /// paint, so a screen that is never displayed costs no copy.
-    var image: CGImage? {
-        lock.lock()
-        defer { lock.unlock() }
-        return canvas?.makeImage()
-    }
-
-    func show(_ event: [String: Any], decoded: Double = 0) {
-        let start = DispatchTime.now().uptimeNanoseconds
-        rows = event["text"] as? [String] ?? []
-        sequence = (event["sequence"] as? NSNumber)?.intValue ?? -1
-        status = event["status"] as? String ?? ""
-        screen = Screen(event: event)
-        paint()
-        paints.append(decoded + Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6)
-    }
-
-    private func paint() {
-        let size = painter.size(of: screen)
-        let (w, h) = (Int(size.width * painter.scale), Int(size.height * painter.scale))
-        guard w > 0, h > 0 else { return }
-        lock.lock()
-        defer {
-            lock.unlock()
-            changed()
-        }
-        if canvas?.width != w || canvas?.height != h {
-            canvas = CGContext(
-                data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0, space: Painter.space,
-                bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
-            canvas?.scaleBy(x: painter.scale, y: painter.scale)
-            canvas?.translateBy(x: 0, y: size.height)
-            canvas?.scaleBy(x: 1, y: -1)
-        }
-        guard let canvas else { return }
-        painter.paint(screen, role: role, in: canvas)
-    }
-
-    /// Draws the last painted screen into a context whose y axis points down, the ground
-    /// around it, with `margin` points of space.
-    func draw(in ctx: CGContext, bounds: CGRect, margin: CGFloat) {
-        ctx.setFillColor(painter.theme.ground.cg)
-        ctx.fill(bounds)
-        guard let image else { return }
-        let size = CGSize(width: CGFloat(image.width) / painter.scale, height: CGFloat(image.height) / painter.scale)
-        ctx.saveGState()
-        ctx.translateBy(x: margin, y: margin + size.height)
-        ctx.scaleBy(x: 1, y: -1)
-        ctx.draw(image, in: CGRect(origin: .zero, size: size))
-        ctx.restoreGState()
-    }
-}
-
 /// A native view of a ScreenModel: an NSView on the Mac, a UIView on the phone. The
 /// self-test calls it from its own thread; the phone's view hops to the main thread for
 /// UIKit with `DispatchQueue.main.sync`, so it must never be called from the main thread.
@@ -205,47 +61,57 @@ func selfTest(
     var result: [String: Any] = [:]
     var roles: [String] = []
     var receipt: [String: Any]?
+    var accepted = false
+    var timedOut = false
     do {
         // The painter warms up before the connection, as an app would while connecting.
         let shown = display()
         let view = shown.model
-        result["warm_ms"] = rounded(elapsed { view.painter.warm() })
+        view.measurePaints = true
+        let warm = DispatchTime.now().uptimeNanoseconds
+        guard view.painter.warm() else { throw Failure(why: "Could not warm the painter") }
+        result["warm_ms"] = rounded(Double(DispatchTime.now().uptimeNanoseconds - warm) / 1e6)
         let session = try Session(handle: handle, route: route)
         let blank = shown.render()
         // Submission to screen: from the request to the first newer screen, painted.
         var submittedAt: (time: UInt64, sequence: Int)?
         /// Reads events, the view always taking the latest screen, until `done` or 10 s;
         /// each wait for an event lasts up to `wait` milliseconds.
-        func until(_ what: String, wait: UInt32 = 500, _ done: ([String: Any]) -> Bool) throws {
+        func until(_ what: String, wait: UInt32 = 500, _ done: (SessionEvent) -> Bool) throws {
             let end = Date().addingTimeInterval(10)
             while Date() < end {
                 let event = session.next(wait)
-                switch event["event"] as? String {
-                case "screen":
-                    view.show(event, decoded: session.decoded)
+                switch event.kind {
+                case .screen:
+                    guard view.show(event, decoded: session.decoded) else {
+                        throw Failure(why: "Could not paint the screen")
+                    }
                     if let at = submittedAt, view.sequence > at.sequence {
                         let ms = Double(DispatchTime.now().uptimeNanoseconds - at.time) / 1e6
                         result["submit_to_screen_ms"] = rounded(ms)
                         submittedAt = nil
                     }
-                case "role":
-                    let role = event["role"] as? String ?? "?"
+                case .role:
+                    let role = event.controller ? "controller" : "observer"
                     roles.append(role)
                     view.role = role == "controller" ? .controller : .observer
-                case "receipt": receipt = event
-                case "refused", "disconnected":
-                    throw Failure(why: "waiting for \(what): \(json(event))")
+                    if view.paintFailed { throw Failure(why: "Could not paint the cursor") }
+                case .receipt: receipt = event.raw
+                case .refused, .disconnected, .failed:
+                    throw Failure(why: "waiting for \(what): \(json(event.raw))")
                 default: break
                 }
-                if let why = event["error"] {
+                if let why = event.raw["error"] {
                     throw Failure(why: "waiting for \(what): \(why)")
                 }
                 if done(event) { return }
             }
+            // A timeout leaves delivery uncertain but does not signal a cut.
+            timedOut = true
             throw Failure(why: "timed out waiting for \(what)")
         }
         try until("the first screen") { _ in !roles.isEmpty && view.sequence >= 0 }
-        try session.act(["act": "control"])
+        try session.act(.control)
         try until("control") { _ in roles.last == "controller" }
         // A progress line before the report: a test can hold the connection only once
         // the app has heard it has control.
@@ -253,12 +119,13 @@ func selfTest(
         // A test's window to hold the connection between taking control and submitting.
         Thread.sleep(forTimeInterval: Double(waitBeforeSubmit) / 1000)
         // Take every screen already waiting, so none from before the request is timed.
-        try until("the screens already waiting", wait: 0) { event in event["event"] as? String == "none" }
+        try until("the screens already waiting", wait: 0) { event in event.kind == .none }
         submittedAt = (DispatchTime.now().uptimeNanoseconds, view.sequence)
-        try session.act(["act": "submit", "id": UInt64.random(in: 1...(1 << 53)), "text": text])
+        try session.act(.submit(UInt64.random(in: 1...(1 << 53)), text))
+        accepted = true
         try until("the receipt") { _ in receipt != nil }
         // Quiet for 1.5 s, as `kajo terminal watch --quiet 1500` waits.
-        try until("a quiet screen", wait: 1500) { event in event["event"] as? String == "none" }
+        try until("a quiet screen", wait: 1500) { event in event.kind == .none }
         let ink = shown.render()
         let painter = view.painter
         let size = painter.size(of: view.screen)
@@ -279,29 +146,27 @@ func selfTest(
                 try save(painter.image(view.screen, role: role), to: "\(images)/\(name)")
             }
         }
-        try session.act(["act": "release"])
+        try session.act(.release)
         try until("release") { _ in roles.last == "observer" }
-        result["paint"] = measure(view)
+        result["paint"] = try measure(view)
     } catch let failure as Failure {
         result["error"] = failure.why
     } catch {
         result["error"] = "\(error)"
     }
+    let unconfirmed = accepted && receipt == nil
+    // Keep local uncertainty distinct: only a binding receipt can prove
+    // that a connection cut produced the required submission outcome.
+    if unconfirmed { result["delivery"] = "may-have-been-sent" }
     result["roles"] = roles
     result["receipt"] = receipt ?? [:]
     // A submission that may have been sent is never sent again. Over SSH the app can
     // reach the host again itself: it reconnects observing, shows the screen, and stops.
-    if receipt?["state"] as? String == "may-have-been-sent", route["ssh"] != nil {
+    let lost = (unconfirmed && !timedOut) || receipt.map { SessionEvent($0).receipt } == .uncertain
+    if route["ssh"] != nil && lost {
         result["reconnected"] = reconnect(handle: handle, route: route, display: display)
     }
     return result
-}
-
-/// How long `body` took, in milliseconds.
-func elapsed(_ body: () -> Void) -> Double {
-    let start = DispatchTime.now().uptimeNanoseconds
-    body()
-    return Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
 }
 
 /// Milliseconds to three places.
@@ -321,9 +186,8 @@ func quantiles(_ samples: [Double]) -> [String: Double] {
 
 /// How fast the painter is, in milliseconds: every screen as it arrived (read and
 /// painted); the last screen from nothing; a dense screen, every cell a letter, from
-/// nothing; and one changed row, as when a key is typed (a letter added in process to the
-/// last screen), with how many rows each of those repaints had to draw.
-func measure(_ view: ScreenModel) -> [String: Any] {
+/// nothing; a one-line scroll of that dense screen; and a single edited row.
+func measure(_ view: ScreenModel) throws -> [String: Any] {
     let painter = view.painter
     let screen = view.screen
     let size = painter.size(of: screen)
@@ -332,45 +196,66 @@ func measure(_ view: ScreenModel) -> [String: Any] {
             data: nil, width: Int(size.width * painter.scale), height: Int(size.height * painter.scale),
             bitsPerComponent: 8, bytesPerRow: 0, space: Painter.space,
             bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
-    else { return ["error": "no screen to measure"] }
+    else { throw Failure(why: "No screen to measure") }
     ctx.scaleBy(x: painter.scale, y: painter.scale)
     ctx.translateBy(x: 0, y: size.height)
     ctx.scaleBy(x: 1, y: -1)
+    func timed(_ next: Screen, over previous: Screen? = nil) throws -> Double {
+        let start = DispatchTime.now().uptimeNanoseconds
+        guard painter.paint(next, role: .controller, in: ctx, over: previous) else {
+            throw Failure(why: "Incomplete benchmark paint")
+        }
+        return Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
+    }
     var full: [Double] = []
     for _ in 0..<50 {
         painter.forget()
-        full.append(elapsed { painter.paint(screen, role: .controller, in: ctx) })
+        full.append(try timed(screen))
     }
     // Every cell a letter, in runs of eight with styles and colours mixed.
     var dense = screen
     let colours: [RGB?] = [nil, RGB(0xEE, 0x52, 0x32), RGB(0x9D, 0xB8, 0x68), RGB(0x6F, 0x95, 0xE0)]
     let letters = "abcdefghijklmnopqrstuvwxyz".unicodeScalars.map(String.init)
-    dense.lines = (0..<screen.rows).map { y in
+    func denseLine(_ y: Int) -> [Run] {
         stride(from: 0, to: screen.columns, by: 8).map { x in
-            let text = (x..<min(x + 8, screen.columns)).map { letters[($0 + y) % 26] }.joined()
+            let text = x == 0 ? String(String(format: "%08d", y).prefix(screen.columns))
+                : (x..<min(x + 8, screen.columns)).map { letters[($0 + y) % 26] }.joined()
             return Run(x: x, text: text, flags: (x / 8 + y) % 4, fg: colours[(x / 8 + y) % 4])
         }
     }
+    dense.lines = (0..<screen.rows).map(denseLine)
     var heavy: [Double] = []
     for _ in 0..<50 {
         painter.forget()
-        heavy.append(elapsed { painter.paint(dense, role: .controller, in: ctx) })
+        heavy.append(try timed(dense))
+    }
+    // Rebuild every run outside the timer as the native decoder would.
+    // Sharing arrays with the prior paint would shortcut row comparisons.
+    var scroll: [Double] = []
+    var rasterized: Set<Int> = []
+    for y in screen.rows..<(screen.rows + 50) {
+        let before = dense
+        dense.lines = (y - screen.rows + 1...y).map(denseLine)
+        scroll.append(try timed(dense, over: before))
+        rasterized.insert(painter.painted)
     }
     // Back to the last screen, every row cached, before changing one.
     painter.forget()
-    painter.paint(screen, role: .controller, in: ctx)
+    _ = try timed(screen)
     // One changed row, as when a key is typed: a letter added in place to the last row 0.
     var typed = screen
     typed.lines[0] = screen.lines[0] + [Run(x: screen.columns - 1, text: "k")]
     var one: [Double] = []
     var painted: Set<Int> = []
     for i in 0..<200 {
-        one.append(elapsed { painter.paint(i % 2 == 0 ? typed : screen, role: .controller, in: ctx) })
+        let (before, after) = i % 2 == 0 ? (screen, typed) : (typed, screen)
+        one.append(try timed(after, over: before))
         painted.insert(painter.painted)
     }
     return [
         "updates": view.paints.count, "update_ms": quantiles(view.paints), "full_ms": quantiles(full),
         "dense_ms": quantiles(heavy),
+        "scroll_ms": quantiles(scroll), "scroll_painted": rasterized.sorted(),
         "one_row_ms": quantiles(one), "one_row_painted": painted.sorted(),
     ]
 }
@@ -409,13 +294,14 @@ func reconnect(handle: String, route: [String: Any], display: () -> TerminalDisp
         let end = Date().addingTimeInterval(10)
         while Date() < end, role == nil || view.sequence < 0 {
             let event = session.next(500)
-            switch event["event"] as? String {
-            case "screen": view.show(event)
-            case "role": role = event["role"] as? String
-            case "refused", "disconnected": return ["error": json(event)]
+            switch event.kind {
+            case .screen:
+                guard view.show(event) else { throw Failure(why: "Could not paint the screen") }
+            case .role: role = event.controller ? "controller" : "observer"
+            case .refused, .disconnected, .failed: return ["error": json(event.raw)]
             default: break
             }
-            if let why = event["error"] {
+            if let why = event.raw["error"] {
                 return ["error": "\(why)"]
             }
         }
@@ -497,6 +383,6 @@ func runSelfTest(
         images: images, font: font, display: display)
     report(result)
     Thread.sleep(forTimeInterval: Double(hold) / 1000)
-    let state = (result["receipt"] as? [String: Any])?["state"] as? String
-    return result["error"] == nil && state == "written" ? 0 : 1
+    let receipt = SessionEvent(result["receipt"] as? [String: Any] ?? [:])
+    return result["error"] == nil && receipt.receipt == .written && !receipt.repeated ? 0 : 1
 }

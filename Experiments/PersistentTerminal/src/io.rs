@@ -1,5 +1,7 @@
 // UNIX-only research boundary. No TCP listener and no shell command from metadata.
-use std::ffi::{c_ulong, c_void};
+use std::ffi::c_ulong;
+#[cfg(target_os = "linux")]
+use std::ffi::c_void;
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
@@ -21,14 +23,9 @@ struct Win {
     x: u16,
     y: u16,
 }
-#[cfg(target_os = "linux")]
-#[link(name = "util")]
-unsafe extern "C" {}
 unsafe extern "C" {
-    fn openpty(m: *mut i32, s: *mut i32, name: *mut i8, t: *const c_void, w: *const Win) -> i32;
     fn setsid() -> i32;
     fn ioctl(fd: i32, req: c_ulong, ...) -> i32;
-    fn fcntl(fd: i32, cmd: i32, ...) -> i32;
     fn geteuid() -> u32;
     fn tcgetpgrp(fd: i32) -> i32;
     fn kill(pid: i32, sig: i32) -> i32;
@@ -161,7 +158,7 @@ fn optional(dir: &Path, k: &str, limit: usize) -> io::Result<Option<String>> {
         Err(e) => Err(e),
     }
 }
-pub fn spawn(dir: &Path) -> io::Result<(Child, File)> {
+pub fn shell(dir: &Path) -> io::Result<Command> {
     let cwd = PathBuf::from(optional(dir, "cwd", 4096)?.ok_or_else(|| bad("missing cwd"))?);
     let home = std::env::var_os("HOME").ok_or_else(|| bad("no host home"))?;
     let shell = std::env::var_os("SHELL").unwrap_or_else(|| "/bin/sh".into());
@@ -184,27 +181,48 @@ pub fn spawn(dir: &Path) -> io::Result<(Child, File)> {
             cmd.env(k, v);
         }
     }
-    in_pty(cmd)
+    Ok(cmd)
 }
-/// Starts `cmd` as the leader of a new session whose controlling terminal is a new
-/// PTY, and returns it with the PTY's master side.
-fn in_pty(mut cmd: Command) -> io::Result<(Child, File)> {
-    let (mut m, mut s) = (-1, -1);
-    let w = Win {
-        row: 24,
-        col: 80,
-        x: 720,
-        y: 432,
-    };
-    if unsafe { openpty(&mut m, &mut s, std::ptr::null_mut(), std::ptr::null(), &w) } < 0 {
+// openpty followed by fcntl leaves a window where an unrelated plugin
+// launch can inherit the master or slave across exec and suppress EOF/HUP.
+fn open_pair() -> io::Result<(File, File)> {
+    let master = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOCTTY | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open("/dev/ptmx")?;
+    let fd = master.as_raw_fd();
+    // SAFETY: fd is a live PTY master, borrowed until its peer is open.
+    if unsafe { libc::grantpt(fd) < 0 || libc::unlockpt(fd) < 0 } {
         return Err(io::Error::last_os_error());
     }
-    let (master, slave) = unsafe { (File::from_raw_fd(m), File::from_raw_fd(s)) };
-    for fd in [m, s] {
-        if unsafe { fcntl(fd, 2, 1) } < 0 {
+    let flags = libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC;
+    #[cfg(target_os = "linux")]
+    let peer = unsafe { libc::ioctl(fd, libc::TIOCGPTPEER, flags) };
+    #[cfg(target_os = "macos")]
+    let peer = {
+        // Darwin sys/ttycom.h: TIOCPTYGNAME = _IOC(IOC_OUT, 't', 83, 128).
+        // Unlike ptsname(), the buffer isn't shared with another thread.
+        const TIOCPTYGNAME: c_ulong = 0x40807453;
+        let mut path = [0i8; 129];
+        if unsafe { ioctl(fd, TIOCPTYGNAME, path.as_mut_ptr()) } < 0 {
             return Err(io::Error::last_os_error());
         }
+        unsafe { libc::open(path.as_ptr(), flags) }
+    };
+    if peer < 0 {
+        return Err(io::Error::last_os_error());
     }
+    // SAFETY: either open returned a new descriptor owned by this scope.
+    let slave = unsafe { File::from_raw_fd(peer) };
+    size(&master, 80, 24)?;
+    Ok((master, slave))
+}
+
+/// Starts `cmd` as the leader of a new session whose controlling terminal is a new
+/// PTY, and returns it with the PTY's master side.
+pub fn in_pty(mut cmd: Command) -> io::Result<(Child, File)> {
+    let (master, slave) = open_pair()?;
     cmd.stdin(Stdio::from(slave.try_clone()?))
         .stdout(Stdio::from(slave.try_clone()?))
         .stderr(Stdio::from(slave));
@@ -226,7 +244,14 @@ fn in_pty(mut cmd: Command) -> io::Result<(Child, File)> {
             ] {
                 libc::signal(signal, libc::SIG_DFL);
             }
-            if setsid() < 0 || ioctl(0, SETTTY, 0) < 0 {
+            // A desktop worker can also have blocked these signals. A
+            // disposition reset alone leaves that mask in place across exec.
+            let mut empty: libc::sigset_t = std::mem::zeroed();
+            if libc::sigemptyset(&mut empty) < 0
+                || libc::sigprocmask(libc::SIG_SETMASK, &empty, std::ptr::null_mut()) < 0
+                || setsid() < 0
+                || ioctl(0, SETTTY, 0) < 0
+            {
                 Err(io::Error::last_os_error())
             } else {
                 Ok(())
@@ -235,6 +260,24 @@ fn in_pty(mut cmd: Command) -> io::Result<(Child, File)> {
     };
     Ok((cmd.spawn()?, master))
 }
+/// Sample the master without waiting or competing with the reader for final bytes.
+/// A hangup can arrive with POLLIN: there may still be output to read.
+pub fn pty_hung_up(master: &File) -> io::Result<bool> {
+    let mut p = libc::pollfd {
+        fd: master.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: p describes one live descriptor borrowed for the duration of poll.
+    if unsafe { libc::poll(&mut p, 1, 0) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if p.revents & (libc::POLLNVAL | libc::POLLERR) != 0 {
+        return Err(bad("cannot confirm PTY state during Stop"));
+    }
+    Ok(p.revents & libc::POLLHUP != 0)
+}
+
 pub fn size(master: &File, c: u16, r: u16) -> io::Result<()> {
     let w = Win {
         row: r,
@@ -468,9 +511,221 @@ pub fn write_within(f: &File, b: &[u8], patience: std::time::Duration) -> io::Re
         )),
     }
 }
+// A concurrently forked test child can hold a copy until exec, even
+// with CLOEXEC. Establish the last close before testing our immediate
+// probes. Request no readable events: final PTY bytes must stay queued.
+#[cfg(all(test, target_os = "linux"))]
+fn wait_for_last_close(peer: &impl AsRawFd) {
+    let mut fd = libc::pollfd {
+        fd: peer.as_raw_fd(),
+        events: 0,
+        revents: 0,
+    };
+    // SAFETY: the single descriptor stays borrowed for the whole poll.
+    let ready = unsafe { libc::poll(&mut fd, 1, 1000) };
+    assert_eq!(ready, 1, "timed out or failed waiting for the last close");
+    assert_eq!(fd.revents, libc::POLLHUP);
+}
+
 #[cfg(test)]
 mod stopping {
     use super::*;
+    #[test]
+    fn a_stop_timeout_fences_writes_and_retry_keeps_the_signalling_result() {
+        use crate::{ACQUIRE, Arc, AtomicBool, Instant, Outcome, Req, SUBMIT, Tx, mpsc};
+        // Stand in for a signalled child the kernel has not yet finished
+        // exiting. Keep its PTY writable so an erroneous write would succeed.
+        let mut cmd = Command::new("/bin/sleep");
+        cmd.arg("10");
+        let (child, master) = in_pty(cmd).unwrap();
+        let mut owner = crate::new_owner(
+            crate::Execution::new(crate::terminal().unwrap(), master, child),
+            [0; 16],
+            [0; 32],
+        );
+        let token = [1; 32];
+        owner.lease = Some((token, Instant::now() + std::time::Duration::from_secs(5)));
+        let warning = b"stopped; direct child reaped; background jobs owned by another user were not signalled";
+        owner.stop_outcome = Some(warning);
+        let (_events, rx) = mpsc::sync_channel(1);
+        assert!(!owner.await_exit(&rx).unwrap());
+        let alive = Arc::new(AtomicBool::new(true));
+        let (peer, signal) = UnixStream::pair().unwrap();
+        let submit = Req {
+            op: SUBMIT,
+            inc: owner.inc,
+            key: token,
+            data: b"12345678x".to_vec(),
+        };
+        let receipt = owner.submit(&submit, &alive, Some(&peer)).unwrap();
+        let acquire = Req {
+            op: ACQUIRE,
+            inc: owner.inc,
+            key: owner.key,
+            data: 500u32.to_le_bytes().to_vec(),
+        };
+        let (queue, _replies) = mpsc::sync_channel(1);
+        let tx = Tx {
+            queue,
+            signal: Arc::new(signal),
+        };
+        let grant = owner.call(acquire, &tx, alive, None);
+        owner.exec.child.kill().unwrap();
+        owner.exec.child.wait().unwrap();
+        owner.exec.reap().unwrap();
+        assert_eq!(owner.begin_stop().unwrap(), warning);
+        assert_eq!((receipt.outcome, owner.submitted), (Outcome::Refused, 0));
+        assert!(owner.lease.is_none());
+        assert!(grant.is_err());
+    }
+
+    fn exited_owner(output: &str) -> crate::Owner {
+        let mut cmd = Command::new("/usr/bin/printf");
+        cmd.arg(output);
+        let (mut child, master) = in_pty(cmd).unwrap();
+        assert!(child.wait().unwrap().success());
+        #[cfg(target_os = "linux")]
+        wait_for_last_close(&master);
+        let mut owner = crate::new_owner(
+            crate::Execution::new(crate::terminal().unwrap(), master, child),
+            [0; 16],
+            [0; 32],
+        );
+        owner.exec.reap().unwrap();
+        owner
+    }
+
+    #[test]
+    fn a_failed_resize_retires_without_claiming_a_stop_or_writing_the_backlog() {
+        use crate::{
+            Arc, AtomicBool, B, Call, ERR, Instant, Mutex, Req, SIZE, SUBMIT, Tx, UNAVAILABLE,
+            frame, mpsc,
+        };
+        let mut term = crate::terminal().unwrap();
+        term.fail_after_resize = true;
+        let dir =
+            std::env::temp_dir().join(format!("kajo-resize-{}", hex(&random::<16>().unwrap())));
+        fs::create_dir(&dir).unwrap();
+        let mut cmd = Command::new("/bin/sleep");
+        cmd.arg("10");
+        let (child, master) = in_pty(cmd).unwrap();
+        let mut owner =
+            crate::new_owner(crate::Execution::new(term, master, child), [0; 16], [0; 32]);
+        let key = [1; 32];
+        owner.lease = Some((key, Instant::now() + std::time::Duration::from_secs(5)));
+        let (sender, called) = mpsc::sync_channel(2);
+        let (queue, replies) = mpsc::sync_channel(4);
+        let (signal, peer) = UnixStream::pair().unwrap();
+        let tx = Tx {
+            queue,
+            signal: Arc::new(signal),
+        };
+        let alive = Arc::new(AtomicBool::new(true));
+        // Observe both calls and the viewer on one queue to catch a spurious END.
+        owner
+            .views
+            .push((B, tx.clone(), u32::MAX, alive.clone(), None));
+        for (op, data) in [(SIZE, vec![90, 0, 28, 0]), (SUBMIT, b"12345678x".to_vec())] {
+            let req = Req {
+                op,
+                inc: owner.inc,
+                key,
+                data,
+            };
+            sender
+                .try_send(Call(
+                    req,
+                    tx.clone(),
+                    mpsc::sync_channel(1).1,
+                    alive.clone(),
+                    Some(peer.try_clone().unwrap()),
+                ))
+                .unwrap();
+        }
+        let calls = Arc::new(Mutex::new(Ok(sender)));
+        let result = crate::run_owner(
+            &mut owner,
+            &dir,
+            calls.clone(),
+            called,
+            mpsc::sync_channel(1).1,
+        );
+        // Ask the kernel while the slave is still open, not the VT grid
+        // which deliberately changed size before reporting the failure.
+        let mut size = libc::winsize {
+            ws_row: 0,
+            ws_col: 0,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        let rc = unsafe { libc::ioctl(owner.exec.master.as_raw_fd(), libc::TIOCGWINSZ, &mut size) };
+        let _ = owner.exec.child.kill();
+        owner.exec.child.wait().unwrap();
+        result.unwrap();
+        assert!(!dir.join("ended").try_exists().unwrap());
+        fs::remove_dir(dir).unwrap();
+        assert_eq!(rc, 0);
+        assert_eq!((size.ws_col, size.ws_row), (80, 24));
+        assert_eq!(owner.submitted, 0);
+        assert_eq!(crate::at_capacity(&calls), UNAVAILABLE);
+        assert_eq!(
+            *replies.try_recv().unwrap(),
+            frame(ERR, 0, b"resize failed; terminal outcome unknown")
+        );
+        assert_eq!(*replies.try_recv().unwrap(), frame(ERR, 0, UNAVAILABLE));
+        assert!(replies.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_hard_reply_error_fences_input_even_after_the_buffer_is_cleared() {
+        let mut owner = exited_owner("");
+        // A read-only descriptor forces a hard error instead of backpressure.
+        let master = std::mem::replace(&mut owner.exec.master, File::open("/dev/null").unwrap());
+        owner.absorb(crate::E::Bytes(b"\x1b[6n".to_vec())).unwrap();
+        assert!(owner.exec.term.pending_replies().is_empty());
+        assert_eq!(owner.exec.term.omitted_replies(), 1);
+        assert_eq!(owner.exec.before_input(), Err(crate::REPLY_FAILED));
+        owner.exec.master = master;
+        assert_eq!(owner.exec.before_input(), Err(crate::REPLY_FAILED));
+        assert_eq!(owner.begin_stop().unwrap(), crate::REAPED);
+    }
+
+    #[test]
+    fn a_full_queue_cannot_hide_a_reader_failure_from_stop() {
+        let mut owner = exited_owner("");
+        let (events, rx) = std::sync::mpsc::sync_channel(crate::EVENTS);
+        for _ in 0..crate::EVENTS {
+            events.try_send(crate::E::Wake).unwrap();
+        }
+        let failure = crate::reader_failure(&owner.reader_failed);
+        assert!(matches!(
+            events.try_send(failure),
+            Err(std::sync::mpsc::TrySendError::Full(_))
+        ));
+        assert!(owner.await_exit(&rx).is_err());
+    }
+
+    #[test]
+    fn a_queued_reader_failure_prevents_confirmation_even_after_exit() {
+        let mut owner = exited_owner("");
+        let (events, rx) = std::sync::mpsc::sync_channel(2);
+        events.send(crate::E::Bytes(b"last".to_vec())).unwrap();
+        events.send(crate::E::ReadFailure).unwrap();
+        let error = owner.await_exit(&rx).unwrap_err();
+        assert!(error.to_string().contains("PTY read failure"));
+        assert_eq!(owner.pty_bytes, 4);
+    }
+
+    #[test]
+    fn reaping_before_the_reader_runs_is_not_evidence_of_a_holder() {
+        for output in ["", "last line"] {
+            let mut owner = exited_owner(output);
+            // No reader has run, so there is no queued EOF. There can even
+            // be final output waiting on the master after the slave closes.
+            assert_eq!(owner.begin_stop().unwrap(), b"stopped; direct child reaped");
+        }
+    }
+
     const STAND_IN: &str = "KAJO_TEST_STAND_IN_SHELL";
     /// Run by the test below in its own process, as the leader of a PTY session: a
     /// stand-in shell that gives the terminal to a job, lets the job exit and never
@@ -634,6 +889,8 @@ mod writes {
         let mut x = [0u8; 1];
         (&a).read_exact(&mut x).unwrap();
         drop(b);
+        #[cfg(target_os = "linux")]
+        wait_for_last_close(&a);
         assert!(peer_closed(&a), "closed");
     }
     #[test]

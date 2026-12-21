@@ -7,14 +7,15 @@
 // machine lists its terminals; one of them is watched, and written to from a draft.
 // The screens are made of the parts in Look.swift.
 //
-// Every decision is the binding's (address, keys, pinning, the list): this file draws,
-// stores and asks. Text that comes from a host is shown as text and nothing else.
+// The binding owns address and key decisions; MachineStore owns saved identity and pin
+// rules. This file draws and asks. Text from a host is shown as text and nothing else.
 import KajoClient
 import Security
 import UIKit
 
-/// One question to the binding about SSH; may block for seconds, so never on the main
-/// thread.
+/// One question to the binding about SSH. Network questions may block for seconds, so
+/// keep those on background threads. `ask: address` is a pure local parse and is the
+/// synchronous exception used by `MachineStore`.
 func askSSH(_ question: [String: Any]) -> [String: Any] {
     json(question).withCString { answer(kajo_client_ssh($0)) }
 }
@@ -66,15 +67,9 @@ enum DeviceKey {
     }
 }
 
-/// A machine this phone may reach. Nothing here is secret.
-struct Machine: Codable, Equatable {
+extension Machine {
     /// What the machine's login shell runs for this phone: Kajo's relay.
     static let relay = "kajo-host rpc"
-
-    var address: String
-    var user: String
-    /// The machine's key as the person confirmed it; the only one accepted.
-    var hostKey: String
 
     /// The route the binding takes, with this phone's key.
     func route() throws -> [String: Any] {
@@ -83,42 +78,23 @@ struct Machine: Codable, Equatable {
             "host_key": hostKey, "command": Machine.relay,
         ]
     }
+}
 
-    private static let stored = "machines"
-
-    static func all() -> [Machine] {
-        guard let data = UserDefaults.standard.data(forKey: stored) else { return [] }
-        return (try? JSONDecoder().decode([Machine].self, from: data)) ?? []
-    }
-
-    static func save(_ machines: [Machine]) {
-        UserDefaults.standard.set(try? JSONEncoder().encode(machines), forKey: stored)
+/// The binding owns address canonicalization. This closure is local and synchronous for
+/// `ask: address`; network questions still go through the background controllers.
+private func machineStore(defaults: UserDefaults = .standard) -> MachineStore {
+    MachineStore(defaults: defaults) { typed in
+        let reply = askSSH(["ask": "address", "typed": typed])
+        guard let address = reply["address"] as? String else {
+            throw MachineStoreError.invalidAddress(
+                Listing.plain("\(reply["error"] ?? "The address was rejected.")", most: 300))
+        }
+        return address
     }
 }
 
-/// The terminal this phone looked at last, to open again in one tap. Nothing secret.
-struct LastTerminal: Codable {
-    var address: String
-    var user: String
-    var handle: String
-    var name: String
-    var at: Date
-
-    private static let stored = "last-terminal"
-
-    /// The last terminal and its machine, while that machine is still known.
-    static func read() -> (last: LastTerminal, machine: Machine)? {
-        guard let data = UserDefaults.standard.data(forKey: stored),
-            let last = try? JSONDecoder().decode(LastTerminal.self, from: data),
-            let machine = Machine.all().first(where: { $0.address == last.address && $0.user == last.user })
-        else { return nil }
-        return (last, machine)
-    }
-
-    static func keep(_ machine: Machine, handle: String, name: String) {
-        let last = LastTerminal(address: machine.address, user: machine.user, handle: handle, name: name, at: Date())
-        UserDefaults.standard.set(try? JSONEncoder().encode(last), forKey: stored)
-    }
+private func machineStoreMessage(_ error: Error) -> String {
+    Listing.plain("Machine storage: \(error)", most: 300)
 }
 
 
@@ -127,6 +103,7 @@ final class HomeController: Page {
     private let list = UIStackView()
     private let add = Press("Add a machine", .outline)
     private var machines: [Machine] = []
+    private var storageError: String?
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -176,9 +153,29 @@ final class HomeController: Page {
         fill()
     }
 
-    /// Draws the sections again from what is stored.
+    /// Draws the sections again from what is stored. An unreadable store is an error,
+    /// not an empty machine list, and no stale row remains actionable.
     private func fill() {
-        machines = Machine.all()
+        var lastTerminal: (last: LastTerminal, machine: Machine)?
+        var shortcutFailed = false
+        var conflicts: [String] = []
+        do {
+            let store = machineStore()
+            let catalog = try store.catalog()
+            machines = catalog.machines
+            conflicts = catalog.conflicts
+            do {
+                lastTerminal = try store.last(in: catalog)
+            } catch {
+                shortcutFailed = true
+            }
+            storageError = nil
+        } catch {
+            machines = []
+            lastTerminal = nil
+            storageError = machineStoreMessage(error)
+        }
+        add.isEnabled = storageError == nil
         list.arrangedSubviews.forEach { $0.removeFromSuperview() }
         var number = 0
         func section(_ name: String, right: String) {
@@ -188,7 +185,7 @@ final class HomeController: Page {
             line.set(name, number: String(format: "%02d", number), right: right)
             list.addArrangedSubview(line)
         }
-        if let (last, _) = LastTerminal.read() {
+        if let (last, _) = lastTerminal {
             section("Where you were", right: Look.time(last.at))
             let row = Row(last.name, under: last.address, state: "")
             row.addTarget(self, action: #selector(openLast), for: .touchUpInside)
@@ -197,32 +194,64 @@ final class HomeController: Page {
             open.addTarget(self, action: #selector(openLast), for: .touchUpInside)
             list.addArrangedSubview(open)
         }
-        section("Machines", right: "\(machines.count)")
+        if shortcutFailed {
+            list.addArrangedSubview(Note("The last terminal shortcut is unreadable. Your machines are still available."))
+            let clear = Press("Clear broken shortcut", .outline)
+            clear.addTarget(self, action: #selector(clearShortcut), for: .touchUpInside)
+            list.addArrangedSubview(clear)
+        }
+        let count = storageError != nil ? "unavailable" : conflicts.isEmpty ? "\(machines.count)" : "\(machines.count) shown"
+        section("Machines", right: count)
+        for address in conflicts {
+            list.addArrangedSubview(Note("Saved keys disagree for \(Listing.plain(address, most: 260)). Add this machine again and compare its key before opening it."))
+        }
         for (at, machine) in machines.enumerated() {
             let row = Row(machine.address, under: machine.user, machine: true)
             row.tag = at
             row.addTarget(self, action: #selector(openMachine(_:)), for: .touchUpInside)
             list.addArrangedSubview(row)
         }
-        if machines.isEmpty {
+        if let storageError {
+            list.addArrangedSubview(Note(storageError))
+        } else if machines.isEmpty && conflicts.isEmpty {
             list.addArrangedSubview(Note("No machines yet. Add one by its address to watch its terminals."))
         }
-        index.set("Kajo / Phone", right: "\(machines.count) machine\(machines.count == 1 ? "" : "s") / 00")
-        bar.set("Kajo", machines.isEmpty ? "no machines yet" : "\(machines.count) machine\(machines.count == 1 ? "" : "s")")
+        let summary = conflicts.isEmpty ? "\(machines.count) machine\(machines.count == 1 ? "" : "s")" : count
+        index.set("Kajo / Phone", right: storageError == nil ? "\(summary) / 00" : "storage unavailable")
+        bar.set(
+            "Kajo",
+            storageError ?? (machines.isEmpty && conflicts.isEmpty ? "no machines yet" : summary),
+            attention: storageError != nil || shortcutFailed || !conflicts.isEmpty)
+    }
+
+    @objc private func clearShortcut() {
+        do {
+            try machineStore().clearLast()
+            fill()
+        } catch {
+            bar.set("Kajo", "Could not clear the shortcut.", attention: true)
+        }
     }
 
     @objc private func addMachine() {
+        guard storageError == nil else { return fill() }
         navigationController?.pushViewController(AddMachineController(), animated: true)
     }
 
     @objc private func openLast() {
-        guard let (last, machine) = LastTerminal.read() else { return fill() }
-        navigationController?.pushViewController(
-            WatchController(machine: machine, handle: last.handle, name: last.name), animated: true)
+        guard storageError == nil else { return fill() }
+        do {
+            guard let (last, machine) = try machineStore().last() else { return fill() }
+            navigationController?.pushViewController(
+                WatchController(machine: machine, handle: last.handle, name: last.name), animated: true)
+        } catch {
+            storageError = machineStoreMessage(error)
+            fill()
+        }
     }
 
     @objc private func openMachine(_ row: UIControl) {
-        guard machines.indices.contains(row.tag) else { return }
+        guard storageError == nil, machines.indices.contains(row.tag) else { return }
         navigationController?.pushViewController(TerminalsController(machine: machines[row.tag]), animated: true)
     }
 }
@@ -330,21 +359,35 @@ final class AddMachineController: Page, UITextFieldDelegate {
     }
 
     /// Whether a machine already pinned at the offered address had another key.
-    private var keyChanged: Bool {
-        guard let offered else { return false }
-        // Whatever the user name: the key is the machine's.
-        return Machine.all().contains { $0.address == offered.address && $0.hostKey != offered.hostKey }
-    }
+    private var keyChanged = false
+    private var storageError: String?
 
     private func refresh() {
+        // Once an error is shown, keep it until the person edits or asks again. A
+        // timer must not make a failed save look successful by clearing the warning.
+        if let offered, storageError == nil {
+            do {
+                // Whatever the user name: the key is the machine's.
+                keyChanged = try machineStore().keyChanged(for: offered)
+            } catch {
+                keyChanged = false
+                storageError = machineStoreMessage(error)
+                self.offered = nil
+                shown = nil
+            }
+        } else if offered == nil {
+            keyChanged = false
+        }
         let isChanged = keyChanged
+        let blocked = storageError != nil
         show(fingerprint, offered != nil)
-        show(changed, isChanged)
+        show(changed, isChanged && !blocked)
         show(ask, offered == nil)
-        show(pin, offered != nil && !isChanged)
-        show(replace, isChanged)
+        show(pin, offered != nil && !isChanged && !blocked)
+        show(replace, offered != nil && isChanged && !blocked)
+        if let storageError { status.text = storageError }
         show(status, !status.text.isEmpty)
-        let ready = Listing.canPin(shown: shown, now: Date())
+        let ready = Listing.canPin(shown: shown, now: Date()) && !blocked
         pin.isEnabled = ready
         replace.isEnabled = ready
         if let offered {
@@ -352,20 +395,22 @@ final class AddMachineController: Page, UITextFieldDelegate {
             changed.text =
                 "This machine's key has changed. You pinned a different key for \(offered.address) before. "
                 + "A changed key can mean someone is between you and the machine. Replace the pin only "
-                + "if you changed the machine's key yourself."
+                + "if you changed the machine's key yourself. Every saved login for this address will use the replacement key."
             compare.text =
                 "\(offered.address) offers this key. On the machine, "
                 + "ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub prints its own. Pin it only if they are the same."
-            bar.set("New", "step 2 of 2 · compare, then pin", attention: isChanged)
+            bar.set("New", "step 2 of 2 · compare, then pin", attention: isChanged || blocked)
         } else {
             compare.text = "Ask the machine for its key, then compare it with what the machine prints itself."
-            bar.set("New", "step 1 of 2 · nothing is saved yet")
+            bar.set("New", "step 1 of 2 · nothing is saved yet", attention: blocked)
         }
     }
 
     /// The address or the user was changed: the key that was offered was another machine's.
     @objc private func edited() {
-        guard offered != nil else { return }
+        let wasBlocked = storageError != nil
+        storageError = nil
+        guard offered != nil || wasBlocked else { return }
         offered = nil
         shown = nil
         status.text = "Changed: ask the machine for its key again."
@@ -386,6 +431,7 @@ final class AddMachineController: Page, UITextFieldDelegate {
 
     @objc private func askForKey() {
         view.endEditing(true)
+        storageError = nil
         let typed = address.text ?? ""
         let user = (self.user.text ?? "").trimmingCharacters(in: .whitespaces)
         guard !user.isEmpty else {
@@ -419,6 +465,7 @@ final class AddMachineController: Page, UITextFieldDelegate {
                 self.status.text = ""
                 self.fingerprint.text = Listing.plain(fingerprint, most: 120)
                 let machine = Machine(address: address, user: user, hostKey: key)
+                self.storageError = nil
                 self.offered = machine
                 self.shown = Date()
                 self.refresh()
@@ -432,11 +479,18 @@ final class AddMachineController: Page, UITextFieldDelegate {
 
     /// The person has compared the fingerprint: the machine is saved with that key.
     @objc private func pinKey() {
-        guard let machine = offered, Listing.canPin(shown: shown, now: Date()) else { return }
-        var machines = Machine.all().filter { $0.address != machine.address || $0.user != machine.user }
-        machines.append(machine)
-        Machine.save(machines)
-        navigationController?.popViewController(animated: true)
+        guard let machine = offered, storageError == nil,
+            Listing.canPin(shown: shown, now: Date())
+        else { return }
+        do {
+            try machineStore().pin(machine)
+            navigationController?.popViewController(animated: true)
+        } catch {
+            storageError = machineStoreMessage(error)
+            offered = nil
+            shown = nil
+            refresh()
+        }
     }
 }
 
@@ -447,6 +501,8 @@ final class TerminalsController: Page {
     private let list = UIStackView()
     private let count = Line()
     private let note = Note("", edge: Look.quiet)
+    private let storageWarning = Note("", edge: Look.signal)
+    private var currentRequest: UUID?
     private let again = Press("Ask again", .outline)
     private let forget = Press("Forget this machine", .outline)
     private let sure = Note("", edge: Look.signal, color: Look.text)
@@ -471,6 +527,8 @@ final class TerminalsController: Page {
         add(title)
         add(Look.rule(Look.text))
         add(count)
+        add(storageWarning)
+        show(storageWarning, false)
         add(note)
         list.axis = .vertical
         list.spacing = 6
@@ -495,15 +553,23 @@ final class TerminalsController: Page {
         asking(false)
         again.isEnabled = false
         bar.set("Asking", machine.address)
+        // Returning from a terminal starts a new request even if Ask again
+        // is still in flight. Only the newest answer belongs to this page.
+        let request = UUID()
+        currentRequest = request
         let machine = self.machine
-        DispatchQueue.global(qos: .userInitiated).async {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let reply: [String: Any]
             do {
                 reply = askSSH(["ask": "terminals", "ssh": try machine.route()])
             } catch {
                 reply = ["error": (error as? Failure)?.why ?? "\(error)"]
             }
-            DispatchQueue.main.async { self.fill(reply) }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.currentRequest == request else { return }
+                self.currentRequest = nil
+                self.fill(reply)
+            }
         }
     }
 
@@ -532,7 +598,7 @@ final class TerminalsController: Page {
     }
 
     private func asking(_ on: Bool) {
-        sure.text = "Forget \(Listing.plain(machine.address, most: 80))? Its terminals keep running; "
+        sure.text = "Forget \(Listing.plain(machine.address, most: 80)) and every saved login for it? Its terminals keep running; "
             + "to come back you add it and compare its key again."
         sure.isHidden = !on
         yes.isHidden = !on
@@ -541,8 +607,24 @@ final class TerminalsController: Page {
 
     @objc private func forgetForGood() {
         guard !sure.isHidden else { return }
-        Machine.save(Machine.all().filter { $0 != machine })
-        navigationController?.popViewController(animated: true)
+        let store = machineStore()
+        do {
+            try store.forget(machine)
+            currentRequest = nil
+            navigationController?.popViewController(animated: true)
+        } catch {
+            asking(false)
+            storageWarning.text = machineStoreMessage(error)
+            show(storageWarning, true)
+            // A failed write is not proof the old login is still saved.
+            guard (try? store.catalog().machines.contains(machine)) == true else {
+                currentRequest = nil
+                fill(["error": "Go back to check the saved machines."])
+                again.isEnabled = false
+                forget.isEnabled = false
+                return
+            }
+        }
     }
 
     /// The machine's note, above the rows and as tall as its text.
@@ -569,11 +651,37 @@ final class TerminalsController: Page {
     }
 }
 
+/// At most one pending main-thread callback for consecutive visual updates.
+/// A control, receipt or status transition always starts a new group.
+private final class RefreshGroup: @unchecked Sendable {
+    let status: SessionEvent.ScreenState
+    private let lock = NSLock()
+    private var latest: (@MainActor () -> Void)?
+
+    init(_ status: SessionEvent.ScreenState) { self.status = status }
+
+    func replace(_ paint: @escaping @MainActor () -> Void) {
+        let schedule = lock.withLock {
+            defer { latest = paint }
+            return latest == nil
+        }
+        if schedule {
+            DispatchQueue.main.async { [self] in
+                let update = lock.withLock {
+                    defer { latest = nil }
+                    return latest
+                }
+                update?()
+            }
+        }
+    }
+}
+
 /// What the session thread and the screen share: the open session, and whether the
 /// screen has gone.
 private final class Shared: @unchecked Sendable {
     private let lock = NSLock()
-    private var session: Session?
+    private var lane: ActionLane?
     /// Whether and when the session thread attaches again.
     let turn = Turn()
 
@@ -581,21 +689,22 @@ private final class Shared: @unchecked Sendable {
 
     func leave() {
         turn.leave()
+        open(nil)
     }
 
-    func open(_ session: Session?) {
+    func open(_ next: ActionLane?) {
         lock.lock()
-        self.session = session
+        let old = lane
+        lane = isGone ? nil : next
         lock.unlock()
+        old?.retire()
+        if isGone { next?.retire() }
     }
 
-    /// Acts on the open session; the binding takes calls from any thread.
-    func act(_ intent: [String: Any]) throws {
-        lock.lock()
-        let session = self.session
-        lock.unlock()
-        guard let session else { throw Failure(why: "Not connected.") }
-        try session.act(intent)
+    /// Only admission happens on the UI thread.
+    func act(_ intent: SessionAction) throws {
+        guard let lane = lock.withLock({ self.lane }) else { throw Failure(why: "Not connected.") }
+        try lane.offer(intent)
     }
 }
 
@@ -615,6 +724,8 @@ private final class Shared: @unchecked Sendable {
 /// sent again. A lost connection is made again by itself, to observe only.
 final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
     private let machine: Machine
+    private let store: MachineStore
+    private var visit = ShortcutVisit()
     private let handle: String
     private let called: String
     private let heading = Look.heading("", size: 30)
@@ -650,6 +761,15 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
     private let enter = Press("⏎", .key)
     private let mic = Press("Mic", .key)
     private let shared = Shared()
+    // Screens arrive on the session thread. Local release and role changes
+    // run on main. Serialize the two paints, never a network operation.
+    private let drawing = NSLock()
+    private var announceControl: (String) -> Void = {
+        UIAccessibility.post(notification: .announcement, argument: $0)
+    }
+#if targetEnvironment(simulator)
+    private var probeRoute: [String: String]?
+#endif
     /// Every decision about sending; this screen only shows what it says.
     private var composing = Composing()
     private var keyButtons: [Press] = []
@@ -674,8 +794,9 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
     /// and lose the draft, where the way back on the screen only closes the draft.
     override var swipesBack: Bool { !writing }
 
-    init(machine: Machine, handle: String, name: String) {
+    init(machine: Machine, handle: String, name: String, store: MachineStore = machineStore()) {
         self.machine = machine
+        self.store = store
         self.handle = handle
         called = name
         super.init(nibName: nil, bundle: nil)
@@ -685,7 +806,6 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        LastTerminal.keep(machine, handle: handle, name: called)
         Look.title(heading, called, size: 30)
         add(heading)
         add(strip)
@@ -759,8 +879,14 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
             button.addTarget(self, action: #selector(pressKey(_:)), for: .touchUpInside)
             return button
         }
-        // Return is a key among the keys: a tap of its own, never part of sending text.
-        keyRow = Page.pair(keyButtons + [enter], spacing: 6)
+        // Keep Return separate from Send, and the four arrows together.
+        keyRow.axis = .vertical
+        keyRow.spacing = 6
+        keyRow.addArrangedSubview(Page.pair(Array(keyButtons.prefix(3)) + [enter], spacing: 6))
+        keyRow.addArrangedSubview(Page.pair(Array(keyButtons.dropFirst(3)), spacing: 6))
+        for key in keyButtons + [enter] {
+            key.widthAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
+        }
         enter.said = "Press Return in the terminal"
         enter.addTarget(self, action: #selector(pressReturn), for: .touchUpInside)
         mic.addTarget(self, action: #selector(toggleMic), for: .touchUpInside)
@@ -940,7 +1066,8 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
             self.cursorRow = cursorRow
             if follows { settle() }
         }
-        if live { lastLive = Date() }
+        // A last-seen frame need not be the last frame we painted live.
+        lastLive = live ? Date() : nil
         well.accessibilityValue = Listing.tail(lines, most: 3).joined(separator: "\n")
     }
 
@@ -1003,9 +1130,22 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
     }
 
     private func refresh() {
+        let role: Role = composing.controller ? .controller : .observer
+        let model = terminal.model
+        if model.role != role {
+            let failed = drawing.withLock {
+                model.role = role
+                return model.paintFailed
+            }
+            if failed {
+                shared.open(nil)
+                composing.lostDisplay()
+            }
+            announceControl(composing.connected || composing.ended ? composing.status : "Control lost. Read only.")
+        }
         let live = composing.connected
         // Seen once and not live now: what is shown is an old screen.
-        let old = !live && grid != nil
+        let old = !live && !composing.ended && grid != nil
         let size = grid.map { "\($0.columns) × \($0.rows)" } ?? ""
         index.set("Kajo / \(writing ? "Write" : "Terminal")", right: "\(Listing.plain(machine.address, most: 28)) / 02")
         back(to: writing ? "Terminal" : backName)
@@ -1025,8 +1165,10 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
         for part in [draftTitle, to, keyRow, inputRow] as [UIView] { show(part, writing) }
         show(write, !writing)
         show(retry, composing.again != nil)
-        outcome.text = composing.outcome
-        show(outcome, !composing.outcome.isEmpty)
+        let warning = visit.error.map { "Could not save the last-terminal shortcut. \(machineStoreMessage($0))" }
+        let message = composing.outcome
+        outcome.text = warning.map { message.isEmpty ? $0 : "\(message)\n\($0)" } ?? message
+        show(outcome, !message.isEmpty || warning != nil)
         draftTitle.set("Draft", number: "01", right: (draft.text ?? "").isEmpty ? "" : "unsent")
         // What is shown changed, so the room for the terminal may have: measured again.
         view.setNeedsLayout()
@@ -1047,6 +1189,8 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
             bar.set(
                 composing.controller ? "Write" : "Live",
                 "\(size) · \(composing.controller ? "you have control" : "read only")")
+        } else if composing.ended {
+            bar.set("Ended", "Final screen · read only")
         } else if old {
             bar.set("Not live", lastLive.map { "last seen \(Look.time($0))" } ?? composing.status, attention: true)
         } else {
@@ -1142,13 +1286,19 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
     }
 
     /// An event from the session thread, on the main thread.
-    private func take(_ event: [String: Any]) {
+    private func take(_ event: SessionEvent) {
         let clear = composing.take(
             event, draft: draft.text ?? "", inFront: UIApplication.shared.applicationState != .background,
             id: WatchController.freshID(), act: shared.act)
         if clear { draft.text = "" }
+        // Opening a route is only an attempt. Remember the first usable
+        // screen, not an unsuccessful visit or each automatic reattachment.
+        if event.kind == .screen, composing.connected || composing.ended,
+            !shared.isGone, !isMovingFromParent {
+            visit.record(in: store, machine: machine, handle: handle, name: called)
+        }
         // The session is over: its thread waits to hear whether to attach again.
-        if ["disconnected", "failed"].contains(event["event"] as? String ?? "") {
+        if event.kind == .disconnected || event.kind == .failed {
             shared.turn.decide(composing.again)
         }
         refresh()
@@ -1156,6 +1306,7 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
 
     /// The session thread is about to attach again.
     private func trying() {
+        visit.reconnecting()
         composing.trying()
         refresh()
     }
@@ -1163,9 +1314,18 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
     /// Attaches on a thread of its own, shows each screen as it arrives and hands every
     /// event to the main thread.
     private func watch(_ model: ScreenModel) {
-        let (machine, handle, shared) = (self.machine, self.handle, self.shared)
+        let (machine, handle, shared, drawing) = (self.machine, self.handle, self.shared, self.drawing)
+#if targetEnvironment(simulator)
+        let probeRoute = self.probeRoute
+#endif
+        @Sendable func route() throws -> [String: Any] {
+#if targetEnvironment(simulator)
+            if let probeRoute { return probeRoute }
+#endif
+            return try machine.route()
+        }
         Thread.detachNewThread { [weak self] in
-            let tell = { (event: [String: Any]) in
+            let tell = { (event: SessionEvent) in
                 DispatchQueue.main.async { self?.take(event) }
             }
             // One attachment after another until the screen is left or it says to stop.
@@ -1174,28 +1334,64 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
                 autoreleasepool {
                     let session: Session
                     do {
-                        session = try Session(handle: handle, route: ["ssh": try machine.route()])
+                        session = try Session(handle: handle, route: ["ssh": try route()])
                     } catch {
-                        return tell(["event": "failed", "why": (error as? Failure)?.why ?? "\(error)"])
+                        let failure = error as? Failure
+                        return tell(SessionEvent(["event": "failed", "why": failure?.why ?? "\(error)",
+                                                  "retry": (failure?.retry ?? .stop).rawValue]))
                     }
-                    shared.open(session)
+                    let lane = ActionLane(write: session.act, close: { kajo_client_cancel(session.id) })
+                    shared.open(lane)
                     defer { shared.open(nil) }
+                    var refresh: RefreshGroup?
+                    var lostDisplay = false
+                    func disconnected(_ event: SessionEvent) {
+                        // The reader can be inside next() as cancellation
+                        // discards a queued draft. Deliver its refusal first.
+                        if let failure = lane.finish(after: event) { tell(failure) }
+                        drawing.withLock { model.retire() }
+                        tell(lostDisplay ? .displayLost : event)
+                    }
                     while !shared.isGone {
-                        let event = session.next(500)
-                        let kind = event["event"] as? String
-                        if kind == "screen" {
-                            model.show(event, decoded: session.decoded)
+                        if !lostDisplay && drawing.withLock({ model.paintFailed }) {
+                            lostDisplay = true
+                            lane.retire()
+                        }
+                        let event = lane.takeFailure() ?? session.next(250)
+                        let kind = event.kind
+                        if event.rejectedFrame {
+                            lostDisplay = true
+                            lane.retire()
+                            continue
+                        }
+                        if kind == .disconnected || kind == .failed {
+                            return disconnected(event)
+                        }
+                        if lostDisplay && kind != .receipt { continue }
+                        // Cancel the transport, not its event queue. A written
+                        // receipt may already be ahead of the disconnect.
+                        if kind != .receipt && lane.expired() { lane.retire() }
+                        lane.observed(event)
+                        if kind == .screen {
+                            guard drawing.withLock({ model.show(event, decoded: session.decoded) }) else {
+                                lostDisplay = true
+                                lane.retire()
+                                continue
+                            }
                             let (screen, lines) = (model.screen, model.rows)
-                            DispatchQueue.main.async {
+                            let status = event.screen
+                            let group = refresh.flatMap { $0.status == status ? $0 : nil } ?? RefreshGroup(status)
+                            refresh = group
+                            group.replace { [weak self] in
                                 self?.saw(
                                     columns: screen.columns, rows: screen.rows, cursorRow: screen.cursorY, lines: lines,
                                     live: screen.live)
+                                self?.take(SessionEvent(["event": "screen", "status": status.rawValue]))
                             }
-                            tell(["event": "screen", "status": event["status"] ?? ""])
-                        } else if kind != "none" {
+                        } else if kind != .none {
+                            refresh = nil
                             tell(event)
                         }
-                        if kind == "disconnected" { return }
                     }
                 }
                 guard shared.turn.waitToTryAgain() else { return }
@@ -1204,3 +1400,133 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
         }
     }
 }
+
+#if targetEnvironment(simulator)
+// The live regression drives this controller, not the self-test's separate
+// event loop. The host presents a blank, non-echoing PTY with one cursor.
+extension WatchController {
+    static func probe(in window: UIWindow, arguments a: [String]) {
+        guard a.count == 8 else { exit(2) }
+        let machine = Machine(address: a[3], user: a[4], hostKey: a[6])
+        let suite = "kajo.watch.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suite) else { exit(2) }
+        let store = machineStore(defaults: defaults)
+        let page = WatchController(machine: machine, handle: a[2], name: "Cursor", store: store)
+        page.probeRoute = ["address": a[3], "user": a[4], "key_file": a[5], "host_key": a[6], "command": a[7]]
+        Task { @MainActor in
+            do {
+                defer { defaults.removePersistentDomain(forName: suite) }
+                try store.pin(machine)
+                try store.keepLast(machine, handle: "previous", name: "Previous")
+                window.rootViewController = page
+                page.loadViewIfNeeded()
+                // Still in the same main-thread turn: no screen could have been delivered.
+                guard try store.last()?.last.handle == "previous" else {
+                    throw Failure(why: "Opening a terminal replaced the shortcut before its first screen")
+                }
+                try await page.checkControl(released: a[5] + ".released")
+                fputs("watch: passed\n", stderr)
+            } catch {
+                fputs("watch: failed \(error)\n", stderr)
+                exit(1)
+            }
+            exit(0)
+        }
+    }
+
+    private func checkControl(released: String) async throws {
+        var announcements: [String] = []
+        let post = announceControl
+        announceControl = { announcements.append($0); post($0) }
+        func wait(_ what: String, _ ready: () -> Bool) async throws {
+            let deadline = ContinuousClock.now.advanced(by: .seconds(12))
+            while !ready() {
+                guard ContinuousClock.now < deadline else {
+                    throw Failure(why: "Waiting for \(what): \(composing.status), \(composing.outcome)")
+                }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+        }
+        let painter = terminal.model.painter
+        let area = Int(painter.cell.width * painter.scale * painter.cell.height * painter.scale)
+        // Inspect the view's layer after UIKit has had a chance to draw. A
+        // correct model without an invalidation must not pass this check.
+        func pixels() -> Int {
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = painter.scale
+            let view = UIGraphicsImageRenderer(bounds: terminal.bounds, format: format).image {
+                terminal.layer.render(in: $0.cgContext)
+            }
+            return ink(view.cgImage)
+        }
+        func check(_ control: Bool, hidden: Bool = false) async throws {
+            let expected = control ? "Live · You have control" : "Live · Read only"
+            func says(_ view: UIView) -> Bool {
+                view.accessibilityLabel == expected || view.subviews.contains(where: says)
+            }
+            try await wait("cursor for \(expected), hidden=\(hidden)") {
+                let count = pixels()
+                return hidden ? count == 0 : (control ? count == area : count > 0 && count < area / 2)
+            }
+            guard says(strip), composing.controller == control, composing.free else {
+                throw Failure(why: "\(expected): \(composing.status)")
+            }
+        }
+        try await wait("first screen") { composing.connected }
+        guard let recent = try store.last()?.last, recent.handle == handle else {
+            throw Failure(why: "First live screen did not save its shortcut")
+        }
+        guard terminal.model.paints.isEmpty else { throw Failure(why: "Normal use retained paint timings") }
+        startWriting()
+        view.layoutIfNeeded()
+        guard (keyButtons + [enter]).allSatisfy({ $0.bounds.width >= 44 && $0.bounds.height >= 44 }) else {
+            throw Failure(why: "Terminal key target smaller than 44 points")
+        }
+        try await check(false)
+        let tab = Composing.Intent.key(name: "tab", said: "Tab")
+        ask(tab)
+        try await wait("busy writer") { composing.outcome.contains("Another device has control") }
+        try await check(false)
+        fputs("watch: busy\n", stderr)
+        try await wait("desk release") { FileManager.default.fileExists(atPath: released) }
+        // Leave in the same main-thread turn, before the grant can be processed.
+        ask(tab)
+        giveControlBack()
+        try await wait("cancelled grant") { composing.free }
+        try await check(false)
+        guard announcements.isEmpty else { throw Failure(why: "Announced a cancelled grant") }
+        ask(tab)
+        try await wait("grant") { composing.controller }
+        try await check(true)
+        giveControlBack()
+        try await check(false)
+        ask(tab)
+        try await wait("second grant") { composing.controller }
+        try await check(true)
+        fputs("watch: cut\n", stderr)
+        try await wait("loss") { !composing.connected }
+        try await wait("stale cursor to disappear") { pixels() == 0 }
+        guard !composing.free, !composing.controller else {
+            throw Failure(why: "stale cursor or control")
+        }
+        try await wait("reconnect") { composing.connected }
+        guard try store.last()?.last == recent else { throw Failure(why: "Reconnect rewrote the shortcut") }
+        try await check(false)
+        ask(.enter)
+        try await wait("Return receipt") { composing.controller && composing.free }
+        try await check(true, hidden: true)
+        giveControlBack()
+        try await check(false, hidden: true)
+        let grant = "Live · You have control", release = "Live · Read only"
+        guard announcements == [grant, release, grant, "Control lost. Read only.", grant, release] else {
+            throw Failure(why: "Unexpected control announcements: \(announcements)")
+        }
+        fputs("watch: final\n", stderr)
+        try await wait("terminal end") { composing.status == "ended · Read only" }
+        guard bar.accessibilityLabel == "Ended. Final screen · read only",
+              terminal.alpha == 1, !composing.free, composing.again == nil else {
+            throw Failure(why: "Final screen: \(bar.accessibilityLabel ?? "missing"), alpha \(terminal.alpha)")
+        }
+    }
+}
+#endif

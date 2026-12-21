@@ -252,10 +252,14 @@ not permission to run it.
 
 ![Native Kajo connects a terminal to a local shell and worktree. The CLI sends inspections to the Rust core over a Unix socket; the core provides the native inspector model.](assets/branding/diagrams/local-machine.svg)
 
-The macOS app is Swift with **SwiftTerm**; the Linux app is Rust with
+The released macOS app is Swift with **SwiftTerm**; the Linux app is Rust with
 **GTK 4 and VTE GTK 4**. Both use the Rust core for local workspace data
 and inspector requests. The CLI uses an [authenticated Unix socket](docs/protocol.md)
 to publish to the running app. Plugins run as separate processes.
+
+On Apple silicon the [Ghostty desktop build](docs/terminal.md#ghostty-desktop-on-macos)
+uses the same Kajo workbench, CLI and native instruments with a
+libghostty-vt shell. It is a separate build, not a change to the installed app.
 
 Kajo has no account, network listener, daemon, or terminal recording.
 It owns the local PTYs it opens. Closing the app does not detach those

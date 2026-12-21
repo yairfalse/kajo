@@ -91,7 +91,8 @@ pub const CAPS: u8 = 19;
 pub const PAGE: u8 = 20;
 pub const KEY: u8 = 21;
 pub const MOUSE: u8 = 22;
-pub const PROFILE: &[u8] = b"kajo.cells/1:rows,rgb,style,width,grapheme,history,key-v1,mouse-v1";
+pub const PROFILE: &[u8] =
+    b"kajo.cells/1:rows,rgb,style,width,grapheme,history,key-v1,mouse-v1,wrap-v1";
 /// Asks which capabilities the peer carries (op), and answers with them (frame kind).
 pub const FEATURES: u8 = 23;
 /// Submits drafted text under a request id; answered by exactly one `RECEIPT`.
@@ -100,8 +101,205 @@ pub const SUBMIT: u8 = 24;
 pub const RECEIPT: u8 = 25;
 /// The capability that `SUBMIT` and `RECEIPT` are carried end to end.
 pub const RECEIPT_V1: &[u8] = b"receipt-v1";
+/// In a FEATURES request: this client can consume a historical receipt
+/// even if this use of the same ID has a different byte count.
+pub const REPEAT_TOTAL_V1: &[u8] = b"repeat-total-v1";
 /// The most text one submission carries: a request's 8 KiB less the request id.
 pub const SUBMIT_MAX: usize = 8192 - 8;
+
+/// history-v1 uses PAGE with an exclusive upper row bound. MAX/MAX starts
+/// at the newest retained row. Unlike the CLI's 14-byte page, this one
+/// carries a ticket and soft wraps, and can never be a control refusal.
+pub const HISTORY_V1: &[u8] = b"history-v1";
+/// A FEATURES envelope flag. Old relays ignore this field; changing
+/// the payload instead would disable their exact repeat-total handshake.
+pub const ASK_HISTORY: u64 = 1;
+pub const HISTORY_FEATURES: &[u8] = b"receipt-v1,history-v1";
+pub const HISTORY_BYTES: usize = 32 * 1024;
+#[derive(Clone, Copy, Debug)]
+pub struct HistoryRequest {
+    pub ticket: u64,
+    pub sequence: u64,
+    pub before: u32,
+    pub limit: u16,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct HistoryPage {
+    pub sequence: u64,
+    pub total: u32,
+    pub start: u32,
+    pub lines: Vec<String>,
+    pub wraps: Vec<bool>,
+    // Search context only: never append it to the displayed page.
+    pub(crate) continuation: String,
+    pub(crate) missing_live: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum HistoryError {
+    Expired,
+    Unavailable,
+}
+
+impl HistoryRequest {
+    pub fn valid(self) -> bool {
+        (1..=32).contains(&self.limit)
+            && ((self.sequence == u64::MAX && self.before == u32::MAX)
+                || (self.sequence != u64::MAX && (1..=65535).contains(&self.before)))
+    }
+
+    pub fn encode(self) -> Vec<u8> {
+        let mut b = self.ticket.to_le_bytes().to_vec();
+        b.extend(self.sequence.to_le_bytes());
+        b.extend(self.before.to_le_bytes());
+        b.extend(self.limit.to_le_bytes());
+        b
+    }
+
+    pub fn decode(b: &[u8]) -> Option<Self> {
+        if b.len() != 22 {
+            return None;
+        }
+        let q = Self {
+            ticket: u64::from_le_bytes(b[..8].try_into().ok()?),
+            sequence: u64::from_le_bytes(b[8..16].try_into().ok()?),
+            before: u32::from_le_bytes(b[16..20].try_into().ok()?),
+            limit: u16::from_le_bytes(b[20..].try_into().ok()?),
+        };
+        q.valid().then_some(q)
+    }
+
+    pub fn range(self, sequence: u64, total: u32) -> Result<std::ops::Range<u32>, HistoryError> {
+        if !self.valid() || total > 65535 || sequence == u64::MAX {
+            return Err(HistoryError::Unavailable);
+        }
+        let end = if self.sequence == u64::MAX {
+            total
+        } else if self.sequence != sequence || self.before > total {
+            return Err(HistoryError::Expired);
+        } else {
+            self.before
+        };
+        Ok(end.saturating_sub(self.limit.into())..end)
+    }
+
+    pub fn failure(self, why: HistoryError) -> Vec<u8> {
+        let mut b = self.ticket.to_le_bytes().to_vec();
+        b.push(if why == HistoryError::Expired { 1 } else { 2 });
+        b
+    }
+
+    pub fn read(self, b: &[u8]) -> Result<HistoryPage, HistoryError> {
+        use HistoryError::Unavailable;
+        if b.len() < 9 || b.len() > HISTORY_BYTES || b[..8] != self.ticket.to_le_bytes() {
+            return Err(Unavailable);
+        }
+        match b[8] {
+            1 if b.len() == 9 => return Err(HistoryError::Expired),
+            0 if b.len() >= 21 => (),
+            _ => return Err(Unavailable),
+        }
+        let sequence = u64::from_le_bytes(b[9..17].try_into().unwrap());
+        let total = u32::from_le_bytes(b[17..21].try_into().unwrap());
+        let range = self.range(sequence, total)?;
+        let mut page = HistoryPage {
+            sequence,
+            total,
+            start: range.start,
+            lines: vec![],
+            wraps: vec![],
+            continuation: String::new(),
+            missing_live: false,
+        };
+        let mut rest = &b[21..];
+        for _ in range {
+            if rest.len() < 3 || rest[0] > 1 {
+                return Err(Unavailable);
+            }
+            let n = usize::from(u16::from_le_bytes([rest[1], rest[2]]));
+            let line = std::str::from_utf8(rest.get(3..3 + n).ok_or(Unavailable)?)
+                .map_err(|_| Unavailable)?;
+            if line.chars().any(char::is_control) {
+                return Err(Unavailable);
+            }
+            page.wraps.push(rest[0] == 1);
+            page.lines.push(line.to_owned());
+            rest = &rest[3 + n..];
+        }
+        if !rest.is_empty() {
+            return Err(Unavailable);
+        }
+        Ok(page)
+    }
+}
+
+impl HistoryPage {
+    pub fn partial(&self) -> bool {
+        self.lines.len() != self.total as usize
+    }
+
+    /// Literal matches start on physical rows; only known soft wraps
+    /// allow a match to continue on the following row.
+    pub fn matches(&self, needle: &str) -> Result<Vec<u32>, HistoryError> {
+        let mut result = vec![];
+        let mut group = String::new();
+        let mut offsets = vec![];
+        for (i, line) in self.lines.iter().enumerate() {
+            offsets.push((group.len(), line.len(), self.start + i as u32));
+            group.push_str(line);
+            if !self.wraps[i] || i + 1 == self.lines.len() {
+                if self.wraps[i] {
+                    group.push_str(&self.continuation);
+                }
+                // One hit per starting row, including overlaps with a
+                // match that started on a previous soft-wrapped row.
+                for &(at, len, row) in &offsets {
+                    if group[at..].find(needle).is_some_and(|p| p < len) {
+                        result.push(row);
+                    } else if self.wraps[i] && self.missing_live {
+                        // Only a proper prefix of the needle ending exactly at
+                        // the missing frame can change this row's result.
+                        let first = group.len().saturating_sub(needle.len().saturating_sub(1));
+                        if (at.max(first)..at + len)
+                            .any(|p| needle.as_bytes().starts_with(&group.as_bytes()[p..]))
+                        {
+                            return Err(HistoryError::Expired);
+                        }
+                    }
+                }
+                offsets.clear();
+                group.clear();
+            }
+        }
+        Ok(result)
+    }
+}
+
+/// A discriminator on command ERRs only. Plain diagnostic text is never authority.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControlRefusal {
+    Busy,
+    Lost,
+    Other,
+}
+impl ControlRefusal {
+    pub fn parse(bytes: &[u8]) -> Self {
+        match bytes {
+            [0x1f, 1, ..] => Self::Busy,
+            [0x1f, 2, ..] => Self::Lost,
+            _ => Self::Other,
+        }
+    }
+    pub fn tag(self, why: &str) -> String {
+        let tag = match self {
+            Self::Busy => "\x1f\x01",
+            Self::Lost => "\x1f\x02",
+            Self::Other => "",
+        };
+        format!("{tag}{why}")
+    }
+}
 
 /// Whether `text` may be submitted: UTF-8 text, whose only control characters are
 /// newline, carriage return and tab. Anything else (Ctrl-C, escape sequences, a
@@ -199,6 +397,20 @@ impl Receipt {
 #[cfg(test)]
 mod text_only {
     use super::*;
+    #[test]
+    fn history_matches_starting_on_each_row_even_when_they_overlap() {
+        let page = HistoryPage {
+            sequence: 4,
+            total: 17,
+            start: 15,
+            lines: vec!["界".into(), "界界".into()],
+            wraps: vec![true, false],
+            continuation: String::new(),
+            missing_live: false,
+        };
+        assert_eq!(page.matches("界界").unwrap(), [15, 16]);
+    }
+
     #[test]
     fn only_text_is_submittable_with_newline_return_and_tab() {
         for ok in [

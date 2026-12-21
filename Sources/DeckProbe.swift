@@ -31,7 +31,7 @@ extension KajoApp {
             }
             model.terminals.stopAll()
             try? FileManager.default.removeItem(at: fixture)
-            exit(result)
+            exitDesktopProbe(result)
         }
     }
 
@@ -62,16 +62,16 @@ extension KajoApp {
         }
         func started(_ session: TerminalSession) async throws {
             try await waitFor("a shell to start") {
-                session.hasOutput && (session.terminal.process?.shellPid ?? 0) > 0
+                session.hasOutput && session.shellPID > 0
             }
         }
         func output(_ session: TerminalSession) -> String {
-            String(decoding: session.terminal.getBufferAsData(), as: UTF8.self)
+            session.probeOutput
         }
         /// Open Find in `session` and select a line the shell printed.
         func selectMatch(in session: TerminalSession) async throws {
             let marker = "deckprobe\(Int.random(in: 1000...9999))"
-            session.terminal.send(txt: "echo \(marker)\r")
+            session.probeType("echo \(marker)\r")
             try await waitFor("the marker in the scrollback") {
                 output(session).components(separatedBy: marker).count > 2
             }
@@ -79,7 +79,7 @@ extension KajoApp {
             deck.showFind()
             deck.findQuery = marker
             deck.find(forward: true)
-            guard deck.findVisible, deck.findStatus == "Match", session.terminal.selectionActive else {
+            guard deck.findVisible, deck.findStatus == "Match", session.probeSelectionActive else {
                 throw KajoError("Find did not select the marker (\(deck.findStatus)).")
             }
         }
@@ -89,7 +89,7 @@ extension KajoApp {
             return session
         }
         func end(_ session: TerminalSession) async throws {
-            session.terminal.send(txt: "exit\r")
+            session.probeType("exit\r")
             try await waitFor("a shell to end") { session.finished }
         }
 
@@ -104,7 +104,7 @@ extension KajoApp {
             guard deck.sessions.count == before + 1, deck.active !== first else {
                 throw KajoError("\(what) did not open and take focus.")
             }
-            guard !deck.findVisible, !first.terminal.selectionActive else {
+            guard !deck.findVisible, !first.probeSelectionActive else {
                 throw KajoError("Opening \(what) left Find open or the old match selected.")
             }
             if let opened = deck.active { try await started(opened) }
@@ -122,18 +122,24 @@ extension KajoApp {
         let socket = try LocalTransport.directory().appendingPathComponent("socket").path
         try await waitFor("the publication socket") { FileManager.default.fileExists(atPath: socket) }
         try await selectMatch(in: first)
-        let rows = first.terminal.getWindowSize().ws_row
-        asking.terminal.send(txt: "'\(cli)' attention 'Deck probe'\r")
+#if KAJO_NATIVE
+        try await waitFor("the initial grid") { first.native?.atRequestedSize == true }
+#endif
+        let rows = first.probeRows
+        asking.probeType("'\(cli)' attention 'Deck probe'\r")
         try await waitFor("the other pane's kajo attention to mark it") { asking.pending == "Deck probe" }
         // Lay the window out now, so anything the request adds has already moved the panes.
         window.contentView?.layoutSubtreeIfNeeded()
-        let rowsAfter = first.terminal.getWindowSize().ws_row
-        guard deck.active === first, deck.findVisible, first.terminal.selectionActive, rowsAfter == rows else {
-            throw KajoError("An attention request disturbed the focused pane before Next Attention (focus kept: \(deck.active === first), Find open: \(deck.findVisible), match selected: \(first.terminal.selectionActive), rows: \(rows) to \(rowsAfter)).")
+#if KAJO_NATIVE
+        try await waitFor("the grid after attention") { first.native?.atRequestedSize == true }
+#endif
+        let rowsAfter = first.probeRows
+        guard deck.active === first, deck.findVisible, first.probeSelectionActive, rowsAfter == rows else {
+            throw KajoError("An attention request disturbed the focused pane before Next Attention (focus kept: \(deck.active === first), Find open: \(deck.findVisible), match selected: \(first.probeSelectionActive), rows: \(rows) to \(rowsAfter)).")
         }
         try press("n", code: 45, [.command, .shift])
         guard deck.active === asking, asking.pending == nil, !deck.findVisible,
-              !first.terminal.selectionActive else {
+              !first.probeSelectionActive else {
             throw KajoError("Next Attention did not focus the pane, close Find and clear the match.")
         }
         print("PASS Kajo.app: Next Attention focuses the pane that asked, closes Find and clears the old match.")
@@ -141,10 +147,12 @@ extension KajoApp {
         // A pane that sets a title and exits stays ended, whichever news arrives last.
         let ending = try openShell(try folder("ending"), workspace: try folder("ending"))
         try await started(ending)
+        ending.probeType("printf '\\033]2;live title\\007'\r")
+        try await waitFor("a program title on the live pane") { ending.displayTitle == "live title" }
         guard let running = deck.view.panes.first(where: { $0.id == ending.paneID }), !running.finished else {
             throw KajoError("The deck did not report the new pane as running.")
         }
-        ending.terminal.send(txt: "printf '\\033]0;bye\\007'; exit\r")
+        ending.probeType("printf '\\033]0;bye\\007'; exit\r")
         try await waitFor("the titled shell to end") { ending.finished }
         // A view sent before the deck heard of the exit still says running.
         ending.update(from: running)
@@ -169,7 +177,7 @@ extension KajoApp {
         try await started(split)
         let gone = try openShell(try folder("workspace/gone"), workspace: root)
         // A pane opened starts its shell at once, before the window has drawn it.
-        guard (gone.terminal.process?.shellPid ?? 0) > 0 else {
+        guard gone.probeStarted else {
             throw KajoError("A new pane's shell did not start when the pane was opened.")
         }
         try await started(gone)

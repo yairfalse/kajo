@@ -149,6 +149,12 @@ struct TerminalNotice: View {
                 Text("Session ended")
                 Button("New Shell", action: openShell)
             }.foregroundStyle(Color(nsColor: InstrumentStyle.detail))
+        } else {
+#if KAJO_NATIVE
+            if session.native?.attach != nil {
+                Text(session.hasOutput ? "Hosted terminal · Closing this pane detaches" : "Connecting to hosted terminal…")
+            }
+#endif
         }
     }
 }
@@ -187,11 +193,16 @@ struct KajoView: View {
             titlebar
             HSplitView {
                 if let active = deck.active {
-                    if deck.activeSplitIsStacked {
-                        VSplitView { paneViews(active, stacked: true) }
-                    } else {
-                        HSplitView { paneViews(active, stacked: false) }
+                    // Closing and restoring a tab can coalesce into one SwiftUI update.
+                    // Replace its split container, but keep it when only focus changes.
+                    Group {
+                        if deck.activeSplitIsStacked {
+                            VSplitView { paneViews(active, stacked: true) }
+                        } else {
+                            HSplitView { paneViews(active, stacked: false) }
+                        }
                     }
+                    .id(deck.tabID(for: active))
                 } else {
                     Button("New Shell", action: model.terminal)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -423,6 +434,11 @@ struct KajoView: View {
                         Text(node.value).foregroundStyle(Color(nsColor: InstrumentStyle.detail))
                     }.font(.system(size: 12, design: .monospaced)).textSelection(.enabled)
                 }.padding(.horizontal, 12).padding(.vertical, 8) }
+#if KAJO_NATIVE
+                .onChange(of: tree.id, initial: true) { _, id in
+                    if Probe.current == .native { KajoApp.observeInspector(id) }
+                }
+#endif
             } else {
                 ScrollView([.vertical, .horizontal]) {
                     Text(inspector.text).font(.system(size: 12, design: .monospaced)).textSelection(.enabled)

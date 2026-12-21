@@ -96,9 +96,12 @@ impl Lab {
     }
     /// Asks the relay for an attachment and reads nothing yet.
     fn open(&self, id: &str, mode: &str) -> R<Peer> {
+        self.relay(id, mode, "rpc")
+    }
+    fn relay(&self, id: &str, mode: &str, relay: &str) -> R<Peer> {
         let mut c = self
             .cmd()
-            .arg("rpc")
+            .arg(relay)
             .stderr(Stdio::null())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -134,6 +137,87 @@ impl Drop for Cleanup<'_> {
         let _ = self.0.cli(&["remove", self.1]);
     }
 }
+#[cfg(target_os = "linux")]
+#[test]
+fn pane_relay_never_executes_a_queued_return_after_an_input_refusal() -> R<()> {
+    use kajo_client_core::protocol::{ACK, ERR, INPUT, KEY};
+    let l = lab("pf")?;
+    let id = l.cli(&["create", "fence", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    let mut p = l.relay(&id, "control", "pane-rpc")?;
+    assert_eq!(p.until(ACK)?, b"controller");
+    p.send(INPUT, b"echo unsafe > executed")?;
+    p.send(KEY, b"invalid")?;
+    p.send(INPUT, b"\r")?;
+    assert!(String::from_utf8(p.until(ERR)?)?.contains("unknown key"));
+    drop(p.w.take());
+    assert!(p.c.wait()?.success());
+    let mut next = l.attach(&id, "control")?;
+    next.send(INPUT, b"\x15echo ready > barrier\r")?;
+    assert_eq!(l.file("barrier")?.trim(), "ready");
+    assert!(!l.d.join("executed").exists());
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn pane_relay_confirms_detach_when_pty_eof_already_revoked_control() -> R<()> {
+    use kajo_client_core::protocol::{ACK, END, INPUT};
+    let l = lab("pfe")?;
+    let id = l.cli(&["create", "exit", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    let mut p = l.relay(&id, "control", "pane-rpc")?;
+    assert_eq!(p.until(ACK)?, b"controller");
+    p.send(INPUT, b"exit\r")?;
+    p.until(END)?;
+    drop(p.w.take());
+    assert!(p.c.wait()?.success());
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn pane_relay_losing_a_renewal_before_stop_is_not_a_failed_keystroke() -> R<()> {
+    use kajo_client_core::protocol::{ACK, END, RENEW};
+    let l = lab("pfr")?;
+    let id = l.cli(&["create", "heartbeat", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    let mut p = l.relay(&id, "control", "pane-rpc")?;
+    assert_eq!(p.until(ACK)?, b"controller");
+    // Force the owner to refuse RENEW while the view is still live.
+    wait_for("the pane lease to expire", || {
+        observed(&l, &id, "controller_active").is_ok_and(|v| v == "false")
+    })?;
+    p.send(RENEW, &[])?;
+    assert_eq!(p.until(ACK)?, b"observer");
+    l.cli(&["stop", &id])?;
+    p.until(END)?;
+    drop(p.w.take());
+    assert!(p.c.wait()?.success());
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn pane_relay_accepts_end_when_stop_retires_the_owner() -> R<()> {
+    use kajo_client_core::protocol::{ACK, END, ERR, INPUT, RENEW};
+    let l = lab("pfs")?;
+    let id = l.cli(&["create", "retire", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    let mut p = l.relay(&id, "control", "pane-rpc")?;
+    assert_eq!(p.until(ACK)?, b"controller");
+    l.cli(&["stop", &id])?;
+    p.until(END)?;
+    // The viewer may already have written these before seeing END. Only
+    // the queued key needs an undelivered-input warning, not the heartbeat.
+    p.send(RENEW, &[])?;
+    p.send(INPUT, b"\r")?;
+    drop(p.w.take());
+    assert_eq!(p.until(ERR)?, b"queued input not sent");
+    assert!(p.c.wait()?.success());
+    Ok(())
+}
+
 #[test]
 fn stop_can_be_repeated_until_its_marker_is_recorded() -> R<()> {
     let d = PathBuf::from("/tmp").join(format!("ksm{}", std::process::id()));
@@ -605,6 +689,230 @@ impl Drop for Lab {
         let _ = fs::remove_dir_all(&self.d);
     }
 }
+fn local_shell(l: &Lab) -> R<kajo_host::Direct> {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.arg("-i")
+        .current_dir(&l.d)
+        .env_clear()
+        .env("PS1", "local> ")
+        .env("TERM", "xterm-256color")
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", &l.d)
+        .env("LANG", "C.UTF-8");
+    Ok(kajo_host::Direct::spawn(cmd)?)
+}
+
+fn local_frame(d: &mut kajo_host::Direct, marker: &str) -> R<kajo_client_core::wire::View> {
+    let start = Instant::now();
+    loop {
+        d.pump(Duration::from_millis(100))?;
+        let v = d.snapshot()?;
+        if kajo_client_core::view::text(&v)
+            .iter()
+            .any(|line| line.starts_with(marker))
+        {
+            return Ok(v);
+        }
+        if d.ended() || start.elapsed() > Duration::from_secs(5) {
+            return Err(format!("missing {marker}: {:?}", kajo_client_core::view::text(&v)).into());
+        }
+    }
+}
+
+fn send_local(d: &mut kajo_host::Direct, mut bytes: &[u8]) -> R<()> {
+    let start = Instant::now();
+    while !bytes.is_empty() {
+        let accepted = d.try_input(bytes)?;
+        bytes = &bytes[accepted..];
+        if !bytes.is_empty() {
+            if start.elapsed() > Duration::from_secs(5) {
+                return Err("local input stalled".into());
+            }
+            d.pump(Duration::from_millis(2))?;
+        }
+    }
+    Ok(())
+}
+
+fn check_hangup(l: &Lab, mut d: kajo_host::Direct) -> R<()> {
+    // Keep the shell executing builtins until HUP: dash can instead exit
+    // its prompt on a failed terminal read before evaluating the trap.
+    send_local(&mut d, b"trap 'echo hup > hung; exit' HUP; echo $$ > pid; printf '\\033[2J\\033[Hready'; while :; do :; done\n")?;
+    local_frame(&mut d, "ready")?;
+    let pid = l.file("pid")?.trim().parse::<i32>()?;
+    assert_eq!(pid as u32, d.pid());
+    assert!(!l.d.join("store").exists());
+    drop(d);
+    assert_eq!(l.file("hung")?.trim(), "hup");
+    assert_eq!(
+        unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) },
+        -1
+    );
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::ECHILD)
+    );
+    Ok(())
+}
+
+#[test]
+fn direct_and_persistent_agree_on_shell_and_full_screen_cells() -> R<()> {
+    let l = lab("directgrid")?;
+    let mut d = local_shell(&l)?;
+    let id = l.cli(&["create", "grid", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    let mut p = l.attach(&id, "control")?;
+    p.send(6, &[90, 0, 28, 0])?;
+    d.resize(90, 28)?;
+    // Block on reads at both cuts. Clear the shell prompt and differing command echo.
+    let script = "stty -echo; printf '\\033[2J\\033[Hshell %s' \"$(stty size)\"; read x; \
+                  printf '\\033[?1049h\\033[2J\\033[H\\033[?1h\\033[31mfull 界e\u{301}'; \
+                  read x; printf '\\033[?1049l'; exit\n";
+    for (i, (marker, input)) in [("shell 28 90", script), ("full 界e\u{301}", "\n")]
+        .into_iter()
+        .enumerate()
+    {
+        p.send(5, input.as_bytes())?;
+        send_local(&mut d, input.as_bytes())?;
+        let local = local_frame(&mut d, marker)?;
+        assert_eq!(&local.meta[..2], &[90, 28]);
+        assert_eq!(local.meta[4], i as u16);
+        // Reading an owned snapshot must not steal the painter's resize or
+        // alternate-screen damage. No output is pumped between these cuts.
+        let frame = d.present()?;
+        assert_eq!(frame.grid, &local);
+        assert_eq!(frame.repaint().count(), 28);
+        assert_eq!(d.present()?.repaint().count(), 0);
+        wait_for(marker, || cells_of(&l, &id).is_ok_and(|v| v == local))?;
+    }
+    send_local(&mut d, b"\n")?;
+    let start = Instant::now();
+    while !d.ended() {
+        d.pump(Duration::from_millis(50))?;
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+    assert!(d.try_input(b"no").is_err());
+    assert_eq!(d.snapshot()?.meta[4], 0);
+    Ok(())
+}
+
+#[test]
+fn direct_program_reads_the_terminal_reply_before_mode_encoded_input() -> R<()> {
+    let l = lab("directkeys")?;
+    let mut cmd = Command::new("/bin/sh");
+    // The program requests a cursor report and then reads the actual
+    // bytes from its controlling terminal, without echo or line editing.
+    let expected = b"\x1b[1;1R\x1bOA\x1b[200~x\x1b[201~\x1b[<0;2;3M";
+    cmd.current_dir(&l.d).arg("-c").arg(format!(
+        "stty raw -echo; printf '\\033[?1h\\033[?2004h\\033[?1002h\\033[?1006h\\033[6nready'; dd bs=1 count={} of=received 2>/dev/null; printf '\\033[Hdone'",
+        expected.len()));
+    let mut d = kajo_host::Direct::spawn(cmd)?;
+    local_frame(&mut d, "ready")?;
+    d.key(b"A")?;
+    assert!(d.paste_bytes(b"x\x1b[201~").is_err());
+    assert!(d.paste_bytes(b"\xc2\x9b201~").is_err());
+    let paste = d.paste_bytes(b"x")?;
+    send_local(&mut d, &paste)?;
+    d.mouse(0, false, 2, 3)?;
+    local_frame(&mut d, "done")?;
+    assert_eq!(fs::read(l.d.join("received"))?, expected);
+    Ok(())
+}
+
+#[test]
+#[ignore = "release measurement: shell start and input to decoded local rows, not display latency"]
+fn local_execution_metrics() -> R<()> {
+    let l = lab("directtime")?;
+    println!("metric,sample,us");
+    for n in 0..21 {
+        let start = Instant::now();
+        let mut d = local_shell(&l)?;
+        local_frame(&mut d, "local>")?;
+        let first = start.elapsed();
+        let echo = Instant::now();
+        send_local(&mut d, b"hello")?;
+        local_frame(&mut d, "local> hello")?;
+        println!(
+            "first_rows,{n},{}\necho_rows,{n},{}",
+            first.as_micros(),
+            echo.elapsed().as_micros()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn closing_one_of_several_concurrent_local_terminals_reaps_only_its_child() -> R<()> {
+    let l = lab("localpeers")?;
+    let count = 6;
+    let barrier = std::sync::Barrier::new(count);
+    thread::scope(|scope| {
+        for n in 0..count {
+            let barrier = &barrier;
+            let l = &l;
+            scope.spawn(move || {
+                if n == 0 {
+                    // This dedicated worker exits after the test. Its shell
+                    // must not inherit the desktop worker's signal mask.
+                    unsafe {
+                        let mut mask: libc::sigset_t = std::mem::zeroed();
+                        assert_eq!(libc::sigemptyset(&mut mask), 0);
+                        assert_eq!(libc::sigaddset(&mut mask, libc::SIGHUP), 0);
+                        assert_eq!(
+                            libc::pthread_sigmask(libc::SIG_BLOCK, &mask, std::ptr::null_mut()),
+                            0
+                        );
+                    }
+                }
+                barrier.wait();
+                let mut d = local_shell(l).unwrap();
+                if n == 0 {
+                    // A leaked master in a sibling prevents HUP. Do not let
+                    // the other terminals exit until the trap has run.
+                    for i in 1..count {
+                        l.file(&format!("live-{i}")).unwrap();
+                    }
+                    check_hangup(l, d).unwrap();
+                    fs::write(l.d.join("closed"), "closed").unwrap();
+                } else {
+                    let script = b"printf '\\033[2J\\033[Hready'; read a; \
+                                   printf '\\033[Hanswer:%s' \"$a\"\n";
+                    send_local(&mut d, script).unwrap();
+                    local_frame(&mut d, "ready").unwrap();
+                    fs::write(l.d.join(format!("live-{n}")), "live").unwrap();
+                    l.file("closed").unwrap();
+                    send_local(&mut d, format!("{n}\n").as_bytes()).unwrap();
+                    local_frame(&mut d, &format!("answer:{n}")).unwrap();
+                }
+            });
+        }
+    });
+    Ok(())
+}
+
+#[test]
+fn direct_paste_preserves_every_byte_while_the_program_echoes_it() -> R<()> {
+    let l = lab("directpaste")?;
+    let mut cmd = Command::new("/bin/sh");
+    cmd.current_dir(&l.d).arg("-c").arg(
+        "stty raw -echo; printf ready; dd bs=1 count=1 of=received 2>/dev/null; \
+              printf '\\033[6n'; head -c 262149 | tee -a received; printf '\\033[Hdone'",
+    );
+    let mut d = kajo_host::Direct::spawn(cmd)?;
+    local_frame(&mut d, "ready")?;
+    let bytes: Vec<_> = (0..32768)
+        .flat_map(|i| format!("{i:08x}").into_bytes())
+        .collect();
+    let paste = d.paste_bytes(&bytes)?;
+    send_local(&mut d, &paste)?;
+    local_frame(&mut d, "done")?;
+    let received = fs::read(l.d.join("received"))?;
+    assert_eq!(received.len(), bytes.len() + 6);
+    assert_eq!(&received[bytes.len()..], b"\x1b[1;6R");
+    assert!(received[..bytes.len()] == bytes);
+    Ok(())
+}
+
 fn resource(l: &Lab, id: &str) -> PathBuf {
     l.d.join("store").join(id.split(':').nth(1).unwrap())
 }
@@ -937,6 +1245,7 @@ fn a_shell_that_exited_while_a_job_holds_the_terminal_can_still_be_stopped_and_r
     println!("stop after the shell exited with a holder alive: {stopped}");
     assert!(l.cli(&["inspect", &id])?.contains("\"state\":\"stopped\""));
     l.cli(&["remove", &id])?;
+    assert!(!gone(holder), "Stop killed the surviving job");
     unsafe { libc::kill(holder, libc::SIGKILL) };
     Ok(())
 }
@@ -949,6 +1258,14 @@ fn leftovers_of_an_interrupted_create_or_remove_do_not_stay_in_the_catalogue() -
     // A create that died after making its directory and before publishing a record.
     let orphan = store.join("0123456789abcdef0123456789abcdef");
     fs::DirBuilder::new().mode(0o700).create(&orphan)?;
+    // All metadata can be present without permission to launch yet.
+    let staging = store.join("creating-00112233445566778899aabbccddeeff");
+    fs::DirBuilder::new().mode(0o700).create(&staging)?;
+    fs::write(staging.join("record"), b"{}")?;
+    fs::write(staging.join("incarnation"), b"partial")?;
+    let unknown = store.join("creating-11112233445566778899aabbccddeeff");
+    fs::DirBuilder::new().mode(0o700).create(&unknown)?;
+    fs::write(unknown.join("writer"), b"unknown")?;
     // A remove that died after hiding the entry.
     let retired = store.join("removed-fedcba9876543210fedcba9876543210");
     fs::DirBuilder::new().mode(0o700).create(&retired)?;
@@ -958,6 +1275,11 @@ fn leftovers_of_an_interrupted_create_or_remove_do_not_stay_in_the_catalogue() -
     assert_eq!(partial.status.code(), Some(4));
     assert!(String::from_utf8(partial.stdout)?.contains("\"partial\":true"));
     let second = l.cli(&["create", "two", l.d.to_str().unwrap()])?;
+    assert!(!staging.exists());
+    assert!(unknown.join("writer").exists());
+    assert_eq!(l.cmd().arg("list").output()?.status.code(), Some(4));
+    fs::remove_file(unknown.join("writer"))?;
+    fs::remove_dir(unknown)?;
     let listed = l.cli(&["list"])?;
     assert!(listed.contains("\"partial\":false"), "{listed}");
     assert!(!orphan.exists() && !retired.exists());
@@ -1545,6 +1867,128 @@ fn view_terminals_wide(l: &Lab, watched: &str, viewer: &str, cols: u8) -> R<(Pee
     })?;
     Ok((w, v))
 }
+#[test]
+fn a_silent_child_receives_the_resize_report_without_further_output() -> R<()> {
+    let l = lab("rsz")?;
+    let id = l.cli(&["create", "resize", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    let mut writer = l.attach(&id, "control")?;
+    let expected = "\x1b[48;28;90;504;810t";
+    let command = format!(
+        "stty raw -echo; printf '\\033[?2048h\\033[2J\\033[Hwaiting'; dd bs=1 count={} of=reply 2>/dev/null && mv reply received\n",
+        expected.len()
+    );
+    writer.send(5, command.as_bytes())?;
+    wait_for("the host to parse mode 2048", || {
+        host_text(&l, &id).is_ok_and(|lines| lines[0] == "waiting")
+    })?;
+    writer.send(6, &[90, 0, 28, 0])?;
+    assert_eq!(l.file("received")?, expected);
+    Ok(())
+}
+
+fn pause_reader(l: &Lab, id: &str, inc: &str, token: &[u8; 32], count: usize) -> R<u64> {
+    // Make just 512 bytes of room for the reports, independent of PTY
+    // capacity. Synchronize by file, not by sending more terminal input.
+    let command = b"stty raw -echo; echo ready > ready; \
+        while [ ! -f ask ]; do sleep 0.02; done; \
+        dd bs=1 count=512 of=prefix 2>/dev/null; cat queries; \
+        while [ ! -f drain ]; do sleep 0.02; done; \
+        dd bs=1 count=$(cat count) of=tail 2>/dev/null && mv tail received; \
+        dd bs=1 count=1 of=next 2>/dev/null\n";
+    let (kind, why) = raw(
+        l,
+        id,
+        kajo_client_core::protocol::INPUT,
+        inc,
+        token,
+        command,
+    )?;
+    assert_eq!(kind, 10, "{why}");
+    l.file("ready")?;
+    let (_, filled) =
+        fill_until_short(|n, text| raw_receipt(l, id, inc, token, &submission(n, text)))?;
+    assert!(filled >= 512);
+    let queries = format!(
+        "\x1b[?2048h\x1b[?1000h\x1b[2J\x1b[H{}waiting",
+        "\x1b[6n".repeat(count)
+    );
+    fs::write(l.d.join("queries"), queries)?;
+    fs::write(l.d.join("ask"), "")?;
+    wait_for("the host to parse the queries", || {
+        host_text(l, id).is_ok_and(|lines| lines[0] == "waiting")
+    })?;
+    Ok(filled)
+}
+
+#[test]
+fn stop_does_not_wait_for_an_overflowing_terminal_reply_queue() -> R<()> {
+    let l = lab("ovr")?;
+    let id = l.cli(&["create", "overflow", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    let inc = id.split(':').nth(2).unwrap();
+    let token = raw_token(&l, &id, inc, &owner_key(&l, &id)?, 5000)?;
+    pause_reader(&l, &id, inc, &token, 16384)?;
+    assert!(observed(&l, &id, "reply_drops")?.parse::<u64>()? > 0);
+    refused(raw(&l, &id, 5, inc, &token, b"x")?, "terminal reply");
+    assert!(l.cli(&["stop", &id])?.contains("reaped"));
+    Ok(())
+}
+
+#[test]
+fn a_paused_reader_gets_whole_terminal_replies_before_later_input() -> R<()> {
+    use kajo_client_core::protocol::{INPUT, INTERRUPT, KEY, MOUSE};
+    let l = lab("dsr")?;
+    let id = l.cli(&["create", "replies", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    let inc = id.split(':').nth(2).unwrap();
+    let token = raw_token(&l, &id, inc, &owner_key(&l, &id)?, 5000)?;
+    let filled = pause_reader(&l, &id, inc, &token, 1360)?;
+    // A distinguishable report from a later event must follow the pending suffix.
+    let (kind, why) = raw(&l, &id, 6, inc, &token, &[90, 0, 28, 0])?;
+    assert_eq!(kind, 10, "{why}");
+    let reports = "\x1b[1;1R".repeat(1360) + "\x1b[48;28;90;504;810t";
+    assert_eq!(observed(&l, &id, "reply_drops")?, "0");
+    let request = submission(1, b"A");
+    let receipt = || raw_receipt(&l, &id, inc, &token, &request);
+    let r = receipt()?;
+    assert_eq!((r.outcome, r.written), (REFUSED, 0), "{r:?}");
+    assert!(r.why.contains("terminal reply"), "{r:?}");
+    for (op, data) in [
+        (INPUT, &b"x"[..]),
+        (KEY, b"A"),
+        (MOUSE, &[0, 0, 1, 0, 1, 0]),
+        (INTERRUPT, &[]),
+    ] {
+        refused(raw(&l, &id, op, inc, &token, data)?, "terminal reply");
+    }
+    assert_eq!(submitted(&l, &id)?, filled);
+
+    // Nothing else is printed or sent to the owner until every reply arrives.
+    let padding = filled as usize - 512;
+    fs::write(l.d.join("count"), (padding + reports.len()).to_string())?;
+    fs::write(l.d.join("drain"), "")?;
+    let received = l.file("received")?;
+    assert_eq!(received.len(), padding + reports.len());
+    for (offset, (got, expected)) in received
+        .bytes()
+        .skip(padding)
+        .zip(reports.bytes())
+        .enumerate()
+    {
+        assert_eq!(got, expected, "terminal reply byte {offset}");
+    }
+    let repeat = receipt()?;
+    assert_eq!(
+        (repeat.repeat, repeat.outcome, repeat.written),
+        (true, REFUSED, 0)
+    );
+    let fresh = raw_receipt(&l, &id, inc, &token, &submission(2, b"B"))?;
+    assert_eq!((fresh.outcome, fresh.written), (WRITTEN, 1));
+    assert_eq!(l.file("next")?, "B");
+    Ok(())
+}
+
 fn host_text(l: &Lab, id: &str) -> R<Vec<String>> {
     Ok(kajo_client_core::view::text(&cells_of(l, id)?))
 }
@@ -1740,6 +2184,291 @@ fn view_knows_about_receipts(l: &Lab, viewer: &str, v: &mut Peer) -> R<()> {
     })
 }
 
+fn controlled_view(l: &Lab, watched: &str, viewer: &str) -> R<Peer> {
+    let dir = l.d.display().to_string();
+    let (mut w, mut v) = view_terminals_wide(l, watched, viewer, 100)?;
+    watched_and_free(l, watched, &mut w)?;
+    type_in_view(
+        &mut v,
+        format!(
+            "KAJO_HOST_HOME='{dir}/store' '{}' attach {watched} --control\n",
+            l.bin
+        )
+        .as_bytes(),
+    )?;
+    status_reads(l, viewer, "controller  |", Duration::from_secs(8))?;
+    Ok(v)
+}
+
+/// Hold one real owner reply without delaying the view stream or renewals.
+fn held_reply(
+    l: &Lab,
+    watched: &str,
+    v: &mut Peer,
+    keys: &[u8],
+    op: u8,
+) -> R<(std::os::unix::net::UnixStream, Vec<u8>)> {
+    use kajo_client_core::protocol::{Req, frame, read};
+    use std::os::unix::net::{UnixListener, UnixStream};
+
+    let socket = resource(l, watched).join("socket");
+    let owner = socket.with_file_name("owner");
+    let delay = socket.with_file_name("delay");
+    let listener = UnixListener::bind(&delay)?;
+    listener.set_nonblocking(true)?;
+    fs::rename(&socket, &owner)?;
+    let intercept = || -> R<(UnixStream, Req)> {
+        fs::rename(&delay, &socket)?;
+        type_in_view(v, keys)?;
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(5) {
+            let (mut caller, _) = match listener.accept() {
+                Ok(pair) => pair,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            };
+            caller.set_read_timeout(Some(Duration::from_secs(2)))?;
+            let request = Req::read(&mut caller)?;
+            if request.op == op {
+                return Ok((caller, request));
+            }
+            let mut upstream = UnixStream::connect(&owner)?;
+            upstream.set_read_timeout(Some(Duration::from_secs(2)))?;
+            request.write(&mut upstream)?;
+            let (kind, seq, body) = read(&mut upstream)?;
+            caller.write_all(&frame(kind, seq, &body))?;
+        }
+        Err(format!("the view did not issue operation {op}").into())
+    }();
+    fs::rename(&owner, &socket)?;
+    let (caller, request) = intercept?;
+    let mut upstream = UnixStream::connect(socket)?;
+    upstream.set_read_timeout(Some(Duration::from_secs(3)))?;
+    request.write(&mut upstream)?;
+    let (kind, seq, body) = read(&mut upstream)?;
+    Ok((caller, frame(kind, seq, &body)))
+}
+
+fn view_with_held_receipt(
+    l: &Lab,
+    watched: &str,
+    viewer: &str,
+    line: &[u8],
+) -> R<(Peer, std::os::unix::net::UnixStream, Vec<u8>)> {
+    let mut v = controlled_view(l, watched, viewer)?;
+    view_knows_about_receipts(l, viewer, &mut v)?;
+    let (caller, answer) = held_reply(l, watched, &mut v, line, SUBMIT)?;
+    let (kind, _, body) = kajo_client_core::protocol::read(&mut answer.as_slice())?;
+    assert_eq!(kind, RECEIPT);
+    assert_eq!(receipt(&body)?.written as usize, line.len());
+    Ok((v, caller, answer))
+}
+
+#[test]
+fn the_view_paints_end_before_a_delayed_exit_receipt_and_then_shows_both() -> R<()> {
+    let l = lab("late")?;
+    let dir = l.d.display().to_string();
+    let watched = l.cli(&["create", "watched", &dir])?;
+    let _watched = Cleanup(&l, &watched);
+    let viewer = l.cli(&["create", "viewer", &dir])?;
+    let _viewer = Cleanup(&l, &viewer);
+    let (_v, mut caller, answer) = view_with_held_receipt(&l, &watched, &viewer, b"exit\r")?;
+    // Release the receipt as soon as the real view paints END. There is
+    // no minimum sleep competing with the owner's RPC deadline.
+    status_reads(
+        &l,
+        &viewer,
+        "Terminal stream ended | Awaiting receipt",
+        Duration::from_secs(2),
+    )?;
+    caller.write_all(&answer)?;
+    status_reads(
+        &l,
+        &viewer,
+        "Terminal stream ended | Sent: written, 5 bytes",
+        Duration::from_secs(5),
+    )?;
+    assert_eq!(submitted(&l, &watched)?, 5);
+    Ok(())
+}
+
+#[test]
+fn leaving_history_restores_the_live_grid_draft_and_delayed_receipt() -> R<()> {
+    let l = lab("hist")?;
+    let dir = l.d.display().to_string();
+    let watched = l.cli(&["create", "watched", &dir])?;
+    let _watched = Cleanup(&l, &watched);
+    let viewer = l.cli(&["create", "viewer", &dir])?;
+    let _viewer = Cleanup(&l, &viewer);
+    let line = b"until test -f go; do sleep 0.05; done; echo result-$((6*7))\r";
+    let (mut v, mut caller, answer) = view_with_held_receipt(&l, &watched, &viewer, line)?;
+    type_in_view(&mut v, b"\x1dsnext\x1dh")?;
+    status_reads(&l, &viewer, "History from row", Duration::from_secs(2))?;
+    let cut = observed(&l, &viewer, "seq")?;
+    caller.write_all(&answer)?;
+    // Neither the receipt nor fresh shell output should repaint a frozen
+    // page. Give the viewer time to consume both, then explicitly refresh.
+    fs::write(l.d.join("go"), b"")?;
+    wait_for("shell output behind history", || {
+        rows_reading(&l, &watched, "result-42").is_ok_and(|n| n == 1)
+    })?;
+    thread::sleep(Duration::from_millis(150));
+    assert_eq!(
+        observed(&l, &viewer, "seq")?,
+        cut,
+        "repainted unchanged history"
+    );
+    type_in_view(&mut v, b"R")?;
+    wait_for("explicit history refresh", || {
+        observed(&l, &viewer, "seq").is_ok_and(|seq| seq != cut)
+    })?;
+    type_in_view(&mut v, b"q")?;
+    status_reads(
+        &l,
+        &viewer,
+        &format!("Send: next_  (last: written, {} bytes)", line.len()),
+        Duration::from_secs(5),
+    )?;
+    view_shows(&l, &watched, &viewer, "result-42")?;
+    assert_eq!(submitted(&l, &watched)?, line.len() as u64);
+    Ok(())
+}
+
+#[test]
+fn a_delayed_history_refusal_does_not_replace_live_status_after_quit() -> R<()> {
+    use kajo_client_core::protocol::{ERR, PAGE, read};
+    let l = lab("hpr")?;
+    let dir = l.d.display().to_string();
+    let watched = l.cli(&["create", "watched", &dir])?;
+    let _watched = Cleanup(&l, &watched);
+    let viewer = l.cli(&["create", "viewer", &dir])?;
+    let _viewer = Cleanup(&l, &viewer);
+    let mut v = controlled_view(&l, &watched, &viewer)?;
+    let wait = Duration::from_secs(5);
+    type_in_view(
+        &mut v,
+        b"until test -f go; do sleep 0.05; done; echo moved-$((6*7))\r",
+    )?;
+    type_in_view(&mut v, b"\x1dh")?;
+    status_reads(&l, &viewer, "History from row", wait)?;
+    fs::write(l.d.join("go"), b"")?;
+    wait_for("the history cut to expire", || {
+        rows_reading(&l, &watched, "moved-42").is_ok_and(|n| n == 1)
+    })?;
+    let (mut caller, refusal) = held_reply(&l, &watched, &mut v, b"[", PAGE)?;
+    let (kind, _, reason) = read(&mut refusal.as_slice())?;
+    assert_eq!(kind, ERR);
+    assert!(reason.starts_with(b"history changed"));
+    type_in_view(&mut v, b"q")?;
+    status_reads(&l, &viewer, "controller  |", wait)?;
+    caller.write_all(&refusal)?;
+    // A second round trip proves the viewer consumed the delayed error.
+    type_in_view(&mut v, b"\x1dh")?;
+    status_reads(&l, &viewer, "History from row", wait)?;
+    type_in_view(&mut v, b"q")?;
+    status_reads(&l, &viewer, "controller  |", wait)?;
+    Ok(())
+}
+
+#[test]
+fn pasting_in_history_neither_navigates_nor_edits_the_hidden_draft() -> R<()> {
+    let l = lab("hpa")?;
+    let dir = l.d.display().to_string();
+    let watched = l.cli(&["create", "watched", &dir])?;
+    let _watched = Cleanup(&l, &watched);
+    let viewer = l.cli(&["create", "viewer", &dir])?;
+    let _viewer = Cleanup(&l, &viewer);
+    let (mut w, mut v) = view_terminals_wide(&l, &watched, &viewer, 80)?;
+    watched_and_free(&l, &watched, &mut w)?;
+    type_in_view(
+        &mut v,
+        format!(
+            "KAJO_HOST_HOME='{dir}/store' '{}' attach {watched} --control\n",
+            l.bin
+        )
+        .as_bytes(),
+    )?;
+    let wait = Duration::from_secs(3);
+    status_reads(&l, &viewer, "controller  |", wait)?;
+    // The relay refuses the redundant acquisition before answering history.
+    type_in_view(&mut v, b"\x1da\x1dsdraft\x1dh")?;
+    status_reads(&l, &viewer, "History from row", wait)?;
+    for chunk in [b"\x1b[20".as_slice(), b"0~qR", b"[]\x1b[20", b"1~"] {
+        type_in_view(&mut v, chunk)?;
+        thread::sleep(Duration::from_millis(80));
+        assert!(host_text(&l, &viewer)?[10].starts_with("History from row"));
+    }
+    // Let a lone Escape actually close history before completing the opener.
+    type_in_view(&mut v, b"\x1d\x1b")?;
+    status_reads(&l, &viewer, "Send: draft_", wait)?;
+    type_in_view(&mut v, b"[200~qR\r\x1b[201~")?;
+    status_reads(&l, &viewer, "History from row", wait)?;
+    // Both navigation keys may arrive in the same PTY read.
+    type_in_view(&mut v, b"Rq")?;
+    status_reads(&l, &viewer, "Send: draft_", wait)?;
+    type_in_view(&mut v, b"ed")?;
+    status_reads(&l, &viewer, "Send: drafted_", wait)?;
+    assert_eq!(submitted(&l, &watched)?, 0);
+    Ok(())
+}
+
+#[test]
+fn delays_inside_paste_markers_never_send_or_cancel_a_draft() -> R<()> {
+    let l = lab("marker")?;
+    let dir = l.d.display().to_string();
+    let watched = l.cli(&["create", "watched", &dir])?;
+    let _watched = Cleanup(&l, &watched);
+    let viewer = l.cli(&["create", "viewer", &dir])?;
+    let _viewer = Cleanup(&l, &viewer);
+    let store = l.d.join("store").display().to_string();
+    // 80 columns: a whole pasted draft and its key hints fit on the status line.
+    let (mut w, mut v) = view_terminals_wide(&l, &watched, &viewer, 80)?;
+    watched_and_free(&l, &watched, &mut w)?;
+    type_in_view(
+        &mut v,
+        format!(
+            "KAJO_HOST_HOME='{store}' '{}' attach {watched} --control\n",
+            l.bin
+        )
+        .as_bytes(),
+    )?;
+    status_reads(&l, &viewer, "controller  |", Duration::from_secs(8))?;
+    view_knows_about_receipts(&l, &viewer, &mut v)?;
+    for (before, after) in [
+        (b"\x1b[20".as_slice(), b"0~a\rb\x1b[201~".as_slice()),
+        (b"\x1b", b"[200~a\rb\x1b[201~"),
+        (b"\x1b[200~a\rb\x1b[20", b"1~"),
+        (b"\x1b[200~a\rb\x1b", b"[201~"),
+    ] {
+        type_in_view(&mut v, b"echo demo")?;
+        status_reads(&l, &viewer, "Send: echo demo_", Duration::from_secs(3))?;
+        type_in_view(&mut v, before)?;
+        thread::sleep(Duration::from_millis(125));
+        type_in_view(&mut v, after)?;
+        status_reads(&l, &viewer, "Send: echo demoa·b_", Duration::from_secs(3))?;
+        type_in_view(&mut v, b"\x03")?;
+        status_reads(&l, &viewer, "controller  |", Duration::from_secs(3))?;
+        assert_eq!(submitted(&l, &watched)?, 0);
+        assert!(
+            !host_text(&l, &watched)?
+                .iter()
+                .any(|r| r.contains("demo") || r.contains("200~"))
+        );
+        type_in_view(&mut v, &[29, b's'])?;
+    }
+    // A real standalone Escape still cancels; the next ordinary key is live.
+    type_in_view(&mut v, b"discard")?;
+    type_in_view(&mut v, b"\x1b")?;
+    status_reads(&l, &viewer, "controller  |", Duration::from_secs(3))?;
+    type_in_view(&mut v, b"echo back-$((1+1))\r")?;
+    wait_for("normal input after cancellation", || {
+        rows_reading(&l, &watched, "back-2").is_ok_and(|n| n == 1)
+    })
+}
+
 #[test]
 fn in_the_view_a_line_is_sent_once_with_its_receipt_and_only_with_control() -> R<()> {
     let l = lab("vd")?;
@@ -1858,6 +2587,59 @@ fn in_the_view_a_line_is_sent_once_with_its_receipt_and_only_with_control() -> R
     Ok(())
 }
 
+fn final_attachment(l: &Lab, id: &str, mode: &str) -> R<()> {
+    use kajo_client_core::protocol::{ACK, CAPS, END, ROWS};
+    let mut relay = l.open(id, mode)?;
+    for kind in [CAPS, ROWS, END] {
+        assert_eq!(relay.get()?.0, kind, "{mode}");
+    }
+    let (kind, role) = relay.get()?;
+    assert_eq!(
+        (kind, role.as_slice()),
+        (ACK, b"observer".as_slice()),
+        "{mode}"
+    );
+    Ok(())
+}
+
+// Linux reports the last slave close even while the session leader lives.
+#[cfg(target_os = "linux")]
+#[test]
+fn pty_eof_ends_control_even_while_the_child_is_running() -> R<()> {
+    use kajo_client_core::protocol::{ACQUIRE, RENEW};
+    let l = lab("ecl")?;
+    let id = l.cli(&["create", "eof", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    let inc = id.split(':').nth(2).unwrap();
+    let key = owner_key(&l, &id)?;
+    let token = raw_token(&l, &id, inc, &key, 5000)?;
+    let request = submission(42, b"exec /bin/sleep 30 </dev/null >/dev/null 2>&1\n");
+    let sent = raw_receipt(&l, &id, inc, &token, &request)?;
+    assert_eq!(sent.outcome, WRITTEN);
+    wait_for("the last PTY slave to close", || {
+        observed(&l, &id, "eof").is_ok_and(|e| e == "true")
+    })?;
+    assert_eq!(observed(&l, &id, "running")?, "true");
+    assert_eq!(observed(&l, &id, "controller_active")?, "false");
+    refused(raw(&l, &id, RENEW, inc, &token, &[])?, "lease required");
+    refused(
+        raw(&l, &id, ACQUIRE, inc, &key, &5000u32.to_le_bytes())?,
+        "ended",
+    );
+    let repeat = raw_receipt(&l, &id, inc, &token, &request)?;
+    assert_eq!(
+        (repeat.repeat, repeat.outcome, repeat.written),
+        (true, WRITTEN, sent.written)
+    );
+    let fresh = raw_receipt(&l, &id, inc, &token, &submission(43, b"x"))?;
+    assert_eq!((fresh.outcome, fresh.written), (REFUSED, 0));
+    assert!(fresh.why.contains("ended"), "{fresh:?}");
+    final_attachment(&l, &id, "control")?;
+    assert_eq!(observed(&l, &id, "controller_active")?, "false");
+    assert!(l.cli(&["stop", &id])?.contains("reaped"));
+    Ok(())
+}
+
 #[test]
 fn attaching_to_an_ended_stream_shows_its_final_screen_as_ended() -> R<()> {
     let l = lab("en")?;
@@ -1871,16 +2653,8 @@ fn attaching_to_an_ended_stream_shows_its_final_screen_as_ended() -> R<()> {
     drop(p);
     // The relay delivers the end before it acknowledges the attachment: a client
     // knows without a timer.
-    let mut raw = l.open(&id, "observe")?;
-    let kinds = (0..4)
-        .map(|_| raw.get().map(|(k, _)| k))
-        .collect::<R<Vec<u8>>>()?;
-    assert_eq!(
-        kinds,
-        [19, 12, 15, 10],
-        "profile, screen, end, acknowledgement"
-    );
-    drop(raw);
+    final_attachment(&l, &id, "observe")?;
+    final_attachment(&l, &id, "control")?;
     let (v, ok) = watch(&l, &id, &[])?;
     assert!(ok, "{v}");
     assert_eq!(v["status"], "ended", "{v}");
@@ -1896,6 +2670,37 @@ fn attaching_to_an_ended_stream_shows_its_final_screen_as_ended() -> R<()> {
     let (later, ok) = watch(&l, &id, &["--until", "999999"])?;
     assert!(!ok, "{later}");
     assert_eq!(later["status"], "ended", "{later}");
+
+    // Pause the real relay after the initial grid, before END. The first
+    // screen seen by an app must already be final, just as it is for watch.
+    let (input, mut output) = std::io::pipe()?;
+    let (held, paused) = std::sync::mpsc::channel();
+    let (resume, wait) = std::sync::mpsc::channel();
+    let app = bind_through(&l, &id, |mut relay| {
+        thread::spawn(move || {
+            use kajo_client_core::protocol::{self, END};
+            while let Ok((kind, seq, bytes)) = protocol::read(&mut relay) {
+                if kind == END && (held.send(()).is_err() || wait.recv().is_err()) {
+                    break;
+                }
+                if output
+                    .write_all(&protocol::frame(kind, seq, &bytes))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        input
+    })?;
+    paused.recv_timeout(Duration::from_secs(5))?;
+    let early = app.next(150)?;
+    resume.send(())?;
+    assert_eq!(early["event"], "none", "{early}");
+    let final_screen = app.until("screen")?;
+    assert_eq!(final_screen["status"], "ended");
+    assert_eq!(final_screen["sequence"], v["sequence"]);
+    assert_eq!(final_screen["text"], v["text"]);
     Ok(())
 }
 
@@ -2193,6 +2998,8 @@ fn an_answer_lost_after_the_write_leaves_one_copy_and_a_resend_is_not_written() 
     })?;
     // A new attachment resends the same request: it is not written again.
     let mut p = l.attach(&id, "control")?;
+    p.send(FEATURES, b"repeat-total-v1")?;
+    assert_eq!(p.until(FEATURES)?, b"receipt-v1");
     p.send(SUBMIT, &submission(51, text))?;
     let r = next_receipt(&mut p)?;
     assert_eq!((r.id, r.outcome, r.repeat), (51, WRITTEN, true), "{r:?}");
@@ -2203,14 +3010,84 @@ fn an_answer_lost_after_the_write_leaves_one_copy_and_a_resend_is_not_written() 
 }
 
 #[test]
+#[ignore = "one minute of three concurrent output floods; run in release with --nocapture"]
+fn concurrent_owner_soak() -> R<()> {
+    let l = lab("soak")?;
+    let first = l.cli(&["create", "one", l.d.to_str().unwrap()])?;
+    let _one = Cleanup(&l, &first);
+    let second = l.cli(&["create", "two", l.d.to_str().unwrap()])?;
+    let _two = Cleanup(&l, &second);
+    let third = l.cli(&["create", "three", l.d.to_str().unwrap()])?;
+    let _three = Cleanup(&l, &third);
+    let mut owners = vec![];
+    for id in [&first, &second, &third] {
+        let stalled = l.attach(id, "observe")?;
+        let inc = id.split(':').nth(2).unwrap();
+        let token = raw_token(&l, id, inc, &owner_key(&l, id)?, 5000)?;
+        let pid = observed(&l, id, "owner_pid")?.parse::<u32>()?;
+        assert_eq!(
+            raw(&l, id, 5, inc, &token, b"exec yes long-running-build\n")?.0,
+            10
+        );
+        owners.push((id, inc, token, pid, stalled, Vec::new()));
+    }
+    let start = Instant::now();
+    println!("session,elapsed_ms,rss_kib,bytes,clients,receipt_us");
+    for n in 1..=120 {
+        thread::sleep(Duration::from_millis(500));
+        for (i, (id, inc, key, pid, _, times)) in owners.iter_mut().enumerate() {
+            assert_eq!(raw(&l, id, 18, inc, key, &[])?.0, 10);
+            let t = Instant::now();
+            let r = raw_receipt(&l, id, inc, key, &submission(n, b"#ok\n"))?;
+            let us = t.elapsed().as_micros();
+            assert_eq!((r.id, r.outcome, r.written), (n, WRITTEN, 4));
+            times.push(us);
+            if n == 1 || n % 10 == 0 {
+                let ps = Command::new("/bin/ps")
+                    .args(["-p", &pid.to_string(), "-o", "rss="])
+                    .output()?;
+                assert!(ps.status.success());
+                let rss = String::from_utf8(ps.stdout)?.trim().parse::<u64>()?;
+                let bytes = observed(&l, id, "bytes")?.parse::<u64>()?;
+                let clients = observed(&l, id, "clients")?.parse::<usize>()?;
+                println!(
+                    "{i},{},{rss},{bytes},{clients},{us}",
+                    start.elapsed().as_millis()
+                );
+            }
+        }
+    }
+    for (i, (id, _, _, _, _, mut times)) in owners.into_iter().enumerate() {
+        assert_eq!(observed(&l, id, "submitted")?, "480");
+        assert_eq!(observed(&l, id, "clients")?, "0");
+        times.sort_unstable();
+        let t = Instant::now();
+        assert!(l.cli(&["stop", id])?.contains("reaped"));
+        println!(
+            "owner={i} receipts=120 p50_us={} p95_us={} max_us={} stop_ms={}",
+            times[59],
+            times[113],
+            times[119],
+            t.elapsed().as_millis()
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn a_receipt_still_comes_promptly_while_output_floods() -> R<()> {
-    // Straight to the owner: an attached view a test does not read would fall
-    // behind and be dropped, as the owner drops any slow viewer.
+    // Keep an unread observer attached. The writer speaks straight to the
+    // owner: the slow view must not delay or swallow its receipt.
     let l = lab("rf")?;
     let id = l.cli(&["create", "flood", l.d.to_str().unwrap()])?;
     let _cleanup = Cleanup(&l, &id);
+    let _stalled = l.attach(&id, "observe")?;
+    assert_eq!(observed(&l, &id, "clients")?, "1");
     let inc = id.split(':').nth(2).unwrap().to_owned();
     let token = raw_token(&l, &id, &inc, &owner_key(&l, &id)?, 5000)?;
+    // Include the whole interval under pressure: the observer may already
+    // have fallen behind by the time the first MiB reaches the owner.
+    let start = Instant::now();
     let (kind, why) = raw(&l, &id, 5, &inc, &token, b"echo on > flooding; exec yes\n")?;
     assert_eq!(kind, 10, "{why}");
     l.file("flooding")?;
@@ -2221,9 +3098,16 @@ fn a_receipt_still_comes_promptly_while_output_floods() -> R<()> {
     let t = Instant::now();
     let r = raw_receipt(&l, &id, &inc, &token, &submission(61, b"#flood\n"))?;
     let took = t.elapsed();
+    let total = start.elapsed();
     assert_eq!((r.id, r.outcome, r.written), (61, WRITTEN, 7), "{r:?}");
-    assert!(took < Duration::from_secs(2), "{took:?}");
-    println!("receipt under output flood after {} ms", took.as_millis());
+    assert!(total < Duration::from_secs(2), "{total:?}");
+    println!("receipt under output flood: {took:?} from submit, {total:?} from flood start");
+    wait_for("the stalled observer to be dropped", || {
+        observed(&l, &id, "clients").is_ok_and(|n| n == "0")
+    })?;
+    // Keep yes running: Stop must not wait for the PTY queue to become idle.
+    let stopped = l.cli(&["stop", &id])?;
+    assert!(stopped.contains("reaped"), "{stopped}");
     Ok(())
 }
 
@@ -2249,6 +3133,24 @@ fn submissions_sent_one_after_another_are_never_busy() -> R<()> {
     }
     // 70 later receipts: the first one's is no longer kept, its id still is.
     let written = submitted(&l, &id)?;
+    // Older apps also mistake same-length repeated success for a fresh write.
+    p.send(SUBMIT, &submission(169, b"#ab\n"))?;
+    let same = next_receipt(&mut p)?;
+    assert_eq!(
+        (same.id, same.total, same.repeat, same.outcome, same.written),
+        (169, 4, true, 4, 0),
+        "{same:?}"
+    );
+    // This peer sent an empty FEATURES probe. Its receipt-v1 decoder only
+    // retires a pending submission when the reply matches its current length.
+    let changed = b"#different length\n";
+    p.send(SUBMIT, &submission(169, changed))?;
+    let old = next_receipt(&mut p)?;
+    assert_eq!(
+        (old.id, old.total, old.repeat, old.outcome, old.written),
+        (169, changed.len() as u32, true, 4, 0),
+        "{old:?}"
+    );
     p.send(SUBMIT, &submission(100, b"#0\n"))?;
     let r = next_receipt(&mut p)?;
     assert_eq!(
@@ -2630,6 +3532,13 @@ fn answer(p: *mut c_char) -> R<serde_json::Value> {
     Ok(v)
 }
 fn bind(l: &Lab, id: &str) -> R<Bound> {
+    bind_through(l, id, std::convert::identity)
+}
+fn bind_through<T: std::os::fd::IntoRawFd>(
+    l: &Lab,
+    id: &str,
+    output: impl FnOnce(ChildStdout) -> T,
+) -> R<Bound> {
     use std::os::fd::IntoRawFd;
     let mut relay = l
         .cmd()
@@ -2638,7 +3547,7 @@ fn bind(l: &Lab, id: &str) -> R<Bound> {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()?;
-    let read_fd = relay.stdout.take().unwrap().into_raw_fd();
+    let read_fd = output(relay.stdout.take().unwrap()).into_raw_fd();
     let write_fd = relay.stdin.take().unwrap().into_raw_fd();
     let request = serde_json::json!({"handle": id, "read_fd": read_fd, "write_fd": write_fd});
     let opened = (|| -> R<u64> {
@@ -2710,6 +3619,106 @@ impl Bound {
 }
 
 #[test]
+fn history_while_streaming_keeps_observers_read_only_and_receipts_live() -> R<()> {
+    use serde_json::json;
+    let l = lab("h97")?;
+    let id = l.cli(&["create", "history", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    let writer = bind(&l, &id)?;
+    let a = bind(&l, &id)?;
+    let b = bind(&l, &id)?;
+    for peer in [&writer, &a, &b] {
+        assert_eq!(peer.until("role")?["role"], "observer");
+        peer.settled(80)?;
+    }
+    writer.act(json!({"act":"control"}))?;
+    assert_eq!(writer.until("role")?["role"], "controller");
+    a.act(json!({"act":"history"}))?;
+    assert_eq!(a.until("history")?["status"], "empty");
+    let submit = |n: u64, text: &str| -> R<()> {
+        writer.act(json!({"act":"submit","id":n,"text":text}))?;
+        let receipt = writer.until("receipt")?;
+        assert_eq!(receipt["state"], "written", "{receipt}");
+        Ok(())
+    };
+    submit(
+        1,
+        "stty size > before; i=0; while [ $i -lt 100 ]; do echo failed-界-$i; i=$((i+1)); done; echo ready > flag\n",
+    )?;
+    l.file("flag")?;
+    a.settled(100)?;
+    let search = json!({"act":"search","text":"failed-界-","limit":16});
+    a.act(search.clone())?;
+    let first = a.until("history")?;
+    assert_eq!(first["handle"], id);
+    assert_eq!(first["partial"], true);
+    assert_eq!(first["matches"].as_array().unwrap().len(), 16, "{first}");
+    let more =
+        json!({"act":"history","sequence":first["sequence"],"before":first["start"],"limit":8});
+    a.act(more.clone())?;
+    let older = a.until("history")?;
+    assert_eq!(older["sequence"], first["sequence"]);
+    assert_eq!(
+        older["start"].as_u64().unwrap() + 8,
+        first["start"].as_u64().unwrap()
+    );
+    // An independent writer produces more scrollback until we finish measuring.
+    submit(
+        2,
+        "(while test ! -f done; do echo failed-界-stream; sleep 0.02; done) &\n",
+    )?;
+    wait_for("output stream", || {
+        a.next(100).is_ok_and(|e| {
+            e["event"] == "screen" && e["sequence"].as_u64() > first["sequence"].as_u64()
+        })
+    })?;
+    a.act(more)?;
+    assert_eq!(a.until("history")?["status"], "expired");
+    let before = a.screen.borrow().as_ref().unwrap()["sequence"]
+        .as_u64()
+        .unwrap();
+    let mut samples = vec![];
+    for i in 0..20 {
+        a.act(search.clone())?;
+        b.act(json!({"act":"history"}))?;
+        writer.act(json!({"act":"history"}))?;
+        let start = Instant::now();
+        writer.act(json!({"act":"submit","id":3+i,"text":"# still writing\n"}))?;
+        let (mut receipt, mut page) = (false, false);
+        while !receipt || !page {
+            let event = writer.next(2000)?;
+            match event["event"].as_str() {
+                Some("receipt") => {
+                    samples.push(start.elapsed().as_micros());
+                    assert_eq!(event["state"], "written");
+                    receipt = true;
+                }
+                Some("history") => {
+                    assert_eq!(event["status"], "ready");
+                    page = true;
+                }
+                Some("screen") if start.elapsed() < Duration::from_secs(8) => (),
+                _ => panic!("missing page or receipt: {event}"),
+            }
+        }
+        let result = a.until("history")?;
+        assert!(
+            !result["matches"].as_array().unwrap().is_empty(),
+            "{result}"
+        );
+        assert_eq!(b.until("history")?["status"], "ready");
+    }
+    let after = a.screen.borrow().as_ref().unwrap()["sequence"]
+        .as_u64()
+        .unwrap();
+    assert!(after > before, "live observer stalled during paging");
+    println!("history_load_receipt_us={samples:?}");
+    submit(23, "touch done; stty size > after\n")?;
+    assert_eq!(l.file("before")?, l.file("after")?);
+    Ok(())
+}
+
+#[test]
 fn through_the_binding_an_app_sees_the_screen_watch_sees_at_the_same_sequence() -> R<()> {
     let l = lab("bw")?;
     let id = l.cli(&["create", "bound", l.d.to_str().unwrap()])?;
@@ -2752,6 +3761,72 @@ fn through_the_binding_an_app_sees_the_screen_watch_sees_at_the_same_sequence() 
 }
 
 #[test]
+fn through_the_binding_a_missing_update_recovers_observing_without_a_replay() -> R<()> {
+    use kajo_client_core::protocol::{self, RECEIPT, ROWS};
+    use serde_json::json;
+
+    let l = lab("bgap")?;
+    let id = l.cli(&["create", "gap", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    // Keep both directions open. Withhold the receipt and drop just one real
+    // update after the app has control. The next one must reveal the gap.
+    let (skip, requested) = std::sync::mpsc::channel();
+    let (input, mut output) = std::io::pipe()?;
+    let mut old = bind_through(&l, &id, |mut relay| {
+        thread::spawn(move || {
+            while let Ok((kind, seq, bytes)) = protocol::read(&mut relay) {
+                if kind == RECEIPT || (kind == ROWS && requested.try_recv().is_ok()) {
+                    continue;
+                }
+                if output
+                    .write_all(&protocol::frame(kind, seq, &bytes))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        input
+    })?;
+    assert_eq!(old.until("role")?["role"], "observer");
+    old.act(json!({"act":"control"}))?;
+    assert_eq!(old.until("role")?["role"], "controller");
+    let before = old.settled(200)?;
+    let text = "printf x >> executed; printf first; sleep 1; printf '\\nRE%s\\n' COVERED\n";
+    skip.send(())?;
+    old.act(json!({"act":"submit", "id":7, "text":text}))?;
+    assert_eq!(old.until("receipt")?["state"], "may-have-been-sent");
+    let stale = old.until("screen")?;
+    assert_eq!(stale["status"], "last-seen");
+    assert_eq!(stale["sequence"], before["sequence"]);
+    assert_eq!(stale["lines"], before["lines"]);
+    assert!(
+        old.until("disconnected")?["why"]
+            .as_str()
+            .unwrap()
+            .contains("update gap")
+    );
+    assert!(old.relay.as_mut().unwrap().try_wait()?.is_none());
+    assert!(old.act(json!({"act":"control"})).is_err());
+    drop(old);
+
+    let fresh = bind(&l, &id)?;
+    assert_eq!(fresh.until("role")?["role"], "observer");
+    let live = fresh.settled(1500)?;
+    assert_eq!(live["status"], "live");
+    assert!(
+        live["text"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row == "RECOVERED")
+    );
+    settles_to(&l, "executed", "x")?;
+    assert_eq!(submitted(&l, &id)?, text.len() as u64);
+    Ok(())
+}
+
+#[test]
 fn through_the_binding_an_app_takes_control_submits_keeps_control_and_releases() -> R<()> {
     let l = lab("bs")?;
     let id = l.cli(&["create", "submit", l.d.to_str().unwrap()])?;
@@ -2773,6 +3848,20 @@ fn through_the_binding_an_app_takes_control_submits_keeps_control_and_releases()
     );
     assert_eq!(l.file("bound")?, "ok");
     assert_eq!(submitted(&l, &id)?, text.len() as u64);
+    // Same id, even with a different payload: this is evidence about the first
+    // submission, never permission to clear the new text or count another write.
+    b.act(serde_json::json!({"act":"submit", "id":71, "text":"touch repeated\n"}))?;
+    let earlier = b.until("receipt")?;
+    assert_eq!(earlier["repeat"], true, "{earlier}");
+    assert_eq!(earlier["state"], "written");
+    assert_eq!(earlier["written"], text.len());
+    let other = bind(&l, &id)?;
+    assert_eq!(other.until("role")?["role"], "observer");
+    other.act(serde_json::json!({"act":"control"}))?;
+    assert_eq!(other.until("refused")?["reason"], "control-busy");
+    assert_eq!(submitted(&l, &id)?, text.len() as u64);
+    assert!(!l.d.join("repeated").exists());
+    drop(other);
     // The relay holds control for 5 s; the binding renews it while the app has it.
     thread::sleep(Duration::from_secs(6));
     assert_eq!(observed(&l, &id, "controller_active")?, "true");
@@ -3124,7 +4213,8 @@ fn the_mac_app_paints_the_hosts_colours_joined_lines_and_its_cursor_in_kajo_ink(
     // one, paints within a 60 Hz frame.
     let paint = &report["paint"];
     assert_eq!(paint["one_row_painted"], serde_json::json!([1]), "{report}");
-    for screen in ["full_ms", "dense_ms"] {
+    assert_eq!(paint["scroll_painted"], serde_json::json!([1]), "{report}");
+    for screen in ["full_ms", "dense_ms", "scroll_ms"] {
         assert!(
             paint[screen]["p50"].as_f64().unwrap_or(f64::MAX) < 16.7,
             "{report}"
@@ -3133,12 +4223,15 @@ fn the_mac_app_paints_the_hosts_colours_joined_lines_and_its_cursor_in_kajo_ink(
     assert!(report["submit_to_screen_ms"].as_f64().is_some(), "{report}");
     println!(
         "painted in Kajo Ink: this screen p50 {} ms (p99 {}), a dense screen p50 {} ms (p99 {}), \
-         one changed row p50 {} ms (p99 {}), screens as they came p50 {} ms (max {}, {} screens), \
+         dense scroll p50 {} ms (p99 {}), one changed row p50 {} ms (p99 {}), \
+         screens as they came p50 {} ms (max {}, {} screens), \
          warm-up {} ms, submission to screen {} ms",
         paint["full_ms"]["p50"],
         paint["full_ms"]["p99"],
         paint["dense_ms"]["p50"],
         paint["dense_ms"]["p99"],
+        paint["scroll_ms"]["p50"],
+        paint["scroll_ms"]["p99"],
         paint["one_row_ms"]["p50"],
         paint["one_row_ms"]["p99"],
         paint["update_ms"]["p50"],
@@ -3506,6 +4599,7 @@ mod ssh_route {
             .err()
             .ok_or("opened a session with the wrong host key")?;
         assert!(e.to_string().contains("not the pinned one"), "{e}");
+        assert!(e.to_string().contains(r#""retry":"stop""#), "{e}");
         assert!(!l.d.join("ssh-ran").exists(), "the host ran the command");
         Ok(())
     }
@@ -3522,6 +4616,7 @@ mod ssh_route {
             .err()
             .ok_or("opened a session with a key the host does not know")?;
         assert!(e.to_string().contains("refused the key"), "{e}");
+        assert!(e.to_string().contains(r#""retry":"stop""#), "{e}");
         assert!(!l.d.join("ssh-ran").exists(), "the host ran the command");
         Ok(())
     }
@@ -4058,16 +5153,100 @@ mod ssh_route {
             paper > 100 && signal > 10,
             "no text or cursor on screen: {paper} Paper, {signal} Signal"
         );
+        assert_eq!(
+            report["paint"]["scroll_painted"],
+            serde_json::json!([1]),
+            "{report}"
+        );
         println!(
-            "the phone app in the simulator: whole screen p50 {} ms, dense p50 {} ms, one row p50 {} ms, \
-             submission to screen {} ms, warm-up {} ms",
+            "the phone app in the simulator: whole screen p50 {} ms, dense p50 {} ms, \
+             dense scroll p50 {} ms, one row p50 {} ms, submission to screen {} ms, warm-up {} ms",
             report["paint"]["full_ms"]["p50"],
             report["paint"]["dense_ms"]["p50"],
+            report["paint"]["scroll_ms"]["p50"],
             report["paint"]["one_row_ms"]["p50"],
             report["submit_to_screen_ms"],
             report["warm_ms"]
         );
-        Ok(())
+        watch_cursor(&phone, &l, &s)
+    }
+
+    /// Exercise WatchController, not the self-test presenter. No echo and no
+    /// program output between grants: only a role change can repaint the cursor.
+    #[cfg(target_os = "macos")]
+    fn watch_cursor(phone: &str, l: &Lab, ssh: &Sshd) -> R<()> {
+        let id = l.cli(&["create", "cursor", l.d.to_str().unwrap()])?;
+        let _cleanup = Cleanup(l, &id);
+        let desk = bind(l, &id)?;
+        assert_eq!(desk.until("role")?["role"], "observer");
+        desk.act(serde_json::json!({"act":"control"}))?;
+        assert_eq!(desk.until("role")?["role"], "controller");
+        let text = "stty -echo; printf '\\033[2J\\033[3;4H\\033[?25h'; echo ok > quiet; read line; printf '\\033[?25l'; sleep 60\n";
+        desk.act(serde_json::json!({"act":"submit","id":11,"text":text}))?;
+        assert_eq!(desk.until("receipt")?["state"], "written");
+        l.file("quiet")?;
+        let before = desk.settled(200)?;
+        assert_eq!(before["cursor_visible"], true);
+        let proxy = Proxy::to(ssh.port)?;
+        let log = l.d.join("watch.log");
+        let mut launch = Command::new("xcrun")
+            .args([
+                "simctl",
+                "launch",
+                "--console",
+                "--terminate-running-process",
+                phone,
+                "app.kajo.phone",
+                "--watch-probe",
+                &id,
+            ])
+            .arg(format!("127.0.0.1:{}", proxy.port))
+            .args([&ssh.user, &ssh.key_file, &ssh.host_key])
+            .arg(relay_command(l))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(fs::File::create(&log)?)
+            .spawn()?;
+        let check = (|| -> R<()> {
+            let mut phase = |name: &str| -> R<()> {
+                let said = || fs::read_to_string(&log).unwrap_or_default();
+                wait_up_to(name, Duration::from_secs(20), || {
+                    said().contains(name) || matches!(launch.try_wait(), Ok(Some(_)))
+                })?;
+                if !said().contains(name) {
+                    return Err(format!("expected {name}: {}", said()).into());
+                }
+                Ok(())
+            };
+            phase("watch: busy")?;
+            desk.act(serde_json::json!({"act":"release"}))?;
+            if desk.until("role")?["role"] != "observer" {
+                return Err("desk did not release control".into());
+            }
+            fs::write(format!("{}.released", ssh.key_file), b"ok")?;
+            phase("watch: cut")?;
+            if desk.settled(100)?["sequence"] != before["sequence"] {
+                return Err("terminal output changed during the cursor probe".into());
+            }
+            proxy.cut_connections();
+            phase("watch: final")?;
+            assert_eq!(desk.settled(100)?["cursor_visible"], false);
+            l.cli(&["stop", &id])?;
+            phase("watch: passed")?;
+            wait_for("the watch probe to exit", || {
+                matches!(launch.try_wait(), Ok(Some(_)))
+            })?;
+            println!(
+                "watch: busy, grant, release, loss, reattach, hidden cursor and final screen matched control and announcements"
+            );
+            Ok(())
+        })();
+        if check.is_err() {
+            within(Command::new("xcrun").args(["simctl", "terminate", phone, "app.kajo.phone"]));
+            let _ = launch.kill();
+        }
+        let _ = launch.wait();
+        check
     }
 
     /// A running app, its standard error read line by line as it comes; stopped if a

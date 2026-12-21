@@ -7,6 +7,7 @@
 //! the transitions s+1..n received on the current attachment. Anything else leaves the
 //! last good grid untouched and labels it last seen.
 use crate::{protocol::*, wire};
+use std::sync::Arc;
 
 /// What the client may say about the grid it holds.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,6 +24,21 @@ pub enum Status {
     LastSeen { seq: u64, why: String },
     /// The attachment was lost or refused before any screen arrived.
     Unavailable { why: String },
+}
+
+impl Status {
+    /// The common screen fields for watch and native clients. The caller
+    /// sanitizes the diagnostic for its display.
+    pub fn fields(&self) -> (&'static str, Option<u64>, Option<&str>) {
+        match self {
+            Self::Disconnected => ("disconnected", None, None),
+            Self::Synchronizing => ("synchronizing", None, None),
+            Self::Live { seq } => ("live", Some(*seq), None),
+            Self::Ended { seq } => ("ended", Some(*seq), None),
+            Self::LastSeen { seq, why } => ("last-seen", Some(*seq), Some(why)),
+            Self::Unavailable { why } => ("unavailable", None, Some(why)),
+        }
+    }
 }
 
 /// Why a frame was not applied. The grid is unchanged in every case.
@@ -44,6 +60,8 @@ pub struct Replica {
     seq: u64,
     updates: u64,
     grid: wire::View,
+    // Created only when a painter asks. Keep one decoded row per position.
+    painted: Vec<Option<Arc<PaintedRow>>>,
 }
 
 impl Replica {
@@ -52,6 +70,23 @@ impl Replica {
     }
     pub fn grid(&self) -> &wire::View {
         &self.grid
+    }
+    /// One immutable cut. Unread updates invalidate rows, but never queue
+    /// decoded screens. The consumer can build its event after releasing the lock.
+    pub fn painted_rows(&mut self) -> Vec<Arc<PaintedRow>> {
+        let grid = &self.grid;
+        self.painted.resize_with(grid.rows.len(), || None);
+        self.painted
+            .iter_mut()
+            .zip(&grid.rows)
+            .map(|(slot, bytes)| {
+                Arc::clone(
+                    slot.get_or_insert_with(|| {
+                        Arc::new(PaintedRow::from_cells(bytes, grid.meta[0]))
+                    }),
+                )
+            })
+            .collect()
     }
     /// The host sequence of the whole viewport this attachment started from.
     pub fn first_sequence(&self) -> Option<u64> {
@@ -109,6 +144,7 @@ impl Replica {
                 return self.fail(format!("invalid initial viewport: {e}"));
             }
             self.grid = fresh;
+            self.painted.clear();
             self.bootstrap = seq;
             self.seq = seq;
             self.updates = 0;
@@ -125,8 +161,17 @@ impl Replica {
                     return self.fail(format!("update gap: had {}, got {seq}", self.seq));
                 }
                 // `apply` validates the whole update before it changes the grid.
-                if let Err(e) = self.grid.apply(payload) {
-                    return self.fail(format!("invalid update: {e}"));
+                let mut changed = match self.grid.apply_tracked(payload) {
+                    Ok(mask) => mask,
+                    Err(e) => return self.fail(format!("invalid update: {e}")),
+                };
+                if self.painted.len() != self.grid.rows.len() {
+                    self.painted.clear();
+                } else {
+                    while changed != 0 {
+                        self.painted[changed.trailing_zeros() as usize] = None;
+                        changed &= changed - 1;
+                    }
                 }
                 self.seq = seq;
                 self.updates += 1;
@@ -175,33 +220,12 @@ impl Replica {
 /// The grid as text, one string per row: wide characters once, their spacer cells
 /// skipped, empty cells as spaces. For checks and accessibility, not for painting.
 pub fn text(grid: &wire::View) -> Vec<String> {
-    grid.rows
-        .iter()
-        .map(|row| {
-            let mut line = String::new();
-            let _ = wire::read_cells(row, grid.meta[0], |_, width, _, g, _, _| {
-                // Ghostty cell widths: 0 narrow, 1 wide, 2 spacer tail, 3 spacer head.
-                if width < 2 {
-                    line.push_str(if g.is_empty() { " " } else { g });
-                }
-            });
-            line.trim_end().to_owned()
-        })
-        .collect()
+    Rows::collect::<true, false, false>(grid).text
 }
 
 /// Each row's cell widths as digits (0 narrow, 1 wide, 2 spacer tail, 3 spacer head).
 pub fn widths(grid: &wire::View) -> Vec<String> {
-    grid.rows
-        .iter()
-        .map(|row| {
-            let mut w = String::new();
-            let _ = wire::read_cells(row, grid.meta[0], |_, width, _, _, _, _| {
-                w.push(char::from(b'0' + width.min(9)))
-            });
-            w
-        })
-        .collect()
+    Rows::collect::<false, true, false>(grid).widths
 }
 
 /// A stretch of one row's cells that look alike, for painting: same flags and colours.
@@ -218,6 +242,7 @@ pub struct Run {
     /// The cell's style flags as the host sends them: bit 0 bold, 1 italic, 2 faint,
     /// 3 blink, 4 inverse, 5 invisible, 6 strikethrough, 7 overline; bits 8 to 10 the
     /// underline style (1 single, 2 double, 3 curly, 4 dotted, 5 dashed).
+    /// Bit 15 at column zero means the row soft-wraps to the next one.
     pub flags: u16,
     /// Colour overrides; `None` is the painter's own foreground or background.
     pub fg: Option<[u8; 3]>,
@@ -227,38 +252,169 @@ pub struct Run {
 /// Each row as runs, left to right. Cells that show nothing (empty, unstyled, on the
 /// default background) and the spacer cells of wide characters have no run.
 pub fn runs(grid: &wire::View) -> Vec<Vec<Run>> {
-    grid.rows
-        .iter()
-        .map(|row| {
-            let mut runs: Vec<Run> = Vec::new();
-            let _ = wire::read_cells(row, grid.meta[0], |x, width, flags, g, fg, bg| {
-                // Ghostty cell widths: 0 narrow, 1 wide, 2 spacer tail, 3 spacer head.
-                if width >= 2 || (g.is_empty() && flags == 0 && bg.is_none()) {
-                    return;
+    Rows::collect::<false, false, true>(grid).lines
+}
+
+/// Presentations of the same validated grid, decoded together. Watch needs
+/// text and widths; the native binding also needs styled runs.
+#[derive(Default)]
+pub struct Rows {
+    pub text: Vec<String>,
+    pub widths: Vec<String>,
+    pub lines: Vec<Vec<Run>>,
+}
+
+pub struct PaintedRow {
+    pub text: String,
+    pub widths: String,
+    pub runs: Vec<Run>,
+}
+
+impl PaintedRow {
+    /// Visit each painted unit at its host column and width. A run with
+    /// a span is indivisible, even when it contains several Unicode scalars.
+    pub fn visit_units(&self, mut visit: impl FnMut(&Run, usize, usize, &str)) {
+        for run in &self.runs {
+            if let Some(span) = run.span {
+                visit(run, run.x.into(), span.into(), &run.text);
+            } else {
+                for (i, c) in run.text.chars().enumerate() {
+                    visit(run, run.x as usize + i, 1, c.encode_utf8(&mut [0; 4]));
                 }
-                let text = if g.is_empty() { " " } else { g };
-                let unit = width == 1 || text.chars().count() > 1;
-                if !unit
-                    && let Some(last) = runs.last_mut()
-                    && last.span.is_none()
-                    && (last.flags, last.fg, last.bg) == (flags, fg, bg)
-                    && usize::from(last.x) + last.text.chars().count() == usize::from(x)
-                {
-                    last.text.push_str(text);
-                    return;
-                }
-                runs.push(Run {
-                    x,
-                    text: text.to_owned(),
-                    span: unit.then_some(u16::from(width) + 1),
-                    flags,
-                    fg,
-                    bg,
-                });
-            });
-            runs
-        })
-        .collect()
+            }
+        }
+    }
+
+    pub fn wraps(&self) -> bool {
+        self.runs
+            .first()
+            .is_some_and(|run| run.x == 0 && run.flags & 0x8000 != 0)
+    }
+
+    /// Omitted cells and concealed glyphs leave gaps, not clipboard text.
+    pub fn copy_columns(&self, columns: std::ops::Range<usize>, continues: bool) -> String {
+        if columns.is_empty() {
+            return String::new();
+        }
+        let mut next = columns.start;
+        let mut text = String::new();
+        self.visit_units(|run, x, width, glyph| {
+            if x < columns.end && x + width > columns.start && run.flags & 32 == 0 {
+                text.extend(std::iter::repeat_n(' ', x.saturating_sub(next)));
+                text.push_str(glyph);
+                next = x + width;
+            }
+        });
+        if continues && self.wraps() && columns.end >= self.widths.len() {
+            // A blank before a wrap still separates words. A spacer at
+            // the right margin for a wide glyph on the next row does not.
+            text.extend(
+                self.widths
+                    .bytes()
+                    .skip(next)
+                    .filter(|&w| w != b'3')
+                    .map(|_| ' '),
+            );
+        } else {
+            text.truncate(text.trim_end_matches(' ').len());
+        }
+        text
+    }
+
+    fn from_cells(bytes: &[u8], columns: u16) -> Self {
+        decode_row::<true, true, true>(bytes, columns)
+    }
+
+    /// Decode one damaged row of a local execution's validated presentation.
+    pub fn at(grid: &wire::View, y: usize) -> Option<Self> {
+        grid.rows
+            .get(y)
+            .map(|row| Self::from_cells(row, grid.meta[0]))
+    }
+}
+
+fn decode_row<const TEXT: bool, const WIDTHS: bool, const PAINT: bool>(
+    row: &[u8],
+    cols: u16,
+) -> PaintedRow {
+    let mut line = String::with_capacity(if TEXT { cols.into() } else { 0 });
+    let mut widths = String::with_capacity(if WIDTHS { cols.into() } else { 0 });
+    let mut runs: Vec<Run> = Vec::new();
+    let mut adjacent = false;
+    let _ = wire::read_cells(row, cols, |x, width, flags, g, fg, bg| {
+        if WIDTHS {
+            widths.push(char::from(b'0' + width));
+        }
+        let text = if g.is_empty() { " " } else { g };
+        if TEXT && width < 2 {
+            line.push_str(text);
+        }
+        if !PAINT || width >= 2 || (g.is_empty() && flags == 0 && bg.is_none()) {
+            adjacent = false;
+            return;
+        }
+        // read_cells visits consecutive columns. Skips and indivisible
+        // graphemes break a run; never rescan its growing UTF-8 text.
+        let unit = width == 1 || text.chars().nth(1).is_some();
+        if adjacent
+            && !unit
+            && let Some(last) = runs.last_mut()
+            && (last.flags, last.fg, last.bg) == (flags, fg, bg)
+        {
+            last.text.push_str(text);
+            return;
+        }
+        adjacent = !unit;
+        runs.push(Run {
+            x,
+            text: text.to_owned(),
+            span: unit.then_some(u16::from(width) + 1),
+            flags,
+            fg,
+            bg,
+        });
+    });
+
+    if TEXT {
+        line.truncate(line.trim_end().len());
+    }
+    PaintedRow {
+        text: line,
+        widths,
+        runs,
+    }
+}
+
+impl Rows {
+    pub fn plain(grid: &wire::View) -> Self {
+        Self::collect::<true, true, false>(grid)
+    }
+
+    pub fn painted(grid: &wire::View) -> Self {
+        Self::collect::<true, true, true>(grid)
+    }
+
+    fn collect<const TEXT: bool, const WIDTHS: bool, const PAINT: bool>(grid: &wire::View) -> Self {
+        let cols = grid.meta[0];
+        let mut rows = Self::default();
+        for row in &grid.rows {
+            let PaintedRow {
+                text: line,
+                widths,
+                runs,
+            } = decode_row::<TEXT, WIDTHS, PAINT>(row, cols);
+            if TEXT {
+                rows.text.push(line);
+            }
+            if WIDTHS {
+                rows.widths.push(widths);
+            }
+            if PAINT {
+                rows.lines.push(runs);
+            }
+        }
+        rows
+    }
 }
 
 #[cfg(test)]
@@ -291,6 +447,24 @@ mod tests {
         r.frame(g, ROWS, start, &frame(&[(0, "ab"), (1, "cd")]))
             .unwrap();
         (r, g)
+    }
+
+    #[test]
+    fn painted_rows_follow_unread_changes_and_new_attachments() {
+        let (mut r, g) = live(5);
+        let old = r.painted_rows();
+        r.frame(g, ROWS, 6, &frame(&[(0, "ef")])).unwrap();
+        r.frame(g, ROWS, 7, &frame(&[(1, "cd")])).unwrap();
+        let next = r.painted_rows();
+        assert_eq!(next[0].text, "ef");
+        assert_eq!(old[0].text, "ab");
+        assert!(Arc::ptr_eq(&old[1], &next[1]));
+        assert!(r.frame(g, ROWS, 9, &frame(&[(0, "gh")])).is_err());
+        assert!(Arc::ptr_eq(&next[0], &r.painted_rows()[0]));
+        let fresh = r.attach();
+        r.frame(fresh, ROWS, 11, &frame(&[(0, "ij"), (1, "kl")]))
+            .unwrap();
+        assert_eq!(r.painted_rows()[1].text, "kl");
     }
 
     #[test]
@@ -490,6 +664,41 @@ mod tests {
     }
 
     #[test]
+    fn copying_a_soft_wrap_keeps_word_boundaries_but_not_wide_spacers() {
+        let grid = styled(&[
+            (0, 0x8000, "x", None, None),
+            (0, 0, "", None, None),
+            (0, 32, "S", None, None),
+            (3, 0, "", None, None),
+        ]);
+        let row = PaintedRow::at(&grid, 0).unwrap();
+        assert_eq!(row.copy_columns(0..4, true), "x  ");
+        assert_eq!(row.copy_columns(0..4, false), "x");
+        assert_eq!(row.copy_columns(0..1, false), "x");
+    }
+
+    #[test]
+    fn copying_host_columns_keeps_whole_clusters_and_only_visible_text() {
+        let grid = styled(&[
+            (0, 0x8000, "a", None, None),
+            (1, 0, "界", None, None),
+            (2, 0, "", None, None),
+            (0, 0, "e\u{301}", None, None),
+            (0, 0, "", None, None),
+            (0, 32, "S", None, None),
+            (0, 0, "b", None, None),
+            (0, 0, "c", None, None),
+            (0, 0, "", None, None),
+        ]);
+        let row = PaintedRow::at(&grid, 0).unwrap();
+        assert!(row.wraps());
+        assert_eq!(row.copy_columns(1..2, false), "界");
+        assert_eq!(row.copy_columns(2..7, false), "界e\u{301}  b");
+        assert_eq!(row.copy_columns(7..9, false), "c");
+        assert_eq!(row.copy_columns(3..6, false), "e\u{301}");
+    }
+
+    #[test]
     fn wide_characters_appear_once_in_the_text() {
         let mut row = vec![];
         for (w, g) in [(1u8, "界"), (2, ""), (0, "e\u{301}")] {
@@ -530,6 +739,38 @@ mod tests {
         v.apply(&wire::delta([cols, 1, 0, 0, 0, 0, 0, 0, 0, 0], &[(0, row)]))
             .unwrap();
         v
+    }
+
+    #[test]
+    fn run_boundaries_follow_cells_not_utf8_bytes_or_invisible_gaps() {
+        let grid = styled(&[
+            (0, 0, "é", None, None),
+            (0, 0, "λ", None, None),
+            (0, 0, "", None, None),
+            (0, 0, "x", None, None),
+            (0, 0, "e\u{301}", None, None),
+            (0, 0, "z", None, None),
+            (3, 0, "", None, None),
+            (0, 0, "q", None, None),
+            (0, 0, "", None, None),
+        ]);
+        assert_eq!(text(&grid), ["éλ xe\u{301}zq"]);
+        assert_eq!(widths(&grid), ["000000300"]);
+        let lines = runs(&grid);
+        let positions: Vec<_> = lines[0]
+            .iter()
+            .map(|r| (r.x, r.text.as_str(), r.span))
+            .collect();
+        assert_eq!(
+            positions,
+            [
+                (0, "éλ", None),
+                (3, "x", None),
+                (4, "e\u{301}", Some(1)),
+                (5, "z", None),
+                (7, "q", None),
+            ]
+        );
     }
 
     #[test]

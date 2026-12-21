@@ -61,11 +61,34 @@ fn xdo(args: &[&str]) -> Output {
 }
 
 fn visible_window(title: &str) -> Option<String> {
-    let output = xdo(&["search", "--onlyvisible", "--name", title]);
-    String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .next()
-        .map(str::to_owned)
+    // On Fedora, xdotool search can see a stale WM_NAME when GTK sets
+    // a title containing an em dash. getwindowname reads _NET_WM_NAME.
+    // Probes use literal titles (^title$) or literal prefixes (^prefix).
+    let expected = title.strip_prefix('^').expect("anchored window title");
+    wait_for("readable X11 window titles", || {
+        let windows = xdo(&["search", "--onlyvisible", "--name", ".*"]);
+        if !windows.status.success() || windows.stdout.is_empty() {
+            return None;
+        }
+        for id in std::str::from_utf8(&windows.stdout).ok()?.lines() {
+            let name = xdo(&["getwindowname", id]);
+            if !name.status.success() {
+                // A window can disappear mid-query. Enumerate again
+                // rather than treating an unreadable title as absence.
+                return None;
+            }
+            let text = std::str::from_utf8(&name.stdout).ok()?;
+            let actual = text.trim_end_matches('\n');
+            let matches = match expected.strip_suffix('$') {
+                Some(exact) => actual == exact,
+                None => actual.starts_with(expected),
+            };
+            if matches {
+                return Some(Some(id.to_owned()));
+            }
+        }
+        Some(None)
+    })
 }
 
 fn keys(args: &[&str]) {
@@ -907,11 +930,7 @@ fn real_keyboard_pty_vim_resize_and_worktree_switch() {
 
     keys(&["key", "ctrl+shift+a"]);
     let dialog = wait_for("reviewable agent launch dialog", || {
-        let output = xdo(&["search", "--onlyvisible", "--name", "^Start an agent$"]);
-        String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .next()
-            .map(str::to_owned)
+        visible_window("^Start an agent$")
     });
     keys(&["windowfocus", "--sync", &dialog]);
     keys(&["mousemove", "--window", &dialog, "110", "155", "click", "1"]);
@@ -969,19 +988,12 @@ fn real_keyboard_pty_vim_resize_and_worktree_switch() {
     );
     keys(&["key", "ctrl+shift+s"]);
     let sessions = wait_for("Agent Sessions dialog", || {
-        let output = xdo(&["search", "--onlyvisible", "--name", "^Agent Sessions$"]);
-        String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .next()
-            .map(str::to_owned)
+        visible_window("^Agent Sessions$")
     });
     keys(&["windowfocus", "--sync", &sessions]);
     keys(&["key", "Return"]);
     wait_for("jump closes the Agent Sessions dialog", || {
-        (!xdo(&["search", "--onlyvisible", "--name", "^Agent Sessions$"])
-            .status
-            .success())
-        .then_some(())
+        visible_window("^Agent Sessions$").is_none().then_some(())
     });
     keys(&["windowfocus", "--sync", &window]);
     send("session picker jump");

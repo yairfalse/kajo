@@ -1,0 +1,1237 @@
+import AppKit
+
+enum PaneFlood: String {
+    case immediate = "--pane-flood-child"
+    case lag = "--pane-lag-child"
+    case backlog = "--pane-backlog-child"
+    case late = "--pane-late-child"
+
+    func minimumWait(after keys: Int) -> UInt64 {
+        switch self {
+        case .immediate: 0
+        case .lag: 4_000_000
+        case .backlog: 1_000_000
+        // Alternate the two observed readable-to-read delays during scrolling.
+        case .late: keys.isMultiple(of: 2) ? 1_968_000 : 4_568_000
+        }
+    }
+}
+
+// Disposable foreground program for --native-load=same. One writer owns
+// the whole stream: scrolling output cannot split an echo escape sequence.
+func runPaneFloodChild(_ child: PaneFlood) throws {
+    let backlog = child == .backlog || child == .late
+    let lag = child == .lag
+    var mode = termios()
+    guard tcgetattr(STDIN_FILENO, &mode) == 0, mode.c_lflag & tcflag_t(ICANON | ECHO) == 0,
+          isatty(STDOUT_FILENO) == 1 else { throw KajoError("Expected the probe PTY") }
+    let output = FileHandle.standardOutput
+    try output.write(contentsOf: Data("\u{1b}[2J\u{1b}[Hready\u{1b}[2;r\u{1b}[2;1H".utf8))
+    var line = 0, echo = ""
+    var pending: UInt64?
+    let end = ContinuousClock.now.advanced(by: .seconds(15))
+    while ContinuousClock.now < end {
+        var readable: UInt64?
+        if backlog, let since = pending {
+            // Keep scrolling while the key sits unread on the PTY.
+            if DispatchTime.now().uptimeNanoseconds - since >= child.minimumWait(after: echo.utf8.count) {
+                readable = since
+                pending = nil
+            }
+        } else if lag || backlog {
+            // Model a busy program finishing output before servicing a key.
+            // Poll rather than read so the byte stays on the PTY throughout.
+            var fd = pollfd(fd: STDIN_FILENO, events: Int16(POLLIN), revents: 0)
+            let result = Darwin.poll(&fd, 1, 0)
+            guard result >= 0 else { throw KajoError("Flood poll failed") }
+            if result > 0 {
+                guard fd.revents == POLLIN else { throw KajoError("Lost probe input") }
+                if backlog {
+                    pending = DispatchTime.now().uptimeNanoseconds
+                } else {
+                    readable = DispatchTime.now().uptimeNanoseconds
+                    line += 1
+                    try output.write(contentsOf: Data("\(line)\n".utf8))
+                    Thread.sleep(forTimeInterval: 0.004)
+                }
+            }
+        }
+        var byte: UInt8 = 0
+        let n = (lag || backlog) && readable == nil ? 0 : Darwin.read(STDIN_FILENO, &byte, 1)
+        let received = DispatchTime.now().uptimeNanoseconds
+        guard n >= 0, readable == nil || n == 1 else { throw KajoError("Flood read failed") }
+        var batch = ""
+        if n == 1 {
+            guard byte == 120, echo.count < 40 else { throw KajoError("Unexpected probe input") }
+            echo.append("x")
+            // A read may end mid-timestamp. Erase the previous terminator
+            // before the new prefix so only a complete header can match.
+            let stamp = readable.map { "\($0):\(received)" } ?? String(received)
+            batch = "\u{1b}7\u{1b}[H\u{1b}[2K\(echo) \(stamp);\u{1b}8"
+        }
+        for _ in 0..<128 {
+            line += 1
+            batch += "\(line)\n"
+        }
+        try output.write(contentsOf: Data(batch.utf8))
+    }
+}
+
+func checkEchoDraws() throws {
+    let start = ContinuousClock.now
+    var draws = EchoDraws()
+    for (delay, expected) in [(5, true), (8, false)] {
+        draws.submitted(true, direct: true, at: start)
+        let response = start.advanced(by: .milliseconds(delay))
+        guard draws.take(at: start.advanced(by: .milliseconds(2))),
+              draws.take(at: response) == expected, !draws.pending, !draws.take(at: response) else {
+            throw KajoError("Incorrect fast draw for a reader delayed by \(delay) ms")
+        }
+    }
+    for (delay, expected) in [(2, true), (8, false)] {
+        draws.submitted(true, direct: true, at: start)
+        guard draws.take(at: start),
+              draws.take(at: start.advanced(by: .milliseconds(1)), reserve: .early),
+              draws.take(at: start.advanced(by: .milliseconds(delay)), reserve: .early) == expected,
+              !draws.pending else { throw KajoError("Flood recheck renewed the draw window") }
+    }
+    for (delay, expected) in [(6, true), (8, false)] {
+        draws.submitted(true, direct: true, at: start)
+        guard draws.take(at: start),
+              draws.take(at: start.advanced(by: .milliseconds(1)), reserve: .early),
+              draws.take(at: start.advanced(by: .milliseconds(2)), reserve: .late),
+              draws.take(at: start.advanced(by: .milliseconds(delay)), reserve: .late) == expected,
+              !draws.pending else { throw KajoError("Incorrect late flood draw or renewed window") }
+    }
+    // A previous write's late check can precede this write's early one.
+    draws.submitted(true, direct: true, at: start)
+    guard draws.take(at: start),
+          draws.take(at: start.advanced(by: .microseconds(700)), reserve: .late),
+          draws.take(at: start.advanced(by: .milliseconds(1)), reserve: .early),
+          draws.take(at: start.advanced(by: .milliseconds(2)), reserve: .late),
+          !draws.pending else { throw KajoError("Overlapping writes lost or renewed a draw") }
+    draws.submitted(true, direct: false, at: start)
+    guard draws.take(at: start), !draws.take(at: start) else { throw KajoError("Hosted follow-up") }
+    draws.submitted(true, direct: true, at: start)
+    draws.submitted(false, direct: true, at: start)
+    guard !draws.pending else { throw KajoError("Rejected input left a fast draw") }
+    print("PASS one direct follow-up at 5 ms, expired at 8 ms; no hosted follow-up")
+}
+
+extension KajoApp {
+    func runNativeProbe(_ window: NSWindow) {
+        NSApplication.shared.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+        Task { @MainActor in
+            var result: Int32 = 0
+            do {
+                if Probe.current == .reference {
+                    try await verifyReference(window)
+                } else if let load = Probe.nativeLoad {
+                    try await verifyLoad(window, load)
+                } else {
+                    try await verifyNative(window)
+                    try checkBurstDrawing()
+                    try await verifyHosted(window)
+                }
+            } catch {
+                fputs("FAIL native terminal: \(error); \(model.terminals.active?.failure ?? "")\n", stderr)
+                result = 1
+            }
+            model.terminals.stopAll()
+            let code = result
+            PaneWorker.exits.notify(queue: .main) { exit(code) }
+        }
+    }
+
+    private func wait(_ what: String, until ready: () throws -> Bool) async throws {
+        let end = ContinuousClock.now.advanced(by: .seconds(8))
+        while try !ready() {
+            if ContinuousClock.now >= end { throw KajoError("Timed out: \(what)") }
+            try await Task.sleep(for: .milliseconds(2))
+        }
+    }
+
+    private func verifyReference(_ window: NSWindow) async throws {
+        guard let session = model.terminals.active, let start = Self.mainStarted else {
+            throw KajoError("No reference shell")
+        }
+        let terminal = session.terminal
+        try await wait("SwiftTerm prompt") {
+            session.hasOutput && terminal.isOnScreen && window.firstResponder === terminal
+                && String(decoding: terminal.getBufferAsData(), as: UTF8.self).contains("%")
+        }
+        print("SwiftTerm main to visible prompt check \(Int(Date().timeIntervalSince(start) * 1000)) ms")
+        terminal.send(txt: "PS1='K> '; unset RPROMPT; setopt COMBINING_CHARS; printf '\\033[2J\\033[H'\r")
+        try await wait("SwiftTerm clean prompt") {
+            let text = String(decoding: terminal.getBufferAsData(), as: UTF8.self)
+            return text.contains("K>") && !text.contains("PS1=")
+        }
+        print("reference-us: sample first-output frame (cumulative)")
+        let times = try await terminal.measureEcho(prompt: "K> ")
+        print(String(format: "SwiftTerm echo n=20: median %.3f ms, p95 %.3f ms", times[10], times[18]))
+        let before = DispatchTime.now().uptimeNanoseconds
+        terminal.send(txt: "\u{15}seq 1 50000 && printf 'finished-%d\\n' 42\r")
+        try await wait("SwiftTerm scroll") {
+            let text = String(decoding: terminal.getBufferAsData(), as: UTF8.self)
+            return text.contains("49999") && text.contains("50000") && text.contains("finished-42")
+        }
+        print("SwiftTerm 50000 lines through buffer read \(Double(DispatchTime.now().uptimeNanoseconds - before)/1e6) ms")
+        try await idleCPU()
+    }
+
+    private func checkWraps(_ pane: GhostPane, _ board: NSPasteboard) async throws {
+        guard let columns = pane.cut?.screen.columns else { throw KajoError("No grid") }
+        let expected = String(repeating: "0", count: columns)
+        pane.text("printf '\\r%0\(columns)djoin\\n%0\(columns)d\\nend-%d\\n' 0 0 42\r")
+        try await wait("wrap sample") { pane.content.contains("end-42") }
+        let sample = expected + "join\n" + expected + "\nend-42"
+        guard pane.find(sample, forward: true) else { throw KajoError("Soft wrap or full-width hard break lost") }
+        pane.copySelection(to: board)
+        guard board.string(forType: .string) == sample else { throw KajoError("Copy changed line breaks") }
+        print("PASS soft wrap and full-width hard break in find and copy")
+    }
+
+    // Reached from the visible SwiftUI result pane, not the inspector's
+    // background completion. This is a view update, not display scanout.
+    private static var observedInspector: UUID?
+    private static var inspections = 0
+
+    static func observeInspector(_ id: UUID) {
+        guard observedInspector != id else { return }
+        observedInspector = id
+        inspections += 1
+    }
+
+    // Hold AppKit deliberately: the worker must still decode several
+    // successive frames and the view must catch up when released.
+    private func checkHandoff(_ pane: GhostPane) async throws {
+        // Let startup, resize and any shell title hook finish first.
+        pane.text("printf 'handoff-%d\\n' 42; read -r gate && seq 1 200000 && printf 'drained-%d\\n' 42\r")
+        try await wait("handoff gate") { pane.atRequestedSize && pane.presented && pane.content.contains("handoff-42") }
+        pane.worker.beginProbe()
+        let previous = pane.cut?.id
+        pane.text("go\r")
+        let limit = ContinuousClock.now.advanced(by: .seconds(1))
+        while pane.worker.probeStats.handoffs < 5 && ContinuousClock.now < limit {
+            usleep(1000)
+        }
+        let after = pane.worker.probeStats
+        let count = after.handoffs
+        guard count >= 5, after.replaced >= 4, pane.cut?.id == previous else {
+            throw KajoError("PTY stalled behind AppKit after \(count) completed handoffs")
+        }
+        try await wait("screen after blocked presentation") {
+            pane.presented && pane.content.contains("199999\n200000\ndrained-42")
+        }
+        print("PASS PTY decoded \(count) frames while AppKit was held and displayed the final rows")
+    }
+
+    private func verifyFixedOutput(_ window: NSWindow) async throws {
+        guard let pane = model.terminals.active?.native else { throw KajoError("No native pane") }
+        try await wait("visible shell") {
+            pane.presented && pane.content.contains("%") && window.occlusionState.contains(.visible)
+        }
+        guard let grid = pane.cut?.screen else { throw KajoError("Missing shell grid") }
+        func usage() throws -> rusage {
+            var value = rusage()
+            guard getrusage(RUSAGE_SELF, &value) == 0 else { throw KajoError("No process CPU data") }
+            return value
+        }
+        func micros(_ t: timeval) -> Int { t.tv_sec * 1_000_000 + Int(t.tv_usec) }
+        let draws = pane.traceCount
+        let before = try usage()
+        let start = DispatchTime.now().uptimeNanoseconds
+        pane.text("/usr/bin/seq -f '%.0f' 1 1000000 && printf 'finished-%d\\n' 42\r")
+        try await wait("one million lines through draw") {
+            pane.presented && pane.content.contains("999999\n1000000\nfinished-42")
+        }
+        let elapsed = DispatchTime.now().uptimeNanoseconds - start
+        let after = try usage()
+        guard window.occlusionState.contains(.visible), pane.traceCount > draws,
+              pane.cut?.screen.columns == grid.columns, pane.cut?.screen.rows == grid.rows else {
+            throw KajoError("Lost visible fixed grid")
+        }
+        print("fixed grid \(grid.columns)x\(grid.rows) lines 1000000 wall-us \(elapsed / 1000) "
+              + "user-us \(micros(after.ru_utime) - micros(before.ru_utime)) "
+              + "system-us \(micros(after.ru_stime) - micros(before.ru_stime)) draws \(pane.traceCount - draws)")
+    }
+
+    // Measure timer wake separately from dispatch to the main actor.
+    private func inputSlot(_ due: UInt64) async -> UInt64 {
+        let timer = DispatchSource.makeTimerSource(flags: .strict, queue: .global(qos: .userInitiated))
+        defer { timer.cancel() }
+        return await withCheckedContinuation { tick in
+            timer.setEventHandler { tick.resume(returning: DispatchTime.now().uptimeNanoseconds) }
+            timer.schedule(deadline: DispatchTime(uptimeNanoseconds: due), leeway: .nanoseconds(0))
+            timer.activate()
+        }
+    }
+
+    private func verifySamePane(_ window: NSWindow, load: String) async throws {
+        guard let pane = model.terminals.active?.native, let executable = Bundle.main.executableURL else {
+            throw KajoError("Missing probe pane or executable")
+        }
+        try await wait("sized shell") { pane.atRequestedSize && pane.presented && pane.content.contains("%") }
+        let child: PaneFlood = switch load {
+        case "late", "interrupt": .late
+        case "backlog": .backlog
+        case "lag": .lag
+        default: .immediate
+        }
+        let lag = child != .immediate
+        guard let grid = pane.cut?.screen, grid.columns >= (lag ? 84 : 64), grid.rows >= 5,
+              !executable.path.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains)
+        else { throw KajoError("Invalid probe grid or path") }
+        enum SampleFailure: Error { case interrupted(String) }
+        let interrupt = load == "interrupt"
+        func sameGrid() -> Bool {
+            pane.cut?.screen.columns == grid.columns && pane.cut?.screen.rows == grid.rows
+        }
+        func visible() -> Bool {
+            window.isKeyWindow && window.occlusionState.contains(.visible) && window.firstResponder === pane
+                && pane.window === window && !pane.isHiddenOrHasHiddenAncestor && sameGrid()
+        }
+        func requireForeground(_ phase: @autoclosure () -> String) throws {
+            guard visible() else {
+                throw SampleFailure.interrupted("\(phase()): key \(window.isKeyWindow), "
+                    + "visible \(window.occlusionState.contains(.visible)), focused \(window.firstResponder === pane), "
+                    + "mounted \(pane.window === window), hidden \(pane.isHiddenOrHasHiddenAncestor), "
+                    + "same grid \(sameGrid())")
+            }
+        }
+        try requireForeground("flood startup")
+        let path = executable.path.replacingOccurrences(of: "'", with: "'\\''")
+        pane.text("stty -icanon -echo min 0 time 0 && exec '\(path)' \(child.rawValue)\r")
+        func line(_ frame: ScreenFrame) -> Int? {
+            frame.text.dropFirst().dropLast().reversed().lazy.compactMap { Int($0) }.first
+        }
+        try await wait("scroll below echo") {
+            try requireForeground("scroll below echo")
+            guard let frame = pane.cut else { return false }
+            return frame.text.first == "ready" && (line(frame) ?? 0) > 10000
+        }
+        try await Task.sleep(for: .milliseconds(300))
+        try requireForeground("flood warmup")
+        guard let initial = pane.cut, var previous = line(initial) else { throw KajoError("No line counter") }
+        let deadline = load == "deadline"
+        let drawStages = load != "same"
+        if !interrupt {
+            let schedule = deadline ? "slot_us=97000 phase_us=7450:50:7800" : "period_us=97000"
+            print("same grid \(grid.columns)x\(grid.rows) start \(previous) n=40 \(schedule)")
+            let columns = "sample wake-us dispatch-us child-us worker-us decode-us main-wait-us draw-us total-us line draws"
+            print(columns + (drawStages ? " accept-to-draw-us fill-us paint-us overlays-us" : "")
+                  + (lag ? " to-readable-us readable-to-read-us" : ""))
+        }
+        pane.worker.beginProbe()
+        let start = DispatchTime.now().uptimeNanoseconds
+        defer { pane.traceHeader = nil }
+        for i in 1...40 {
+            let end = start + UInt64(i) * 97_000_000
+            var due = end
+            if deadline {
+                // Sweep the end of one flood interval. Return is observable;
+                // the worker's internal projection deadline is not.
+                let anchor = end - 20_000_000
+                guard DispatchTime.now().uptimeNanoseconds < anchor else { throw KajoError("Missed anchor \(i)") }
+                _ = await inputSlot(anchor)
+                try await wait("flood frame in slot \(i)") {
+                    try requireForeground("flood frame in slot \(i)")
+                    return (pane.traceReply?.returned ?? 0) >= anchor
+                }
+                guard let frame = pane.traceReply else { throw KajoError("Missing frame time") }
+                due = frame.returned + 7_450_000 + UInt64((i - 1) % 8) * 50_000
+                guard due <= end else { throw KajoError("Late flood frame in slot \(i)") }
+            }
+            guard DispatchTime.now().uptimeNanoseconds < due else { throw KajoError("Missed slot \(i)") }
+            let wake = await inputSlot(due)
+            try requireForeground("sample \(i)")
+            let prefix = String(repeating: "x", count: i) + " "
+            let draws = pane.traceCount
+            var sample: (UInt64, [UInt64], Int, Int, shown: Bool)?
+            var readable: UInt64?
+            // Capture the first actual draw, not the latest frame when
+            // the main actor happens to resume the polling task.
+            pane.traceHeader = { frame, times in
+                guard sample == nil, let header = frame.text.first, header.hasPrefix(prefix),
+                      header.hasSuffix(";") else { return }
+                let stamp = header.dropFirst(prefix.count).dropLast()
+                let read: UInt64
+                if lag {
+                    let parts = stamp.split(separator: ":", omittingEmptySubsequences: false)
+                    guard parts.count == 2, let ready = UInt64(parts[0]), let time = UInt64(parts[1]) else { return }
+                    readable = ready
+                    read = time
+                } else {
+                    guard let time = UInt64(stamp) else { return }
+                    read = time
+                }
+                sample = (read, times, line(frame) ?? -1, pane.traceCount - draws, visible())
+            }
+            let sent = DispatchTime.now().uptimeNanoseconds
+            pane.text("x")
+            if interrupt {
+                pane.isHidden = true
+                window.orderOut(nil)
+            }
+            do {
+                try await wait("same-pane echo \(i)") {
+                    if let sample {
+                        guard sample.shown else { throw SampleFailure.interrupted("draw \(i)") }
+                        return true
+                    }
+                    try requireForeground("same-pane echo \(i)")
+                    return false
+                }
+                if interrupt { throw KajoError("Accepted a hidden echo") }
+            } catch SampleFailure.interrupted where interrupt {
+                // This is a separate regression, never a latency sample.
+                // Require progress before restoring the view; don't resend.
+                var hiddenLine: Int?
+                try await wait("scroll after echo while hidden") {
+                    guard let frame = pane.cut, let header = frame.text.first,
+                          header.hasPrefix(prefix), header.hasSuffix(";"),
+                          let number = line(frame) else { return false }
+                    // Output before submission or in the echo's own frame
+                    // is not evidence that the hidden worker kept draining.
+                    if let hiddenLine { return number > hiddenLine }
+                    hiddenLine = number
+                    return false
+                }
+                sample = nil
+                pane.isHidden = false
+                window.makeKeyAndOrderFront(nil)
+                window.makeFirstResponder(pane)
+                try await wait("echo after restoring the pane") { sample != nil }
+            } catch {
+                // A received screen need not have drawn its header. Inspect
+                // the last frame only on failure, without logging its text.
+                let expected = pane.cut?.text.first.map { String($0.hasPrefix(prefix)) } ?? "unknown"
+                let progress = pane.cut.flatMap(line).map { String($0 > previous) } ?? "unknown"
+                print("echo \(i) key \(window.isKeyWindow) visible \(window.occlusionState.contains(.visible)) "
+                      + "focused \(window.firstResponder === pane) draws \(pane.traceCount - draws) "
+                      + "advanced \(progress) expected-prefix \(expected) "
+                      + "presented \(pane.presented) handoffs \(pane.worker.probeStats.handoffs) "
+                      + "queued \(pane.worker.hasQueuedText) finished \(pane.worker.finished)")
+                throw error
+            }
+            pane.traceHeader = nil
+            guard let (read, t, number, count, shown) = sample, shown, number > previous,
+                  t.count == 7, t == t.sorted(), t[0] >= read, read >= sent, sent >= wake, wake >= due
+            else { throw KajoError("Invalid echo or stalled flood at \(i)") }
+            let us = [wake - due, sent - wake, read - sent, t[0] - read, t[1] - t[0], t[2] - t[1],
+                      t[6] - t[2], t[6] - due].map { String($0 / 1000) }.joined(separator: " ")
+            // Split the existing draw interval after the first matching
+            // draw, without adding clocks or formatting to the callback.
+            var row = "\(i) \(us) \(number) \(count)"
+            if drawStages {
+                for j in 3...6 { row += " \((t[j] - t[j - 1]) / 1000)" }
+            }
+            if lag {
+                guard let readable, readable >= sent, read >= readable + child.minimumWait(after: i - 1) else {
+                    throw KajoError("Invalid slow reader at \(i)")
+                }
+                row += " \((readable - sent) / 1000) \((read - readable) / 1000)"
+            }
+            if interrupt {
+                print("PASS interrupted echo rejected; worker advanced while hidden and drew the echo on return")
+                return
+            }
+            print(row)
+            previous = number
+        }
+    }
+
+    private func verifyLoad(_ window: NSWindow, _ load: String) async throws {
+        if load == "handoff", let pane = model.terminals.active?.native {
+            try await wait("visible shell") { pane.presented && pane.content.contains("%") }
+            return try await checkHandoff(pane)
+        }
+        if ["same", "draw", "deadline", "lag", "backlog", "late", "interrupt"].contains(load) {
+            try await verifySamePane(window, load: load)
+            if let stats = model.terminals.active?.native?.worker.probeStats {
+                print("worker handoffs \(stats.handoffs) total-us \(stats.total / 1000) longest-us \(stats.longest / 1000) replaced \(stats.replaced)")
+            }
+            return
+        }
+        if load == "fixed" { return try await verifyFixedOutput(window) }
+        let deck = model.terminals
+        guard ["quiet", "flood", "inspect", "both"].contains(load),
+              let origin = deck.active, let pane = origin.native else { throw KajoError("Unknown pane workload") }
+        let flood = load == "flood" || load == "both"
+        let inspect = load == "inspect" || load == "both"
+        try await wait("first shell") { pane.presented && pane.content.contains("%") }
+        try deck.openShell(probe: true, split: true, stacked: true)
+        guard let peer = deck.active?.native else { throw KajoError("No second shell") }
+        try await wait("second shell") { peer.presented && peer.content.contains("%") }
+        deck.focusOtherPane()
+        model.kind = .json
+        let inputs = [768, 769].map { n in
+            "[" + (0..<n).map { "{\"id\":\($0),\"state\":\"running\"}" }.joined(separator: ",") + "]"
+        }
+        model.selection = inputs[0]
+        model.inspect()
+        try await wait("live JSON tree") {
+            model.inspector?.tree?.children.count == 768 && Self.observedInspector == model.inspector?.tree?.id
+                && pane.presented && peer.presented && window.firstResponder === pane
+        }
+        pane.text("PS1='K> '; unset RPROMPT; printf '\\033[2J\\033[H'\r")
+        try await wait("clean load prompt") { pane.presented && pane.content.contains("K>") && !pane.content.contains("PS1=") }
+        guard let screen = pane.cut?.screen, screen.columns >= 46 else { throw KajoError("Typing pane too narrow") }
+        func line() -> Int? {
+            // The final row may contain just a prefix of the next number.
+            peer.cut?.text.dropLast().reversed().lazy.compactMap { Int($0) }.first
+        }
+        if flood {
+            // macOS seq defaults to scientific notation after 999999.
+            peer.text("exec /usr/bin/seq -f '%.0f' 1 50000000\r")
+            try await wait("numbered output") { line().map { $0 > 500 } == true && peer.drawn > 0 }
+        }
+        let initialTree = Self.observedInspector
+        var index = 0
+        let refresh = Task { @MainActor in
+            while inspect && !Task.isCancelled {
+                if !model.busy, let tree = model.inspector?.tree, Self.observedInspector == tree.id {
+                    index = 1 - index
+                    model.selection = inputs[index]
+                    model.inspect()
+                }
+                try await Task.sleep(for: .milliseconds(32))
+            }
+        }
+        defer { refresh.cancel() }
+        try await Task.sleep(for: .milliseconds(300))
+        var oldTree = Self.observedInspector
+        var oldDraw = peer.drawn
+        var oldLine = line()
+        let initialCount = peer.traceCount
+        let first = oldLine.map(String.init) ?? "-"
+        let initialUpdates = Self.inspections
+        guard !inspect || oldTree != initialTree else { throw KajoError("Inspector did not start") }
+        func checkView(_ i: Int) throws {
+            guard window.occlusionState.contains(.visible), window.firstResponder === pane,
+                  pane.window === window, peer.window === window,
+                  !peer.visibleRect.isEmpty, !pane.visibleRect.isEmpty else {
+                throw KajoError("Sample \(i): visible \(window.occlusionState.contains(.visible)), "
+                    + "focused \(window.firstResponder === pane), mounted \(pane.window === window && peer.window === window)")
+            }
+            guard pane.cut?.screen.columns == screen.columns, pane.cut?.screen.rows == screen.rows else {
+                throw KajoError("Grid changed at sample \(i)")
+            }
+        }
+        let start = DispatchTime.now().uptimeNanoseconds
+        var echoes = [UInt64](), elapsed = [UInt64]()
+        print("load \(load) grid \(screen.columns)x\(screen.rows) n=40 period_us=97000")
+        print("start line=\(first) frame=\(oldDraw)")
+        print("sample wake-us dispatch-us worker-us decode-us main-wait-us draw-path-us echo-us total-us line frame draws inspections")
+        for i in 1...40 {
+            let due = start + UInt64(i) * 97_000_000
+            guard DispatchTime.now().uptimeNanoseconds < due else { throw KajoError("Missed input slot \(i)") }
+            let wake = await inputSlot(due)
+            let marker = "K> " + String(repeating: "x", count: i)
+            try checkView(i)
+            let sent = DispatchTime.now().uptimeNanoseconds
+            pane.text("x")
+            do {
+                try await wait("loaded echo \(i)") {
+                    pane.presented && pane.drawTime >= sent && pane.cut?.text.contains(marker) == true
+                }
+            } catch {
+                try checkView(i)
+                throw KajoError("Echo \(i): received \(pane.cut?.text.contains(marker) == true), "
+                    + "drawn \(pane.drawn)/\(pane.cut?.id ?? 0)")
+            }
+            try checkView(i)
+            let t = pane.traceDraw
+            let currentLine = line()
+            let completed = Self.inspections - initialUpdates
+            if flood {
+                guard let oldLine, let currentLine, currentLine > oldLine, peer.drawn > oldDraw else {
+                    throw KajoError("Flood stopped or lost its line counter at sample \(i)")
+                }
+            }
+            guard t.count == 7, t == t.sorted(), t[0] >= sent, sent >= wake, wake >= due, t[6] == pane.drawTime
+            else { throw KajoError("Invalid timestamps at sample \(i)") }
+            guard model.resultVisible, let tree = Self.observedInspector, !inspect || tree != oldTree
+            else { throw KajoError("Inspector stalled at sample \(i) after \(completed) updates") }
+            let stages = [wake - due, sent - wake, t[0] - sent, t[1] - t[0], t[2] - t[1], t[6] - t[2], t[6] - sent, t[6] - due]
+            print("\(i) " + stages.map { String($0 / 1000) }.joined(separator: " ")
+                  + " \(currentLine.map(String.init) ?? "-") \(peer.drawn) \(peer.traceCount - initialCount) \(completed)")
+            oldTree = tree
+            oldDraw = peer.drawn
+            oldLine = currentLine
+            echoes.append(t[6] - sent)
+            elapsed.append(t[6] - due)
+        }
+        for (name, sample) in [("echo", echoes), ("scheduled", elapsed)] {
+            let s = sample.sorted()
+            print("load \(load) \(name) us p50 \(s[19]/1000) p95 \(s[37]/1000) max \(s[39]/1000)")
+        }
+    }
+
+    private func verifyNative(_ window: NSWindow) async throws {
+        let deck = model.terminals
+        guard let origin = deck.active, let pane = origin.native else { throw KajoError("No native pane") }
+        try await wait("first visible frame") {
+            pane.presented && pane.pid > 0 && pane.window === window && window.firstResponder === pane
+                && window.occlusionState.contains(.visible) && pane.content.contains("%")
+        }
+        let pid = pane.pid
+        guard origin.childDirectory == "/private/tmp", let start = Self.mainStarted else {
+            throw KajoError("Wrong shell directory or no start time")
+        }
+        print("Main to visible prompt check \(Int(Date().timeIntervalSince(start) * 1000)) ms; scale \(window.backingScaleFactor)")
+        pane.text("PS1='K> '; unset RPROMPT; setopt COMBINING_CHARS; printf '\\033[2J\\033[H'\r")
+        try await wait("clean prompt") { pane.content.contains("K>") && !pane.content.contains("PS1=") }
+        print("native-us: sample draws dirty-points [worker decode main-wait accept fill paint overlays] total")
+        var times = [Double]()
+        for count in 1...20 {
+            try await Task.sleep(for: .milliseconds(240))
+            let marker = "K> " + String(repeating: "x", count: count)
+            guard window.occlusionState.contains(.visible) && window.firstResponder === pane else {
+                throw KajoError("Echo \(count): visible \(window.occlusionState.contains(.visible)), focused \(window.firstResponder === pane), key \(window.isKeyWindow), mounted \(pane.window === window)")
+            }
+            let draws = pane.traceCount
+            let at = DispatchTime.now().uptimeNanoseconds
+            pane.text("x")
+            do {
+                try await wait("drawn echo") { pane.presented && pane.content.contains(marker) && pane.drawTime >= at }
+            } catch {
+                throw KajoError("Echo \(count): received \(pane.content.contains(marker)), drawn \(pane.drawn)/\(pane.cut?.id ?? 0), visible \(window.occlusionState.contains(.visible)), focused \(window.firstResponder === pane)")
+            }
+            let stamps = [at] + pane.traceDraw
+            guard stamps.count == 8, stamps == stamps.sorted(), stamps.last == pane.drawTime,
+                  window.occlusionState.contains(.visible), window.firstResponder === pane else {
+                throw KajoError("Incomplete or obscured echo sample \(count)")
+            }
+            let intervals = zip(stamps, stamps.dropFirst()).map { ($1 - $0) / 1000 }
+            print("native-us \(count) \(pane.traceCount - draws) \(pane.traceRect.size) \(intervals) \(Int((pane.drawTime - at)/1000))")
+            times.append(Double(pane.drawTime - at) / 1e6)
+        }
+        times.sort()
+        print(String(format: "Native zsh input to NSView draw, n=20: median %.3f ms, p95 %.3f ms, max %.3f ms",
+                     times[10], times[18], times[19]))
+        guard let erase = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .control,
+              timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "\u{15}",
+              charactersIgnoringModifiers: "u", isARepeat: false, keyCode: 32) else { throw KajoError("No Ctrl-U") }
+        pane.keyDown(with: erase)
+        try await wait("line erase") { !pane.content.contains("K> x") }
+        let draft = "界e\u{301}🙂"
+        let old = pane.cut?.id
+        pane.setMarkedText("X" + draft.dropFirst(), selectedRange: NSRange(location: 1, length: 0),
+                           replacementRange: NSRange(location: NSNotFound, length: 0))
+        pane.setMarkedText("界", selectedRange: NSRange(location: draft.utf16.count, length: 0),
+                           replacementRange: NSRange(location: 0, length: 1))
+        try await Task.sleep(for: .milliseconds(120))
+        guard pane.hasMarkedText(), pane.cut?.id == old, !pane.content.contains(draft),
+              !pane.firstRect(forCharacterRange: pane.markedRange(), actualRange: nil).isEmpty else {
+            throw KajoError("Marked text reached the PTY or lost its candidate rect")
+        }
+        pane.insertText(draft, replacementRange: pane.markedRange())
+        try await wait("composed echo") { pane.presented && pane.content.contains(draft) }
+        guard !pane.hasMarkedText(), pane.find(draft, forward: true), pane.selection == draft,
+              pane.accessibilitySelectedText() == draft, pane.accessibilityRole() == .textArea,
+              (pane.accessibilityValue() as? String)?.contains(draft) == true else {
+            throw KajoError("Unicode find, selection or accessibility mismatch")
+        }
+        let ax = pane.accessibilitySelectedTextRange()
+        let emoji = pane.accessibilityRange(for: ax.upperBound - 1)
+        guard pane.accessibilityString(for: ax) == draft,
+              pane.accessibilityString(for: emoji) == "🙂",
+              pane.accessibilityRange(for: ax.location + 2).length == 2,
+              !pane.accessibilityFrame(for: emoji).isEmpty,
+              pane.accessibilityVisibleCharacterRange().length == pane.accessibilityNumberOfCharacters(),
+              pane.accessibilityString(for: NSRange(location: NSNotFound, length: 1)) == nil else {
+            throw KajoError("Accessibility lost a wide, combining or supplementary character")
+        }
+        print("PASS accessible UTF-16 ranges, grapheme boundaries and screen frames")
+        for scale: CGFloat in [1, 2, window.backingScaleFactor] {
+            pane.rebuild(scale: scale)
+            try await wait("new backing canvas") { pane.renderedScale == scale && pane.presented }
+        }
+        guard pane.find(draft, forward: true) else { throw KajoError("Scale change lost Unicode") }
+        print("PASS 1x and 2x painter reconfiguration (software)")
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        pane.copySelection(to: board)
+        guard board.string(forType: .string) == draft else { throw KajoError("Copy changed Unicode") }
+        guard let frame = pane.cut else { throw KajoError("Missing live frame") }
+        try checkEchoDraws()
+        try checkQueuedEcho(origin, frame, board)
+        pane.keyDown(with: erase)
+        try await wait("erase before paste") { !pane.content.contains(draft) }
+        pane.pasteText(from: board)
+        try await wait("paste echo") { pane.content.contains(draft) }
+        pane.text("\u{15}printf '\\033]22;pointer\\007'\r")
+        try await wait("OSC 22") { pane.shape == 3 }
+        pane.text("printf '\\033]22;text\\007'\r")
+        try await wait("restore pointer") { pane.shape == 8 }
+        print("PASS direct context, OSC 22, marked text, CJK, combining mark, emoji, Ctrl-U, copy/paste and accessibility value")
+        pane.text("stty -icanon -echo min 0 time 20; printf '\\033[?1000h\\033[?1006h'; dd bs=1 count=37 2>/dev/null | od -An -tx1; printf '\\033[?1000l\\033[?1006l'; stty sane\r")
+        try await wait("mouse mode") { pane.mouseMode == 1 }
+        func click(_ type: NSEvent.EventType, _ flags: NSEvent.ModifierFlags = []) throws -> NSEvent {
+            guard let event = NSEvent.mouseEvent(with: type, location: pane.convert(NSPoint(x: 1, y: 1), to: nil),
+                modifierFlags: flags, timestamp: 0, windowNumber: window.windowNumber, context: nil,
+                eventNumber: 1, clickCount: 1, pressure: 1) else { throw KajoError("No mouse event") }
+            return event
+        }
+        pane.mouseDown(with: try click(.leftMouseDown))
+        pane.mouseUp(with: try click(.leftMouseUp, .shift))
+        pane.rightMouseDown(with: try click(.rightMouseDown))
+        pane.rightMouseUp(with: try click(.rightMouseUp, .shift))
+        pane.mouseDown(with: try click(.leftMouseDown, .shift))
+        pane.mouseUp(with: try click(.leftMouseUp))
+        pane.rightMouseDown(with: try click(.rightMouseDown, .shift))
+        pane.rightMouseUp(with: try click(.rightMouseUp))
+        pane.text("q")
+        try await wait("return from mouse mode") { pane.mouseMode == 0 }
+        let hex = pane.cut?.text.map { $0.split(whereSeparator: \.isWhitespace).joined(separator: " ") } ?? []
+        let expected = "\u{1b}[<0;1;1M\u{1b}[<0;1;1m\u{1b}[<2;1;1M\u{1b}[<2;1;1mq"
+        let paired = hex.joined(separator: " ").contains(expected.utf8.map { String(format: "%02x", $0) }.joined(separator: " "))
+        if !paired { print("FAIL mouse pairing: \(hex.filter { $0.hasPrefix("1b ") })") }
+        try await checkWraps(pane, board)
+        guard paired else { throw KajoError("Shift changed mouse gesture owner") }
+        print("PASS SGR left and right buttons keep their owner across Shift changes")
+
+        let initialColumns = pane.cut?.screen.columns
+        model.inspector = try Inspector.inspect(Request(kind: .json, value: "{\"native\":true}"))
+        model.resultVisible = true
+        try await wait("live inspector and PTY resize") {
+            pane.presented && pane.cut?.screen.columns != initialColumns && window.firstResponder === pane
+        }
+        guard let screen = pane.cut?.screen else { throw KajoError("No resized grid") }
+        pane.text("stty size\r")
+        try await wait("kernel PTY size") { pane.content.contains("\(screen.rows) \(screen.columns)") }
+        model.resultVisible = false
+        try await wait("inspector dismissed") { pane.cut?.screen.columns == initialColumns }
+        try deck.openShell(probe: true, split: true)
+        guard let split = deck.active, let peer = split.native else { throw KajoError("No split") }
+        try await wait("mounted split") { peer.pid > 0 && peer.presented && pane.window === window }
+        for _ in 0..<4 {
+            deck.focusOtherPane()
+            try await wait("split focus") { window.firstResponder === deck.active?.surface }
+        }
+        try deck.openShell(probe: true)
+        guard let tab = deck.active, let third = tab.native else { throw KajoError("No tab") }
+        try await wait("new tab") { third.presented && third.pid > 0 }
+        for _ in 0..<6 {
+            for target in [origin, tab] {
+                deck.activate(target)
+                try await wait("tab focus") { window.firstResponder === target.surface }
+            }
+        }
+        deck.close(tab)
+        deck.close(split)
+        deck.activate(origin)
+        try await wait("original pane") { pane.pid == pid && window.firstResponder === pane && pane.presented }
+        try pane.checkInk()
+        print("PASS live JSON inspector, stty resize, split and tab focus, original shell preserved")
+        try await checkHistory(pane)
+
+        pane.text("vim -Nu NONE -n -i NONE\r")
+        try await wait("Vim") { pane.content.contains("VIM - Vi IMproved") }
+        pane.text("iKAJO-VIM")
+        try await wait("Vim insert") { pane.content.contains("KAJO-VIM") }
+        pane.text("\u{1b}:q!\r")
+        try await wait("Vim exit") { !pane.content.contains("KAJO-VIM") && pane.content.contains("K>") }
+        pane.text("seq 1 200 | less -P 'KAJO-PAGER'\r")
+        try await wait("less") { pane.content.contains("KAJO-PAGER") && pane.content.contains("\n10\n") }
+        pane.text("q")
+        try await wait("less exit") { !pane.content.contains("\n10\n") }
+        pane.text("printf 'one\\ntwo\\n' | fzf --no-mouse --prompt='CHOOSE> ' --no-height\r")
+        try await wait("fzf") { pane.content.contains("CHOOSE>") && pane.content.contains("2/2") }
+        pane.text("two")
+        try await wait("fzf filter") { pane.content.contains("1/2") }
+        pane.text("\r")
+        try await wait("fzf submit") { pane.content.contains("\ntwo\n") }
+        let before = DispatchTime.now().uptimeNanoseconds
+        pane.text("seq 1 50000 && printf 'finished-%d\\n' 42\r")
+        try await wait("large scroll") { pane.presented && pane.content.contains("49999\n50000\nfinished-42") }
+        print("PASS Vim, less, fzf; 50000 lines through draw \(Double(DispatchTime.now().uptimeNanoseconds - before)/1e6) ms")
+        try await wait("shell prompt after large scroll") {
+            pane.presented && pane.content.contains("finished-42\nK>")
+        }
+        let idle = pane.drawn
+        try await idleCPU()
+        guard pane.drawn == idle else { throw KajoError("Unexpected output at idle") }
+        pane.displayIfNeeded()
+        let draws = pane.traceCount
+        pane.unmarkText()
+        pane.displayIfNeeded()
+        guard pane.traceCount == draws else { throw KajoError("No marked text, but unmark repainted the pane") }
+        print("PASS clearing absent marked text did not trigger a draw")
+        try checkRowRedraw()
+        print("PASS no new frames during one idle second")
+        try await checkHandoff(pane)
+        pane.text("printf 'exit-%d\\n' 42; exit 7\r")
+        try await wait("last rows and direct child cleanup") {
+            pane.worker.finished && origin.finished && pane.content.contains("exit-42")
+        }
+        guard origin.failure == nil, !pane.cut!.screen.live, origin.shellPID == 0 else {
+            throw KajoError("Direct terminal lost its final state")
+        }
+        print("PASS final screen retained after direct exit")
+    }
+
+    private func checkLiveFind(_ pane: GhostPane) async throws {
+        // Keep the matches at fixed cells while unrelated rows change.
+        // The extra characters in row one shift every later UTF-16 offset.
+        let marker = "pin-97-界"
+        pane.text("printf '\\033[2J\\033[Ha\\npin-%d-界\\npin-%d-界\\n' 97 97\r")
+        try await wait("two pinned rows") { pane.content.hasPrefix("a\n\(marker)\n\(marker)\n") }
+        guard pane.find(marker, forward: true, wrap: false) else { throw KajoError("No pinned match") }
+        let location = pane.selectedRange().location
+        // Hold the prompt until the bottom of the scrolling region is
+        // observed: redrawing a prompt above it can erase the evidence.
+        pane.text("printf '\\033[4;r\\033[4;1H'; seq 1 50000; printf 'elsewhere-%d\\n' 97; "
+                  + "read -r reply; printf '\\033[rlonger\\033[6;1H'\r")
+        try await wait("50000 lines below Find") {
+            pane.presented && pane.content.contains("49999\n50000\nelsewhere-97")
+        }
+        guard pane.selection == marker, pane.selectedRange().location == location else {
+            throw KajoError("Output below the Find match cleared it")
+        }
+        pane.text("\r")
+        try await wait("output above Find") { pane.content.hasPrefix("longer\n") }
+        guard pane.selectedRange().location == location + 5, pane.accessibilitySelectedText() == marker,
+              pane.find(marker, forward: true, wrap: false),
+              pane.selectedRange().location > location + 5 else {
+            throw KajoError("Find or accessibility followed an obsolete UTF-16 offset")
+        }
+        pane.text("printf '\\0337\\033[3;1H\\033[2Kchanged\\0338'\r")
+        try await wait("replace Find row") { pane.content.hasPrefix("longer\n\(marker)\nchanged\n") }
+        guard pane.selection == nil, pane.selectedRange().location == NSNotFound else {
+            throw KajoError("Find jumped to a duplicate after its row changed")
+        }
+        // Even with no new scrollback (a partial scrolling region), the
+        // next duplicate must not inherit the previous occurrence's cursor.
+        pane.text("printf '\\033[3;1H\\033[2Kpin-%d-界\\033[6;1H' 97\r")
+        try await wait("restore duplicate") { pane.content.hasPrefix("longer\n\(marker)\n\(marker)\n") }
+        guard pane.find(marker, forward: true, wrap: false) else { throw KajoError("No duplicate") }
+        pane.text("printf '\\033[2;4r\\033[4;1H\\n\\033[r\\033[6;1H'\r")
+        try await wait("scroll one duplicate out") {
+            pane.content.hasPrefix("longer\n\(marker)\n") && pane.cut?.text[2] != marker
+        }
+        guard pane.selection == nil, pane.find(marker, forward: true, wrap: false) else {
+            throw KajoError("Find skipped a duplicate that scrolled into the same cells")
+        }
+        print("PASS live Find: 50000 lines below, UTF-16 shift above, replacement and duplicate scroll")
+    }
+
+    private func checkHistory(_ pane: GhostPane) async throws {
+        try await checkLiveFind(pane)
+        let query = "build-error-界-97"
+        pane.text("seq 1 48; printf 'build-error-界-%d\\n' 97; seq 1 112; printf 'tail-%d\\n' 97\r")
+        try await wait("retained history") { pane.content.contains("tail-97") && pane.scrollback > 100 }
+        guard let screen = pane.cut?.screen, !pane.content.contains(query) else {
+            throw KajoError("History fixture is still live")
+        }
+        // A pre-existing selection must not skip the live match; the live
+        // match must not hide an older one behind Find's wrap.
+        pane.text("printf 'build-error-界-%d\\ncenter-%d\\nbuild-error-界-%d\\naccent-%d-e\u{301}\\n' 97 97 97 97\r")
+        try await wait("live occurrences") { pane.content.contains("accent-97-e\u{301}") }
+        guard pane.find("accent-97-e", forward: true, wrap: false),
+              pane.selection == "accent-97-e\u{301}",
+              !pane.find("accent-97-e", forward: true, wrap: false) else {
+            throw KajoError("Partial grapheme made Find wrap or broke selection")
+        }
+        let deck = model.terminals
+        deck.showFind()
+        deck.findQuery = query
+        guard pane.find("center-97", forward: true) else { throw KajoError("Missing prior selection") }
+        deck.find(forward: true)
+        guard pane.selection == query else { throw KajoError("Live Find missed the first match") }
+        let first = pane.selectedRange()
+        deck.find(forward: true)
+        guard pane.selection == query, pane.selectedRange().location > first.location else {
+            throw KajoError("Live Find skipped a match")
+        }
+        deck.find(forward: true)
+        guard let reader = pane.history else { throw KajoError("No history sheet") }
+        try await wait("search older pages") { reader.text.selectedRange().length > 0 }
+        let selected = reader.text.selectedRange()
+        guard (reader.text.string as NSString).substring(with: selected) == query, reader.start > 0 else {
+            throw KajoError("Wrong retained match")
+        }
+        pane.text("printf 'while-reading-%d\\n' 97\r")
+        try await wait("live output behind history") { pane.content.contains("while-reading-97") }
+        guard reader.text.selectedRange() == selected, screen.columns == pane.cut?.screen.columns,
+              screen.rows == pane.cut?.screen.rows else { throw KajoError("Reading resized or lost selection") }
+        reader.previous()
+        try await wait("expired page") { reader.status.stringValue.contains("History changed") }
+        guard reader.text.selectedRange() == selected else { throw KajoError("Spliced expired history") }
+        reader.done()
+        try await wait("history closed") { pane.history == nil && pane.window?.firstResponder === pane }
+        // Scroll exactly the first half of a soft-wrapped line into history.
+        pane.text("printf '\\r%0\(screen.columns)djoin-%d\\n' 0 97; seq 101 \(screen.rows+98)\r")
+        try await wait("wrap at viewport boundary") { pane.content.hasPrefix("join-97\n") }
+        pane.showHistory("000join-97")
+        guard let seam = pane.history else { throw KajoError("No boundary search") }
+        try await wait("history to grid match") { seam.status.stringValue.contains("continues on live screen") }
+        guard seam.text.selectedRange().length == 3 && !seam.text.string.contains("join-97") else {
+            throw KajoError("History included live text outside its rows")
+        }
+        // Simulate an unavailable same-revision live grid after requesting
+        // the page. A retained hit must not require that continuation.
+        seam.refresh("000")
+        seam.owner = nil
+        try await wait("retained match without a live continuation") {
+            seam.text.selectedRange().length == 3 || seam.status.stringValue.contains("History changed")
+        }
+        seam.owner = pane
+        guard seam.text.selectedRange().length == 3 else {
+            throw KajoError("Lost a retained hit while the live frame advanced")
+        }
+        guard seam.status.stringValue.contains("incomplete") else {
+            throw KajoError("Retained hit hid an unchecked live boundary")
+        }
+        seam.done()
+        try await wait("boundary search closed") { pane.history == nil && pane.window?.firstResponder === pane }
+        print("PASS history: retained Unicode, stable selection, same live grid and expired continuation")
+    }
+
+    private func disjointPatches() throws -> (Screen, PaneWorker.Delivery) {
+        // Keep both cursors on the last row: normal cursor invalidation
+        // must not accidentally cover the first patch.
+        func delivery(_ id: Int, over prior: ScreenFrame?, rows: [Int], text: [String]) throws -> PaneWorker.Delivery {
+            var event: [String: Any] = [
+                "frame": id, "columns": 40, "rows": 5, "cursor": [0, 4], "status": "live",
+                "text": text, "runs": text.map { [2, 0, $0] as NSArray },
+            ]
+            if prior != nil { event["changed"] = rows }
+            guard let frame = ScreenFrame(event, over: prior) else { throw KajoError("Bad replacement fixture") }
+            return PaneWorker.Delivery(frame: frame, event: event, returned: 0, decoded: 0)
+        }
+        let base = try delivery(1, over: nil, rows: [], text: ["old", "one", "two", "three", "old"])
+        let first = try delivery(2, over: base.frame, rows: [0], text: ["top"])
+        var last = try delivery(3, over: first.frame, rows: [4], text: ["bottom"])
+        guard last.replace(first), last.frame.text == ["top", "one", "two", "three", "bottom"],
+              last.frame.screen.lines[0] == [Run(x: 0, text: "top")],
+              last.frame.screen.lines[4] == [Run(x: 0, text: "bottom")] else {
+            throw KajoError("Disjoint patches not combined")
+        }
+        return (base.frame.screen, last)
+    }
+
+    private func checkQueuedEcho(_ session: TerminalSession, _ frame: ScreenFrame, _ board: NSPasteboard) throws {
+        // Leave the worker unstarted so the action cannot race out of
+        // the queue. Deliver a real earlier screen during that handoff.
+        for paste in [false, true] {
+            let view = GhostPane(session: session, attach: nil)
+            view.rebuild()
+            // AppKit ignores invalidation on a detached view. A backing
+            // window is enough; don't order it front or run the event loop.
+            let backing = NSWindow(contentRect: view.frame, styleMask: .borderless, backing: .buffered, defer: false)
+            backing.contentView = view
+            defer { backing.contentView = nil }
+            view.displayIfNeeded()
+            guard !view.needsDisplay else { throw KajoError("Probe canvas was not clean") }
+            if paste { view.pasteText(from: board) } else { view.text("x") }
+            let queued = view.echoDraws
+            guard queued.awaitingEcho, queued.followUpUntil != nil else { throw KajoError("Input not queued") }
+            view.accept(frame, event: [:])
+            guard view.cut?.id == frame.id, view.needsDisplay else { throw KajoError("Earlier output lost damage") }
+            guard view.echoDraws == queued else {
+                throw KajoError("Earlier output consumed a fast draw (paste: \(paste))")
+            }
+            // Empty the unstarted worker's queue. Now only the frame
+            // hint can protect the fast draws, not a pending action.
+            view.worker.close()
+            view.displayIfNeeded()
+            guard !view.worker.hasQueuedText, !view.needsDisplay else { throw KajoError("Probe did not drain") }
+            view.accept(frame, event: ["coalesce": true])
+            guard view.needsDisplay, view.echoDraws == queued else {
+                throw KajoError("A frame due during the write consumed a fast draw or lost damage")
+            }
+            var pointer = PaneWorker.Delivery(frame: frame, event: ["changed": [Int](), "pointer": 3],
+                                              returned: 0, decoded: 0)
+            let first = pointer
+            guard pointer.replace(first) else { throw KajoError("Could not combine pointer frames") }
+            view.accept(frame, event: pointer.event)
+            guard view.shape == 3, view.echoDraws == queued else {
+                throw KajoError("Combined pointer frames spent an echo draw")
+            }
+            var dirty = first
+            dirty.event["changed"] = [0]
+            dirty.event["coalesce"] = true
+            guard pointer.replace(dirty), pointer.event["changed"] == nil else {
+                throw KajoError("Combined frames forgot earlier damage")
+            }
+            view.accept(frame, event: pointer.event)
+            guard view.echoDraws == queued else { throw KajoError("A pointer spent a newer key's echo draw") }
+            var fresh = first
+            fresh.event["changed"] = [1]
+            guard fresh.replace(pointer), fresh.event["changed"] == nil else {
+                throw KajoError("Fresh output forgot pending damage")
+            }
+            view.accept(frame, event: fresh.event)
+            guard !view.echoDraws.awaitingEcho, view.echoDraws.followUpUntil == queued.followUpUntil else {
+                throw KajoError("An ordinary read did not resume fast drawing")
+            }
+            view.accept(frame, event: [:])
+            guard !view.echoDraws.pending else { throw KajoError("Fast follow-up was renewed") }
+        }
+        print("PASS a frame due during the write preserves the next fast draw")
+        print("PASS queued text and paste preserve both fast draws without losing earlier damage")
+    }
+
+    private func checkBurstDrawing() throws {
+        let font = InstrumentStyle.defaultFont() as CTFont
+        guard let p3 = CGColorSpace(name: CGColorSpace.displayP3) else { throw KajoError("No Display P3") }
+        for (space, scale) in [(Painter.space, CGFloat(1)), (Painter.space, 2), (p3, 1), (p3, 2)] {
+            let painter = Painter(font: font, scale: scale)
+            var screen = Screen()
+            screen.columns = 40
+            screen.rows = 5
+            screen.lines = (0..<5).map { [Run(x: 0, text: "old \($0)")] }
+            screen.cursorVisible = true
+            screen.live = true
+            let rect = CGRect(origin: .zero, size: painter.size(of: screen))
+            func canvas() throws -> CGContext {
+                guard let ctx = CGContext(data: nil, width: Int(rect.width * scale), height: Int(rect.height * scale),
+                        bitsPerComponent: 8, bytesPerRow: 0, space: space,
+                        bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
+                else { throw KajoError("No burst canvas") }
+                ctx.scaleBy(x: scale, y: scale)
+                ctx.translateBy(x: 0, y: rect.height)
+                ctx.scaleBy(x: 1, y: -1)
+                return ctx
+            }
+            let ctx = try canvas()
+            func redraw(over old: Screen?, from row: Int = 0) throws {
+                let top = CGFloat(row) * painter.cell.height
+                let dirty = CGRect(x: 0, y: top, width: rect.width, height: rect.height - top)
+                ctx.clear(dirty)
+                let reference = try canvas()
+                guard Painter(font: font, scale: scale).paint(screen, role: .controller, in: reference),
+                      painter.paint(screen, role: .controller, in: ctx, over: old, redrawing: dirty, streaming: true),
+                      let actual = ctx.makeImage()?.dataProvider?.data,
+                      let full = reference.makeImage()?.dataProvider?.data,
+                      CFEqual(actual, full) else { throw KajoError("Burst differs from full paint at \(scale)x") }
+            }
+            try redraw(over: nil)
+            let old = screen
+            screen.cursorY = 3
+            screen.lines = [
+                [Run(x: 0, text: "new", flags: 3, bg: RGB(80, 90, 100))],
+                [Run(x: 0, text: "─▉░▒▓"), Run(x: 6, text: "e\u{301}", span: 1)],
+                [Run(x: 0, text: "🙂", span: 2), Run(x: 3, text: "style", flags: 0x110)],
+                [Run(x: 0, text: "界", span: 2)], [],
+            ]
+            let matrix = CGAffineTransform(translationX: 2, y: 3)
+            ctx.textMatrix = matrix
+            try redraw(over: old)
+            guard ctx.textMatrix == matrix else { throw KajoError("Burst changed overlay text coordinates") }
+            guard painter.placed == 5 else { throw KajoError("Truncated complex text") }
+            let mixed = screen
+            screen.cursorX = 39
+            screen.lines = (0..<5).map { [Run(x: $0, text: "short f", flags: $0, bg: RGB(80, 90, 100))] }
+            try redraw(over: mixed)
+            guard painter.placed == 1 else { throw KajoError("Copied throwaway row images") }
+            let header = screen
+            for y in 1..<screen.rows { screen.lines[y] = [Run(x: 0, text: "line \(y)")] }
+            try redraw(over: header, from: 1)
+            guard painter.placed == 1, painter.painted == 4 else { throw KajoError("Burst repainted its header") }
+            let burst = screen
+            screen.lines.removeFirst()
+            screen.lines.append([Run(x: 0, text: "next")])
+            try redraw(over: burst)
+            try redraw(over: screen)
+            guard painter.painted == 0, painter.placed == 5 else { throw KajoError("Scroll lost row cache") }
+            let (base, replacement) = try disjointPatches()
+            screen = base
+            try redraw(over: nil)
+            screen = replacement.frame.screen
+            let changed = replacement.event["changed"] as? [NSNumber]
+            try redraw(over: base, from: changed?.first?.intValue ?? 0)
+        }
+        print("PASS disjoint terminal patches in one draw match full paint")
+        print("PASS 1x and 2x sRGB and Display P3 burst, scroll and exposure match full paint")
+    }
+
+    private func checkRowRedraw() throws {
+        let painter = Painter(font: InstrumentStyle.defaultFont() as CTFont, scale: 2)
+        var screen = Screen()
+        screen.columns = 12
+        screen.rows = 4
+        screen.lines = ["exposed", "old", "new", "outside"].map { [Run(x: 0, text: $0)] }
+        screen.live = true
+        screen.cursorVisible = true
+        screen.cursorY = 1
+        let size = painter.size(of: screen)
+        guard let ctx = painter.bitmap(size) else { throw KajoError("No redraw bitmap") }
+        ctx.translateBy(x: 0, y: size.height)
+        ctx.scaleBy(x: 1, y: -1)
+        guard painter.paint(screen, role: .controller, in: ctx) else { throw KajoError("Missing initial rows") }
+        let old = screen
+        screen.cursorY = 2
+        screen.lines[2] = [Run(x: 0, text: "new!")]
+        // A single invalidation may include unchanged, newly exposed content.
+        let dirty = CGRect(x: 0, y: 0, width: size.width, height: 3 * painter.cell.height)
+        ctx.clip(to: dirty)
+        ctx.clear(dirty)
+        guard painter.paint(screen, role: .controller, in: ctx, over: old, redrawing: dirty),
+              painter.placed == 3, painter.painted == 1,
+              let partial = ctx.makeImage()?.dataProvider?.data,
+              let full = Painter(font: InstrumentStyle.defaultFont() as CTFont, scale: 2)
+                  .image(screen, role: .controller)?.dataProvider?.data,
+              CFEqual(partial, full) else { throw KajoError("Partial redraw differs from full paint") }
+        print("PASS exposed row, cursor move and edited row match a full paint")
+    }
+
+    private func idleCPU() async throws {
+        let start = clock()
+        try await Task.sleep(for: .seconds(1))
+        print("Idle process CPU in 1 s: \(Double(clock() - start) * 1000 / Double(CLOCKS_PER_SEC)) ms")
+    }
+
+    private func verifyHosted(_ window: NSWindow) async throws {
+        let deck = model.terminals
+        let dir = URL(fileURLWithPath: "/private/tmp/kp-\(UUID().uuidString.prefix(12))")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false,
+                                                 attributes: [.posixPermissions: 0o700])
+        let store = dir.appendingPathComponent("store").path
+        let profile = dir.appendingPathComponent("profile")
+        try FileManager.default.createDirectory(at: profile, withIntermediateDirectories: false,
+                                                 attributes: [.posixPermissions: 0o700])
+        try Probe.gitFixture(in: dir, arguments: ["init", "-q"])
+        guard setenv("KAJO_HOST_HOME", store, 1) == 0 else { throw KajoError("Cannot isolate host") }
+        let host = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent().appendingPathComponent("kajo-host")
+        func cli(_ args: [String]) throws -> String {
+            let process = Process()
+            process.executableURL = host
+            process.arguments = args
+            process.environment = ["PATH": "/usr/bin:/bin", "SHELL": "/bin/sh", "KAJO_HOST_HOME": store,
+                                   "KAJO_DATA_DIR": profile.path,
+                                   "HOME": NSHomeDirectory(), "LANG": "C.UTF-8"]
+            let pipe = Pipe()
+            process.standardOutput = pipe
+            try process.run()
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            guard process.terminationStatus == 0 else { throw KajoError("Host operation failed: \(args[0])") }
+            return String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let id = try cli(["create","pane",dir.path])
+        var stopped = false
+        defer {
+            if !stopped {
+                do {
+                    _ = try cli(["stop", id])
+                    try FileManager.default.removeItem(at: dir)
+                } catch { fputs("FAIL hosted cleanup \(dir.path): \(error)\n", stderr) }
+            }
+        }
+        @MainActor
+        func open() async throws -> (TerminalSession, GhostPane) {
+            GhostPane.attachment = id
+            // A coincident local checkout is not an implicit plugin target.
+            try deck.openShell(worktree: dir.path, probe: true)
+            guard let tab = deck.active, let pane = tab.native else { throw KajoError("No hosted pane") }
+            try await wait("hosted control") { pane.presented && pane.window === window }
+            guard tab.childDirectory == nil, pane.pid == 0 else { throw KajoError("Hosted pane claimed a local shell") }
+            guard tab.worktree == nil else { throw KajoError("Hosted pane inherited a local checkout") }
+            return (tab, pane)
+        }
+        // The helper must invoke the CLI, not a second GUI. A failed
+        // context lookup is optional to the host but not in this fixture.
+        let detail = try JSONSerialization.jsonObject(with: Data(cli(["inspect", id]).utf8)) as? [String: Any]
+        guard let context = detail?["kajo_context_at_creation"] as? [String: Any],
+              context["worktree"] as? String == dir.path else { throw KajoError("Missing hosted worktree context") }
+        print("PASS host resolved the worktree through the matching CLI")
+        let (first, original) = try await open()
+        original.text("secret=survived; printf 'shell:%d\\n' $$\r")
+        try await wait("hosted shell") { original.content.contains("\nshell:") }
+        guard let line = original.cut?.text.first(where: { $0.hasPrefix("shell:") }),
+              let pid = Int(line.dropFirst(6)) else { throw KajoError("Missing hosted PID") }
+        guard original.find("shell:", forward: true), original.selection == "shell:", first.selection() == nil else {
+            throw KajoError("Hosted selection leaked into local command context or lost copy")
+        }
+        print("PASS hosted text stays copyable without local selection or worktree context")
+        GhostPane.attachment = id
+        try deck.openShell(probe: true)
+        guard let contender = deck.active else { throw KajoError("No second attachment") }
+        try await wait("busy controller refusal") { contender.finished }
+        guard contender.failure?.contains("controller busy") == true else {
+            throw KajoError("Busy controller was not identified: \(contender.failure ?? "no refusal")")
+        }
+        deck.close(contender)
+        deck.close(first)
+        try await wait("hosted detach") { original.worker.finished }
+        let (second, replacement) = try await open()
+        replacement.text("printf 'original:%d:%s\\n' $$ \"$secret\"\r")
+        try await wait("preserved shell") { replacement.content.contains("original:\(pid):survived") }
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        try await checkWraps(replacement, board)
+        try await checkHistory(replacement)
+        // Move only the cursor. Neither row's text will force AppKit to
+        // restore it, so both the old and new cursor must be invalidated.
+        let pause = "dd bs=1 count=1 of=/dev/null 2>/dev/null"
+        replacement.text("stty raw -echo; printf '\\033[2J\\033[Hmove-%d' 42; \(pause); "
+            + "printf '\\033[6;1H'; \(pause); stty sane; printf 'moved-%d\\n' 42\r")
+        try await wait("hosted cursor at start") {
+            replacement.presented && replacement.cut?.text.first == "move-42" && replacement.cut?.screen.cursorY == 0
+        }
+        let prior = replacement.cursor
+        let lines = replacement.cut?.screen.lines
+        replacement.text("x")
+        try await wait("hosted cursor-only draw") {
+            replacement.presented && replacement.cut?.screen.cursorY == 5
+        }
+        guard replacement.cut?.screen.lines == lines, replacement.traceRect.contains(prior),
+              replacement.traceRect.contains(replacement.cursor) else {
+            throw KajoError("Cursor-only damage missed a row: \(replacement.traceRect)")
+        }
+        replacement.text("y")
+        try await wait("hosted cursor test done") { replacement.content.contains("moved-42") }
+        print("PASS hosted cursor-only draw covers both positions")
+        // Check the actual delimiters and the ZWJ bytes, not just echo.
+        let payload = "👩‍💻\nb"
+        let bytes = Array(("\u{1b}[200~" + payload + "\u{1b}[201~").utf8)
+        replacement.text("stty raw -echo; printf '\\033[?2004hready-%d\\r\\n' 42; dd bs=1 count=\(bytes.count) 2>/dev/null | od -An -tx1; stty sane\r")
+        try await wait("hosted paste mode") { replacement.content.contains("ready-42") }
+        board.setString(payload, forType: .string)
+        replacement.pasteText(from: board)
+        let expected = bytes.map { String(format: "%02x", $0) }.joined(separator: " ")
+        try await wait("bracketed hosted ZWJ paste") {
+            replacement.content.split(whereSeparator: \.isWhitespace).joined(separator: " ").contains(expected)
+        }
+        replacement.text("printf 'host-end-%d\\n' 42; exit\r")
+        try await wait("ordered final hosted screen") {
+            second.finished && replacement.content.contains("host-end-42") && replacement.cut?.screen.live == false
+        }
+        deck.close(second)
+        try await wait("release") { replacement.worker.finished }
+        _ = try cli(["stop", id])
+        stopped = true
+        try FileManager.default.removeItem(at: dir)
+        print("PASS detach and reattach preserved hosted PID and private shell state; bracketed hosted ZWJ paste")
+    }
+}
+
+extension GhostPane {
+    fileprivate func checkInk() throws {
+        guard let rep = bitmapImageRepForCachingDisplay(in: bounds) else { throw KajoError("No restored bitmap") }
+        cacheDisplay(in: bounds, to: rep)
+        // Check the actual view, not just decoded model text or one cursor.
+        guard let ground = rep.colorAt(x: 0, y: 0)?.usingColorSpace(.sRGB) else {
+            throw KajoError("Missing background")
+        }
+        var ink = 0
+        for y in stride(from: 0, to: rep.pixelsHigh, by: 3) {
+            for x in stride(from: 0, to: rep.pixelsWide, by: 3) {
+                if let p = rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB),
+                   abs(p.greenComponent - ground.greenComponent) > 0.25 { ink += 1 }
+                if ink > 100 { return }
+            }
+        }
+        throw KajoError("Restored terminal is blank")
+    }
+
+    var content: String { cut?.text.joined(separator: "\n") ?? "" }
+    var presented: Bool { drawn > 0 && drawn == cut?.id }
+    func text(_ text: String) {
+        insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0))
+    }
+}

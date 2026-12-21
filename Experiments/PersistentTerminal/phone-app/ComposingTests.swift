@@ -1,7 +1,45 @@
-// The composer's decisions, run on the build machine by `make phone-logic-test`: no
+// Screen decoding and the composer's decisions, run by `make phone-logic-test`: no
 // simulator, no host. Each test's name says the behaviour; `acts` is what would have
 // gone to the session.
 import Foundation
+import CoreText
+
+private final class MemoryMachineStorage {
+    var values: [String: Data] = [:]
+    var shortcutWrites = 0
+    var failWrites = false
+    var failingKey: String?
+}
+
+private func memoryMachineStore(
+    _ storage: MemoryMachineStorage,
+    canonicalize: @escaping (String) throws -> String = { $0 }
+) -> MachineStore {
+    MachineStore(
+        read: { storage.values[$0] },
+        store: { key, data in
+            if key == MachineStore.lastTerminalKey { storage.shortcutWrites += 1 }
+            if storage.failWrites || storage.failingKey == key { throw MachineStoreError.saveFailed(key) }
+            if let data {
+                storage.values[key] = data
+            } else {
+                storage.values.removeValue(forKey: key)
+            }
+        },
+        canonicalize: canonicalize
+    )
+}
+
+private func canonicalTestAddress(_ typed: String) throws -> String {
+    switch typed {
+    case "::1", "0:0:0:0:0:0:0:1", "[::1]:22", "[0:0:0:0:0:0:0:1]:22":
+        return "[::1]:22"
+    case "BOXI.EXAMPLE", "boxi.example", "BOXI.EXAMPLE.", "boxi.example:22":
+        return "boxi.example:22"
+    default:
+        return typed
+    }
+}
 
 struct Failure: Error {
     let why: String
@@ -22,7 +60,8 @@ final class Bench {
     var refuses: String?
     var draft = ""
 
-    func act(_ intent: [String: Any]) throws {
+    func act(_ action: SessionAction) throws {
+        let intent = action.request
         if let refuses { throw Failure(why: refuses) }
         let what = intent["act"] as? String ?? "?"
         acts.append(
@@ -33,7 +72,7 @@ final class Bench {
         composing.ask(intent, id: 7, act: act)
     }
     func take(_ event: [String: Any], inFront: Bool = true) {
-        if composing.take(event, draft: draft, inFront: inFront, id: 9, act: act) { draft = "" }
+        if composing.take(SessionEvent(event), draft: draft, inFront: inFront, id: 9, act: act) { draft = "" }
     }
     /// Attached and live, as an observer.
     static func live() -> Bench {
@@ -56,6 +95,437 @@ func test(_ name: String, _ body: () -> Void) {
 @main
 enum PhoneLogicTests {
     static func main() {
+        test("leaving twice cannot strand a second grant behind a stalled control write") {
+            let started = DispatchSemaphore(value: 0), resume = DispatchSemaphore(value: 0)
+            let closed = DispatchSemaphore(value: 0)
+            var actions: [String] = []
+            let lane = ActionLane(write: { action in
+                actions.append(action.request["act"] as! String)
+                if actions.count == 1 {
+                    started.signal()
+                    _ = resume.wait(timeout: .now()+3)
+                }
+            }, close: { closed.signal() })
+            var composer = Bench.live().composing
+            composer.ask(.text("first"), id: 1, act: lane.offer)
+            check(started.wait(timeout: .now()+1) == .success, "writer started")
+            composer.left(act: lane.offer)
+            let grant = SessionEvent(["event":"role", "role":"controller"])
+            lane.observed(grant)
+            _ = composer.take(grant, draft: "first", inFront: true, id: 1, act: lane.offer)
+            check(composer.free, "cancelled grant settled")
+            composer.ask(.text("second"), id: 2, act: lane.offer)
+            composer.left(act: lane.offer)
+            check(closed.wait(timeout: .now()+1) == .success, "full lane must retire on release")
+            resume.signal()
+            lane.drainForTest()
+            check(actions == ["control"], "no reacquire after leaving: \(actions)")
+        }
+        test("a claimed draft rejected before admission is refused even after retirement") {
+            let started = DispatchSemaphore(value: 0), cancelled = DispatchSemaphore(value: 0)
+            let lane = ActionLane(write: { _ in
+                started.signal()
+                _ = cancelled.wait(timeout: .now()+2)
+                throw Failure(why: "not admitted")
+            }, close: { cancelled.signal() })
+            try! lane.offer(.submit(42, "draft"))
+            check(started.wait(timeout: .now()+1) == .success, "writer started")
+            try! lane.offer(.release)
+            lane.drainForTest()
+            let refusal = lane.takeFailure()
+            check(refusal?.receipt == .refused && refusal?.why == "not admitted", "lost refusal")
+            check(lane.takeFailure() == nil, "only one refusal")
+        }
+        test("a drained disconnect settles a claimed but unadmitted draft before writer return") {
+            let started = DispatchSemaphore(value: 0), resume = DispatchSemaphore(value: 0)
+            let lane = ActionLane(write: { _ in
+                started.signal()
+                _ = resume.wait(timeout: .now()+12)
+                throw Failure(why: "session ended")
+            }, close: {})
+            try! lane.offer(.submit(43, "draft"))
+            check(started.wait(timeout: .now()+1) == .success, "writer started")
+            let start = ContinuousClock.now
+            let disconnect = SessionEvent(reading: ["event":"disconnected"], over: nil)
+            let event = lane.finish(after: disconnect)
+            resume.signal()
+            lane.drainForTest()
+            check(ContinuousClock.now - start < .seconds(1), "reader waited for the writer")
+            check(event?.receipt == .refused && lane.takeFailure() == nil, "exactly one refusal")
+        }
+        test("release before the granted submission starts is definitely not sent") {
+            let started = DispatchSemaphore(value: 0), resume = DispatchSemaphore(value: 0)
+            let lane = ActionLane(write: { action in
+                guard case .control = action else { fatalError("retired draft reached the binding") }
+                started.signal()
+                _ = resume.wait(timeout: .now()+2)
+            }, close: {})
+            try! lane.offer(.control)
+            check(started.wait(timeout: .now()+1) == .success, "writer started")
+            lane.observed(SessionEvent(["event":"role","role":"controller"]))
+            try! lane.offer(.submit(1,"once"))
+            try! lane.offer(.release)
+            let answer = lane.takeFailure()
+            check(answer?.kind == .receipt && answer?.receipt == .refused, "cancelled before admission")
+            resume.signal()
+            lane.drainForTest()
+            check(lane.takeFailure() == nil, "one outcome")
+        }
+        test("only a drained binding can settle a missing admission, never a local display error") {
+            for written in [false, true] {
+                let lane = ActionLane(write: { _ in }, close: {})
+                try! lane.offer(.submit(1,"draft"))
+                lane.drainForTest()
+                let bad = SessionEvent(reading: ["event":"screen","changed":[0]], over: nil)
+                check(bad.rejectedFrame && !bad.drained, "drain after local decode failure")
+                lane.retire()
+                if written {
+                    lane.observed(SessionEvent(["event":"receipt","state":"written"]))
+                }
+                let end = written ? SessionEvent(reading: ["event":"disconnected"], over: nil) : bad
+                check(lane.finish(after: end) == nil, "do not invent a refusal")
+            }
+        }
+        test("a burst queues one view invalidation until the main thread draws") {
+            let notice = PaintNotice()
+            check(notice.schedule(), "first paint schedules")
+            for _ in 0..<1000 { check(!notice.schedule(), "coalesce outstanding paints") }
+            notice.consume()
+            check(notice.schedule(), "paint during draw schedules the next draw")
+        }
+        test("a grant may arrive before the control write returns") {
+            let started = DispatchSemaphore(value: 0), grant = DispatchSemaphore(value: 0)
+            let sent = DispatchSemaphore(value: 0)
+            let lane = ActionLane(write: { action in
+                if case .control = action {
+                    started.signal()
+                    _ = grant.wait(timeout: .now()+2)
+                } else { sent.signal() }
+            }, close: {})
+            try! lane.offer(.control)
+            check(started.wait(timeout: .now()+1) == .success, "writer started")
+            lane.observed(SessionEvent(["event":"role","role":"controller"]))
+            check((try? lane.offer(.submit(1,"once"))) != nil, "admit granted follow-up")
+            grant.signal()
+            lane.drainForTest()
+            check(sent.wait(timeout: .now()) == .success, "follow-up sent")
+        }
+        test("a failed release cannot skip a receipt already queued by the binding") {
+            let lane = ActionLane(write: { action in
+                if case .release = action { throw Failure(why: "relay closed") }
+            }, close: {})
+            try! lane.offer(.submit(1,"once"))
+            lane.drainForTest()
+            try! lane.offer(.release)
+            lane.drainForTest()
+            check(lane.takeFailure() == nil, "drain the binding, no synthetic disconnect")
+        }
+        test("release cancels a stuck submission instead of waiting behind it") {
+            let started = DispatchSemaphore(value: 0), unblock = DispatchSemaphore(value: 0)
+            let cancelled = DispatchSemaphore(value: 0)
+            let lane = ActionLane(write: { _ in
+                started.signal()
+                _ = unblock.wait(timeout: .now() + 2)
+            }, close: { cancelled.signal() })
+            try! lane.offer(.submit(42, "first"))
+            check(started.wait(timeout: .now() + 1) == .success, "writer started")
+            try! lane.offer(.release)
+            check(cancelled.wait(timeout: .now() + 1) == .success, "release retired route")
+            check(lane.takeFailure() == nil, "a started write must not be reported as unsent")
+            unblock.signal()
+            check((try? lane.offer(.control)) == nil, "retired route cannot reacquire")
+        }
+        test("a stalled writer cannot hold Back or replay a retired action") {
+            let started = DispatchSemaphore(value: 0), unblock = DispatchSemaphore(value: 0)
+            let cancelled = DispatchSemaphore(value: 0), late = DispatchSemaphore(value: 0)
+            let lane = ActionLane(write: { action in
+                if case .control = action {
+                    started.signal()
+                    _ = unblock.wait(timeout: .now() + 2)
+                } else { late.signal() }
+            }, close: { cancelled.signal() })
+            try! lane.offer(.control)
+            check(started.wait(timeout: .now() + 1) == .success, "writer started")
+            check((try? lane.offer(.key("tab"))) == nil, "no offline input behind a write")
+            try! lane.offer(.release)
+            lane.retire()
+            check(cancelled.wait(timeout: .now() + 1) == .success, "close bypassed the stalled write")
+            unblock.signal()
+            lane.drainForTest()
+            check(late.wait(timeout: .now()) == .timedOut, "retired actions discarded")
+            check((try? lane.offer(.control)) == nil, "no more admission")
+        }
+        test("screen, control and receipt deadlines do not slide on unrelated output") {
+            let start = ContinuousClock.now
+            let lane = ActionLane(now: start, write: { _ in }, close: {})
+            let later = start.advanced(by: .seconds(11))
+            check(lane.expired(at: later), "no initial screen")
+            let screen = SessionEvent(["event": "screen", "status": "live"])
+            lane.observed(screen)
+            try! lane.offer(.control)
+            lane.drainForTest()
+            lane.observed(screen)
+            check(lane.expired(at: later), "no control response")
+            lane.observed(SessionEvent(["event": "role", "role": "controller"]))
+            check(!lane.expired(at: later), "granted")
+            try! lane.offer(.submit(42,"once"))
+            lane.drainForTest()
+            lane.observed(screen)
+            check(lane.expired(at: later), "no receipt")
+            lane.observed(SessionEvent(["event": "receipt", "state": "written"]))
+            check(!lane.expired(at: later), "receipt settles the wait")
+        }
+        test("native patches replace complete rows or leave the last cut intact") {
+            let first: [String: Any] = [
+                "frame": 1, "columns": 3, "rows": 2, "cursor": [0, 0],
+                "text": ["old", "abc"], "runs": [[2, 0, "old"], [2, 0, "abc"]],
+            ]
+            var patch: [String: Any] = [
+                "frame": 2, "columns": 3, "rows": 2, "cursor": [1, 0], "changed": [0],
+                "text": ["界"], "runs": [[6, 0, "界", 2, 0, 0, -1]],
+            ]
+            let base = ScreenFrame(first, over: nil)
+            let next = ScreenFrame(patch, over: base)
+            check(next?.text == ["界", "abc"] && next?.screen.lines[0].first?.span == 2, "wide replacement")
+            check(next?.screen.lines[1] == base?.screen.lines[1], "the untouched row remains")
+            check(ScreenFrame(patch, over: nil) == nil, "no patch at bootstrap")
+            patch["text"] = [String]()
+            patch["runs"] = [NSArray]()
+            patch["changed"] = [Int]()
+            patch["cursor"] = [2, 1]
+            let moved = ScreenFrame(patch, over: next)
+            check(moved?.text == next?.text && moved?.screen.cursorY == 1, "cursor only")
+            patch["text"] = ["ok", "bad"]
+            patch["runs"] = [[2, 0, "ok"], [2, 0, "bad"]]
+            for bad in [[0, 0], [1, 0], [0, 2], [-1, 0]] {
+                patch["changed"] = bad
+                check(ScreenFrame(patch, over: next) == nil, "invalid positions")
+            }
+            patch["changed"] = [0, 1]
+            patch["runs"] = [[2, 0, "ok"], [2, 2, "bad"]]
+            check(ScreenFrame(patch, over: next) == nil && next?.text == ["界", "abc"], "atomic rejection")
+        }
+        test("a retained canvas always matches a fresh full paint") {
+            let font = CTFontCreateWithName("Menlo" as CFString, 14, nil)
+            let painter = Painter(font: font, scale: 2)
+            let reference = Painter(font: font, scale: 2)
+            var screen = Screen(event: [
+                "columns": 4, "rows": 4, "cursor": [0, 0], "cursor_visible": true, "status": "live",
+                "runs": [[2, 0, "abcd"], [2], [6, 1, "界", 2, 1, 0, -1], [2]],
+            ])
+            let size = painter.size(of: screen)
+            guard let ctx = CGContext(data: nil, width: Int(size.width * 2), height: Int(size.height * 2),
+                bitsPerComponent: 8, bytesPerRow: 0, space: Painter.space,
+                bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
+            else { return check(false, "canvas") }
+            ctx.scaleBy(x: 2, y: 2)
+            ctx.translateBy(x: 0, y: size.height)
+            ctx.scaleBy(x: 1, y: -1)
+            var previous: Screen?
+            func compare(_ role: Role, _ expected: Int) {
+                painter.paint(screen, role: role, in: ctx, over: previous)
+                let actual = ctx.makeImage()?.dataProvider?.data
+                let full = reference.image(screen, role: role)?.dataProvider?.data
+                check(actual != nil && actual as Data? == full as Data?, "pixels match a full paint")
+                check(painter.placed == expected, "only damaged rows placed")
+                previous = screen
+            }
+            compare(.controller, 4)
+            screen.cursorX = 2
+            screen.cursorY = 2
+            compare(.controller, 2)
+            compare(.observer, 1)
+            screen.cursorVisible = false
+            compare(.observer, 1)
+            screen.lines[3] = [Run(x: 0, text: "e\u{301}", span: 1)]
+            compare(.observer, 1)
+            screen.cursorVisible = true
+            compare(.controller, 1)
+            screen.live = false
+            compare(.controller, 1)
+            compare(.controller, 0)
+        }
+        test("scrolling reuses matching rows without carrying cursor pixels or stale styles") {
+            let font = CTFontCreateWithName("Menlo" as CFString, 13, nil)
+            let painter = Painter(font: font, scale: 2)
+            let reference = Painter(font: font, scale: 2)
+            let a = [Run(x: 0, text: "same")]
+            let b = [Run(x: 0, text: "same", flags: 1)]
+            let c = [Run(x: 0, text: "界", span: 2), Run(x: 2, text: "e\u{301}", span: 1)]
+            let d = [Run(x: 1, text: "x", bg: RGB(80, 48, 120))]
+            let e = [Run(x: 0, text: "next")]
+            var screen = Screen()
+            screen.columns = 4
+            screen.rows = 6
+            screen.live = true
+            screen.cursorVisible = true
+            screen.cursorX = 1
+            let size = painter.size(of: screen)
+            guard let ctx = CGContext(data: nil, width: Int(size.width * 2), height: Int(size.height * 2),
+                bitsPerComponent: 8, bytesPerRow: 0, space: Painter.space,
+                bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
+            else { return check(false, "scroll canvas") }
+            ctx.scaleBy(x: 2, y: 2)
+            ctx.translateBy(x: 0, y: size.height)
+            ctx.scaleBy(x: 1, y: -1)
+            var previous: Screen?
+            func compare(_ lines: [[Run]], cursor: Int, role: Role, newRows: Int) {
+                screen.lines = lines
+                screen.cursorY = cursor
+                check(painter.paint(screen, role: role, in: ctx, over: previous), "scroll paint succeeded")
+                reference.forget()
+                let actual = ctx.makeImage()?.dataProvider?.data
+                let full = reference.image(screen, role: role)?.dataProvider?.data
+                check(actual != nil && actual as Data? == full as Data?, "scroll matches fresh pixels")
+                check(painter.painted == newRows, "expected \(newRows) rasterizations, got \(painter.painted)")
+                previous = screen
+            }
+            compare([a, b, c, d, [], a], cursor: 2, role: .controller, newRows: 6)
+            compare([b, c, d, [], a, e], cursor: 1, role: .observer, newRows: 1)
+            // Reverse, keeping the header and footer fixed. Reuse an image twice.
+            compare([b, a, c, d, d, e], cursor: 3, role: .controller, newRows: 0)
+            compare([b, e, a, c, d, d], cursor: 0, role: .controller, newRows: 0)
+            compare([a, c, d, d, [], b], cursor: 4, role: .observer, newRows: 1)
+            painter.forget()
+            previous = nil
+            compare([a, c, d, d, [], b], cursor: 4, role: .observer, newRows: 6)
+            // Equal as Swift strings, but the second row has two scalar cells.
+            let composed = [Run(x: 0, text: "é")]
+            let separate = [Run(x: 0, text: "e\u{301}")]
+            compare([composed, a, c, d, [], b], cursor: 4, role: .observer, newRows: 1)
+            compare([a, separate, c, d, [], b], cursor: 4, role: .observer, newRows: 1)
+        }
+        test("plain runs keep scalar positions, gaps and empty rows") {
+            let screen = Screen(event: [
+                "columns": 4, "rows": 2, "runs": [[2, 0, "éλ", 3, "x"], [2]],
+            ])
+            check(screen.lines == [[Run(x: 0, text: "éλ"), Run(x: 3, text: "x")], []],
+                "a gap need not be padded with text")
+        }
+        test("several characters sent as one unit cannot paint neighbouring cells") {
+            let painter = Painter(font: CTFontCreateWithName("Menlo" as CFString, 16, nil), scale: 1)
+            let screen = Screen(event: [
+                "columns": 3, "rows": 1, "runs": [[6, 1, "WWW", 1, 0, -1, -1]],
+            ])
+            guard let image = painter.image(screen, role: .observer),
+                let data = image.dataProvider?.data
+            else { return check(false, "render the row") }
+            let pixels = data as Data
+            let width = image.width / 3
+            var ink = Set<Int>()
+            for y in 0..<image.height {
+                for x in 0..<image.width {
+                    let offset = y * image.bytesPerRow + x * 4
+                    if pixels[offset..<(offset + 4)] != pixels.prefix(4) { ink.insert(x / width) }
+                }
+            }
+            check(ink == [1], "only the middle cell has ink")
+        }
+        test("compact rows preserve one-cell graphemes and distinguish black from default") {
+            let accent = "e\u{301}"
+            let runs = Run.row([6, 0, accent, 1, 0, -1, 0, 1, "x", 0, 1, 0, -1], columns: 2)
+            check(runs == [
+                Run(x: 0, text: accent, span: 1, bg: RGB(0, 0, 0)),
+                Run(x: 1, text: "x", flags: 1, fg: RGB(0, 0, 0)),
+            ], "combining mark stays on the first cell")
+            let screen = Screen(event: [
+                "columns": 3, "rows": 1, "runs": [[6, 1, "界", 2, 0, 0x123456, -1]],
+            ])
+            check(screen.lines == [[Run(x: 1, text: "界", span: 2, fg: RGB(0x12, 0x34, 0x56))]],
+                "wide character at the edge preserves RGB channel order")
+        }
+        test("a malformed compact row cannot paint a partial or truncated run") {
+            let invalid: [NSArray] = [
+                [], [3, 0, "x", 0], [2, 0, "x", 1], [6, 0, "x", 0, 0, -1],
+                [2, false, "x"], [2, 1.5, "x"], [6, 0, "x", 3, 0, -1, -1],
+                [6, 0, "x", 0, 0, -2, -1], [6, 0, "x", 0, 0, -1, 0x1000000],
+                [2, 0, "ab", 1, "c"], [2, 1, "b", 0, "a"],
+                [2, 2, "ab"], [6, 2, "界", 2, 0, -1, -1],
+            ]
+            for row in invalid {
+                let screen = Screen(event: ["columns": 3, "rows": 1, "runs": [row]])
+                check(screen.lines == [[]], "reject \(row)")
+            }
+        }
+        test("loss of the previous lease cannot answer a new control request") {
+            for reason in ["lease-lost", "previous-control"] {
+                for leave in [false, true] {
+                    let b = Bench.live()
+                    b.granted()
+                    b.take(["event": "role", "role": "observer"])
+                    b.ask(.text("pwd"))
+                    if leave { b.composing.left(act: b.act) }
+                    b.take(["event": "refused", "reason": reason, "why": "expired"])
+                    if leave { b.ask(.enter) }
+                    b.granted()
+                    let expected = leave ? ["control", "release"] : ["control", "submit \"pwd\""]
+                    check(b.acts == expected, "\(b.acts)")
+                    check(b.composing.controller != leave, b.composing.status)
+                }
+            }
+        }
+
+        test("a historical receipt identifies the earlier outcome and keeps the new draft") {
+            for (state, words) in [("partly-written", "2 of 6"), ("written", "6 bytes"),
+                                   ("refused", "denied"), ("busy", "busy")] {
+                let b = Bench.live()
+                b.granted()
+                b.draft = "later"
+                b.ask(.text(b.draft))
+                b.take(["event": "receipt", "state": state, "repeat": true,
+                        "written": state == "written" ? 6 : 2, "of": 6, "why": "denied"])
+                check(b.draft == "later", b.draft)
+                check(b.composing.outcome.contains(words), b.composing.outcome)
+                check(b.composing.outcome.contains("earlier"), b.composing.outcome)
+            }
+        }
+
+        test("a repeated success never clears a new draft") {
+            let b = Bench.live()
+            b.draft = "new"
+            b.ask(.text("new"))
+            b.granted()
+            b.take(["event": "receipt", "state": "written", "repeat": true])
+            check(b.draft == "new", "historical receipt cleared new text")
+            check(b.composing.outcome.contains("earlier"), b.composing.outcome)
+        }
+
+        test("an evicted outcome is not a remembered receipt") {
+            let b = Bench.live()
+            b.draft = "new"
+            b.ask(.text("new"))
+            b.granted()
+            b.take(["event": "receipt", "state": "duplicate", "repeat": true])
+            check(b.draft == "new", "duplicate cleared draft")
+            check(b.composing.outcome.contains("no longer available"), b.composing.outcome)
+        }
+
+        test("a control refusal cannot hide a partial or uncertain send") {
+            for (state, words) in [("partly-written", "Only 1 of 2"), ("may-have-been-sent", "May have been sent")] {
+                for early in [true, false] {
+                    let b = Bench.live()
+                    b.ask(.text("ls"))
+                    b.granted()
+                    let loss = ["event": "refused", "reason": "lease-lost", "why": "changed"]
+                    if early { b.take(loss) }
+                    b.take(["event": "receipt", "state": state, "written": 1, "of": 2])
+                    if !early { b.take(loss) }
+                    check(!b.composing.controller, "lease loss ignored")
+                    b.take(["event": "disconnected"])
+                    check(b.composing.outcome.contains(words), b.composing.outcome)
+                }
+            }
+        }
+
+        test("retry and contention do not depend on diagnostic words") {
+            let b = Bench.live()
+            b.ask(.enter)
+            b.take(["event":"refused", "reason":"control-busy", "why":"other words"])
+            check(b.composing.outcome.contains("Another device"), b.composing.outcome)
+            let c = Bench()
+            c.take(["event":"failed", "retry":"stop", "why":"open: changed"])
+            check(c.composing.again == nil, "retried a permanent failure")
+        }
         test("nothing is sent before the terminal is shown") {
             let b = Bench()
             b.ask(.text("ls"))
@@ -105,6 +575,19 @@ enum PhoneLogicTests {
             check(b.draft == "ls -la", b.draft)
         }
 
+        test("a receipt cannot clear a byte-different spelling of the same name") {
+            for state in ["written", "may-have-been-sent"] {
+                let b = Bench.live()
+                b.granted()
+                b.draft = "cat caf\u{e9}"
+                b.ask(.text(b.draft))
+                let edited = "cat cafe\u{301}"
+                b.draft = edited
+                b.take(["event": "receipt", "state": state])
+                check(b.draft.utf8.elementsEqual(edited.utf8), "\(state) erased an edited filename")
+            }
+        }
+
         test("an empty draft is not sent") {
             let b = Bench.live()
             b.ask(.text(""))
@@ -127,7 +610,7 @@ enum PhoneLogicTests {
             check(b.acts == ["control"], "\(b.acts)")
             b.granted()
             check(b.acts == ["control", "key interrupt"], "\(b.acts)")
-            check(b.composing.outcome == "Interrupt key sent. Look at the terminal.", b.composing.outcome)
+            check(b.composing.outcome == "Interrupt key requested. Look at the terminal.", b.composing.outcome)
             check(b.composing.free, "a key has no receipt to wait for")
         }
 
@@ -140,9 +623,26 @@ enum PhoneLogicTests {
                 check(
                     b.composing.outcome == "Not sent: you left before control was granted.", b.composing.outcome)
                 // The grant was already on its way and comes once the person is back.
+                b.ask(.enter)
+                check(b.acts == ["control", "release"], "asked again before cancellation settled")
                 b.granted()
+                check(!b.composing.controller && b.composing.status == "Live · Read only", b.composing.status)
                 check(!b.acts.contains { $0.hasPrefix("submit") || $0.hasPrefix("key") }, "\(intent): \(b.acts)")
+                b.take(["event": "role", "role": "observer"])
+                b.ask(.enter)
+                check(b.acts == ["control", "release", "control"], "new request lost")
             }
+        }
+
+        test("a cancelled request that was refused does not block the next one") {
+            let b = Bench.live()
+            b.ask(.enter)
+            b.composing.left(act: b.act)
+            b.take(["event": "refused", "reason": "control-busy", "why": "controller busy"])
+            check(b.composing.free, "still waiting after cancellation")
+            b.ask(.enter)
+            b.granted()
+            check(b.acts == ["control", "release", "control", "submit \"\\r\""], "\(b.acts)")
         }
 
         test("control granted while the app is not in front is given straight back") {
@@ -165,7 +665,7 @@ enum PhoneLogicTests {
         test("a refusal keeps the host's reason and says what was not sent") {
             let b = Bench.live()
             b.ask(.text("ls"))
-            b.take(["event": "refused", "why": "controller busy"])
+            b.take(["event": "refused", "reason": "control-busy", "why": "controller busy"])
             check(b.composing.outcome == "Another device has control. Your draft was not sent.", b.composing.outcome)
             check(b.composing.free, "stuck after a refusal")
             b.ask(.key(name: "tab", said: "Tab"))
@@ -192,6 +692,36 @@ enum PhoneLogicTests {
             check(b.composing.sending == nil, "waiting for a receipt that cannot come")
         }
 
+        test("a failed role repaint stops input immediately but still accepts a receipt") {
+            let b = Bench.live()
+            b.granted()
+            b.draft = "deploy"
+            b.ask(.text("deploy"))
+            b.composing.lostDisplay()
+            b.take(["event": "screen", "status": "live"])
+            b.granted()
+            b.take(["event": "receipt", "state": "written"])
+            b.ask(.enter)
+            check(!b.composing.free && !b.composing.controller && b.acts.count == 1, "input suspended")
+            check(b.draft.isEmpty && b.composing.sending == nil, "the real receipt still counts")
+            b.take(SessionEvent.displayLost.raw)
+            b.composing.trying()
+            b.take(["event": "screen", "status": "live"])
+            check(b.composing.free && !b.composing.controller, "a new attachment starts observing")
+        }
+        test("a rejected patch retires control and leaves an outstanding send uncertain") {
+            let b = Bench.live()
+            b.granted()
+            b.draft = "deploy"
+            b.ask(.text("deploy"))
+            let event = SessionEvent(reading: ["event": "screen", "changed": [0]], over: nil)
+            check(event.rejectedFrame && !event.drained, "a rejected patch must not end the receipt drain")
+            b.take(event.raw)
+            check(!b.composing.connected && !b.composing.controller, "no live control after display loss")
+            check(b.composing.sending == nil && b.composing.outcome.contains("May have been sent"),
+                "pending submission is uncertain")
+            check(b.composing.again != nil && b.acts.count == 1, "reattach without replay")
+        }
         test("a disconnect with a submission on its way says it may have been sent, once") {
             let b = Bench.live()
             b.granted()
@@ -294,7 +824,7 @@ enum PhoneLogicTests {
             check(c.composing.outcome.count < 300, "lost of \(c.composing.outcome.count)")
             check(c.composing.status.count < 300, "status of \(c.composing.status.count)")
             let d = Bench.live()
-            d.take(["event": "failed", "why": "open: " + long])
+            d.take(["event": "failed", "retry": "backoff", "why": "open: " + long])
             check(d.composing.status.count < 300, "failure of \(d.composing.status.count)")
             check(d.composing.status.hasPrefix("open:"), d.composing.status)
         }
@@ -314,7 +844,7 @@ enum PhoneLogicTests {
             b.granted()
             b.ask(.key(name: "tab", said: "Tab"))
             b.take(["event": "receipt", "state": "written"])
-            check(b.composing.outcome == "Tab key sent. Look at the terminal.", b.composing.outcome)
+            check(b.composing.outcome == "Tab key requested. Look at the terminal.", b.composing.outcome)
         }
 
         test("the status line says what the screen is and why a connection failed") {
@@ -324,13 +854,15 @@ enum PhoneLogicTests {
             check(b.composing.status == "Live · Read only", b.composing.status)
             b.granted()
             b.take(["event": "screen", "status": "last-seen"])
-            check(b.composing.status == "last-seen · You have control", b.composing.status)
+            check(b.composing.status == "last-seen · Read only", b.composing.status)
+            check(!b.composing.controller, "a stale screen still shows control")
             // A change of role does not call a past screen live.
             b.take(["event": "role", "role": "observer"])
             check(b.composing.status == "last-seen · Read only", b.composing.status)
             b.take(["event": "screen", "status": "ended"])
             b.granted()
-            check(b.composing.status == "ended · You have control", b.composing.status)
+            check(b.composing.status == "ended · Read only", b.composing.status)
+            check(!b.composing.controller, "a late grant can no longer allow typing")
             // Nor is a terminal not yet shown: the role can come before the first screen.
             let early = Bench()
             early.take(["event": "role", "role": "observer"])
@@ -373,6 +905,16 @@ enum PhoneLogicTests {
             check(b.composing.outcome == "Not sent: the terminal is no longer live.", b.composing.outcome)
             b.granted()
             check(b.acts == ["control"], "\(b.acts)")
+        }
+
+        test("dictation and a previous send warning are both visible") {
+            let b = Bench.live()
+            b.granted()
+            b.ask(.enter)
+            b.take(["event": "receipt", "state": "may-have-been-sent"])
+            b.composing.say("Microphone unavailable.")
+            check(b.composing.outcome.contains("Microphone unavailable."), b.composing.outcome)
+            check(b.composing.outcome.contains("May have been sent"), b.composing.outcome)
         }
 
         test("an uncertain outcome stays said when the connection then ends") {
@@ -475,9 +1017,44 @@ enum PhoneLogicTests {
             check(b.composing.again == 1, "\(String(describing: b.composing.again))")
         }
 
+        test("a live screen retires offline notes but not outstanding receipt warnings") {
+            for kind in ["local", "request", "return", "written-return", "partial", "uncertain"] {
+                let b = Bench.live()
+                b.draft = kind == "return" ? "" : "demo"
+                if kind == "return" { b.ask(.enter) }
+                if kind == "written-return" {
+                    b.granted()
+                    b.ask(.enter)
+                    b.take(["event": "receipt", "state": "written"])
+                }
+                if kind == "request" { b.ask(.text(b.draft)) }
+                if kind == "partial" || kind == "uncertain" {
+                    b.granted()
+                    b.ask(.text(b.draft))
+                    b.take(["event": "receipt", "written": 2, "of": 4,
+                            "state": kind == "partial" ? "partly-written" : "may-have-been-sent"])
+                }
+                let outcome = b.composing.outcome
+                let actions = b.acts
+                if kind != "return" { b.take(["event": "screen", "status": "last-seen"]) }
+                b.take(["event": "disconnected"])
+                b.composing.trying()
+                b.take(["event": "screen", "status": "live"])
+                b.take(["event": "role", "role": "observer"])
+                check(b.composing.free && !b.composing.controller && b.acts == actions, "unexpected retry")
+                if kind == "partial" || kind == "uncertain" || kind == "written-return" {
+                    check(!outcome.isEmpty && b.composing.outcome == outcome, "lost \(kind) receipt")
+                } else {
+                    check(!b.composing.outcome.contains("Offline") && !b.composing.outcome.contains("Asking"),
+                          "\(kind): \(b.composing.outcome)")
+                    check(kind == "return" || b.draft == "demo", "draft lost")
+                }
+            }
+        }
+
         test("a connection that could not be made is tried again too") {
             let b = Bench()
-            b.take(["event": "failed", "why": "open: could not connect: No route to host"])
+            b.take(["event": "failed", "retry": "backoff", "why": "open: could not connect: No route to host"])
             check(b.composing.again == 1, "\(String(describing: b.composing.again))")
             check(b.composing.status == "open: could not connect: No route to host", b.composing.status)
         }
@@ -485,7 +1062,7 @@ enum PhoneLogicTests {
         test("a machine that is not the pinned one, or refuses the key, is not tried again") {
             for why in ["open: the host's key is not the pinned one", "open: the host refused the key"] {
                 let b = Bench()
-                b.take(["event": "failed", "why": why])
+                b.take(["event": "failed", "retry": "stop", "why": why])
                 check(b.composing.again == nil, "\(why): tried again")
                 check(b.composing.status == why, b.composing.status)
             }
@@ -497,11 +1074,11 @@ enum PhoneLogicTests {
             let b = Bench.live()
             b.take(["event": "disconnected"])
             b.composing.trying()
-            b.take(["event": "failed", "why": "The phone's key could not be read (Keychain status -25308)."])
+            b.take(["event": "failed", "retry": "foreground", "why": "The phone's key could not be read (Keychain status -25308)."])
             check(b.composing.again == .infinity, "\(String(describing: b.composing.again))")
             // It does not count as a try: the next wait is not longer for it.
             b.composing.trying()
-            b.take(["event": "failed", "why": "open: could not connect: timed out"])
+            b.take(["event": "failed", "retry": "backoff", "why": "open: could not connect: timed out"])
             check(b.composing.again == 2, "\(String(describing: b.composing.again))")
         }
 
@@ -510,6 +1087,14 @@ enum PhoneLogicTests {
             b.take(["event": "screen", "status": "ended"])
             b.take(["event": "disconnected", "why": "stopped"])
             check(b.composing.again == nil, "tried again after the end")
+            check(b.composing.status == "ended · Read only", b.composing.status)
+            let c = Bench.live()
+            c.granted()
+            c.ask(.enter)
+            c.take(["event": "screen", "status": "ended"])
+            c.take(["event": "disconnected", "retry": "stop"])
+            check(c.composing.status == "ended · Read only", c.composing.status)
+            check(c.composing.outcome.contains("May have been sent"), c.composing.outcome)
         }
 
         test("attaching again sends nothing: it observes, and the next send asks for control") {
@@ -624,12 +1209,24 @@ enum PhoneLogicTests {
         }
 
         test("only a list the machine read in full, with every entry shown, counts as whole") {
+            for (value, whole) in [("false", true), ("true", false), ("0", false), ("1", false), ("null", false)] {
+                let json = Data(#"{"list":{"terminals":[],"partial":\#(value),"warnings":[]}}"#.utf8)
+                let reply = try! JSONSerialization.jsonObject(with: json) as! [String: Any]
+                check(Listing.read(reply).whole == whole, "incorrect list completeness for \(value)")
+            }
             let one: [String: Any] = ["handle": "a:b:c"]
             check(Listing.read(["list": ["terminals": [one], "partial": false]]).whole, "a full list")
             check(Listing.read(["list": ["terminals": [], "partial": false]]).whole, "an empty machine is whole too")
             check(!Listing.read(["error": "the host refused the key"]).whole, "an error")
             check(!Listing.read(["nothing": 1]).whole, "not a list")
             check(!Listing.read(["list": ["terminals": [one], "partial": true]]).whole, "partial")
+            for list: [String: Any] in [
+                ["terminals": []], ["terminals": [], "partial": "unknown"],
+                ["terminals": [], "partial": false, "warnings": "missing"],
+            ] {
+                let result = Listing.read(["list": list])
+                check(!result.whole && !result.note.isEmpty, "missing completeness was counted as empty")
+            }
             check(!Listing.read(["list": ["terminals": [one, ["name": "lost"]]]]).whole, "an entry not shown")
             check(!Listing.read(["list": ["terminals": [one], "warnings": ["w"]]]).whole, "a warning")
         }
@@ -647,6 +1244,225 @@ enum PhoneLogicTests {
             let tail = Listing.tail(rows, most: 3)
             check(tail.first == "a[31mbc", "\(tail.first ?? "")")
             check(tail.last?.count == 400, "\(tail.last?.count ?? 0)")
+        }
+
+        test("machine storage canonicalizes legacy identities for warnings and last terminal") {
+            let storage = MemoryMachineStorage()
+            storage.values[MachineStore.machinesKey] = try! JSONEncoder().encode([
+                Machine(address: "0:0:0:0:0:0:0:1", user: "alice", hostKey: "old"),
+                Machine(address: "BOXI.EXAMPLE.", user: "bob", hostKey: "same"),
+            ])
+            storage.values[MachineStore.lastTerminalKey] = try! JSONEncoder().encode(
+                LastTerminal(
+                    address: "[0:0:0:0:0:0:0:1]:22", user: "alice", handle: "h", name: "n",
+                    at: Date(timeIntervalSince1970: 1)))
+            let store = memoryMachineStore(storage, canonicalize: canonicalTestAddress)
+            let machines = try! store.all()
+            check(
+                machines.map { $0.address } == ["[::1]:22", "boxi.example:22"],
+                "legacy addresses were not canonicalized: \(machines)")
+            check(
+                try! store.keyChanged(for: Machine(address: "::1", user: "bob", hostKey: "new")),
+                "an equivalent IPv6 spelling hid a changed key")
+            check(
+                !(try! store.keyChanged(for: Machine(address: "boxi.example", user: "alice", hostKey: "same"))),
+                "an equivalent DNS spelling invented a changed key")
+            if let last = try! store.last() {
+                check(
+                    last.last.address == "[::1]:22" && last.machine.address == "[::1]:22",
+                    "last terminal did not use the canonical identity")
+            } else {
+                check(false, "last terminal was lost during canonicalization")
+            }
+        }
+
+        test("replacing a host key updates every user and forget revokes the machine") {
+            let storage = MemoryMachineStorage()
+            storage.values[MachineStore.machinesKey] = try! JSONEncoder().encode([
+                Machine(address: "0:0:0:0:0:0:0:1", user: "alice", hostKey: "old"),
+            ])
+            storage.values[MachineStore.lastTerminalKey] = try! JSONEncoder().encode(
+                LastTerminal(
+                    address: "::1", user: "alice", handle: "h", name: "n",
+                    at: Date(timeIntervalSince1970: 1)))
+            let store = memoryMachineStore(storage, canonicalize: canonicalTestAddress)
+            let offered = Machine(address: "::1", user: "bob", hostKey: "new")
+            try! store.pin(offered)
+            try! store.pin(offered)
+            let machines = try! store.all()
+            check(machines.count == 2, "pin duplicated a user: \(machines)")
+            check(
+                machines.first { $0.user == "alice" }?.hostKey == "new"
+                    && machines.first { $0.user == "bob" }?.hostKey == "new",
+                "replacement left an old key trusted: \(machines)")
+            try! store.forget(Machine(address: "[::1]:22", user: "alice", hostKey: "new"))
+            check(try! store.all().isEmpty, "forget left another user's key behind")
+            check(storage.values[MachineStore.lastTerminalKey] == nil, "forget left a last-terminal shortcut")
+        }
+
+        test("corrupt machine data and failed writes never become an empty store or a silent save") {
+            let storage = MemoryMachineStorage()
+            let corrupt = Data("not json".utf8)
+            storage.values[MachineStore.machinesKey] = corrupt
+            let store = memoryMachineStore(storage, canonicalize: canonicalTestAddress)
+            do {
+                _ = try store.all()
+                check(false, "corrupt data was accepted as a machine list")
+            } catch {
+                check(true, "corrupt data was reported")
+            }
+            do {
+                try store.pin(Machine(address: "::1", user: "bob", hostKey: "new"))
+                check(false, "a pin overwrote corrupt data")
+            } catch {
+                check(true, "a pin was blocked by corrupt data")
+            }
+            check(storage.values[MachineStore.machinesKey] == corrupt, "failed pin changed the stored bytes")
+            storage.values.removeValue(forKey: MachineStore.machinesKey)
+            storage.failWrites = true
+            do {
+                try store.save([Machine(address: "::1", user: "bob", hostKey: "new")])
+                check(false, "a failed write was reported as success")
+            } catch {
+                check(true, "a failed write was reported")
+            }
+            check(storage.values[MachineStore.machinesKey] == nil, "failed write published data")
+        }
+
+        test("unexpected defaults types are not missing records") {
+            let suite = "kajo.tests.\(UUID().uuidString)"
+            let defaults = UserDefaults(suiteName: suite)!
+            defer { defaults.removePersistentDomain(forName: suite) }
+            defaults.set("wrong type", forKey: MachineStore.machinesKey)
+            let store = MachineStore(defaults: defaults) { $0 }
+            let machine = Machine(address: "lab", user: "a", hostKey: "one")
+            check((try? store.all()) == nil, "invalid type treated as empty")
+            check((try? store.pin(machine)) == nil, "invalid type overwritten")
+            check(defaults.string(forKey: MachineStore.machinesKey) == "wrong type", "original lost")
+        }
+
+        test("equivalent saved addresses cannot select a conflicting record by order") {
+            let storage = MemoryMachineStorage()
+            let store = memoryMachineStore(storage, canonicalize: canonicalTestAddress)
+            let a = Machine(address: "BOXI.EXAMPLE.", user: "a", hostKey: "one")
+            let b = Machine(address: "boxi.example:22", user: "a", hostKey: "two")
+            let other = Machine(address: "other", user: "b", hostKey: "three")
+            try! store.pin(b)
+            try! store.keepLast(b, handle: "h", name: "test")
+            for rows in [[a, b, other], [b, a, other]] {
+                storage.values[MachineStore.machinesKey] = try! JSONEncoder().encode(rows)
+                let catalog = try! store.catalog()
+                check(catalog.machines == [other] && catalog.conflicts == [b.address], "ambiguous machine exposed")
+                check(try! store.last() == nil, "shortcut chose by array order")
+                check(try! store.keyChanged(for: b), "replacement warning lost")
+                try! store.pin(b)
+                check(try! store.last()?.machine == b, "explicit comparison did not resolve conflict")
+            }
+            try! store.save([b, b, other])
+            check(try! store.all() == [b, other], "duplicate login remained")
+            var another = a
+            another.user = "another"
+            try! store.save([b, another, other])
+            check(try! store.catalog().machines == [other], "conflict hidden by different login")
+            try! store.pin(b)
+            check(try! store.catalog().machines.count == 3, "replacement dropped other logins")
+        }
+
+        test("a failed shortcut write retries on the next usable screen and succeeds just once") {
+            let storage = MemoryMachineStorage()
+            let store = memoryMachineStore(storage)
+            let machine = Machine(address: "lab", user: "a", hostKey: "one")
+            try! store.pin(machine)
+            try! store.keepLast(machine, handle: "previous", name: "Previous")
+            var visit = ShortcutVisit()
+            storage.failingKey = MachineStore.lastTerminalKey
+            visit.record(in: store, machine: machine, handle: "current", name: "Current")
+            check(visit.error != nil, "failed shortcut write was hidden")
+            check(try! store.last()?.last.handle == "previous", "failed write lost the previous shortcut")
+            storage.failingKey = nil
+            for _ in 0..<10 {
+                visit.record(in: store, machine: machine, handle: "current", name: "Current")
+            }
+            check(visit.error == nil, "recovered shortcut still reports failure")
+            check(try! store.last()?.last.handle == "current", "shortcut did not recover")
+            check(storage.shortcutWrites == 3, "expected seed, failure and one successful retry")
+        }
+
+        test("a persistent shortcut failure is throttled until time passes or the watch reconnects") {
+            let storage = MemoryMachineStorage()
+            let store = memoryMachineStore(storage)
+            let machine = Machine(address: "lab", user: "a", hostKey: "one")
+            try! store.pin(machine)
+            var visit = ShortcutVisit()
+            storage.failingKey = MachineStore.lastTerminalKey
+            for _ in 0..<100 {
+                visit.record(in: store, machine: machine, handle: "h", name: "Current", now: 0)
+            }
+            check(storage.shortcutWrites == 2, "retried at frame rate")
+            visit.record(in: store, machine: machine, handle: "h", name: "Current", now: 15)
+            check(storage.shortcutWrites == 3, "never retried during a long visit")
+            storage.failingKey = nil
+            visit.reconnecting()
+            visit.record(in: store, machine: machine, handle: "h", name: "Current", now: 16)
+            check(try! store.last()?.last.handle == "h", "reconnect did not retry")
+            visit.reconnecting()
+            visit.record(in: store, machine: machine, handle: "h", name: "Current", now: 17)
+            check(storage.shortcutWrites == 4, "reconnect rewrote a saved shortcut")
+        }
+
+        test("forget during shortcut backoff retires the visit even if the login is pinned again") {
+            let storage = MemoryMachineStorage()
+            let store = memoryMachineStore(storage)
+            let machine = Machine(address: "lab", user: "a", hostKey: "one")
+            try! store.pin(machine)
+            var visit = ShortcutVisit()
+            storage.failingKey = MachineStore.lastTerminalKey
+            for _ in 0..<2 {
+                visit.record(in: store, machine: machine, handle: "late", name: "Old", now: 0)
+            }
+            storage.failingKey = nil
+            try! store.forget(machine)
+            visit.record(in: store, machine: machine, handle: "late", name: "Old", now: 1)
+            try! store.pin(machine)
+            try! store.keepLast(machine, handle: "new", name: "Current")
+            visit.record(in: store, machine: machine, handle: "late", name: "Old", now: 20)
+            check(try! store.last()?.last.handle == "new", "retired visit overwrote current shortcut")
+        }
+
+        test("a late screen for a removed login cannot replace the last terminal") {
+            let store = memoryMachineStore(MemoryMachineStorage())
+            let old = Machine(address: "lab", user: "a", hostKey: "one")
+            let current = Machine(address: "other", user: "b", hostKey: "two")
+            try! store.pin(old)
+            try! store.pin(current)
+            try! store.keepLast(current, handle: "new", name: "Current")
+            try! store.forget(old)
+            check((try? store.keepLast(old, handle: "late", name: "Old")) == nil, "saved a removed login")
+            var visit = ShortcutVisit()
+            visit.record(in: store, machine: old, handle: "late", name: "Old")
+            try! store.pin(old)
+            visit.reconnecting()
+            visit.record(in: store, machine: old, handle: "late", name: "Old")
+            check(try! store.last()?.last.handle == "new", "late frame overwrote current shortcut")
+        }
+
+        test("forget never strands a shortcut and tolerates a broken recent entry") {
+            let storage = MemoryMachineStorage()
+            let store = memoryMachineStore(storage)
+            let a = Machine(address: "lab", user: "a", hostKey: "one")
+            try! store.pin(a)
+            try! store.keepLast(a, handle: "h", name: "test")
+            for key in [MachineStore.lastTerminalKey, MachineStore.machinesKey] {
+                storage.failingKey = key
+                check((try? store.forget(a)) == nil, "failure was hidden")
+                check(try! store.last()?.machine == a, "failed forget left inconsistent storage")
+                storage.failingKey = nil
+                try! store.pin(a)
+            }
+            storage.values[MachineStore.lastTerminalKey] = Data("bad".utf8)
+            check((try? store.forget(a)) != nil, "damaged shortcut blocked forget")
+            check(try! store.all().isEmpty, "machine still there")
+            check(storage.values[MachineStore.lastTerminalKey] == nil, "unreadable shortcut retained")
         }
 
         print(failures == 0 ? "phone logic: all passed" : "phone logic: \(failures) failed")

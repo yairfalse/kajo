@@ -1,0 +1,1440 @@
+//! Experimental AppKit adapter. One background thread owns this value from
+//! open through drop. Only decoded rows cross into the native view.
+use super::*;
+use crate::Direct;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::ffi::{CStr, CString, c_char};
+use std::os::fd::{AsRawFd, RawFd};
+
+#[derive(Deserialize)]
+struct Launch {
+    program: String,
+    args: Vec<String>,
+    directory: String,
+    environment: std::collections::BTreeMap<String, String>,
+    attach: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Action {
+    Input(String),
+    Paste(String),
+    Key(String),
+    Mouse(u8, bool, u16, u16),
+    Size(u16, u16),
+    Focus(bool),
+    History(Option<(u64, u32)>),
+}
+
+fn history_event(page: std::result::Result<HistoryPage, HistoryError>) -> Value {
+    match page {
+        Ok(page) => json!({"status":if page.total == 0 {"empty"} else {"ready"},
+            "sequence":page.sequence,"start":page.start,"total":page.total,
+            "lines":page.lines,"wraps":page.wraps,"partial":page.partial()}),
+        Err(HistoryError::Expired) => json!({"status":"expired"}),
+        Err(HistoryError::Unavailable) => json!({"status":"unavailable"}),
+    }
+}
+
+enum Source {
+    Local(Direct),
+    Remote(Box<Hosted>),
+}
+
+#[derive(Debug, PartialEq)]
+enum Drain {
+    One,
+    Full,
+}
+
+impl Drain {
+    fn read(self, direct: &mut Direct) -> Result<bool> {
+        match self {
+            Self::One => direct.pump(Duration::ZERO),
+            Self::Full => direct.drain_desktop(),
+        }
+    }
+}
+
+impl Source {
+    fn open(config: Launch) -> Result<Self> {
+        if let Some(handle) = config.attach {
+            return Hosted::open(&handle).map(Box::new).map(Self::Remote);
+        }
+        let mut command = Command::new(config.program);
+        command
+            .args(config.args)
+            .current_dir(config.directory)
+            .env_clear()
+            .envs(config.environment);
+        Direct::spawn(command).map(Self::Local)
+    }
+
+    fn wait(&mut self, wake: RawFd, pending: bool, frames: &Frames) -> Result<Drain> {
+        let (fd, timeout) = match self {
+            Self::Local(d) => {
+                let e = d.desktop();
+                let now = Instant::now();
+                let replies = !e.term.pending_replies().is_empty();
+                // A sustained writer often wakes poll just to start the
+                // batch sleep. Wait once instead. A dry drain restores
+                // normal polling, and EOF still goes through the reader.
+                if frames.streaming(now)
+                    && !pending
+                    && !replies
+                    && (0..libc::FD_SETSIZE as RawFd).contains(&wake)
+                {
+                    return wait_for_input(wake);
+                }
+                (
+                    e.master.as_raw_fd(),
+                    frames.timeout(now, if replies { 5 } else { 500 }),
+                )
+            }
+            Self::Remote(h) => (h.wake.as_raw_fd(), 500),
+        };
+        let mut fds = [fd, wake].map(|fd| libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        if pending {
+            fds[0].events |= libc::POLLOUT;
+            // Do not spin on more input behind an unwritten suffix. Closing
+            // the wake pipe still interrupts the wait with POLLHUP.
+            fds[1].events = 0;
+        }
+        // Both descriptors are borrowed and stay open on the calling thread.
+        if unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout) } < 0 {
+            let e = std::io::Error::last_os_error();
+            if e.kind() != std::io::ErrorKind::Interrupted {
+                return Err(e);
+            }
+        } else if let Self::Local(d) = self
+            && frames.can_batch(
+                Instant::now(),
+                fds[0].revents,
+                fds[1].revents,
+                pending || !d.desktop().term.pending_replies().is_empty(),
+            )
+        {
+            // Darwin can wake us for just a few bytes of a sustained
+            // stream. Let the writer fill more of the next read, but
+            // never start a timer for a quiet PTY or a lone frame.
+            thread::sleep(Frames::BATCH);
+        }
+        Ok(Drain::Full)
+    }
+
+    fn act(&mut self, action: Action, pending: &mut Vec<u8>) -> Result<bool> {
+        match action {
+            Action::History(_) => unreachable!("history is not terminal input"),
+            Action::Size(c, r) => {
+                match self {
+                    Self::Local(d) => d.resize(c, r)?,
+                    Self::Remote(h) => {
+                        h.send(SIZE, &[c.to_le_bytes(), r.to_le_bytes()].concat())?
+                    }
+                }
+                return Ok(true);
+            }
+            Action::Mouse(button, release, x, y) => match self {
+                Self::Local(d) => {
+                    // A queued pointer may outlive the TUI or its geometry.
+                    let screen = d.desktop().term.screen()?;
+                    if screen.tracking != 0 && x <= screen.cols && y <= screen.rows {
+                        *pending = d.desktop().mouse_bytes(button, release.into(), x, y)?;
+                    }
+                }
+                Self::Remote(h) => {
+                    let mut b = vec![button, release.into()];
+                    b.extend(x.to_le_bytes());
+                    b.extend(y.to_le_bytes());
+                    h.send(MOUSE, &b)?
+                }
+            },
+            Action::Key(k) => match self {
+                Self::Local(d) => *pending = d.desktop().key_bytes(k.as_bytes())?,
+                Self::Remote(h) => h.send(KEY, k.as_bytes())?,
+            },
+            Action::Focus(focused) => {
+                if let Self::Local(d) = self
+                    && d.desktop().term.focus_reporting()?
+                {
+                    pending.extend_from_slice(if focused { b"\x1b[I" } else { b"\x1b[O" });
+                }
+            }
+            Action::Input(s) => match self {
+                Self::Local(_) => *pending = s.into_bytes(),
+                Self::Remote(h) => h.send(INPUT, s.as_bytes())?,
+            },
+            Action::Paste(s) => match self {
+                Self::Local(d) => *pending = d.paste_bytes(s.as_bytes())?,
+                Self::Remote(h) => h.paste(s.as_bytes())?,
+            },
+        }
+        Ok(false)
+    }
+}
+
+// Darwin poll takes whole milliseconds. Watch the queue edge (or its
+// closure) without consuming the byte owned by PaneWorker.
+fn wait_for_input(wake: RawFd) -> Result<Drain> {
+    assert!((0..libc::FD_SETSIZE as RawFd).contains(&wake));
+    let mut timeout = libc::timeval {
+        tv_sec: 0,
+        tv_usec: Frames::BATCH.subsec_micros() as _,
+    };
+    // SAFETY: the borrowed descriptor fits fd_set and remains open
+    // on this worker. Both output buffers live until select returns.
+    let n = unsafe {
+        let mut read: libc::fd_set = std::mem::zeroed();
+        libc::FD_SET(wake, &mut read);
+        libc::select(
+            wake + 1,
+            &mut read,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut timeout,
+        )
+    };
+    if n < 0 {
+        let e = std::io::Error::last_os_error();
+        if e.kind() != std::io::ErrorKind::Interrupted {
+            return Err(e);
+        }
+    }
+    // Most timed batches contain one block. Leave any further bytes
+    // on the master for the next turn rather than probing an empty
+    // queue. Wake, pipe closure and EINTR keep the ordinary drain.
+    Ok(if n == 0 { Drain::One } else { Drain::Full })
+}
+
+#[derive(Default, PartialEq)]
+enum Damage {
+    #[default]
+    Clean,
+    AwaitingRead {
+        until: Instant,
+        coalesce: bool,
+    },
+    BeforeWrite,
+    AfterWrite,
+    Output,
+}
+
+// A direct pane can see thousands of short PTY reads per second. Keep
+// feeding the engine but limit unsolicited projections to about 120 Hz.
+// The engine retains damage until present(); never drop a decoded delta.
+#[derive(Default)]
+struct Frames {
+    output_turns: u8,
+    next: Option<Instant>,
+    damage: Damage,
+    // Both early frames can be queued output. During a flood only,
+    // pull one more projection forward, without waking a quiet PTY.
+    recheck: Option<Instant>,
+    reserve_draw: bool,
+    last_activity: (u64, u16),
+    late_check: Option<Instant>,
+}
+
+impl Frames {
+    const BATCH: Duration = Duration::from_micros(50);
+
+    fn streaming(&self, now: Instant) -> bool {
+        self.output_turns >= 4
+            && self.damage == Damage::Output
+            && self.recheck.is_none()
+            && self.late_check.is_none()
+            && self.next.is_some_and(|next| now + Self::BATCH < next)
+    }
+
+    // A repeating partial repaint suggests the same stream is still
+    // scrolling. A changed footprint is not an echo acknowledgement,
+    // but it's a reason to stop spending extra frames on this write.
+    fn presented(&mut self, now: Instant, rows: u64, height: u16, cursor: u16) -> bool {
+        // A cut between text and newline can include the cursor's row
+        // or leave it blank. Compare activity, not the exact paint list.
+        // A moving cursor damages both its old and new rows; require
+        // a stable cursor row too, even if those two dirty bits repeat.
+        let cursor_bit = 1u64 << cursor;
+        let rows = rows | cursor_bit;
+        let activity = (rows, cursor);
+        let previous = std::mem::replace(&mut self.last_activity, activity);
+        if activity != previous || rows == cursor_bit || rows == (1u64 << height) - 1 {
+            self.late_check = None;
+        }
+        // Scheduling is not delivery: another write can replace next
+        // before the deadline. Keep capping until due or activity changes.
+        self.late_check = self.late_check.filter(|at| now < *at);
+        if let Some(at) = self.late_check
+            && self.next.is_some_and(|next| at < next)
+        {
+            self.next = Some(at);
+            return true;
+        }
+        false
+    }
+
+    fn coalesce(&self) -> bool {
+        matches!(self.damage, Damage::AwaitingRead { coalesce: true, .. })
+    }
+
+    fn can_batch(&self, now: Instant, pty: i16, wake: i16, writing: bool) -> bool {
+        self.damage != Damage::Clean
+            && pty == libc::POLLIN
+            && wake == 0
+            && !writing
+            && self.next.is_some_and(|next| now + Self::BATCH < next)
+    }
+
+    fn timeout(&self, now: Instant, normal: i32) -> i32 {
+        if self.damage != Damage::Clean
+            && let Some(next) = self.next
+        {
+            let ns = next.saturating_duration_since(now).as_nanos();
+            return normal.min(ns.div_ceil(1_000_000) as i32);
+        }
+        normal
+    }
+
+    fn after_write(&mut self, now: Instant, output: bool) -> bool {
+        self.output_turns = 0;
+        self.reserve_draw = false;
+        // Only pending output establishes a flood. Writes queued behind
+        // this one must neither cancel the first check nor move it later.
+        if self.damage == Damage::Output && self.recheck.is_none_or(|at| at <= now) {
+            // A previous late check may fall before this early check.
+            // Keep both: the intervening frame can predate the new echo.
+            self.recheck = Some(now + Duration::from_millis(2));
+            if self.late_check.is_none_or(|at| at <= now) {
+                self.late_check = Some(now + Duration::from_micros(5500));
+            }
+        }
+        // During a burst even a read just after writing can contain
+        // older output. Pull the next frame forward to gather the echo.
+        // Without a fresh read the pending damage definitely predates
+        // the input: keep polling up to (but never past) its deadline.
+        let soon = now + Duration::from_micros(250);
+        if !output && matches!(self.damage, Damage::Clean | Damage::AwaitingRead { .. }) {
+            // No pending frame. Keep the first read immediate and time
+            // the fast follow-up from the most recent completed write.
+            self.damage = Damage::AwaitingRead {
+                until: soon,
+                coalesce: false,
+            };
+            self.next = None;
+            return false;
+        }
+        // A write and its PTY reads can straddle the deadline. Pending
+        // damage still identifies a burst; an old idle deadline does not.
+        if let Some(next) = self.next
+            && (now < next || (output && self.damage != Damage::Clean))
+        {
+            if output && next <= soon {
+                // Flush the near-due frame now, but don't count it as
+                // the response. Even the next read can be queued output.
+                // Allow for the synchronous AppKit draw in the handoff.
+                // Bound this post-write read opportunity to 4 ms. This
+                // doesn't delay a read or start a timer for a quiet PTY.
+                self.damage = Damage::AwaitingRead {
+                    until: now + Duration::from_millis(4),
+                    // A lone earlier frame leaves a deadline too. Its
+                    // first echo may be the only read, so draw it now.
+                    coalesce: self.damage != Damage::Clean,
+                };
+                self.next = None;
+                return true;
+            }
+            self.damage = if output {
+                Damage::AfterWrite
+            } else {
+                Damage::BeforeWrite
+            };
+            self.next = Some(soon.min(next));
+            return false;
+        }
+        self.ready(now, output, true)
+    }
+
+    fn ready(&mut self, now: Instant, output: bool, urgent: bool) -> bool {
+        self.reserve_draw = false;
+        if output {
+            self.output_turns = self.output_turns.saturating_add(1);
+            self.damage = match self.damage {
+                Damage::AwaitingRead { until, .. } if now < until => Damage::AfterWrite,
+                Damage::BeforeWrite | Damage::AfterWrite => Damage::AfterWrite,
+                _ => Damage::Output,
+            };
+        } else {
+            self.output_turns = 0;
+            if matches!(self.damage, Damage::AwaitingRead { .. }) {
+                return false;
+            }
+        }
+        if !urgent && (self.damage == Damage::Clean || self.next.is_some_and(|next| now < next)) {
+            return false;
+        }
+        // A byte stream has no echo acknowledgement. Old damage cannot
+        // contain the echo; even fresh reads can be queued output. In
+        // the latter case allow one fast follow-up, then pace normally.
+        let damage = std::mem::take(&mut self.damage);
+        self.output_turns = 0;
+        self.next = match damage {
+            Damage::AfterWrite if !urgent => Some(now + Self::BATCH),
+            Damage::Output if !urgent => Some(now + Duration::from_millis(8)),
+            _ => None,
+        };
+        // Keep the absolute cap until it is reached, even if queued
+        // writes cause intervening projections. Never defer an immediate
+        // read or let even a short batch overrun the original check.
+        self.recheck = self.recheck.filter(|at| now < *at);
+        if let (Some(next), Some(at)) = (self.next, self.recheck)
+            && at <= next
+        {
+            self.next = Some(at);
+            self.reserve_draw = true;
+        }
+        damage != Damage::Clean
+    }
+}
+
+struct Pane {
+    // At most one user action. Keep the unaccepted suffix, not a deadline
+    // that would forcibly terminate a healthy but temporarily busy shell.
+    pending: Vec<u8>,
+    source: Result<Source>,
+    answer: CString,
+    serial: u64,
+    frames: Frames,
+    size: [u16; 2],
+    title: String,
+    // Output may have advanced since the last frame sent to AppKit.
+    history_sequence: u64,
+}
+
+/// Action and wait work completed before a frame is rendered. `interactive` is
+/// captured before an action can change the pending input suffix.
+struct PreparedStep {
+    interactive: bool,
+    dirty: bool,
+    drain: Drain,
+    local_page: Option<HistoryRequest>,
+}
+
+/// Remote history can finish without rendering a frame: either its request was
+/// written directly, or it already has an error page to return.
+enum StepStart {
+    Run(PreparedStep),
+    Reply(Option<Value>),
+}
+
+impl Pane {
+    fn prepare(&mut self, wake: RawFd, action: Option<Action>) -> Result<StepStart> {
+        let interactive = action.is_some() || !self.pending.is_empty() || self.serial == 0;
+        let source = self.source.as_mut().map_err(|e| bad(&e.to_string()))?;
+        let mut local_page = None;
+        let mut drain = Drain::Full;
+        let dirty = if let Some(Action::History(older)) = action {
+            match source {
+                Source::Local(_) => {
+                    let (sequence, before) = older.unwrap_or((u64::MAX, u32::MAX));
+                    local_page = Some(HistoryRequest {
+                        ticket: 0,
+                        sequence,
+                        before,
+                        limit: 32,
+                    });
+                    false
+                }
+                Source::Remote(h) => {
+                    let result = match h.core.history.request(older, 32) {
+                        Ok(q) => {
+                            // A read must not retire an otherwise healthy attachment if
+                            // the non-blocking relay input pipe is full. One atomic write.
+                            let bytes = frame(PAGE, 0, &q.encode());
+                            if let Some(w) = h.link.as_mut().and_then(|l| l.w.as_mut())
+                                && w.write(&bytes).is_ok_and(|n| n == bytes.len())
+                            {
+                                return Ok(StepStart::Reply(None));
+                            }
+                            let _ = h.core.history.receive(&[], None);
+                            Err(HistoryError::Unavailable)
+                        }
+                        Err("history expired") => Err(HistoryError::Expired),
+                        Err(_) => Err(HistoryError::Unavailable),
+                    };
+                    return Ok(StepStart::Reply(Some(
+                        json!({"history":history_event(result)}),
+                    )));
+                }
+            }
+        } else if let Some(action) = action {
+            match source.act(action, &mut self.pending) {
+                Ok(changed) => changed,
+                Err(error) => match source {
+                    // Closing input does not close the read half. Drain through
+                    // EOF even when a queued resize lost the race to exit.
+                    Source::Local(d) => {
+                        if !d.ended() && d.status()?.is_none() {
+                            return Err(error);
+                        }
+                        true
+                    }
+                    _ => return Err(error),
+                },
+            }
+        } else {
+            if self.serial > 0 || matches!(source, Source::Remote(_)) {
+                drain = source.wait(wake, !self.pending.is_empty(), &self.frames)?;
+            }
+            false
+        };
+        Ok(StepStart::Run(PreparedStep {
+            interactive,
+            dirty,
+            drain,
+            local_page,
+        }))
+    }
+
+    fn step(&mut self, wake: RawFd, action: Option<Action>) -> Result<Option<Value>> {
+        let PreparedStep {
+            interactive,
+            dirty,
+            drain,
+            local_page,
+        } = match self.prepare(wake, action)? {
+            StepStart::Run(prepared) => prepared,
+            StepStart::Reply(reply) => return Ok(reply),
+        };
+        let source = self.source.as_mut().map_err(|e| bad(&e.to_string()))?;
+        let mut indices = Vec::new();
+        let mut notice = None;
+        let mut page = None;
+        let mut text = Vec::new();
+        let mut lines = Vec::new();
+        let mut push = |y: usize, row: &view::PaintedRow| {
+            indices.push(y);
+            text.push(row.text.clone());
+            lines.push(compact(&row.runs));
+        };
+        let mut exit = None;
+        let mut reaped = false;
+        let mut title_changed = false;
+        let mut reserve_late = false;
+        let (pid, shape, ended, m) = match source {
+            Source::Local(d) => {
+                let running = d.desktop().status.is_none();
+                let mut wrote = false;
+                let mut changed = dirty || self.serial == 0;
+                if !self.pending.is_empty() {
+                    match d.try_input(&self.pending) {
+                        Ok(written) => {
+                            self.pending.drain(..written);
+                            wrote = self.pending.is_empty();
+                        }
+                        Err(e) => {
+                            if d.status()?.is_none() && !d.ended() {
+                                return Err(e);
+                            }
+                            self.pending.clear();
+                            changed = true;
+                        }
+                    }
+                }
+                changed |= drain.read(d)?;
+                let ended = d.ended();
+                if changed {
+                    self.history_sequence += 1;
+                }
+                // Even an uninterrupted run of page requests must drain the
+                // PTY and deliver fresh live frames between reads.
+                if let Some(q) = local_page {
+                    let data = crate::history_reply(&d.desktop().term, self.history_sequence, q);
+                    page = Some(history_event(q.read(&data)));
+                }
+                let lifecycle = ended || running != d.desktop().status.is_none();
+                let now = Instant::now();
+                let present = if wrote && !lifecycle {
+                    self.frames.after_write(now, changed)
+                } else {
+                    self.frames.ready(
+                        now,
+                        changed || lifecycle,
+                        (interactive && self.pending.is_empty()) || lifecycle,
+                    )
+                };
+                if !present {
+                    return Ok(page.map(|p| json!({"history":p})));
+                }
+                let mut status = d.status()?;
+                if ended {
+                    let end = Instant::now() + Duration::from_millis(250);
+                    while status.is_none() && Instant::now() < end {
+                        thread::sleep(Duration::from_millis(5));
+                        status = d.status()?;
+                    }
+                }
+                reaped = status.is_some();
+                exit = status.and_then(|s| s.code());
+                let pid = if status.is_none() { d.pid() } else { 0 };
+                let shape = d.desktop().term.pointer()?;
+                let title = d.desktop().term.title()?;
+                if title != self.title {
+                    self.title = title.into_owned();
+                    title_changed = true;
+                }
+                let cut = d.present()?;
+                let meta = cut.grid.meta;
+                reserve_late = self.frames.presented(now, cut.damage, meta[1], meta[3]);
+                for y in cut.repaint() {
+                    let row = view::PaintedRow::at(cut.grid, y)
+                        .ok_or_else(|| bad("invalid paint damage"))?;
+                    push(y, &row);
+                }
+                (pid, shape, ended, cut.grid.meta)
+            }
+            Source::Remote(h) => {
+                let ready = h.receive()?;
+                notice = h.notice.take();
+                page = h.page.take().map(history_event);
+                if !ready {
+                    return Ok((notice.is_some() || page.is_some())
+                        .then(|| json!({"notice":notice,"history":page})));
+                }
+                let m = h.core.replica.grid().meta;
+                if let view::Status::Live { seq } = h.core.replica.status() {
+                    self.history_sequence = seq;
+                }
+                let next = h.core.replica.painted_rows();
+                for (y, row) in next.iter().enumerate() {
+                    if self.size != m[..2]
+                        || !h.previous.get(y).is_some_and(|old| Arc::ptr_eq(old, row))
+                    {
+                        push(y, row);
+                    }
+                }
+                h.previous = next;
+                (
+                    0,
+                    8,
+                    matches!(h.core.replica.status(), view::Status::Ended { .. }),
+                    m,
+                )
+            }
+        };
+        self.serial += 1;
+        let full = self.size != m[..2];
+        self.size = [m[0], m[1]];
+        let mut event = json!({
+            "frame": self.serial, "pid": pid, "exit":exit, "reaped":reaped, "notice":notice, "pointer": shape, "mouse": m[9],
+            "scrollback": m[8], "alternate": m[4] != 0,
+            "history_sequence": self.history_sequence,
+            "history_available": match source {
+                Source::Local(_) => true,
+                Source::Remote(h) => h.core.history.available,
+            },
+            "columns": m[0], "rows": m[1], "cursor": [m[2],m[3]], "cursor_visible": m[5]==1,
+            "status": if ended {"ended"} else {"live"}, "text": text, "runs": lines,
+        });
+        if !full {
+            event["changed"] = indices.into()
+        }
+        if let Some(page) = page {
+            event["history"] = page;
+        }
+        if title_changed {
+            event["title"] = self.title.as_str().into();
+        }
+        // Private direct-view hint. This frame was due during the write,
+        // before we've had a chance to gather the response.
+        if self.frames.coalesce() {
+            event["coalesce"] = true.into();
+        }
+        if reserve_late {
+            event["reserve_draw"] = "late".into();
+        } else if self.frames.reserve_draw {
+            event["reserve_draw"] = "early".into();
+        }
+        Ok(Some(event))
+    }
+}
+
+fn compact(runs: &[view::Run]) -> Value {
+    let mut out = Vec::with_capacity(1 + 6 * runs.len());
+    out.push(6.into());
+    for r in runs {
+        out.extend([
+            r.x.into(),
+            r.text.clone().into(),
+            r.span.unwrap_or(0).into(),
+            r.flags.into(),
+        ]);
+        for color in [r.fg, r.bg] {
+            out.push(
+                color
+                    .map_or(-1, |[r, g, b]| i32::from_be_bytes([0, r, g, b]))
+                    .into(),
+            )
+        }
+    }
+    Value::Array(out)
+}
+
+// SAFETY contract in pane.h: strings are borrowed for a call, the handle
+// is confined to its owning worker, and the reply lasts until the next call.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn kajo_pane_open(raw: *const c_char) -> *mut Pane {
+    let source = serde_json::from_slice(unsafe { CStr::from_ptr(raw) }.to_bytes())
+        .map_err(Into::into)
+        .and_then(Source::open);
+    Box::into_raw(Box::new(Pane {
+        source,
+        pending: Vec::new(),
+        answer: CString::default(),
+        serial: 0,
+        frames: Frames::default(),
+        size: [0, 0],
+        title: String::new(),
+        history_sequence: 0,
+    }))
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn kajo_pane_pending(p: *const Pane) -> bool {
+    !unsafe { &*p }.pending.is_empty()
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn kajo_pane_step(p: *mut Pane, wake: i32, raw: *const c_char) -> *const c_char {
+    let pane = unsafe { &mut *p };
+    let result = (|| -> Result<_> {
+        let action = if raw.is_null() {
+            None
+        } else {
+            Some(serde_json::from_slice(
+                unsafe { CStr::from_ptr(raw) }.to_bytes(),
+            )?)
+        };
+        pane.step(wake, action)
+    })();
+    let value = match result {
+        Ok(None) => return std::ptr::null(),
+        Ok(Some(v)) => v,
+        Err(e) => json!({"error":e.to_string()}),
+    };
+    pane.answer = CString::new(value.to_string()).expect("JSON escapes NULs");
+    pane.answer.as_ptr()
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn kajo_pane_close(p: *mut Pane) {
+    drop(unsafe { Box::from_raw(p) })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shell(script: &str) -> Result<Direct> {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", script]);
+        Direct::spawn(cmd)
+    }
+
+    fn pane(d: Direct) -> Pane {
+        Pane {
+            source: Ok(Source::Local(d)),
+            pending: Vec::new(),
+            answer: CString::default(),
+            serial: 0,
+            frames: Frames::default(),
+            size: [0, 0],
+            title: String::new(),
+            history_sequence: 0,
+        }
+    }
+
+    #[test]
+    fn only_a_streaming_timeout_limits_reads_and_leaves_the_queue_edge_alone() -> Result<()> {
+        let (mut reader, mut writer) = UnixStream::pair()?;
+        reader.set_nonblocking(true)?;
+        assert_eq!(wait_for_input(reader.as_raw_fd())?, Drain::One);
+        writer.write_all(b"x")?;
+        assert_eq!(wait_for_input(reader.as_raw_fd())?, Drain::Full);
+        let mut edge = [0];
+        reader.read_exact(&mut edge)?;
+        assert_eq!(&edge, b"x");
+        drop(writer);
+        assert_eq!(wait_for_input(reader.as_raw_fd())?, Drain::Full);
+        assert_eq!(reader.read(&mut edge)?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn a_streaming_timeout_reads_the_last_block_before_consuming_eof() -> Result<()> {
+        // Darwin can hold the shell in close until its PTY is drained.
+        // Use a stream pair to queue data and EOF together deterministically.
+        let mut direct = shell("exit 23")?;
+        let end = Instant::now() + Duration::from_secs(3);
+        while direct.status()?.is_none() {
+            assert!(Instant::now() < end);
+            thread::sleep(Duration::from_millis(1));
+        }
+        let (master, mut writer) = UnixStream::pair()?;
+        master.set_nonblocking(true)?;
+        writer.write_all(b"last")?;
+        drop(writer);
+        direct.desktop().master = std::os::fd::OwnedFd::from(master).into();
+        let mut p = pane(direct);
+        let (reader, _writer) = UnixStream::pair()?;
+        // Start inside an existing frame, with ample slack on a busy host.
+        p.serial = 1;
+        p.frames.damage = Damage::Output;
+        p.frames.output_turns = 4;
+        p.frames.next = Some(Instant::now() + Duration::from_secs(3));
+        assert!(p.step(reader.as_raw_fd(), None)?.is_none());
+        let frame = p.step(reader.as_raw_fd(), None)?.unwrap();
+        assert_eq!(frame["text"][0], "last");
+        assert_eq!(frame["status"], "ended");
+        assert_eq!(frame["exit"], 23);
+        Ok(())
+    }
+
+    #[test]
+    fn a_streaming_pane_delivers_the_final_row_and_exit() -> Result<()> {
+        let mut direct = shell("seq -f '%.0f' 1 50000 && printf tail && exit 23")?;
+        let deadline = Instant::now() + Duration::from_secs(8);
+        // Force one successful single-block turn without relying on the
+        // scheduler to fit four preceding turns into an 8 ms frame.
+        while !Drain::One.read(&mut direct)? {
+            assert!(Instant::now() < deadline, "missing first block");
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(!direct.ended());
+        let mut p = pane(direct);
+        let (reader, _writer) = UnixStream::pair()?;
+        let mut tail = false;
+        loop {
+            assert!(Instant::now() < deadline, "stream never finished");
+            let Some(frame) = p.step(reader.as_raw_fd(), None)? else {
+                continue;
+            };
+            // The final event can be a status-only patch.
+            tail |= frame["text"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row == "tail");
+            if frame["status"] == "ended" {
+                assert!(tail);
+                assert_eq!(frame["exit"], 23);
+                return Ok(());
+            }
+        }
+    }
+
+    #[test]
+    fn desktop_drains_reap_the_shell_and_keep_its_last_row() -> Result<()> {
+        let mut d = shell("printf final; exit 23")?;
+        let end = Instant::now() + Duration::from_secs(3);
+        while !d.ended() || d.desktop().status.is_none() {
+            assert!(Instant::now() < end, "missing exit or PTY end");
+            if !d.drain_desktop()? {
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+        assert_eq!(d.desktop().status.unwrap().code(), Some(23));
+        assert_eq!(view::text(&d.snapshot()?)[0], "final");
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_sustained_stream_can_batch_before_the_next_readable_edge() {
+        let t = Instant::now();
+        let at = |us| t + Duration::from_micros(us);
+        let mut frames = Frames::default();
+        assert!(frames.ready(t, true, false));
+        assert!(!frames.ready(at(50), true, false));
+        assert!(!frames.streaming(at(50)));
+        for us in (100..=500).step_by(50) {
+            assert!(!frames.ready(at(us), true, false));
+        }
+        assert!(frames.streaming(at(500)));
+        assert!(!frames.streaming(at(7950)));
+        assert!(!frames.ready(at(550), false, false));
+        assert!(!frames.streaming(at(550)));
+        for us in (600..=1000).step_by(50) {
+            assert!(!frames.ready(at(us), true, false));
+        }
+        assert!(frames.streaming(at(1000)));
+        assert!(frames.ready(at(8000), true, false));
+        assert!(!frames.ready(at(8100), true, false));
+        assert!(!frames.streaming(at(8100)));
+        assert!(!frames.after_write(at(8110), false));
+        for us in 8111..8120 {
+            assert!(!frames.ready(at(us), true, false));
+        }
+        assert!(!frames.streaming(at(8120)));
+    }
+
+    #[test]
+    fn short_bursts_only_wait_for_more_output_when_readable() {
+        let t = Instant::now();
+        let mut frames = Frames::default();
+        let burst = |f: &Frames| f.can_batch(t, libc::POLLIN, 0, false);
+        assert!(!burst(&frames));
+        assert!(frames.ready(t, true, false));
+        assert!(!burst(&frames));
+        assert!(!frames.ready(t, true, false));
+        assert!(burst(&frames));
+        for (pty, wake, writing) in [
+            (0, 0, false),
+            (libc::POLLIN | libc::POLLHUP, 0, false),
+            (libc::POLLIN, libc::POLLIN, false),
+            (libc::POLLIN, libc::POLLHUP, false),
+            (libc::POLLIN, 0, true),
+        ] {
+            assert!(!frames.can_batch(t, pty, wake, writing));
+        }
+        assert!(!frames.can_batch(t + Duration::from_micros(7999), libc::POLLIN, 0, false));
+        assert!(frames.ready(t, false, true));
+        assert!(!burst(&frames));
+    }
+
+    #[test]
+    fn a_write_during_a_flood_brings_forward_one_frame_for_the_echo() {
+        let t = Instant::now();
+        let mut frames = Frames::default();
+        assert!(frames.ready(t, true, false));
+        assert!(!frames.ready(t, true, false));
+        // The outstanding damage predates the write. A subsequent read
+        // can carry the response; a silent program must not strand it.
+        assert!(!frames.after_write(t, false));
+        assert_eq!(frames.timeout(t, 500), 1);
+        assert!(!frames.ready(t + Duration::from_micros(100), true, false));
+        let due = t + Duration::from_micros(250);
+        assert!(frames.ready(due, false, false));
+        assert!(!frames.ready(due, true, false));
+        // Never push a near-due frame back, even for repeated input.
+        assert!(frames.after_write(due + Duration::from_micros(7900), true));
+        assert!(frames.ready(due + Duration::from_micros(7910), true, false));
+        assert!(!frames.after_write(due + Duration::from_millis(8), false));
+        assert!(frames.ready(due + Duration::from_millis(8), true, false));
+    }
+
+    #[test]
+    fn flushing_only_pre_write_damage_cannot_throttle_a_late_echo() {
+        let t = Instant::now();
+        let mut frames = Frames::default();
+        assert!(frames.ready(t, true, false));
+        assert!(!frames.ready(t, true, false));
+        assert!(!frames.after_write(t, false));
+        assert!(!frames.ready(t + Duration::from_micros(150), false, false));
+        assert!(frames.ready(t + Duration::from_micros(250), false, false));
+        assert!(frames.ready(t + Duration::from_micros(300), true, false));
+        assert!(!frames.ready(t + Duration::from_micros(310), true, false));
+    }
+
+    #[test]
+    fn a_read_after_input_may_still_precede_the_echo() {
+        let t = Instant::now();
+        let mut frames = Frames::default();
+        assert!(frames.ready(t, true, false));
+        assert!(!frames.after_write(t, true));
+        let due = t + Duration::from_micros(250);
+        assert!(frames.ready(due, true, false));
+        // One more read can carry the actual response. Do not spend a
+        // full frame interval waiting for it, or unpace the whole flood.
+        assert!(frames.ready(due + Duration::from_micros(100), true, false));
+        assert!(!frames.ready(due + Duration::from_millis(1), true, false));
+    }
+
+    #[test]
+    fn late_reader_gets_one_more_frame_only_while_the_same_region_scrolls() {
+        let t = Instant::now();
+        let write = t + Duration::from_millis(1);
+        let at = |us| write + Duration::from_micros(us);
+        for (before, first, check, late) in [
+            (0b110, 0b110, 0b110, true),
+            (0b010, 0b110, 0b010, true),
+            (0b110, 0b010, 0b110, true),
+            (0b100, 0b100, 0b100, false),
+            (0b110, 0b111, 0b110, false),
+            (0b110, 0b110, 0b111, false),
+            (0b111, 0b111, 0b111, false),
+            (0, 0, 0, false),
+        ] {
+            let mut frames = Frames::default();
+            assert!(frames.ready(t, true, false));
+            assert!(!frames.presented(t, before, 3, 2));
+            assert!(!frames.ready(t, true, false));
+            assert!(!frames.after_write(write, true));
+            for us in [250, 700] {
+                assert!(frames.ready(at(us), true, false));
+                assert!(!frames.presented(at(us), first, 3, 2));
+            }
+            assert!(frames.ready(at(2000), true, false));
+            assert_eq!(frames.presented(at(2000), check, 3, 2), late);
+            assert_eq!(frames.timeout(at(2000), 500), 500);
+            assert!(!frames.ready(at(5499), true, false));
+            assert_eq!(frames.ready(at(5500), true, false), late);
+            if late {
+                assert!(!frames.presented(at(5500), check, 3, 2));
+                assert!(!frames.ready(at(13499), true, false));
+                assert!(frames.ready(at(13500), false, false));
+            }
+        }
+    }
+
+    #[test]
+    fn a_cursor_bouncing_between_rows_is_not_a_scrolling_region() {
+        let t = Instant::now();
+        let mut frames = Frames::default();
+        assert!(frames.ready(t, true, false));
+        assert!(!frames.presented(t, 0b110, 3, 1));
+        assert!(!frames.ready(t, true, false));
+        let write = t + Duration::from_millis(1);
+        assert!(!frames.after_write(write, true));
+        // The painter must refresh both the old and new cursor rows.
+        for (us, cursor) in [(250, 2), (700, 1), (2000, 2)] {
+            let now = write + Duration::from_micros(us);
+            assert!(frames.ready(now, true, false));
+            assert!(!frames.presented(now, 0b110, 3, cursor));
+        }
+        assert!(!frames.ready(write + Duration::from_micros(5500), true, false));
+    }
+
+    #[test]
+    fn another_write_cannot_postpone_a_reserved_late_frame() {
+        let t = Instant::now();
+        let at = |us: u64| t + Duration::from_micros(1000 + us);
+        for (pending, second) in [(false, 2100), (true, 2100), (true, 4500)] {
+            let mut frames = Frames::default();
+            assert!(frames.ready(t, true, false));
+            assert!(!frames.presented(t, 0b110, 3, 2));
+            assert!(!frames.ready(t, true, false));
+            assert!(!frames.after_write(at(0), true));
+            for us in [250, 700, 2000] {
+                assert!(frames.ready(at(us), true, false));
+                assert_eq!(frames.presented(at(us), 0b110, 3, 2), us == 2000);
+            }
+            if pending {
+                assert!(!frames.ready(at(second - 1), true, false));
+            }
+            assert!(!frames.after_write(at(second), true));
+            for us in [second + 250, second + 700] {
+                assert!(frames.ready(at(us), true, false));
+                frames.presented(at(us), 0b110, 3, 2);
+            }
+            if pending && second == 2100 {
+                assert!(frames.ready(at(4100), true, false));
+                frames.presented(at(4100), 0b110, 3, 2);
+            }
+            assert!(!frames.ready(at(5499), true, false));
+            assert!(frames.ready(at(5500), false, false));
+            assert!(!frames.presented(at(5500), 0b110, 3, 2));
+            if second == 4500 {
+                // A late frame for the first key can precede the second echo.
+                assert!(frames.reserve_draw);
+                assert!(!frames.ready(at(5800), true, false));
+                assert!(frames.ready(at(6500), false, false));
+                assert!(!frames.reserve_draw);
+            }
+        }
+    }
+
+    #[test]
+    fn two_early_flood_frames_can_both_precede_the_child_read() {
+        let t = Instant::now();
+        let mut frames = Frames::default();
+        assert!(frames.ready(t, true, false));
+        assert!(!frames.ready(t, true, false));
+        let write = t + Duration::from_millis(1);
+        assert!(!frames.after_write(write, true));
+        // The program keeps printing for a millisecond before it reads
+        // the key. Both of these frames are necessarily older output.
+        assert!(frames.ready(write + Duration::from_micros(250), true, false));
+        assert!(frames.ready(write + Duration::from_micros(700), true, false));
+        assert!(frames.reserve_draw);
+        assert_eq!(frames.timeout(write + Duration::from_millis(1), 500), 500);
+        assert!(!frames.ready(write + Duration::from_micros(1100), true, false));
+        let check = write + Duration::from_millis(2);
+        assert!(frames.ready(check, false, false));
+        assert!(!frames.reserve_draw);
+        // The extra chance is consumed once. Resume the flood limit.
+        assert!(!frames.ready(check + Duration::from_millis(7), true, false));
+        assert!(frames.ready(check + Duration::from_millis(8), false, false));
+    }
+
+    #[test]
+    fn queued_writes_keep_the_first_flood_recheck_without_renewing_it() {
+        let t = Instant::now();
+        let write = t + Duration::from_millis(1);
+        for count in 2..=16 {
+            let mut frames = Frames::default();
+            assert!(frames.ready(t, true, false));
+            assert!(!frames.ready(t, true, false));
+            assert!(!frames.after_write(write, true));
+            // A second queued action flushes the pending frame, but
+            // neither write has been read by the child yet.
+            assert!(frames.after_write(write + Duration::from_micros(100), true));
+            assert!(frames.coalesce());
+            if count == 2 {
+                assert!(frames.ready(write + Duration::from_micros(400), true, false));
+            } else {
+                for n in 3..=count {
+                    assert!(frames.after_write(write + Duration::from_micros(50 * n), true));
+                }
+            }
+            assert!(frames.ready(write + Duration::from_micros(900), true, false));
+            assert!(frames.reserve_draw, "{count} queued writes");
+            assert!(!frames.ready(write + Duration::from_micros(1500), true, false));
+            assert!(frames.ready(write + Duration::from_millis(2), false, false));
+            assert!(!frames.reserve_draw);
+        }
+    }
+
+    #[test]
+    fn a_write_after_the_draw_reservation_cannot_postpone_the_original_check() {
+        let t = Instant::now();
+        let write = t + Duration::from_millis(1);
+        for late in [false, true] {
+            let mut frames = Frames::default();
+            assert!(frames.ready(t, true, false));
+            assert!(!frames.ready(t, true, false));
+            assert!(!frames.after_write(write, true));
+            let at = |us| write + Duration::from_micros(us);
+            assert!(frames.ready(at(250), true, false));
+            assert!(frames.ready(at(700), true, false));
+            assert!(frames.reserve_draw);
+            assert!(!frames.ready(at(800), true, false));
+            if late {
+                assert!(frames.after_write(at(1900), true));
+                assert!(frames.ready(at(1990), true, false));
+            } else {
+                assert!(!frames.after_write(at(1000), true));
+                assert!(frames.ready(at(1250), true, false));
+                assert!(frames.ready(at(1500), true, false));
+            }
+            assert!(!frames.ready(at(1999), true, false));
+            assert!(frames.ready(at(2000), false, false));
+            assert!(!frames.reserve_draw);
+            assert!(!frames.ready(at(3000), true, false));
+        }
+    }
+
+    #[test]
+    fn a_write_just_before_the_deadline_can_beat_the_echo_twice() {
+        let t = Instant::now();
+        let mut frames = Frames::default();
+        assert!(frames.ready(t, true, false));
+        assert!(!frames.ready(t, true, false));
+        let write = t + Duration::from_micros(7820);
+        // The near-due frame and a fresh read both contain older output.
+        assert!(frames.after_write(write, true));
+        assert_eq!(frames.timeout(write, 500), 500);
+        assert!(frames.ready(write + Duration::from_micros(307), true, false));
+        // The child only read the key after those two frames.
+        assert!(frames.ready(write + Duration::from_micros(550), true, false));
+        assert!(!frames.ready(write + Duration::from_millis(1), true, false));
+    }
+
+    #[test]
+    fn only_a_near_due_frame_with_prior_damage_can_defer_its_draw() {
+        let t = Instant::now();
+        for burst in [false, true] {
+            let mut frames = Frames::default();
+            assert!(frames.ready(t, true, false));
+            if burst {
+                assert!(!frames.ready(t, true, false));
+            }
+            assert!(frames.after_write(t + Duration::from_micros(7800), true));
+            assert_eq!(frames.coalesce(), burst);
+            assert!(frames.ready(t + Duration::from_millis(9), true, false));
+            assert!(!frames.coalesce());
+        }
+    }
+
+    #[test]
+    fn crossing_the_deadline_during_a_write_keeps_the_burst_follow_up() {
+        let t = Instant::now();
+        let mut frames = Frames::default();
+        assert!(frames.ready(t, true, false));
+        assert!(!frames.ready(t, true, false));
+        let write = t + Duration::from_micros(8009);
+        assert!(frames.after_write(write, true));
+        assert_eq!(frames.timeout(write, 500), 500);
+        assert!(frames.ready(write + Duration::from_micros(1200), true, false));
+        assert!(frames.ready(write + Duration::from_micros(2400), true, false));
+        assert!(!frames.ready(write + Duration::from_millis(3), true, false));
+    }
+
+    #[test]
+    fn an_expired_deadline_without_damage_is_not_a_burst() {
+        let t = Instant::now();
+        let mut frames = Frames::default();
+        assert!(frames.ready(t, true, false));
+        let write = t + Duration::from_secs(1);
+        assert!(frames.after_write(write, true));
+        assert!(frames.ready(write + Duration::from_micros(100), true, false));
+        assert!(!frames.ready(write + Duration::from_micros(200), true, false));
+    }
+
+    #[test]
+    fn painting_a_near_due_frame_does_not_consume_the_fast_follow_up() {
+        for (delay, follow_up) in [(1200, true), (4000, false)] {
+            let t = Instant::now();
+            let mut frames = Frames::default();
+            assert!(frames.ready(t, true, false));
+            let write = t + Duration::from_micros(7800);
+            assert!(frames.after_write(write, true));
+            // The synchronous handoff can include painting the first frame.
+            let resumed = write + Duration::from_micros(delay);
+            assert!(!frames.ready(resumed, false, false));
+            assert!(frames.ready(resumed, true, false));
+            assert_eq!(
+                frames.ready(resumed + Duration::from_micros(100), true, false),
+                follow_up
+            );
+            assert!(!frames.ready(resumed + Duration::from_millis(1), true, false));
+        }
+    }
+
+    #[test]
+    fn a_clean_write_during_a_burst_allows_a_fast_second_read() {
+        let t = Instant::now();
+        let mut frames = Frames::default();
+        assert!(frames.ready(t, true, false));
+        assert!(!frames.after_write(t, false));
+        assert_eq!(frames.timeout(t, 500), 500);
+        assert!(!frames.ready(t, false, false));
+        assert!(frames.ready(t + Duration::from_micros(50), true, false));
+        assert!(frames.ready(t + Duration::from_micros(100), true, false));
+        assert!(!frames.ready(t + Duration::from_micros(150), true, false));
+    }
+
+    #[test]
+    fn successive_clean_writes_follow_the_latest_input_without_scheduling_a_draw() {
+        let t = Instant::now();
+        let mut frames = Frames::default();
+        assert!(frames.ready(t, true, false));
+        assert!(!frames.after_write(t, false));
+        assert!(!frames.after_write(t + Duration::from_micros(200), false));
+        assert_eq!(frames.timeout(t, 500), 500);
+        assert!(frames.ready(t + Duration::from_micros(300), true, false));
+        assert!(frames.ready(t + Duration::from_micros(350), true, false));
+        assert!(!frames.ready(t + Duration::from_micros(400), true, false));
+    }
+
+    #[test]
+    fn input_never_renews_a_pending_frame_deadline() {
+        let t = Instant::now();
+        let mut frames = Frames::default();
+        assert!(frames.ready(t, true, false));
+        // A read just after writing can still be queued output.
+        assert!(!frames.after_write(t, true));
+        let due = t + Duration::from_micros(250);
+        assert!(!frames.after_write(due - Duration::from_micros(10), false));
+        assert!(frames.after_write(due, false));
+        // With no recent stream, the first echo remains immediate.
+        assert!(frames.after_write(due, true));
+        assert_eq!(frames.timeout(due, 500), 500);
+    }
+
+    #[test]
+    fn a_quiet_tail_flushes_and_input_reopens_the_next_frame() {
+        let t = Instant::now();
+        let mut frames = Frames::default();
+        assert!(frames.ready(t, true, false));
+        // A single frame does not start a timer. New output is folded
+        // into one pending frame, without moving the deadline.
+        assert_eq!(frames.timeout(t, 500), 500);
+        assert!(!frames.ready(t, true, false));
+        assert_eq!(frames.timeout(t, 5), 5);
+        let almost = t + Duration::from_micros(7500);
+        assert!(!frames.ready(almost, true, false));
+        assert_eq!(frames.timeout(almost, 500), 1);
+        let due = t + Duration::from_millis(8);
+        assert_eq!(frames.timeout(due, 500), 0);
+        assert!(frames.ready(due, false, false));
+        assert!(!frames.ready(due, false, false));
+        assert_eq!(frames.timeout(due, 500), 500);
+
+        assert!(!frames.ready(due, true, false));
+        // Queued input flushes any prior damage. Its echo, arriving on
+        // the next read, must not inherit the previous frame's deadline.
+        assert!(frames.ready(due, false, true));
+        assert!(frames.ready(due, true, false));
+        assert!(frames.ready(due, true, true));
+    }
+
+    #[test]
+    fn a_partial_relay_frame_closes_input_before_cleanup() -> Result<()> {
+        let mut child = Command::new("/bin/sleep")
+            .arg("1")
+            .stdin(Stdio::piped())
+            .spawn()?;
+        let w = child.stdin.take().unwrap();
+        assert_eq!(
+            unsafe { libc::fcntl(w.as_raw_fd(), libc::F_SETNOSIGPIPE, 1) },
+            0
+        );
+        assert_eq!(
+            unsafe { libc::fcntl(w.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) },
+            0
+        );
+        let mut core = Session::default();
+        let generation = core.attach();
+        let grid = wire::delta(
+            [1, 1, 0, 0, 0, 1, 0, 0, 0, 0],
+            &[(0, vec![0, 0, 0, 1, 0, b'X', 0, 0])],
+        );
+        core.frame(generation, CAPS, 0, PROFILE);
+        core.frame(generation, ROWS, 1, &grid);
+        core.frame(generation, ACK, 0, b"controller");
+        assert!(core.controls());
+        let mut h = Hosted {
+            link: Some(Link { child, w: Some(w) }),
+            wake: UnixStream::pair()?.0,
+            rx: mpsc::channel().1,
+            core,
+            generation,
+            renew: Instant::now(),
+            notice: None,
+            page: None,
+            previous: Vec::new(),
+        };
+        assert!(h.send(INPUT, &vec![b'x'; 1024 * 1024]).is_err());
+        assert!(h.link.as_ref().unwrap().w.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn consecutive_history_reads_still_drain_the_direct_pty() -> Result<()> {
+        let mut p = pane(shell(
+            "printf READY; read line; sleep 0.1; printf 'LIVE'; exec cat",
+        )?);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !p.step(-1, None)?.is_some_and(|v| v["text"][0] == "READY") {
+            assert!(Instant::now() < deadline);
+        }
+        p.step(-1, Some(Action::Input("\n".into())))?;
+        // The worker never gets an idle turn during this scan.
+        loop {
+            let event = p.step(-1, Some(Action::History(None)))?.unwrap();
+            assert_eq!(event["history"]["status"], "empty");
+            if event["text"]
+                .as_array()
+                .is_some_and(|rows| rows.iter().any(|r| r == "LIVE"))
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(1));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_silent_shell_announces_its_pid_before_its_first_byte() -> Result<()> {
+        let d = shell("exec sleep 3")?;
+        let pid = d.pid();
+        let mut p = pane(d);
+        assert_eq!(p.step(-1, None)?.unwrap()["pid"], pid);
+        Ok(())
+    }
+
+    #[test]
+    fn a_paused_reader_does_not_lose_the_pane_or_repeat_an_input_prefix() -> Result<()> {
+        let mut p = pane(shell(
+            "stty raw -echo; printf READY; sleep 3; dd bs=1 count=16384 2>/dev/null | cksum",
+        )?);
+        let limit = Instant::now() + Duration::from_secs(8);
+        loop {
+            assert!(Instant::now() < limit);
+            if p.step(-1, None)?.is_some_and(|v| v["text"][0] == "READY") {
+                break;
+            }
+        }
+        let mut expected = Command::new("cksum")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let bytes = "a".repeat(8192) + &"b".repeat(8192);
+        expected.stdin.take().unwrap().write_all(bytes.as_bytes())?;
+        let output = expected.wait_with_output()?;
+        assert!(output.status.success());
+        let checksum = String::from_utf8(output.stdout).unwrap();
+        let mut frame = p.step(-1, Some(Action::Paste(bytes)))?;
+        let mut line = String::new();
+        loop {
+            if let Some(v) = frame {
+                if let Some(s) = v["text"][0].as_str() {
+                    line = s.to_owned()
+                }
+                if v["status"] == "ended" {
+                    break;
+                }
+            }
+            assert!(Instant::now() < limit);
+            frame = p.step(-1, None)?;
+        }
+        assert_eq!(line, format!("READY{}", checksum.trim()));
+        Ok(())
+    }
+
+    #[test]
+    fn a_single_host_request_brackets_the_whole_validated_paste() -> Result<()> {
+        let mut d = shell("stty raw -echo; printf '\\033[?2004h'; exec cat")?;
+        assert!(d.pump(Duration::from_secs(2))?);
+        let e = d.desktop();
+        assert!(e.key(b"paste:evil\x1b[201~").is_err());
+        e.key(b"paste:a\nb")?;
+        let mut b = [0; 15];
+        let mut read = 0;
+        while read < b.len() {
+            let n = crate::execution::read_pty(&e.master, &mut b[read..], 2000)?.unwrap();
+            assert_ne!(n, 0);
+            read += n;
+        }
+        assert_eq!(&b, b"\x1b[200~a\nb\x1b[201~");
+        Ok(())
+    }
+
+    #[test]
+    fn direct_frames_report_title_changes_and_reset_without_repeating_them() -> Result<()> {
+        let mut pane = pane(shell("exec cat")?);
+        let mut draw = |text: &[u8]| -> Result<Value> {
+            let Source::Local(d) = pane.source.as_mut().unwrap() else {
+                unreachable!()
+            };
+            d.desktop().feed(text);
+            Ok(pane.step(-1, Some(Action::Size(40, 12)))?.unwrap())
+        };
+        assert_eq!(draw(b"\x1b]0;build\x07")?["title"], "build");
+        assert!(draw(b"running")?.get("title").is_none());
+        assert_eq!(draw("\x1b]2;界\x1b\\".as_bytes())?["title"], "界");
+        assert_eq!(draw(b"\x1bc")?["title"], "");
+        Ok(())
+    }
+
+    #[test]
+    fn a_resize_after_leader_exit_keeps_the_final_screen() -> Result<()> {
+        let mut d = shell("printf last; exit 7")?;
+        let end = Instant::now() + Duration::from_secs(2);
+        while d.status()?.is_none() {
+            assert!(Instant::now() < end);
+            d.pump(Duration::from_millis(5))?;
+        }
+        let mut pane = pane(d);
+        let frame = pane.step(-1, Some(Action::Size(40, 12)))?.unwrap();
+        assert_eq!(frame["text"][0], "last");
+        assert_eq!(frame["status"], "ended");
+        assert_eq!(frame["exit"], 7);
+        Ok(())
+    }
+}

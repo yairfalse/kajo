@@ -4,8 +4,8 @@
 use super::*;
 use kajo_client_core::{
     protocol::{
-        self, ACK, ACQUIRE, CAPS, ERR, FEATURES, INPUT, KEY, Outcome, PROFILE, RECEIPT, RELEASE,
-        RENEW, ROWS, Receipt, SUBMIT,
+        self, ACK, ACQUIRE, CAPS, END, ERR, FEATURES, INPUT, KEY, Outcome, PROFILE, RECEIPT,
+        RELEASE, RENEW, ROWS, Receipt, SUBMIT,
     },
     wire,
 };
@@ -31,6 +31,254 @@ fn act(s: u64, intent: Value) -> Value {
 fn next(s: u64) -> Value {
     take(kajo_client_next(s, 2000))
 }
+fn wrapped_reply(relay: &mut UnixStream, seq: u64, line: &str) {
+    let q = expect(relay, protocol::PAGE);
+    let mut bytes = q[..8].to_vec();
+    bytes.push(0);
+    bytes.extend(seq.to_le_bytes());
+    bytes.extend(2u32.to_le_bytes());
+    bytes.push(1);
+    bytes.extend((line.len() as u16).to_le_bytes());
+    bytes.extend(line.as_bytes());
+    say(relay, protocol::PAGE, 0, &bytes);
+}
+
+#[test]
+fn history_browse_does_not_require_a_matching_live_frame() {
+    let (s, mut relay) = session();
+    attached(s, &mut relay, b"observer", Some(b"receipt-v1,history-v1"));
+    say(&mut relay, ROWS, 6, &first_screen());
+    assert_eq!(next(s)["sequence"], 6);
+    // History is already at 7. A browse and a retained-only match
+    // are valid; a possible match into the unseen frame is not.
+    for (ask, line, expected) in [
+        (json!({"act":"history", "limit":1}), "23", "ready"),
+        (
+            json!({"act":"search", "limit":1, "sequence":7, "before":1, "text":"123a"}),
+            "01",
+            "expired",
+        ),
+        (
+            json!({"act":"search", "limit":1, "text":"23"}),
+            "23",
+            "ready",
+        ),
+        (
+            json!({"act":"search", "limit":1, "text":"other"}),
+            "23",
+            "ready",
+        ),
+    ] {
+        assert_eq!(act(s, ask.clone())["ok"], true);
+        wrapped_reply(&mut relay, 7, line);
+        let page = next(s);
+        assert_eq!(page["status"], expected, "{page}");
+        if expected == "ready" {
+            assert_eq!(page["lines"], json!([line]));
+            if ask["text"] == "23" {
+                assert_eq!(page["matches"], json!([1]));
+            }
+        }
+    }
+    kajo_client_close(s);
+}
+
+#[test]
+fn history_browse_then_search_retains_same_cut_wrap_context() {
+    for late in [false, true] {
+        let (s, mut relay) = session();
+        attached(s, &mut relay, b"observer", Some(b"receipt-v1,history-v1"));
+        say(&mut relay, ROWS, 6, &first_screen());
+        assert_eq!(next(s)["sequence"], 6);
+        let seq = if late { 7 } else { 6 };
+        for (ask, line) in [
+            (json!({"act":"history","limit":1}), "23"),
+            (
+                json!({"act":"search","limit":1,"sequence":seq,"before":1,"text":"123a"}),
+                "01",
+            ),
+        ] {
+            assert_eq!(act(s, ask)["ok"], true);
+            wrapped_reply(&mut relay, seq, line);
+            let page = next(s);
+            assert_eq!(page["lines"], json!([line]));
+            if line == "01" {
+                assert_eq!(page["matches"], json!([0]));
+            } else if late {
+                say(&mut relay, ROWS, seq, &first_screen());
+                assert_eq!(next(s)["sequence"], seq);
+            }
+        }
+        kajo_client_close(s);
+    }
+}
+
+#[test]
+fn history_search_can_end_on_the_matching_live_grid_only() {
+    let (s, mut relay) = session();
+    attached(s, &mut relay, b"observer", Some(b"receipt-v1,history-v1"));
+    say(&mut relay, ROWS, 6, &first_screen());
+    assert_eq!(next(s)["sequence"], 6);
+    for (seq, wrap, needle, hit) in [
+        (6u64, 1u8, "界ab", Some(true)),
+        (6, 0, "界ab", Some(false)),
+        (7, 1, "界ab", None),
+        (7, 1, "界a ", Some(false)),
+    ] {
+        if needle == "界a " {
+            say(&mut relay, ROWS, 7, &viewport("a ", "cd"));
+            assert_eq!(next(s)["sequence"], 7);
+        }
+        assert_eq!(act(s, json!({"act":"search","text":needle}))["ok"], true);
+        let q = expect(&mut relay, protocol::PAGE);
+        let mut bytes = q[..8].to_vec();
+        bytes.push(0);
+        bytes.extend(seq.to_le_bytes());
+        bytes.extend(1u32.to_le_bytes());
+        bytes.extend([wrap, 3, 0]);
+        bytes.extend("界".as_bytes());
+        say(&mut relay, protocol::PAGE, 0, &bytes);
+        let page = next(s);
+        if let Some(hit) = hit {
+            assert_eq!(page["lines"], json!(["界"]));
+            assert_eq!(page["matches"], if hit { json!([0]) } else { json!([]) });
+        } else {
+            assert_eq!(page["status"], "expired");
+        }
+    }
+    kajo_client_close(s);
+}
+
+#[test]
+fn history_search_follows_only_adjacent_soft_wraps_across_pages() {
+    let (s, mut relay) = session();
+    attached(s, &mut relay, b"observer", Some(b"receipt-v1,history-v1"));
+    say(&mut relay, ROWS, 6, &first_screen());
+    assert_eq!(next(s)["sequence"], 6);
+    assert_eq!(act(s, json!({"act":"capabilities"}))["history"], true);
+    for (before, line, wrap) in [(3, "error", 0u8), (2, "界", 1), (1, "界", 0)] {
+        let mut ask = json!({"act":"search","limit":1,"text":"界error"});
+        if before != 3 {
+            ask["sequence"] = json!(6);
+            ask["before"] = json!(before);
+        }
+        assert_eq!(act(s, ask)["ok"], true);
+        let q = expect(&mut relay, protocol::PAGE);
+        let mut bytes = q[..8].to_vec();
+        bytes.push(0);
+        bytes.extend(6u64.to_le_bytes());
+        bytes.extend(3u32.to_le_bytes());
+        bytes.push(wrap);
+        bytes.extend((line.len() as u16).to_le_bytes());
+        bytes.extend(line.as_bytes());
+        say(&mut relay, protocol::PAGE, 0, &bytes);
+        let page = next(s);
+        assert_eq!(page["lines"], json!([line]));
+        assert_eq!(
+            page["matches"],
+            if before == 2 { json!([1]) } else { json!([]) }
+        );
+    }
+    kajo_client_close(s);
+}
+
+#[test]
+fn history_is_explicit_and_never_uses_control_or_the_screen_slot() {
+    let (s, mut relay) = session();
+    attached(s, &mut relay, b"observer", Some(b"receipt-v1,history-v1"));
+    // Barrier: the reader consumed the capability reply.
+    say(&mut relay, ROWS, 6, &first_screen());
+    assert_eq!(next(s)["sequence"], 6);
+    let ask = json!({"act":"search", "text":"界", "limit":2});
+    assert_eq!(act(s, ask.clone())["ok"], true);
+    let request = expect(&mut relay, protocol::PAGE);
+    assert!(act(s, ask)["error"].is_string());
+    // A broken page is not a failed live attachment or an empty result.
+    say(&mut relay, protocol::PAGE, 0, &request[..3]);
+    assert_eq!(next(s)["status"], "unavailable");
+    say(&mut relay, ROWS, 7, &first_screen());
+    assert_eq!(next(s)["sequence"], 7);
+    kajo_client_close(s);
+
+    let (s, mut relay) = session();
+    attached(s, &mut relay, b"observer", Some(b"receipt-v1"));
+    say(&mut relay, ROWS, 6, &first_screen());
+    assert_eq!(next(s)["sequence"], 6);
+    assert_eq!(
+        act(s, json!({"act":"history"}))["error"],
+        "history unavailable"
+    );
+    assert_eq!(act(s, json!({"act":"control"}))["ok"], true);
+    expect(&mut relay, ACQUIRE);
+    kajo_client_close(s);
+}
+
+#[test]
+fn native_changes_use_the_last_delivered_cut_not_the_previous_host_sequence() {
+    let (s, mut relay) = session();
+    attached(s, &mut relay, b"observer", Some(b"receipt-v1"));
+    let changes = |base| take(kajo_client_next_changes(s, 2000, base));
+    say(&mut relay, ROWS, 6, &first_screen());
+    let first = changes(0);
+    assert_eq!(first["text"], json!(["ab", "cd"]));
+    assert!(first.get("changed").is_none());
+    let base = first["frame"].as_u64().unwrap();
+    say(&mut relay, ROWS, 7, &viewport("ef", "cd"));
+    let one = changes(base);
+    assert_eq!(one["changed"], json!([0]));
+    assert_eq!(one["text"], json!(["ef"]));
+    assert_eq!(one["widths"], json!(["00"]));
+    assert_eq!(one["runs"], json!([[2, 0, "ef"]]));
+    let mut meta = [2, 2, 1, 1, 0, 1, 0, 0, 0, 0];
+    say(&mut relay, ROWS, 8, &wire::delta(meta, &[]));
+    let cursor = changes(one["frame"].as_u64().unwrap());
+    assert_eq!(cursor["changed"], json!([]));
+    assert_eq!(cursor["runs"], json!([]));
+    assert_eq!(cursor["cursor"], json!([1, 1]));
+    // Skipped a delivered update: the old base cannot justify a delta.
+    say(&mut relay, ROWS, 9, &viewport("ef", "gh"));
+    let recovered = changes(base);
+    assert!(recovered.get("changed").is_none());
+    assert_eq!(recovered["text"], json!(["ef", "gh"]));
+    meta[1] = 3;
+    say(
+        &mut relay,
+        ROWS,
+        10,
+        &wire::delta(
+            meta,
+            &[(0, vec![0; 14]), (1, vec![0; 14]), (2, vec![0; 14])],
+        ),
+    );
+    let resized = changes(recovered["frame"].as_u64().unwrap());
+    assert!(resized.get("changed").is_none());
+    assert_eq!(resized["text"], json!(["", "", ""]));
+    // Two changes before the incremental reader polls again. Use the full
+    // reader as a deterministic barrier, not a sleep in the relay thread.
+    let restored = |ch| vec![0, 0, 0, 1, 0, ch, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    say(
+        &mut relay,
+        ROWS,
+        11,
+        &wire::delta(meta, &[(2, restored(b'x'))]),
+    );
+    assert_eq!(next(s)["text"], json!(["", "", "x"]));
+    say(
+        &mut relay,
+        ROWS,
+        12,
+        &wire::delta(meta, &[(1, restored(b'y'))]),
+    );
+    let both = changes(resized["frame"].as_u64().unwrap());
+    assert_eq!(both["changed"], json!([1, 2]));
+    assert_eq!(both["text"], json!(["y", "x"]));
+    say(&mut relay, END, 13, &[]);
+    let ended = changes(both["frame"].as_u64().unwrap());
+    assert_eq!(ended["status"], "ended");
+    assert_eq!(ended["changed"], json!([]));
+    kajo_client_close(s);
+}
+
 /// A session over a socket pair; the test plays the relay on the other end.
 fn session() -> (u64, UnixStream) {
     let (ours, relay) = UnixStream::pair().unwrap();
@@ -57,6 +305,9 @@ fn say(relay: &mut UnixStream, kind: u8, seq: u64, p: &[u8]) {
 }
 /// A 2x2 screen whose two rows read `ab` and `cd`, the `d` bold and Signal red.
 fn first_screen() -> Vec<u8> {
+    viewport("ab", "cd")
+}
+fn viewport(top: &str, bottom: &str) -> Vec<u8> {
     let row = |t: &str| {
         let mut r = vec![];
         for ch in t.chars() {
@@ -70,7 +321,7 @@ fn first_screen() -> Vec<u8> {
     };
     wire::delta(
         [2, 2, 0, 0, 0, 0, 0, 0, 0, 0],
-        &[(0, row("ab")), (1, row("cd"))],
+        &[(0, row(top)), (1, row(bottom))],
     )
 }
 /// The attach request and the features question; then, as a real relay sends them,
@@ -87,7 +338,7 @@ fn attached(s: u64, relay: &mut UnixStream, role: &[u8], features: Option<&[u8]>
         None => say(relay, ERR, 0, b"unknown request"),
     }
     let role = std::str::from_utf8(role).unwrap();
-    // The two come in either order: the screen can be read before the role arrives.
+    // The screen and role need not be consumed in any particular order.
     let (a, b) = (next(s), next(s));
     let (said, screen) = if a["event"] == "role" { (a, b) } else { (b, a) };
     assert_eq!(said, json!({"event": "role", "role": role}));
@@ -105,6 +356,55 @@ fn attached(s: u64, relay: &mut UnixStream, role: &[u8], features: Option<&[u8]>
         ]),
         "{screen}"
     );
+}
+
+#[test]
+fn compact_screens_keep_the_same_snapshot_and_consume_the_same_queue() {
+    let (s, mut relay) = session();
+    attached(s, &mut relay, b"observer", Some(b"receipt-v1"));
+    let compact = || take(kajo_client_next_compact(s, 2000));
+    say(&mut relay, ROWS, 6, &first_screen());
+    let screen = compact();
+    assert_eq!(screen["sequence"], 6);
+    assert_eq!(screen["text"], json!(["ab", "cd"]));
+    assert_eq!(screen["widths"], json!(["00", "00"]));
+    assert!(screen.get("lines").is_none());
+    assert_eq!(
+        screen["runs"],
+        json!([
+            [2, 0, "ab"],
+            [6, 0, "c", 0, 0, -1, -1, 1, "d", 0, 1, 0xe83b18, -1]
+        ])
+    );
+    // A wide grapheme and its spacer, then a blank row. Black is not
+    // the default colour. A cursor-only update must still carry both rows.
+    let mut row = vec![1, 0, 1, 3, 0];
+    row.extend("界".as_bytes());
+    row.extend([0, 1, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0]);
+    let mut meta = [2, 2, 0, 0, 0, 1, 0, 0, 0, 0];
+    say(
+        &mut relay,
+        ROWS,
+        7,
+        &wire::delta(meta, &[(0, row), (1, vec![0; 14])]),
+    );
+    let original = next(s);
+    assert_eq!(original["lines"][0][0]["bg"], "#000000");
+    meta[3] = 1;
+    say(&mut relay, ROWS, 8, &wire::delta(meta, &[]));
+    let moved = compact();
+    assert_eq!(moved["runs"], json!([[6, 0, "界", 2, 256, -1, 0], [2]]));
+    assert_eq!(moved["cursor"], json!([0, 1]));
+    assert_eq!(moved["text"], original["text"]);
+    assert_eq!(moved["widths"], original["widths"]);
+    say(&mut relay, END, 9, &[]);
+    let ended = compact();
+    assert_eq!(ended["status"], "ended");
+    assert_eq!(ended["runs"], moved["runs"]);
+    drop(relay);
+    assert_eq!(compact(), ended);
+    assert_eq!(compact()["retry"], "stop");
+    kajo_client_close(s);
 }
 
 #[test]
@@ -211,6 +511,55 @@ fn a_named_key_goes_as_typing_and_an_unknown_one_is_not_sent() {
 }
 
 #[test]
+fn a_prior_release_error_cannot_answer_a_later_control_request() {
+    let (s, mut relay) = session();
+    attached(s, &mut relay, b"controller", Some(b"receipt-v1"));
+    act(s, json!({"act":"release"}));
+    expect(&mut relay, RELEASE);
+    say(&mut relay, ACK, 0, b"observer");
+    assert_eq!(next(s)["role"], "observer");
+    act(s, json!({"act":"control"}));
+    say(&mut relay, ERR, 0, b"diagnostic from old grant");
+    assert_eq!(next(s)["reason"], "previous-control");
+    expect(&mut relay, FEATURES);
+    expect(&mut relay, ACQUIRE);
+    say(&mut relay, FEATURES, 0, b"receipt-v1");
+    say(&mut relay, ERR, 0, b"new refusal");
+    assert_eq!(next(s), json!({"event":"refused","why":"new refusal"}));
+    kajo_client_close(s);
+}
+
+#[test]
+fn an_unacknowledged_release_does_not_hide_the_next_control_answer() {
+    for grant in [false, true] {
+        let (s, mut relay) = session();
+        attached(s, &mut relay, b"observer", Some(b"receipt-v1"));
+        act(s, json!({"act":"control"}));
+        expect(&mut relay, ACQUIRE);
+        // The app left before the grant arrived. Older relays drop their
+        // token on RELEASE but skip the observer ACK if the owner fails.
+        act(s, json!({"act":"release"}));
+        expect(&mut relay, RELEASE);
+        say(&mut relay, ACK, 0, b"controller");
+        assert_eq!(next(s)["role"], "controller");
+        say(&mut relay, ERR, 0, b"release failed");
+        assert_eq!(next(s)["reason"], "previous-control");
+        act(s, json!({"act":"control"}));
+        expect(&mut relay, FEATURES);
+        expect(&mut relay, ACQUIRE);
+        say(&mut relay, FEATURES, 0, b"receipt-v1");
+        if grant {
+            say(&mut relay, ACK, 0, b"controller");
+            assert_eq!(next(s)["role"], "controller");
+        } else {
+            say(&mut relay, ERR, 0, b"new refusal");
+            assert_eq!(next(s), json!({"event":"refused","why":"new refusal"}));
+        }
+        kajo_client_close(s);
+    }
+}
+
+#[test]
 fn control_its_refusal_and_its_release_are_events() {
     let (s, mut relay) = session();
     attached(s, &mut relay, b"observer", Some(b"receipt-v1"));
@@ -234,6 +583,173 @@ fn control_its_refusal_and_its_release_are_events() {
     assert_eq!(next(s)["status"], "last-seen");
     assert_eq!(next(s)["event"], "disconnected");
     assert!(act(s, json!({"act": "control"}))["error"].is_string());
+    kajo_client_close(s);
+}
+
+#[test]
+fn a_gap_on_an_open_relay_disconnects_once_and_a_fresh_view_observes_without_replay() {
+    let (s, mut relay) = session();
+    attached(s, &mut relay, b"controller", Some(b"receipt-v1"));
+    let submit = json!({"act": "submit", "id": 7, "text": "ls\n"});
+    assert_eq!(act(s, submit.clone()), json!({"ok": true}));
+    expect(&mut relay, SUBMIT);
+    // No EOF. Even a complete replacement cannot cover the missing sequence 6.
+    say(&mut relay, ROWS, 7, &viewport("xy", "zz"));
+    let outcome = next(s);
+    assert_eq!(outcome["state"], "may-have-been-sent", "{outcome}");
+    let stale = next(s);
+    assert_eq!(stale["status"], "last-seen");
+    assert_eq!(stale["sequence"], 5);
+    assert_eq!(stale["text"], json!(["ab", "cd"]));
+    let end = next(s);
+    assert_eq!(end["event"], "disconnected");
+    assert_eq!(end["why"], stale["why"]);
+    for intent in [
+        submit,
+        json!({"act":"control"}),
+        json!({"act":"key","key":"up"}),
+    ] {
+        assert!(act(s, intent)["error"].is_string());
+    }
+
+    // Late control, a matching receipt and the missing row cannot revive this view.
+    say(&mut relay, ACK, 0, b"observer");
+    say(&mut relay, RECEIPT, 8, &written(7, 3, false));
+    say(&mut relay, ROWS, 6, &viewport("no", "pe"));
+    let (fresh, mut other) = session();
+    assert_eq!(expect(&mut other, CAPS), br#"["attach","h","interactive"]"#);
+    expect(&mut other, FEATURES);
+    say(&mut other, CAPS, 0, PROFILE);
+    say(&mut other, ACK, 0, b"observer");
+    assert_eq!(next(fresh)["role"], "observer");
+    assert_eq!(take(kajo_client_next(fresh, 0))["event"], "none");
+    say(&mut other, ROWS, 40, &viewport("xy", "zz"));
+    let live = next(fresh);
+    assert_eq!(live["status"], "live");
+    assert_eq!(live["sequence"], 40);
+    assert_eq!(live["text"], json!(["xy", "zz"]));
+    // Leave both sockets open across a renewal interval, then check both directions.
+    relay
+        .set_read_timeout(Some(Duration::from_millis(2500)))
+        .unwrap();
+    other
+        .set_read_timeout(Some(Duration::from_millis(100)))
+        .unwrap();
+    for socket in [&mut relay, &mut other] {
+        let err = std::io::Read::read(socket, &mut [0]).unwrap_err();
+        assert!(matches!(
+            err.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+        ));
+    }
+    assert_eq!(next(s), end);
+    assert_eq!(take(kajo_client_next(fresh, 0))["event"], "none");
+    kajo_client_close(s);
+    kajo_client_close(fresh);
+}
+
+#[test]
+fn a_second_grid_confirms_liveness_even_before_the_attachment_ack() {
+    let (s, mut relay) = session();
+    expect(&mut relay, CAPS);
+    expect(&mut relay, FEATURES);
+    say(&mut relay, CAPS, 0, PROFILE);
+    say(&mut relay, ROWS, 5, &first_screen());
+    // A diagnostic orders the reader without confirming the first screen.
+    say(&mut relay, ERR, 0, b"not a role");
+    assert_eq!(next(s)["event"], "refused");
+    assert_eq!(take(kajo_client_next(s, 0))["event"], "none");
+    say(&mut relay, ROWS, 6, &viewport("xy", "zz"));
+    let grid = next(s);
+    assert_eq!(grid["sequence"], 6);
+    assert_eq!(grid["status"], "live");
+    kajo_client_close(s);
+}
+
+#[test]
+fn a_failed_reattach_does_not_replace_the_last_screen_with_an_empty_grid() {
+    let (s, mut relay) = session();
+    expect(&mut relay, CAPS);
+    expect(&mut relay, FEATURES);
+    say(&mut relay, CAPS, 0, PROFILE);
+    say(&mut relay, ROWS, 40, &[]);
+    let e = next(s);
+    assert_eq!(e["event"], "disconnected", "{e}");
+    assert!(
+        e["why"]
+            .as_str()
+            .unwrap()
+            .contains("invalid initial viewport")
+    );
+    kajo_client_close(s);
+}
+
+#[test]
+fn a_gap_at_end_does_not_claim_a_final_screen() {
+    let (s, mut relay) = session();
+    attached(s, &mut relay, b"observer", Some(b"receipt-v1"));
+    say(&mut relay, END, 7, &[]);
+    let stale = next(s);
+    assert_eq!(stale["status"], "last-seen");
+    assert_eq!(stale["sequence"], 5);
+    assert_eq!(next(s)["event"], "disconnected");
+    kajo_client_close(s);
+}
+
+#[test]
+fn a_malformed_second_row_never_paints_the_first_or_waits_for_eof() {
+    let (s, mut relay) = session();
+    attached(s, &mut relay, b"observer", Some(b"receipt-v1"));
+    let mut invalid = viewport("xy", "zz");
+    invalid.pop();
+    say(&mut relay, ROWS, 6, &invalid);
+    let stale = next(s);
+    assert_eq!(stale["status"], "last-seen");
+    assert_eq!(stale["text"], json!(["ab", "cd"]));
+    assert_eq!(next(s)["event"], "disconnected");
+    kajo_client_close(s);
+}
+
+#[test]
+fn a_command_refusal_keeps_the_view_live_and_a_valid_end_stays_final() {
+    let (s, mut relay) = session();
+    attached(s, &mut relay, b"observer", Some(b"receipt-v1"));
+    act(s, json!({"act":"control"}));
+    expect(&mut relay, ACQUIRE);
+    say(&mut relay, ERR, 0, b"controller busy");
+    assert_eq!(next(s)["event"], "refused");
+    say(&mut relay, ROWS, 6, &viewport("xy", "zz"));
+    assert_eq!(next(s)["status"], "live");
+    say(&mut relay, END, 7, &[]);
+    let ended = next(s);
+    assert_eq!(ended["status"], "ended");
+    // The view and command replies travel independently. A retired row
+    // cannot repaint, but an answer to a command can still follow END.
+    say(&mut relay, ROWS, 8, &first_screen());
+    say(&mut relay, ERR, 0, b"child ended");
+    assert_eq!(next(s), json!({"event": "refused", "why": "child ended"}));
+    assert_eq!(take(kajo_client_next(s, 0))["event"], "none");
+    drop(relay);
+    let final_screen = next(s);
+    assert_eq!(final_screen, ended);
+    let closed = next(s);
+    assert_eq!(closed["event"], "disconnected");
+    assert_eq!(closed["retry"], "stop");
+    assert_eq!(closed["why"], "terminal stream ended");
+    kajo_client_close(s);
+}
+
+#[test]
+fn a_relay_that_keeps_an_expired_token_requires_a_fresh_attachment() {
+    let (s, mut relay) = session();
+    attached(s, &mut relay, b"controller", Some(b"receipt-v1"));
+    // Older relays forward the owner's lease error but never acknowledge
+    // becoming an observer, so ACQUIRE on this link would always be refused.
+    say(&mut relay, ERR, 0, b"\x1f\x02expired");
+    assert_eq!(next(s)["status"], "last-seen");
+    let closed = next(s);
+    assert_eq!(closed["event"], "disconnected");
+    assert_eq!(closed["retry"], "backoff");
     kajo_client_close(s);
 }
 
@@ -355,7 +871,7 @@ fn an_app_that_stops_reading_loses_the_session_not_events() {
     );
     assert_eq!(
         next(s),
-        json!({"event": "disconnected", "why": "the app fell behind; events went unread"})
+        json!({"event": "disconnected", "why": "the app fell behind; events went unread", "retry": "backoff"})
     );
     kajo_client_close(s);
 }
@@ -447,7 +963,32 @@ fn closing_a_session_on_one_socket_ends_the_connection_for_both_ends() {
 }
 
 #[test]
+fn open_rejects_the_read_end_of_a_pipe_as_writer_before_waiting_for_space() {
+    let (read, _relay) = std::io::pipe().unwrap();
+    let (wrong, held) = std::io::pipe().unwrap();
+    let (done, answer) = std::sync::mpsc::channel();
+    let opening = std::thread::spawn(move || {
+        let request =
+            json!({"handle":"h", "read_fd":read.into_raw_fd(), "write_fd":wrong.into_raw_fd()});
+        done.send(open_with(&request.to_string())).unwrap();
+    });
+    let result = answer.recv_timeout(Duration::from_secs(2));
+    drop(held);
+    opening.join().unwrap();
+    assert!(result.expect("open blocked on a read-only fd")["error"].is_string());
+}
+
+#[test]
+fn cancel_interrupts_a_stuck_write_even_while_the_relay_keeps_both_pipes_open() {
+    stuck_pipe(kajo_client_cancel);
+}
+
+#[test]
 fn close_returns_while_a_write_is_stuck_on_a_pipe_nobody_reads() {
+    stuck_pipe(kajo_client_close);
+}
+
+fn stuck_pipe(end: extern "C" fn(u64)) {
     // Two pipes, as with a relay process: frames come in on one, requests go out on
     // the other, which this test never reads (but keeps open, so writes block).
     let (from_relay, mut relay_out) = std::io::pipe().unwrap();
@@ -470,9 +1011,33 @@ fn close_returns_while_a_write_is_stuck_on_a_pipe_nobody_reads() {
             .unwrap();
     }
     while next(s)["event"] != "role" {}
+    // Observe the last reader going away without sending a byte or closing
+    // the relay. Either action would itself wake a stuck read.
+    let reader_gone = |timeout| {
+        let mut probe = libc::pollfd {
+            fd: relay_out.as_raw_fd(),
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        let until = std::time::Instant::now() + Duration::from_millis(timeout);
+        loop {
+            // SAFETY: the single entry and relay_out live across poll.
+            assert!(unsafe { libc::poll(&mut probe, 1, 0) } >= 0);
+            if probe.revents & (libc::POLLERR | libc::POLLHUP) != 0 {
+                return true;
+            }
+            if std::time::Instant::now() >= until {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    assert!(!reader_gone(0), "reader already gone before cancellation");
+    let (done, finished) = std::sync::mpsc::channel();
     let filler = std::thread::spawn(move || {
         for _ in 0..1_000_000 {
             if act(s, json!({"act": "control"}))["error"].is_string() {
+                done.send(()).unwrap();
                 return;
             }
         }
@@ -480,17 +1045,24 @@ fn close_returns_while_a_write_is_stuck_on_a_pipe_nobody_reads() {
     std::thread::sleep(Duration::from_millis(500));
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        kajo_client_close(s);
+        end(s);
         let _ = tx.send(());
     });
     assert!(
         rx.recv_timeout(Duration::from_secs(2)).is_ok(),
         "close waited behind a stuck write"
     );
-    // The stuck write ends when the relay's side goes; then the filler stops.
+    let interrupted = finished.recv_timeout(Duration::from_secs(2)).is_ok();
+    let read_interrupted = reader_gone(2000);
     drop(to_relay_unread);
     filler.join().unwrap();
     drop(relay_out);
+    kajo_client_close(s);
+    assert!(read_interrupted, "reader waited for the relay to close");
+    assert!(
+        interrupted,
+        "writer stayed stuck until the relay reader closed"
+    );
 }
 
 fn written(id: u64, total: u32, repeat: bool) -> Vec<u8> {
@@ -607,6 +1179,30 @@ fn a_renewal_that_cannot_be_sent_ends_the_session() {
 }
 
 #[test]
+fn cancelling_the_route_keeps_an_unread_confirmation_until_close() {
+    let (s, mut relay) = session();
+    attached(s, &mut relay, b"controller", Some(b"receipt-v1"));
+    act(s, json!({"act":"submit","id":11,"text":"abc"}));
+    expect(&mut relay, SUBMIT);
+    say(&mut relay, RECEIPT, 9, &written(11, 3, false));
+    let until = std::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let r = act(s, json!({"act":"submit","id":12,"text":"no"}));
+        if r["error"] == "read the earlier submission's receipt first" {
+            break;
+        }
+        assert_eq!(r["error"], "a submission is still outstanding");
+        assert!(std::time::Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    kajo_client_cancel(s);
+    kajo_client_cancel(s);
+    assert_eq!(next(s)["state"], "written");
+    assert_ne!(act(s, json!({"act":"control"}))["ok"], true);
+    kajo_client_close(s);
+}
+
+#[test]
 fn a_new_submission_waits_until_the_last_receipt_is_read() {
     let (s, mut relay) = session();
     attached(s, &mut relay, b"controller", Some(b"receipt-v1"));
@@ -697,6 +1293,14 @@ fn a_seed_answers_its_public_key_and_a_bad_one_an_error() {
         "[2001:db8::7]:22"
     );
     assert_eq!(
+        ask(json!({"ask": "address", "typed": "0:0:0:0:0:0:0:1"}))["address"],
+        "[::1]:22"
+    );
+    assert_eq!(
+        ask(json!({"ask": "address", "typed": "BOXI.EXAMPLE."}))["address"],
+        "boxi.example:22"
+    );
+    assert_eq!(
         ask(json!({"ask": "address", "typed": "user@boxi"}))["error"],
         "the address is a name or an IP address"
     );
@@ -712,6 +1316,13 @@ fn an_ssh_route_takes_one_key_not_two_or_none() {
             .extend(keys.as_object().unwrap().clone());
         open_with(&json!({"handle": "h", "ssh": ssh}).to_string())
     };
+    for keys in [
+        json!({"key_seed": "00".repeat(32)}),
+        json!({"key_seed": "00"}),
+    ] {
+        let failed = route(keys);
+        assert_eq!(failed["retry"], "stop", "{failed}");
+    }
     for keys in [json!({}), json!({"key_file": "/nowhere", "key_seed": "00"})] {
         assert_eq!(
             route(keys)["error"],

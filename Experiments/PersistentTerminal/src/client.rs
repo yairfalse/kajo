@@ -4,6 +4,7 @@ use crate::{
     registry::{secret, send},
     rpc, rpc_frame, submit, view, wire,
 };
+use kajo_client_core::session::{Event, Intent, Reason, Session};
 use std::{
     env,
     io::{IsTerminal, Read, Result, Write},
@@ -14,11 +15,310 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-type Sink = Arc<Mutex<std::io::Stdout>>;
-fn emit(out: &Sink, k: u8, n: u64, b: &[u8]) -> Result<()> {
-    send(&mut *out.lock().map_err(|_| bad("output closed"))?, k, n, b)
+const LEASE_MS: u32 = 5000;
+#[cfg(target_os = "macos")]
+#[path = "pane.rs"]
+mod pane;
+/// One native pane's attachment. Only its worker touches the relay.
+pub struct Hosted {
+    link: Option<Link>,
+    wake: UnixStream,
+    rx: mpsc::Receiver<Tagged>,
+    core: Session,
+    generation: u64,
+    renew: Instant,
+    notice: Option<String>,
+    page: Option<std::result::Result<HistoryPage, HistoryError>>,
+    #[cfg(target_os = "macos")]
+    previous: Vec<Arc<view::PaintedRow>>,
 }
-pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str) -> Result<()> {
+impl Hosted {
+    /// One lease check, one mode snapshot, one owner write. Older owners
+    /// reject the unknown key without typing any part of the paste.
+    pub fn paste(&mut self, text: &[u8]) -> Result<()> {
+        submittable(text).map_err(bad)?;
+        if text.is_empty() || text.len() > 8192 - b"paste:".len() {
+            return Err(bad("invalid paste length"));
+        }
+        self.send(KEY, &[b"paste:", text].concat())
+    }
+
+    pub fn open(handle: &str) -> Result<Self> {
+        use std::os::fd::AsRawFd;
+        if handle.is_empty() || handle.len() > 512 || handle.chars().any(char::is_control) {
+            return Err(bad("invalid attachment handle"));
+        }
+        let (notify, wake) = UnixStream::pair()?;
+        wake.set_nonblocking(true)?;
+        let (tx, rx) = mpsc::sync_channel(8);
+        let mut core = Session::default();
+        let generation = core.attach();
+        let mut child = Command::new(env::current_exe()?.with_file_name("kajo-host"))
+            .arg(if cfg!(target_os = "linux") {
+                "pane-rpc"
+            } else {
+                "rpc"
+            })
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        // Swift's process does not run Rust's SIGPIPE initialization. Suppress
+        // it only on our pipe, including the very first handshake write.
+        let fd = child.stdin.as_ref().unwrap().as_raw_fd();
+        #[cfg(target_os = "macos")]
+        let failed = unsafe { libc::fcntl(fd, libc::F_SETNOSIGPIPE, 1) } == -1;
+        #[cfg(not(target_os = "macos"))]
+        let failed = false;
+        if failed || unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) } == -1 {
+            let err = std::io::Error::last_os_error();
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(err);
+        }
+        let mut link = link_child(child, handle, "control", generation, &tx, &notify)?;
+        core.asking_features();
+        if let Err(e) = send(link.writer(), FEATURES, ASK_HISTORY, REPEAT_TOTAL_V1) {
+            let _ = link.finish();
+            return Err(e);
+        }
+        Ok(Self {
+            link: Some(link),
+            wake,
+            rx,
+            core,
+            generation,
+            renew: Instant::now(),
+            notice: None,
+            page: None,
+            #[cfg(target_os = "macos")]
+            previous: Vec::new(),
+        })
+    }
+    fn send(&mut self, op: u8, bytes: &[u8]) -> Result<()> {
+        if !self.core.controls() {
+            return Err(bad("hosted pane has no control"));
+        }
+        let link = self.link.as_mut().unwrap();
+        let writer = link.w.as_mut().ok_or_else(|| bad("relay input closed"))?;
+        if send(writer, op, 0, bytes).is_err() {
+            // A nonblocking write may have sent just a frame prefix. Never
+            // append RELEASE (or any other frame) to that unfinished payload.
+            drop(link.w.take());
+            #[cfg(target_os = "linux")]
+            {
+                self.notice = Some("Relay write failed; input delivery unknown.".into());
+                let _ = self.core.intent(Intent::Release);
+            }
+            // The input pipe can close before the final screen arrives.
+            // The CLI's drain checks the sequence and requires an actual END.
+            #[cfg(not(target_os = "linux"))]
+            if !drain_end(&self.rx, self.generation, &mut self.core, self.generation)? {
+                return Err(bad("Relay write failed; input delivery unknown."));
+            }
+        }
+        Ok(())
+    }
+    fn receive(&mut self) -> Result<bool> {
+        if self.core.controls() && self.renew.elapsed() >= Duration::from_secs(1) {
+            self.send(RENEW, &[])?;
+            self.renew = Instant::now();
+        }
+        if matches!(self.core.replica.status(), view::Status::Ended { .. }) {
+            return Ok(true);
+        }
+        let mut changed = false;
+        for _ in 0..8 {
+            match self.wake.read(&mut [0]) {
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Ok(1) => (),
+                _ => return Err(bad("host disconnected; delivery unknown")),
+            }
+            let (n, f) = self.rx.recv().map_err(|_| bad("host disconnected"))?;
+            if n != self.generation {
+                continue;
+            }
+            let (k, seq, p) = f.map_err(|_| bad("host disconnected; delivery unknown"))?;
+            if k == ERR && self.core.acknowledged_role().is_none() {
+                return Err(bad(&format!("Could not take control: {}", clean(&p))));
+            }
+            match self.core.frame(n, k, seq, &p) {
+                Event::Screen => changed = true,
+                Event::Features => changed = true,
+                Event::Page => {
+                    if let Some(result) = self.core.history.receive(&p, None) {
+                        self.page = Some(result);
+                    }
+                }
+                Event::Role(_) if self.core.controls() => changed = true,
+                Event::End => return Ok(true),
+                Event::Refusal(_) => {
+                    self.notice = Some(format!("Host input may be partial. {}", clean(&p)));
+                }
+                Event::Lost(_, why) => {
+                    return Err(bad(&format!(
+                        "Disconnected; input delivery unknown. {}",
+                        clean(why.as_bytes())
+                    )));
+                }
+                Event::Role(_) if cfg!(target_os = "linux") => {
+                    // The owner revokes the lease at EOF. END can still be in flight.
+                    self.notice
+                        .get_or_insert_with(|| "Control lost. The pane is now read-only.".into());
+                }
+                Event::Role(_) => return Err(bad("Control lost; input delivery unknown.")),
+                _ => (),
+            }
+        }
+        Ok(changed && self.core.acknowledged_role().is_some())
+    }
+}
+impl Drop for Hosted {
+    fn drop(&mut self) {
+        if let Some(mut link) = self.link.take() {
+            if self.core.controls()
+                && let Some(writer) = link.w.as_mut()
+            {
+                let _ = send(writer, RELEASE, 0, &[]);
+            }
+            let _ = link.finish();
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Default)]
+pub struct PaneFrame {
+    pub rows: Vec<Arc<view::PaintedRow>>,
+    pub meta: [u16; 10],
+    pub ended: bool,
+    pub read_only: bool,
+    pub notice: Option<String>,
+}
+
+#[cfg(target_os = "linux")]
+impl Hosted {
+    pub fn controls(&self) -> bool {
+        self.core.controls()
+    }
+
+    pub fn text(&mut self, text: &[u8]) -> Result<()> {
+        self.send(INPUT, text)
+    }
+
+    pub fn cursor_key(&mut self, key: u8) -> Result<()> {
+        self.send(KEY, &[key])
+    }
+
+    pub fn resize(&mut self, cols: u16, rows: u16) -> Result<()> {
+        self.send(SIZE, &[cols.to_le_bytes(), rows.to_le_bytes()].concat())
+    }
+
+    pub fn read_frame(&mut self) -> Result<Option<PaneFrame>> {
+        let changed = self.receive()?;
+        let notice = self.notice.take();
+        if notice.is_some() {
+            // The relay fenced all further commands. Retire our grant too,
+            // but keep consuming each notification with its matching frame.
+            // A descendant can outlive the shell and keep writing indefinitely.
+            let _ = self.core.intent(Intent::Release);
+        }
+        Ok((changed || notice.is_some()).then(|| PaneFrame {
+            rows: self.core.replica.painted_rows(),
+            meta: self.core.replica.grid().meta,
+            ended: matches!(self.core.replica.status(), view::Status::Ended { .. }),
+            read_only: !self.controls(),
+            notice,
+        }))
+    }
+
+    /// Closing stdin asks the local relay to release control. Keep reading
+    /// until it exits: otherwise a full frame queue can block that release.
+    pub fn detach(mut self) -> Result<()> {
+        let mut link = self.link.take().unwrap();
+        drop(link.w.take());
+        let deadline = Instant::now() + FINISH_LIMIT;
+        let mut refusal = None;
+        while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+            let Ok((_, packet)) = self.rx.recv_timeout(left) else {
+                break;
+            };
+            let _ = self.wake.read(&mut [0]);
+            match packet {
+                Ok((ERR, _, message)) => refusal = Some(clean(&message)),
+                Err(_) => break,
+                _ => (),
+            }
+        }
+        link.finish_by(deadline)?;
+        if let Some(reason) = refusal {
+            return Err(bad(&format!("Host input may be partial. {reason}")));
+        }
+        Ok(())
+    }
+
+    /// Ignore queued geometry until control is granted, but always watch for
+    /// close. Idle panes only need to wake up to renew or time out the grant.
+    pub fn wait_for_activity(&self, viewer: std::os::fd::BorrowedFd<'_>) -> Result<bool> {
+        use std::os::fd::AsRawFd;
+        let mut fds = [
+            libc::pollfd {
+                fd: self.wake.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: viewer.as_raw_fd(),
+                events: if self.controls() { libc::POLLIN } else { 0 },
+                revents: 0,
+            },
+        ];
+        loop {
+            if self.notice.is_some() {
+                return Ok(true);
+            }
+            let timeout = if self.controls() {
+                Duration::from_secs(1)
+                    .saturating_sub(self.renew.elapsed())
+                    .as_millis() as i32
+                    + 1
+            } else if self.core.acknowledged_role().is_some() {
+                -1
+            } else {
+                let left = REATTACH_LIMIT
+                    .checked_sub(self.renew.elapsed())
+                    .ok_or_else(|| bad("host did not confirm attachment"))?;
+                left.as_millis() as i32 + 1
+            };
+            if unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout) } >= 0 {
+                return Ok(fds[1].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) == 0);
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() != std::io::ErrorKind::Interrupted {
+                return Err(err);
+            }
+        }
+    }
+}
+
+struct RelayOutput<W> {
+    writer: W,
+    ended: bool,
+}
+type Sink = Arc<Mutex<RelayOutput<std::io::Stdout>>>;
+fn emit(out: &Mutex<RelayOutput<impl Write>>, k: u8, n: u64, b: &[u8]) -> Result<()> {
+    let mut out = out.lock().map_err(|_| bad("output closed"))?;
+    // The view and control RPCs race. Order the role with END under the
+    // same lock as the frame writes. Receipts can legitimately follow END.
+    let payload = if out.ended && k == ACK && b == b"controller" {
+        b"observer".as_slice()
+    } else {
+        b
+    };
+    send(&mut out.writer, k, n, payload)?;
+    out.ended |= k == END;
+    Ok(())
+}
+pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str, pane: bool) -> Result<()> {
     let query = |op, key, data| rpc(dir, Req { op, key, inc, data });
     if query(CAPS, [0; 32], vec![])?.as_slice() != PROFILE {
         return Err(bad("incompatible owner profile"));
@@ -39,15 +339,20 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str) -> Result<()> {
     if k != ROWS {
         return Err(bad("initial state unavailable"));
     }
-    let out = Arc::new(Mutex::new(std::io::stdout()));
+    let out = Arc::new(Mutex::new(RelayOutput {
+        writer: std::io::stdout(),
+        ended: false,
+    }));
     emit(&out, CAPS, seq, PROFILE)?;
     emit(&out, k, seq, &p)?;
     enum Msg {
-        Command(u8, Vec<u8>),
+        Command(u8, u64, Vec<u8>),
+        ViewEnded,
         Done,
         Lost,
         /// The outstanding submission has its receipt.
-        Submitted,
+        Submitted(u64, Vec<u8>),
+        History(Vec<u8>),
     }
     let (tx, rx) = mpsc::sync_channel(8);
     // Read the view from now on, so the owner never waits on it.
@@ -56,7 +361,7 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str) -> Result<()> {
         let out = out.clone();
         thread::spawn(move || {
             let done = relay_view(&mut view, &out);
-            let _ = tx.send(if done { Msg::Done } else { Msg::Lost });
+            let _ = tx.send(if done { Msg::ViewEnded } else { Msg::Lost });
         });
     }
     // Once the owner has seen its PTY end, this view gets an end too (right behind the
@@ -64,57 +369,117 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str) -> Result<()> {
     // Wait for that outcome before acknowledging the attachment: a client then knows a
     // stream ended before it attached without a timer, and in that case is never told
     // "attached" about a view already lost.
-    let ended = pty_ended(query(INSPECT, [0; 32], vec![]))?;
-    if ended {
-        match rx.recv() {
-            // Hand the end on to the loop below, which finishes after acknowledging.
-            Ok(Msg::Done) => tx.send(Msg::Done).map_err(|_| bad("relay closed"))?,
-            _ => return Err(bad("host unavailable, terminal outcome unknown")),
-        }
+    let ended = || pty_ended(query(INSPECT, [0; 32], vec![]));
+    let final_view = || match rx.recv() {
+        Ok(Msg::ViewEnded) => emit(&out, ACK, 0, b"observer"),
+        _ => Err(bad("host unavailable, terminal outcome unknown")),
+    };
+    if ended()? {
+        return final_view();
     }
+    let mut token = if policy == "control" {
+        match lease(dir, inc, secret(dir)?, LEASE_MS) {
+            Ok(key) => Some(key),
+            // EOF can win between INSPECT and ACQUIRE. Do not lose the
+            // final rows or turn a live owner's refusal into an attachment.
+            Err(_) if ended()? => return final_view(),
+            Err(e) => return Err(e),
+        }
+    } else {
+        None
+    };
     let submitted = tx.clone();
     thread::spawn(move || {
         let mut r = std::io::stdin().lock();
-        while let Ok((op, _, b)) = super::protocol::read_max(&mut r, 8192) {
-            if tx.send(Msg::Command(op, b)).is_err() {
+        while let Ok((op, flags, b)) = super::protocol::read_max(&mut r, 8192) {
+            if tx.send(Msg::Command(op, flags, b)).is_err() {
                 break;
             }
         }
         let _ = tx.send(Msg::Done);
     });
-    let mut token = None;
     // One submission outstanding per attachment (docs/input-receipts.md, decision 3).
     let mut outstanding = false;
+    let mut reading_history = false;
+    let mut repeat_totals = false;
+    let mut cli_refusals = false;
+    let mut view_ended = false;
+    let mut fenced = false;
+    let mut warned_unsent = false;
 
     let result = (|| {
-        if policy == "control" {
-            token = Some(lease(dir, inc, secret(dir)?, 5000)?);
+        if token.is_some() {
             emit(&out, ACK, 0, b"controller")?
         } else {
             emit(&out, ACK, 0, b"observer")?
         }
+        let mut last_renewal = Instant::now();
         loop {
             match rx.recv_timeout(Duration::from_secs(1)) {
-                Ok(Msg::Command(op, b)) => {
+                Ok(Msg::Command(op, flags, b)) => {
+                    // The view thread can publish END before its message
+                    // reaches this queue. Never forward a key after that cut.
+                    if view_ended
+                        || fenced
+                        || (pane && out.lock().map_err(|_| bad("output closed"))?.ended)
+                    {
+                        if pane && !warned_unsent && matches!(op, INPUT | KEY | MOUSE) {
+                            emit(&out, ERR, 0, b"queued input not sent")?;
+                            warned_unsent = true;
+                        }
+                        continue;
+                    }
                     let action = (|| -> Result<()> {
                         match op {
                             ACQUIRE if policy != "observe" && token.is_none() => {
-                                token = Some(lease(dir, inc, secret(dir)?, 5000)?);
-
+                                token = Some(lease(dir, inc, secret(dir)?, LEASE_MS)?);
+                                last_renewal = Instant::now();
                                 emit(&out, ACK, 0, b"controller")?;
                             }
                             RENEW => {
-                                if let Some(t) = token
-                                    && let Err(e) = query(RENEW, t, vec![])
-                                {
-                                    if !lease_is_gone(&e.to_string()) {
-                                        // Busy or unreachable for a moment: the owner may
-                                        // still hold this lease. Keep it and say so.
-                                        return Err(bad("control not renewed yet; still held"));
+                                if let Some(key) = token {
+                                    let reply = rpc_frame(
+                                        dir,
+                                        Req {
+                                            op: RENEW,
+                                            key,
+                                            inc,
+                                            data: vec![],
+                                        },
+                                    );
+                                    renewed(reply, &mut last_renewal, Instant::now())?;
+                                }
+                            }
+                            PAGE if b.len() == 22 => {
+                                let q = HistoryRequest::decode(&b)
+                                    .ok_or_else(|| bad("history bounds"))?;
+                                let failed = || q.failure(HistoryError::Unavailable);
+                                if reading_history {
+                                    emit(&out, PAGE, 0, &failed())?;
+                                } else {
+                                    let done = submitted.clone();
+                                    let root = dir.to_owned();
+                                    // No PAGE round trip on the command/renewal path.
+                                    reading_history = thread::Builder::new()
+                                        .spawn(move || {
+                                            let data = rpc(
+                                                &root,
+                                                Req {
+                                                    op: PAGE,
+                                                    key: [0; 32],
+                                                    inc,
+                                                    data: b,
+                                                },
+                                            )
+                                            .unwrap_or_else(|_| {
+                                                q.failure(HistoryError::Unavailable)
+                                            });
+                                            let _ = done.send(Msg::History(data));
+                                        })
+                                        .is_ok();
+                                    if !reading_history {
+                                        emit(&out, PAGE, 0, &failed())?;
                                     }
-                                    token = None;
-                                    emit(&out, ACK, 0, b"observer")?;
-                                    return Err(bad("control expired; take control again"));
                                 }
                             }
                             PAGE => {
@@ -122,16 +487,22 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str) -> Result<()> {
                                 emit(&out, PAGE, 0, &p)?
                             }
                             RELEASE => {
-                                if let Some(t) = token.take() {
-                                    query(RELEASE, t, vec![])?;
-                                }
+                                let reply = token.take().map(|t| query(RELEASE, t, vec![]));
                                 emit(&out, ACK, 0, b"observer")?;
+                                reply.transpose()?;
                             }
                             FEATURES => {
-                                // Carry receipts only when the owner offers them.
-                                let offered = query(FEATURES, [0; 32], vec![])
-                                    .is_ok_and(|f| f.as_slice() == RECEIPT_V1);
-                                emit(&out, FEATURES, 0, if offered { RECEIPT_V1 } else { b"" })?
+                                repeat_totals = b == REPEAT_TOTAL_V1;
+                                cli_refusals = repeat_totals && flags == ASK_CLI_REFUSALS;
+                                let history = repeat_totals && flags == ASK_HISTORY;
+                                let ask = if history { HISTORY_V1.to_vec() } else { vec![] };
+                                let offered = query(FEATURES, [0; 32], ask).unwrap_or_default();
+                                let features = match offered.as_slice() {
+                                    HISTORY_FEATURES if history => HISTORY_FEATURES,
+                                    RECEIPT_V1 => RECEIPT_V1,
+                                    _ => b"".as_slice(),
+                                };
+                                emit(&out, FEATURES, 0, features)?
                             }
                             SUBMIT => {
                                 if b.len() < 8 {
@@ -154,8 +525,7 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str) -> Result<()> {
                                         // On its own thread: renewals and other control
                                         // keep flowing while the owner writes.
                                         outstanding = true;
-                                        let (out, done, dir) =
-                                            (out.clone(), submitted.clone(), dir.to_path_buf());
+                                        let (done, dir) = (submitted.clone(), dir.to_path_buf());
                                         thread::spawn(move || {
                                             let answer = rpc_frame(
                                                 &dir,
@@ -166,12 +536,9 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str) -> Result<()> {
                                                     data: b,
                                                 },
                                             );
-                                            let (seq, receipt) = receipt_from(id, total, answer);
-                                            // Clear the outstanding mark before the client
-                                            // can see the receipt: the queue is in order,
-                                            // so its next submission comes after it.
-                                            let _ = done.send(Msg::Submitted);
-                                            let _ = emit(&out, RECEIPT, seq, &receipt);
+                                            let (seq, receipt) =
+                                                receipt_from(id, total, repeat_totals, answer);
+                                            let _ = done.send(Msg::Submitted(seq, receipt));
                                         });
                                     }
                                 }
@@ -196,10 +563,50 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str) -> Result<()> {
                         Ok(())
                     })();
                     if let Err(e) = action {
-                        emit(&out, ERR, 0, e.to_string().as_bytes())?
+                        // The native pane can already have a Return in this pipe.
+                        // After a refusal drain commands without executing them,
+                        // but let the view deliver any final rows and END.
+                        fenced = pane;
+                        if pane && op == RENEW {
+                            // A heartbeat racing Stop is not a failed key.
+                            // Retire control; END still wins if already sent.
+                            emit(&out, ACK, 0, b"observer")?;
+                            continue;
+                        }
+                        if lease_is_gone(&e.to_string()) && token.take().is_some() {
+                            emit(&out, ACK, 0, b"observer")?;
+                        }
+                        let why = e.to_string();
+                        let mut reply = Vec::new();
+                        if cli_refusals
+                            && ControlRefusal::parse(why.as_bytes()) == ControlRefusal::Other
+                        {
+                            reply.extend_from_slice(if op == PAGE {
+                                PAGE_REFUSAL
+                            } else {
+                                OTHER_REFUSAL
+                            });
+                        }
+                        reply.extend_from_slice(why.as_bytes());
+                        emit(&out, ERR, 0, &reply)?
                     }
                 }
-                Ok(Msg::Submitted) => outstanding = false,
+                Ok(Msg::History(page)) => {
+                    reading_history = false;
+                    emit(&out, PAGE, 0, &page)?;
+                }
+                Ok(Msg::Submitted(seq, receipt)) => {
+                    outstanding = false;
+                    emit(&out, RECEIPT, seq, &receipt)?;
+                    if view_ended {
+                        return Ok(());
+                    }
+                }
+                // END completes the viewport, not the independent owner RPC.
+                // A native pane closes stdin after consuming END. Keep
+                // reading until then to account for keys still in the pipe.
+                Ok(Msg::ViewEnded) if outstanding || pane => view_ended = true,
+                Ok(Msg::ViewEnded) => return Ok(()),
                 Ok(Msg::Lost) => return Err(bad("host unavailable, terminal outcome unknown")),
                 Ok(Msg::Done) | Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -207,7 +614,21 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str) -> Result<()> {
         }
     })();
     if let Some(t) = token {
-        let _ = query(RELEASE, t, vec![]);
+        // END means the owner already revoked every lease. Stop can
+        // retire its socket before we even see that last frame.
+        if pane && out.lock().map_err(|_| bad("output closed"))?.ended {
+            return result;
+        }
+        let release = query(RELEASE, t, vec![]);
+        // PTY EOF revokes the lease before END reaches the relay. The
+        // owner's explicit "lost" confirms this token is already inactive.
+        if pane
+            && result.is_ok()
+            && let Err(e) = release
+            && !lease_is_gone(&e.to_string())
+        {
+            return Err(e);
+        }
     }
     result
 }
@@ -249,12 +670,31 @@ fn relay_receipt(id: u64, total: u32, outcome: Outcome, why: &str) -> Vec<u8> {
 fn receipt_from(
     id: u64,
     total: u32,
+    repeat_totals: bool,
     answer: std::result::Result<(u8, u64, Vec<u8>), Rpc>,
 ) -> (u64, Vec<u8>) {
     match answer {
         Ok((RECEIPT, seq, p))
-            if Receipt::decode(&p).is_some_and(|r| r.id == id && r.total == total) =>
+            if let Some(r) = Receipt::decode(&p)
+                && r.id == id
+                && (r.repeat || r.total == total) =>
         {
+            if !repeat_totals && r.repeat && r.outcome != Outcome::Duplicate {
+                // Older clients ignore a different length or treat an
+                // equal-length historical success as a new write.
+                return (
+                    seq,
+                    Receipt {
+                        id,
+                        total,
+                        outcome: Outcome::Duplicate,
+                        written: 0,
+                        repeat: true,
+                        why: "earlier outcome unavailable to this client".into(),
+                    }
+                    .encode(),
+                );
+            }
             (seq, p)
         }
         Ok((ERR, _, p)) => (0, relay_receipt(id, total, Outcome::Refused, &clean(&p))),
@@ -493,7 +933,9 @@ fn send_command(alias: Option<&str>, args: &[String]) -> Result<()> {
         &serde_json::to_vec(&["attach", handle.as_str(), "control"])?,
     )?;
     let id = u64::from_le_bytes(io::random::<8>()?);
-    let (composer, sequence, problem) = submit_once(r, &mut w, id, text.as_bytes(), timeout);
+    let deadline = Instant::now() + timeout;
+    let (composer, sequence, problem) =
+        submit_once(relay_frames(r), &mut w, id, text.as_bytes(), deadline);
     // Closing the request side ends the relay, which releases control. Kill it only
     // if it does not end: a killed relay leaves its lease to expire.
     drop(w);
@@ -514,6 +956,10 @@ fn send_verdict(shown: &submit::Shown) -> Result<()> {
     use submit::Shown::*;
     Err(bad(match shown {
         Written { .. } => return Ok(()),
+        Repeated(earlier) if matches!(**earlier, Duplicate { .. }) => {
+            "duplicate; earlier outcome unavailable"
+        }
+        Repeated(_) => "earlier receipt; nothing was written again",
         MayHaveBeenSent { .. } => "no receipt: it may have been sent; do not resend it",
         Partly { .. } => "partly written; do not resend the rest",
         Draft | Sending => "nothing was submitted; see state",
@@ -524,87 +970,97 @@ fn send_verdict(shown: &submit::Shown) -> Result<()> {
 /// receipt or the end. Returns the composer, the receipt's host sequence, and why
 /// nothing could be submitted.
 fn submit_once(
-    mut reader: impl Read + Send + 'static,
+    rx: mpsc::Receiver<TimedFrame>,
     w: &mut impl Write,
     id: u64,
     text: &[u8],
-    timeout: Duration,
+    deadline: Instant,
 ) -> (submit::Composer, Option<u64>, Option<String>) {
-    let deadline = Instant::now() + timeout;
-    let mut composer = submit::Composer::default();
-    let (tx, rx) = mpsc::sync_channel::<Incoming>(64);
-    thread::spawn(move || {
-        loop {
-            let r = super::protocol::read(&mut reader);
-            let done = r.is_err();
-            if tx.send(r).is_err() || done {
-                break;
-            }
-        }
-    });
-    enum Step {
-        Control,
-        Features,
-        Receipt,
-    }
-    let mut step = Step::Control;
+    let mut session = Session::default();
+    let generation = session.attach();
+    let mut asked = false;
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
-        let frame = match rx.recv_timeout(left) {
-            Ok(Ok(f)) => f,
-            Ok(Err(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => {
-                composer.lost("the connection ended before a receipt");
-                return (composer, None, Some("the connection ended".into()));
+        // A zero wait still dequeues a ready frame. A paused caller may
+        // consume evidence read in time, but must not start a late send.
+        let sending = session.composer.shown() == &submit::Shown::Sending;
+        let (kind, seq, p) = match rx.recv_timeout(left) {
+            Ok((read_at, Ok(frame)))
+                if read_at < deadline && (sending || Instant::now() < deadline) =>
+            {
+                frame
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                composer.lost("no receipt before the timeout");
-                return (composer, None, Some("timed out".into()));
+            result => {
+                let why = match result {
+                    Ok((_, Err(_))) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        "the connection ended before a receipt"
+                    }
+                    _ if sending => "no receipt before the timeout",
+                    _ => "timeout before submitting",
+                };
+                session.lost(generation, Reason::Transport, why);
+                return (session.composer, None, Some(why.into()));
             }
         };
-        match (&step, frame) {
-            (Step::Control, (ACK, _, p)) if p == b"controller" => {
-                if send(w, FEATURES, 0, &[]).is_err() {
-                    return (composer, None, Some("the connection ended".into()));
+        match session.frame(generation, kind, seq, &p) {
+            Event::Role(_) if session.controls() && !asked => {
+                session.asking_features();
+                if send(w, FEATURES, 0, REPEAT_TOTAL_V1).is_err() {
+                    return (session.composer, None, Some("the connection ended".into()));
                 }
-                step = Step::Features;
+                asked = true;
             }
-            (Step::Control, (ERR, _, p)) => return (composer, None, Some(clean(&p))),
-            (Step::Features, (FEATURES, _, p)) => composer.features(&p),
-            // A relay that predates receipts refuses the question.
-            (Step::Features, (ERR, _, _)) => composer.legacy(),
-            (Step::Receipt, (RECEIPT, seq, p)) if composer.receipt(&p) => {
-                return (composer, Some(seq), None);
+            Event::Features | Event::Legacy
+                if asked && session.composer.shown() == &submit::Shown::Draft =>
+            {
+                if !session.controls() {
+                    return (session.composer, None, Some("not in control".into()));
+                }
+                if Instant::now() >= deadline {
+                    return (
+                        session.composer,
+                        None,
+                        Some("timeout before submitting".into()),
+                    );
+                }
+                let (op, data) = match session.intent(Intent::Submit { id, text }) {
+                    Ok(request) => request,
+                    Err(why) => return (session.composer, None, Some(why.detail().into())),
+                };
+                if send(w, op, 0, &data).is_err() {
+                    session.lost(
+                        generation,
+                        Reason::Transport,
+                        "the connection ended while submitting",
+                    );
+                    return (session.composer, None, None);
+                }
+            }
+            Event::Receipt => return (session.composer, Some(seq), None),
+            Event::Lost(_, why) => return (session.composer, None, Some(why)),
+            Event::Refusal(_) if !asked => return (session.composer, None, Some(clean(&p))),
+            Event::End if session.composer.shown() != &submit::Shown::Sending => {
+                return (
+                    session.composer,
+                    None,
+                    Some("the terminal has ended".into()),
+                );
             }
             _ => {}
-        }
-        if matches!(step, Step::Features) && composer.shown() == &submit::Shown::Draft {
-            match composer.submit(id, text) {
-                Ok(data) => {
-                    if send(w, SUBMIT, 0, &data).is_err() {
-                        composer.lost("the connection ended while submitting");
-                        return (composer, None, None);
-                    }
-                    step = Step::Receipt;
-                }
-                // Not yet known: wait for the answer. Known and refused: say why.
-                Err(why) if why.starts_with("not yet known") => {}
-                Err(why) => return (composer, None, Some(why.into())),
-            }
         }
     }
 }
 fn submit_json(c: &submit::Composer, sequence: Option<u64>, problem: Option<&str>) -> String {
-    use submit::Shown::*;
-    let (state, written, of, why): (_, Option<u32>, Option<u32>, Option<&str>) = match c.shown() {
-        Draft | Sending => ("unavailable", None, None, problem),
-        Written { bytes } => ("written", Some(*bytes), Some(*bytes), None),
-        Partly { written, of, why } => ("partly-written", Some(*written), Some(*of), Some(why)),
-        Refused { why } => ("refused", Some(0), None, Some(why)),
-        Busy { why } => ("busy", Some(0), None, Some(why)),
-        Duplicate { why } => ("duplicate", Some(0), None, Some(why)),
-        MayHaveBeenSent { why } => ("may-have-been-sent", None, None, Some(why)),
-    };
+    let submit::Report {
+        state,
+        written,
+        of,
+        why,
+        repeat,
+    } = c.shown().report();
+    let why = why.or(problem);
     serde_json::json!({
+        "repeat": repeat,
         "state": state,
         "written": written,
         "of": of,
@@ -682,57 +1138,45 @@ fn watch_command(alias: Option<&str>, args: &[String]) -> Result<()> {
 /// stream had not ended there, and no timer guesses about an end. A target reached
 /// before that is kept, so the screen printed is the one at the target.
 pub(super) fn watch(
-    mut reader: impl Read + Send + 'static,
+    reader: impl Read + Send + 'static,
     target: Target,
     timeout: Duration,
 ) -> (view::Replica, bool) {
     let deadline = Instant::now() + timeout;
-    let mut replica = view::Replica::default();
-    let attachment = replica.attach();
-    let (tx, rx) = mpsc::sync_channel::<Incoming>(64);
-    thread::spawn(move || {
-        loop {
-            let r = super::protocol::read(&mut reader);
-            let done = r.is_err();
-            if tx.send(r).is_err() || done {
-                break;
-            }
-        }
-    });
-    let (mut profile, mut attached) = (false, false);
+    let mut session = Session::default();
+    let attachment = session.attach();
+    let rx = relay_frames(reader);
     // The replica as it was live at `--until SEQUENCE`, before it was known whether
     // the stream had already ended at that screen.
     let mut at_target: Option<view::Replica> = None;
     loop {
-        // Acknowledged after any decided end, or updated past the first screen: an
-        // ended stream sends nothing after its end, so it had not ended here.
-        let confirmed = |seq: u64| attached || replica.first_sequence().is_some_and(|f| seq > f);
-        match (replica.status(), target) {
+        let confirmed = !session.awaiting_confirmation();
+        match (session.replica.status(), target) {
             (view::Status::Ended { seq }, Target::Sequence(u)) => {
                 return match at_target.take() {
                     Some(at) if seq != u => (at, true),
-                    _ => (replica, seq == u),
+                    _ => (session.replica, seq == u),
                 };
             }
-            (view::Status::Ended { .. }, _) => return (replica, true),
-            (view::Status::Live { seq }, Target::Now) if confirmed(seq) => {
-                return (replica, true);
+            (view::Status::Ended { .. }, _) => return (session.replica, true),
+            (view::Status::Live { .. }, Target::Now) if confirmed => {
+                return (session.replica, true);
             }
             // Sequences rise by one per event, so a live replica cannot skip its target.
             (view::Status::Live { seq }, Target::Sequence(u)) if seq == u => {
-                if confirmed(seq) {
-                    return (replica, true);
+                if confirmed {
+                    return (session.replica, true);
                 }
-                at_target = Some(replica.clone());
+                at_target = Some(session.replica.clone());
             }
             // Past the target: live there if this replica passed through it. If it
             // started past it, the answer is "not reached", given once it is known
             // whether this screen is live or the stream's end. (A kept target is the
             // first screen, so any later one is already known live.)
-            (view::Status::Live { seq }, Target::Sequence(u)) if seq > u && confirmed(seq) => {
+            (view::Status::Live { seq }, Target::Sequence(u)) if seq > u && confirmed => {
                 return match at_target.take() {
                     Some(at) => (at, true),
-                    None => (replica, false),
+                    None => (session.replica, false),
                 };
             }
             (
@@ -740,62 +1184,51 @@ pub(super) fn watch(
                 | view::Status::Unavailable { .. }
                 | view::Status::Disconnected,
                 _,
-            ) => return (replica, false),
+            ) => return (session.replica, false),
             _ => {}
         }
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
-            replica.lost(attachment, "timed out before the target");
+            session.lost(attachment, Reason::Transport, "timed out before the target");
             continue;
         }
         // A quiet period counts only once the screen is known to be live.
-        let live = matches!(replica.status(), view::Status::Live { seq } if confirmed(seq));
+        let live = confirmed && matches!(session.replica.status(), view::Status::Live { .. });
         let wait = match target {
             Target::Quiet(q) if live => left.min(q),
             _ => left,
         };
         let m = match rx.recv_timeout(wait) {
-            Ok(m) => m,
+            Ok((_, m)) => m,
             Err(mpsc::RecvTimeoutError::Disconnected) => Err(bad("closed")),
             // Quiet means a whole quiet period passed, not a deadline that cut it short.
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 if live && matches!(target, Target::Quiet(q) if q == wait) {
-                    return (replica, true);
+                    return (session.replica, true);
                 }
                 continue;
             }
         };
         match m {
-            Ok((CAPS, _, p)) if !profile && p == PROFILE => profile = true,
-            Ok((kind, _, p)) if !profile => replica.lost(
-                attachment,
-                &if kind == ERR {
-                    clean(&p)
-                } else {
-                    "incompatible or missing attachment profile".into()
-                },
-            ),
-            Ok((ACK, _, _)) => attached = true,
-            // Replies to history, feature and submission requests are not the view.
-            Ok((PAGE | FEATURES | RECEIPT, _, _)) => {}
             Ok((kind, seq, p)) => {
-                let _ = replica.frame(attachment, kind, seq, &p);
+                session.frame(attachment, kind, seq, &p);
             }
-            Err(_) => replica.lost(attachment, "connection lost; execution outcome unknown"),
+            Err(_) => {
+                session.lost(
+                    attachment,
+                    Reason::Transport,
+                    "connection lost; execution outcome unknown",
+                );
+            }
         }
     }
 }
 pub(super) fn watch_json(replica: &view::Replica) -> String {
     let g = replica.grid();
-    let (status, seq, why) = match replica.status() {
-        view::Status::Disconnected => ("disconnected", None, None),
-        view::Status::Synchronizing => ("synchronizing", None, None),
-        view::Status::Live { seq } => ("live", Some(seq), None),
-        view::Status::Ended { seq } => ("ended", Some(seq), None),
-        view::Status::LastSeen { seq, why } => ("last-seen", Some(seq), Some(why)),
-        view::Status::Unavailable { why } => ("unavailable", None, Some(why)),
-    };
-    serde_json::json!({
+    let state = replica.status();
+    let (status, seq, why) = state.fields();
+    let rows = view::Rows::plain(g);
+    let mut screen = serde_json::json!({
         "status": status,
         "sequence": seq,
         // The reason can be the host's own text. JSON escapes only C0 controls, so
@@ -811,10 +1244,10 @@ pub(super) fn watch_json(replica: &view::Replica) -> String {
         "cursor_visible": g.meta[5] == 1,
         "history_rows": g.meta[8],
         "mouse": g.meta[9],
-        "text": view::text(g),
-        "widths": view::widths(g),
-    })
-    .to_string()
+    });
+    screen["text"] = rows.text.into();
+    screen["widths"] = rows.widths.into();
+    screen.to_string()
 }
 pub(super) fn management_output<'a>(operation: &str, b: &'a [u8]) -> Result<(&'a str, bool)> {
     let out = std::str::from_utf8(b)
@@ -879,6 +1312,18 @@ fn paint(
     geo: (u16, u16),
     fresh: bool,
 ) -> Result<()> {
+    let out = paint_bytes(old, v, notice, geo, fresh)?;
+    let mut w = std::io::stdout().lock();
+    w.write_all(&out)?;
+    w.flush()
+}
+fn paint_bytes(
+    old: &wire::View,
+    v: &wire::View,
+    notice: &str,
+    geo: (u16, u16),
+    fresh: bool,
+) -> Result<Vec<u8>> {
     let mut out = b"\x1b[?2026h".to_vec();
     let (cols, rows) = geo;
     let all = fresh || old.meta[..2] != v.meta[..2];
@@ -927,7 +1372,7 @@ fn paint(
                         write!(out, ";{code}").unwrap()
                     }
                 }
-                if flags >> 8 != 0 {
+                if flags & 0x0700 != 0 {
                     out.extend(b";4")
                 }
                 for (base, color) in [(38, fg), (48, bg)] {
@@ -953,21 +1398,239 @@ fn paint(
         write!(out, "\x1b[{};{}H\x1b[?25h", v.meta[3] + 1, v.meta[2] + 1)?
     }
     out.extend(b"\x1b[?2026l");
-    let mut w = std::io::stdout().lock();
-    w.write_all(&out)?;
-    w.flush()
+    Ok(out)
 }
+#[test]
+fn a_soft_wrap_does_not_change_cli_underlining() {
+    let render = |hi| {
+        let grid = wire::View {
+            meta: [1, 1, 0, 0, 0, 1, 0, 0, 0, 0],
+            rows: vec![vec![0, 0, hi, 1, 0, b'x', 0, 0]],
+        };
+        paint_bytes(&wire::View::default(), &grid, "", (2, 2), true).unwrap()
+    };
+    assert_eq!(render(0x80), render(0));
+    assert_ne!(render(0x81), render(0x80));
+}
+const PASTE_START: &[u8] = b"\x1b[200~";
+const PASTE_END: &[u8] = b"\x1b[201~";
+const MOUSE_START: &[u8] = b"\x1b[<";
+const MOUSE_LIMIT: usize = 40;
+
+fn mouse_fields(body: &[u8]) -> Option<(u8, u16, u16)> {
+    let mut fields = std::str::from_utf8(body).ok()?.split(';');
+    let button = fields.next()?.parse().ok()?;
+    let x = fields.next()?.parse().ok()?;
+    let y = fields.next()?.parse().ok()?;
+    (button <= 127 && fields.next().is_none()).then_some((button, x, y))
+}
+
+const ESCAPE_KEYS: &[(&[u8], &[u8])] = &[
+    (PASTE_START, b"paste-start"),
+    (PASTE_END, b"paste-end"),
+    (b"\x1b[A", b"A"),
+    (b"\x1b[B", b"B"),
+    (b"\x1b[C", b"C"),
+    (b"\x1b[D", b"D"),
+    (b"\x1b[H", b"H"),
+    (b"\x1b[F", b"F"),
+];
+
+enum Escaped {
+    Draft(Draft, Option<submit::Shown>),
+    // Number of pending bytes read while history owned the key.
+    History(usize),
+    // The timer already acted on Esc. Only a paste can reclaim it.
+    ExpiredHistory,
+}
+
 #[derive(Default)]
 struct Keys {
     pending: Vec<u8>,
+    // History owns this prefix. Suppress it only if the page goes away.
+    retired: usize,
     prefix: bool,
     paste: bool,
+    // A standalone Esc cancels immediately. Only an exact continuation of
+    // that same Esc into a paste opener can put this line back.
+    escaped: Option<Escaped>,
+    // History is read-only. Consume a paste there through its closing marker,
+    // even if the page goes away in the meantime.
+    history_paste: bool,
 }
 impl Keys {
+    fn draft_marker(&self, draft_open: bool) -> bool {
+        let marker = if self.paste { PASTE_END } else { PASTE_START };
+        (draft_open || self.history_paste || self.escaped.is_some())
+            && marker.starts_with(&self.pending)
+    }
+
+    fn reattach(&mut self, draft_open: bool) {
+        // A local draft outlives the transport. Keep its framing, never a
+        // pending command prefix or bytes destined for the previous PTY.
+        self.prefix = false;
+        if !self.draft_marker(draft_open) {
+            self.pending.clear();
+            self.retired = 0;
+        }
+        self.paste &= draft_open || self.history_paste;
+    }
+
+    fn needs_timeout(&self, history: bool, draft_open: bool) -> bool {
+        // A history-owned control sequence or recognized SGR report is
+        // no longer an ambiguous Esc. Both are bounded to 40 bytes.
+        if self.retired != 0 || (!self.paste && self.pending.starts_with(MOUSE_START)) {
+            return false;
+        }
+        !self.pending.is_empty()
+            && (!self.draft_marker(history || draft_open)
+                || (self.pending == [27]
+                    && !self.paste
+                    && matches!(self.escaped, None | Some(Escaped::History(_)))))
+    }
+
+    fn read(&mut self, buf: &[u8], timeout: bool, input: &mut InputContext<'_>) -> Result<bool> {
+        let history = input.history.visible().is_some();
+        if timeout && self.draft_marker(history || input.draft.is_open()) {
+            if self.pending == [27] && !self.paste {
+                if history || matches!(self.escaped, Some(Escaped::History(_))) {
+                    // The page may have arrived after the Esc was buffered.
+                    self.escaped = Some(Escaped::ExpiredHistory);
+                    if history {
+                        input.history.escape = HistoryEscape::Suspended;
+                    } else {
+                        input.history.leave();
+                    }
+                } else if self.escaped.is_none()
+                    && let Some(line) = input.draft.open.take()
+                {
+                    self.escaped = Some(Escaped::Draft(line, input.cancel_draft()));
+                }
+            }
+            return Ok(true);
+        }
+        if input.history.escape == HistoryEscape::Buffered {
+            // More input before the deadline can still resolve a split key.
+            input.history.escape = HistoryEscape::None;
+        } else if input.history.escape == HistoryEscape::Deferred {
+            // The first page arrived while Esc or Esc-[ could still be a
+            // mouse prefix. Only that same report can reveal the page.
+            match MOUSE_START.strip_prefix(self.pending.as_slice()) {
+                Some(rest) if buf.starts_with(rest) => input.history.escape = HistoryEscape::None,
+                Some(rest) if rest.starts_with(buf) => {}
+                _ => input.history.leave(),
+            }
+        }
+        if let Some(escaped) = self.escaped.take() {
+            let rest = &PASTE_START[self.pending.len()..];
+            if buf.starts_with(rest) {
+                match escaped {
+                    Escaped::History(_) | Escaped::ExpiredHistory => {
+                        if input.history.page.is_none() {
+                            input.history.leave();
+                        } else {
+                            input.history.escape = HistoryEscape::None;
+                        }
+                        self.history_paste = true;
+                    }
+                    Escaped::Draft(line, outcome) => {
+                        input.draft.open = Some(line);
+                        // A receipt that arrived during the pause always wins.
+                        if input.last_outcome.is_none() {
+                            *input.last_outcome = outcome;
+                        }
+                    }
+                }
+            } else if rest.starts_with(buf) {
+                self.escaped = Some(escaped);
+            } else if let Escaped::History(owned) = escaped {
+                if !history && !input.history.opening() {
+                    // Keep the prefix intact until the decoder can tell a
+                    // navigation key from a mouse report or literal input.
+                    self.retired = owned;
+                }
+            } else {
+                if matches!(escaped, Escaped::ExpiredHistory) {
+                    input.history.leave();
+                }
+                self.pending.remove(0); // Esc already cancelled; process the rest normally.
+            }
+        }
+        let history = input.history.visible().is_some();
+        if history {
+            // The original destination is still here. Decode the key just
+            // as if all its bytes had arrived together.
+            self.retired = 0;
+        }
+        let mut discard = self.history_paste;
+        let mut pasting = self.paste;
+        let running = self.next(buf, timeout, history, |op, bytes| {
+            if op == KEY && bytes == b"paste-start" {
+                pasting = true;
+                discard |= history;
+                if input.history.opening() {
+                    input.history.leave();
+                    discard = true;
+                }
+            }
+            if pasting {
+                let ignore = discard;
+                if op == KEY && bytes == b"paste-end" {
+                    pasting = false;
+                    discard = false;
+                }
+                if ignore {
+                    return Ok(());
+                }
+            } else if history {
+                return input.history_key(op, bytes);
+            } else if op == INPUT
+                && input.history.opening()
+                && let Some(before) = bytes.strip_suffix(&[27])
+            {
+                // A second key in the same read already disambiguated Esc.
+                // Cancel the pending page, not the draft underneath it.
+                input.history.leave();
+                if before.is_empty() {
+                    return Ok(());
+                }
+                return input.handle(INPUT, before);
+            }
+            input.handle(op, bytes)
+        })?;
+        self.history_paste = discard;
+        // A refusal can close this page before we even see the full opener.
+        let opening = input.history.opening();
+        if (history || opening)
+            && !self.paste
+            && !self.pending.is_empty()
+            && PASTE_START.starts_with(&self.pending)
+        {
+            self.escaped = Some(Escaped::History(self.pending.len()));
+            // Retire a reply during the ambiguity, but don't cancel an
+            // unanswered request if the next bytes complete a mouse report.
+            if opening || self.pending == [27] && input.history.visible().is_some() {
+                input.history.escape = HistoryEscape::Buffered;
+            }
+        } else if history && !self.paste && !self.pending.is_empty() {
+            // No longer a possible paste. Finish consuming this sequence
+            // locally even if a refusal closes history between reads.
+            self.retired = self.pending.len();
+        }
+        // An incomplete key has not reached DraftState::edit yet. A FEATURES
+        // reply before the next read must not send and close its destination.
+        if (!self.pending.is_empty() || self.prefix) && input.draft.take_send_when_known() {
+            input.draft.status_changed = true;
+            input.draft.note = Some("not sent; Enter again");
+        }
+        Ok(running)
+    }
+
     fn next(
         &mut self,
         buf: &[u8],
         flush: bool,
+        history: bool,
         mut op: impl FnMut(u8, &[u8]) -> Result<()>,
     ) -> Result<bool> {
         self.pending.extend_from_slice(buf);
@@ -976,6 +1639,10 @@ impl Keys {
         while i < self.pending.len() {
             let rem = &self.pending[i..];
             let c = rem[0];
+            // A command prefix must never consume the Esc of a paste opener.
+            if history || c == 27 {
+                self.prefix = false;
+            }
             if self.prefix {
                 self.prefix = false;
                 i += 1;
@@ -996,46 +1663,56 @@ impl Keys {
                     op(INPUT, &raw)?;
                     raw.clear()
                 }
-                self.prefix = true;
+                self.prefix = !history;
                 i += 1;
                 continue;
             }
-            if !self.paste && rem.starts_with(b"\x1b[<") {
-                if let Some(end) = rem.iter().take(40).position(|b| *b == b'M' || *b == b'm') {
-                    if let Ok(s) = std::str::from_utf8(&rem[3..end]) {
-                        let v: Vec<u16> = s.split(';').filter_map(|s| s.parse().ok()).collect();
-                        if let [button, x, y] = v[..]
-                            && button <= 127
-                        {
-                            if !raw.is_empty() {
-                                op(INPUT, &raw)?;
-                                raw.clear()
-                            }
-                            let mut b = vec![button as u8, u8::from(rem[end] == b'm')];
-                            b.extend(x.to_le_bytes());
-                            b.extend(y.to_le_bytes());
-                            op(MOUSE, &b)?;
-                        }
-                    }
-                    i += end + 1;
-                    continue;
-                } else if rem.len() < 40 && !flush {
+            if !self.paste && rem.starts_with(MOUSE_START) {
+                // Stop at the first non-field byte. Looking ahead for an M/m
+                // can eat a new Escape and the start of a bracketed paste.
+                let end = MOUSE_START.len()
+                    + rem[MOUSE_START.len()..]
+                        .iter()
+                        .take(MOUSE_LIMIT - MOUSE_START.len())
+                        .take_while(|b| b.is_ascii_digit() || **b == b';')
+                        .count();
+                if end == rem.len() && end < MOUSE_LIMIT && !flush {
                     break;
                 }
+                if end >= MOUSE_LIMIT || !matches!(rem.get(end), Some(b'M' | b'm')) {
+                    i += end;
+                    continue;
+                }
+                if i >= self.retired
+                    && let Some((button, x, y)) = mouse_fields(&rem[MOUSE_START.len()..end])
+                {
+                    if !raw.is_empty() {
+                        op(INPUT, &raw)?;
+                        raw.clear()
+                    }
+                    let mut b = vec![button, u8::from(rem[end] == b'm')];
+                    b.extend(x.to_le_bytes());
+                    b.extend(y.to_le_bytes());
+                    op(MOUSE, &b)?;
+                }
+                i += end + 1;
+                continue;
             }
             if c == 27 {
+                if !self.paste && rem.get(1) == Some(&27) {
+                    // The first Esc is a key of its own, not the prefix
+                    // of the second key (e.g. Esc followed by Delete).
+                    if i >= self.retired {
+                        raw.push(c);
+                        op(INPUT, &raw)?;
+                        raw.clear();
+                    }
+                    i += 1;
+                    continue;
+                }
                 let mut matched = false;
                 let mut wait = false;
-                for (seq, key) in [
-                    (b"\x1b[200~".as_slice(), b"paste-start".as_slice()),
-                    (b"\x1b[201~", b"paste-end"),
-                    (b"\x1b[A", b"A"),
-                    (b"\x1b[B", b"B"),
-                    (b"\x1b[C", b"C"),
-                    (b"\x1b[D", b"D"),
-                    (b"\x1b[H", b"H"),
-                    (b"\x1b[F", b"F"),
-                ] {
+                for &(seq, key) in ESCAPE_KEYS {
                     if self.paste && key != b"paste-end" {
                         continue;
                     }
@@ -1044,7 +1721,9 @@ impl Keys {
                             op(INPUT, &raw)?;
                             raw.clear()
                         }
-                        op(KEY, key)?;
+                        if i >= self.retired {
+                            op(KEY, key)?;
+                        }
                         self.paste = key == b"paste-start";
                         i += seq.len();
                         matched = true;
@@ -1057,16 +1736,35 @@ impl Keys {
                 if matched {
                     continue;
                 }
+                // Keep CSI/SS3 parameters with their final byte so edit_draft
+                // can skip a split Delete or function key as one sequence.
+                if !self.paste && matches!(rem.get(1), Some(b'[' | b'O')) {
+                    let end = 2 + rem[2..]
+                        .iter()
+                        .take(38)
+                        .take_while(|b| (0x20..=0x3f).contains(*b))
+                        .count();
+                    if end == rem.len() && end < 40 && !flush {
+                        break;
+                    }
+                    if i < self.retired {
+                        i += end + usize::from(matches!(rem.get(end), Some(0x40..=0x7e)));
+                        continue;
+                    }
+                }
                 if wait && !flush {
                     break;
                 }
             }
-            raw.push(c);
+            if i >= self.retired {
+                raw.push(c);
+            }
             i += 1;
         }
         if !raw.is_empty() {
             op(INPUT, &raw)?
         }
+        self.retired = self.retired.saturating_sub(i);
         self.pending.drain(..i);
         Ok(true)
     }
@@ -1084,9 +1782,11 @@ impl Link {
     /// Closes the relay's input and waits for it, up to `FINISH_LIMIT`. One that does
     /// not end in time is stopped, and any control it held lapses with its lease; ssh
     /// over a slow network can take that long. The error says which of the two it was.
-    fn finish(mut self) -> Result<()> {
+    fn finish(self) -> Result<()> {
+        self.finish_by(Instant::now() + FINISH_LIMIT)
+    }
+    fn finish_by(mut self, end: Instant) -> Result<()> {
         drop(self.w.take());
-        let end = Instant::now() + FINISH_LIMIT;
         loop {
             match self.child.try_wait() {
                 Ok(Some(status)) if status.success() => return Ok(()),
@@ -1131,7 +1831,17 @@ fn link(
     tx: &mpsc::SyncSender<Tagged>,
     notify: &UnixStream,
 ) -> Result<Link> {
-    let mut child = start(alias)?;
+    link_child(start(alias)?, handle, policy, number, tx, notify)
+}
+
+fn link_child(
+    mut child: Child,
+    handle: &str,
+    policy: &str,
+    number: u64,
+    tx: &mpsc::SyncSender<Tagged>,
+    notify: &UnixStream,
+) -> Result<Link> {
     let mut reader = child.stdout.take().expect("piped output");
     let mut link = Link {
         w: child.stdin.take(),
@@ -1171,6 +1881,71 @@ enum Phase {
         delay: Duration,
     },
 }
+
+impl Phase {
+    fn is_live(self) -> bool {
+        matches!(self, Self::Live)
+    }
+
+    /// The delay to use when a waiting connection is due to be retried.
+    fn due(self, now: Instant) -> Option<Duration> {
+        match self {
+            Self::Waiting { at, delay } if now >= at => Some(delay),
+            _ => None,
+        }
+    }
+
+    fn timed_out(self, now: Instant) -> bool {
+        matches!(self, Self::Reattaching { since, .. } if now.saturating_duration_since(since) > REATTACH_LIMIT)
+    }
+
+    fn retry_delay(self) -> Duration {
+        match self {
+            Self::Reattaching { delay, .. } => (delay * 2).min(LAST_RETRY),
+            _ => FIRST_RETRY,
+        }
+    }
+
+    fn schedule_retry(&mut self, now: Instant) {
+        let delay = self.retry_delay();
+        *self = Self::Waiting {
+            at: now + delay,
+            delay,
+        };
+    }
+
+    /// Classify a frame before the session sees it. `Ready` means the caller may
+    /// install a fresh attachment and apply the whole screen; it does not change the
+    /// phase until that screen has been accepted.
+    fn frame(&mut self, kind: u8, payload: &[u8]) -> PhaseFrame {
+        match self {
+            Self::Reattaching { profile, .. }
+                if !*profile && kind == CAPS && payload == PROFILE =>
+            {
+                *profile = true;
+                PhaseFrame::Profile
+            }
+            Self::Reattaching { profile: true, .. } if kind == ROWS => PhaseFrame::Ready,
+            Self::Reattaching { .. } => PhaseFrame::Refused(match kind {
+                ERR => clean(payload),
+                CAPS => "incompatible attachment profile".into(),
+                _ => "its answer was not a screen".into(),
+            }),
+            Self::Waiting { .. } => PhaseFrame::Wait,
+            Self::Live => PhaseFrame::Live,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PhaseFrame {
+    Live,
+    Wait,
+    Profile,
+    Ready,
+    Refused(String),
+}
+
 const FIRST_RETRY: Duration = Duration::from_secs(1);
 /// A host that has not said within this whether it confirms sends is said not to have.
 const FEATURES_LIMIT: Duration = Duration::from_secs(5);
@@ -1226,6 +2001,12 @@ const DRAFT_MIN: usize = 8;
 fn send_short(shown: &submit::Shown) -> String {
     use submit::Shown::*;
     match shown {
+        Repeated(earlier) => match **earlier {
+            Partly { written, of, .. } => format!("earlier: partly written, {written} of {of}"),
+            MayHaveBeenSent { .. } => "earlier: may have been sent".into(),
+            Duplicate { .. } => "last: earlier outcome unknown".into(),
+            _ => "last: earlier receipt, not resent".into(),
+        },
         Draft => "last: nothing sent".into(),
         Sending => "last: awaiting its receipt".into(),
         Written { bytes } => format!("last: written, {bytes} bytes"),
@@ -1240,11 +2021,11 @@ fn send_short(shown: &submit::Shown) -> String {
 /// or why the core would not, for a note beside the draft. An empty draft is nothing to
 /// send.
 fn submit_draft(
-    composer: &mut submit::Composer,
+    session: &mut Session,
     link: &mut Link,
     draft: &[u8],
     write_failed: &mut bool,
-) -> Result<std::result::Result<(), &'static str>> {
+) -> Result<std::result::Result<(), submit::Blocked>> {
     let id = u64::from_le_bytes(io::random::<8>()?);
     // An empty draft sends nothing, not a bare carriage return. The core still answers
     // in its order: a host that has not said about receipts first, then "nothing".
@@ -1253,9 +2034,9 @@ fn submit_draft(
     } else {
         [draft, b"\r"].concat()
     };
-    Ok(match composer.submit(id, &text) {
-        Ok(data) => {
-            *write_failed = send(link.writer(), SUBMIT, 0, &data).is_err();
+    Ok(match session.intent(Intent::Submit { id, text: &text }) {
+        Ok((kind, data)) => {
+            *write_failed = send(link.writer(), kind, 0, &data).is_err();
             Ok(())
         }
         Err(why) => Err(why),
@@ -1271,15 +2052,16 @@ fn held_note(held: bool, note: Option<&'static str>) -> Option<&'static str> {
     }
 }
 /// Why Enter did not send, short enough to sit beside the draft.
-fn refusal_short(why: &'static str) -> &'static str {
+fn refusal_short(why: submit::Blocked) -> &'static str {
+    use submit::Blocked::*;
     match why {
-        "this terminal's host cannot confirm submissions" => "host cannot confirm sends",
-        "a submission is still outstanding" => "last send awaits its receipt",
-        "nothing to submit" => "nothing to send",
-        "a submission carries at most 8,184 bytes" => "at most 8,184 bytes",
-        "a submission must be UTF-8 text" => "UTF-8 text only",
-        w if w.starts_with("a submission is text") => "text only, no control keys",
-        w => w,
+        Unsupported => "host cannot confirm sends",
+        Outstanding => "last send awaits its receipt",
+        Empty => "nothing to send",
+        TooLong => "at most 8,184 bytes",
+        InvalidText(_) => "UTF-8 text, no control keys",
+        AwaitingFeatures => "waiting for receipts",
+        Closed | Ended => why.detail(),
     }
 }
 /// How many terminal columns a character takes: two for wide East Asian text and
@@ -1327,6 +2109,10 @@ fn send_said(shown: &submit::Shown) -> String {
     use submit::Shown::*;
     let why = |w: &str| clean(w.as_bytes());
     match shown {
+        Repeated(earlier) if matches!(**earlier, Duplicate { .. }) => {
+            "Duplicate, not sent again; earlier outcome unavailable".into()
+        }
+        Repeated(earlier) => format!("Earlier receipt, not sent again: {}", send_said(earlier)),
         Draft => "Nothing sent".into(),
         Sending => "Sending".into(),
         Written { bytes } => format!("Sent: written, {bytes} bytes"),
@@ -1426,6 +2212,538 @@ fn edit_draft(draft: &mut Vec<u8>, bytes: &[u8], paste: &mut Paste) -> Edit {
     }
     Edit::Keep
 }
+
+/// The editable line and the state that belongs to it. Keeping these fields together
+/// prevents a paste or a deferred Enter from outliving the draft that created it.
+#[derive(Default)]
+struct Draft {
+    bytes: Vec<u8>,
+    paste: Paste,
+}
+
+#[derive(Default)]
+struct DraftState {
+    open: Option<Draft>,
+    send_when_known: bool,
+    send_now: bool,
+    note: Option<&'static str>,
+    status_changed: bool,
+}
+
+impl DraftState {
+    fn is_open(&self) -> bool {
+        self.open.is_some()
+    }
+
+    fn bytes(&self) -> Option<&[u8]> {
+        self.open.as_ref().map(|draft| draft.bytes.as_slice())
+    }
+
+    fn begin(&mut self) {
+        if self.open.is_none() {
+            self.open = Some(Draft::default());
+            self.note = None;
+            self.status_changed = true;
+        }
+    }
+
+    /// Apply one decoded key to the open draft. `None` means a paste marker or an
+    /// operation which does not edit text; every key still withdraws a deferred Enter.
+    fn edit(&mut self, op: u8, bytes: &[u8]) -> Option<Edit> {
+        self.open.as_ref()?;
+        self.status_changed = true;
+        self.send_when_known = false;
+        let draft = self.open.as_mut().unwrap();
+        match (op, bytes) {
+            (KEY, b"paste-start") => {
+                draft.paste = Paste {
+                    on: true,
+                    after_cr: false,
+                };
+                None
+            }
+            (KEY, b"paste-end") => {
+                draft.paste = Paste::default();
+                None
+            }
+            (INPUT, _) => Some(edit_draft(&mut draft.bytes, bytes, &mut draft.paste)),
+            _ => None,
+        }
+    }
+
+    fn cancel(&mut self) {
+        self.open = None;
+        self.note = None;
+    }
+
+    fn sent(&mut self) {
+        self.open = None;
+        self.note = None;
+    }
+
+    fn take_send_when_known(&mut self) -> bool {
+        std::mem::take(&mut self.send_when_known)
+    }
+
+    fn take_send_now(&mut self) -> bool {
+        std::mem::take(&mut self.send_now)
+    }
+
+    fn take_status_changed(&mut self) -> bool {
+        std::mem::take(&mut self.status_changed)
+    }
+
+    fn status(&self, live: bool, cols: u16, last: Option<&submit::Shown>) -> Option<String> {
+        self.open.as_ref().map(|draft| {
+            let note = held_note(self.send_when_known, self.note)
+                .map(String::from)
+                .or_else(|| last.map(send_short));
+            draft_line(&draft.bytes, live, note.as_deref(), cols)
+        })
+    }
+}
+
+/// Submit the open line once and clear it only after the core accepts the request.
+/// Both the immediate Enter path and the deferred features path use this cleanup.
+fn submit_open_draft(
+    draft: &mut DraftState,
+    session: &mut Session,
+    link: &mut Link,
+    write_failed: &mut bool,
+) -> Result<std::result::Result<submit::Shown, submit::Blocked>> {
+    let result = {
+        let bytes = draft
+            .bytes()
+            .ok_or_else(|| bad("draft closed while submitting"))?;
+        submit_draft(session, link, bytes, write_failed)?
+    };
+    match result {
+        Ok(()) => {
+            let shown = session.composer.shown().clone();
+            draft.sent();
+            Ok(Ok(shown))
+        }
+        Err(why) => Ok(Err(why)),
+    }
+}
+
+/// A wake-up from the relay is not a keystroke. A timeout lets Keys
+/// finish an escape sequence. EOF alone asks to detach.
+fn terminal_input(
+    stdin: &mut (impl Read + std::os::fd::AsRawFd),
+    wake: &mut UnixStream,
+    ended: bool,
+    deadline: Option<Instant>,
+    bytes: &mut [u8],
+) -> Result<Option<(usize, bool)>> {
+    use std::os::fd::AsRawFd;
+    let mut f = [
+        libc::pollfd {
+            fd: stdin.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: if ended { -1 } else { wake.as_raw_fd() },
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+    // Output may keep wake readable indefinitely. Measure from the last
+    // keyboard read, not the most recent trip through the relay loop.
+    let wait = deadline.map_or(250, |at| {
+        at.saturating_duration_since(Instant::now())
+            .as_nanos()
+            .div_ceil(1_000_000)
+            .min(250) as i32
+    });
+    let rc = unsafe { libc::poll(f.as_mut_ptr(), 2, wait) };
+    if rc < 0 {
+        if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+            return Ok(Some((0, false)));
+        }
+        return Err(std::io::Error::last_os_error());
+    }
+
+    if f[1].revents != 0 {
+        let mut b = [0; 128];
+        let _ = wake.read(&mut b);
+    }
+    let n = if f[0].revents != 0 {
+        let n = stdin.read(bytes)?;
+        if n == 0 {
+            return Ok(None);
+        }
+        n
+    } else {
+        0
+    };
+
+    Ok(Some((
+        n,
+        n == 0 && deadline.is_some_and(|at| Instant::now() >= at),
+    )))
+}
+
+type CliHistoryPage = (u32, u64, Vec<String>);
+// A lone Esc retires incoming page replies immediately. Keep showing
+// the current page until the key deadline, then hide it until we know
+// whether this was the start of a delayed paste.
+#[derive(Default, PartialEq)]
+enum HistoryEscape {
+    #[default]
+    None,
+    Buffered,
+    Deferred,
+    Suspended,
+}
+
+#[derive(Default)]
+struct CliHistory {
+    page: Option<CliHistoryPage>,
+    escape: HistoryEscape,
+    target: Option<(u32, u64)>,
+    // The CLI's short PAGE requests are answered in order. A refresh
+    // already on the wire can arrive after q and another Ctrl-] h.
+    pending: usize,
+}
+impl CliHistory {
+    fn opening(&self) -> bool {
+        self.page.is_none() && self.target.is_some()
+    }
+
+    fn visible(&self) -> Option<&CliHistoryPage> {
+        self.page
+            .as_ref()
+            .filter(|_| matches!(self.escape, HistoryEscape::None | HistoryEscape::Buffered))
+    }
+
+    fn completes_target(&mut self) -> bool {
+        if self.pending == 0 {
+            return false;
+        }
+        self.pending -= 1;
+        self.pending == 0 && self.target.is_some()
+    }
+
+    fn refuse(&mut self) -> bool {
+        if !self.completes_target() {
+            return false;
+        }
+        let show_error = self.escape == HistoryEscape::None;
+        self.leave();
+        show_error
+    }
+
+    fn navigate(&mut self, bytes: &[u8], limit: u16, last: u32) -> Option<(u32, u64)> {
+        self.visible()?;
+        let (mut start, mut cut) = self.target?;
+        let mut request = false;
+        for key in bytes {
+            match key {
+                b'q' | 27 => {
+                    self.leave();
+                    return None;
+                }
+                b'[' => start = start.saturating_sub(limit as u32),
+                b']' => start = start.saturating_add(limit as u32).min(last),
+                b'R' => {
+                    start = last;
+                    cut = u64::MAX;
+                }
+                _ => continue,
+            }
+            request = true;
+        }
+        if request {
+            self.request(start, cut);
+            return Some((start, cut));
+        }
+        None
+    }
+
+    fn request(&mut self, start: u32, cut: u64) {
+        self.pending += 1;
+        self.target = Some((start, cut));
+    }
+
+    fn receive(&mut self, data: &[u8]) -> Result<bool> {
+        if !self.completes_target() {
+            return Ok(false);
+        }
+        if self.escape == HistoryEscape::Buffered && self.page.is_none() {
+            self.escape = HistoryEscape::Deferred;
+        } else if self.escape != HistoryEscape::None {
+            // A split arrow or paste resumes at the page we actually showed.
+            self.target = self.page.as_ref().map(|p| (p.0, p.1));
+            return Ok(false);
+        }
+        let page = read_page(data)?;
+        self.target = Some((page.0, page.1));
+        self.page = Some(page);
+        Ok(self.visible().is_some())
+    }
+
+    fn leave(&mut self) {
+        self.page = None;
+        self.escape = HistoryEscape::None;
+        self.target = None;
+    }
+}
+fn read_page(p: &[u8]) -> Result<CliHistoryPage> {
+    let v: serde_json::Value = serde_json::from_slice(p)?;
+    let lines: Vec<String> = serde_json::from_value(v["lines"].clone())?;
+    if lines.len() > 64 || lines.iter().any(|l| l.chars().any(char::is_control)) {
+        return Err(bad("invalid history text"));
+    }
+    Ok((
+        v["start"].as_u64().ok_or_else(|| bad("page start"))? as u32,
+        v["sequence"].as_u64().ok_or_else(|| bad("page cut"))?,
+        lines,
+    ))
+}
+fn paint_history(start: u32, lines: &[String], geo: (u16, u16)) -> Result<()> {
+    let mut out = std::io::stdout().lock();
+    write!(out, "\x1b[?25l\x1b[0m\x1b[2J")?;
+    for (y, line) in lines
+        .iter()
+        .take(geo.1.saturating_sub(1) as usize)
+        .enumerate()
+    {
+        write!(
+            out,
+            "\x1b[{};1H{}",
+            y + 1,
+            line.chars().take(geo.0 as usize).collect::<String>()
+        )?
+    }
+    write!(
+        out,
+        "\x1b[{};1HHistory from row {start} | [ older ] newer, R refresh, q live",
+        geo.1
+    )?;
+    out.flush()
+}
+fn final_notice(shown: &submit::Shown, keys_unconfirmed: bool) -> String {
+    use submit::Shown::*;
+    let mut line = String::from("Terminal stream ended");
+    if keys_unconfirmed {
+        line.push_str("; last keys unconfirmed");
+    }
+    match shown {
+        Draft => {}
+        Sending => line.push_str(" | Awaiting receipt"),
+        other => {
+            line.push_str(" | ");
+            line.push_str(&send_said(other));
+        }
+    }
+    line.push_str(" | Ctrl-] d detach");
+    line
+}
+fn unresolved(shown: &submit::Shown) -> bool {
+    use submit::Shown::*;
+    match shown {
+        Partly { .. } | MayHaveBeenSent { .. } => true,
+        Repeated(earlier) => unresolved(earlier),
+        _ => false,
+    }
+}
+fn command_notice(p: &[u8], last: Option<&submit::Shown>) -> String {
+    match last {
+        Some(shown) if unresolved(shown) => {
+            format!("{} | {}", send_short(shown), clean(p))
+        }
+        _ => clean(p),
+    }
+}
+
+fn lost_notice(
+    refusal: Option<&str>,
+    keys_unconfirmed: bool,
+    last: Option<&submit::Shown>,
+) -> String {
+    use submit::Shown::*;
+    match last {
+        Some(MayHaveBeenSent { .. }) =>
+            "Connection lost, reconnecting; your send may have been sent, not resent | Ctrl-] d detach".into(),
+        Some(shown @ Partly { .. }) => format!("{} | reconnecting | Ctrl-] d detach", send_said(shown)),
+        Some(shown) if unresolved(shown) => format!("{} | reconnecting | Ctrl-] d detach", send_short(shown)),
+        _ if let Some(why) = refusal => format!(
+            "Reattaching refused{}, retrying: {why} | Ctrl-] d detach",
+            if keys_unconfirmed { " (last keys unconfirmed)" } else { "" }
+        ),
+        _ if keys_unconfirmed => "Connection lost, reconnecting; last keys may not have arrived | Ctrl-] d detach".into(),
+        _ => "Connection lost, reconnecting | Ctrl-] d detach".into()
+    }
+}
+
+// Opt in only for this CLI. Older relays ignore the FEATURES sequence.
+// Neither tag conveys a lease decision; Busy and Lost keep their own tags.
+const ASK_CLI_REFUSALS: u64 = 2;
+const PAGE_REFUSAL: &[u8] = b"\x1f\x03";
+const OTHER_REFUSAL: &[u8] = b"\x1f\x04";
+
+fn probe_features(link: &mut Link, session: &mut Session) -> Result<()> {
+    session.asking_features();
+    send(link.writer(), FEATURES, ASK_CLI_REFUSALS, REPEAT_TOTAL_V1)
+}
+
+/// State needed to apply one decoded key. The interactive loop keeps the connection
+/// and painting orchestration; this context keeps key handling out of that loop.
+struct InputContext<'a> {
+    history: &'a mut CliHistory,
+    session: &'a mut Session,
+    link: &'a mut Option<Link>,
+    draft: &'a mut DraftState,
+    last_outcome: &'a mut Option<submit::Shown>,
+    role: &'a mut String,
+    notice: &'a mut String,
+    write_failed: &'a mut bool,
+    keys_unconfirmed: &'a mut bool,
+    live: bool,
+    can_control: bool,
+    ended: bool,
+    features_asked: Instant,
+    last: u32,
+    limit: u16,
+}
+
+impl InputContext<'_> {
+    fn history_key(&mut self, op: u8, bytes: &[u8]) -> Result<()> {
+        if op == INPUT
+            && let Some((start, cut)) = self.history.navigate(bytes, self.limit, self.last)
+            && let Some(l) = self.link.as_mut()
+        {
+            *self.write_failed |= page_request(l.writer(), start, self.limit, cut).is_err();
+        }
+        Ok(())
+    }
+
+    fn handle(&mut self, op: u8, b: &[u8]) -> Result<()> {
+        if op == SUBMIT {
+            self.handle_submit();
+            return Ok(());
+        }
+        // An open draft takes every key but the Ctrl-] commands; nothing typed into
+        // it reaches the terminal as typed.
+        if self.draft.is_open() && !matches!(op, ACQUIRE | RELEASE | PAGE) {
+            return self.handle_draft(op, b);
+        }
+        self.handle_live(op, b)
+    }
+
+    fn handle_submit(&mut self) {
+        // An attachment asked for with --observe can never send: no draft.
+        if !self.can_control {
+            // The role is drawn only while live: after a loss or an end, the
+            // notice keeps saying so.
+            if self.live && !self.ended {
+                *self.notice =
+                    format!("{}  |  this view only observes; it cannot send", *self.role);
+                self.draft.status_changed = true;
+            }
+            return;
+        }
+        // A draft keeps showing the last send's outcome as its note, so a
+        // receipt that arrives while typing is seen before the next send.
+        self.draft.begin();
+    }
+
+    fn cancel_draft(&mut self) -> Option<submit::Shown> {
+        self.draft.cancel();
+        self.draft.send_when_known = false;
+        self.draft.status_changed = true;
+        // Cancelling a new draft cannot settle an older send.
+        let dismissed = self
+            .last_outcome
+            .take_if(|s| *s != submit::Shown::Sending && !unresolved(s));
+        if self.live && !self.ended {
+            *self.notice = status_of(&*self.role, self.last_outcome.as_ref(), self.can_control);
+        }
+        dismissed
+    }
+
+    fn handle_draft(&mut self, op: u8, b: &[u8]) -> Result<()> {
+        match self.draft.edit(op, b) {
+            Some(Edit::Keep) => self.draft.note = None,
+            Some(Edit::Cancel) => {
+                self.cancel_draft();
+            }
+            Some(Edit::Send) => {
+                let connected = self.live && !*self.write_failed && !self.ended;
+                let note = if !connected {
+                    Some("offline; the draft is kept")
+                } else if !self.session.controls() {
+                    Some("take control first: Ctrl-] a")
+                } else if let Some(l) = self.link.as_mut() {
+                    match submit_open_draft(
+                        &mut *self.draft,
+                        &mut *self.session,
+                        l,
+                        &mut *self.write_failed,
+                    )? {
+                        Ok(shown) => {
+                            *self.last_outcome = Some(shown);
+                            *self.notice = status_of(
+                                &*self.role,
+                                self.last_outcome.as_ref(),
+                                self.can_control,
+                            );
+                            None
+                        }
+                        Err(submit::Blocked::AwaitingFeatures) => {
+                            if self.features_asked.elapsed() > FEATURES_LIMIT {
+                                Some("the host gave no receipts answer")
+                            } else {
+                                self.draft.send_when_known = true;
+                                None
+                            }
+                        }
+                        Err(why) => Some(refusal_short(why)),
+                    }
+                } else {
+                    Some("offline; the draft is kept")
+                };
+                self.draft.note = note;
+            }
+            None => {}
+        }
+        Ok(())
+    }
+
+    fn handle_live(&mut self, op: u8, b: &[u8]) -> Result<()> {
+        // Not connected: dropped here, never kept to send later.
+        let connected = self.live && !*self.write_failed;
+        let Some(l) = self.link.as_mut().filter(|_| connected) else {
+            return Ok(());
+        };
+        if op == PAGE && !self.ended {
+            self.history.request(self.last, u64::MAX);
+            *self.write_failed = page_request(l.writer(), self.last, self.limit, u64::MAX).is_err();
+            return Ok(());
+        }
+        if !self.ended {
+            if op == ACQUIRE || op == RELEASE {
+                let intent = if op == ACQUIRE {
+                    Intent::Control
+                } else {
+                    Intent::Release
+                };
+                let (kind, data) = self
+                    .session
+                    .intent(intent)
+                    .map_err(|why| bad(why.detail()))?;
+                *self.write_failed = send(l.writer(), kind, 0, &data).is_err();
+            } else if self.session.controls() {
+                *self.write_failed = send(l.writer(), op, 0, b).is_err();
+                *self.keys_unconfirmed |= *self.write_failed;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// The attached view. After a lost connection it reattaches on its own, always as an
 /// observer, keeping the last screen until a whole new one arrives; what was typed
 /// meanwhile is dropped, never sent later. A refusal is shown and retried, since a
@@ -1446,9 +2764,8 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
         "interactive"
     };
     let (tx, rx) = mpsc::sync_channel::<Tagged>(8);
-    use std::os::fd::AsRawFd;
     let (notify, mut wake) = UnixStream::pair()?;
-    let mut link = Some(self::link(alias, handle, policy, 0, &tx, &notify)?);
+    let mut initial = self::link(alias, handle, policy, 0, &tx, &notify)?;
     let first = || -> Result<(u8, u64, Vec<u8>)> {
         rx.recv()
             .map_err(|_| bad("disconnected; execution outcome unknown"))?
@@ -1466,11 +2783,12 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
     if k != ROWS {
         return Err(bad("missing initial viewport"));
     }
-    let mut replica = view::Replica::default();
-    let mut attachment = replica.attach();
-    replica
-        .frame(attachment, k, seq, &p)
-        .map_err(|e| refused(&e))?;
+    let mut session = Session::default();
+    let mut attachment = session.attach();
+    session.frame(attachment, CAPS, 0, &b);
+    if let Event::Lost(_, why) = session.frame(attachment, k, seq, &p) {
+        return Err(bad(&clean(why.as_bytes())));
+    }
     wake.set_nonblocking(true)?;
     let _signals = signals::Guard::install()?;
     let _tty = Tty::new()?;
@@ -1485,43 +2803,39 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
     // Keys typed in control may not have arrived before a loss; said until control returns.
     let mut keys_unconfirmed = false;
     let mut geo = geometry();
-    let mut ctl = false;
+
     let mut notice = "Connecting".to_owned();
-    let mut page: Option<(u32, u64, Vec<String>)> = None;
+    let mut history = CliHistory::default();
+    let mut history_painted = false;
     let mut keys = Keys::default();
+    let mut last_key_at = Instant::now();
     let mut heartbeat = Instant::now();
     let mut ended = false;
-    let mut write_failed = false;
+    let mut features_asked = Instant::now();
+    let mut write_failed = probe_features(&mut initial, &mut session).is_err();
+    let mut link = Some(initial);
     let mut mouse_mode = 0u16;
-    // Sending from the view: the open draft, whether a paste is arriving, what this
-    // attachment's host says about receipts, and the last send's outcome in words.
-    let mut draft: Option<Vec<u8>> = None;
-    let mut paste = Paste::default();
-    let mut composer = submit::Composer::default();
-    // When this connection was asked about receipts, and whether it has answered.
-    let mut features_asked: Option<Instant> = None;
-    let mut features_known = false;
-    // Enter was pressed before the host said whether it confirms sends: the draft is
-    // sent once it says yes, unless the draft changes, the connection goes, or the
-    // answer does not come within FEATURES_LIMIT.
-    let mut send_when_known = false;
-    let mut send_now = false;
+    // The draft owns its paste state, deferred Enter and status invalidation. The
+    // last receipt remains separate: it is evidence about the terminal, not editor state.
+    let mut draft = DraftState::default();
     let mut last_outcome: Option<submit::Shown> = None;
     let mut role = String::new();
-    // Why Enter did not send the open draft, shown in place of its key hints.
-    let mut draft_note: Option<&str> = None;
-    let mut status_changed = false;
-    paint(&Default::default(), replica.grid(), &notice, geo, true)?;
+    paint(
+        &Default::default(),
+        session.replica.grid(),
+        &notice,
+        geo,
+        true,
+    )?;
     loop {
         if signals::STOP.load(std::sync::atomic::Ordering::Relaxed) {
             return done(link, phase);
         }
         let mut old = None;
         // A draft or a send's outcome changed with the last keys: draw the status line.
-        let mut redraw = std::mem::take(&mut status_changed);
-        if let Phase::Waiting { at, delay } = phase
-            && Instant::now() >= at
-        {
+        let mut redraw = draft.take_status_changed();
+        let mut new_page = false;
+        if let Some(delay) = phase.due(Instant::now()) {
             number += 1;
             match self::link(alias, handle, again, number, &tx, &notify) {
                 Ok(l) => {
@@ -1541,11 +2855,13 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
                 }
             }
         }
-        let mut lost =
-            matches!(phase, Phase::Reattaching { since, .. } if since.elapsed() > REATTACH_LIMIT);
+        let was_ended = ended;
+        let had_control = session.controls();
+        let mut lost = phase.timed_out(Instant::now());
         // The host's reason when it refused a reattachment; shown while retrying.
         let mut refusal = None;
-        for _ in 0..if ended || lost { 0 } else { 8 } {
+        let finished = ended && session.composer.shown() != &submit::Shown::Sending;
+        for _ in 0..if finished || lost { 0 } else { 8 } {
             let (from, msg) = match rx.try_recv() {
                 Ok(m) => m,
                 Err(_) => break,
@@ -1558,66 +2874,62 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
                 lost = true;
                 break;
             };
-            match phase {
-                Phase::Reattaching {
-                    since,
-                    profile: false,
-                    delay,
-                } if k == CAPS && p == PROFILE => {
-                    phase = Phase::Reattaching {
-                        since,
-                        profile: true,
-                        delay,
-                    };
-                    continue;
+            // The final screen is immutable. Only the matching receipt or
+            // actual EOF can settle the send. Keep polling the keyboard too.
+            if ended {
+                if k == RECEIPT && session.frame(attachment, k, n, &p) == Event::Receipt {
+                    redraw = true;
+                    break;
                 }
-                // Reattached: a whole new screen replaces the kept one.
-                Phase::Reattaching { profile: true, .. } if k == ROWS => {
-                    attachment = replica.attach();
-                    replica
-                        .frame(attachment, ROWS, n, &p)
-                        .map_err(|e| refused(&e))?;
+                continue;
+            }
+            match phase.frame(k, &p) {
+                PhaseFrame::Profile => continue,
+                // Reattached: a whole new screen replaces the kept one. The phase
+                // becomes Live only after that screen has been accepted.
+                PhaseFrame::Ready => {
+                    attachment = session.attach();
+                    session.frame(attachment, CAPS, 0, PROFILE);
+                    if let Event::Lost(_, why) = session.frame(attachment, ROWS, n, &p) {
+                        refusal = Some(clean(why.as_bytes()));
+                        lost = true;
+                        break;
+                    }
                     phase = Phase::Live;
                     reconnected = true;
                     // A new connection: ask its host about receipts again before a send.
-                    composer = submit::Composer::default();
-                    features_asked = None;
-                    features_known = false;
-                    if std::mem::take(&mut send_when_known) {
-                        draft_note = Some("not sent; Enter again");
+                    features_asked = Instant::now();
+                    if let Some(l) = link.as_mut() {
+                        write_failed = probe_features(l, &mut session).is_err();
                     }
-                    // Nothing typed while cut off carries over: not a half-typed escape
-                    // sequence, not a Ctrl-] waiting for its command key.
-                    keys = Keys::default();
+
+                    if draft.take_send_when_known() {
+                        draft.note = Some("not sent; Enter again");
+                    }
+                    keys.reattach(draft.is_open());
                     notice = "Reattached; observing | Ctrl-] d detach".into();
                     old = Some(Default::default());
                     redraw = true;
                     continue;
                 }
-                Phase::Reattaching { .. } => {
-                    refusal = Some(match k {
-                        ERR => clean(&p),
-                        CAPS => "incompatible attachment profile".into(),
-                        _ => "its answer was not a screen".into(),
-                    });
+                PhaseFrame::Refused(why) => {
+                    refusal = Some(why);
                     lost = true;
                     break;
                 }
-                Phase::Waiting { .. } => continue,
-                Phase::Live => {}
+                PhaseFrame::Wait => continue,
+                PhaseFrame::Live => {}
             }
-            match k {
-                ROWS => {
-                    old.get_or_insert_with(|| replica.grid().clone());
-                    replica
-                        .frame(attachment, ROWS, n, &p)
-                        .map_err(|e| refused(&e))?;
-                    redraw = true
-                }
-                ACK => {
-                    ctl = p == b"controller";
+            // History hides live changes. On return we repaint the whole
+            // grid, so no old grid is needed for a cell-by-cell diff.
+            if k == ROWS && history.visible().is_none() {
+                old.get_or_insert_with(|| session.replica.grid().clone());
+            }
+            match session.frame(attachment, k, n, &p) {
+                Event::Screen => redraw = true,
+                Event::Role(_) => {
                     // The warning about keys stays until this view holds control again.
-                    if ctl {
+                    if session.controls() {
                         keys_unconfirmed = false;
                     }
                     role = format!(
@@ -1631,7 +2943,7 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
                         }
                     );
                     notice = status_of(&role, last_outcome.as_ref(), can_control);
-                    if ctl
+                    if session.controls()
                         && !write_failed
                         && let Some(l) = link.as_mut()
                     {
@@ -1639,109 +2951,74 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
                     }
                     redraw = true
                 }
-                PAGE => {
-                    let v: serde_json::Value = serde_json::from_slice(&p)?;
-                    let lines: Vec<String> = serde_json::from_value(v["lines"].clone())?;
-                    if lines.len() > 64 || lines.iter().any(|l| l.chars().any(char::is_control)) {
-                        return Err(bad("invalid history text"));
-                    }
-                    page = Some((
-                        v["start"].as_u64().ok_or_else(|| bad("page start"))? as u32,
-                        v["sequence"].as_u64().ok_or_else(|| bad("page cut"))?,
-                        lines,
-                    ));
-                    redraw = true;
+                Event::Page => {
+                    new_page |= history.receive(&p)?;
                 }
                 // A relay older than receipts refuses the question about them as an
                 // unknown operation: Send stays off, and that is no news to show.
-                ERR if n == 0
-                    && features_asked.is_some()
-                    && !features_known
-                    && p == b"operation denied for attachment" =>
-                {
-                    composer.legacy();
-                    features_known = true;
-                    if std::mem::take(&mut send_when_known) {
-                        draft_note = Some(refusal_short(
-                            "this terminal's host cannot confirm submissions",
-                        ));
+                Event::Legacy => {
+                    if draft.take_send_when_known() {
+                        draft.note = Some(refusal_short(submit::Blocked::Unsupported));
                         redraw = true;
                     }
                 }
-                ERR => {
-                    // The core decides: an error from the relay (sequence 0) is a
-                    // notice; one from the owner ends this view with its reason.
-                    replica
-                        .frame(attachment, ERR, n, &p)
-                        .map_err(|e| refused(&e))?;
-                    notice = clean(&p);
-                    page = None;
+                Event::Refusal(reason) => {
+                    if p.starts_with(PAGE_REFUSAL) {
+                        if !history.refuse() {
+                            continue;
+                        }
+                    } else if reason == ControlRefusal::Other && !p.starts_with(OTHER_REFUSAL) {
+                        // Older relays cannot distinguish a failed short PAGE
+                        // from another command. Never hide an untagged error.
+                        history.refuse();
+                    }
+                    if reason == ControlRefusal::Lost {
+                        role = "observer".into();
+                        draft.send_when_known = false;
+                        history.leave();
+                    }
+                    notice = command_notice(&p, last_outcome.as_ref());
                     old = Some(Default::default());
                     redraw = true
                 }
-                END => {
-                    replica
-                        .frame(attachment, END, n, &[])
-                        .map_err(|e| refused(&e))?;
+                Event::End => {
                     ended = true;
-                    if std::mem::take(&mut send_when_known) {
-                        draft_note = Some("not sent; Enter again");
-                    }
-                    page = None;
-                    old = Some(Default::default());
-                    ctl = false;
-                    let sending = composer.shown() == &submit::Shown::Sending;
-                    composer.lost("the terminal ended before its receipt");
-                    if sending {
-                        last_outcome = Some(composer.shown().clone());
-                        draft_note = None;
-                    }
-                    notice = if sending {
-                        "Terminal stream ended; your send may have been sent | Ctrl-] d detach"
-                    } else if write_failed {
-                        "Terminal stream ended; last delivery unconfirmed | Ctrl-] d detach"
-                    } else {
-                        "Terminal stream ended | Ctrl-] d detach"
-                    }
-                    .into();
-                    redraw = true;
                     break;
                 }
-                FEATURES => {
-                    composer.features(&p);
-                    features_known = true;
+                Event::Features => {
                     // Within the limit only: past it the Enter is withdrawn, and says so.
-                    if std::mem::take(&mut send_when_known) {
-                        if features_asked.is_some_and(|t| t.elapsed() <= FEATURES_LIMIT) {
-                            send_now = true;
+                    if draft.take_send_when_known() {
+                        if features_asked.elapsed() <= FEATURES_LIMIT {
+                            draft.send_now = true;
                         } else {
-                            draft_note = Some("not sent; Enter again");
+                            draft.note = Some("not sent; Enter again");
                             redraw = true;
                         }
                     }
                 }
                 // Only a receipt for the outstanding submission counts.
-                RECEIPT => {
-                    if composer.receipt(&p) {
-                        // An open draft shows it in place of an older note.
-                        last_outcome = Some(composer.shown().clone());
-                        draft_note = None;
-                        notice = status_of(&role, last_outcome.as_ref(), can_control);
-                        redraw = true;
-                    }
+                Event::Receipt => {
+                    last_outcome = Some(session.composer.shown().clone());
+                    draft.note = None;
+                    notice = status_of(&role, last_outcome.as_ref(), can_control);
+                    redraw = true;
                 }
-                _ => return Err(bad("invalid update")),
+                Event::Lost(_, why) => {
+                    refusal = Some(clean(why.as_bytes()));
+                    lost = true;
+                    break;
+                }
+                Event::Ignore | Event::Profile => {}
             }
         }
         // The host said it confirms sends after Enter waited for it: send the draft now,
         // if this view still holds control on this connection.
-        if std::mem::take(&mut send_now) && !lost {
-            draft_note = match (draft.as_deref(), link.as_mut()) {
-                (Some(d), Some(l)) if ctl && !ended && !write_failed => {
-                    match submit_draft(&mut composer, l, d, &mut write_failed)? {
-                        Ok(()) => {
-                            draft = None;
-                            last_outcome = Some(composer.shown().clone());
+        if draft.take_send_now() && !lost {
+            draft.note = match link.as_mut() {
+                Some(l) if draft.is_open() && session.controls() && !ended && !write_failed => {
+                    match submit_open_draft(&mut draft, &mut session, l, &mut write_failed)? {
+                        Ok(shown) => {
+                            last_outcome = Some(shown);
                             notice = status_of(&role, last_outcome.as_ref(), can_control);
                             None
                         }
@@ -1752,13 +3029,13 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
             };
             redraw = true;
         }
-        if send_when_known && features_asked.is_some_and(|t| t.elapsed() > FEATURES_LIMIT) {
-            send_when_known = false;
-            draft_note = Some("the host gave no receipts answer");
+        if draft.send_when_known && features_asked.elapsed() > FEATURES_LIMIT {
+            draft.send_when_known = false;
+            draft.note = Some("the host gave no receipts answer");
             redraw = true;
         }
         if !ended
-            && ctl
+            && session.controls()
             && !write_failed
             && heartbeat.elapsed() >= Duration::from_secs(1)
             && let Some(l) = link.as_mut()
@@ -1766,96 +3043,70 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
             write_failed = send(l.writer(), RENEW, 0, &[]).is_err();
             heartbeat = Instant::now();
         }
-        // Each connection, once live: learn whether its host confirms sends, so Enter in a
-        // draft can send at once.
-        if features_asked.is_none()
-            && !ended
-            && !write_failed
-            && matches!(phase, Phase::Live)
-            && let Some(l) = link.as_mut()
-        {
-            features_asked = Some(Instant::now());
-            write_failed = send(l.writer(), FEATURES, 0, &[]).is_err();
-        }
         if write_failed && !ended && !lost {
-            // The relay's read half can close before its last rows reach our reader:
-            // apply what it already sent, and end only on an actual host END.
-            if drain_end(&rx, number, &mut replica, attachment)? {
-                ended = true;
-                if std::mem::take(&mut send_when_known) {
-                    draft_note = Some("not sent; Enter again");
-                }
-                ctl = false;
-                page = None;
-                old = Some(Default::default());
-                // A receipt read while draining is not applied: the send stays unknown.
-                let sending = composer.shown() == &submit::Shown::Sending;
-                composer.lost("the terminal ended before its receipt");
-                if sending {
-                    last_outcome = Some(composer.shown().clone());
-                    draft_note = None;
-                }
-                notice = if sending {
-                    "Terminal stream ended; your send may have been sent | Ctrl-] d detach"
-                } else {
-                    "Terminal stream ended; last delivery unconfirmed | Ctrl-] d detach"
-                }
-                .into();
+            ended = drain_end(&rx, number, &mut session, attachment)?;
+            lost = !ended;
+        }
+        if ended {
+            if lost {
+                session.lost(
+                    attachment,
+                    Reason::Transport,
+                    "the connection ended before a receipt",
+                );
+                lost = false; // EOF after END never schedules reattachment.
                 redraw = true;
-            } else {
-                lost = true;
+            }
+            if !was_ended {
+                if draft.take_send_when_known() {
+                    draft.note = Some("not sent; Enter again");
+                }
+                history.leave();
+                old = Some(Default::default());
+                redraw = true;
+            }
+            if matches!(last_outcome, Some(submit::Shown::Sending))
+                && session.composer.shown() != &submit::Shown::Sending
+            {
+                last_outcome = Some(session.composer.shown().clone());
+                draft.note = None;
+            }
+            if redraw {
+                notice = final_notice(
+                    last_outcome.as_ref().unwrap_or(&submit::Shown::Draft),
+                    keys_unconfirmed,
+                );
             }
         }
         if lost {
             // Never resend: keys typed while in control may or may not have arrived. The
             // warning outlives failed attempts, until this view holds control again.
-            keys_unconfirmed |= ctl || write_failed;
-            if std::mem::take(&mut send_when_known) {
-                draft_note = Some("not sent; Enter again");
+            keys_unconfirmed |= had_control || session.controls() || write_failed;
+            if draft.take_send_when_known() {
+                draft.note = Some("not sent; Enter again");
             }
             // A submission without its receipt may have been sent: say so, never resend.
-            let sending = composer.shown() == &submit::Shown::Sending;
-            composer.lost("the connection was lost before its receipt");
+            let sending = matches!(last_outcome, Some(submit::Shown::Sending));
+            session.lost(
+                attachment,
+                Reason::Transport,
+                "the connection was lost before its receipt",
+            );
             if sending {
-                last_outcome = Some(composer.shown().clone());
-                draft_note = None;
+                last_outcome = Some(session.composer.shown().clone());
+                draft.note = None;
             }
-            let delay = match phase {
-                Phase::Reattaching { delay, .. } => (delay * 2).min(LAST_RETRY),
-                _ => FIRST_RETRY,
-            };
             link = None;
-            replica.lost(attachment, "connection lost");
-            ctl = false;
+
             write_failed = false;
-            page = None;
-            phase = Phase::Waiting {
-                at: Instant::now() + delay,
-                delay,
-            };
-            notice = if let Some(why) = refusal {
-                format!(
-                    "Reattaching refused{}, retrying: {why} | Ctrl-] d detach",
-                    if keys_unconfirmed {
-                        " (last keys unconfirmed)"
-                    } else {
-                        ""
-                    }
-                )
-            } else if sending {
-                "Connection lost, reconnecting; your send may have been sent, not resent | Ctrl-] d detach"
-                    .into()
-            } else if keys_unconfirmed {
-                "Connection lost, reconnecting; last keys may not have arrived | Ctrl-] d detach"
-                    .into()
-            } else {
-                "Connection lost, reconnecting | Ctrl-] d detach".into()
-            };
+            history = CliHistory::default();
+            phase.schedule_retry(Instant::now());
+            notice = lost_notice(refusal.as_deref(), keys_unconfirmed, last_outcome.as_ref());
             old = Some(Default::default());
             redraw = true;
         }
-        let desired = if ctl && !ended && page.is_none() {
-            replica.grid().meta[9]
+        let desired = if session.controls() && !ended && history.visible().is_none() {
+            session.replica.grid().meta[9]
         } else {
             0
         };
@@ -1880,7 +3131,7 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
         let changed = g != geo;
         if changed {
             geo = g;
-            if ctl
+            if session.controls()
                 && let Some(l) = link.as_mut()
                 && resize(l.writer(), geo).is_err()
             {
@@ -1888,231 +3139,83 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
                 continue;
             }
         }
-        if redraw || changed {
-            if let Some((start, _, lines)) = &page {
-                let mut out = std::io::stdout().lock();
-                write!(out, "\x1b[?25l\x1b[0m\x1b[2J")?;
-                for (y, line) in lines
-                    .iter()
-                    .take(geo.1.saturating_sub(1) as usize)
-                    .enumerate()
-                {
-                    write!(
-                        out,
-                        "\x1b[{};1H{}",
-                        y + 1,
-                        line.chars().take(geo.0 as usize).collect::<String>()
-                    )?
-                }
-                write!(
-                    out,
-                    "\x1b[{};1HHistory from row {start} | [ older ] newer, R refresh, q live",
-                    geo.1
-                )?;
-                out.flush()?
-            } else {
-                let status = match &draft {
-                    Some(d) => draft_line(
-                        d,
-                        matches!(phase, Phase::Live) && !ended,
-                        held_note(send_when_known, draft_note)
-                            .map(String::from)
-                            .or_else(|| last_outcome.as_ref().map(send_short))
-                            .as_deref(),
-                        geo.0,
-                    ),
-                    None => notice.clone(),
-                };
-                paint(
-                    old.as_ref().unwrap_or(replica.grid()),
-                    replica.grid(),
-                    &status,
-                    geo,
-                    changed,
-                )?;
+        let in_history = history.visible().is_some();
+        if let Some((start, _, lines)) = history.visible() {
+            if new_page || changed || !history_painted {
+                paint_history(*start, lines, geo)?;
             }
+        } else if redraw || changed || history_painted {
+            let status = draft.status(phase.is_live() && !ended, geo.0, last_outcome.as_ref());
+            let grid = session.replica.grid();
+            paint(
+                old.as_ref().unwrap_or(grid),
+                grid,
+                status.as_deref().unwrap_or(&notice),
+                geo,
+                changed || history_painted,
+            )?;
         }
-        let mut f = [
-            libc::pollfd {
-                fd: 0,
-                events: libc::POLLIN,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: if ended { -1 } else { wake.as_raw_fd() },
-                events: libc::POLLIN,
-                revents: 0,
-            },
-        ];
-        let rc = unsafe {
-            libc::poll(
-                f.as_mut_ptr(),
-                2,
-                if keys.pending.is_empty() { 250 } else { 18 },
-            )
-        };
-        if rc < 0 {
-            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(std::io::Error::last_os_error());
-        }
+        history_painted = in_history;
         let mut bytes = [0; 4096];
-        if f[1].revents != 0 {
-            let mut b = [0; 128];
-            let _ = wake.read(&mut b);
-        }
-        let n = if f[0].revents != 0 {
-            let n = std::io::stdin().read(&mut bytes)?;
-            if n == 0 {
-                return done(link, phase);
-            }
-            n
-        } else {
-            0
+        let Some((n, timeout)) = terminal_input(
+            &mut std::io::stdin(),
+            &mut wake,
+            ended && session.composer.shown() != &submit::Shown::Sending,
+            keys.needs_timeout(in_history, draft.is_open())
+                .then(|| last_key_at + Duration::from_millis(18)),
+            &mut bytes,
+        )?
+        else {
+            return done(link, phase);
         };
-        let limit = geo.1.saturating_sub(1).clamp(1, 64);
-        let last = (replica.grid().meta[8] as u32).saturating_sub(limit as u32);
-        if let Some((start, cut, _)) = &page {
-            if n > 0 {
-                let (s, t) = match bytes[0] {
-                    b'q' | 27 => {
-                        page = None;
-                        let status = match &draft {
-                            Some(d) => draft_line(
-                                d,
-                                matches!(phase, Phase::Live) && !ended,
-                                held_note(send_when_known, draft_note)
-                                    .map(String::from)
-                                    .or_else(|| last_outcome.as_ref().map(send_short))
-                                    .as_deref(),
-                                geo.0,
-                            ),
-                            None => notice.clone(),
-                        };
-                        paint(&Default::default(), replica.grid(), &status, geo, true)?;
-                        continue;
-                    }
-                    b'[' => (start.saturating_sub(limit as u32), *cut),
-                    b']' => (start.saturating_add(limit as u32).min(last), *cut),
-                    b'R' => (last, u64::MAX),
-                    _ => continue,
-                };
-                if let Some(l) = link.as_mut() {
-                    write_failed = page_request(l.writer(), s, limit, t).is_err();
-                }
-            }
+        if n > 0 {
+            last_key_at = Instant::now();
+        } else if !timeout {
             continue;
         }
-        let live = matches!(phase, Phase::Live);
-        if !keys.next(&bytes[..n], rc == 0, |op, b| {
-            if op == SUBMIT {
-                // An attachment asked for with --observe can never send: no draft.
-                if !can_control {
-                    // The role is drawn only while live: after a loss or an end, the
-                    // notice keeps saying so.
-                    if live && !ended {
-                        notice = format!("{role}  |  this view only observes; it cannot send");
-                        status_changed = true;
-                    }
-                    return Ok(());
-                }
-                // A draft keeps showing the last send's outcome as its note, so a
-                // receipt that arrives while typing is seen before the next send.
-                if draft.is_none() {
-                    draft = Some(Vec::new());
-                    draft_note = None;
-                    status_changed = true;
-                }
-                return Ok(());
-            }
-            // An open draft takes every key but the Ctrl-] commands; nothing typed into
-            // it reaches the terminal as typed.
-            if let Some(d) = draft.as_mut()
-                && !matches!(op, ACQUIRE | RELEASE | PAGE)
-            {
-                status_changed = true;
-                // Any key, a paste marker too, withdraws an Enter waiting for the host;
-                // only Enter itself holds it again.
-                send_when_known = false;
-                match (op, b) {
-                    (KEY, b"paste-start") => {
-                        paste = Paste {
-                            on: true,
-                            after_cr: false,
-                        }
-                    }
-                    (KEY, b"paste-end") => paste = Paste::default(),
-                    (INPUT, _) => match edit_draft(d, b, &mut paste) {
-                        Edit::Keep => draft_note = None,
-                        Edit::Cancel => {
-                            draft = None;
-                            paste = Paste::default();
-                            // An outcome already shown in the draft gives way to the
-                            // keys; one still awaited stays. The role is drawn again only
-                            // while live: after a loss or an end, the notice says so.
-                            if composer.shown() != &submit::Shown::Sending {
-                                last_outcome = None;
-                            }
-                            if live && !ended {
-                                notice = status_of(&role, last_outcome.as_ref(), can_control);
-                            }
-                        }
-                        Edit::Send => {
-                            let connected = live && !write_failed && !ended;
-                            draft_note = if !connected {
-                                Some("offline; the draft is kept")
-                            } else if !ctl {
-                                Some("take control first: Ctrl-] a")
-                            } else if let Some(l) = link.as_mut() {
-                                match submit_draft(&mut composer, l, d, &mut write_failed)? {
-                                    Ok(()) => {
-                                        draft = None;
-                                        last_outcome = Some(composer.shown().clone());
-                                        draft_note = None;
-                                        notice =
-                                            status_of(&role, last_outcome.as_ref(), can_control);
-                                        None
-                                    }
-                                    Err(why) if why.starts_with("not yet known") => {
-                                        if features_asked
-                                            .is_some_and(|t| t.elapsed() > FEATURES_LIMIT)
-                                        {
-                                            Some("the host gave no receipts answer")
-                                        } else {
-                                            send_when_known = true;
-                                            None
-                                        }
-                                    }
-                                    Err(why) => Some(refusal_short(why)),
-                                }
-                            } else {
-                                Some("offline; the draft is kept")
-                            };
-                        }
-                    },
-                    _ => {}
-                }
-                return Ok(());
-            }
-            // Not connected: dropped here, never kept to send later.
-            let Some(l) = link.as_mut().filter(|_| live && !write_failed) else {
-                return Ok(());
+        let limit = geo.1.saturating_sub(1).clamp(1, 64);
+        let last = (session.replica.grid().meta[8] as u32).saturating_sub(limit as u32);
+        let live = phase.is_live();
+        let running = {
+            let mut input = InputContext {
+                history: &mut history,
+                session: &mut session,
+                link: &mut link,
+                draft: &mut draft,
+                last_outcome: &mut last_outcome,
+                role: &mut role,
+                notice: &mut notice,
+                write_failed: &mut write_failed,
+                keys_unconfirmed: &mut keys_unconfirmed,
+                live,
+                can_control,
+                ended,
+                features_asked,
+                last,
+                limit,
             };
-            if op == PAGE && !ended {
-                write_failed = page_request(l.writer(), last, limit, u64::MAX).is_err();
-                return Ok(());
-            }
-            if !ended && (ctl || op == ACQUIRE || op == RELEASE) {
-                write_failed = send(l.writer(), op, 0, b).is_err();
-            }
-            Ok(())
-        })? {
+            keys.read(&bytes[..n], timeout, &mut input)?
+        };
+        if !running {
             return done(link, phase);
         }
     }
 }
 type Incoming = Result<(u8, u64, Vec<u8>)>;
+type TimedFrame = (Instant, Incoming);
+fn relay_frames(mut reader: impl Read + Send + 'static) -> mpsc::Receiver<TimedFrame> {
+    let (tx, rx) = mpsc::sync_channel(64);
+    thread::spawn(move || {
+        loop {
+            let r = super::protocol::read(&mut reader);
+            let done = r.is_err();
+            if tx.send((Instant::now(), r)).is_err() || done {
+                break;
+            }
+        }
+    });
+    rx
+}
 fn refused(e: &view::Refused) -> std::io::Error {
     match e {
         view::Refused::Retired => bad("frame from a retired attachment"),
@@ -2126,36 +3229,31 @@ fn refused(e: &view::Refused) -> std::io::Error {
 fn drain_end(
     rx: &mpsc::Receiver<Tagged>,
     number: u64,
-    replica: &mut view::Replica,
+    session: &mut Session,
     attachment: u64,
 ) -> Result<bool> {
     let deadline = Instant::now() + Duration::from_secs(2);
-    loop {
+    let mut ended = matches!(session.replica.status(), view::Status::Ended { .. });
+    // Stop at END. The interactive loop handles any later receipt while
+    // the final screen is already visible and detach remains responsive.
+    while !ended {
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-            return Ok(false);
+            break;
         };
         let Ok((from, frame)) = rx.recv_timeout(remaining) else {
-            return Ok(false);
+            break;
         };
         if from != number {
             continue;
         }
-        let Ok((kind, n, payload)) = frame else {
-            return Ok(false);
-        };
-        match kind {
-            ROWS | END | ERR => {
-                replica
-                    .frame(attachment, kind, n, &payload)
-                    .map_err(|e| refused(&e))?;
-                if kind == END {
-                    return Ok(true);
-                }
-            }
-            ACK | PAGE | FEATURES | RECEIPT => {}
-            _ => return Err(bad("invalid final update")),
+        let Ok((kind, n, payload)) = frame else { break };
+        match session.frame(attachment, kind, n, &payload) {
+            Event::End => ended = true,
+            Event::Lost(_, why) => return Err(refused(&view::Refused::Lost(why))),
+            _ => {}
         }
     }
+    Ok(ended)
 }
 #[cfg(test)]
 mod final_frames {
@@ -2163,12 +3261,161 @@ mod final_frames {
     fn row(c: u8) -> Vec<u8> {
         vec![0, 0, 0, 1, 0, c, 0, 0]
     }
-    fn live_at(seq: u64) -> (view::Replica, u64) {
-        let mut r = view::Replica::default();
+    fn live_at(seq: u64) -> (Session, u64) {
+        let mut r = Session::default();
         let g = r.attach();
+        assert_eq!(r.frame(g, CAPS, 0, PROFILE), Event::Profile);
         let first = wire::delta([1, 1, 0, 0, 0, 0, 0, 0, 0, 0], &[(0, row(b'A'))]);
-        r.frame(g, ROWS, seq, &first).unwrap();
+        assert_eq!(r.frame(g, ROWS, seq, &first), Event::Screen);
         (r, g)
+    }
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn hosted_pane_requires_a_grant_for_live_rows_and_a_contiguous_end_for_final_rows() {
+        for end in [None, Some(9), Some(10), Some(513)] {
+            let (core, generation) = live_at(7);
+            let (mut notify, wake) = UnixStream::pair().unwrap();
+            wake.set_nonblocking(true).unwrap();
+            let (tx, rx) = mpsc::sync_channel(8);
+            let mut pane = Hosted {
+                link: None,
+                wake,
+                rx,
+                core,
+                generation,
+                renew: Instant::now(),
+                notice: None,
+                page: None,
+            };
+            let mut push = |kind, seq, bytes| {
+                tx.send((generation, Ok((kind, seq, bytes)))).unwrap();
+                notify.write_all(&[1]).unwrap();
+            };
+            let final_rows = wire::delta([1, 1, 0, 0, 0, 0, 0, 0, 0, 0], &[(0, row(b'B'))]);
+            push(ROWS, 8, final_rows);
+            assert!(pane.read_frame().unwrap().is_none());
+            assert!(pane.text(b"untimely").is_err());
+            if let Some(seq) = end {
+                push(ACK, 0, b"controller".to_vec());
+                push(ERR, 0, b"child ended".to_vec());
+                if seq == 513 {
+                    let refused = pane.read_frame().unwrap().unwrap();
+                    assert!(refused.read_only && !refused.ended && refused.notice.is_some());
+                    assert!(pane.text(b"\r").is_err());
+                    // A queued key is still readable. Only relay output or
+                    // viewer close can wake this read-only worker.
+                    use std::os::fd::AsFd;
+                    let (mut viewer, worker) = UnixStream::pair().unwrap();
+                    viewer.write_all(&[1]).unwrap();
+                    thread::scope(|scope| {
+                        let (done, woke) = mpsc::channel();
+                        let waiting = &mut pane;
+                        let fd = worker.as_fd();
+                        scope.spawn(move || done.send(waiting.wait_for_activity(fd)).unwrap());
+                        assert!(matches!(
+                            woke.recv_timeout(Duration::from_millis(30)),
+                            Err(mpsc::RecvTimeoutError::Timeout)
+                        ));
+                        push(
+                            ROWS,
+                            9,
+                            wire::delta([1, 1, 0, 0, 0, 0, 0, 0, 0, 0], &[(0, row(b'B'))]),
+                        );
+                        let activity = woke.recv_timeout(Duration::from_secs(2));
+                        drop(viewer);
+                        assert!(activity.unwrap().unwrap());
+                    });
+                    assert!(pane.read_frame().unwrap().unwrap().read_only);
+                    assert!(!pane.wait_for_activity(worker.as_fd()).unwrap());
+                    for update in 10..seq {
+                        push(
+                            ROWS,
+                            update,
+                            wire::delta([1, 1, 0, 0, 0, 0, 0, 0, 0, 0], &[(0, row(b'B'))]),
+                        );
+                        assert!(pane.read_frame().unwrap().unwrap().read_only);
+                    }
+                }
+                push(END, seq, b"PTY ended".to_vec());
+            } else {
+                push(ACK, 0, b"controller".to_vec());
+            }
+            if end == Some(10) {
+                assert!(pane.read_frame().is_err());
+                continue;
+            }
+            let frame = pane.read_frame().unwrap().unwrap();
+            assert_eq!(frame.rows[0].text, "B");
+            assert_eq!(frame.ended, end.is_some());
+            assert_eq!(frame.read_only, end.is_some());
+            assert_eq!(frame.notice.is_some(), end == Some(9));
+            assert_eq!(pane.controls(), end.is_none());
+            if !frame.ended {
+                // A failed local write may precede the reply to a renewal.
+                let _ = pane.core.intent(Intent::Release);
+                pane.notice = Some("input delivery unknown".into());
+                push(ACK, 0, b"observer".to_vec());
+                let lost = pane.read_frame().unwrap().unwrap();
+                assert!(lost.read_only);
+                assert_eq!(lost.notice.as_deref(), Some("input delivery unknown"));
+                drop(notify);
+                assert!(pane.read_frame().is_err(), "EOF is not END");
+            }
+        }
+    }
+
+    #[test]
+    fn a_gap_and_later_refusal_do_not_hide_an_unconfirmed_submission() {
+        let (mut s, g) = live_at(7);
+        s.frame(g, ACK, 0, b"controller");
+        s.frame(g, FEATURES, 0, RECEIPT_V1);
+        s.intent(Intent::Submit { id: 1, text: b"x" }).unwrap();
+        assert!(matches!(s.frame(g, ROWS, 9, &[]), Event::Lost(..)));
+        for why in ["gap", "refused"] {
+            let notice = lost_notice(Some(why), true, Some(s.composer.shown()));
+            assert!(notice.contains("may have been sent"), "{notice}");
+            let g = s.attach();
+            s.frame(g, ERR, 0, b"refused");
+        }
+    }
+    #[test]
+    fn a_refusal_shows_a_previous_uncertain_or_partial_write() {
+        for shown in [
+            submit::Shown::MayHaveBeenSent { why: "lost".into() },
+            submit::Shown::Partly {
+                written: 1,
+                of: 2,
+                why: "cut".into(),
+            },
+        ] {
+            let line = command_notice(b"denied", Some(&shown));
+            assert!(
+                line.contains(&send_short(&shown)) && line.contains("denied"),
+                "{line}"
+            );
+        }
+    }
+    #[test]
+    fn only_a_pending_feature_probe_can_be_refused_as_legacy() {
+        let (mut s, g) = live_at(7);
+        s.frame(g, ACK, 0, b"controller");
+        assert_eq!(
+            s.frame(g, ERR, 0, b"resize"),
+            Event::Refusal(ControlRefusal::Other)
+        );
+        assert!(!s.composer.features_known());
+        s.asking_features();
+        assert_eq!(s.frame(g, FEATURES, 0, RECEIPT_V1), Event::Features);
+        assert!(s.intent(Intent::Submit { id: 1, text: b"x" }).is_ok());
+
+        let (mut s, g) = live_at(7);
+        s.frame(g, ACK, 0, b"controller");
+        s.asking_features();
+        assert_eq!(s.frame(g, ERR, 0, b"unknown"), Event::Legacy);
+        assert_eq!(
+            s.frame(g, ERR, 0, b"other"),
+            Event::Refusal(ControlRefusal::Other)
+        );
     }
     #[test]
     fn a_reason_from_the_host_reaches_the_terminal_without_control_characters() {
@@ -2189,7 +3436,7 @@ mod final_frames {
         let mut before = view::Replica::default();
         let g = before.attach();
         let _ = before.frame(g, ERR, 0, hostile.as_bytes());
-        for (status, r) in [("last-seen", &after), ("unavailable", &before)] {
+        for (status, r) in [("last-seen", &after.replica), ("unavailable", &before)] {
             let out = watch_json(r);
             assert!(!out.chars().any(char::is_control), "{out:?}");
             let v: serde_json::Value = serde_json::from_str(&out).unwrap();
@@ -2202,6 +3449,66 @@ mod final_frames {
         }
     }
     #[test]
+    fn an_earlier_receipt_does_not_confirm_a_later_failed_key_write() {
+        let line = final_notice(&submit::Shown::Written { bytes: 3 }, true);
+        assert!(
+            line.contains("unconfirmed") && line.contains("3 bytes"),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn historical_partial_counts_survive_a_new_draft_and_control_errors() {
+        let previous = submit::Shown::Repeated(Box::new(submit::Shown::Partly {
+            written: 2,
+            of: 6,
+            why: "stalled".into(),
+        }));
+        for line in [
+            send_short(&previous),
+            command_notice(b"denied", Some(&previous)),
+            lost_notice(None, true, Some(&previous)),
+        ] {
+            assert!(
+                line.contains("2 of 6") && line.contains("earlier"),
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn end_stops_the_screen_drain_without_blocking_on_an_outstanding_receipt() {
+        let (mut s, g) = live_at(7);
+        s.frame(g, ACK, 0, b"controller");
+        s.frame(g, FEATURES, 0, RECEIPT_V1);
+        s.intent(Intent::Submit {
+            id: 7,
+            text: b"xyz",
+        })
+        .unwrap();
+        let receipt = Receipt {
+            id: 7,
+            outcome: Outcome::Written,
+            written: 3,
+            total: 3,
+            repeat: false,
+            why: String::new(),
+        }
+        .encode();
+        let (tx, rx) = mpsc::channel();
+        tx.send((3, Ok((END, 8, vec![])))).unwrap();
+        // Even a ready receipt belongs to the interactive loop after END.
+        // This checks the boundary without a wall-clock deadline.
+        tx.send((3, Ok((RECEIPT, 8, receipt)))).unwrap();
+        assert!(drain_end(&rx, 3, &mut s, g).unwrap());
+        assert_eq!(s.composer.shown(), &submit::Shown::Sending);
+        let (kind, seq, bytes) = rx.try_recv().unwrap().1.unwrap();
+        assert_eq!(s.frame(g, kind, seq, &bytes), Event::Receipt);
+        assert_eq!(s.composer.shown(), &submit::Shown::Written { bytes: 3 });
+        assert_eq!(s.replica.status(), view::Status::Ended { seq: 8 });
+    }
+
+    #[test]
     fn closed_input_keeps_final_rows_and_requires_explicit_end() {
         let (tx, rx) = mpsc::channel();
         let update = wire::delta([1, 1, 0, 0, 0, 0, 0, 0, 0, 0], &[(0, row(b'X'))]);
@@ -2210,14 +3517,14 @@ mod final_frames {
         drop(tx);
         let (mut r, g) = live_at(7);
         assert!(drain_end(&rx, 3, &mut r, g).unwrap());
-        assert_eq!(r.grid().rows, vec![row(b'X')]);
-        assert_eq!(r.status(), view::Status::Ended { seq: 9 });
+        assert_eq!(r.replica.grid().rows, vec![row(b'X')]);
+        assert_eq!(r.replica.status(), view::Status::Ended { seq: 9 });
         // No end at all: the connection is lost and the outcome stays unknown.
         let (_tx, rx) = mpsc::channel::<Tagged>();
         let (mut r, g) = live_at(7);
         drop(_tx);
         assert!(!drain_end(&rx, 3, &mut r, g).unwrap());
-        assert!(matches!(r.status(), view::Status::Live { seq: 7 }));
+        assert!(matches!(r.replica.status(), view::Status::Live { seq: 7 }));
         // An end that skips a sequence is a gap, not a final screen.
         let (tx, rx) = mpsc::channel();
         tx.send((3, Ok((END, 10, vec![])))).unwrap();
@@ -2233,8 +3540,8 @@ mod final_frames {
         tx.send((3, Ok((END, 8, vec![])))).unwrap();
         let (mut r, g) = live_at(7);
         assert!(drain_end(&rx, 3, &mut r, g).unwrap());
-        assert_eq!(r.grid().rows, vec![row(b'A')]);
-        assert_eq!(r.status(), view::Status::Ended { seq: 8 });
+        assert_eq!(r.replica.grid().rows, vec![row(b'A')]);
+        assert_eq!(r.replica.status(), view::Status::Ended { seq: 8 });
     }
     #[test]
     fn while_draining_a_refused_command_is_ignored_and_an_error_from_the_owner_is_not() {
@@ -2244,7 +3551,7 @@ mod final_frames {
         tx.send((0, Ok((END, 8, vec![])))).unwrap();
         let (mut r, g) = live_at(7);
         assert!(drain_end(&rx, 0, &mut r, g).unwrap());
-        assert_eq!(r.status(), view::Status::Ended { seq: 8 });
+        assert_eq!(r.replica.status(), view::Status::Ended { seq: 8 });
         let (tx, rx) = mpsc::channel();
         tx.send((
             0,
@@ -2255,7 +3562,10 @@ mod final_frames {
         let (mut r, g) = live_at(7);
         let e = drain_end(&rx, 0, &mut r, g).unwrap_err();
         assert!(e.to_string().contains("projection"), "{e}");
-        assert!(matches!(r.status(), view::Status::LastSeen { seq: 7, .. }));
+        assert!(matches!(
+            r.replica.status(),
+            view::Status::LastSeen { seq: 7, .. }
+        ));
     }
 }
 #[cfg(test)]
@@ -2279,8 +3589,11 @@ mod relay_receipts {
     fn the_owners_receipt_passes_unchanged_and_everything_else_is_said_plainly() {
         // The owner's own receipt for this submission, with its sequence.
         let r = owner(Outcome::Written, 5);
-        assert_eq!(receipt_from(7, 5, Ok((RECEIPT, 42, r.clone()))), (42, r));
-        let outcome = |answer| Receipt::decode(&receipt_from(7, 5, answer).1).unwrap();
+        assert_eq!(
+            receipt_from(7, 5, false, Ok((RECEIPT, 42, r.clone()))),
+            (42, r)
+        );
+        let outcome = |answer| Receipt::decode(&receipt_from(7, 5, false, answer).1).unwrap();
         // The owner refused the request before taking it (a full queue, say).
         let r = outcome(Ok((
             ERR,
@@ -2312,6 +3625,256 @@ mod relay_receipts {
     }
 }
 #[cfg(test)]
+mod session_parity {
+    use super::*;
+    use kajo_client_binding::{
+        kajo_client_act, kajo_client_close, kajo_client_free, kajo_client_next, kajo_client_open,
+    };
+    use serde_json::{Value, json};
+    use std::{
+        ffi::{CStr, CString, c_char},
+        os::fd::IntoRawFd,
+    };
+
+    fn answer(p: *mut c_char) -> Value {
+        assert!(!p.is_null());
+        // SAFETY: the binding owns this JSON string until the paired free.
+        unsafe {
+            let v = serde_json::from_slice(CStr::from_ptr(p).to_bytes()).unwrap();
+            kajo_client_free(p);
+            v
+        }
+    }
+
+    fn ready_relay() -> (mpsc::Sender<TimedFrame>, mpsc::Receiver<TimedFrame>) {
+        let (tx, rx) = mpsc::channel();
+        let grid = wire::delta(
+            [1, 1, 0, 0, 0, 1, 0, 0, 0, 0],
+            &[(0, vec![0, 0, 0, 1, 0, b'X', 0, 0])],
+        );
+        for frame in [
+            (CAPS, 0, PROFILE.to_vec()),
+            (ROWS, 7, grid),
+            (ACK, 0, b"controller".to_vec()),
+            (FEATURES, 0, RECEIPT_V1.to_vec()),
+        ] {
+            tx.send((Instant::now(), Ok(frame))).unwrap();
+        }
+        (tx, rx)
+    }
+
+    #[test]
+    fn a_queued_features_answer_cannot_start_a_submission_after_timeout() {
+        // The entire handshake queued while this caller was suspended.
+        let (_relay, rx) = ready_relay();
+        let mut writer = Vec::new();
+        let (composer, _, why) = submit_once(rx, &mut writer, 42, b"abc", Instant::now());
+        assert!(writer.is_empty(), "sent frames after timeout: {writer:?}");
+        assert_eq!(composer.shown(), &submit::Shown::Draft);
+        assert!(why.unwrap().contains("timeout"));
+    }
+
+    #[test]
+    fn a_pause_while_flushing_cannot_send_late_or_hide_a_timely_receipt() {
+        // The reader keeps running while the submitter is descheduled.
+        // Hold one flush until the deadline, with the answer already queued.
+        struct Paused {
+            pause_on: u8,
+            relay: mpsc::Sender<TimedFrame>,
+            deadline: Instant,
+            sent: Vec<u8>,
+        }
+        impl Write for Paused {
+            fn write(&mut self, data: &[u8]) -> Result<usize> {
+                let (kind, _, _) = read(&mut std::io::Cursor::new(data))?;
+                self.sent.push(kind);
+                if kind == SUBMIT {
+                    let receipt = Receipt {
+                        id: 42,
+                        outcome: Outcome::Written,
+                        written: 3,
+                        total: 3,
+                        repeat: false,
+                        why: String::new(),
+                    };
+                    self.relay
+                        .send((Instant::now(), Ok((RECEIPT, 8, receipt.encode()))))
+                        .unwrap();
+                }
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> Result<()> {
+                if self.sent.last() == Some(&self.pause_on) {
+                    thread::sleep(self.deadline.saturating_duration_since(Instant::now()));
+                }
+                Ok(())
+            }
+        }
+        for pause_on in [FEATURES, SUBMIT] {
+            let (relay, rx) = ready_relay();
+            let deadline = Instant::now() + Duration::from_millis(250);
+            let mut writer = Paused {
+                pause_on,
+                relay,
+                deadline,
+                sent: vec![],
+            };
+            let (composer, _, _) = submit_once(rx, &mut writer, 42, b"abc", deadline);
+            if pause_on == FEATURES {
+                assert_eq!(writer.sent, [FEATURES]);
+                assert_eq!(composer.shown(), &submit::Shown::Draft);
+            } else {
+                assert_eq!(writer.sent, [FEATURES, SUBMIT]);
+                assert_eq!(composer.shown(), &submit::Shown::Written { bytes: 3 });
+            }
+        }
+    }
+
+    #[test]
+    fn a_receipt_read_at_or_after_the_deadline_cannot_confirm_a_send() {
+        let receipt = Receipt {
+            id: 42,
+            outcome: Outcome::Written,
+            written: 3,
+            total: 3,
+            repeat: false,
+            why: String::new(),
+        };
+        // Supply the reader's exact timestamps without racing a sleep.
+        for delay in [Duration::ZERO, Duration::from_nanos(1)] {
+            let (relay, rx) = ready_relay();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            relay
+                .send((deadline + delay, Ok((RECEIPT, 8, receipt.encode()))))
+                .unwrap();
+            let (composer, seq, _) = submit_once(rx, &mut Vec::new(), 42, b"abc", deadline);
+            assert_eq!(seq, None);
+            assert!(matches!(
+                composer.shown(),
+                submit::Shown::MayHaveBeenSent { .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn a_timeout_after_submission_is_uncertain_and_never_retried() {
+        let (_relay, rx) = ready_relay();
+        let mut writer = Vec::new();
+        let (composer, seq, _) = submit_once(
+            rx,
+            &mut writer,
+            42,
+            b"abc",
+            Instant::now() + Duration::from_millis(250),
+        );
+        assert_eq!(seq, None);
+        assert!(
+            matches!(composer.shown(), submit::Shown::MayHaveBeenSent { why } if why.contains("timeout"))
+        );
+        let mut frames = writer.as_slice();
+        assert_eq!(read(&mut frames).unwrap().0, FEATURES);
+        assert_eq!(read(&mut frames).unwrap().0, SUBMIT);
+        assert!(frames.is_empty());
+    }
+
+    #[test]
+    fn cli_and_binding_show_the_same_evidence_after_the_same_frames() {
+        let grid = wire::delta(
+            [1, 1, 0, 0, 0, 1, 0, 0, 0, 0],
+            &[(0, vec![0, 0, 0, 1, 0, b'X', 0, 0])],
+        );
+        let start = [
+            frame(CAPS, 0, PROFILE),
+            frame(ROWS, 7, &grid),
+            frame(ACK, 0, b"controller"),
+            frame(FEATURES, 0, RECEIPT_V1),
+        ]
+        .concat();
+        for (outcome, repeat, count, state) in [
+            (Outcome::Written, false, 3, "written"),
+            (Outcome::Written, true, 3, "written"),
+            (Outcome::Partly, false, 2, "partly-written"),
+            (Outcome::Busy, false, 0, "busy"),
+            (Outcome::Refused, false, 0, "refused"),
+            (Outcome::Duplicate, true, 0, "duplicate"),
+            (Outcome::Unknown, false, 0, "may-have-been-sent"),
+        ] {
+            let receipt = Receipt {
+                id: 42,
+                outcome,
+                repeat,
+                written: count,
+                total: 3,
+                why: "different words".into(),
+            };
+            let mut end = frame(END, 8, &[]);
+            // Loss after the final screen, with or without a matching receipt.
+            if outcome != Outcome::Unknown {
+                end.extend(frame(RECEIPT, 8, &receipt.encode()));
+            }
+            let mut requests = Vec::new();
+            let input = std::io::Cursor::new([start.clone(), end.clone()].concat());
+            let (c, seq, problem) = submit_once(
+                relay_frames(input),
+                &mut requests,
+                42,
+                b"abc",
+                Instant::now() + Duration::from_secs(2),
+            );
+            let cli: Value =
+                serde_json::from_str(&submit_json(&c, seq, problem.as_deref())).unwrap();
+            assert_eq!(cli["state"], state);
+            assert_eq!(cli["repeat"], repeat);
+            assert_eq!(
+                send_verdict(c.shown()).is_ok(),
+                outcome == Outcome::Written && !repeat
+            );
+
+            let (local, mut peer) = UnixStream::pair().unwrap();
+            let fd = local.into_raw_fd();
+            let request =
+                CString::new(json!({"read_fd":fd,"write_fd":fd,"handle":"fixture"}).to_string())
+                    .unwrap();
+            // SAFETY: both descriptors and a valid request are handed to the binding.
+            let opened = answer(unsafe { kajo_client_open(request.as_ptr()) });
+            let id = opened["session"].as_u64().unwrap();
+            peer.write_all(&start).unwrap();
+            let action = CString::new(r#"{"act":"submit","id":42,"text":"abc"}"#).unwrap();
+            // SAFETY: valid request for this open session.
+            assert_eq!(
+                answer(unsafe { kajo_client_act(id, action.as_ptr()) })["ok"],
+                true
+            );
+            peer.write_all(&end).unwrap();
+            peer.shutdown(std::net::Shutdown::Write).unwrap();
+            let mut final_seen = false;
+            let mut received = false;
+            for _ in 0..6 {
+                let v = answer(kajo_client_next(id, 2000));
+                match v["event"].as_str() {
+                    Some("receipt") => {
+                        assert!(!received);
+                        received = true;
+                        for key in ["state", "written", "of", "repeat", "sequence"] {
+                            assert_eq!(v[key], cli[key], "{key} {v} {cli}");
+                        }
+                    }
+                    Some("screen") if v["status"] == "ended" => final_seen = true,
+                    Some("disconnected") => {
+                        assert_eq!(v["retry"], "stop");
+                        break;
+                    }
+                    Some("screen" | "role") => {}
+                    _ => panic!("{v}"),
+                }
+            }
+            kajo_client_close(id);
+            assert!(final_seen && received);
+        }
+    }
+}
+
+#[cfg(test)]
 mod send_exit {
     use super::*;
     #[test]
@@ -2338,6 +3901,28 @@ mod send_exit {
 #[cfg(test)]
 mod relay_status {
     use super::*;
+    #[test]
+    fn a_grant_overtaken_by_end_cannot_announce_control_or_hide_a_receipt() {
+        let out = Mutex::new(RelayOutput {
+            writer: Vec::new(),
+            ended: false,
+        });
+        emit(&out, END, 7, b"PTY ended").unwrap();
+        emit(&out, ACK, 0, b"controller").unwrap();
+        emit(&out, RECEIPT, 6, b"receipt").unwrap();
+        let bytes = out.into_inner().unwrap().writer;
+        let mut reader = bytes.as_slice();
+        assert_eq!(crate::protocol::read(&mut reader).unwrap().0, END);
+        assert_eq!(
+            crate::protocol::read(&mut reader).unwrap(),
+            (ACK, 0, b"observer".to_vec())
+        );
+        assert_eq!(
+            crate::protocol::read(&mut reader).unwrap(),
+            (RECEIPT, 6, b"receipt".to_vec())
+        );
+    }
+
     #[test]
     fn the_relay_fails_closed_when_it_cannot_read_the_terminal_state() {
         let ended = b"incarnation=00 pid=7 seq=4 running=false eof=true clients=1".to_vec();
@@ -2590,26 +4175,731 @@ mod signals {
     }
 }
 
-/// Only the owner saying the lease is no longer current ends control. A busy owner or
-/// a failed connection does not: dropping the token then would leave the owner holding
-/// a lease nobody can use or release.
+/// The owner and relay share a monotonic clock on the same host. A grant
+/// or renewal expires five seconds after the owner accepts it, no later
+/// than five seconds after we receive the ACK. A lost reply might have
+/// extended the lease; a refused or unsent request never did.
+fn renewed(
+    answer: std::result::Result<(u8, u64, Vec<u8>), Rpc>,
+    last: &mut Instant,
+    now: Instant,
+) -> Result<()> {
+    let expired = match answer {
+        Ok((ACK, _, _)) => {
+            *last = now;
+            return Ok(());
+        }
+        Ok((ERR, _, p)) if ControlRefusal::parse(&p) == ControlRefusal::Lost => true,
+        Ok((ERR, _, _)) | Err(Rpc::NotSent(_)) => {
+            now.duration_since(*last) >= Duration::from_millis(LEASE_MS.into())
+        }
+        Err(Rpc::Lost(_)) | Ok(_) => {
+            *last = now;
+            false
+        }
+    };
+    if expired {
+        return Err(bad(
+            &ControlRefusal::Lost.tag("control expired; take control again")
+        ));
+    }
+    Err(bad("control not renewed yet; last grant unconfirmed"))
+}
 fn lease_is_gone(error: &str) -> bool {
-    error.contains("current controller lease required") || error.contains("child ended")
+    ControlRefusal::parse(error.as_bytes()) == ControlRefusal::Lost
 }
 #[cfg(test)]
 mod renewal {
+    use super::*;
+    #[test]
+    fn an_untagged_refusal_cannot_keep_lapsed_control_forever() {
+        let mut last = Instant::now();
+        let expiry = last + Duration::from_secs(5);
+        let refused = || Ok((ERR, 0, b"any wording".to_vec()));
+        let before = expiry - Duration::from_millis(1);
+        let why = renewed(refused(), &mut last, before).unwrap_err();
+        assert!(!lease_is_gone(&why.to_string()));
+        let why = renewed(refused(), &mut last, expiry).unwrap_err();
+        assert!(lease_is_gone(&why.to_string()));
+        for now in [before, expiry] {
+            let why = renewed(Err(Rpc::NotSent(bad("offline"))), &mut last, now).unwrap_err();
+            assert_eq!(lease_is_gone(&why.to_string()), now == expiry);
+        }
+
+        for reply in [Ok((ACK, 1, vec![])), Err(Rpc::Lost(bad("no reply")))] {
+            let _ = renewed(reply, &mut last, before);
+            let why = renewed(refused(), &mut last, expiry).unwrap_err();
+            assert!(!lease_is_gone(&why.to_string()));
+            let lost = ControlRefusal::Lost.tag("changed").into_bytes();
+            let why = renewed(Ok((ERR, 0, lost)), &mut last, expiry).unwrap_err();
+            assert!(lease_is_gone(&why.to_string()));
+        }
+    }
     #[test]
     fn only_the_owners_refusal_ends_control() {
-        assert!(super::lease_is_gone("current controller lease required"));
-        assert!(super::lease_is_gone("child ended"));
+        assert!(super::lease_is_gone(
+            &super::ControlRefusal::Lost.tag("changed diagnostic")
+        ));
+        assert!(!super::lease_is_gone("current controller lease required"));
+        assert!(!super::lease_is_gone("child ended"));
         assert!(!super::lease_is_gone("owner busy; nothing was done; retry"));
         assert!(!super::lease_is_gone("failed to fill whole buffer"));
         assert!(!super::lease_is_gone("Connection refused (os error 61)"));
     }
 }
 #[cfg(test)]
+mod phase_tests {
+    use super::*;
+
+    fn reattaching(profile: bool, delay: Duration) -> Phase {
+        Phase::Reattaching {
+            since: Instant::now(),
+            profile,
+            delay,
+        }
+    }
+
+    #[test]
+    fn reattachment_accepts_profile_then_a_whole_screen_without_going_live_early() {
+        let mut phase = reattaching(false, FIRST_RETRY);
+        assert_eq!(phase.frame(CAPS, PROFILE), PhaseFrame::Profile);
+        assert!(matches!(phase, Phase::Reattaching { profile: true, .. }));
+        assert_eq!(phase.frame(ROWS, b"screen"), PhaseFrame::Ready);
+        assert!(!phase.is_live(), "Ready is not acceptance of the screen");
+        assert_eq!(
+            phase.frame(CAPS, PROFILE),
+            PhaseFrame::Refused("incompatible attachment profile".into())
+        );
+    }
+
+    #[test]
+    fn reattachment_refuses_the_wrong_answer_and_waiting_ignores_frames() {
+        let mut phase = reattaching(false, FIRST_RETRY);
+        assert_eq!(
+            phase.frame(ROWS, b"too early"),
+            PhaseFrame::Refused("its answer was not a screen".into())
+        );
+        assert_eq!(
+            phase.frame(ERR, b"bad\x1b[2Jnews"),
+            PhaseFrame::Refused("bad[2Jnews".into())
+        );
+
+        let mut phase = Phase::Waiting {
+            at: Instant::now(),
+            delay: FIRST_RETRY,
+        };
+        assert_eq!(phase.frame(ROWS, b"stale"), PhaseFrame::Wait);
+        let mut phase = Phase::Live;
+        assert_eq!(phase.frame(ROWS, b"live"), PhaseFrame::Live);
+    }
+
+    #[test]
+    fn retry_due_backoff_cap_and_timeout_are_explicit() {
+        let now = Instant::now();
+        let mut phase = Phase::Live;
+        phase.schedule_retry(now);
+        assert_eq!(phase.due(now), None);
+        assert_eq!(phase.due(now + FIRST_RETRY), Some(FIRST_RETRY));
+        assert!(matches!(
+            phase,
+            Phase::Waiting { at, delay }
+                if at == now + FIRST_RETRY && delay == FIRST_RETRY
+        ));
+
+        let mut phase = reattaching(false, Duration::from_secs(6));
+        phase.schedule_retry(now);
+        assert!(matches!(
+            phase,
+            Phase::Waiting { at, delay }
+                if at == now + LAST_RETRY && delay == LAST_RETRY
+        ));
+
+        let phase = Phase::Reattaching {
+            since: now,
+            profile: false,
+            delay: FIRST_RETRY,
+        };
+        assert!(!phase.timed_out(now + REATTACH_LIMIT));
+        assert!(phase.timed_out(now + REATTACH_LIMIT + Duration::from_nanos(1)));
+    }
+}
+
+#[cfg(test)]
 mod drafts {
     use super::*;
+    fn with_draft(run: impl FnOnce(&mut InputContext<'_>)) {
+        let mut draft = DraftState::default();
+        draft.begin();
+        let mut input = InputContext {
+            history: &mut CliHistory::default(),
+            session: &mut Session::default(),
+            link: &mut None,
+            draft: &mut draft,
+            last_outcome: &mut Some(submit::Shown::Written { bytes: 3 }),
+            role: &mut String::new(),
+            notice: &mut String::new(),
+            write_failed: &mut false,
+            keys_unconfirmed: &mut false,
+            live: true,
+            can_control: true,
+            ended: false,
+            features_asked: Instant::now(),
+            last: 0,
+            limit: 1,
+        };
+        run(&mut input);
+    }
+
+    fn in_history(run: impl FnOnce(&mut InputContext<'_>)) {
+        with_draft(|input| {
+            input.history.request(10, u64::MAX);
+            input
+                .history
+                .receive(br#"{"start":10,"sequence":5,"lines":["old"]}"#)
+                .unwrap();
+            run(input);
+        });
+    }
+
+    #[test]
+    fn a_page_arriving_during_escape_cannot_leave_an_expired_poll_deadline() {
+        with_draft(|input| {
+            input.draft.cancel();
+            let mut keys = Keys::default();
+            keys.read(&[27], false, input).unwrap();
+            input.history.request(10, u64::MAX);
+            input
+                .history
+                .receive(br#"{"start":10,"sequence":5,"lines":["old"]}"#)
+                .unwrap();
+            keys.read(&[], true, input).unwrap();
+            let visible = input.history.visible().is_some();
+            assert!(!keys.needs_timeout(visible, input.draft.is_open()));
+            assert!(!visible);
+        });
+    }
+
+    #[test]
+    fn escape_cancels_the_first_history_request_before_a_page_is_visible() {
+        for refused in [true, false] {
+            for cut in 1..=PASTE_START.len() {
+                with_draft(|input| {
+                    let mut keys = Keys::default();
+                    input.history.request(10, u64::MAX);
+                    keys.read(&PASTE_START[..cut], false, input).unwrap();
+                    if refused {
+                        assert!(
+                            !input.history.refuse(),
+                            "initial refusal replaced the notice"
+                        );
+                    } else {
+                        assert!(
+                            !input
+                                .history
+                                .receive(br#"{"start":10,"sequence":5,"lines":["late"]}"#)
+                                .unwrap()
+                        );
+                    }
+                    assert_eq!(input.history.pending, 0);
+                    assert!(input.history.visible().is_none());
+                    keys.read(&b"\x1b[200~q\r\x1b[201~"[cut..], false, input)
+                        .unwrap();
+                    assert_eq!(input.draft.bytes(), Some(&b""[..]));
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn a_refusal_after_the_escape_deadline_cannot_swallow_literal_arrow_text() {
+        in_history(|input| {
+            let mut keys = Keys::default();
+            input.history.navigate(b"[", 1, 20);
+            keys.read(&[27], false, input).unwrap();
+            keys.read(&[], true, input).unwrap();
+            assert!(!input.history.refuse());
+            keys.read(b"[A", false, input).unwrap();
+            assert_eq!(input.draft.bytes(), Some(&b"[A"[..]));
+        });
+    }
+
+    #[test]
+    fn a_split_mouse_report_while_opening_history_never_becomes_text() {
+        let report = b"\x1b[<0;10;5M";
+        for cut in 1..report.len() {
+            with_draft(|input| {
+                let mut keys = Keys::default();
+                input.history.request(10, u64::MAX);
+                keys.read(&report[..cut], false, input).unwrap();
+                keys.read(&report[cut..], false, input).unwrap();
+                keys.read(b"ok", false, input).unwrap();
+                assert_eq!(input.draft.bytes(), Some(&b"ok"[..]));
+                assert!(
+                    input
+                        .history
+                        .receive(br#"{"start":10,"sequence":5,"lines":["page"]}"#)
+                        .unwrap()
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn split_mouse_coordinates_are_delivered_once_without_trailing_fields() {
+        let report = b"\x1b[<32;513;7m";
+        for cut in 1..report.len() {
+            let mut keys = Keys::default();
+            let mut events = Vec::new();
+            for bytes in [&report[..cut], &report[cut..], b"\x1b[<0;;1;2M"] {
+                keys.next(bytes, false, false, |op, data| {
+                    events.push((op, data.to_vec()));
+                    Ok(())
+                })
+                .unwrap();
+            }
+            assert_eq!(events, [(MOUSE, vec![32, 1, 1, 2, 7, 0])]);
+        }
+    }
+
+    #[test]
+    fn a_truncated_mouse_report_cannot_consume_the_next_paste_opener() {
+        for cut in 0..=PASTE_START.len() {
+            with_draft(|input| {
+                let mut keys = Keys::default();
+                keys.read(b"\x1b[<0;", false, input).unwrap();
+                if cut > 0 {
+                    keys.read(&PASTE_START[..cut], false, input).unwrap();
+                }
+                keys.read(&b"\x1b[200~more\r\x1b[201~"[cut..], false, input)
+                    .unwrap();
+                assert_eq!(input.draft.bytes(), Some(&b"more\n"[..]));
+                assert!(!input.draft.send_now && !input.draft.send_when_known);
+            });
+        }
+    }
+
+    #[test]
+    fn escape_before_delete_cancels_the_page_without_typing_delete() {
+        let keys = b"\x1b\x1b[3~";
+        for cut in 0..keys.len() {
+            with_draft(|input| {
+                let mut decoder = Keys::default();
+                input.history.request(10, u64::MAX);
+                if cut > 0 {
+                    decoder.read(&keys[..cut], false, input).unwrap();
+                }
+                decoder.read(&keys[cut..], false, input).unwrap();
+                assert_eq!(input.draft.bytes(), Some(&b""[..]), "split at {cut}");
+                assert!(!input.history.opening(), "split at {cut}");
+            });
+        }
+    }
+
+    #[test]
+    fn delete_in_visible_history_is_independent_of_read_boundaries() {
+        let delete = b"\x1b[3~";
+        let remains_visible = |cut| {
+            let mut visible = false;
+            in_history(|input| {
+                let mut keys = Keys::default();
+                keys.read(&delete[..cut], false, input).unwrap();
+                keys.read(&delete[cut..], false, input).unwrap();
+                visible = input.history.visible().is_some();
+            });
+            visible
+        };
+        let whole = remains_visible(delete.len());
+        for cut in 1..delete.len() {
+            assert_eq!(remains_visible(cut), whole, "split at {cut}");
+        }
+    }
+
+    #[test]
+    fn a_refusal_cannot_redirect_a_partial_history_key_to_the_live_pty() {
+        for (prefix, tail) in [
+            (b"\x1b[3".as_slice(), b"~ok".as_slice()),
+            (b"\x1b[<0;", b"10;5Mok"),
+        ] {
+            in_history(|input| {
+                let mut keys = Keys::default();
+                input.history.navigate(b"[", 1, 20);
+                keys.read(prefix, false, input).unwrap();
+                assert!(input.history.refuse());
+                if keys.needs_timeout(false, false) {
+                    keys.read(&[], true, input).unwrap();
+                }
+                let mut events = Vec::new();
+                keys.next(tail, false, false, |op, bytes| {
+                    events.push((op, bytes.to_vec()));
+                    Ok(())
+                })
+                .unwrap();
+                assert_eq!(events, [(INPUT, b"ok".to_vec())]);
+            });
+        }
+    }
+
+    #[test]
+    fn a_page_arriving_inside_a_mouse_prefix_still_opens_history() {
+        let report = b"\x1b[<0;10;5M";
+        for cut in 1..MOUSE_START.len() {
+            with_draft(|input| {
+                let mut keys = Keys::default();
+                input.history.request(10, u64::MAX);
+                keys.read(&report[..cut], false, input).unwrap();
+                assert!(
+                    !input
+                        .history
+                        .receive(br#"{"start":10,"sequence":5,"lines":["page"]}"#)
+                        .unwrap()
+                );
+                assert!(input.history.visible().is_none());
+                for byte in report[cut..].chunks(1) {
+                    keys.read(byte, false, input).unwrap();
+                }
+                assert_eq!(input.history.visible().unwrap().0, 10);
+                assert_eq!(input.history.navigate(b"[", 1, 20), Some((9, 5)));
+            });
+        }
+    }
+
+    #[test]
+    fn an_intervening_page_reply_cannot_turn_a_split_delete_into_text() {
+        for cut in [1, 2] {
+            for bytewise in [true, false] {
+                with_draft(|input| {
+                    let mut keys = Keys::default();
+                    input.history.request(10, u64::MAX);
+                    let key = b"\x1b[3~";
+                    keys.read(&key[..cut], false, input).unwrap();
+                    assert!(
+                        !input
+                            .history
+                            .receive(br#"{"start":10,"sequence":5,"lines":["late"]}"#)
+                            .unwrap()
+                    );
+                    for part in key[cut..].chunks(if bytewise { 1 } else { key.len() }) {
+                        keys.read(part, false, input).unwrap();
+                    }
+                    keys.read(b"ok", false, input).unwrap();
+                    assert_eq!(input.draft.bytes(), Some(&b"ok"[..]));
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn opening_history_keeps_draft_escape_sequences_intact() {
+        for key in [b"\x1b[3~".as_slice(), b"\x1bOP", b"\x1bx"] {
+            for cut in 0..key.len() {
+                with_draft(|input| {
+                    let mut keys = Keys::default();
+                    input.history.request(10, u64::MAX);
+                    if cut != 0 {
+                        keys.read(&key[..cut], false, input).unwrap();
+                    }
+                    keys.read(&key[cut..], false, input).unwrap();
+                    assert_eq!(
+                        input.draft.bytes(),
+                        Some(&b""[..]),
+                        "key {key:?}, cut {cut}"
+                    );
+                    assert!(input.history.opening());
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn a_separate_mouse_report_cannot_undo_escape_while_history_opens() {
+        let bytes = b"\x1b\x1b[<0;10;5M";
+        for cut in 0..bytes.len() {
+            with_draft(|input| {
+                let mut keys = Keys::default();
+                input.history.request(10, u64::MAX);
+                if cut != 0 {
+                    keys.read(&bytes[..cut], false, input).unwrap();
+                }
+                keys.read(&bytes[cut..], false, input).unwrap();
+                assert!(
+                    !input
+                        .history
+                        .receive(br#"{"start":10,"sequence":5,"lines":["late"]}"#)
+                        .unwrap()
+                );
+                assert_eq!(input.draft.bytes(), Some(&b""[..]));
+            });
+        }
+    }
+
+    #[test]
+    fn a_recognized_mouse_report_can_pause_beyond_the_escape_deadline() {
+        with_draft(|input| {
+            let mut keys = Keys::default();
+            input.history.request(10, u64::MAX);
+            keys.read(b"\x1b[", false, input).unwrap();
+            keys.read(b"<0;", false, input).unwrap();
+            if keys.needs_timeout(false, true) {
+                keys.read(&[], true, input).unwrap();
+            }
+            keys.read(b"10;5Mok", false, input).unwrap();
+            assert_eq!(input.draft.bytes(), Some(&b"ok"[..]));
+            assert!(
+                input
+                    .history
+                    .receive(br#"{"start":10,"sequence":5,"lines":["page"]}"#)
+                    .unwrap()
+            );
+        });
+    }
+
+    #[test]
+    fn literal_input_after_history_exit_survives_a_partial_paste_match() {
+        for cut in 2..PASTE_START.len() {
+            in_history(|input| {
+                let mut keys = Keys::default();
+                keys.read(&[27], false, input).unwrap();
+                keys.read(&[], true, input).unwrap();
+                let text = &PASTE_START[1..cut];
+                keys.read(text, false, input).unwrap();
+                keys.read(b"x", false, input).unwrap();
+                assert_eq!(input.draft.bytes().unwrap(), [text, b"x"].concat());
+            });
+        }
+    }
+
+    #[test]
+    fn a_refusal_cannot_redirect_a_split_arrow_into_the_draft() {
+        for cut in 1..3 {
+            in_history(|input| {
+                let mut keys = Keys::default();
+                let arrow = b"\x1b[A";
+                input.history.navigate(b"[", 1, 20);
+                keys.read(&arrow[..cut], false, input).unwrap();
+                input.history.refuse();
+                keys.read(&b"\x1b[Aok"[cut..], false, input).unwrap();
+                assert_eq!(input.draft.bytes(), Some(&b"ok"[..]));
+            });
+        }
+    }
+
+    #[test]
+    fn buffered_escape_retires_a_refusal_before_the_timeout() {
+        in_history(|input| {
+            let mut keys = Keys::default();
+            input.history.navigate(b"[", 1, 20);
+            keys.read(&[27], false, input).unwrap();
+            assert!(
+                !input.history.refuse(),
+                "replaced live status before timeout"
+            );
+            assert_eq!(input.history.pending, 0);
+            assert!(input.history.visible().is_none());
+            keys.read(b"[200~q\r\x1b[201~", false, input).unwrap();
+            assert_eq!(input.draft.bytes(), Some(&b""[..]));
+        });
+    }
+
+    #[test]
+    fn buffered_escape_retires_a_page_before_the_timeout() {
+        in_history(|input| {
+            let mut keys = Keys::default();
+            input.history.navigate(b"[", 1, 20);
+            keys.read(&[27], false, input).unwrap();
+            let reply = br#"{"start":9,"sequence":5,"lines":["late"]}"#;
+            assert!(
+                !input.history.receive(reply).unwrap(),
+                "painted a cancelled page"
+            );
+            assert_eq!(input.history.pending, 0);
+            assert_eq!(input.history.visible().unwrap().0, 10);
+            keys.read(&[], true, input).unwrap();
+            assert!(input.history.visible().is_none());
+            keys.read(b"[200~q\r\x1b[201~", false, input).unwrap();
+            assert_eq!(input.draft.bytes(), Some(&b""[..]));
+            assert_eq!(input.history.visible().unwrap().0, 10);
+            assert_eq!(input.history.navigate(b"[", 1, 20), Some((9, 5)));
+        });
+    }
+
+    #[test]
+    fn a_split_arrow_leaves_history_navigation_on_the_displayed_page() {
+        in_history(|input| {
+            let mut keys = Keys::default();
+            input.history.navigate(b"[", 1, 20);
+            keys.read(&[27], false, input).unwrap();
+            assert!(
+                !input
+                    .history
+                    .receive(br#"{"start":9,"sequence":5,"lines":["late"]}"#)
+                    .unwrap()
+            );
+            keys.read(b"[A", false, input).unwrap();
+            assert_eq!(input.history.navigate(b"[", 1, 20), Some((9, 5)));
+            assert!(
+                input
+                    .history
+                    .receive(br#"{"start":9,"sequence":5,"lines":["new"]}"#)
+                    .unwrap()
+            );
+        });
+    }
+
+    #[test]
+    fn escape_retires_a_late_page_error_without_replacing_live_status() {
+        in_history(|input| {
+            let mut keys = Keys::default();
+            input.history.navigate(b"[", 1, 20);
+            keys.read(&[27], false, input).unwrap();
+            keys.read(&[], true, input).unwrap();
+            assert!(!input.history.refuse());
+            assert_eq!(input.history.pending, 0);
+            keys.read(b"[200~notes\x1b[201~", false, input).unwrap();
+            assert!(input.history.visible().is_none());
+            assert_eq!(input.draft.bytes(), Some(&b""[..]));
+        });
+    }
+
+    #[test]
+    fn a_partial_history_paste_stays_local_if_the_page_is_refused() {
+        for cut in 1..PASTE_START.len() {
+            in_history(|input| {
+                let mut keys = Keys::default();
+                input.history.navigate(b"[", 1, 20);
+                keys.read(&PASTE_START[..cut], false, input).unwrap();
+                input.history.refuse();
+                keys.read(&PASTE_START[cut..], false, input).unwrap();
+                keys.read(b"notes\x1b[201~", false, input).unwrap();
+                assert_eq!(input.draft.bytes(), Some(&b""[..]));
+                assert!(input.history.visible().is_none());
+            });
+        }
+    }
+
+    #[test]
+    fn history_ignores_command_prefixes_before_paste() {
+        in_history(|input| {
+            let mut keys = Keys::default();
+            keys.read(&[29], false, input).unwrap();
+            keys.read(b"\x1b[200~q", false, input).unwrap();
+            assert!(input.history.visible().is_some());
+        });
+    }
+
+    #[test]
+    fn a_delayed_opener_restores_the_history_page_not_the_draft() {
+        in_history(|input| {
+            let mut keys = Keys::default();
+            keys.read(&[27], false, input).unwrap();
+            keys.read(&[], true, input).unwrap();
+            assert!(input.history.visible().is_none());
+            keys.read(b"[200~qR\x1b[201~", false, input).unwrap();
+            assert!(input.history.visible().is_some());
+            assert_eq!(input.draft.bytes(), Some(&b""[..]));
+        });
+    }
+    #[test]
+    fn paging_twice_before_a_reply_moves_two_pages() {
+        in_history(|input| {
+            assert_eq!(input.history.navigate(b"[", 1, 20), Some((9, 5)));
+            assert_eq!(input.history.navigate(b"[", 1, 20), Some((8, 5)));
+        });
+    }
+
+    #[test]
+    fn reopening_history_skips_the_previous_views_delayed_refusal() {
+        let mut history = CliHistory::default();
+        history.request(10, 5);
+        history.leave();
+        history.request(20, u64::MAX);
+        assert!(
+            !history.refuse(),
+            "a superseded failure must not overwrite live status"
+        );
+        assert!(
+            history
+                .receive(br#"{"start":20,"sequence":6,"lines":["new"]}"#)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn reopening_history_skips_the_previous_views_delayed_refresh() {
+        let mut history = CliHistory::default();
+        let old = br#"{"start":10,"sequence":5,"lines":["old"]}"#;
+        let new = br#"{"start":20,"sequence":6,"lines":["new"]}"#;
+        history.request(10, u64::MAX);
+        assert!(history.receive(old).unwrap());
+        history.request(10, 5);
+        history.leave();
+        history.request(20, u64::MAX);
+        assert!(!history.receive(old).unwrap());
+        assert!(history.page.is_none());
+        assert!(history.receive(new).unwrap());
+        assert_eq!(history.page.unwrap().0, 20);
+    }
+
+    #[test]
+    fn relay_activity_does_not_postpone_a_pending_escape() {
+        let (mut keyboard, mut user) = UnixStream::pair().unwrap();
+        let (mut wake, mut relay) = UnixStream::pair().unwrap();
+        let mut bytes = [0; 8];
+        let deadline = Instant::now();
+        relay.write_all(b"screen").unwrap();
+        assert_eq!(
+            terminal_input(&mut keyboard, &mut wake, false, Some(deadline), &mut bytes).unwrap(),
+            Some((0, true))
+        );
+        user.write_all(b"[").unwrap();
+        relay.write_all(b"screen").unwrap();
+        assert_eq!(
+            terminal_input(&mut keyboard, &mut wake, false, Some(deadline), &mut bytes).unwrap(),
+            Some((1, false))
+        );
+        assert_eq!(bytes[0], b'[');
+    }
+
+    #[test]
+    fn reattach_preserves_only_local_draft_paste_framing() {
+        for marker in [PASTE_START, PASTE_END] {
+            for cut in 1..marker.len() {
+                with_draft(|input| {
+                    let mut keys = Keys::default();
+                    if marker == PASTE_END {
+                        keys.read(PASTE_START, false, input).unwrap();
+                    }
+                    keys.read(&marker[..cut], false, input).unwrap();
+                    keys.read(&[], true, input).unwrap();
+                    keys.reattach(input.draft.is_open());
+                    keys.read(&marker[cut..], false, input).unwrap();
+                    assert_eq!(input.draft.bytes(), Some(&b""[..]));
+                    assert_eq!(
+                        input.draft.open.as_ref().unwrap().paste.on,
+                        marker == PASTE_START
+                    );
+                    assert_eq!(
+                        *input.last_outcome,
+                        Some(submit::Shown::Written { bytes: 3 })
+                    );
+                    if marker == PASTE_END {
+                        input.draft.send_when_known = true;
+                        keys.read(&PASTE_START[..cut], false, input).unwrap();
+                        assert!(
+                            !input.draft.send_when_known,
+                            "new input did not withdraw Enter"
+                        );
+                    }
+                });
+            }
+        }
+        for bytes in [b"\x1b[20".as_slice(), b"\x1d", b"\x1b[<1;"] {
+            let mut keys = Keys::default();
+            keys.next(bytes, false, false, |_, _| Ok(())).unwrap();
+            keys.reattach(false);
+            assert!(!keys.prefix && keys.pending.is_empty());
+        }
+    }
+
     #[test]
     fn typing_edits_the_draft_and_enter_sends_it_except_inside_a_paste() {
         let mut d = Vec::new();
@@ -2717,15 +5007,18 @@ mod drafts {
         }
         // Every refusal the core can give has a short form that fits beside a draft at
         // 50 columns.
+        use submit::Blocked::*;
         for why in [
-            "this terminal's host cannot confirm submissions",
-            "a submission is still outstanding",
-            "nothing to submit",
-            "a submission carries at most 8,184 bytes",
-            "a submission must be UTF-8 text",
-            "a submission is text: no control characters but newline, return and tab; send keys separately",
+            Unsupported,
+            Outstanding,
+            Empty,
+            TooLong,
+            InvalidText("changed"),
+            Closed,
+            Ended,
+            AwaitingFeatures,
         ] {
-            assert!(refusal_short(why).len() <= 30, "{why}");
+            assert!(refusal_short(why).len() <= 30, "{why:?}");
         }
     }
     #[test]
@@ -2760,5 +5053,58 @@ mod drafts {
             assert!(said.starts_with("Not sent"), "{said}");
             assert!(!said.chars().any(char::is_control), "{said:?}");
         }
+    }
+
+    #[test]
+    fn draft_state_withdraws_deferred_enter_and_keeps_paste_with_its_line() {
+        let mut state = DraftState::default();
+        assert_eq!(state.edit(INPUT, b"ignored"), None);
+        state.begin();
+        state.begin();
+        assert!(state.take_status_changed());
+        assert!(!state.take_status_changed());
+
+        assert_eq!(state.edit(INPUT, b"a"), Some(Edit::Keep));
+        state.send_when_known = true;
+        assert_eq!(state.edit(KEY, b"paste-start"), None);
+        assert!(!state.send_when_known, "any key withdraws a held Enter");
+        assert!(state.take_status_changed());
+        // A CR LF split across reads is one line break, and paste controls do not send.
+        assert_eq!(state.edit(INPUT, b"\r"), Some(Edit::Keep));
+        assert_eq!(state.edit(INPUT, b"\n"), Some(Edit::Keep));
+        assert_eq!(state.edit(INPUT, b"\x03"), Some(Edit::Keep));
+        assert_eq!(state.bytes(), Some(&b"a\n"[..]));
+        assert_eq!(state.edit(KEY, b"paste-end"), None);
+        assert_eq!(state.edit(INPUT, b"\r"), Some(Edit::Send));
+
+        state.send_now = true;
+        assert!(state.take_send_now());
+        assert!(!state.take_send_now());
+    }
+
+    #[test]
+    fn draft_state_cancel_and_sent_close_the_line_and_its_note() {
+        let mut state = DraftState::default();
+        state.begin();
+        assert_eq!(state.edit(INPUT, b"echo"), Some(Edit::Keep));
+        state.note = Some("not sent; Enter again");
+        assert!(
+            state
+                .status(true, 80, None)
+                .unwrap()
+                .contains("not sent; Enter again")
+        );
+        state.cancel();
+        assert!(!state.is_open());
+        assert_eq!(state.bytes(), None);
+        assert!(state.status(true, 80, None).is_none());
+
+        state.begin();
+        assert_eq!(state.edit(INPUT, b"next"), Some(Edit::Keep));
+        state.note = Some("host cannot confirm sends");
+        state.sent();
+        assert!(!state.is_open());
+        assert_eq!(state.bytes(), None);
+        assert!(state.status(true, 80, None).is_none());
     }
 }

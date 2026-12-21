@@ -908,7 +908,21 @@ impl Registry {
         };
         let mut lines = vec![detail, String::new()];
         match plugin {
-            None => lines.push("From: Kajo itself".into()),
+            None => {
+                lines.push("From: Kajo itself".into());
+                let selection = match id {
+                    "builtin.inspect-commit" => Some("hexadecimal commit ID (7–64 digits)"),
+                    "builtin.open-file-reference" => {
+                        Some("file path or path:line (up to 4096 bytes)")
+                    }
+                    _ => None,
+                };
+                if let Some(required) = selection {
+                    lines.push("Target: active pane’s registered local worktree".into());
+                    lines.push(format!("Takes: selected {required}"));
+                    lines.push("Asks before each inspection".into());
+                }
+            }
             Some(row) => {
                 lines.push(format!(
                     "From: the {} plugin ({}), which runs {}",
@@ -1080,10 +1094,25 @@ mod tests {
             help.text,
             "Resolve selected Git hash in this tab\n\n\
              From: Kajo itself\n\
+             Target: active pane’s registered local worktree\n\
+             Takes: selected hexadecimal commit ID (7–64 digits)\n\
+             Asks before each inspection\n\
              Shortcut: ⇧⌘I\n\
              Default: ⇧⌘I\n\
              ID: builtin.inspect-commit"
         );
+    }
+
+    #[test]
+    fn both_desktops_explain_the_selection_target_before_dispatch() {
+        for platform in [Platform::Mac, Platform::Linux] {
+            let commands = registry(platform, &[]);
+            for id in ["builtin.inspect-commit", "builtin.open-file-reference"] {
+                let help = commands.describe(id).unwrap();
+                assert!(help.text.contains("registered local worktree"));
+                assert!(help.text.contains("Takes: selected"));
+            }
+        }
     }
 
     #[test]
