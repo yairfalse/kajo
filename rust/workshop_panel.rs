@@ -179,8 +179,10 @@ impl Panel {
         };
         let selector = |label: &str| {
             let line = row();
-            line.append(&gtk::Label::new(Some(label)));
             let combo = gtk::ComboBoxText::new();
+            let label = gtk::Label::new(Some(label));
+            label.set_mnemonic_widget(Some(&combo));
+            line.append(&label);
             combo.set_hexpand(true);
             // Constrain the closed selector, not the list of alternatives.
             // Two paths may differ only in their middle components.
@@ -230,7 +232,6 @@ impl Panel {
             .min_content_width(320)
             .max_content_width(400)
             .propagate_natural_width(true)
-            .max_content_height(260)
             .propagate_natural_height(true)
             .build();
         layout.append(&scroll);
