@@ -715,7 +715,7 @@ private final class Shared: @unchecked Sendable {
 /// between. Its last written lines are what VoiceOver reads of it.
 ///
 /// "Write a follow-up" opens a command line over the keyboard, with the terminal still
-/// large above it and the keys a phone lacks in a row between. Writing is a local draft in
+/// above it and the extra keys in two rows between. Writing is a local draft in
 /// a native editor, so the keyboard's dictation works as anywhere, and Speak puts what
 /// is heard there too; Return in the editor, leaving or locking never sends. "Send text"
 /// writes the draft to the terminal's input and "Return" is a tap of its own: never both
@@ -740,11 +740,14 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
     private let span = Span()
     private let caption = Line()
     private let columns = UIStackView()
-    private let drag = Note("Drag sideways for the rest. Nothing on the machine is resized.")
+    private let drag = Note("Pinch to zoom. Double-tap to fit all columns. The machine is not resized.")
     /// The room the well last had, and whether the person set the size or the place
     /// themselves: until then the size is the reading one and the cursor's row is kept.
     private var wellRoom: CGFloat = 0
-    private var sized = false
+    private enum Zoom {
+        case reading, whole, chosen(CGFloat)
+    }
+    private var zoom = Zoom.reading
     private var follows = true
     private let stale = Note("", edge: Look.signal, color: Look.text)
     private let looking = Note("Looking does not take the keyboard.")
@@ -903,13 +906,16 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
         write.addTarget(self, action: #selector(startWriting), for: .touchUpInside)
         send.addTarget(self, action: #selector(sendText), for: .touchUpInside)
         retry.addTarget(self, action: #selector(cameBack), for: .touchUpInside)
-        addAction(outcome)
-        addAction(retry)
+        // Only the input line stays pinned. With a keyboard, larger text or
+        // a long receipt, Back and all terminal controls must still scroll.
+        add(outcome)
+        add(retry)
+        add(draftTitle)
+        add(to)
+        add(keyRow)
         addAction(write)
-        addAction(draftTitle)
-        addAction(to)
-        addAction(keyRow)
         addAction(inputRow)
+        scroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
 
         terminal.resized = { [weak self] size in self?.fit(size) }
         NotificationCenter.default.addObserver(
@@ -937,28 +943,31 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
         terminal.frame = CGRect(origin: .zero, size: size)
         well.contentSize = size
         painted = size
-        (wellWidth, sized, follows) = (0, false, true)
+        (wellWidth, zoom, follows) = (0, .reading, true)
         view.setNeedsLayout()
     }
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
-        guard painted.width > 0, well.bounds.width > 0 else { return }
-        // Sizing the screen shows and hides words about it, which changes the room
-        // again: measured until it holds, a few times at most.
-        for _ in 0..<4 {
-            let room = max(writing ? 88 : 160, room(for: well))
-            guard well.bounds.width != wellWidth || abs(room - wellRoom) > 0.5 else { break }
-            (wellWidth, wellRoom) = (well.bounds.width, room)
-            let whole = min(1, wellWidth / painted.width)
-            well.minimumZoomScale = whole
-            well.maximumZoomScale = 1
-            // Over a draft the size stays what it was: only the room is smaller.
-            if !sized, !writing { well.zoomScale = reading }
-            well.zoomScale = min(1, max(whole, well.zoomScale))
-            settle()
-            refresh()
+        if writing, draft.bounds.width > 0 {
+            let tall = draft.sizeThatFits(CGSize(width: draft.bounds.width, height: .greatestFiniteMagnitude)).height
+            draft.isScrollEnabled = tall > draft.bounds.height + 0.5
         }
+        guard painted.width > 0, well.bounds.width > 0 else { return }
+        // The hint must not depend on the zoom it leaves room for.
+        show(drag, !writing && painted.width > well.bounds.width)
+        let room = max(writing ? 88 : 160, room(for: well))
+        guard well.bounds.width != wellWidth || abs(room - wellRoom) > 0.5 else { return }
+        (wellWidth, wellRoom) = (well.bounds.width, room)
+        let whole = min(1, wellWidth / painted.width)
+        well.minimumZoomScale = whole
+        well.maximumZoomScale = 1
+        switch zoom {
+        case .reading: if !writing { well.zoomScale = reading }
+        case .whole: well.zoomScale = whole
+        case .chosen(let scale): well.zoomScale = max(whole, scale)
+        }
+        settle()
     }
 
     /// A change of what the screen holds moves into place instead of jumping.
@@ -1017,7 +1026,6 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
         )
         let all = first <= 1 && last >= grid.columns
         caption.set(all ? "all \(grid.columns) columns" : "cols \(first)–\(last) of \(grid.columns)")
-        show(drag, !writing && !all)
     }
 
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
@@ -1028,7 +1036,6 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
     @objc private func handled(_ gesture: UIGestureRecognizer) {
         guard gesture.state == .began else { return }
         follows = false
-        if gesture is UIPinchGestureRecognizer { sized = true }
     }
 
     func viewForZooming(in scrollView: UIScrollView) -> UIView? {
@@ -1037,20 +1044,21 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
 
     func scrollViewDidEndZooming(_ scrollView: UIScrollView, with view: UIView?, atScale scale: CGFloat) {
         guard scrollView === well else { return }
+        zoom = scale <= well.minimumZoomScale + 0.01 ? .whole : .chosen(scale)
         settle()
-        refresh()
     }
 
     /// A double tap: the whole screen, or reading size again where it was tapped.
     @objc private func closer(_ tap: UITapGestureRecognizer) {
         let whole = well.minimumZoomScale
         guard whole < 1 else { return }
-        sized = true
         if well.zoomScale > whole + 0.01 {
+            zoom = .whole
             well.setZoomScale(whole, animated: false)
             follows = true
         } else {
             let (at, scale) = (tap.location(in: terminal), max(reading, min(1, whole * 1.6)))
+            zoom = .chosen(scale)
             let size = CGSize(width: well.bounds.width / scale, height: well.bounds.height / scale)
             well.zoom(to: CGRect(x: at.x - size.width / 2, y: at.y - size.height / 2, width: size.width, height: size.height), animated: false)
             follows = false
@@ -1158,8 +1166,8 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
         }
         show(heading, !writing)
         show(columns, !writing)
-        // Over a draft the status line alone says the state: the room is the draft's.
-        show(strip, !writing)
+        // Failure details can wrap in the scrollable body, unlike the bar.
+        show(strip, !writing || !live)
         show(stale, old)
         show(looking, !writing && live && !composing.controller)
         for part in [draftTitle, to, keyRow, inputRow] as [UIView] { show(part, writing) }
@@ -1181,9 +1189,6 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
         mic.isEnabled = dictation.isListening || (composing.sending == nil && composing.waiting == nil)
         mic.text = dictation.isListening ? "Stop" : "Mic"
         mic.said = dictation.isListening ? "Stop listening" : "Speak into the draft"
-        // A draft taller than its box scrolls, so all of it can be read before sending.
-        let tall = draft.sizeThatFits(CGSize(width: draft.bounds.width, height: .greatestFiniteMagnitude)).height
-        draft.isScrollEnabled = draft.bounds.width > 0 && tall > 120
 
         if live {
             bar.set(
@@ -1192,7 +1197,7 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
         } else if composing.ended {
             bar.set("Ended", "Final screen · read only")
         } else if old {
-            bar.set("Not live", lastLive.map { "last seen \(Look.time($0))" } ?? composing.status, attention: true)
+            bar.set("Not live", composing.status, attention: true)
         } else {
             bar.set("Wait", composing.status)
         }
@@ -1461,14 +1466,13 @@ extension WatchController {
         }
         func check(_ control: Bool, hidden: Bool = false) async throws {
             let expected = control ? "Live · You have control" : "Live · Read only"
-            func says(_ view: UIView) -> Bool {
-                view.accessibilityLabel == expected || view.subviews.contains(where: says)
-            }
             try await wait("cursor for \(expected), hidden=\(hidden)") {
                 let count = pixels()
                 return hidden ? count == 0 : (control ? count == area : count > 0 && count < area / 2)
             }
-            guard says(strip), composing.controller == control, composing.free else {
+            let role = control ? "you have control" : "read only"
+            guard !bar.isHidden, bar.accessibilityLabel?.hasSuffix(" · \(role)") == true,
+                  composing.controller == control, composing.free else {
                 throw Failure(why: "\(expected): \(composing.status)")
             }
         }
@@ -1506,6 +1510,11 @@ extension WatchController {
         fputs("watch: cut\n", stderr)
         try await wait("loss") { !composing.connected }
         try await wait("stale cursor to disappear") { pixels() == 0 }
+        view.layoutIfNeeded()
+        guard scroll.bounds.height >= 44, !strip.isHidden, strip.superview?.isHidden == false,
+              bar.accessibilityLabel == "Not live. \(composing.status)" else {
+            throw Failure(why: "Offline draft: \(scroll.bounds.height) pt for Back, hidden status: \(strip.isHidden)")
+        }
         guard !composing.free, !composing.controller else {
             throw Failure(why: "stale cursor or control")
         }
