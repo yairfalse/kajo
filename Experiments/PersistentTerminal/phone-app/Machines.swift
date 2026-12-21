@@ -1018,13 +1018,14 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
         let width = (painted.width - 2 * TerminalView.margin) * well.zoomScale
         guard width > 0 else { return }
         let left = well.contentOffset.x - margin
-        let from = min(1, max(0, left / width))
-        let to = min(1, max(0, (left + well.bounds.width) / width))
-        span.set(from, to)
-        let (first, last) = (
-            min(grid.columns, Int((from * CGFloat(grid.columns)).rounded(.down)) + 1),
-            max(1, Int((to * CGFloat(grid.columns)).rounded(.up)))
-        )
+        let from = min(width, max(0, left))
+        let to = min(width, max(0, left + well.bounds.width))
+        span.set(from / width, to / width)
+        // Divide by the cell width directly. Normalizing first can round
+        // an exact cell edge down into the preceding column.
+        let cell = width / CGFloat(grid.columns)
+        let first = min(grid.columns, Int((from / cell).rounded(.down)) + 1)
+        let last = min(grid.columns, max(1, Int((to / cell).rounded(.up))))
         let all = first <= 1 && last >= grid.columns
         caption.set(all ? "all \(grid.columns) columns" : "cols \(first)–\(last) of \(grid.columns)")
     }
@@ -1055,7 +1056,7 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
     @objc private func closer(_ tap: UITapGestureRecognizer) {
         let whole = well.minimumZoomScale
         guard whole < 1 else { return }
-        if well.zoomScale > whole + 0.01 {
+        if well.zoomScale > whole {
             zoom = .whole
             well.setZoomScale(whole, animated: false)
             follows = true
@@ -1244,10 +1245,13 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
         guard composing.free else { return }
         dictation.stop()
         revealingOutcome = false
-        composing.ask(intent, id: WatchController.freshID(), act: shared.act)
+        var admitted = false
+        composing.ask(intent, id: WatchController.freshID()) { [shared] action in
+            try shared.act(action)
+            admitted = true
+        }
         refresh()
-        if case .key = intent, composing.controller { return }
-        reportOutcome()
+        if !admitted { reportOutcome() }
     }
 
     /// The keyboard is up, or the draft grew.
@@ -1525,13 +1529,17 @@ extension WatchController {
         }
         try await check(false)
         try await rotate(landscape: true)
+        try await wait("landscape software keyboard") {
+            self.view.keyboardLayoutGuide.layoutFrame.height > self.view.safeAreaInsets.bottom + 44
+        }
         scroll.setContentOffset(.zero, animated: false)
         let tab = Composing.Intent.key(name: "tab", said: "Tab")
         ask(tab)
         try await wait("busy writer") { composing.outcome.contains("Another device has control") }
         view.layoutIfNeeded()
         let receipt = outcome.convert(outcome.bounds, to: scroll)
-        guard scroll.bounds.intersection(receipt).height >= min(20, receipt.height), receipt.height > 0 else {
+        guard view.keyboardLayoutGuide.layoutFrame.height > view.safeAreaInsets.bottom + 44,
+              scroll.bounds.intersection(receipt).height >= min(20, receipt.height), receipt.height > 0 else {
             throw Failure(why: "Control refusal offscreen: \(receipt), viewport \(scroll.bounds)")
         }
         try await rotate(landscape: false)
