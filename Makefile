@@ -164,7 +164,8 @@ phone-app: phone-logic-test
 
 # Runs the phone app's self-test in an iPhone simulator, against a local sshd and host
 # (the ignored live test). Boots the first available iPhone unless KAJO_SIMULATOR names
-# one, and leaves it running.
+# one, and leaves it running. The landscape check needs the software keyboard:
+# in Simulator, turn off I/O > Keyboard > Connect Hardware Keyboard.
 .PHONY: phone-test
 phone-test: phone-app
 	@test -n "$(KAJO_VT_LIB_DIR)" || { echo 'Provision .build/persistent-vt with the verified engine first.' >&2; exit 2; }

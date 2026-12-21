@@ -1021,13 +1021,22 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
         let from = min(width, max(0, left))
         let to = min(width, max(0, left + well.bounds.width))
         span.set(from / width, to / width)
-        // Divide by the cell width directly. Normalizing first can round
-        // an exact cell edge down into the preceding column.
-        let cell = width / CGFloat(grid.columns)
-        let first = min(grid.columns, Int((from / cell).rounded(.down)) + 1)
-        let last = min(grid.columns, max(1, Int((to / cell).rounded(.up))))
+        let (first, last) = visibleColumns(from: from, to: to, width: width, count: grid.columns)
         let all = first <= 1 && last >= grid.columns
         caption.set(all ? "all \(grid.columns) columns" : "cols \(first)–\(last) of \(grid.columns)")
+    }
+
+    private func visibleColumns(from: CGFloat, to: CGFloat, width: CGFloat, count: Int) -> (Int, Int) {
+        let cell = width / CGFloat(count)
+        func edge(_ x: CGFloat) -> CGFloat {
+            let position = x / cell
+            let nearest = position.rounded()
+            // Pixel-aligned edges can land a few floating-point steps to
+            // either side of a cell after converting to points and zooming.
+            return abs(position - nearest) <= 8 * CGFloat(count).ulp ? nearest : position
+        }
+        return (min(count, Int(edge(from).rounded(.down)) + 1),
+                min(count, max(1, Int(edge(to).rounded(.up)))))
     }
 
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
@@ -1473,6 +1482,15 @@ extension WatchController {
     }
 
     private func checkControl(released: String) async throws {
+        // A 3x screen, 23-pixel cells and an 18-pixel margin. Count a
+        // partial cell on either side, but never one exactly offscreen.
+        let width: CGFloat = 80 * (23.0 / 3)
+        let left: CGFloat = 179.0 / 3 - 6
+        let right: CGFloat = 340.0 / 3 - 6
+        guard visibleColumns(from: left, to: right, width: width, count: 80) == (8, 14),
+              visibleColumns(from: left - 1.0 / 3, to: right + 1.0 / 3, width: width, count: 80) == (7, 15) else {
+            throw Failure(why: "Incorrect column range at a cell edge")
+        }
         var announcements: [String] = []
         let post = announceControl
         announceControl = { announcements.append($0); post($0) }
@@ -1529,7 +1547,7 @@ extension WatchController {
         }
         try await check(false)
         try await rotate(landscape: true)
-        try await wait("landscape software keyboard") {
+        try await wait("landscape software keyboard (Simulator: disconnect the hardware keyboard)") {
             self.view.keyboardLayoutGuide.layoutFrame.height > self.view.safeAreaInsets.bottom + 44
         }
         scroll.setContentOffset(.zero, animated: false)
