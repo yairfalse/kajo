@@ -774,18 +774,22 @@ impl Deck {
         Ok(())
     }
 
+    fn close_button(&self, id: PaneId) -> Option<gtk::Button> {
+        self.panes
+            .borrow()
+            .iter()
+            .find(|pane| pane.id == id)?
+            .close
+            .upgrade()
+    }
+
     /// Remove a pane: the model decides which pane takes focus, and the
     /// tab keeps its place when its other pane remains.
     fn close_pane(&self, id: PaneId) {
         let Some(terminal) = self.terminal_of(id) else {
             return;
         };
-        let close = self
-            .panes
-            .borrow()
-            .iter()
-            .find(|pane| pane.id == id)
-            .and_then(|pane| pane.close.upgrade());
+        let close = self.close_button(id);
         let next = self.model.borrow_mut().close(id);
         self.panes.borrow_mut().retain(|pane| pane.id != id);
         if let Some(page) = terminal.parent().and_downcast::<gtk::Paned>() {
@@ -808,6 +812,10 @@ impl Deck {
             }
             if page.start_child().is_none() {
                 self.widget.remove_page(self.widget.page_num(&page));
+            } else if next.is_none() && self.widget.page_num(&page) == self.widget.current_page() {
+                // Closing the inactive half keeps the model's active pane,
+                // but clicking × took GTK focus away from its terminal.
+                self.focus();
             }
         }
         if let Some(next) = next.and_then(|next| self.terminal_of(next)) {
@@ -965,13 +973,7 @@ impl Deck {
         let Some(id) = self.active_id() else {
             return;
         };
-        let button = self
-            .panes
-            .borrow()
-            .iter()
-            .find(|pane| pane.id == id)
-            .and_then(|pane| pane.close.upgrade());
-        if let Some(button) = button {
+        if let Some(button) = self.close_button(id) {
             button.emit_clicked();
         }
     }
@@ -1664,6 +1666,11 @@ mod tests {
             deck.start(&window, split, &status, shell(), Some(page.clone()))
                 .unwrap();
             let d = deck.panes.borrow().last().unwrap().id;
+            let survivor = deck.terminal_of(d).unwrap();
+            // Clicking the other pane's × takes focus before confirmation.
+            let close = deck.close_button(b).unwrap();
+            assert!(close.grab_focus());
+            close.set_sensitive(false);
             deck.close_pane(b);
             assert_eq!(model_order(), [c, d, a]);
             assert_eq!(notebook_order(), model_order());
@@ -1673,6 +1680,11 @@ mod tests {
                 "the split moved to the owner's side of the page"
             );
             assert!(page.end_child().is_none());
+            assert_eq!(
+                gtk::prelude::GtkWindowExt::focus(&window).as_ref(),
+                Some(survivor.upcast_ref()),
+                "closing the other pane must leave the shell ready to type"
+            );
             window.close();
         });
     }
