@@ -755,9 +755,11 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
     private let to = Note("", font: Look.mono(11))
     private let draftBox = UIView()
     private let draft = UITextView()
+    private lazy var preferredHeight = draft.heightAnchor.constraint(equalToConstant: 44)
     private var keyRow = UIStackView()
     private var inputRow = UIStackView()
     private let outcome = Note("", edge: Look.quiet)
+    private var revealingOutcome = false
     private let write = Press("Write a follow-up", .sun)
     private let send = Press("Send", .go)
     private let retry = Press("Try now", .outline)
@@ -792,6 +794,7 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
 
     /// A terminal is on Ink.
     override var onPaper: Bool { false }
+    override var scrollsIndex: Bool { true }
 
     /// Over a draft the swipe from the edge does nothing: it would leave the terminal
     /// and lose the draft, where the way back on the screen only closes the draft.
@@ -821,6 +824,7 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
         well.accessibilityLabel = "The terminal's screen"
         well.pinchGestureRecognizer?.addTarget(self, action: #selector(handled(_:)))
         well.panGestureRecognizer.addTarget(self, action: #selector(handled(_:)))
+        scroll.panGestureRecognizer.addTarget(self, action: #selector(handled(_:)))
         let twice = UITapGestureRecognizer(target: self, action: #selector(closer(_:)))
         twice.numberOfTapsRequired = 2
         well.addGestureRecognizer(twice)
@@ -850,7 +854,8 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
         draft.tintColor = Look.signal
         draft.backgroundColor = .clear
         draft.textContainerInset = UIEdgeInsets(top: 10, left: 0, bottom: 10, right: 8)
-        draft.isScrollEnabled = false
+        preferredHeight.priority = .defaultHigh
+        preferredHeight.isActive = true
         draft.autocapitalizationType = .none
         draft.autocorrectionType = .no
         draft.smartQuotesType = .no
@@ -915,7 +920,9 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
         add(keyRow)
         addAction(write)
         addAction(inputRow)
-        scroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
+        let roomForBack = scroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 44)
+        roomForBack.priority = UILayoutPriority(999)
+        roomForBack.isActive = true
 
         terminal.resized = { [weak self] size in self?.fit(size) }
         NotificationCenter.default.addObserver(
@@ -949,9 +956,11 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
+        defer { if revealingOutcome { revealOutcome() } }
         if writing, draft.bounds.width > 0 {
             let tall = draft.sizeThatFits(CGSize(width: draft.bounds.width, height: .greatestFiniteMagnitude)).height
-            draft.isScrollEnabled = tall > draft.bounds.height + 0.5
+            let wanted = min(120, max(44, ceil(tall)))
+            if preferredHeight.constant != wanted { preferredHeight.constant = wanted }
         }
         guard painted.width > 0, well.bounds.width > 0 else { return }
         // The hint must not depend on the zoom it leaves room for.
@@ -999,30 +1008,22 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
         well.contentOffset = CGPoint(
             x: min(well.contentOffset.x, max(0, well.contentSize.width - well.bounds.width)),
             y: follows ? min(max(0, below - well.bounds.height), most) : min(well.contentOffset.y, most))
-        sharpen()
         columnsInView()
-    }
-
-    /// The screen is drawn again for the size it is shown at, so its type is as sharp
-    /// small or large as at its own size: a scaled picture of type is soft.
-    private func sharpen() {
-        let wanted = UIScreen.main.scale * well.zoomScale
-        guard abs(terminal.contentScaleFactor - wanted) > 0.001 else { return }
-        terminal.contentScaleFactor = wanted
-        terminal.setNeedsDisplay()
     }
 
     /// Says which of the host's columns are in view.
     private func columnsInView() {
-        guard let grid, well.contentSize.width > 0 else { return }
-        let (from, to) = (
-            well.contentOffset.x / well.contentSize.width,
-            (well.contentOffset.x + well.bounds.width) / well.contentSize.width
-        )
+        guard let grid, grid.columns > 0 else { return }
+        let margin = TerminalView.margin * well.zoomScale
+        let width = (painted.width - 2 * TerminalView.margin) * well.zoomScale
+        guard width > 0 else { return }
+        let left = well.contentOffset.x - margin
+        let from = min(1, max(0, left / width))
+        let to = min(1, max(0, (left + well.bounds.width) / width))
         span.set(from, to)
         let (first, last) = (
-            max(1, Int((from * CGFloat(grid.columns)).rounded(.down)) + 1),
-            min(grid.columns, Int((to * CGFloat(grid.columns)).rounded(.down)))
+            min(grid.columns, Int((from * CGFloat(grid.columns)).rounded(.down)) + 1),
+            max(1, Int((to * CGFloat(grid.columns)).rounded(.up)))
         )
         let all = first <= 1 && last >= grid.columns
         caption.set(all ? "all \(grid.columns) columns" : "cols \(first)–\(last) of \(grid.columns)")
@@ -1035,6 +1036,8 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
     /// A pinch or a pan by hand: the size and the place are the person's from here.
     @objc private func handled(_ gesture: UIGestureRecognizer) {
         guard gesture.state == .began else { return }
+        revealingOutcome = false
+        if gesture === scroll.panGestureRecognizer { return }
         follows = false
     }
 
@@ -1044,7 +1047,7 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
 
     func scrollViewDidEndZooming(_ scrollView: UIScrollView, with view: UIView?, atScale scale: CGFloat) {
         guard scrollView === well else { return }
-        zoom = scale <= well.minimumZoomScale + 0.01 ? .whole : .chosen(scale)
+        zoom = scale <= well.minimumZoomScale ? .whole : .chosen(scale)
         settle()
     }
 
@@ -1167,7 +1170,7 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
         show(heading, !writing)
         show(columns, !writing)
         // Failure details can wrap in the scrollable body, unlike the bar.
-        show(strip, !writing || !live)
+        show(strip, !writing || !live || composing.needsDeliveryReview)
         show(stale, old)
         show(looking, !writing && live && !composing.controller)
         for part in [draftTitle, to, keyRow, inputRow] as [UIView] { show(part, writing) }
@@ -1190,7 +1193,9 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
         mic.text = dictation.isListening ? "Stop" : "Mic"
         mic.said = dictation.isListening ? "Stop listening" : "Speak into the draft"
 
-        if live {
+        if composing.needsDeliveryReview {
+            bar.set("Check", "Delivery uncertain", attention: true)
+        } else if live {
             bar.set(
                 composing.controller ? "Write" : "Live",
                 "\(size) · \(composing.controller ? "you have control" : "read only")")
@@ -1201,6 +1206,25 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
         } else {
             bar.set("Wait", composing.status)
         }
+    }
+
+    /// Keep the start of a new receipt in view through keyboard and rotation
+    /// layout changes. A pan returns control to the reader.
+    private func revealOutcome() {
+        guard !outcome.text.isEmpty, scroll.bounds.height > 0 else { return }
+        scroll.layoutIfNeeded()
+        let rect = outcome.convert(outcome.bounds, to: scroll)
+        let y = max(0, min(rect.minY, rect.maxY - scroll.bounds.height))
+        if !scroll.bounds.contains(rect), abs(y - scroll.contentOffset.y) > 0.5 {
+            scroll.setContentOffset(CGPoint(x: 0, y: y), animated: false)
+        }
+    }
+
+    private func reportOutcome() {
+        guard !composing.outcome.isEmpty, composing.sending == nil, composing.waiting == nil else { return }
+        revealingOutcome = true
+        view.setNeedsLayout()
+        UIAccessibility.post(notification: .announcement, argument: composing.outcome)
     }
 
     /// What the way back calls the screen before this one.
@@ -1219,8 +1243,11 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
     private func ask(_ intent: Composing.Intent) {
         guard composing.free else { return }
         dictation.stop()
+        revealingOutcome = false
         composing.ask(intent, id: WatchController.freshID(), act: shared.act)
         refresh()
+        if case .key = intent, composing.controller { return }
+        reportOutcome()
     }
 
     /// The keyboard is up, or the draft grew.
@@ -1292,6 +1319,7 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
 
     /// An event from the session thread, on the main thread.
     private func take(_ event: SessionEvent) {
+        let previous = composing.outcome
         let clear = composing.take(
             event, draft: draft.text ?? "", inFront: UIApplication.shared.applicationState != .background,
             id: WatchController.freshID(), act: shared.act)
@@ -1307,6 +1335,7 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
             shared.turn.decide(composing.again)
         }
         refresh()
+        if composing.outcome != previous { reportOutcome() }
     }
 
     /// The session thread is about to attach again.
@@ -1481,15 +1510,31 @@ extension WatchController {
             throw Failure(why: "First live screen did not save its shortcut")
         }
         guard terminal.model.paints.isEmpty else { throw Failure(why: "Normal use retained paint timings") }
+        func rotate(landscape: Bool) async throws {
+            guard let scene = view.window?.windowScene else { throw Failure(why: "No simulator scene") }
+            scene.requestGeometryUpdate(.iOS(interfaceOrientations: landscape ? .landscapeRight : .portrait))
+            try await wait("simulator rotation") {
+                (self.view.bounds.width > self.view.bounds.height) == landscape && self.transitionCoordinator == nil
+            }
+            view.layoutIfNeeded()
+        }
         startWriting()
         view.layoutIfNeeded()
         guard (keyButtons + [enter]).allSatisfy({ $0.bounds.width >= 44 && $0.bounds.height >= 44 }) else {
             throw Failure(why: "Terminal key target smaller than 44 points")
         }
         try await check(false)
+        try await rotate(landscape: true)
+        scroll.setContentOffset(.zero, animated: false)
         let tab = Composing.Intent.key(name: "tab", said: "Tab")
         ask(tab)
         try await wait("busy writer") { composing.outcome.contains("Another device has control") }
+        view.layoutIfNeeded()
+        let receipt = outcome.convert(outcome.bounds, to: scroll)
+        guard scroll.bounds.intersection(receipt).height >= min(20, receipt.height), receipt.height > 0 else {
+            throw Failure(why: "Control refusal offscreen: \(receipt), viewport \(scroll.bounds)")
+        }
+        try await rotate(landscape: false)
         try await check(false)
         fputs("watch: busy\n", stderr)
         try await wait("desk release") { FileManager.default.fileExists(atPath: released) }

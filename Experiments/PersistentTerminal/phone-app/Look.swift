@@ -433,6 +433,9 @@ class Page: UIViewController {
     /// terminal's is on Ink.
     var onPaper: Bool { true }
 
+    /// The terminal needs its scroll area even above a landscape keyboard.
+    var scrollsIndex: Bool { false }
+
     override var preferredStatusBarStyle: UIStatusBarStyle { onPaper ? .darkContent : .lightContent }
 
     override func viewDidLoad() {
@@ -447,36 +450,45 @@ class Page: UIViewController {
         foot.spacing = 10
         way.addTarget(self, action: #selector(wayBack), for: .touchUpInside)
         way.isHidden = true
+        if scrollsIndex { add(index) }
         add(way)
         // The status line's ground runs on to the bottom edge of the phone.
         let under = UIView()
         under.backgroundColor = Look.bar
-        for part in [index, scroll, foot, under, bar] as [UIView] {
+        for part in [scroll, foot, under, bar] as [UIView] {
             part.translatesAutoresizingMaskIntoConstraints = false
             view.addSubview(part)
         }
         body.translatesAutoresizingMaskIntoConstraints = false
         scroll.addSubview(body)
         let safe = view.safeAreaLayoutGuide
+        if scrollsIndex {
+            scroll.topAnchor.constraint(equalTo: safe.topAnchor).isActive = true
+        } else {
+            index.translatesAutoresizingMaskIntoConstraints = false
+            view.addSubview(index)
+            NSLayoutConstraint.activate([
+                index.topAnchor.constraint(equalTo: safe.topAnchor, constant: 8),
+                index.leadingAnchor.constraint(equalTo: safe.leadingAnchor, constant: Look.margin),
+                index.trailingAnchor.constraint(equalTo: safe.trailingAnchor, constant: -Look.margin),
+                scroll.topAnchor.constraint(equalTo: index.bottomAnchor, constant: 4),
+            ])
+        }
         NSLayoutConstraint.activate([
-            index.topAnchor.constraint(equalTo: safe.topAnchor, constant: 8),
-            index.leadingAnchor.constraint(equalTo: safe.leadingAnchor, constant: Look.margin),
-            index.trailingAnchor.constraint(equalTo: safe.trailingAnchor, constant: -Look.margin),
-            scroll.topAnchor.constraint(equalTo: index.bottomAnchor, constant: 4),
             under.topAnchor.constraint(equalTo: bar.topAnchor),
             under.bottomAnchor.constraint(equalTo: view.bottomAnchor),
             under.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             under.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             scroll.leadingAnchor.constraint(equalTo: safe.leadingAnchor),
             scroll.trailingAnchor.constraint(equalTo: safe.trailingAnchor),
-            scroll.bottomAnchor.constraint(equalTo: foot.topAnchor, constant: -8),
+            scroll.bottomAnchor.constraint(equalTo: foot.topAnchor, constant: scrollsIndex ? -2 : -8),
             body.topAnchor.constraint(equalTo: scroll.contentLayoutGuide.topAnchor),
             body.bottomAnchor.constraint(equalTo: scroll.contentLayoutGuide.bottomAnchor, constant: -8),
             body.leadingAnchor.constraint(equalTo: scroll.frameLayoutGuide.leadingAnchor),
             body.trailingAnchor.constraint(equalTo: scroll.frameLayoutGuide.trailingAnchor),
             foot.leadingAnchor.constraint(equalTo: safe.leadingAnchor, constant: Look.margin),
             foot.trailingAnchor.constraint(equalTo: safe.trailingAnchor, constant: -Look.margin),
-            foot.bottomAnchor.constraint(equalTo: bar.topAnchor, constant: -10),
+            foot.bottomAnchor.constraint(equalTo: bar.topAnchor, constant: scrollsIndex ? -2 : -10),
             bar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             bar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             bar.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor),
