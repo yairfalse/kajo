@@ -3,7 +3,7 @@
 //! attention; this file owns the widgets and the PTYs, tells the model what
 //! happened and draws what it says.
 
-use crate::terminal_settings;
+use crate::{screen, terminal_settings};
 use gtk::{gdk, gio, glib, prelude::*};
 use kajo::attention::{AttentionSignal, ATTENTION_TOKEN_ENV};
 use kajo::context::Source;
@@ -37,7 +37,7 @@ pub struct Deck {
 type Panes = Rc<RefCell<Vec<Pane>>>;
 /// A callback the window sets once.
 type Slot<F> = RefCell<Option<Box<F>>>;
-type FocusFn = dyn Fn(&vte::Terminal);
+type FocusFn = dyn Fn(&gtk::Widget);
 type ExitFn = dyn Fn(&str, Option<u8>);
 type AppearanceFn = dyn Fn(&Preferences);
 type PaneFocus = Rc<Slot<FocusFn>>;
@@ -48,7 +48,7 @@ pub type SourceRoute = (String, Source);
 /// What GTK holds for one pane; everything else is in the model.
 struct Pane {
     id: PaneId,
-    terminal: glib::WeakRef<vte::Terminal>,
+    terminal: glib::WeakRef<gtk::Widget>,
     /// The pane's title in its tab, beside its attention mark and close button.
     title: glib::WeakRef<gtk::Label>,
     mark: glib::WeakRef<gtk::Box>,
@@ -102,7 +102,7 @@ impl WorkspaceLayout {
 }
 
 pub struct SelectedCommit {
-    pub terminal: vte::Terminal,
+    pub terminal: gtk::Widget,
     pub worktree: String,
     pub hash: String,
 }
@@ -194,7 +194,7 @@ impl Deck {
         }
     }
 
-    fn id_of(&self, terminal: &vte::Terminal) -> Option<PaneId> {
+    fn id_of(&self, terminal: &gtk::Widget) -> Option<PaneId> {
         self.panes
             .borrow()
             .iter()
@@ -202,7 +202,7 @@ impl Deck {
             .map(|pane| pane.id)
     }
 
-    fn terminal_of(&self, id: PaneId) -> Option<vte::Terminal> {
+    fn terminal_of(&self, id: PaneId) -> Option<gtk::Widget> {
         self.panes
             .borrow()
             .iter()
@@ -214,12 +214,12 @@ impl Deck {
     /// The tab's owner for a notebook page.
     fn page_owner(&self, page: &gtk::Widget) -> Option<PaneId> {
         let page = page.downcast_ref::<gtk::Paned>()?;
-        let owner = page.start_child().and_downcast::<vte::Terminal>()?;
+        let owner = page.start_child()?;
         self.id_of(&owner)
     }
 
     /// The pane to focus when `page` is shown.
-    fn page_pane(&self, page: &gtk::Widget) -> Option<vte::Terminal> {
+    fn page_pane(&self, page: &gtk::Widget) -> Option<gtk::Widget> {
         let owner = self.page_owner(page)?;
         let preferred = {
             let model = self.model.borrow();
@@ -586,7 +586,7 @@ impl Deck {
         let launcher = Rc::new(Cell::new(None));
         self.panes.borrow_mut().push(Pane {
             id,
-            terminal: terminal.downgrade(),
+            terminal: terminal.upcast_ref::<gtk::Widget>().downgrade(),
             title: label.downgrade(),
             mark: mark.downgrade(),
             close: close.downgrade(),
@@ -625,7 +625,7 @@ impl Deck {
                 deck.model.borrow_mut().activate(id);
                 deck.render();
                 if let Some(callback) = deck.on_focus.borrow().as_ref() {
-                    callback(terminal);
+                    callback(terminal.upcast_ref());
                 };
             }
         });
@@ -801,7 +801,7 @@ impl Deck {
                     tabs.remove(&row);
                 }
             }
-            if page.start_child().as_ref() == Some(terminal.upcast_ref()) {
+            if page.start_child().as_ref() == Some(&terminal) {
                 page.set_start_child(gtk::Widget::NONE);
                 if let Some(peer) = page.end_child() {
                     page.set_end_child(gtk::Widget::NONE);
@@ -824,19 +824,26 @@ impl Deck {
         self.render();
     }
 
-    pub fn active(&self) -> Option<vte::Terminal> {
+    fn pane_around(&self, focus: &gtk::Widget) -> Option<gtk::Widget> {
+        self.panes
+            .borrow()
+            .iter()
+            .filter_map(|pane| pane.terminal.upgrade())
+            .find(|terminal| terminal == focus || focus.is_ancestor(terminal))
+    }
+
+    pub fn active(&self) -> Option<gtk::Widget> {
         let page = self.widget.nth_page(self.widget.current_page())?;
-        if let Some(terminal) = self
+        let focus = self
             .widget
             .root()
             .and_downcast::<gtk::Window>()
-            .and_then(|window| gtk::prelude::GtkWindowExt::focus(&window))
-            .and_downcast::<vte::Terminal>()
+            .and_then(|window| gtk::prelude::GtkWindowExt::focus(&window));
+        // A pane can hold the focused widget rather than be it.
+        focus
+            .and_then(|focus| self.pane_around(&focus))
             .filter(|terminal| terminal.parent().as_ref() == Some(&page))
-        {
-            return Some(terminal);
-        }
-        self.page_pane(&page)
+            .or_else(|| self.page_pane(&page))
     }
 
     fn active_id(&self) -> Option<PaneId> {
@@ -903,7 +910,7 @@ impl Deck {
         });
     }
 
-    pub fn on_pane_focus(&self, callback: impl Fn(&vte::Terminal) + 'static) {
+    pub fn on_pane_focus(&self, callback: impl Fn(&gtk::Widget) + 'static) {
         self.on_focus.replace(Some(Box::new(callback)));
     }
 
@@ -912,7 +919,7 @@ impl Deck {
     }
 
     /// The terminal a publication's pane token names.
-    pub fn pane(&self, token: &str) -> Option<vte::Terminal> {
+    pub fn pane(&self, token: &str) -> Option<gtk::Widget> {
         let id = self.model.borrow().pane_by_token(token)?.id;
         self.terminal_of(id)
     }
@@ -922,7 +929,7 @@ impl Deck {
         Some(self.model.borrow().pane(id)?.pane_token.clone())
     }
 
-    pub fn activate(&self, terminal: &vte::Terminal) -> bool {
+    pub fn activate(&self, terminal: &gtk::Widget) -> bool {
         let Some(id) = self.id_of(terminal) else {
             return false;
         };
@@ -978,7 +985,7 @@ impl Deck {
         }
     }
 
-    pub fn is_active(&self, terminal: &vte::Terminal) -> bool {
+    pub fn is_active(&self, terminal: &gtk::Widget) -> bool {
         self.active().as_ref() == Some(terminal)
     }
 
@@ -1043,11 +1050,7 @@ impl Deck {
 
     pub fn zoom(&self, step: Option<i32>) {
         if let Some(terminal) = self.active() {
-            let size = self.preferences.borrow().font_size;
-            let scale = step.map_or(1.0, |step| {
-                (terminal.font_scale() * size + f64::from(step)).clamp(8.0, 48.0) / size
-            });
-            terminal.set_font_scale(scale);
+            screen::zoom(&terminal, self.preferences.borrow().font_size, step);
         }
     }
 
@@ -1058,7 +1061,7 @@ impl Deck {
     pub fn set_preferences(&self, preferences: Preferences) {
         for pane in self.panes.borrow().iter() {
             if let Some(terminal) = pane.terminal.upgrade() {
-                terminal_settings::apply(&terminal, &preferences);
+                screen::apply(&terminal, &preferences);
             }
         }
         if let Some(callback) = self.on_appearance.borrow().as_ref() {
@@ -1104,7 +1107,7 @@ impl Deck {
             .collect()
     }
 
-    pub fn session_tab(&self, row: &WorkSession) -> Option<vte::Terminal> {
+    pub fn session_tab(&self, row: &WorkSession) -> Option<gtk::Widget> {
         if row.pid <= 0 || row.liveness != "active" || row.pid_check != "alive" {
             return None;
         }
@@ -1125,7 +1128,7 @@ impl Deck {
             .is_some_and(|terminal| self.activate(&terminal))
     }
 
-    pub fn active_worktree(&self) -> Result<(vte::Terminal, String)> {
+    pub fn active_worktree(&self) -> Result<(gtk::Widget, String)> {
         let terminal = self
             .active()
             .ok_or_else(|| Error::new("Open a terminal in a registered worktree."))?;
@@ -1145,11 +1148,11 @@ impl Deck {
         self.source_route(&terminal)
     }
 
-    fn source_route(&self, terminal: &vte::Terminal) -> Option<SourceRoute> {
+    fn source_route(&self, terminal: &gtk::Widget) -> Option<SourceRoute> {
         // A child can publish using its pane token before VTE delivers the
         // spawn callback. Require an attached, accepting pane here; only
         // live navigation needs the PID reported by that callback.
-        if !terminal.is_input_enabled() || terminal.parent().is_none() {
+        if !screen::accepts_input(terminal) || terminal.parent().is_none() {
             return None;
         }
         let id = self.id_of(terminal)?;
@@ -1166,7 +1169,7 @@ impl Deck {
 
     /// The live shells of `workspace`, most recently focused first, with
     /// their source IDs and the titles Return shows.
-    pub fn live_workspace_panes(&self, workspace: &str) -> Vec<(vte::Terminal, String, String)> {
+    pub fn live_workspace_panes(&self, workspace: &str) -> Vec<(gtk::Widget, String, String)> {
         let model = self.model.borrow();
         model
             .live_panes()
@@ -1187,12 +1190,12 @@ impl Deck {
             .collect()
     }
 
-    pub fn focus_live_workspace_pane(&self, terminal: &vte::Terminal, workspace: &str) -> bool {
+    pub fn focus_live_workspace_pane(&self, terminal: &gtk::Widget, workspace: &str) -> bool {
         self.workspace_for(terminal, true).as_deref() == Some(workspace) && self.activate(terminal)
     }
 
     /// The workspace of `terminal`; with `live`, only once its shell has started.
-    fn workspace_for(&self, terminal: &vte::Terminal, live: bool) -> Option<String> {
+    fn workspace_for(&self, terminal: &gtk::Widget, live: bool) -> Option<String> {
         let started = self.panes.borrow().iter().find_map(|pane| {
             (pane.terminal.upgrade().as_ref() == Some(terminal))
                 .then(|| (pane.id, pane.child_pid.get().is_some()))
@@ -1227,7 +1230,7 @@ impl Deck {
             .collect()
     }
 
-    pub fn child_directory(&self, terminal: &vte::Terminal) -> Option<PathBuf> {
+    pub fn child_directory(&self, terminal: &gtk::Widget) -> Option<PathBuf> {
         let pid = self.panes.borrow().iter().find_map(|pane| {
             (pane.terminal.upgrade().as_ref() == Some(terminal))
                 .then(|| pane.child_pid.get())
@@ -1252,8 +1255,7 @@ impl Deck {
 
     pub fn selected_commit(&self) -> Result<SelectedCommit> {
         let (terminal, worktree) = self.active_worktree()?;
-        let selection = terminal
-            .text_selected(vte::Format::Text)
+        let selection = screen::selected_text(&terminal)
             .ok_or_else(|| Error::new("Select a Git commit ID in the terminal first."))?;
         let hash = selection.trim();
         if !(7..=64).contains(&hash.len()) || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
@@ -1376,6 +1378,10 @@ mod tests {
     use std::time::{Duration, Instant};
 
     /// GTK command dispatch to verified widget state, not key-to-pixel time.
+    fn vte(screen: &gtk::Widget) -> &vte::Terminal {
+        screen.downcast_ref().expect("a VTE pane")
+    }
+
     #[test]
     #[ignore = "benchmark: run alone on a private display with --nocapture"]
     fn measure_workbench() {
@@ -1420,7 +1426,7 @@ mod tests {
             )
             .unwrap();
             let left = deck.active().unwrap();
-            wait(&|| !left.is_input_enabled());
+            wait(&|| !screen::accepts_input(&left));
             println!("history_pane_to_exit_us,{}", start.elapsed().as_micros());
             let page = left.parent().and_downcast::<gtk::Paned>().unwrap();
             let start = Instant::now();
@@ -1434,7 +1440,7 @@ mod tests {
             .unwrap();
             let right = deck.active().unwrap();
             assert_ne!(left, right);
-            wait(&|| right.cursor_position().1 > 100);
+            wait(&|| vte(&right).cursor_position().1 > 100);
             println!("split_to_100_rows_us,{}", start.elapsed().as_micros());
             let slow = text_manifest(
                 "slow",
@@ -1464,8 +1470,8 @@ mod tests {
             let pid = sleeper().expect("slow plugin stopped before sampling");
             println!("sample,palette_focus_us,pane_switch_us,history_search_us");
             for i in 0..20 {
-                let row = right.cursor_position().1;
-                wait(&|| right.cursor_position().1 > row);
+                let row = vte(&right).cursor_position().1;
+                wait(&|| vte(&right).cursor_position().1 > row);
                 let entries = (0..32)
                     .map(|n| Entry::new(&format!("Command {n}"), "", || {}))
                     .collect();
@@ -1479,12 +1485,12 @@ mod tests {
                 deck.focus_other();
                 assert_eq!(GtkWindowExt::focus(&window), Some(left.clone().upcast()));
                 let switch = start.elapsed();
-                find.open(left.clone());
+                find.open(&left);
                 let query = (110 + i).to_string();
                 let start = Instant::now();
                 find.probe_search(&query);
                 assert_eq!(
-                    left.text_selected(vte::Format::Text).as_deref(),
+                    screen::selected_text(&left).as_deref(),
                     Some(query.as_str())
                 );
                 let search = start.elapsed();
@@ -1542,7 +1548,7 @@ mod tests {
             assert!(focus
                 .as_ref()
                 .is_some_and(|widget| widget.is::<vte::Terminal>()));
-            assert_eq!(focus, deck.active().map(|terminal| terminal.upcast()));
+            assert_eq!(focus, deck.active());
             window.close();
         });
     }
@@ -1594,7 +1600,7 @@ mod tests {
 
             let context = glib::MainContext::default();
             let deadline = Instant::now() + Duration::from_secs(3);
-            while terminal.is_input_enabled() {
+            while screen::accepts_input(&terminal) {
                 assert!(Instant::now() < deadline, "The fixture PTY did not exit");
                 while context.pending() {
                     context.iteration(false);
@@ -1675,7 +1681,7 @@ mod tests {
             assert_eq!(model_order(), [c, d, a]);
             assert_eq!(notebook_order(), model_order());
             assert_eq!(
-                page.start_child().and_downcast::<vte::Terminal>(),
+                page.start_child(),
                 deck.terminal_of(d),
                 "the split moved to the owner's side of the page"
             );

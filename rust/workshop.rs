@@ -30,7 +30,6 @@ use std::{
     rc::Rc,
     thread,
 };
-use vte::prelude::*;
 
 pub(crate) const APP_ID: &str = "app.kajo.instrument";
 
@@ -629,7 +628,7 @@ impl Workshop {
             Some(forward) if self.find_bar.is_open() => self.find_bar.find(forward),
             _ => {
                 if let Some(terminal) = self.deck.active() {
-                    self.find_bar.open(terminal);
+                    self.find_bar.open(&terminal);
                 }
             }
         }
@@ -840,8 +839,7 @@ impl Workshop {
                 .set_text("Open a worktree shell before resolving a terminal reference.");
             return;
         };
-        let Some(reference) = terminal
-            .text_selected(vte::Format::Text)
+        let Some(reference) = crate::screen::selected_text(&terminal)
             .filter(|text| !text.is_empty() && text.len() <= 4096)
         else {
             self.panel
