@@ -28,6 +28,8 @@ SAMPLES = 20
 WARMUP = 4
 FONT = "Noto Sans Mono"
 STAMP = struct.Struct("=Q")
+# Preferences choose only the shape. Blink redraws would add frames to a timing run.
+STEADY_BAR = b"\x1b[6 q"
 OUTPUT_SOCKET = "KAJO_WAYLAND_OUTPUT_SOCKET"
 TYPING_SOCKET = "KAJO_WAYLAND_TYPING_SOCKET"
 TYPING_SHELL = "KAJO_WAYLAND_TYPING_SHELL"
@@ -52,6 +54,7 @@ KEY = re.compile(r"wl_keyboard@(\d+)\.key\(\d+, (\d+), (\d+), 1\)")
 def write_samples(path):
     if not os.isatty(1):
         raise RuntimeError("The workload needs a real PTY")
+    os.write(1, STEADY_BAR)
     with socket.socket(socket.AF_UNIX) as control:
         control.connect(path)
         while control.recv(1):
@@ -69,6 +72,7 @@ def write_all(fd, data):
 def relay_shell(path, shell):
     """Run the chosen shell on a real PTY and forward bytes without logging them."""
     original = termios.tcgetattr(0)
+    os.write(1, STEADY_BAR)
     with socket.socket(socket.AF_UNIX) as control:
         control.connect(path)
         print("Kajo typing probe. Type here and exit the shell to finish.\r", flush=True)

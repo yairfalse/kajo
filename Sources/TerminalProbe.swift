@@ -246,13 +246,14 @@ extension KajoApp {
             settings.fontSize = 22
             settings.theme = .light
             settings.cursor = .bar
+            let barStyle: CursorStyle = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? .steadyBar : .blinkBar
             settings.lineSpacing = 1.2
             settings.colors = TerminalColors(foreground: nil, background: "#E8DCC7", selection: nil, ansi: nil)
             settings.scrollbackLines = 200
             model.terminals.applyPreferences(settings)
             guard await waitFor({
                 view.font.pointSize == 22 && view.nativeBackgroundColor == settings.background
-                    && view.lineSpacing == 1.2 && view.terminalStateSnapshot().cursorStyle == .steadyBar
+                    && view.lineSpacing == 1.2 && view.terminalStateSnapshot().cursorStyle == barStyle
                     && view.process.shellPid == pid && view.terminalStateSnapshot().dimensions.rows < normalGrid.rows
             }), pressCommand("=", code: 24), pressCommand("0", code: 29), view.font.pointSize == 22 else {
                 fputs("FAIL: Applying appearance did not update the live terminal or set its zoom baseline.\n", stderr)
