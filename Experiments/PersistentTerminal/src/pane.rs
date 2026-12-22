@@ -231,6 +231,8 @@ enum Damage {
 #[derive(Default)]
 struct Frames {
     output_turns: u8,
+    last_output: Option<Instant>,
+    batch_after: Option<Instant>,
     next: Option<Instant>,
     damage: Damage,
     // Both early frames can be queued output. During a flood only,
@@ -243,13 +245,32 @@ struct Frames {
 
 impl Frames {
     const BATCH: Duration = Duration::from_micros(50);
+    const FRAME: Duration = Duration::from_millis(8);
+
+    // Let a fresh burst drain at PTY speed for three frame intervals.
+    // Neither a projection nor a single empty read restarts the allowance.
+    // These are observations, not timers: a quiet pane still blocks in poll.
+    fn observe_output(&mut self, now: Instant) {
+        if self
+            .last_output
+            .is_none_or(|last| now.duration_since(last) >= Self::FRAME * 8)
+        {
+            self.batch_after = Some(now + Self::FRAME * 3);
+        }
+        self.last_output = Some(now);
+    }
+
+    fn batch_fits(&self, now: Instant) -> bool {
+        self.batch_after.is_none_or(|start| now >= start)
+            && self.next.is_some_and(|next| now + Self::BATCH < next)
+    }
 
     fn streaming(&self, now: Instant) -> bool {
         self.output_turns >= 4
             && self.damage == Damage::Output
             && self.recheck.is_none()
             && self.late_check.is_none()
-            && self.next.is_some_and(|next| now + Self::BATCH < next)
+            && self.batch_fits(now)
     }
 
     // A repeating partial repaint suggests the same stream is still
@@ -288,7 +309,7 @@ impl Frames {
             && pty == libc::POLLIN
             && wake == 0
             && !writing
-            && self.next.is_some_and(|next| now + Self::BATCH < next)
+            && self.batch_fits(now)
     }
 
     fn timeout(&self, now: Instant, normal: i32) -> i32 {
@@ -363,6 +384,9 @@ impl Frames {
     fn ready(&mut self, now: Instant, output: bool, urgent: bool) -> bool {
         self.reserve_draw = false;
         if output {
+            if !urgent {
+                self.observe_output(now);
+            }
             self.output_turns = self.output_turns.saturating_add(1);
             self.damage = match self.damage {
                 Damage::AwaitingRead { until, .. } if now < until => Damage::AfterWrite,
@@ -385,7 +409,7 @@ impl Frames {
         self.output_turns = 0;
         self.next = match damage {
             Damage::AfterWrite if !urgent => Some(now + Self::BATCH),
-            Damage::Output if !urgent => Some(now + Duration::from_millis(8)),
+            Damage::Output if !urgent => Some(now + Self::FRAME),
             _ => None,
         };
         // Keep the absolute cap until it is reached, even if queued
@@ -855,10 +879,41 @@ mod tests {
     }
 
     #[test]
-    fn only_a_sustained_stream_can_batch_before_the_next_readable_edge() {
+    fn a_fresh_burst_drains_immediately_then_batches_until_quiet() {
         let t = Instant::now();
+        let at = |ms| t + Duration::from_millis(ms);
+        let mut frames = Frames::default();
+        let batch = |f: &Frames, now| f.can_batch(now, libc::POLLIN, 0, false);
+        assert!(frames.ready(t, true, false));
+        for ms in 1..=4 {
+            assert!(!frames.ready(at(ms), true, false));
+        }
+        assert!(!batch(&frames, at(4)));
+        assert!(!frames.streaming(at(4)));
+
+        // Projecting frames must not keep granting another fast start.
+        for ms in 5..=28 {
+            frames.ready(at(ms), true, false);
+        }
+        assert!(batch(&frames, at(28)));
+        assert!(frames.streaming(at(28)));
+        // A single dry drain isn't an idle period.
+        assert!(!frames.ready(at(29), false, false));
+        assert!(!frames.ready(at(30), true, false));
+        assert!(batch(&frames, at(30)));
+
+        assert!(frames.ready(at(110), true, false));
+        assert!(!frames.ready(at(111), true, false));
+        assert!(!batch(&frames, at(111)));
+    }
+
+    #[test]
+    fn only_a_sustained_stream_can_batch_before_the_next_readable_edge() {
+        let start = Instant::now();
+        let t = start + Duration::from_millis(32);
         let at = |us| t + Duration::from_micros(us);
         let mut frames = Frames::default();
+        assert!(frames.ready(start, true, false));
         assert!(frames.ready(t, true, false));
         assert!(!frames.ready(at(50), true, false));
         assert!(!frames.streaming(at(50)));
@@ -884,9 +939,11 @@ mod tests {
     }
 
     #[test]
-    fn short_bursts_only_wait_for_more_output_when_readable() {
-        let t = Instant::now();
+    fn after_fast_start_only_wait_for_more_output_when_readable() {
+        let start = Instant::now();
+        let t = start + Duration::from_millis(32);
         let mut frames = Frames::default();
+        assert!(frames.ready(start, true, false));
         let burst = |f: &Frames| f.can_batch(t, libc::POLLIN, 0, false);
         assert!(!burst(&frames));
         assert!(frames.ready(t, true, false));
