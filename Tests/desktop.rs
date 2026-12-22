@@ -84,6 +84,45 @@ fn direct_marked_launch_refuses_before_gtk_registration_or_display_setup() {
 }
 
 #[test]
+fn marked_terminal_launch_with_a_display_exits_without_waiting_for_a_dialog() {
+    use std::io::IsTerminal;
+
+    // Keep the test display available: with no display GTK would decline
+    // to show the dialog even if terminal detection were broken.
+    let terminal = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/ptmx")
+        .unwrap();
+    assert!(terminal.is_terminal());
+    let root = std::env::temp_dir().join(format!("kajo-refusal-{}", std::process::id()));
+    DirBuilder::new().mode(0o700).create(&root).unwrap();
+    let fixture = Fixture(root);
+    let log = fixture.0.join("error");
+    let mut app = App(Command::new(env!("CARGO_BIN_EXE_kajo-desktop"))
+        .env_remove("KAJO_DATA_DIR")
+        .env("CLAUDECODE", "kajo-fixture")
+        .env("XDG_DATA_HOME", &fixture.0)
+        .env("XDG_RUNTIME_DIR", &fixture.0)
+        .env("ZDOTDIR", &fixture.0)
+        .stdout(Stdio::null())
+        .stderr(fs::File::create(&log).unwrap())
+        .stdin(terminal)
+        .spawn()
+        .unwrap());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while app.0.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline, "Refusal waited for a dialog");
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert_eq!(app.0.wait().unwrap().code(), Some(1));
+    assert!(fs::read_to_string(log)
+        .unwrap()
+        .contains("CLAUDECODE is set"));
+    assert!(!fixture.0.join("kajo").exists());
+}
+
+#[test]
 fn desktop_accepts_publications_then_restores_workspace() {
     let root = std::env::temp_dir().join(format!("kajo-desktop-test-{}", std::process::id()));
     DirBuilder::new().mode(0o700).create(&root).unwrap();
