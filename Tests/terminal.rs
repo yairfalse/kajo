@@ -23,6 +23,9 @@ const READY_ZSHRC: &str = r#"_kajo_ready() {
     print -r -- "$PWD" >> "$KAJO_TERMINAL_TEST_STATE/ready"
 }
 zle -N zle-line-init _kajo_ready
+_kajo_answer() { : > "$KAJO_TERMINAL_TEST_STATE/answered" }
+zle -N _kajo_answer
+bindkey "\e[20~" _kajo_answer
 "#;
 
 struct Fixture(PathBuf);
@@ -118,6 +121,19 @@ fn observed(fixture: &Path, marker: &str) -> String {
     })
 }
 
+/// Press F9 until the focused shell answers. A key typed as a window or pane
+/// opens can be lost, and losing the first letter of an assignment shows up
+/// only much later. `READY_ZSHRC` binds F9 to answer and do nothing else.
+fn await_prompt(fixture: &Path) {
+    let answers = fixture.join("answered");
+    let _ = fs::remove_file(&answers);
+    wait_for("a shell that answers keys", || {
+        keys(&["key", "F9"]);
+        thread::sleep(Duration::from_millis(65));
+        answers.exists().then_some(())
+    });
+}
+
 fn start(fixture: &Path, home: &Path, data: &Path) -> (App, String) {
     let path = std::env::join_paths(
         std::iter::once(fixture.join("bin"))
@@ -160,6 +176,7 @@ fn start(fixture: &Path, home: &Path, data: &Path) -> (App, String) {
         }
     });
     keys(&["windowfocus", "--sync", &window]);
+    await_prompt(fixture);
     (app, window)
 }
 
@@ -763,6 +780,7 @@ fn real_keyboard_pty_vim_resize_and_worktree_switch() {
     );
     let left = observed(&fixture.0, "left-pane");
     keys(&["key", "ctrl+shift+d"]);
+    await_prompt(&fixture.0);
     send(
         r#"pane_side=right; print -r -- "$$:${PWD}:$KAJO_PANE_TOKEN" > "$KAJO_TERMINAL_TEST_STATE/right-pane"; stty size > "$KAJO_TERMINAL_TEST_STATE/split-before""#,
     );
@@ -1003,6 +1021,7 @@ fn real_keyboard_pty_vim_resize_and_worktree_switch() {
     );
     println!("PASS Agent Sessions resolved the reported launcher and focused its terminal");
     keys(&["key", "ctrl+shift+d"]);
+    await_prompt(&fixture.0);
     send(r#"print -r -- "$PWD" > "$KAJO_TERMINAL_TEST_STATE/beside-agent""#);
     assert_eq!(observed(&fixture.0, "beside-agent"), repo.to_str().unwrap());
     keys(&["key", "ctrl+shift+n"]);
