@@ -286,6 +286,26 @@ The cursor is a solid block when typing reaches the shell. It becomes an
 outline when the pane is unfocused, connecting, read-only or ended. The
 engine boundary does not pass on the cursor shape a program asks for.
 
+### Full-screen painting (#101)
+
+Each draw lays out a character once per style and reuses it. Neighbouring
+glyphs in one font and color are shown in one Pango call, spaced by the host's
+grid. A glyph whose ink leaves its cell, or a character made of several
+glyphs, is still clipped and drawn alone.
+
+Median of 60 draws into an image, release build, Fedora 45 on x86_64,
+Cairo, two runs each on 2026-12-22 with other light work on the machine:
+
+| Screen, 120 × 40 | Before | After |
+| --- | ---: | ---: |
+| 4,800 letters | 65–71 ms | 5.0–5.2 ms |
+| 80 letters | 1.4–1.8 ms | 1.4 ms |
+
+This is drawing time only, not the time from a key to the display. Pictures
+before and after were identical at scale 1 and 2. At scale 1.25 and 1.5 up to
+0.3% of color values differed, only with cell sizes that do not land on whole
+screen pixels: letters that fit are no longer softened by the clip there.
+
 ### Selection and clipboard
 
 This is experimental. Live GTK clipboard and pointer checks are still pending.
