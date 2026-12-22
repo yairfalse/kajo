@@ -1,3 +1,11 @@
+kajo (0.2.1-1~noble1) noble; urgency=medium
+
+  * Keep agent-marked launches from starting a shared desktop shell.
+  * Keep keyboard focus in the remaining terminal after closing a split.
+  * Add worktree reviews to Return with a live diff and saved diagnostics.
+
+ -- Yair Etziony <154441282+yairfalse@users.noreply.github.com>  Tue, 22 Dec 2026 01:22:00 +0000
+
 kajo (0.2.0-1~noble1) noble; urgency=medium
 
   * Follow the focused checkout in Git Graph and open cross-repo Projects.

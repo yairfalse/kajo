@@ -55,6 +55,8 @@ impl Inspector {
     pub(crate) fn new(layout: &gtk::Box) -> Self {
         let title = gtk::Label::new(Some("No inspection yet"));
         title.set_xalign(0.0);
+        title.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+        title.set_max_width_chars(32);
         title.set_selectable(true);
         layout.append(&title);
         let stack = gtk::Stack::new();
@@ -92,7 +94,9 @@ impl Inspector {
     pub(crate) fn present(&self, view: &ViewData, origin: Option<&vte::Terminal>) {
         self.origin
             .replace(origin.map(|terminal| terminal.downgrade()));
-        self.title.set_text(&safe(&view.title));
+        let title = safe(&view.title);
+        self.title.set_text(&title);
+        self.title.set_tooltip_text(Some(&title));
         self.tree.clear();
         self.text.buffer().set_text(&safe(&view.text));
         if let Some(root) = &view.tree {
@@ -150,32 +154,63 @@ pub(crate) struct Panel {
 }
 
 impl Panel {
+    pub(crate) fn beside(&self, surface: &gtk::Overlay) -> gtk::Paned {
+        let split = gtk::Paned::new(gtk::Orientation::Horizontal);
+        split.set_start_child(Some(surface));
+        split.set_end_child(Some(&self.layout));
+        split.set_resize_start_child(true);
+        split.set_resize_end_child(false);
+        split.set_shrink_end_child(false);
+        split.set_vexpand(true);
+        split
+    }
+
     pub(crate) fn build() -> Self {
         let layout = gtk::Box::new(gtk::Orientation::Vertical, 8);
         layout.add_css_class("kajo-instrument");
 
-        let projects = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-        let project = gtk::ComboBoxText::new();
+        // A long project name or absolute path must not force the shell
+        // out of the split. Keep the complete values in the combo model.
+        let controls = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        let row = || {
+            let line = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            controls.append(&line);
+            line
+        };
+        let selector = |label: &str| {
+            let line = row();
+            let combo = gtk::ComboBoxText::new();
+            let label = gtk::Label::new(Some(label));
+            label.set_mnemonic_widget(Some(&combo));
+            line.append(&label);
+            combo.set_hexpand(true);
+            // Constrain the closed selector, not the list of alternatives.
+            // Two paths may differ only in their middle components.
+            combo.set_popup_fixed_width(false);
+            for cell in combo.cells() {
+                if let Ok(text) = cell.downcast::<gtk::CellRendererText>() {
+                    text.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+                }
+            }
+            combo.connect_changed(|combo| combo.set_tooltip_text(combo.active_text().as_deref()));
+            line.append(&combo);
+            combo
+        };
+        let project = selector("Project");
+        let projects = row();
         let name = gtk::Entry::builder()
             .placeholder_text("New project name")
             .hexpand(true)
             .build();
-        projects.append(&gtk::Label::new(Some("Project")));
-        projects.append(&project);
         projects.append(&name);
         let add = button("Add Project", &projects);
-        layout.append(&projects);
 
-        let worktrees = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-        let repo = gtk::ComboBoxText::new();
-        repo.set_hexpand(true);
-        worktrees.append(&gtk::Label::new(Some("Worktree")));
-        worktrees.append(&repo);
+        let repo = selector("Worktree");
+        let worktrees = row();
         let register = button("Register…", &worktrees);
         let open_selected = button("Open Selected Worktree", &worktrees);
-        layout.append(&worktrees);
 
-        let inputs = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let inputs = row();
         let kind = gtk::ComboBoxText::new();
         for label in ["Git commit", "Local path", "JSON"] {
             kind.append_text(label);
@@ -187,9 +222,19 @@ impl Panel {
             .hexpand(true)
             .build();
         inputs.append(&entry);
-        let inspect = button("Inspect", &inputs);
-        let paste = button("Paste & Inspect", &inputs);
-        layout.append(&inputs);
+        let actions = row();
+        let inspect = button("Inspect", &actions);
+        let paste = button("Paste & Inspect", &actions);
+        // Keep Back and the result outside the scrollable controls at
+        // large text sizes. A person can still widen the panel by hand.
+        let scroll = gtk::ScrolledWindow::builder()
+            .child(&controls)
+            .min_content_width(320)
+            .max_content_width(400)
+            .propagate_natural_width(true)
+            .propagate_natural_height(true)
+            .build();
+        layout.append(&scroll);
 
         let back = button("Back to Terminal", &layout);
         let inspector = Inspector::new(&layout);
@@ -235,4 +280,38 @@ impl Panel {
             Err(_) => self.status.set_text("The command could not finish."),
         }
     }
+}
+
+#[test]
+fn long_names_leave_room_for_the_terminal_beside_the_inspector() {
+    gtk::test_synced(|| {
+        let panel = Panel::build();
+        let path = format!("/work/{}/repo", "long-component/".repeat(20));
+        panel.repo.append(Some(&path), &path);
+        panel.repo.set_active(Some(0));
+        panel.project.append_text(&"project ".repeat(50));
+        panel.project.set_active(Some(0));
+        panel.inspector.title.set_text(&path);
+        let terminal = gtk::Overlay::new();
+        let split = panel.beside(&terminal);
+        split.add_css_class("kajo-window");
+        let display = split.display();
+        let style = gtk::CssProvider::new();
+        let palette = kajo::theme::Palette::resolve(&Default::default());
+        style.load_from_data(&crate::chrome::css(&palette.chrome));
+        gtk::style_context_add_provider_for_display(
+            &display,
+            &style,
+            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+        split.allocate(900, 580, -1, None);
+        gtk::style_context_remove_provider_for_display(&display, &style);
+        assert!(
+            terminal.width() >= 450 && panel.layout.width() >= 320,
+            "terminal {} / inspector {} in a 900px window",
+            terminal.width(),
+            panel.layout.width()
+        );
+        assert_eq!(panel.repo.active_id().as_deref(), Some(path.as_str()));
+    });
 }

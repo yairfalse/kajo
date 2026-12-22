@@ -42,11 +42,68 @@ fn absolute_env(key: &str) -> Option<PathBuf> {
         .filter(|path| path.is_absolute())
 }
 
-fn home() -> Result<PathBuf> {
-    absolute_env("HOME").ok_or_else(|| Error::new("Kajo needs an absolute home directory."))
-}
-
 impl Locations {
+    /// Check only a desktop launch, never a publication or an individual pane.
+    /// All shells inherit the app environment. Keep the markers intact: this
+    /// is launch hygiene, not evidence that an unmarked process is a person.
+    pub fn check_desktop_launch() -> Result<()> {
+        const MARKERS: &[&str] = &[
+            "CLAUDECODE",
+            "CLAUDE_CODE_ENTRYPOINT",
+            "CLAUDE_CODE_SESSION_ID",
+            "CODEX_THREAD_ID",
+            "CODEX_SESSION_ID",
+            "PI_SESSION_ID",
+            "PI_CODING_AGENT",
+            "OPENCODE",
+            "OPENCODE_SESSION_ID",
+            "AI_AGENT",
+            "TOIMIJA_SESSION",
+            "TOIMIJA_RUN",
+            "TOIMIJA_RUN_ID",
+        ];
+        let Some(marker) = MARKERS.iter().find(|name| env::var_os(name).is_some()) else {
+            return Ok(());
+        };
+        if env::var_os("KAJO_DATA_DIR").is_some() {
+            // An explicit profile must actually be separate, even when a
+            // parent is a symlink or the filesystem ignores case.
+            // Look up the account home when HOME is absent, only for this
+            // comparison. Never treat an unknown default as proof of isolation.
+            let account = env::home_dir().filter(|path| path.is_absolute());
+            let default = Self::default_data_path(account)?;
+            let data = Self::resolve()?.data;
+            let metadata = fs::metadata(data)?;
+            let shared = |path: PathBuf| -> Result<bool> {
+                match fs::metadata(path) {
+                    Ok(other) => Ok((metadata.dev(), metadata.ino()) == (other.dev(), other.ino())),
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                        ) =>
+                    {
+                        Ok(false)
+                    }
+                    Err(error) => Err(error.into()),
+                }
+            };
+            let separate = !shared(default)?;
+            #[cfg(target_os = "linux")]
+            let separate = separate
+                && !absolute_env("XDG_RUNTIME_DIR")
+                    .map(|dir| shared(dir.join("kajo")))
+                    .transpose()?
+                    .unwrap_or(false);
+            if separate {
+                return Ok(());
+            }
+        }
+        Err(Error::new(format!(
+            "{marker} is set. Every shell in the shared Kajo desktop would inherit this agent environment. Open Kajo from your app launcher instead."
+        )))
+    }
+
     /// Where Kajo keeps its data, without creating or checking anything.
     pub fn data_path() -> Result<PathBuf> {
         if let Some(path) = env::var_os("KAJO_DATA_DIR") {
@@ -56,12 +113,18 @@ impl Locations {
             }
             return Ok(data);
         }
+        Self::default_data_path(absolute_env("HOME"))
+    }
+
+    fn default_data_path(user_dir: Option<PathBuf>) -> Result<PathBuf> {
+        let user_dir =
+            || user_dir.ok_or_else(|| Error::new("Kajo needs an absolute home directory."));
         #[cfg(target_os = "macos")]
-        return Ok(home()?.join("Library/Application Support/Kajo"));
+        return Ok(user_dir()?.join("Library/Application Support/Kajo"));
         #[cfg(target_os = "linux")]
         return Ok(match absolute_env("XDG_DATA_HOME") {
             Some(path) => path,
-            None => home()?.join(".local/share"),
+            None => user_dir()?.join(".local/share"),
         }
         .join("kajo"));
     }

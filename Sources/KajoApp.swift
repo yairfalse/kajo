@@ -152,6 +152,26 @@ func runKajo() {
     let usual = Probe.current == nil || Probe.current == .launch
 #endif
     _ = app.setActivationPolicy(usual ? .regular : .accessory)
+    // The delegate starts the first shell before the window exists. Check
+    // direct app launches too, not just the CLI that may have opened us.
+    if Probe.current == nil {
+        do {
+            try LocalTransport.checkDesktopLaunch()
+        } catch {
+            fputs("kajo: \(error.localizedDescription)\n", stderr)
+            // A terminal launch already has somewhere to show the error.
+            if [STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO].contains(where: { isatty($0) == 1 }) {
+                exit(1)
+            }
+            let alert = NSAlert()
+            alert.messageText = "Kajo couldn’t start a shared desktop"
+            alert.informativeText = error.localizedDescription
+            alert.addButton(withTitle: "Quit")
+            app.activate(ignoringOtherApps: true)
+            alert.runModal()
+            exit(1)
+        }
+    }
     let delegate = KajoApp()
     app.mainMenu = mainMenu(delegate: delegate)
     app.delegate = delegate
