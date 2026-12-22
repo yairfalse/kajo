@@ -40,6 +40,55 @@ impl Drop for Scratch {
     }
 }
 
+#[test]
+fn agent_launch_stops_before_opening_a_shared_desktop() {
+    // No HOME or sibling desktop: even a broken guard cannot open the user's app.
+    let scratch = Scratch::new();
+    let cli = scratch.0.join("kajo");
+    fs::copy(env!("CARGO_BIN_EXE_kajo"), &cli).unwrap();
+    for (args, name, value) in [
+        (&[][..], "CLAUDECODE", "private-test-value"),
+        (&["open"][..], "CODEX_THREAD_ID", ""),
+        (&["open"][..], "TOIMIJA_SESSION", "private-test-value"),
+    ] {
+        let output = Command::new(&cli)
+            .env_clear()
+            .env(name, value)
+            .args(args)
+            .output()
+            .unwrap();
+        let message = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(message.contains(name), "{message}");
+        assert!(!message.contains("private-test-value"));
+        assert!(message.contains("app launcher"), "{message}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_alias_for_shared_data_or_runtime_is_not_an_isolated_desktop() {
+    let scratch = Scratch::new();
+    let cli = scratch.0.join("cli");
+    fs::copy(env!("CARGO_BIN_EXE_kajo"), &cli).unwrap();
+    let alias = scratch.0.join("alias");
+    std::os::unix::fs::symlink(&scratch.0, &alias).unwrap();
+    for shared in ["XDG_DATA_HOME", "XDG_RUNTIME_DIR"] {
+        let output = Command::new(&cli)
+            .env_clear()
+            .env("XDG_DATA_HOME", scratch.0.join("other"))
+            .env(shared, &scratch.0)
+            .env("KAJO_DATA_DIR", alias.join("kajo"))
+            .env("AI_AGENT", "1")
+            .arg("open")
+            .output()
+            .unwrap();
+        let message = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(message.contains("AI_AGENT"), "{message}");
+    }
+}
+
 fn cases(name: &str) -> Vec<Value> {
     let cwd = std::env::current_dir().expect("read the contract test's working directory");
     let directory = cwd

@@ -65,6 +65,19 @@ mod linux {
                     window.present();
                     return;
                 }
+                if let Err(error) = Locations::check_desktop_launch() {
+                    eprintln!("kajo: {error}");
+                    failed.set(true);
+                    let dialog = gtk::MessageDialog::builder()
+                        .application(app)
+                        .text("Kajo couldn’t start a shared desktop")
+                        .secondary_text(error.to_string())
+                        .buttons(gtk::ButtonsType::Close)
+                        .build();
+                    dialog.connect_response(|dialog, _| dialog.close());
+                    dialog.present();
+                    return;
+                }
                 // A new window must own the profile before starting its shell.
                 // A remote default activation never reaches this branch.
                 match Locations::resolve().and_then(|paths| {

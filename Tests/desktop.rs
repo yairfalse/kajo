@@ -116,6 +116,7 @@ fn desktop_accepts_publications_then_restores_workspace() {
     fs::write(
         fixture.0.join(".zshrc"),
         r#"if [[ -t 0 && -t 1 ]]; then
+    [[ $CLAUDECODE == kajo-fixture ]] && print -r -- inherited > "$KAJO_DATA_DIR/agent-marker"
     print -r -- '{"source":"real-pty"}' | "$KAJO_TEST_CLI" view json &&
         (cd -- "$KAJO_TEST_REVIEW_TARGET" && "$KAJO_TEST_CLI" review 'Two checks passed' "$KAJO_TEST_REVIEW_REF") &&
         print -r -- "$PWD" > "$KAJO_DATA_DIR/return-ready"
@@ -125,12 +126,14 @@ fi
     .unwrap();
 
     for run in 1..=2 {
+        let marker = fixture.0.join("agent-marker");
         let ready = fixture.0.join("return-ready");
         if ready.exists() {
             fs::remove_file(&ready).unwrap();
         }
         let mut app = App(Command::new(env!("CARGO_BIN_EXE_kajo"))
             .env("KAJO_DATA_DIR", &fixture.0)
+            .env("CLAUDECODE", "kajo-fixture")
             .env("SHELL", "/usr/bin/zsh")
             .env("ZDOTDIR", &fixture.0)
             .env("KAJO_TEST_CLI", env!("CARGO_BIN_EXE_kajo"))
@@ -216,6 +219,8 @@ fi
             );
             thread::sleep(Duration::from_millis(25));
         };
+        assert_eq!(fs::read_to_string(&marker).unwrap(), "inherited\n");
+        fs::remove_file(marker).unwrap();
         let returned = context::snapshot(&fixture.0, &directory).unwrap();
         assert_eq!(
             returned.records.len(),

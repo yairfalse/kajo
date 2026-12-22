@@ -371,6 +371,17 @@ terminal sessions. It does not detach jobs, and opening a folder again
 does not replay earlier commands or restore scrollback. Use a multiplexer
 such as tmux when you need a session to survive the terminal app.
 
+Start the shared desktop from your app launcher or an ordinary shell.
+If Kajo detects an agent session marker such as `CLAUDECODE` at startup,
+it stops before opening a shell. Otherwise every tab could inherit the
+marker and tools could mistake your own commands for an agent’s. Starting
+agents **inside** a running desktop is fine; they can still publish results.
+An explicitly isolated [profile](configuration.md) keeps its markers.
+
+If an older instance already inherited a marker, a new tab in that instance
+won’t help. Use a separate terminal opened from your app launcher for
+personal approvals. Finish your jobs before quitting and reopening Kajo.
+
 The directory used for new shells and Git actions can follow the active
 local shell. The [Return workspace](return.md) is deliberately more stable:
 changing directories in the shell does not move publications or notes

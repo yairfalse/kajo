@@ -543,6 +543,7 @@ func verifyDesktop(appExecutable: URL, cliExecutable: URL, in dir: URL) throws {
     // A shell's startup files may publish at once; its exit status is recorded.
     let publishing = #"""
         if [[ -n "$KAJO_DESKTOP_TEST_PUBLISH_MARKER" ]]; then
+          [[ $CLAUDECODE == kajo-fixture ]] && print -r -- inherited > "$KAJO_DATA_DIR/agent-marker"
           print -r -- '["published from a shell startup file"]' | "$KAJO_DESKTOP_TEST_CLI" view json >/dev/null 2>&1
           print -r -- $? > "$KAJO_DESKTOP_TEST_PUBLISH_MARKER"
         fi
@@ -610,6 +611,7 @@ func verifyDesktop(appExecutable: URL, cliExecutable: URL, in dir: URL) throws {
     try prefs.write(to: preferences)
     let published = dir.appendingPathComponent("startup-published")
     environment["KAJO_DESKTOP_TEST_PUBLISH_MARKER"] = published.path
+    environment["CLAUDECODE"] = "kajo-fixture"
     let app = try launch(appExecutable, [])
     environment.removeValue(forKey: "KAJO_DESKTOP_TEST_PUBLISH_MARKER")
     defer { stop(app) }
@@ -635,6 +637,9 @@ func verifyDesktop(appExecutable: URL, cliExecutable: URL, in dir: URL) throws {
         (try? String(contentsOf: published, encoding: .utf8))?.trimmingCharacters(in: .newlines) == "0"
     }, "A publication from the first shell's startup file failed: exit \((try? String(contentsOf: published, encoding: .utf8)) ?? "none")")
     print("PASS a publication from the first shell's startup file reached Kajo")
+    let marker = try String(contentsOf: dir.appendingPathComponent("agent-marker"), encoding: .utf8)
+    try require(marker == "inherited\n", "Isolated shell lost its agent environment")
+    print("PASS isolated shell kept the agent marker")
 
     try publish(["view", "json"], input: #"{"source":"desktop-smoke","runs":[1,2]}"#)
     try publish(["view", "json"], input: "{", expectedStatus: 1)

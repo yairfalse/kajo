@@ -47,6 +47,56 @@ fn home() -> Result<PathBuf> {
 }
 
 impl Locations {
+    /// Check only a desktop launch, never a publication or an individual pane.
+    /// All shells inherit the app environment. Keep the markers intact: this
+    /// is launch hygiene, not evidence that an unmarked process is a person.
+    pub fn check_desktop_launch() -> Result<()> {
+        const MARKERS: &[&str] = &[
+            "CLAUDECODE",
+            "CLAUDE_CODE_ENTRYPOINT",
+            "CLAUDE_CODE_SESSION_ID",
+            "CODEX_THREAD_ID",
+            "CODEX_SESSION_ID",
+            "PI_SESSION_ID",
+            "PI_CODING_AGENT",
+            "OPENCODE",
+            "OPENCODE_SESSION_ID",
+            "AI_AGENT",
+            "TOIMIJA_SESSION",
+            "TOIMIJA_RUN",
+            "TOIMIJA_RUN_ID",
+        ];
+        let Some(marker) = MARKERS.iter().find(|name| env::var_os(name).is_some()) else {
+            return Ok(());
+        };
+        if env::var_os("KAJO_DATA_DIR").is_some() {
+            // An explicit profile must actually be separate, even when a
+            // parent is a symlink or the filesystem ignores case.
+            let data = Self::resolve()?.data;
+            let metadata = fs::metadata(data)?;
+            let shared = |path: PathBuf| -> Result<bool> {
+                match fs::metadata(path) {
+                    Ok(other) => Ok((metadata.dev(), metadata.ino()) == (other.dev(), other.ino())),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+                    Err(error) => Err(error.into()),
+                }
+            };
+            let separate = !shared(Self::default_data_path()?)?;
+            #[cfg(target_os = "linux")]
+            let separate = separate
+                && match absolute_env("XDG_RUNTIME_DIR") {
+                    Some(runtime) => !shared(runtime.join("kajo"))?,
+                    None => true,
+                };
+            if separate {
+                return Ok(());
+            }
+        }
+        Err(Error::new(format!(
+            "{marker} is set. Every shell in the shared Kajo desktop would inherit this agent environment. Open Kajo from your app launcher instead."
+        )))
+    }
+
     /// Where Kajo keeps its data, without creating or checking anything.
     pub fn data_path() -> Result<PathBuf> {
         if let Some(path) = env::var_os("KAJO_DATA_DIR") {
@@ -56,6 +106,10 @@ impl Locations {
             }
             return Ok(data);
         }
+        Self::default_data_path()
+    }
+
+    fn default_data_path() -> Result<PathBuf> {
         #[cfg(target_os = "macos")]
         return Ok(home()?.join("Library/Application Support/Kajo"));
         #[cfg(target_os = "linux")]
