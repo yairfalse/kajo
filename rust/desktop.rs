@@ -46,9 +46,31 @@ mod linux {
     use crate::workshop::{self, APP_ID};
     use gtk::{gio, glib, prelude::*};
     use kajo::{transport::Server, Locations};
-    use std::{cell::Cell, rc::Rc};
+    use std::{
+        cell::Cell,
+        io::{self, IsTerminal},
+        rc::Rc,
+    };
 
     pub fn run() -> glib::ExitCode {
+        // A refusal must not claim the shared application ID. A separate
+        // launch from the app menu can then proceed while this is visible.
+        if let Err(error) = Locations::check_desktop_launch() {
+            eprintln!("kajo: {error}");
+            let terminal = io::stdin().is_terminal()
+                || io::stdout().is_terminal()
+                || io::stderr().is_terminal();
+            if !terminal && gtk::init().is_ok() {
+                let dialog = gtk::MessageDialog::builder()
+                    .text("Kajo couldn’t start a shared desktop")
+                    .secondary_text(error.to_string())
+                    .buttons(gtk::ButtonsType::Close)
+                    .build();
+                glib::MainContext::default().block_on(dialog.run_future());
+                dialog.close();
+            }
+            return glib::ExitCode::FAILURE;
+        }
         let _ = kajo::transport::raise_open_file_limit();
         // An explicit data directory is an isolated profile, not the default window.
         let flags = if std::env::var_os("KAJO_DATA_DIR").is_some() {

@@ -94,9 +94,11 @@ fn open_desktop() -> Result<()> {
 }
 
 fn publish(args: &[String]) -> Result<()> {
+    if args.is_empty() || args == ["open"] {
+        Locations::check_desktop_launch()?;
+        return open_desktop();
+    }
     let (mut request, name) = match args {
-        [] => return open_desktop(),
-        [open] if open == "open" => return open_desktop(),
         [terminal, operation, path] if terminal == "terminal" && operation == "context" => {
             let root = kajo::resolve_worktree(&PathBuf::from(path))?;
             let root = std::fs::canonicalize(root)?;

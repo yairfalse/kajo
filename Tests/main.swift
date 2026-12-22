@@ -543,6 +543,7 @@ func verifyDesktop(appExecutable: URL, cliExecutable: URL, in dir: URL) throws {
     // A shell's startup files may publish at once; its exit status is recorded.
     let publishing = #"""
         if [[ -n "$KAJO_DESKTOP_TEST_PUBLISH_MARKER" ]]; then
+          [[ $CLAUDECODE == kajo-fixture ]] && print -r -- inherited > "$KAJO_DATA_DIR/agent-marker"
           print -r -- '["published from a shell startup file"]' | "$KAJO_DESKTOP_TEST_CLI" view json >/dev/null 2>&1
           print -r -- $? > "$KAJO_DESKTOP_TEST_PUBLISH_MARKER"
         fi
@@ -591,6 +592,34 @@ func verifyDesktop(appExecutable: URL, cliExecutable: URL, in dir: URL) throws {
         return String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
     }
 
+    // Run the app directly: the CLI guard must not be the only protection.
+    // Omit HOME so a regression cannot resolve the user's shared profile.
+    for terminalInput in [true, false] {
+        let process = Process()
+        process.executableURL = appExecutable
+        process.environment = environment.filter { $0.key != "HOME" && $0.key != "KAJO_DATA_DIR" }
+        process.environment?["CLAUDECODE"] = "private-test-value"
+        var master: Int32 = -1
+        var slave: Int32 = -1
+        try require(openpty(&master, &slave, nil, nil, nil) == 0, "Could not open a test terminal")
+        defer { close(master) }
+        let terminal = FileHandle(fileDescriptor: slave, closeOnDealloc: true)
+        process.standardInput = terminalInput ? terminal : FileHandle.nullDevice
+        process.standardOutput = terminalInput ? FileHandle.nullDevice : terminal
+        let errors = Pipe()
+        process.standardError = errors
+        try process.run()
+        defer { stop(process) }
+        try require(wait(upTo: 8) { !process.isRunning }, "Marked desktop launch did not exit")
+        try require(process.terminationReason == .exit && process.terminationStatus == 1
+                    && !FileManager.default.fileExists(atPath: shellMarker.path),
+                    "A direct marked launch must stop before starting a shared shell")
+        let message = String(decoding: errors.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        try require(message.contains("CLAUDECODE is set"), "Launch error omitted the marker name")
+        try require(!message.contains("private-test-value"), "Launch error printed a marker value")
+    }
+    print("PASS direct marked desktop launch stopped before the first shell")
+
     let ref = try publish(["result", "save", "hello.txt:1", "Test diagnostic", dir.path])
         .trimmingCharacters(in: .newlines)
     environment["KAJO_GIT_PROBE_ROOT"] = dir.path
@@ -610,6 +639,7 @@ func verifyDesktop(appExecutable: URL, cliExecutable: URL, in dir: URL) throws {
     try prefs.write(to: preferences)
     let published = dir.appendingPathComponent("startup-published")
     environment["KAJO_DESKTOP_TEST_PUBLISH_MARKER"] = published.path
+    environment["CLAUDECODE"] = "kajo-fixture"
     let app = try launch(appExecutable, [])
     environment.removeValue(forKey: "KAJO_DESKTOP_TEST_PUBLISH_MARKER")
     defer { stop(app) }
@@ -635,6 +665,9 @@ func verifyDesktop(appExecutable: URL, cliExecutable: URL, in dir: URL) throws {
         (try? String(contentsOf: published, encoding: .utf8))?.trimmingCharacters(in: .newlines) == "0"
     }, "A publication from the first shell's startup file failed: exit \((try? String(contentsOf: published, encoding: .utf8)) ?? "none")")
     print("PASS a publication from the first shell's startup file reached Kajo")
+    let marker = try String(contentsOf: dir.appendingPathComponent("agent-marker"), encoding: .utf8)
+    try require(marker == "inherited\n", "Isolated shell lost its agent environment")
+    print("PASS isolated shell kept the agent marker")
 
     try publish(["view", "json"], input: #"{"source":"desktop-smoke","runs":[1,2]}"#)
     try publish(["view", "json"], input: "{", expectedStatus: 1)

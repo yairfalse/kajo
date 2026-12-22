@@ -694,6 +694,10 @@ enum LocalTransport {
         }
     }
 
+    static func checkDesktopLaunch() throws {
+        let _: Bool = try call(CoreCall(operation: "check_desktop_launch"))
+    }
+
     static func directory() throws -> URL {
         let path: String = try call(CoreCall(operation: "data_directory"))
         return URL(fileURLWithPath: path, isDirectory: true)

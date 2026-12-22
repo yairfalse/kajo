@@ -184,6 +184,7 @@ pub(crate) enum Call {
     Transport {
         transport: TransportCall,
     },
+    CheckDesktopLaunch {},
     DataDirectory {},
     Inspect {
         request: Request,
@@ -683,6 +684,10 @@ pub(crate) fn dispatch(call: Call) -> Result<Value> {
         Call::Deck { deck } => drive(deck)?,
         Call::Commands { commands } => consult(commands)?,
         Call::Transport { transport } => listen(transport)?,
+        Call::CheckDesktopLaunch {} => {
+            crate::Locations::check_desktop_launch()?;
+            json!(true)
+        }
         Call::DataDirectory {} => serde_json::to_value(crate::Locations::resolve()?.data)?,
         Call::Inspect { request } => serde_json::to_value(inspect(&request)?)?,
         Call::Load { path } => serde_json::to_value(Workspace::load(Path::new(&path))?)?,
