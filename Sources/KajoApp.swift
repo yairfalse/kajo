@@ -41,6 +41,9 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // window exists, and a `kajo` command in its startup files must find the socket.
         if usualLaunch || probeMode == .gitReview {
             model.start(tracking: probeMode == .launch ? Self.launchProbeUsers : nil)
+            // An early shell exit must not queue a Return write that can
+            // recreate the disposable profile after the probe removes it.
+            if probeMode == .launch { model.terminals.onNaturalExit = nil }
         }
         // With KAJO_PROBE_OWN_SHELL=1 the launch probe starts your own shell, as a launch does.
         let ownShell = probeMode == .launch && ProcessInfo.processInfo.environment["KAJO_PROBE_OWN_SHELL"] == "1"
