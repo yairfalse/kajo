@@ -68,7 +68,10 @@ CLI still builds with `make cli` without any VT library.
 
 The desktop probes exercise Git Graph, Return, JSON, plugin shortcuts,
 workspace restore, Find and theme changes on the mounted Ghostty pane.
-The low-level SwiftTerm renderer and launch probes remain reference-only.
+The low-level SwiftTerm renderer and typing probes remain reference-only.
+The launch probe requires the mounted direct Ghostty pane in this build.
+It waits for a successful draw of a nonblank shell row, not the initial
+empty grid. See [launch measurements](performance/README.md) for limits.
 Use [the install and rollback instructions](install.md#ghostty-desktop-build)
 for the archive. Check the limits below before switching.
 
@@ -274,6 +277,18 @@ controller. Reopening recovered the same shell PID and unexported variable.
 Resizing to 900 × 512 gave `stty size` of 26 × 90. Both exit while attached
 and reopening after exit showed **Ended**.
 
+### Text styles and cursor (#101)
+
+The pane draws bold, italic, faint, inverse, concealed, struck and
+overlined text, and single, double, curly, dotted and dashed underlines.
+Colors are Kajo Ink. Every glyph stays in its host cell, so an italic that
+leans past the edge is clipped. Blinking text is steady and an underline
+uses the text color.
+
+The cursor is a solid block when typing reaches the shell. It becomes an
+outline when the pane is unfocused, connecting, read-only or ended. The
+engine boundary does not pass on the cursor shape a program asks for.
+
 ### Selection and clipboard
 
 This is experimental. Live GTK clipboard and pointer checks are still pending.
@@ -353,7 +368,7 @@ type a marker, resize to 900 × 512 pixels, run `stty size` (26 × 90),
 exit. Build and Clippy passed. This checks X11 input and resize, not visual
 fidelity, Wayland, physical latency or AT-SPI (the accessibility bus was
 missing). The prototype supports direct shells and local hosted attachments,
-basic colors, cursor keys and IM commit. Full styling, search, application mouse reporting,
+text styles, cursor keys and IM commit. Search, application mouse reporting,
 preedit, accessibility and workbench integration still need qualification.
 
 ## Terminal settings

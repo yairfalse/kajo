@@ -178,7 +178,8 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProc
     var onFinished: (() -> Void)?
     @Published var failure: String?
     @Published private(set) var hasOutput = false
-    /// When SwiftTerm had parsed the first output from the PTY, before the main thread saw it.
+    /// SwiftTerm records the first parse; the native launch probe records
+    /// acceptance of the first frame with nonblank shell output.
     private(set) var firstOutputAt: Date?
     /// When this pane asked for its process to start.
     private(set) var processStartedAt: Date?
@@ -209,7 +210,7 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProc
 #if KAJO_NATIVE
         // Only the SwiftTerm-specific measurement and renderer probes
         // need the reference widget. Workbench tests use the real pane.
-        if !isAgent && ![Probe.reference, .launch, .terminal, .typing].contains(where: { $0 == Probe.current }) {
+        if !isAgent && ![Probe.reference, .terminal, .typing].contains(where: { $0 == Probe.current }) {
             let view = GhostPane(session: self, attach: GhostPane.takeAttachment())
             native = view
             view.configure(preferences, palette)

@@ -771,6 +771,8 @@ struct Viewport {
     frame: Frame,
     anchor: Option<Hit>,
     selection: Option<(Hit, Hit)>,
+    /// Outline the cursor: keys typed now would not reach this terminal.
+    hollow: bool,
 }
 
 impl Viewport {
@@ -857,7 +859,7 @@ fn selection_joins_only_soft_wraps_and_does_not_follow_replaced_rows() {
     let mut view = Viewport {
         frame: frame.clone(),
         selection: Some(((0, 1), (2, 0))),
-        anchor: None,
+        ..Default::default()
     };
     assert_eq!(view.text().as_deref(), Some("bcdef\ng"));
     assert_eq!(view.hit(400., -3., 10., 20.), Some((0, 2)));
@@ -910,7 +912,7 @@ fn backgrounds_keep_cell_widths_and_selection_without_filling_each_space() {
             run(9, " ".repeat(80).as_str(), None, 0),
         ],
     };
-    let mut pixels = [PAPER; 90];
+    let mut pixels = [GROUND; 90];
     let mut fills = 0;
     // Start on the continuation and end inside the long run, across a gap.
     backgrounds(&row, 7..10, |columns, color| {
@@ -918,30 +920,49 @@ fn backgrounds_keep_cell_widths_and_selection_without_filling_each_space() {
         fills += 1;
     });
     let selected = [0x17, 0x46, 0x9e];
-    assert_eq!(&pixels[..6], &[red, red, red, red, PAPER, blue]);
+    assert_eq!(&pixels[..6], &[red, red, red, red, GROUND, blue]);
     assert_eq!(&pixels[6..10], &[selected; 4]);
     assert_eq!(&pixels[10..89], &[red; 79]);
-    assert_eq!(pixels[89], PAPER);
+    assert_eq!(pixels[89], GROUND);
     assert!(
         fills <= 5,
         "expected at most one fill per run plus selection"
     );
 }
 
-const PAPER: [u8; 3] = [22, 24, 28];
-const INK: [u8; 3] = [232, 232, 226];
+// Kajo Ink, as in rust/theme.rs. This prototype has no theme setting yet.
+const GROUND: [u8; 3] = [0x19, 0x18, 0x16];
+const TEXT: [u8; 3] = [0xf2, 0xe8, 0xd5];
+const CURSOR: [u8; 3] = [0xe8, 0x3b, 0x18];
+const SELECTED: [u8; 3] = [0x17, 0x46, 0x9e];
+
+// Style bits of `Run::flags`. The engine reports blink; it is painted steady.
+const BOLD: u16 = 1;
+const ITALIC: u16 = 1 << 1;
+const FAINT: u16 = 1 << 2;
+const INVERSE: u16 = 1 << 4;
+const INVISIBLE: u16 = 1 << 5;
+const STRIKE: u16 = 1 << 6;
+const OVERLINE: u16 = 1 << 7;
+const UNDERLINE: u16 = 7 << 8;
+const LINES: u16 = STRIKE | OVERLINE | UNDERLINE;
 
 fn colors(run: &kajo_client_core::view::Run) -> ([u8; 3], [u8; 3]) {
-    let (fg, bg) = (run.fg.unwrap_or(INK), run.bg.unwrap_or(PAPER));
-    if run.flags & 16 != 0 {
-        (bg, fg)
-    } else {
-        (fg, bg)
+    let (mut fg, mut bg) = (run.fg.unwrap_or(TEXT), run.bg.unwrap_or(GROUND));
+    if run.flags & INVERSE != 0 {
+        (fg, bg) = (bg, fg);
     }
+    if run.flags & FAINT != 0 {
+        // The same share of the background as the Mac painter.
+        fg = std::array::from_fn(|i| {
+            (f64::from(fg[i]) * 0.55 + f64::from(bg[i]) * 0.45).round() as u8
+        });
+    }
+    (fg, bg)
 }
 
 // Paint the row in layers: run backgrounds, selection (including gaps),
-// then individually clipped glyphs. The whole surface already has PAPER.
+// then individually clipped glyphs. The whole surface already has GROUND.
 fn backgrounds(
     row: &PaintedRow,
     mut selected: std::ops::Range<usize>,
@@ -949,7 +970,7 @@ fn backgrounds(
 ) {
     for run in &row.runs {
         let bg = colors(run).1;
-        if bg == PAPER && run.span.is_none() {
+        if bg == GROUND && run.span.is_none() {
             continue;
         }
         let start = usize::from(run.x);
@@ -958,7 +979,7 @@ fn backgrounds(
             .map(usize::from)
             .unwrap_or_else(|| run.text.chars().count());
         let end = start + width;
-        if bg != PAPER {
+        if bg != GROUND {
             fill(start..end, bg);
         }
         // A span is one indivisible glyph, even when only its tail is selected.
@@ -968,12 +989,209 @@ fn backgrounds(
         }
     }
     if !selected.is_empty() {
-        fill(selected, [0x17, 0x46, 0x9e]);
+        fill(selected, SELECTED);
     }
 }
 
 fn draw(area: &gtk::DrawingArea, cr: &gtk::cairo::Context, view: &Viewport, w: f64, h: f64) {
     draw_while(area, cr, view, w, h, || true, |_, _, _, _| false);
+}
+
+/// Places glyphs and lines on the host's cell grid. Local font metrics
+/// decide the shape inside a cell, never which column comes next.
+struct Pen<'a> {
+    cr: &'a gtk::cairo::Context,
+    /// Regular, bold, italic, bold italic: indexed by the two lowest flags.
+    layouts: [pango::Layout; 4],
+    cell: (f64, f64),
+    baseline: i32,
+    /// Top edges of the underline and strikethrough, and their thickness.
+    under: f64,
+    strike: f64,
+    thin: f64,
+}
+
+impl<'a> Pen<'a> {
+    fn new(area: &gtk::DrawingArea, cr: &'a gtk::cairo::Context, cell: (f64, f64)) -> Self {
+        let mut font = pango::FontDescription::from_string("Monospace 12");
+        let metrics = area.pango_context().metrics(Some(&font), None);
+        let layouts = [0, BOLD, ITALIC, BOLD | ITALIC].map(|style| {
+            font.set_weight(if style & BOLD != 0 {
+                pango::Weight::Bold
+            } else {
+                pango::Weight::Normal
+            });
+            font.set_style(if style & ITALIC != 0 {
+                pango::Style::Italic
+            } else {
+                pango::Style::Normal
+            });
+            let layout = area.create_pango_layout(None);
+            layout.set_font_description(Some(&font));
+            layout.set_auto_dir(false);
+            layout
+        });
+        layouts[0].set_text("M");
+        let baseline = layouts[0].baseline();
+        let px = |units: i32| f64::from(units) / f64::from(pango::SCALE);
+        let thin = px(metrics.underline_thickness()).round().max(1.);
+        let line = |position: i32| px(baseline - position).round().clamp(0., cell.1 - thin);
+        Self {
+            cr,
+            layouts,
+            cell,
+            baseline,
+            under: line(metrics.underline_position()),
+            strike: line(metrics.strikethrough_position()),
+            thin,
+        }
+    }
+
+    fn color(&self, [r, g, b]: [u8; 3]) {
+        self.cr
+            .set_source_rgb(r as f64 / 255., g as f64 / 255., b as f64 / 255.);
+    }
+
+    /// The cells `columns` of row `y` as x, y, width and height.
+    fn rect(&self, columns: &std::ops::Range<usize>, y: usize) -> (f64, f64, f64, f64) {
+        let (w, h) = self.cell;
+        (
+            columns.start as f64 * w,
+            y as f64 * h,
+            columns.len() as f64 * w,
+            h,
+        )
+    }
+
+    fn fill(&self, columns: &std::ops::Range<usize>, y: usize, color: [u8; 3]) {
+        let (x, y, w, h) = self.rect(columns, y);
+        self.color(color);
+        self.cr.rectangle(x, y, w, h);
+        let _ = self.cr.fill();
+    }
+
+    fn glyph(
+        &self,
+        flags: u16,
+        columns: std::ops::Range<usize>,
+        y: usize,
+        text: &str,
+        fg: [u8; 3],
+    ) {
+        use glib::translate::ToGlibPtr;
+        let layout = &self.layouts[usize::from(flags & (BOLD | ITALIC))];
+        layout.set_text(text);
+        // Styles and fallback fonts can have another ascent. Lines are
+        // placed on the regular baseline, so glyphs must sit there too.
+        let shift = f64::from(self.baseline - layout.baseline()) / f64::from(pango::SCALE);
+        let (x, y, w, h) = self.rect(&columns, y);
+        let _ = self.cr.save();
+        self.cr.rectangle(x, y, w, h);
+        self.cr.clip();
+        self.color(fg);
+        self.cr.move_to(x, y + shift.round());
+        // SAFETY: GTK owns the context for this draw and the layout
+        // stays live on the same thread for this synchronous call.
+        unsafe { pango_cairo_show_layout(self.cr.to_raw_none(), layout.to_glib_none().0) };
+        let _ = self.cr.restore();
+    }
+
+    /// Underline, strikethrough and overline across `columns`, blanks included.
+    fn lines(&self, flags: u16, columns: std::ops::Range<usize>, y: usize, fg: [u8; 3]) {
+        if flags & LINES == 0 || columns.is_empty() {
+            return;
+        }
+        let (cr, thin, cell) = (self.cr, self.thin, self.cell.0);
+        let (left, top, width, height) = self.rect(&columns, y);
+        let _ = cr.save();
+        cr.rectangle(left, top, width, height);
+        cr.clip();
+        self.color(fg);
+        let line = |at: f64| {
+            cr.rectangle(left, top + at, width, thin);
+            let _ = cr.fill();
+        };
+        match (flags & UNDERLINE) >> 8 {
+            1 => line(self.under),
+            2 => {
+                let low = (self.under + thin).min(height - thin);
+                line(low);
+                line(low - 2. * thin);
+            }
+            3 => {
+                // One wave per cell, so neighbouring runs join.
+                let middle = top + (self.under + thin / 2.).min(height - 1.5 * thin);
+                cr.set_line_width(thin);
+                cr.move_to(left, middle);
+                for column in 0..columns.len() {
+                    let x = left + column as f64 * cell;
+                    let (half, swing) = (cell / 2., 2. * thin);
+                    for (from, swing) in [(x, -swing), (x + half, swing)] {
+                        cr.curve_to(
+                            from + half / 3.,
+                            middle + swing,
+                            from + 2. * half / 3.,
+                            middle + swing,
+                            from + half,
+                            middle,
+                        );
+                    }
+                }
+                let _ = cr.stroke();
+            }
+            4 | 5 => {
+                let (dash, gap) = if (flags & UNDERLINE) >> 8 == 4 {
+                    (thin, thin)
+                } else {
+                    (cell / 2., cell / 4.)
+                };
+                cr.set_line_width(thin);
+                cr.set_dash(&[dash, gap], 0.);
+                cr.move_to(left, top + self.under + thin / 2.);
+                cr.rel_line_to(width, 0.);
+                let _ = cr.stroke();
+            }
+            _ => (),
+        }
+        if flags & STRIKE != 0 {
+            line(self.strike);
+        }
+        if flags & OVERLINE != 0 {
+            line(0.);
+        }
+        let _ = cr.restore();
+    }
+
+    fn cursor(&self, view: &Viewport) {
+        let meta = &view.frame.meta;
+        if meta[5] != 1 {
+            return;
+        }
+        let (at, y) = (usize::from(meta[2]), usize::from(meta[3]));
+        let mut under = (0, at..at + 1, String::new());
+        if let Some(row) = view.frame.rows.get(y) {
+            row.visit_units(|run, x, n, text| {
+                if (x..x + n).contains(&at) {
+                    under = (run.flags, x..x + n, text.to_owned());
+                }
+            });
+        }
+        let (flags, columns, text) = under;
+        if view.hollow {
+            let (x, y, w, h) = self.rect(&columns, y);
+            self.color(CURSOR);
+            self.cr.set_line_width(1.);
+            self.cr.rectangle(x + 0.5, y + 0.5, w - 1., h - 1.);
+            let _ = self.cr.stroke();
+            return;
+        }
+        self.fill(&columns, y, CURSOR);
+        // A full block in the ground colour would hide the cursor.
+        if flags & INVISIBLE == 0 && text != "█" {
+            self.glyph(flags, columns.clone(), y, &text, GROUND);
+            self.lines(flags, columns, y, GROUND);
+        }
+    }
 }
 
 fn draw_while(
@@ -985,63 +1203,176 @@ fn draw_while(
     ready: impl Fn() -> bool,
     mut defer: impl FnMut(&kajo_client_core::view::Run, usize, usize, &str) -> bool,
 ) -> bool {
-    use glib::translate::ToGlibPtr;
-    let frame = &view.frame;
-    let color =
-        |[r, g, b]: [u8; 3]| cr.set_source_rgb(r as f64 / 255., g as f64 / 255., b as f64 / 255.);
-    color(PAPER);
+    let pen = Pen::new(area, cr, (w, h));
+    pen.color(GROUND);
     let _ = cr.paint();
-    let layout = area.create_pango_layout(None);
-    layout.set_font_description(Some(&pango::FontDescription::from_string("Monospace 12")));
-    layout.set_auto_dir(false);
-    for (y, row) in frame.rows.iter().enumerate() {
+    for (y, row) in view.frame.rows.iter().enumerate() {
         if !ready() {
             return false;
         }
         let selected = view.columns(y);
         backgrounds(row, selected.clone(), |columns, bg| {
-            color(bg);
-            cr.rectangle(
-                columns.start as f64 * w,
-                y as f64 * h,
-                columns.len() as f64 * w,
-                h,
-            );
-            let _ = cr.fill();
+            pen.fill(&columns, y, bg)
         });
         row.visit_units(|run, x, n, s| {
-            if run.flags & 32 != 0 || s == " " || (n == 1 && defer(run, x, y, s)) {
+            if run.flags & INVISIBLE != 0 || s == " " || (n == 1 && defer(run, x, y, s)) {
                 return;
             }
             let fg = if x < selected.end && x + n > selected.start {
-                [0xf2, 0xe8, 0xd5]
+                TEXT
             } else {
                 colors(run).0
             };
-            let (x, y) = (x as f64 * w, y as f64 * h);
-            let _ = cr.save();
-            cr.rectangle(x, y, n as f64 * w, h);
-            cr.clip();
-            color(fg);
-            layout.set_text(s);
-            cr.move_to(x, y);
-            // SAFETY: GTK owns the context for this draw and the layout
-            // stays live on the same thread for this synchronous call.
-            unsafe { pango_cairo_show_layout(cr.to_raw_none(), layout.to_glib_none().0) };
-            let _ = cr.restore();
+            pen.glyph(run.flags, x..x + n, y, s, fg);
         });
+        for run in &row.runs {
+            if run.flags & INVISIBLE != 0 || run.flags & LINES == 0 {
+                continue;
+            }
+            let start = usize::from(run.x);
+            let end = start
+                + run
+                    .span
+                    .map_or_else(|| run.text.chars().count(), usize::from);
+            // Draw the selected part in the selection's text colour.
+            let (from, to) = (
+                selected.start.clamp(start, end),
+                selected.end.clamp(start, end),
+            );
+            let fg = colors(run).0;
+            if from < to {
+                pen.lines(run.flags, start..from, y, fg);
+                pen.lines(run.flags, from..to, y, TEXT);
+                pen.lines(run.flags, to..end, y, fg);
+            } else {
+                pen.lines(run.flags, start..end, y, fg);
+            }
+        }
     }
-    if frame.meta[5] == 1 {
-        color(INK);
-        cr.rectangle(
-            frame.meta[2] as f64 * w,
-            frame.meta[3] as f64 * h + h - 2.,
-            w,
-            2.,
-        );
-        let _ = cr.fill();
-    }
+    pen.cursor(view);
     true
+}
+
+/// Real Pango glyphs, read back from an image. Fonts differ between
+/// machines, so compare cells with each other, not with stored pictures.
+#[cfg(test)]
+fn check_styles(area: &gtk::DrawingArea) {
+    use gtk::cairo::{Context, Format, ImageSurface};
+    use kajo_client_core::view::Run;
+    const W: usize = 12;
+    const H: usize = 24;
+    let run = |x, text: &str, span, flags| Run {
+        x,
+        text: text.into(),
+        span,
+        flags,
+        fg: None,
+        bg: None,
+    };
+    let paint = |runs: Vec<Run>, cursor: Option<u16>, change: &dyn Fn(&mut Viewport)| {
+        let mut view = Viewport::default();
+        view.frame.meta[..2].copy_from_slice(&[8, 1]);
+        if let Some(x) = cursor {
+            (view.frame.meta[2], view.frame.meta[5]) = (x, 1);
+        }
+        view.frame.rows.push(Arc::new(PaintedRow {
+            text: String::new(),
+            widths: "0".repeat(8),
+            runs,
+        }));
+        change(&mut view);
+        let mut image = ImageSurface::create(Format::Rgb24, 8 * W as i32, H as i32).unwrap();
+        let cr = Context::new(&image).unwrap();
+        draw(area, &cr, &view, W as f64, H as f64);
+        drop(cr);
+        let stride = image.stride() as usize;
+        let data = image.data().unwrap();
+        // Cells of rows of RGB, left to right.
+        (0..8)
+            .map(|cell| {
+                (0..H)
+                    .flat_map(|y| (0..W).map(move |x| y * stride + (cell * W + x) * 4))
+                    .map(|at| {
+                        let pixel = u32::from_ne_bytes(data[at..at + 4].try_into().unwrap());
+                        let [_, r, g, b] = pixel.to_be_bytes();
+                        [r, g, b]
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>()
+    };
+    let plain = |_: &mut Viewport| ();
+    let ink = |cell: &[[u8; 3]]| cell.iter().filter(|&&p| p != GROUND).count();
+    let has = |cell: &[[u8; 3]], color| cell.contains(&color);
+
+    let cells = paint(
+        [0, BOLD, ITALIC, FAINT, INVERSE, INVISIBLE | LINES]
+            .into_iter()
+            .enumerate()
+            .map(|(x, flags)| run(x as u16, "H", None, flags))
+            .collect(),
+        None,
+        &plain,
+    );
+    let light = |cell: &[[u8; 3]]| cell.iter().map(|p| u32::from(p[0])).sum::<u32>();
+    assert!(light(&cells[1]) > light(&cells[0]), "bold is heavier");
+    assert_ne!(cells[2], cells[0], "italic is slanted");
+    assert!(ink(&cells[3]) > 0 && light(&cells[3]) < light(&cells[0]));
+    assert_eq!(cells[4][0], TEXT, "inverse swaps the ground");
+    assert_eq!(ink(&cells[5]), 0, "concealed text shows nothing");
+
+    // Blank cells show lines alone. Each kind has its own shape.
+    let lines = paint(
+        [1 << 8, 2 << 8, 3 << 8, 4 << 8, 5 << 8, STRIKE, OVERLINE, 0]
+            .into_iter()
+            .enumerate()
+            .map(|(x, flags)| run(x as u16, " ", None, flags))
+            .collect(),
+        None,
+        &plain,
+    );
+    for (i, a) in lines[..7].iter().enumerate() {
+        assert!(ink(a) > 0, "line {i} is missing");
+        for (j, b) in lines.iter().enumerate().skip(i + 1) {
+            assert_ne!(a, b, "lines {i} and {j} look the same");
+        }
+    }
+    let first = |cell: &[[u8; 3]]| cell.iter().position(|&p| p != GROUND).unwrap() / W;
+    assert_eq!(first(&lines[6]), 0, "overline is at the top");
+    assert!(first(&lines[5]) < first(&lines[0]), "strike is above");
+    let half = |cell: &[[u8; 3]]| ink(&cell[..H / 2 * W]);
+    assert_eq!(half(&lines[0]), 0, "underline stays low");
+    assert_eq!(ink(&lines[7]), 0);
+
+    // A selected blank keeps its line, in the selection's colours.
+    let picked = paint(vec![run(0, "   ", None, 1 << 8)], None, &|view| {
+        view.selection = Some(((0, 1), (0, 1)));
+    });
+    assert_eq!(picked[0], picked[2]);
+    assert!(has(&picked[1], SELECTED) && has(&picked[1], TEXT));
+    assert!(!has(&picked[1], GROUND));
+
+    let block = paint(vec![run(0, "HH", None, 0)], Some(1), &plain);
+    assert_eq!(block[0], cells[0], "the cursor changed its neighbour");
+    assert_eq!(block[1][0], CURSOR);
+    assert!(has(&block[1], GROUND), "the letter shows on the cursor");
+    assert!(!has(&block[1], TEXT));
+    for (text, flags) in [("H", INVISIBLE), ("█", 0)] {
+        let cells = paint(vec![run(0, text, None, flags)], Some(0), &plain);
+        assert!(cells[0].iter().all(|&p| p == CURSOR), "{text} {flags}");
+    }
+    let empty = paint(vec![], Some(7), &plain);
+    assert!(empty[7].iter().all(|&p| p == CURSOR), "past the last run");
+    // Either half of a wide character is the whole character.
+    for x in [2, 3] {
+        let wide = paint(vec![run(2, "界", Some(2), 0)], Some(x), &plain);
+        assert!(wide[2][0] == CURSOR && wide[3][W - 1] == CURSOR);
+        assert_eq!(ink(&wide[1]) + ink(&wide[4]), 0);
+    }
+    let hollow = paint(vec![run(0, "H", None, 0)], Some(0), &|v| v.hollow = true);
+    assert_eq!(hollow[0][0], CURSOR);
+    assert_eq!(hollow[0][W + 1], GROUND, "the outline is not filled");
+    assert!(has(&hollow[0], TEXT), "the letter keeps its colour");
 }
 
 /// Run on an isolated display: xvfb-run -a cargo test --locked
@@ -1051,6 +1382,11 @@ fn draw_while(
 #[ignore = "requires a private GTK display"]
 fn gtk_draws_the_final_cut_or_times_out_if_the_window_cannot_draw() {
     gtk::init().unwrap();
+    // GTK belongs to one thread, so every private display check starts here.
+    let area = gtk::DrawingArea::new();
+    check_styles(&area);
+    #[cfg(feature = "wayland-preview")]
+    preview::check_preview_pixels(&area);
     for mapped in [true, false] {
         let area = gtk::DrawingArea::new();
         let window = gtk::Window::builder()
@@ -1638,6 +1974,13 @@ fn open(source: Source, notify: impl Fn(Event) + 'static) -> Result<Pane> {
     });
     let visible = Rc::new(RefCell::new(Viewport::default()));
     let (keys, im) = clipboard_controls(&area, &visible, &tx, &resume, w.into(), h.into());
+    let view = visible.clone();
+    let input = tx.input.clone();
+    area.connect_has_focus_notify(move |area| {
+        let writable = input.lock().unwrap().access == Access::Writable;
+        view.borrow_mut().hollow = !(writable && area.has_focus());
+        area.queue_draw();
+    });
     let sender = tx.clone();
     resume.connect_clicked(move |button| {
         sender.input.lock().unwrap().paused = false;
@@ -1747,6 +2090,8 @@ fn open(source: Source, notify: impl Fn(Event) + 'static) -> Result<Pane> {
             visible.borrow_mut().accept(cut);
         }
         if !painted {
+            let writable = input.lock().unwrap().access == Access::Writable;
+            visible.borrow_mut().hollow = !(writable && area.has_focus());
             draw(area, cr, &visible.borrow(), w.into(), h.into());
         }
     });
