@@ -633,6 +633,18 @@ fn cli_open_refuses_a_running_isolated_workshop() {
         assert!(error.contains("Kajo is already using"), "{error}");
         assert!(error.contains(directory.to_str().unwrap()), "{error}");
     }
+    // When HOME is explicitly malformed, the account fallback cannot
+    // establish whether an override aliases the default profile.
+    let result = Command::new(env!("CARGO_BIN_EXE_kajo"))
+        .env("KAJO_DATA_DIR", &directory)
+        .env("HOME", "relative")
+        .env("CLAUDECODE", "kajo-fixture")
+        .arg("open")
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    let message = String::from_utf8(result.stderr).unwrap();
+    assert!(message.contains("absolute home directory"), "{message}");
 }
 
 #[test]

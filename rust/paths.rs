@@ -68,10 +68,13 @@ impl Locations {
         if env::var_os("KAJO_DATA_DIR").is_some() {
             // An explicit profile must actually be separate, even when a
             // parent is a symlink or the filesystem ignores case.
+            // Look up the account home when HOME is absent, only for this
+            // comparison. Never treat an unknown default as proof of isolation.
+            let account = env::home_dir().filter(|path| path.is_absolute());
+            let default = Self::default_data_path(account)?;
             let data = Self::resolve()?.data;
             let metadata = fs::metadata(data)?;
-            let shared = |path: Option<PathBuf>| -> Result<bool> {
-                let Some(path) = path else { return Ok(false) };
+            let shared = |path: PathBuf| -> Result<bool> {
                 match fs::metadata(path) {
                     Ok(other) => Ok((metadata.dev(), metadata.ino()) == (other.dev(), other.ino())),
                     Err(error)
@@ -85,13 +88,13 @@ impl Locations {
                     Err(error) => Err(error.into()),
                 }
             };
-            // Without HOME, compare against the account's home too. This
-            // fallback is only for comparison, never for profile selection.
-            let account = env::home_dir().filter(|path| path.is_absolute());
-            let separate = !shared(Self::default_data_path(account))?;
+            let separate = !shared(default)?;
             #[cfg(target_os = "linux")]
-            let separate =
-                separate && !shared(absolute_env("XDG_RUNTIME_DIR").map(|dir| dir.join("kajo")))?;
+            let separate = separate
+                && !absolute_env("XDG_RUNTIME_DIR")
+                    .map(|dir| shared(dir.join("kajo")))
+                    .transpose()?
+                    .unwrap_or(false);
             if separate {
                 return Ok(());
             }
@@ -111,20 +114,19 @@ impl Locations {
             return Ok(data);
         }
         Self::default_data_path(absolute_env("HOME"))
-            .ok_or_else(|| Error::new("Kajo needs an absolute home directory."))
     }
 
-    fn default_data_path(user_dir: Option<PathBuf>) -> Option<PathBuf> {
+    fn default_data_path(user_dir: Option<PathBuf>) -> Result<PathBuf> {
+        let user_dir =
+            || user_dir.ok_or_else(|| Error::new("Kajo needs an absolute home directory."));
         #[cfg(target_os = "macos")]
-        return Some(user_dir?.join("Library/Application Support/Kajo"));
+        return Ok(user_dir()?.join("Library/Application Support/Kajo"));
         #[cfg(target_os = "linux")]
-        return Some(
-            match absolute_env("XDG_DATA_HOME") {
-                Some(path) => path,
-                None => user_dir?.join(".local/share"),
-            }
-            .join("kajo"),
-        );
+        return Ok(match absolute_env("XDG_DATA_HOME") {
+            Some(path) => path,
+            None => user_dir()?.join(".local/share"),
+        }
+        .join("kajo"));
     }
 
     pub fn resolve() -> Result<Self> {

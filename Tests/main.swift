@@ -594,7 +594,7 @@ func verifyDesktop(appExecutable: URL, cliExecutable: URL, in dir: URL) throws {
 
     // Run the app directly: the CLI guard must not be the only protection.
     // Omit HOME so a regression cannot resolve the user's shared profile.
-    do {
+    for terminalInput in [true, false] {
         let process = Process()
         process.executableURL = appExecutable
         process.environment = environment.filter { $0.key != "HOME" && $0.key != "KAJO_DATA_DIR" }
@@ -603,7 +603,9 @@ func verifyDesktop(appExecutable: URL, cliExecutable: URL, in dir: URL) throws {
         var slave: Int32 = -1
         try require(openpty(&master, &slave, nil, nil, nil) == 0, "Could not open a test terminal")
         defer { close(master) }
-        process.standardInput = FileHandle(fileDescriptor: slave, closeOnDealloc: true)
+        let terminal = FileHandle(fileDescriptor: slave, closeOnDealloc: true)
+        process.standardInput = terminalInput ? terminal : FileHandle.nullDevice
+        process.standardOutput = terminalInput ? FileHandle.nullDevice : terminal
         let errors = Pipe()
         process.standardError = errors
         try process.run()
@@ -615,8 +617,8 @@ func verifyDesktop(appExecutable: URL, cliExecutable: URL, in dir: URL) throws {
         let message = String(decoding: errors.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
         try require(message.contains("CLAUDECODE is set"), "Launch error omitted the marker name")
         try require(!message.contains("private-test-value"), "Launch error printed a marker value")
-        print("PASS direct marked desktop launch stopped before the first shell")
     }
+    print("PASS direct marked desktop launch stopped before the first shell")
 
     let ref = try publish(["result", "save", "hello.txt:1", "Test diagnostic", dir.path])
         .trimmingCharacters(in: .newlines)
