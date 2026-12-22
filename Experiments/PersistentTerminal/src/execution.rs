@@ -1,5 +1,6 @@
 //! Single-threaded PTY and Ghostty state. No registry, lease, socket or renderer.
 use super::{Engine, PTY_WRITE, REPLY_FAILED, REPLY_PENDING, RETRY_MIN, bad, engine, io, terminal};
+use crate::wire::{LOCAL_LIMIT, RowSet};
 use std::{
     fs::File,
     io::{Read, Result},
@@ -179,8 +180,8 @@ impl Execution {
         Ok(bytes)
     }
 
-    pub fn resize(&mut self, c: u16, rows: u16) -> Result<()> {
-        if !(10..=160).contains(&c) || !(2..=60).contains(&rows) {
+    pub fn resize(&mut self, c: u16, rows: u16, limit: [u16; 2]) -> Result<()> {
+        if !(10..=limit[0]).contains(&c) || !(2..=limit[1]).contains(&rows) {
             return Err(bad("size outside limits"));
         }
         let old = self.term.screen()?;
@@ -240,19 +241,19 @@ pub(super) fn read_pty(mut reader: &File, b: &mut [u8], timeout_ms: i32) -> Resu
 /// repaint() if it presented the previous frame, including its cursor.
 pub struct Presentation<'a> {
     pub grid: &'a super::wire::View,
-    pub(crate) damage: u64,
+    pub(crate) damage: RowSet,
 }
 
 impl Presentation<'_> {
     pub fn repaint(&self) -> impl Iterator<Item = usize> + '_ {
-        (0..self.grid.rows.len()).filter(|y| self.damage & (1u64 << y) != 0)
+        self.damage.iter()
     }
 }
 
 #[derive(Default)]
 struct Surface {
     grid: super::wire::View,
-    damage: u64,
+    damage: RowSet,
     valid: bool,
 }
 
@@ -269,13 +270,13 @@ impl Surface {
         }
         let changed = self.grid.apply_rows(meta, rows).map_err(bad)?;
         if full {
-            self.damage = (1u64 << meta[1]) - 1;
+            self.damage = RowSet::first(meta[1]);
         } else {
-            self.damage |= changed;
+            self.damage.union(changed);
             if old[2..6] != meta[2..6] {
                 for m in [old, meta] {
                     if m[5] != 0 {
-                        self.damage |= 1u64 << m[3];
+                        self.damage.insert(m[3]);
                     }
                 }
             }
@@ -446,7 +447,7 @@ impl Direct {
         self.live()
     }
     pub fn resize(&mut self, cols: u16, rows: u16) -> Result<()> {
-        self.idle()?.resize(cols, rows)
+        self.idle()?.resize(cols, rows, LOCAL_LIMIT)
     }
     /// One nonblocking input attempt. Advance only by the returned count.
     /// On a short write (including zero), pump output and retry just the
@@ -658,7 +659,7 @@ fn rejected_projection_forces_full_repaint_at_the_previous_size() -> Result<()> 
 
     // Ghostty accepts this geometry, but the shared view rejects it after
     // extraction has cleaned the dirty flags. Keep the last good cut.
-    term.resize(161, 24)?;
+    term.resize(LOCAL_LIMIT[0] + 1, 24)?;
     term.feed(b"lost delta");
     assert!(surface.refresh(&mut term).is_err());
     assert_eq!(surface.grid, last);

@@ -133,7 +133,8 @@ owners lack wrap information, so attachments across that boundary are refused.
 Keep the matching older client for existing executions. Shift at mouse-down selects locally
 until release, even if Shift changes. Paste is terminal input (newlines may
 run commands), text only, at most 8,186 UTF-8 bytes. The current
-profile caps the grid at 160 × 60. The direct engine reports focus and
+hosted profile caps the grid at 160 × 60; a direct shell may use up to
+512 × 256. The direct engine reports focus and
 provides OSC 22 shapes (unmapped shapes use a visible I-beam); the hosted
 profile does not carry pointer shape or focus reporting. A hosted pane
 has no local child PID or child directory. This slice does not provide
