@@ -25,6 +25,8 @@ mod plugin_ui;
 #[cfg(target_os = "linux")]
 mod return_pane;
 #[cfg(target_os = "linux")]
+mod screen;
+#[cfg(target_os = "linux")]
 mod terminal;
 #[cfg(target_os = "linux")]
 mod terminal_find;

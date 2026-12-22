@@ -48,7 +48,7 @@ pub(crate) struct Inspector {
     text: gtk::TextView,
     tree: gtk::TreeStore,
     tree_view: gtk::TreeView,
-    origin: RefCell<Option<glib::WeakRef<vte::Terminal>>>,
+    origin: RefCell<Option<glib::WeakRef<gtk::Widget>>>,
 }
 
 impl Inspector {
@@ -91,7 +91,7 @@ impl Inspector {
         }
     }
 
-    pub(crate) fn present(&self, view: &ViewData, origin: Option<&vte::Terminal>) {
+    pub(crate) fn present(&self, view: &ViewData, origin: Option<&gtk::Widget>) {
         self.origin
             .replace(origin.map(|terminal| terminal.downgrade()));
         let title = safe(&view.title);
@@ -268,7 +268,7 @@ impl Panel {
     pub(crate) fn show(
         &self,
         result: std::thread::Result<Result<ViewData>>,
-        origin: Option<&vte::Terminal>,
+        origin: Option<&gtk::Widget>,
     ) {
         match result {
             Ok(Ok(view)) => {

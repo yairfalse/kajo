@@ -102,6 +102,7 @@
         "rust/process.rs",
         "rust/repositories.rs",
         "rust/return_pane.rs",
+        "rust/screen.rs",
         "rust/terminal.rs",
         "rust/terminal_find.rs",
         "rust/terminal_settings.rs",
