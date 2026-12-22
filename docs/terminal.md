@@ -68,7 +68,10 @@ CLI still builds with `make cli` without any VT library.
 
 The desktop probes exercise Git Graph, Return, JSON, plugin shortcuts,
 workspace restore, Find and theme changes on the mounted Ghostty pane.
-The low-level SwiftTerm renderer and launch probes remain reference-only.
+The low-level SwiftTerm renderer and typing probes remain reference-only.
+The launch probe requires the mounted direct Ghostty pane in this build.
+It waits for a successful draw of a nonblank shell row, not the initial
+empty grid. See [launch measurements](performance/README.md) for limits.
 Use [the install and rollback instructions](install.md#ghostty-desktop-build)
 for the archive. Check the limits below before switching.
 
