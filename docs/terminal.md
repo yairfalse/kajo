@@ -165,7 +165,7 @@ separately to check the shipping app.
 
 ## Standalone GTK pane (experimental, Linux arm64)
 
-The [GTK prototype](../Experiments/PersistentTerminal/gtk-pane/src/main.rs)
+The [GTK prototype](../Experiments/PersistentTerminal/gtk-pane/src/standalone.rs)
 uses the same direct shell and hosted attachment code as the Mac pane.
 A worker sends complete screens
 with shared unchanged rows. GTK draws Pango glyphs at host cell positions,
