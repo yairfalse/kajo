@@ -621,15 +621,18 @@ fn cli_open_refuses_a_running_isolated_workshop() {
         .unwrap();
     lock.lock().unwrap();
 
-    let result = Command::new(env!("CARGO_BIN_EXE_kajo"))
-        .env("KAJO_DATA_DIR", &directory)
-        .arg("open")
-        .output()
-        .unwrap();
-    assert!(!result.status.success());
-    let error = String::from_utf8(result.stderr).unwrap();
-    assert!(error.contains("Kajo is already using"), "{error}");
-    assert!(error.contains(directory.to_str().unwrap()), "{error}");
+    for marked_without_home in [false, true] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_kajo"));
+        command.env("KAJO_DATA_DIR", &directory);
+        if marked_without_home {
+            command.env_remove("HOME").env("CLAUDECODE", "kajo-fixture");
+        }
+        let result = command.arg("open").output().unwrap();
+        assert!(!result.status.success());
+        let error = String::from_utf8(result.stderr).unwrap();
+        assert!(error.contains("Kajo is already using"), "{error}");
+        assert!(error.contains(directory.to_str().unwrap()), "{error}");
+    }
 }
 
 #[test]

@@ -49,6 +49,21 @@ mod linux {
     use std::{cell::Cell, rc::Rc};
 
     pub fn run() -> glib::ExitCode {
+        // A refusal must not claim the shared application ID. A separate
+        // launch from the app menu can then proceed while this is visible.
+        if let Err(error) = Locations::check_desktop_launch() {
+            eprintln!("kajo: {error}");
+            if gtk::init().is_ok() {
+                let dialog = gtk::MessageDialog::builder()
+                    .text("Kajo couldn’t start a shared desktop")
+                    .secondary_text(error.to_string())
+                    .buttons(gtk::ButtonsType::Close)
+                    .build();
+                glib::MainContext::default().block_on(dialog.run_future());
+                dialog.close();
+            }
+            return glib::ExitCode::FAILURE;
+        }
         let _ = kajo::transport::raise_open_file_limit();
         // An explicit data directory is an isolated profile, not the default window.
         let flags = if std::env::var_os("KAJO_DATA_DIR").is_some() {
@@ -63,19 +78,6 @@ mod linux {
             move |app| {
                 if let Some(window) = app.active_window() {
                     window.present();
-                    return;
-                }
-                if let Err(error) = Locations::check_desktop_launch() {
-                    eprintln!("kajo: {error}");
-                    failed.set(true);
-                    let dialog = gtk::MessageDialog::builder()
-                        .application(app)
-                        .text("Kajo couldn’t start a shared desktop")
-                        .secondary_text(error.to_string())
-                        .buttons(gtk::ButtonsType::Close)
-                        .build();
-                    dialog.connect_response(|dialog, _| dialog.close());
-                    dialog.present();
                     return;
                 }
                 // A new window must own the profile before starting its shell.

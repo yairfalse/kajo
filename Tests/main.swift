@@ -592,6 +592,30 @@ func verifyDesktop(appExecutable: URL, cliExecutable: URL, in dir: URL) throws {
         return String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
     }
 
+    // Run the app directly: the CLI guard must not be the only protection.
+    // Omit HOME so a regression cannot resolve the user's shared profile.
+    do {
+        let process = Process()
+        process.executableURL = appExecutable
+        process.environment = environment.filter { $0.key != "HOME" && $0.key != "KAJO_DATA_DIR" }
+        process.environment?["CLAUDECODE"] = "private-test-value"
+        let log = dir.appendingPathComponent("launch-error")
+        try Data().write(to: log)
+        let output = try FileHandle(forWritingTo: log)
+        defer { try? output.close() }
+        process.standardError = output
+        try process.run()
+        defer { stop(process) }
+        let refused = wait(upTo: 8) {
+            (try? String(contentsOf: log, encoding: .utf8))?.contains("CLAUDECODE is set") == true
+        }
+        try require(refused && !FileManager.default.fileExists(atPath: shellMarker.path),
+                    "A direct marked launch must stop before starting a shared shell")
+        let message = try String(contentsOf: log, encoding: .utf8)
+        try require(!message.contains("private-test-value"), "Launch error printed a marker value")
+        print("PASS direct marked desktop launch stopped before the first shell")
+    }
+
     let ref = try publish(["result", "save", "hello.txt:1", "Test diagnostic", dir.path])
         .trimmingCharacters(in: .newlines)
     environment["KAJO_GIT_PROBE_ROOT"] = dir.path

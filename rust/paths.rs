@@ -42,10 +42,6 @@ fn absolute_env(key: &str) -> Option<PathBuf> {
         .filter(|path| path.is_absolute())
 }
 
-fn home() -> Result<PathBuf> {
-    absolute_env("HOME").ok_or_else(|| Error::new("Kajo needs an absolute home directory."))
-}
-
 impl Locations {
     /// Check only a desktop launch, never a publication or an individual pane.
     /// All shells inherit the app environment. Keep the markers intact: this
@@ -74,20 +70,18 @@ impl Locations {
             // parent is a symlink or the filesystem ignores case.
             let data = Self::resolve()?.data;
             let metadata = fs::metadata(data)?;
-            let shared = |path: PathBuf| -> Result<bool> {
+            let shared = |path: Option<PathBuf>| -> Result<bool> {
+                let Some(path) = path else { return Ok(false) };
                 match fs::metadata(path) {
                     Ok(other) => Ok((metadata.dev(), metadata.ino()) == (other.dev(), other.ino())),
                     Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
                     Err(error) => Err(error.into()),
                 }
             };
-            let separate = !shared(Self::default_data_path()?)?;
+            let separate = !shared(Self::default_data_path())?;
             #[cfg(target_os = "linux")]
-            let separate = separate
-                && match absolute_env("XDG_RUNTIME_DIR") {
-                    Some(runtime) => !shared(runtime.join("kajo"))?,
-                    None => true,
-                };
+            let separate =
+                separate && !shared(absolute_env("XDG_RUNTIME_DIR").map(|dir| dir.join("kajo")))?;
             if separate {
                 return Ok(());
             }
@@ -107,17 +101,20 @@ impl Locations {
             return Ok(data);
         }
         Self::default_data_path()
+            .ok_or_else(|| Error::new("Kajo needs an absolute home directory."))
     }
 
-    fn default_data_path() -> Result<PathBuf> {
+    fn default_data_path() -> Option<PathBuf> {
         #[cfg(target_os = "macos")]
-        return Ok(home()?.join("Library/Application Support/Kajo"));
+        return Some(absolute_env("HOME")?.join("Library/Application Support/Kajo"));
         #[cfg(target_os = "linux")]
-        return Ok(match absolute_env("XDG_DATA_HOME") {
-            Some(path) => path,
-            None => home()?.join(".local/share"),
-        }
-        .join("kajo"));
+        return Some(
+            match absolute_env("XDG_DATA_HOME") {
+                Some(path) => path,
+                None => absolute_env("HOME")?.join(".local/share"),
+            }
+            .join("kajo"),
+        );
     }
 
     pub fn resolve() -> Result<Self> {

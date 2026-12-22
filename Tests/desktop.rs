@@ -70,6 +70,20 @@ fn require_success(output: Output, kind: &str) {
 }
 
 #[test]
+fn direct_marked_launch_refuses_before_gtk_registration_or_display_setup() {
+    let output = Command::new(env!("CARGO_BIN_EXE_kajo-desktop"))
+        .env_clear()
+        .env("GDK_BACKEND", "x11")
+        .env("CLAUDECODE", "private-test-value")
+        .output()
+        .unwrap();
+    let message = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{message}");
+    assert!(message.contains("CLAUDECODE is set"), "{message}");
+    assert!(!message.contains("private-test-value"));
+}
+
+#[test]
 fn desktop_accepts_publications_then_restores_workspace() {
     let root = std::env::temp_dir().join(format!("kajo-desktop-test-{}", std::process::id()));
     DirBuilder::new().mode(0o700).create(&root).unwrap();
