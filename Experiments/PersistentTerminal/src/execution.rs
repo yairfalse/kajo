@@ -319,6 +319,11 @@ impl Direct {
     pub fn pid(&self) -> u32 {
         self.inner.as_ref().unwrap().child.id()
     }
+    /// The title the running program last set, empty until it sets one.
+    #[cfg(target_os = "linux")]
+    pub fn title(&self) -> Result<std::borrow::Cow<'_, str>> {
+        self.inner.as_ref().unwrap().term.title()
+    }
     pub fn ended(&self) -> bool {
         self.inner.as_ref().unwrap().eof
     }

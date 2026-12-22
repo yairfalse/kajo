@@ -40,8 +40,15 @@ impl Source {
 
 /// What a pane tells its owner, from a GTK callback on the main thread. Attached
 /// states can repeat.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
+    /// A local shell started, with its process ID.
+    Started(u32),
+    /// The program in a local shell set this title, or cleared it.
+    Title(String),
+    /// A local shell exited, with its code unless a signal ended it. Programs
+    /// it left behind can still draw until the pane finishes.
+    Exited(Option<u8>),
     /// An attached pane has control.
     Hosted,
     /// An attached pane can only watch.
@@ -150,12 +157,38 @@ enum Access {
     Ended,
 }
 
+/// What the worker has to say apart from frames. A pane in a background tab
+/// is never drawn, so this must not wait for the frame slot.
+#[derive(Default)]
+struct Report {
+    started: Option<u32>,
+    title: Option<String>,
+    exited: Option<Option<u8>>,
+}
+
+impl Report {
+    fn is_empty(&self) -> bool {
+        self.started.is_none() && self.title.is_none() && self.exited.is_none()
+    }
+
+    fn events(self) -> impl Iterator<Item = Event> {
+        [
+            self.started.map(Event::Started),
+            self.title.map(Event::Title),
+            self.exited.map(Event::Exited),
+        ]
+        .into_iter()
+        .flatten()
+    }
+}
+
 #[derive(Default)]
 struct Inbox {
     access: Access,
     pending: VecDeque<Input>,
     paused: bool,
     resize: Option<(u16, u16)>,
+    report: Report,
 }
 
 impl Inbox {
@@ -189,6 +222,14 @@ impl Inbox {
         }
         self.paused = true;
         false
+    }
+
+    /// Add to the report. True if the viewer needs waking to read it: an
+    /// unread report already has a notice on its way.
+    fn tell(&mut self, change: impl FnOnce(&mut Report)) -> bool {
+        let empty = self.report.is_empty();
+        change(&mut self.report);
+        empty
     }
 
     fn check_detached(&self) -> Result<()> {
@@ -334,7 +375,7 @@ fn attached(host: &mut Hosted, rx: Inputs, latest: Latest, mut socket: UnixStrea
                     Access::ReadOnly
                 };
             }
-            if !publish(&latest, &mut socket, frame)? || ended {
+            if !publish(&latest, &mut socket, frame, false)? || ended {
                 return Ok(());
             }
         }
@@ -366,9 +407,18 @@ fn run(source: Source, rx: Inputs, latest: Latest, socket: UnixStream) -> Result
 }
 
 // Replace only complete frames. Unchanged rows share their allocation.
-fn publish(latest: &Latest, socket: &mut UnixStream, frame: Frame) -> Result<bool> {
-    let notify = latest.lock().unwrap().replace(frame).is_none();
-    if notify && let Err(e) = socket.write_all(&[1]) {
+fn publish(latest: &Latest, socket: &mut UnixStream, frame: Frame, report: bool) -> Result<bool> {
+    let empty = latest.lock().unwrap().replace(frame).is_none();
+    if empty || report {
+        wake(socket)
+    } else {
+        Ok(true)
+    }
+}
+
+/// False once the pane is gone.
+fn wake(socket: &mut UnixStream) -> Result<bool> {
+    if let Err(e) = socket.write_all(&[1]) {
         if matches!(e.kind(), ErrorKind::BrokenPipe | ErrorKind::ConnectionReset) {
             return Ok(false);
         }
@@ -382,6 +432,10 @@ fn drive(cmd: Command, rx: Inputs, latest: Latest, socket: UnixStream) -> Result
 }
 
 fn serve(mut direct: Direct, rx: Inputs, latest: Latest, mut socket: UnixStream) -> Result<()> {
+    // Sent with the first frame, which always wakes the viewer.
+    rx.lock().unwrap().report.started = Some(direct.pid());
+    let mut title = String::new();
+    let mut exited = false;
     let mut frame = Frame::default();
     let mut dirty = true;
     let mut suffix = Vec::new();
@@ -391,6 +445,18 @@ fn serve(mut direct: Direct, rx: Inputs, latest: Latest, mut socket: UnixStream)
         #[cfg(test)]
         TURNS.set(TURNS.get() + 1);
         dirty |= direct.drain_desktop()?;
+        let mut report = false;
+        if dirty {
+            let now = direct.title()?;
+            if now != title {
+                title = now.into_owned();
+                report |= rx.lock().unwrap().tell(|r| r.title = Some(title.clone()));
+            }
+        }
+        if !exited && let Some(status) = direct.status()? {
+            exited = true;
+            report |= rx.lock().unwrap().tell(|r| r.exited = Some(code(status)));
+        }
         let next = if draining || offset == suffix.len() {
             rx.lock().unwrap().pop(&mut socket)?
         } else {
@@ -447,17 +513,35 @@ fn serve(mut direct: Direct, rx: Inputs, latest: Latest, mut socket: UnixStream)
                     frame.rows[y] = row;
                 }
             }
-            if !publish(&latest, &mut socket, frame.clone())? {
+            if !publish(&latest, &mut socket, frame.clone(), report)? {
                 return Ok(());
             }
             dirty = false;
+        } else if report && !wake(&mut socket)? {
+            return Ok(());
         }
-        if direct.ended()
-            || !direct.wait_for_activity(socket.as_fd(), !draining && offset < suffix.len())?
-        {
+        if direct.ended() {
+            // The terminal can close just before the shell is reaped. The
+            // viewer reads this report when the socket closes.
+            let until = std::time::Instant::now() + Duration::from_millis(250);
+            while !exited && std::time::Instant::now() < until {
+                if let Some(status) = direct.status()? {
+                    exited = true;
+                    rx.lock().unwrap().report.exited = Some(code(status));
+                } else {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            return Ok(());
+        }
+        if !direct.wait_for_activity(socket.as_fd(), !draining && offset < suffix.len())? {
             return Ok(());
         }
     }
+}
+
+fn code(status: std::process::ExitStatus) -> Option<u8> {
+    status.code().and_then(|code| u8::try_from(code).ok())
 }
 
 #[link(name = "pangocairo-1.0")]
@@ -711,6 +795,23 @@ fn closing_a_backlogged_pane_wakes_the_worker_without_spinning_on_queued_keys() 
     assert!(turns < 100, "spun for {turns} turns while blocked");
 }
 
+#[test]
+fn a_shells_exit_is_reported_while_a_program_it_left_behind_still_draws() {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(["-c", "(trap '' HUP; sleep 2; printf LATER) & exit 4"]);
+    let (viewer, socket) = Viewer::pair().unwrap();
+    let latest = Latest::default();
+    let (rx, output) = (viewer.input.clone(), latest.clone());
+    let worker = std::thread::spawn(move || drive(cmd, rx, output, socket));
+    let start = std::time::Instant::now();
+    while viewer.input.lock().unwrap().report.exited != Some(Some(4)) {
+        assert!(start.elapsed() < Duration::from_millis(1500), "late exit");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!worker.is_finished());
+    worker.join().unwrap().unwrap();
+    assert!(shows(&latest, "LATER"));
+}
 #[test]
 fn resize_and_typing_after_leader_exit_do_not_discard_descendant_output() {
     for event in [Input::Resize(91, 27), Input::Text(vec![b'x'])] {
@@ -1412,6 +1513,7 @@ fn gtk_draws_the_final_cut_or_times_out_if_the_window_cannot_draw() {
         let start = std::time::Instant::now();
         let quit = main.clone();
         let _watch = watch_frames(
+            Rc::new(|_| ()),
             Rc::new(move || quit.quit()),
             &area,
             &Rc::new(viewer),
@@ -1478,7 +1580,7 @@ fn check_two_panes_in_one_window() {
     let split = gtk::Paned::new(gtk::Orientation::Horizontal);
     window.set_child(Some(&split));
     window.set_default_size(800, 200);
-    let short = open("short", "read line; exit 0");
+    let short = open("short", r"printf '\033]2;build\007'; read line; exit 3");
     let long = open("long", "exec sleep 60");
     split.set_start_child(Some(short.widget()));
     split.set_end_child(Some(long.widget()));
@@ -1489,7 +1591,9 @@ fn check_two_panes_in_one_window() {
 
     // One shell's exit finishes its own pane, once, and leaves the other running.
     assert!(short.tx.offer(Input::Text(vec![b'\n'])));
-    pump("short pane never finished", &|| !events.borrow().is_empty());
+    pump("short pane never finished", &|| {
+        events.borrow().contains(&("short", Event::Finished))
+    });
     assert!(!long.owner.as_ref().unwrap().is_finished());
     let gone = short.area.downgrade();
     split.set_start_child(None::<&gtk::Widget>);
@@ -1507,7 +1611,39 @@ fn check_two_panes_in_one_window() {
     pump("dropped pane kept its widgets", &|| {
         gone.upgrade().is_none()
     });
-    assert_eq!(*events.borrow(), [("short", Event::Finished)]);
+    let of = |name| {
+        let events = events.borrow();
+        events
+            .iter()
+            .filter(|(pane, _)| *pane == name)
+            .map(|(_, event)| event.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        of("short")[1..],
+        [
+            Event::Title("build".into()),
+            Event::Exited(Some(3)),
+            Event::Finished
+        ]
+    );
+    assert!(matches!(of("short")[0], Event::Started(pid) if pid > 0));
+    assert!(matches!(of("long")[..], [Event::Started(_)]));
+
+    // A background tab is never drawn, but its titles and exit still arrive.
+    let hidden = open(
+        "hidden",
+        r"printf '\033]2;one\007'; read a; printf '\033]2;two\007'; read b; kill -9 $$",
+    );
+    let sent = |event: &Event| of("hidden").contains(event);
+    pump("no first title", &|| sent(&Event::Title("one".into())));
+    assert!(hidden.tx.offer(Input::Text(vec![b'\n'])));
+    pump("no later title", &|| sent(&Event::Title("two".into())));
+    assert!(hidden.tx.offer(Input::Text(vec![b'\n'])));
+    pump("no exit", &|| sent(&Event::Finished));
+    assert!(sent(&Event::Exited(None)), "a signal has no exit code");
+    assert!(!hidden.area.is_mapped());
+    hidden.close().unwrap();
     window.destroy();
 }
 
@@ -1679,6 +1815,7 @@ impl Drop for Watch {
 }
 
 fn watch_frames(
+    tell: Rc<dyn Fn(Event)>,
     finish: Rc<dyn Fn()>,
     area: &gtk::DrawingArea,
     tx: &Rc<Viewer>,
@@ -1718,12 +1855,18 @@ fn watch_frames(
     let receiver = tx.clone();
     let view = area.clone();
     let ended = finished.clone();
+    let reporter = tx.clone();
+    let report = move || {
+        let news = std::mem::take(&mut reporter.input.lock().unwrap().report);
+        news.events().for_each(|event| tell(event));
+    };
     let source = glib::source::unix_fd_add_local(
         tx.socket.as_raw_fd(),
         glib::IOCondition::IN | glib::IOCondition::HUP | glib::IOCondition::ERR,
         move |_, _| {
             match (&receiver.socket).read(&mut [0]) {
                 Ok(1) => {
+                    report();
                     pending.set(true);
                     view.queue_draw();
                     #[cfg(feature = "wayland-preview")]
@@ -1737,6 +1880,7 @@ fn watch_frames(
                 }
                 _ => (),
             }
+            report();
             ended.set(true);
             // Only a sequence-checked END leaves a hosted screen open.
             if receiver.input.lock().unwrap().access == Access::Ended {
@@ -2063,38 +2207,45 @@ fn open(source: Source, notify: impl Fn(Event) + 'static) -> Result<Pane> {
     let screen = visible.clone();
     let context = im.clone();
     let input = tx.input.clone();
-    let watch = watch_frames(finish, &area, &tx, latest, move |area, cr, cut, painted| {
-        if let Some(cut) = cut {
-            if hosted {
-                let mut queue = input.lock().unwrap();
-                if cut.read_only || queue.access == Access::Connecting {
-                    if !cut.read_only {
-                        queue.access = Access::Writable;
+    let watch = watch_frames(
+        notify.clone(),
+        finish,
+        &area,
+        &tx,
+        latest,
+        move |area, cr, cut, painted| {
+            if let Some(cut) = cut {
+                if hosted {
+                    let mut queue = input.lock().unwrap();
+                    if cut.read_only || queue.access == Access::Connecting {
+                        if !cut.read_only {
+                            queue.access = Access::Writable;
+                        }
+                        drop(queue);
+                        notify(if cut.ended {
+                            Event::Ended
+                        } else if cut.read_only {
+                            Event::ReadOnly
+                        } else {
+                            Event::Hosted
+                        });
                     }
-                    drop(queue);
-                    notify(if cut.ended {
-                        Event::Ended
-                    } else if cut.read_only {
-                        Event::ReadOnly
-                    } else {
-                        Event::Hosted
-                    });
                 }
+                im.set_cursor_location(&gdk::Rectangle::new(
+                    i32::from(cut.meta[2]) * w,
+                    i32::from(cut.meta[3]) * h,
+                    w,
+                    h,
+                ));
+                visible.borrow_mut().accept(cut);
             }
-            im.set_cursor_location(&gdk::Rectangle::new(
-                i32::from(cut.meta[2]) * w,
-                i32::from(cut.meta[3]) * h,
-                w,
-                h,
-            ));
-            visible.borrow_mut().accept(cut);
-        }
-        if !painted {
-            let writable = input.lock().unwrap().access == Access::Writable;
-            visible.borrow_mut().hollow = !(writable && area.has_focus());
-            draw(area, cr, &visible.borrow(), w.into(), h.into());
-        }
-    });
+            if !painted {
+                let writable = input.lock().unwrap().access == Access::Writable;
+                visible.borrow_mut().hollow = !(writable && area.has_focus());
+                draw(area, cr, &visible.borrow(), w.into(), h.into());
+            }
+        },
+    );
     Ok(Pane {
         content,
         area,

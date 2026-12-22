@@ -273,7 +273,6 @@ impl Engine {
     pub fn sgr_mouse(&self) -> Result<bool> {
         self.mode(1006)
     }
-    #[cfg(target_os = "macos")]
     pub fn title(&self) -> Result<std::borrow::Cow<'_, str>> {
         let mut title = Str::default();
         // DATA_TITLE borrows a GhosttyString until the next mutation.
@@ -549,7 +548,6 @@ mod abi {
         TERMINAL_DATA_ACTIVE_SCREEN = 6;
         TERMINAL_DATA_CURSOR_VISIBLE = 7;
         TERMINAL_DATA_KITTY_KEYBOARD_FLAGS = 8;
-        #[cfg(target_os = "macos")]
         TERMINAL_DATA_TITLE = 12;
         TERMINAL_DATA_SCROLLBACK_ROWS = 15;
         TERMINAL_DATA_KITTY_IMAGE_MEDIUM_FILE = 27;
