@@ -768,7 +768,9 @@ mod tests {
         let mut edge = [0];
         reader.read_exact(&mut edge)?;
         assert_eq!(&edge, b"x");
-        drop(writer);
+        // A concurrent fork can hold a duplicate until exec. Signal EOF
+        // on the socket itself rather than depending on the last close.
+        writer.shutdown(std::net::Shutdown::Write)?;
         assert_eq!(wait_for_input(reader.as_raw_fd())?, Drain::Full);
         assert_eq!(reader.read(&mut edge)?, 0);
         Ok(())
@@ -787,7 +789,7 @@ mod tests {
         let (master, mut writer) = UnixStream::pair()?;
         master.set_nonblocking(true)?;
         writer.write_all(b"last")?;
-        drop(writer);
+        writer.shutdown(std::net::Shutdown::Write)?;
         direct.desktop().master = std::os::fd::OwnedFd::from(master).into();
         let mut p = pane(direct);
         let (reader, _writer) = UnixStream::pair()?;
