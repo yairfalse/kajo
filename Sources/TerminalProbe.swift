@@ -91,8 +91,21 @@ extension KajoApp {
     @MainActor
     private func finishLaunchProbe(_ status: Int32) {
         model.terminals.stopAll()
-        if let data = Self.launchProbeData { try? FileManager.default.removeItem(at: data) }
-        exitDesktopProbe(status)
+        let users = Self.launchProbeUsers
+#if KAJO_NATIVE
+        users.enter()
+        PaneWorker.exits.notify(queue: .main) { users.leave() }
+#endif
+        users.notify(queue: .main) {
+            if let data = Self.launchProbeData {
+                do { try FileManager.default.removeItem(at: data) }
+                catch {
+                    fputs("FAIL: Could not remove launch profile: \(error)\n", stderr)
+                    exit(1)
+                }
+            }
+            exit(status)
+        }
     }
 
     /// Gives the launch probe a new temporary data folder before settings load. It never

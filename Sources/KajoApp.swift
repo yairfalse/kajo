@@ -15,6 +15,7 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     static var mainStarted: Date?
     /// The launch probe's temporary data folder, removed when it exits.
     static var launchProbeData: URL?
+    static let launchProbeUsers = DispatchGroup()
     private var launchBegan: Date?
     private var appKitFinished: Date?
 
@@ -38,7 +39,9 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         // The publication listener starts first: the first shell starts before the
         // window exists, and a `kajo` command in its startup files must find the socket.
-        if usualLaunch || probeMode == .gitReview { model.start() }
+        if usualLaunch || probeMode == .gitReview {
+            model.start(tracking: probeMode == .launch ? Self.launchProbeUsers : nil)
+        }
         // With KAJO_PROBE_OWN_SHELL=1 the launch probe starts your own shell, as a launch does.
         let ownShell = probeMode == .launch && ProcessInfo.processInfo.environment["KAJO_PROBE_OWN_SHELL"] == "1"
         do { try model.terminals.openShell(probe: probeMode != nil && !ownShell) }

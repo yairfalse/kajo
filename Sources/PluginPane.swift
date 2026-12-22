@@ -429,11 +429,11 @@ private struct PluginGraphLane: View {
 }
 
 extension Workshop {
-    func loadPlugins() {
-        pluginLoadQueue.async { [weak self] in
+    func loadPlugins(tracking startup: DispatchGroup? = nil) {
+        pluginLoadQueue.async(group: startup) { [weak self] in
             let manifests = Result { try Plugins.load() }
             let bindings = Result { try Plugins.bindings() }
-            DispatchQueue.main.async {
+            DispatchQueue.main.async(group: startup) {
                 guard let self else { return }
                 var failures: [String] = []
                 do {

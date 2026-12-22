@@ -74,7 +74,7 @@ final class Workshop: ObservableObject {
     private let exitQueue = DispatchQueue(label: "app.kajo.return.exits", qos: .utility)
     private let exitSlots = DispatchSemaphore(value: 16)
 
-    func start() {
+    func start(tracking startup: DispatchGroup? = nil) {
         terminals.onNaturalExit = { [weak self] workspace, code in
             self?.recordExit(workspace: workspace, code: code)
         }
@@ -83,13 +83,15 @@ final class Workshop: ObservableObject {
         // the core's publication timeout, until it is served below. Binding takes about a
         // millisecond; loading the workspace stays off the main thread.
         let publicationListener = Result { try PublicationListener() }
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+        // Enqueue each continuation before the preceding group member
+        // returns, so probe cleanup cannot run between the two loads.
+        DispatchQueue.global(qos: .userInitiated).async(group: startup) { [weak self] in
             let loaded = Result {
                 let directory = try LocalTransport.directory()
                 let workspace = try Workspace.load(from: directory.appendingPathComponent("workspace.json"))
                 return (directory, workspace)
             }
-            DispatchQueue.main.async {
+            DispatchQueue.main.async(group: startup) {
                 guard let self else { return }
                 var failures: [String] = []
                 switch loaded {
@@ -101,7 +103,7 @@ final class Workshop: ObservableObject {
                 case let .failure(error):
                     failures.append("Workshop unavailable: \(error.localizedDescription)")
                 }
-                self.loadPlugins()
+                self.loadPlugins(tracking: startup)
                 switch publicationListener {
                 case let .success(listener):
                     listener.serve(report: { [weak self] message in
