@@ -1,4 +1,5 @@
-//! Standalone Linux pane candidate. No VTE parser or generated VT stream.
+//! Linux terminal pane drawn from Kajo screen state. No VTE parser or generated VT stream.
+//! A pane is one widget. Its caller owns the window, the main loop and what a finish means.
 use gtk::{gdk, glib, pango, prelude::*};
 use kajo_client_core::view::PaintedRow;
 use kajo_client_core::wire::{HOSTED_LIMIT, LOCAL_LIMIT};
@@ -19,6 +20,113 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
+
+/// What a new pane shows.
+pub enum Source {
+    /// A child of this process. It ends with the pane.
+    Shell(Command),
+    /// A shell owned by a Kajo host. Closing the pane leaves it running.
+    Attached(String),
+}
+
+impl Source {
+    /// The user's interactive shell.
+    pub fn shell() -> Self {
+        let shell = std::env::var_os("SHELL").unwrap_or_else(|| "/bin/sh".into());
+        let mut cmd = Command::new(shell);
+        cmd.arg("-i").env("TERM", "xterm-256color");
+        Self::Shell(cmd)
+    }
+}
+
+/// What a pane tells its owner, from a GTK callback on the main thread. Attached
+/// states can repeat.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Event {
+    /// An attached pane has control.
+    Hosted,
+    /// An attached pane can only watch.
+    ReadOnly,
+    /// An attached shell ended. The pane keeps its last screen and never finishes.
+    Ended,
+    /// The user asked to leave an attached shell.
+    Detach,
+    /// Nothing more will be drawn. Sent once; close the pane for the result.
+    Finished,
+}
+
+/// One terminal, with its worker thread. Dropping it stops the worker without
+/// waiting. Never drop it inside its own event callback.
+pub struct Pane {
+    content: gtk::Box,
+    area: gtk::DrawingArea,
+    im: gtk::IMMulticontext,
+    cell: (i32, i32),
+    #[cfg(feature = "wayland-preview")]
+    visible: Rc<RefCell<Viewport>>,
+    tx: Rc<Viewer>,
+    closed: Rc<Cell<bool>>,
+    watch: Option<Watch>,
+    owner: Option<std::thread::JoinHandle<Result<()>>>,
+}
+
+impl Pane {
+    /// GTK must be initialized. The worker starts at once.
+    pub fn open(source: Source, notify: impl Fn(Event) + 'static) -> Result<Self> {
+        open(source, notify)
+    }
+
+    pub fn widget(&self) -> &gtk::Widget {
+        self.content.upcast_ref()
+    }
+
+    /// One cell's width and height, in pixels.
+    pub fn cell(&self) -> (i32, i32) {
+        self.cell
+    }
+
+    pub fn grab_focus(&self) {
+        self.area.grab_focus();
+    }
+
+    /// Call once the pane is on screen.
+    #[cfg(feature = "wayland-preview")]
+    pub fn start_preview(&self) {
+        let (w, h) = self.cell;
+        let layer = preview::Layer::new(&self.area, self.visible.clone(), w.into(), h.into());
+        *self.tx.preview.borrow_mut() = layer;
+        let sender = self.tx.clone();
+        self.area.connect_unmap(move |_| {
+            sender.preview.borrow_mut().take();
+        });
+    }
+
+    /// Stop the worker and wait for its result.
+    pub fn close(mut self) -> Result<()> {
+        self.stop();
+        match self.owner.take().unwrap().join() {
+            Ok(result) => result,
+            Err(_) => Err(Error::other("terminal worker panicked")),
+        }
+    }
+
+    fn stop(&mut self) {
+        self.closed.set(true);
+        let _ = self.tx.socket.shutdown(Shutdown::Both);
+        self.watch.take();
+        #[cfg(feature = "wayland-preview")]
+        self.tx.preview.borrow_mut().take();
+        // The input method and the draw function would keep the widgets alive.
+        self.im.set_client_widget(None::<&gtk::Widget>);
+        self.area.unset_draw_func();
+    }
+}
+
+impl Drop for Pane {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
 
 enum Input {
     Text(Vec<u8>),
@@ -246,17 +354,16 @@ fn attached(host: &mut Hosted, rx: Inputs, latest: Latest, mut socket: UnixStrea
     Ok(())
 }
 
-fn run(handle: Option<String>, rx: Inputs, latest: Latest, socket: UnixStream) -> Result<()> {
-    if let Some(handle) = handle {
-        let mut host = Hosted::open(&handle)?;
-        let result = attached(&mut host, rx.clone(), latest, socket);
-        result.and(host.detach())?;
-        return rx.lock().unwrap().check_detached();
+fn run(source: Source, rx: Inputs, latest: Latest, socket: UnixStream) -> Result<()> {
+    match source {
+        Source::Attached(handle) => {
+            let mut host = Hosted::open(&handle)?;
+            let result = attached(&mut host, rx.clone(), latest, socket);
+            result.and(host.detach())?;
+            rx.lock().unwrap().check_detached()
+        }
+        Source::Shell(cmd) => drive(cmd, rx, latest, socket),
     }
-    let shell = std::env::var_os("SHELL").unwrap_or_else(|| "/bin/sh".into());
-    let mut cmd = Command::new(shell);
-    cmd.arg("-i").env("TERM", "xterm-256color");
-    drive(cmd, rx, latest, socket)
 }
 
 // Replace only complete frames. Unchanged rows share their allocation.
@@ -968,8 +1075,9 @@ fn gtk_draws_the_final_cut_or_times_out_if_the_window_cannot_draw() {
             window.present();
         }
         let start = std::time::Instant::now();
-        watch_frames(
-            &main,
+        let quit = main.clone();
+        let _watch = watch_frames(
+            Rc::new(move || quit.quit()),
             &area,
             &Rc::new(viewer),
             latest,
@@ -989,6 +1097,7 @@ fn gtk_draws_the_final_cut_or_times_out_if_the_window_cannot_draw() {
                 }
             },
         );
+        main.run();
         let elapsed = start.elapsed();
         assert!(
             elapsed < Duration::from_secs(2),
@@ -1004,6 +1113,67 @@ fn gtk_draws_the_final_cut_or_times_out_if_the_window_cannot_draw() {
         }
         window.destroy();
     }
+    check_two_panes_in_one_window();
+}
+
+#[cfg(test)]
+fn check_two_panes_in_one_window() {
+    let shell = |script: &str| {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", script]);
+        Source::Shell(cmd)
+    };
+    let pump = |what: &str, until: &dyn Fn() -> bool| {
+        let start = std::time::Instant::now();
+        while !until() {
+            assert!(start.elapsed() < Duration::from_secs(3), "{what}");
+            glib::MainContext::default().iteration(false);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let open = |name: &'static str, script: &str| {
+        let events = events.clone();
+        Pane::open(shell(script), move |event| {
+            events.borrow_mut().push((name, event))
+        })
+        .unwrap()
+    };
+    let window = gtk::Window::new();
+    let split = gtk::Paned::new(gtk::Orientation::Horizontal);
+    window.set_child(Some(&split));
+    window.set_default_size(800, 200);
+    let short = open("short", "read line; exit 0");
+    let long = open("long", "exec sleep 60");
+    split.set_start_child(Some(short.widget()));
+    split.set_end_child(Some(long.widget()));
+    window.present();
+    pump("panes never appeared", &|| {
+        short.area.is_mapped() && long.area.is_mapped()
+    });
+
+    // One shell's exit finishes its own pane, once, and leaves the other running.
+    assert!(short.tx.offer(Input::Text(vec![b'\n'])));
+    pump("short pane never finished", &|| !events.borrow().is_empty());
+    assert!(!long.owner.as_ref().unwrap().is_finished());
+    let gone = short.area.downgrade();
+    split.set_start_child(None::<&gtk::Widget>);
+    short.close().unwrap();
+    pump("closed pane kept its widgets", &|| gone.upgrade().is_none());
+
+    // Dropping a live pane stops its worker and reports nothing more.
+    let mut long = long;
+    let worker = long.owner.take().unwrap();
+    let gone = long.area.downgrade();
+    split.set_end_child(None::<&gtk::Widget>);
+    drop(long);
+    pump("dropped pane kept its worker", &|| worker.is_finished());
+    worker.join().unwrap().unwrap();
+    pump("dropped pane kept its widgets", &|| {
+        gone.upgrade().is_none()
+    });
+    assert_eq!(*events.borrow(), [("short", Event::Finished)]);
+    window.destroy();
 }
 
 #[test]
@@ -1157,13 +1327,29 @@ fn check_clipboard_controls(
     window.destroy();
 }
 
+/// Stops listening to a worker which has not finished by itself.
+struct Watch {
+    source: Option<glib::SourceId>,
+    finished: Rc<Cell<bool>>,
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        if !self.finished.get()
+            && let Some(source) = self.source.take()
+        {
+            source.remove();
+        }
+    }
+}
+
 fn watch_frames(
-    loop_: &glib::MainLoop,
+    finish: Rc<dyn Fn()>,
     area: &gtk::DrawingArea,
     tx: &Rc<Viewer>,
     latest: Latest,
     paint: impl Fn(&gtk::DrawingArea, &gtk::cairo::Context, Option<Frame>, bool) + 'static,
-) {
+) -> Watch {
     // Do not empty the slot in the fd callback. While GTK waits for its
     // next frame, newer complete screens replace the same pending cut.
     let pending = Rc::new(Cell::new(false));
@@ -1171,7 +1357,7 @@ fn watch_frames(
     let painting = pending.clone();
     let quit_after_draw = Rc::new(Cell::new(false));
     let last = quit_after_draw.clone();
-    let done = loop_.clone();
+    let done = finish.clone();
     #[cfg(feature = "wayland-preview")]
     let (viewer, mirror) = (tx.clone(), latest.clone());
     area.set_draw_func(move |area, cr, _, _| {
@@ -1190,10 +1376,10 @@ fn watch_frames(
         let painted = false;
         paint(area, cr, cut, painted);
         if last.get() {
-            done.quit();
+            done();
         }
     });
-    let done = loop_.clone();
+    let done = finish.clone();
     let receiver = tx.clone();
     let view = area.clone();
     let ended = finished.clone();
@@ -1224,51 +1410,18 @@ fn watch_frames(
             quit_after_draw.set(true);
             if pending.get() {
                 // A minimized window may never draw the final frame.
-                let quit = done.clone();
-                glib::timeout_add_local_once(Duration::from_millis(250), move || quit.quit());
+                let finish = done.clone();
+                glib::timeout_add_local_once(Duration::from_millis(250), move || finish());
             } else {
-                done.quit();
+                done();
             }
             glib::ControlFlow::Break
         },
     );
-    loop_.run();
-    if !finished.get() {
-        source.remove();
+    Watch {
+        source: Some(source),
+        finished,
     }
-}
-
-fn attachment(args: &[std::ffi::OsString]) -> Result<Option<String>> {
-    match args {
-        [] => Ok(None),
-        [flag, handle] if flag == "--attach" && !handle.is_empty() => handle
-            .to_str()
-            .map(|s| Some(s.to_owned()))
-            .ok_or_else(|| Error::other("invalid attachment handle")),
-        _ => Err(Error::other(
-            "usage: kajo-gtk-pane [--attach HOST:RESOURCE:INCARNATION]",
-        )),
-    }
-}
-
-#[test]
-fn a_malformed_attachment_never_launches_a_local_shell() {
-    assert_eq!(attachment(&[]).unwrap(), None);
-    for args in [
-        vec!["--attach"],
-        vec!["--attach", ""],
-        vec!["typo", "id"],
-        vec!["--attach", "id", "extra"],
-    ] {
-        let args: Vec<_> = args.into_iter().map(Into::into).collect();
-        assert!(attachment(&args).is_err());
-    }
-    assert_eq!(
-        attachment(&["--attach".into(), "id".into()])
-            .unwrap()
-            .as_deref(),
-        Some("id")
-    );
 }
 
 #[test]
@@ -1441,19 +1594,15 @@ fn clipboard_controls(
     (keys, im)
 }
 
-fn main() -> glib::ExitCode {
-    let handle = match attachment(&std::env::args_os().skip(1).collect::<Vec<_>>()) {
-        Ok(handle) => handle,
-        Err(e) => {
-            eprintln!("{e}");
-            return glib::ExitCode::FAILURE;
+fn open(source: Source, notify: impl Fn(Event) + 'static) -> Result<Pane> {
+    let hosted = matches!(source, Source::Attached(_));
+    let closed = Rc::new(Cell::new(false));
+    let silent = closed.clone();
+    let notify: Rc<dyn Fn(Event)> = Rc::new(move |event| {
+        if !silent.get() {
+            notify(event);
         }
-    };
-    let hosted = handle.is_some();
-    if let Err(e) = gtk::init() {
-        eprintln!("{e}");
-        return glib::ExitCode::FAILURE;
-    }
+    });
     let area = gtk::DrawingArea::builder()
         .focusable(true)
         .vexpand(true)
@@ -1468,31 +1617,15 @@ fn main() -> glib::ExitCode {
     let metrics = area.create_pango_layout(Some("M"));
     metrics.set_font_description(Some(&pango::FontDescription::from_string("Monospace 12")));
     let (w, h) = metrics.pixel_size();
-    let window = gtk::Window::builder()
-        .title(if hosted {
-            "Kajo · Connecting"
-        } else {
-            "Kajo · Direct"
-        })
-        .default_width(80 * w)
-        .default_height(24 * h)
-        .child(&content)
-        .build();
     let latest = Latest::default();
     let output = latest.clone();
-    let (viewer, socket) = match Viewer::pair() {
-        Ok(pair) => pair,
-        Err(e) => {
-            eprintln!("{e}");
-            return glib::ExitCode::FAILURE;
-        }
-    };
+    let (viewer, socket) = Viewer::pair()?;
     let tx = Rc::new(viewer);
     let rx = tx.input.clone();
     if hosted {
         rx.lock().unwrap().access = Access::Connecting;
     }
-    let owner = std::thread::spawn(move || run(handle, rx, output, socket));
+    let owner = std::thread::spawn(move || run(source, rx, output, socket));
     let sender = tx.clone();
     let limit = if hosted { HOSTED_LIMIT } else { LOCAL_LIMIT };
     let size = Cell::new((0, 0));
@@ -1531,16 +1664,14 @@ fn main() -> glib::ExitCode {
         }
     });
     let sender = tx.clone();
-    let pane = window.downgrade();
+    let tell = notify.clone();
     keys.connect_key_pressed(move |_, key, _, state| {
         use gdk::Key;
         if hosted
             && matches!(key, Key::D | Key::d)
             && state.contains(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::SHIFT_MASK)
         {
-            if let Some(window) = pane.upgrade() {
-                window.close();
-            }
+            tell(Event::Detach);
             return glib::Propagation::Stop;
         }
         if sender.input.lock().unwrap().access != Access::Writable {
@@ -1580,25 +1711,18 @@ fn main() -> glib::ExitCode {
         }
         glib::Propagation::Stop
     });
-    let loop_ = glib::MainLoop::new(None, false);
-    let done = loop_.clone();
-    window.connect_close_request(move |_| {
-        done.quit();
-        glib::Propagation::Proceed
+    let finished = Cell::new(false);
+    let tell = notify.clone();
+    let finish = Rc::new(move || {
+        if !finished.replace(true) {
+            tell(Event::Finished);
+        }
     });
-    window.present();
-    area.grab_focus();
     #[cfg(feature = "wayland-preview")]
-    if !hosted {
-        *tx.preview.borrow_mut() = preview::Layer::new(&area, visible.clone(), w.into(), h.into());
-        let sender = tx.clone();
-        area.connect_unmap(move |_| {
-            sender.preview.borrow_mut().take();
-        });
-    }
-    let pane = window.downgrade();
+    let screen = visible.clone();
+    let context = im.clone();
     let input = tx.input.clone();
-    watch_frames(&loop_, &area, &tx, latest, move |area, cr, cut, painted| {
+    let watch = watch_frames(finish, &area, &tx, latest, move |area, cr, cut, painted| {
         if let Some(cut) = cut {
             if hosted {
                 let mut queue = input.lock().unwrap();
@@ -1607,15 +1731,13 @@ fn main() -> glib::ExitCode {
                         queue.access = Access::Writable;
                     }
                     drop(queue);
-                    if let Some(window) = pane.upgrade() {
-                        window.set_title(Some(if cut.ended {
-                            "Kajo · Hosted — Ended"
-                        } else if cut.read_only {
-                            "Kajo · Hosted — Read-only"
-                        } else {
-                            "Kajo · Hosted"
-                        }));
-                    }
+                    notify(if cut.ended {
+                        Event::Ended
+                    } else if cut.read_only {
+                        Event::ReadOnly
+                    } else {
+                        Event::Hosted
+                    });
                 }
             }
             im.set_cursor_location(&gdk::Rectangle::new(
@@ -1630,15 +1752,16 @@ fn main() -> glib::ExitCode {
             draw(area, cr, &visible.borrow(), w.into(), h.into());
         }
     });
-    let _ = tx.socket.shutdown(Shutdown::Both);
-    window.set_child(None::<&gtk::Widget>);
-    drop(area);
-    match owner.join() {
-        Ok(Ok(())) => glib::ExitCode::SUCCESS,
-        Ok(Err(e)) => {
-            eprintln!("{e}");
-            glib::ExitCode::FAILURE
-        }
-        Err(_) => glib::ExitCode::FAILURE,
-    }
+    Ok(Pane {
+        content,
+        area,
+        im: context,
+        cell: (w, h),
+        #[cfg(feature = "wayland-preview")]
+        visible: screen,
+        tx,
+        closed,
+        watch: Some(watch),
+        owner: Some(owner),
+    })
 }

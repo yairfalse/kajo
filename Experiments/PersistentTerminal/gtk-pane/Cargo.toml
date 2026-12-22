@@ -7,6 +7,10 @@ publish = false
 # Independent prototype: no change to the CLI, host or VTE release graph.
 [workspace]
 
+[[bin]]
+name = "kajo-gtk-pane"
+path = "src/standalone.rs"
+
 [features]
 wayland-preview = ["dep:gdk4-wayland", "dep:wayland-client", "dep:rustix"]
 
