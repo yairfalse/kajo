@@ -99,7 +99,14 @@ fn marked_terminal_launch_with_a_display_exits_without_waiting_for_a_dialog() {
     DirBuilder::new().mode(0o700).create(&root).unwrap();
     let fixture = Fixture(root);
     let log = fixture.0.join("error");
-    let mut app = App(Command::new(env!("CARGO_BIN_EXE_kajo-desktop"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_kajo-desktop"));
+    // Resolve the compositor socket before isolating Kajo's runtime.
+    // Relative display names are interpreted under XDG_RUNTIME_DIR.
+    if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") {
+        let display = std::env::var_os("WAYLAND_DISPLAY").unwrap_or_else(|| "wayland-0".into());
+        command.env("WAYLAND_DISPLAY", PathBuf::from(runtime).join(display));
+    }
+    let mut app = App(command
         .env_remove("KAJO_DATA_DIR")
         .env("CLAUDECODE", "kajo-fixture")
         .env("XDG_DATA_HOME", &fixture.0)
