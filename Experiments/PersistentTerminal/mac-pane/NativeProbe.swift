@@ -569,6 +569,50 @@ extension KajoApp {
         }
     }
 
+    // Draw through AppKit, independently of the timed launch. The same cut
+    // can be exposed twice, with only the second draw covering the prompt.
+    private func checkLaunchFrames(_ session: TerminalSession) throws {
+        let view = GhostPane(session: session, attach: nil, probingLaunch: true)
+        view.session = nil
+        view.rebuild()
+        let backing = NSWindow(contentRect: view.frame, styleMask: .borderless, backing: .buffered, defer: false)
+        backing.contentView = view
+        defer { backing.contentView = nil }
+        guard let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds),
+              let context = NSGraphicsContext(bitmapImageRep: bitmap) else {
+            throw KajoError("No launch probe bitmap")
+        }
+        func accept(_ id: Int, _ run: [Any], _ text: String) throws {
+            let event: [String: Any] = ["frame": id, "columns": 20, "rows": 1, "cursor": [0, 0],
+                                        "pid": getpid(), "status": "live", "runs": [run], "text": [text]]
+            guard let frame = ScreenFrame(event, over: nil) else { throw KajoError("Invalid launch fixture") }
+            view.accept(frame, event: event)
+        }
+        try accept(1, [2], "")
+        view.displayIgnoringOpacity(view.bounds, in: context)
+        guard view.drawn == 1, view.launchFirstFrame != nil else { throw KajoError("No initial launch draw") }
+        guard view.launchOutputFrame == nil else { throw KajoError("Blank grid counted as shell output") }
+        try accept(2, [6, 8, "x", 0, 32, -1, -1], "        x")
+        view.displayIgnoringOpacity(view.bounds, in: context)
+        guard view.drawn == 2, view.launchOutputFrame == nil else { throw KajoError("Counted concealed text") }
+        try accept(3, [2, 8, "$"], "        $")
+        // AppKit may repaint the entire backing layer before copying a
+        // requested region. Supply the exact clip to the drawing callback.
+        let edge = NSRect(x: 0, y: 0, width: 3, height: view.bounds.height)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = context
+        context.cgContext.saveGState()
+        context.cgContext.clip(to: edge)
+        view.draw(edge)
+        context.cgContext.restoreGState()
+        NSGraphicsContext.restoreGraphicsState()
+        guard view.drawn == 3 else { throw KajoError("Missing partial draw") }
+        guard view.launchOutputFrame == nil else { throw KajoError("Counted unrelated damage") }
+        view.displayIgnoringOpacity(view.bounds, in: context)
+        guard view.launchOutputFrame != nil else { throw KajoError("Missed the prompt on re-exposure") }
+        print("PASS launch timing waits for a draw covering visible shell text")
+    }
+
     // Hold AppKit through initial publication. A direct shell must be able
     // to read and publish the next output without waiting for the first draw.
     private func checkStartupHandoff(_ session: TerminalSession) async throws {
@@ -782,6 +826,7 @@ extension KajoApp {
         guard pane.traceCount == draws else { throw KajoError("No marked text, but unmark repainted the pane") }
         print("PASS clearing absent marked text did not trigger a draw")
         try checkRowRedraw()
+        try checkLaunchFrames(origin)
         print("PASS no new frames during one idle second")
         try await checkHandoff(pane)
         try await checkStartupHandoff(origin)

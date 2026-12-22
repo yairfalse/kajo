@@ -250,7 +250,7 @@ final class GhostPane: NSView, NSTextInputClient {
     private(set) var drawn: UInt64 = 0
     private(set) var drawTime: UInt64 = 0
     private(set) var firstDraw: UInt64?
-    private var probingLaunch = Probe.current == .launch
+    private var probingLaunch: Bool
     private(set) var launchFirstFrame: Date?
     private(set) var launchOutputFrame: Date?
     // Only the native probe supplies these monotonic timestamps. The first
@@ -333,7 +333,8 @@ final class GhostPane: NSView, NSTextInputClient {
         return value
     }
 
-    init(session: TerminalSession, attach: String?) {
+    init(session: TerminalSession, attach: String?, probingLaunch: Bool = Probe.current == .launch) {
+        self.probingLaunch = probingLaunch
         self.session = session
         self.attach = attach
         super.init(frame: NSRect(x: 0, y: 0, width: 560, height: 350))

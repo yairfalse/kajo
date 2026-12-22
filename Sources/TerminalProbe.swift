@@ -23,15 +23,13 @@ extension KajoApp {
         guard let session = model.terminals.active, let started = Self.processStart(),
               let main = Self.mainStarted else {
             fputs("FAIL: The launch probe has no shell or no start time.\n", stderr)
-            model.terminals.stopAll()
-            exitDesktopProbe(1)
+            finishLaunchProbe(1)
             return
         }
 #if KAJO_NATIVE
         guard let pane = session.native, !session.hosted else {
             fputs("FAIL: Expected a direct Ghostty pane for the launch probe.\n", stderr)
-            model.terminals.stopAll()
-            exitDesktopProbe(1)
+            finishLaunchProbe(1)
             return
         }
         let renderer = "Ghostty"
@@ -86,10 +84,15 @@ extension KajoApp {
                 let screen = session.surface.window?.occlusionState.contains(.visible) == true ? "" : " The window is off screen."
                 fputs("FAIL: \(missing) within 4 seconds of launch.\(screen)\n", stderr)
             }
-            model.terminals.stopAll()
-            if let data = Self.launchProbeData { try? FileManager.default.removeItem(at: data) }
-            exitDesktopProbe(status)
+            finishLaunchProbe(status)
         }
+    }
+
+    @MainActor
+    private func finishLaunchProbe(_ status: Int32) {
+        model.terminals.stopAll()
+        if let data = Self.launchProbeData { try? FileManager.default.removeItem(at: data) }
+        exitDesktopProbe(status)
     }
 
     /// Gives the launch probe a new temporary data folder before settings load. It never
@@ -101,6 +104,7 @@ extension KajoApp {
         let made = template.withUnsafeMutableBufferPointer { mkdtemp($0.baseAddress!) != nil }
         let path = template.withUnsafeBufferPointer { String(cString: $0.baseAddress!) }
         guard made, setenv("KAJO_DATA_DIR", path, 1) == 0 else {
+            if made { try? FileManager.default.removeItem(atPath: path) }
             fputs("FAIL: The launch probe could not make or use its data folder.\n", stderr)
             exit(1)
         }
