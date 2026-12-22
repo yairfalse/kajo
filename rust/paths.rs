@@ -74,11 +74,21 @@ impl Locations {
                 let Some(path) = path else { return Ok(false) };
                 match fs::metadata(path) {
                     Ok(other) => Ok((metadata.dev(), metadata.ino()) == (other.dev(), other.ino())),
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                        ) =>
+                    {
+                        Ok(false)
+                    }
                     Err(error) => Err(error.into()),
                 }
             };
-            let separate = !shared(Self::default_data_path())?;
+            // Without HOME, compare against the account's home too. This
+            // fallback is only for comparison, never for profile selection.
+            let account = env::home_dir().filter(|path| path.is_absolute());
+            let separate = !shared(Self::default_data_path(account))?;
             #[cfg(target_os = "linux")]
             let separate =
                 separate && !shared(absolute_env("XDG_RUNTIME_DIR").map(|dir| dir.join("kajo")))?;
@@ -100,18 +110,18 @@ impl Locations {
             }
             return Ok(data);
         }
-        Self::default_data_path()
+        Self::default_data_path(absolute_env("HOME"))
             .ok_or_else(|| Error::new("Kajo needs an absolute home directory."))
     }
 
-    fn default_data_path() -> Option<PathBuf> {
+    fn default_data_path(user_dir: Option<PathBuf>) -> Option<PathBuf> {
         #[cfg(target_os = "macos")]
-        return Some(absolute_env("HOME")?.join("Library/Application Support/Kajo"));
+        return Some(user_dir?.join("Library/Application Support/Kajo"));
         #[cfg(target_os = "linux")]
         return Some(
             match absolute_env("XDG_DATA_HOME") {
                 Some(path) => path,
-                None => absolute_env("HOME")?.join(".local/share"),
+                None => user_dir?.join(".local/share"),
             }
             .join("kajo"),
         );

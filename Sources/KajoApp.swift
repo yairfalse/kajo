@@ -159,6 +159,8 @@ func runKajo() {
             try LocalTransport.checkDesktopLaunch()
         } catch {
             fputs("kajo: \(error.localizedDescription)\n", stderr)
+            // A terminal launch already has somewhere to show the error.
+            if isatty(STDIN_FILENO) == 1 || isatty(STDERR_FILENO) == 1 { exit(1) }
             let alert = NSAlert()
             alert.messageText = "Kajo couldn’t start a shared desktop"
             alert.informativeText = error.localizedDescription

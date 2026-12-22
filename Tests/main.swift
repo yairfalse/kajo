@@ -599,19 +599,21 @@ func verifyDesktop(appExecutable: URL, cliExecutable: URL, in dir: URL) throws {
         process.executableURL = appExecutable
         process.environment = environment.filter { $0.key != "HOME" && $0.key != "KAJO_DATA_DIR" }
         process.environment?["CLAUDECODE"] = "private-test-value"
-        let log = dir.appendingPathComponent("launch-error")
-        try Data().write(to: log)
-        let output = try FileHandle(forWritingTo: log)
-        defer { try? output.close() }
-        process.standardError = output
+        var master: Int32 = -1
+        var slave: Int32 = -1
+        try require(openpty(&master, &slave, nil, nil, nil) == 0, "Could not open a test terminal")
+        defer { close(master) }
+        process.standardInput = FileHandle(fileDescriptor: slave, closeOnDealloc: true)
+        let errors = Pipe()
+        process.standardError = errors
         try process.run()
         defer { stop(process) }
-        let refused = wait(upTo: 8) {
-            (try? String(contentsOf: log, encoding: .utf8))?.contains("CLAUDECODE is set") == true
-        }
-        try require(refused && !FileManager.default.fileExists(atPath: shellMarker.path),
+        try require(wait(upTo: 8) { !process.isRunning }, "Marked desktop launch did not exit")
+        try require(process.terminationReason == .exit && process.terminationStatus == 1
+                    && !FileManager.default.fileExists(atPath: shellMarker.path),
                     "A direct marked launch must stop before starting a shared shell")
-        let message = try String(contentsOf: log, encoding: .utf8)
+        let message = String(decoding: errors.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        try require(message.contains("CLAUDECODE is set"), "Launch error omitted the marker name")
         try require(!message.contains("private-test-value"), "Launch error printed a marker value")
         print("PASS direct marked desktop launch stopped before the first shell")
     }

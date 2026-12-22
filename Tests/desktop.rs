@@ -147,6 +147,7 @@ fi
         }
         let mut app = App(Command::new(env!("CARGO_BIN_EXE_kajo"))
             .env("KAJO_DATA_DIR", &fixture.0)
+            .env("XDG_DATA_HOME", "/dev/null")
             .env("CLAUDECODE", "kajo-fixture")
             .env("SHELL", "/usr/bin/zsh")
             .env("ZDOTDIR", &fixture.0)
