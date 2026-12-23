@@ -26,6 +26,7 @@ zle -N zle-line-init _kajo_ready
 _kajo_answer() { : > "$KAJO_TERMINAL_TEST_STATE/answered" }
 zle -N _kajo_answer
 bindkey "\e[20~" _kajo_answer
+bindkey "^G" _kajo_answer
 "#;
 
 struct Fixture(PathBuf);
@@ -123,12 +124,16 @@ fn observed(fixture: &Path, marker: &str) -> String {
 
 /// Press F9 until the focused shell answers. A key typed as a window or pane
 /// opens can be lost, and losing the first letter of an assignment shows up
-/// only much later. `READY_ZSHRC` binds F9 to answer and do nothing else.
+/// only much later. `READY_ZSHRC` binds F9 and Ctrl+G to answer and do nothing else.
 fn await_prompt(fixture: &Path) {
+    await_answer(fixture, "F9");
+}
+
+fn await_answer(fixture: &Path, key: &str) {
     let answers = fixture.join("answered");
     let _ = fs::remove_file(&answers);
     wait_for("a shell that answers keys", || {
-        keys(&["key", "F9"]);
+        keys(&["key", key]);
         thread::sleep(Duration::from_millis(65));
         answers.exists().then_some(())
     });
@@ -1542,4 +1547,82 @@ fn native_workspaces_reuse_live_shells_restore_layout_and_forget_without_closing
     );
     assert_eq!(fs::read(&navigation_file).unwrap(), corrupt);
     println!("PASS Workspaces switched to an existing zsh with unreadable saved navigation, leaving that file untouched");
+}
+
+#[cfg(feature = "ghostty-pane")]
+#[test]
+fn a_ghostty_shell_takes_keys_beside_vte_tabs_and_reports_its_directory_title_and_exit() {
+    let _display = DISPLAY.lock().unwrap_or_else(|error| error.into_inner());
+    // The Ghostty pane sends no function keys yet, so ask with Ctrl+G.
+    let root = PathBuf::from("/tmp").join(format!("kajo-ghostty-test-{}", std::process::id()));
+    DirBuilder::new().mode(0o700).create(&root).unwrap();
+    let fixture = Fixture(root);
+    let home = fixture.0.join("home");
+    let data = fixture.0.join("data");
+    let place = fixture.0.join("a place");
+    fs::create_dir(&home).unwrap();
+    fs::create_dir(&place).unwrap();
+    DirBuilder::new().mode(0o700).create(&data).unwrap();
+    fs::write(home.join(".zshrc"), READY_ZSHRC).unwrap();
+    let (_app, _window) = start(&fixture.0, &home, &data);
+    let ready = || {
+        fs::read_to_string(fixture.0.join("ready"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let opened = |count: usize| {
+        wait_for("another shell", || (ready().len() == count).then_some(()));
+        await_answer(&fixture.0, "ctrl+g");
+        ready().last().unwrap().clone()
+    };
+    // Which engine a shell runs in, by what its environment says.
+    let engine = |marker: &str| {
+        send(&format!(
+            r#"print -r -- "${{VTE_VERSION:-ghostty}} $COLORTERM $#KAJO_PANE_TOKEN" > "$KAJO_TERMINAL_TEST_STATE/{marker}""#
+        ));
+        observed(&fixture.0, marker)
+    };
+    assert_ne!(engine("first"), "ghostty truecolor 32");
+
+    // A new Ghostty shell inherits the active shell's directory.
+    send(&format!("cd '{}'", place.display()));
+    await_answer(&fixture.0, "ctrl+g");
+    keys(&["key", "ctrl+shift+k"]);
+    send("New Ghostty Shell");
+    assert_eq!(opened(2), place.to_str().unwrap());
+    assert_eq!(engine("second"), "ghostty truecolor 32");
+    send(
+        r#"printf '\033]2;Ghostty title\007'; read answer; print -r -- "$answer" > "$KAJO_TERMINAL_TEST_STATE/answer""#,
+    );
+    wait_for("the program's title", || {
+        visible_window("^Kajo — Ghostty title$")
+    });
+    send("typed");
+    assert_eq!(observed(&fixture.0, "answer"), "typed");
+
+    // The app's own keys work from it, and a VTE shell inherits from it.
+    send("cd /");
+    await_answer(&fixture.0, "ctrl+g");
+    keys(&["key", "ctrl+shift+t"]);
+    assert_eq!(opened(3), "/");
+    assert_ne!(engine("third"), "ghostty truecolor 32");
+    keys(&["key", "ctrl+shift+Page_Up"]);
+    await_answer(&fixture.0, "ctrl+g");
+    assert_eq!(engine("back"), "ghostty truecolor 32");
+
+    // Its exit is recorded, and closing it then needs no confirmation.
+    send("exit 7");
+    wait_for("the recorded exit", || {
+        kajo::context::snapshot(&data, home.to_str().unwrap())
+            .ok()?
+            .records
+            .iter()
+            .any(|record| record.kind == kajo::context::RecordKind::TerminalExit)
+            .then_some(())
+    });
+    keys(&["key", "ctrl+shift+w"]);
+    await_answer(&fixture.0, "ctrl+g");
+    assert_ne!(engine("last"), "ghostty truecolor 32");
 }

@@ -197,6 +197,19 @@ that paused reads for two seconds and checked application-mode Up after
 private runtime above.
 Do not install this copy system-wide. Use the standard VTE app for normal work.
 
+### In the Linux app
+
+`make run-ghostty` builds the Linux app with one more command, **New Ghostty
+Shell**, and runs it with its own profile under `.build/ghostty-linux`. Set
+`KAJO_VT_LIB_DIR` first. Every other shell still uses VTE, and `make build`,
+`install` and `package` leave the pane out.
+
+A Ghostty tab follows its shell's directory, title and exit, and the app's
+shortcuts work from it. It does not have search, scrollback, themes, font
+settings, text zoom or commands that act on selected text yet. Splitting it
+adds a VTE pane, and a saved workspace reopens it as a VTE shell. Grids stop
+at 160 × 60 cells.
+
 ### Optional Wayland frame preview
 
 For the standalone direct shell only, GTK 4.18+ with Wayland and
