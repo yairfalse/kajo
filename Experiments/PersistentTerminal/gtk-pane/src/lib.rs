@@ -2261,6 +2261,181 @@ fn clipboard_controls(
     (keys, im)
 }
 
+/// What a pressed key sends, in xterm's encoding. `None` leaves the key to
+/// the window. Plain text arrives through the input method instead.
+fn keystroke(key: gdk::Key, state: gdk::ModifierType) -> Option<Input> {
+    use gdk::{Key, ModifierType as Mods};
+    if state.intersects(Mods::SUPER_MASK | Mods::META_MASK | Mods::HYPER_MASK) {
+        return None;
+    }
+    let has = |modifier| state.contains(modifier);
+    let (shift, alt, control) = (
+        has(Mods::SHIFT_MASK),
+        has(Mods::ALT_MASK),
+        has(Mods::CONTROL_MASK),
+    );
+    let modifiers = 1 + u8::from(shift) + 2 * u8::from(alt) + 4 * u8::from(control);
+    // Keys that end in a letter. The host picks the form of the first six
+    // when they are unmodified, because programs can change it.
+    let letter = match key {
+        Key::Up | Key::KP_Up => b'A',
+        Key::Down | Key::KP_Down => b'B',
+        Key::Right | Key::KP_Right => b'C',
+        Key::Left | Key::KP_Left => b'D',
+        Key::Home | Key::KP_Home => b'H',
+        Key::End | Key::KP_End => b'F',
+        Key::F1 | Key::KP_F1 => b'P',
+        Key::F2 | Key::KP_F2 => b'Q',
+        Key::F3 | Key::KP_F3 => b'R',
+        Key::F4 | Key::KP_F4 => b'S',
+        _ => 0,
+    };
+    // Keys that end in a tilde, by number.
+    let number = match key {
+        Key::Insert | Key::KP_Insert => 2,
+        Key::Delete | Key::KP_Delete => 3,
+        Key::Page_Up | Key::KP_Page_Up => 5,
+        Key::Page_Down | Key::KP_Page_Down => 6,
+        Key::F5 => 15,
+        Key::F6 => 17,
+        Key::F7 => 18,
+        Key::F8 => 19,
+        Key::F9 => 20,
+        Key::F10 => 21,
+        Key::F11 => 23,
+        Key::F12 => 24,
+        _ => 0,
+    };
+    // VTE scrolls and pastes with these. Don't send them to programs.
+    if modifiers == 2 && (matches!(letter, b'H' | b'F') || matches!(number, 2 | 5 | 6)) {
+        return None;
+    }
+    let sequence = match (letter, number, modifiers) {
+        (0, 0, _) => None,
+        (0, n, 1) => Some(format!("\x1b[{n}~")),
+        (0, n, m) => Some(format!("\x1b[{n};{m}~")),
+        (b'P'..=b'S', _, 1) => Some(format!("\x1bO{}", char::from(letter))),
+        (_, _, 1) => return Some(Input::Key(letter)),
+        (_, _, m) => Some(format!("\x1b[1;{m}{}", char::from(letter))),
+    };
+    if let Some(sequence) = sequence {
+        return Some(Input::Text(sequence.into_bytes()));
+    }
+    let mut bytes = match key {
+        Key::Return | Key::KP_Enter => vec![13],
+        Key::BackSpace if control => vec![8],
+        Key::BackSpace => vec![127],
+        Key::ISO_Left_Tab => b"\x1b[Z".to_vec(),
+        Key::Tab | Key::KP_Tab if shift => b"\x1b[Z".to_vec(),
+        Key::Tab | Key::KP_Tab => vec![9],
+        Key::Escape => vec![27],
+        _ => {
+            let c = key.to_unicode()?;
+            if control {
+                vec![match c {
+                    'a'..='z' | 'A'..='Z' | '[' | '\\' | ']' | '^' | '_' => c as u8 & 31,
+                    ' ' | '@' => 0,
+                    '/' => 31,
+                    _ => return None,
+                }]
+            } else if alt && !c.is_control() {
+                c.to_string().into_bytes()
+            } else {
+                return None;
+            }
+        }
+    };
+    if alt {
+        bytes.insert(0, 27);
+    }
+    Some(Input::Text(bytes))
+}
+
+#[test]
+fn keys_send_what_xterm_sends() {
+    use gdk::{Key, ModifierType as Mods};
+    let none = Mods::empty();
+    let (shift, alt, control) = (Mods::SHIFT_MASK, Mods::ALT_MASK, Mods::CONTROL_MASK);
+    let sent = |key, state| match keystroke(key, state) {
+        Some(Input::Text(bytes)) => Some(bytes),
+        Some(Input::Key(key)) => Some(vec![b'<', key, b'>']),
+        Some(_) => panic!("a key only sends keys and text"),
+        None => None,
+    };
+    for (key, state, expected) in [
+        // Lock keys are not modifiers.
+        (Key::Up, Mods::LOCK_MASK, "<A>"),
+        (Key::Down, none, "<B>"),
+        (Key::Right, none, "<C>"),
+        (Key::KP_Left, none, "<D>"),
+        (Key::Home, none, "<H>"),
+        (Key::KP_End, none, "<F>"),
+        (Key::Right, control, "\x1b[1;5C"),
+        (Key::Up, shift, "\x1b[1;2A"),
+        (Key::Left, alt, "\x1b[1;3D"),
+        (Key::Home, control | shift, "\x1b[1;6H"),
+        (Key::Insert, none, "\x1b[2~"),
+        (Key::Delete, none, "\x1b[3~"),
+        (Key::KP_Delete, control, "\x1b[3;5~"),
+        (Key::Delete, shift, "\x1b[3;2~"),
+        (Key::Page_Up, none, "\x1b[5~"),
+        (Key::Page_Down, none, "\x1b[6~"),
+        (Key::F1, none, "\x1bOP"),
+        (Key::F2, none, "\x1bOQ"),
+        (Key::F3, none, "\x1bOR"),
+        (Key::F4, none, "\x1bOS"),
+        (Key::F4, shift, "\x1b[1;2S"),
+        (Key::F5, none, "\x1b[15~"),
+        (Key::F6, none, "\x1b[17~"),
+        (Key::F7, none, "\x1b[18~"),
+        (Key::F8, none, "\x1b[19~"),
+        (Key::F9, none, "\x1b[20~"),
+        (Key::F10, none, "\x1b[21~"),
+        (Key::F11, none, "\x1b[23~"),
+        (Key::F12, control | alt, "\x1b[24;7~"),
+        (Key::Return, none, "\r"),
+        (Key::KP_Enter, alt, "\x1b\r"),
+        (Key::BackSpace, none, "\x7f"),
+        (Key::BackSpace, alt, "\x1b\x7f"),
+        (Key::BackSpace, control, "\x08"),
+        (Key::Tab, none, "\t"),
+        (Key::ISO_Left_Tab, shift, "\x1b[Z"),
+        (Key::Escape, none, "\x1b"),
+        (Key::b, alt, "\x1bb"),
+        (Key::B, alt | shift, "\x1bB"),
+        (Key::period, alt, "\x1b."),
+        (Key::eacute, alt, "\x1bé"),
+        (Key::c, control, "\x03"),
+        (Key::C, control | shift, "\x03"),
+        (Key::x, control | alt, "\x1b\x18"),
+        (Key::space, control, "\0"),
+        (Key::bracketleft, control, "\x1b"),
+        (Key::bracketright, control, "\x1d"),
+        (Key::backslash, control, "\x1c"),
+        (Key::underscore, control | shift, "\x1f"),
+        (Key::slash, control, "\x1f"),
+    ] {
+        let sent = sent(key, state).map(|bytes| String::from_utf8(bytes).unwrap());
+        assert_eq!(sent.as_deref(), Some(expected), "{key:?} {state:?}");
+    }
+    for (key, state) in [
+        (Key::a, none),
+        (Key::A, shift),
+        (Key::Shift_L, none),
+        (Key::Alt_L, alt),
+        (Key::_1, control),
+        (Key::c, Mods::SUPER_MASK),
+        (Key::Left, Mods::SUPER_MASK),
+        (Key::Page_Up, shift),
+        (Key::Page_Down, shift),
+        (Key::Home, shift),
+        (Key::End, shift),
+        (Key::Insert, shift),
+    ] {
+        assert_eq!(sent(key, state), None, "{key:?} {state:?}");
+    }
+}
+
 fn open(source: Source, notify: impl Fn(Event) + 'static) -> Result<Pane> {
     let hosted = matches!(source, Source::Attached(_));
     let closed = Rc::new(Cell::new(false));
@@ -2361,22 +2536,8 @@ fn open(source: Source, notify: impl Fn(Event) + 'static) -> Result<Pane> {
                 return glib::Propagation::Stop;
             }
         }
-        let input = match key {
-            Key::Return | Key::KP_Enter => Input::Text(vec![13]),
-            Key::BackSpace => Input::Text(vec![127]),
-            Key::Tab => Input::Text(vec![9]),
-            Key::Escape => Input::Text(vec![27]),
-            Key::Up => Input::Key(b'A'),
-            Key::Down => Input::Key(b'B'),
-            Key::Right => Input::Key(b'C'),
-            Key::Left => Input::Key(b'D'),
-            _ if state.contains(gdk::ModifierType::CONTROL_MASK) => {
-                let Some(c) = key.to_unicode().filter(char::is_ascii_alphabetic) else {
-                    return glib::Propagation::Proceed;
-                };
-                Input::Text(vec![(c as u8) & 31])
-            }
-            _ => return glib::Propagation::Proceed,
+        let Some(input) = keystroke(key, state) else {
+            return glib::Propagation::Proceed;
         };
         if !sender.offer(input) {
             resume.set_visible(true);
