@@ -801,7 +801,7 @@ fn closing_a_backlogged_pane_wakes_the_worker_without_spinning_on_queued_keys() 
 #[test]
 fn a_shells_exit_is_reported_while_a_program_it_left_behind_still_draws() {
     let mut cmd = Command::new("/bin/sh");
-    cmd.args(["-c", "(trap '' HUP; sleep 2; printf LATER) & exit 4"]);
+    cmd.args(["-c", "trap '' HUP; (sleep 2; printf LATER) & exit 4"]);
     let (viewer, socket) = Viewer::pair().unwrap();
     let latest = Latest::default();
     let (rx, output) = (viewer.input.clone(), latest.clone());
