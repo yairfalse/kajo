@@ -399,14 +399,24 @@ impl Direct {
 
     // Darwin often splits one large write into 1 KiB reads with a brief
     // gap between them. Retry only after progress, within the same turn
-    // budget. Never wait for more data or retry past a blocked reply.
+    // budget. Never block for data or retry past a blocked reply.
     pub(super) fn drain_blocks<const RETRIES: u8>(
         &mut self,
         mut observe: impl FnMut(usize),
     ) -> Result<bool> {
-        self.drain_with::<RETRIES>(|d, timeout| {
+        let mut packed = false;
+        self.drain_with::<RETRIES>(|d, timeout, retry| {
+            // On Apple Silicon back-to-back reads often exhaust both
+            // retries before the writer can refill the PTY. Space out
+            // only those probes, not the first read or a short tail.
+            if cfg!(all(target_os = "macos", target_arch = "aarch64")) && retry && packed {
+                for _ in 0..128 {
+                    std::hint::spin_loop();
+                }
+            }
             let block = d.read_block(timeout)?;
             if let Some(n) = block {
+                packed = n >= 1024;
                 observe(n);
             }
             Ok(block.is_some())
@@ -415,13 +425,13 @@ impl Direct {
 
     fn drain_with<const RETRIES: u8>(
         &mut self,
-        mut read: impl FnMut(&mut Self, Duration) -> Result<bool>,
+        mut read: impl FnMut(&mut Self, Duration, bool) -> Result<bool>,
     ) -> Result<bool> {
         let mut changed = false;
         let mut empty = 0;
         let blocks = if cfg!(target_os = "linux") { 16 } else { 32 };
         for _ in 0..blocks {
-            if read(self, Duration::ZERO)? {
+            if read(self, Duration::ZERO, empty > 0)? {
                 changed = true;
                 empty = 0;
             } else {
@@ -561,10 +571,13 @@ fn burst_retries_only_after_progress_and_counts_gaps_against_the_turn() -> Resul
     ] {
         let mut blocks = pattern.bytes().cycle();
         let mut reads = 0;
-        let changed = direct.drain_with::<2>(|_, timeout| {
+        let mut previous_empty = false;
+        let changed = direct.drain_with::<2>(|_, timeout, retry| {
             assert!(timeout.is_zero());
+            assert_eq!(retry, previous_empty, "{pattern} after {reads} reads");
             reads += 1;
-            Ok(blocks.next() == Some(b'+'))
+            previous_empty = blocks.next() == Some(b'-');
+            Ok(!previous_empty)
         })?;
         assert_eq!(changed, pattern.starts_with('+'));
         assert_eq!(reads, expected_reads, "{pattern}");
