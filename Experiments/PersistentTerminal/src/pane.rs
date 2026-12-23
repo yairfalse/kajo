@@ -70,6 +70,7 @@ impl Drain {
                 // a short header or tail alone says little about the rate.
                 let mut tiny = 0;
                 let changed = direct.drain_blocks::<2>(|n| {
+                    frames.packed = n >= 1024;
                     tiny = if (1..128).contains(&n) { tiny + 1 } else { 0 };
                 })?;
                 if tiny >= 8 {
@@ -110,7 +111,8 @@ impl Source {
                     && !replies
                     && (0..libc::FD_SETSIZE as RawFd).contains(&wake)
                 {
-                    return wait_for_input(wake, frames.stream_wait());
+                    let pty = frames.packed.then(|| e.master.as_raw_fd());
+                    return wait_for_input(wake, frames.stream_wait(), pty);
                 }
                 (
                     e.master.as_raw_fd(),
@@ -200,24 +202,36 @@ impl Source {
 
 // Darwin poll takes whole milliseconds. Watch the queue edge (or its
 // closure) without consuming the byte owned by PaneWorker.
-fn wait_for_input(wake: RawFd, delay: Duration) -> Result<Drain> {
+// A packed stream can refill before the timeout. Watch its master too,
+// unless the descriptor needs the ordinary timed path outside fd_set.
+fn wait_for_input(wake: RawFd, delay: Duration, pty: Option<RawFd>) -> Result<Drain> {
     assert!((0..libc::FD_SETSIZE as RawFd).contains(&wake));
+    let pty = pty.filter(|fd| (0..libc::FD_SETSIZE as RawFd).contains(fd));
     let mut timeout = libc::timeval {
         tv_sec: 0,
         tv_usec: delay.subsec_micros() as _,
     };
-    // SAFETY: the borrowed descriptor fits fd_set and remains open
-    // on this worker. Both output buffers live until select returns.
+    // SAFETY: all watched descriptors fit fd_set and remain open
+    // on this worker. Inspect the returned set only on success.
     let n = unsafe {
         let mut read: libc::fd_set = std::mem::zeroed();
         libc::FD_SET(wake, &mut read);
-        libc::select(
-            wake + 1,
+        let mut highest = wake;
+        if let Some(fd) = pty {
+            libc::FD_SET(fd, &mut read);
+            highest = highest.max(fd);
+        }
+        let n = libc::select(
+            highest + 1,
             &mut read,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             &mut timeout,
-        )
+        );
+        if n > 0 && !libc::FD_ISSET(wake, &read) {
+            return Ok(Drain::Burst);
+        }
+        n
     };
     if n < 0 {
         let e = std::io::Error::last_os_error();
@@ -839,6 +853,54 @@ mod tests {
     }
 
     #[test]
+    fn a_packed_stream_wakes_for_output_but_gives_the_queue_priority() -> Result<()> {
+        let (direct, producer) = block_source()?;
+        let mut source = Source::Local(direct);
+        let (mut reader, mut writer) = UnixStream::pair()?;
+        reader.set_nonblocking(true)?;
+        let wake = reader.as_raw_fd();
+        let mut frames = Frames {
+            packed: true,
+            output_turns: 4,
+            damage: Damage::Output,
+            next: Some(Instant::now() + Duration::from_secs(5)),
+            ..Frames::default()
+        };
+        assert_eq!(source.wait(wake, false, &frames)?, Drain::One);
+        assert_eq!(
+            wait_for_input(wake, frames.stream_wait(), Some(libc::FD_SETSIZE as RawFd))?,
+            Drain::One
+        );
+        producer.send(&[b'a'; 1024])?;
+        let drain = source.wait(wake, false, &frames)?;
+        assert_eq!(drain, Drain::Burst);
+        let Source::Local(d) = &mut source else {
+            unreachable!()
+        };
+        assert!(drain.read(d, &mut frames)?);
+        assert!(frames.packed);
+        producer.send(b"tail")?;
+        writer.write_all(b"x")?;
+        assert_eq!(source.wait(wake, false, &frames)?, Drain::Full);
+        let mut edge = [0];
+        reader.read_exact(&mut edge)?;
+        assert_eq!(edge, *b"x");
+        let drain = source.wait(wake, false, &frames)?;
+        assert_eq!(drain, Drain::Burst);
+        let Source::Local(d) = &mut source else {
+            unreachable!()
+        };
+        assert!(drain.read(d, &mut frames)?);
+        assert!(!frames.packed);
+        producer.send(b"more")?;
+        assert_eq!(source.wait(wake, false, &frames)?, Drain::One);
+        frames.packed = true;
+        writer.shutdown(std::net::Shutdown::Write)?;
+        assert_eq!(source.wait(wake, false, &frames)?, Drain::Full);
+        Ok(())
+    }
+
+    #[test]
     fn only_a_packed_timed_read_shortens_the_next_stream_wait() -> Result<()> {
         let (mut d, producer) = block_source()?;
         let mut frames = Frames::default();
@@ -933,16 +995,22 @@ mod tests {
     fn check_queue_edge(delay: Duration) -> Result<()> {
         let (mut reader, mut writer) = UnixStream::pair()?;
         reader.set_nonblocking(true)?;
-        assert_eq!(wait_for_input(reader.as_raw_fd(), delay)?, Drain::One);
+        assert_eq!(wait_for_input(reader.as_raw_fd(), delay, None)?, Drain::One);
         writer.write_all(b"x")?;
-        assert_eq!(wait_for_input(reader.as_raw_fd(), delay)?, Drain::Full);
+        assert_eq!(
+            wait_for_input(reader.as_raw_fd(), delay, None)?,
+            Drain::Full
+        );
         let mut edge = [0];
         reader.read_exact(&mut edge)?;
         assert_eq!(&edge, b"x");
         // A concurrent fork can hold a duplicate until exec. Signal EOF
         // on the socket itself rather than depending on the last close.
         writer.shutdown(std::net::Shutdown::Write)?;
-        assert_eq!(wait_for_input(reader.as_raw_fd(), delay)?, Drain::Full);
+        assert_eq!(
+            wait_for_input(reader.as_raw_fd(), delay, None)?,
+            Drain::Full
+        );
         assert_eq!(reader.read(&mut edge)?, 0);
         Ok(())
     }
