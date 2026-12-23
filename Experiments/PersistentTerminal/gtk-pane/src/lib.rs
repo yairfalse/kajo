@@ -204,8 +204,11 @@ impl Inbox {
         let Some(at) = self.pending.iter().position(Input::waiting) else {
             return false;
         };
+        if bytes.as_ref().is_some_and(Vec::is_empty) {
+            self.pending.remove(at);
+            return true;
+        }
         if let Some(text) = bytes
-            && !text.is_empty()
             && text.len() <= MAX_PASTE
             && kajo_client_core::protocol::submittable(&text).is_ok()
         {
@@ -867,6 +870,10 @@ fn a_shell_that_stops_reading_keeps_its_session_and_gets_one_application_cursor_
 // Coordinates sort in reading order. Both endpoints include the hit cell.
 type Hit = (usize, usize);
 
+/// Besides letters and digits, what a double click keeps in a word: enough for
+/// paths, options and links. VTE keeps the same marks.
+const WORD: &str = "-#%&+,./=?@\\_~\u{b7}";
+
 #[derive(Default)]
 struct Viewport {
     frame: Frame,
@@ -916,6 +923,80 @@ impl Viewport {
         start..end
     }
 
+    /// Whether each column of a row belongs to a word. Both columns of a wide
+    /// character do.
+    fn word_columns(&self, y: usize) -> Vec<bool> {
+        let mut columns = vec![false; usize::from(self.frame.meta[0])];
+        self.frame.rows[y].visit_units(|run, x, width, glyph| {
+            // Concealed text stays out, as it does when copied.
+            let word = run.flags & 32 == 0
+                && glyph
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_alphanumeric() || WORD.contains(c));
+            let end = (x + width).min(columns.len());
+            if x < end {
+                columns[x..end].fill(word);
+            }
+        });
+        columns
+    }
+
+    /// Select the word at a cell, through soft wraps. A cell outside any word
+    /// is selected alone.
+    fn select_word(&mut self, (y, x): Hit) {
+        let columns = self.word_columns(y);
+        let (mut start, mut end) = ((y, x), (y, x));
+        if columns[x] {
+            let mut row = columns.clone();
+            loop {
+                start.1 = row[..start.1].iter().rposition(|w| !w).map_or(0, |i| i + 1);
+                if start.1 > 0 || start.0 == 0 || !self.frame.rows[start.0 - 1].wraps() {
+                    break;
+                }
+                row = self.word_columns(start.0 - 1);
+                if row.last() != Some(&true) {
+                    break;
+                }
+                start = (start.0 - 1, row.len() - 1);
+            }
+            row = columns;
+            loop {
+                let last = row.len() - 1;
+                end.1 = row[end.1..]
+                    .iter()
+                    .position(|w| !w)
+                    .map_or(last, |i| end.1 + i - 1);
+                if end.1 < last
+                    || end.0 + 1 == self.frame.rows.len()
+                    || !self.frame.rows[end.0].wraps()
+                {
+                    break;
+                }
+                row = self.word_columns(end.0 + 1);
+                if row.first() != Some(&true) {
+                    break;
+                }
+                end = (end.0 + 1, 0);
+            }
+        }
+        self.selection = Some((start, end));
+    }
+
+    /// Select the whole line at a row, through soft wraps.
+    fn select_line(&mut self, y: usize) {
+        let rows = &self.frame.rows;
+        let top = (0..y)
+            .rev()
+            .find(|&i| !rows[i].wraps())
+            .map_or(0, |i| i + 1);
+        let bottom = (y..rows.len() - 1)
+            .find(|&i| !rows[i].wraps())
+            .unwrap_or(rows.len() - 1);
+        let right = usize::from(self.frame.meta[0]) - 1;
+        self.selection = Some(((top, 0), (bottom, right)));
+    }
+
     fn text(&self) -> Option<String> {
         let ((top, _), (bottom, _)) = self.selection?;
         let mut out = String::new();
@@ -931,6 +1012,60 @@ impl Viewport {
     }
 }
 
+#[test]
+fn double_and_triple_clicks_select_words_and_lines_through_soft_wraps() {
+    let mut cmd = Command::new("/bin/sh");
+    // Ten columns, so the path wraps twice and fills its middle row.
+    cmd.args([
+        "-c",
+        "read go; printf 'x a/b-c.d_e/f~g+h/i j\\r\\n(界界) z\\r\\nend'",
+    ]);
+    let (viewer, socket) = Viewer::pair().unwrap();
+    let latest = Latest::default();
+    assert!(viewer.offer(Input::Resize(10, 8)));
+    assert!(viewer.offer(Input::Text(vec![b'\n'])));
+    drive(cmd, viewer.input.clone(), latest.clone(), socket).unwrap();
+    let mut view = Viewport {
+        frame: latest.lock().unwrap().take().unwrap(),
+        ..Default::default()
+    };
+    let top = (view.frame.rows.iter())
+        .position(|row| row.text.starts_with("x a/"))
+        .unwrap();
+    let mut word = |y, x| {
+        view.select_word((top + y, x));
+        view.text().unwrap()
+    };
+    let path = "a/b-c.d_e/f~g+h/i";
+    for (y, x) in [(0, 2), (0, 9), (1, 0), (1, 8)] {
+        assert_eq!(word(y, x), path, "at {y}, {x}");
+    }
+    assert_eq!(word(0, 0), "x");
+    // A blank is selected alone, and copies as nothing.
+    assert_eq!(word(0, 1), "");
+    // Either half of a wide character finds its word; brackets are apart.
+    assert_eq!(word(3, 1), "界界");
+    assert_eq!(word(3, 4), "界界");
+    assert_eq!(word(3, 0), "(");
+    for y in 0..3 {
+        view.select_line(top + y);
+        assert_eq!(view.text().unwrap().trim_end(), format!("x {path} j"));
+    }
+    view.select_line(top + 4);
+    assert_eq!(view.text().unwrap().trim_end(), "end");
+}
+
+#[test]
+fn an_empty_paste_keeps_the_keys_typed_after_it() {
+    let (viewer, mut worker) = Viewer::pair().unwrap();
+    worker.set_nonblocking(true).unwrap();
+    assert!(viewer.offer(Input::Paste(Vec::new())));
+    assert!(viewer.offer(Input::Text(b"after".to_vec())));
+    assert!(viewer.update(|q| q.finish_paste(Some(Vec::new()))));
+    let mut queue = viewer.input.lock().unwrap();
+    assert!(matches!(queue.pop(&mut worker).unwrap(), Some(Input::Text(v)) if v == b"after"));
+    assert!(!queue.paused);
+}
 #[test]
 fn selection_joins_only_soft_wraps_and_does_not_follow_replaced_rows() {
     use kajo_client_core::view::Run;
@@ -1701,10 +1836,10 @@ fn check_clipboard_controls(
 ) {
     use kajo_client_core::view::Run;
     let mut frame = Frame::default();
-    frame.meta[..2].copy_from_slice(&[4, 1]);
+    frame.meta[..2].copy_from_slice(&[5, 1]);
     frame.rows.push(Arc::new(PaintedRow {
         text: "ab界".into(),
-        widths: "0012".into(),
+        widths: "00120".into(),
         runs: vec![
             Run {
                 x: 0,
@@ -1756,6 +1891,9 @@ fn check_clipboard_controls(
             .unwrap()
         });
     };
+    let settle = |time| {
+        glib::MainContext::default().block_on(glib::timeout_future(time));
+    };
     // GTK can map the window before allocating the drawing area. Wait
     // until the first drag point below is actually inside the widget.
     pump(&|| area.is_mapped() && area.width() > 70 && area.height() > 15);
@@ -1791,6 +1929,40 @@ fn check_clipboard_controls(
     assert!(matches!(take(), Some(Input::Paste(v)) if v == b"different"));
     drive("click 2");
     assert!(matches!(take(), Some(Input::Paste(v)) if v == "b界".as_bytes()));
+    // A double click takes the word and a triple click the line. Each goes to
+    // the primary selection, and a plain click clears it from the screen.
+    area.primary_clipboard().set_text("old");
+    drive(
+        "search --onlyvisible --name ^KajoClipboardTest$ mousemove --window %1 30 15 click --repeat 2 --delay 40 1",
+    );
+    pump(&|| visible.borrow().selection == Some(((0, 0), (0, 3))));
+    assert_eq!(read(area.primary_clipboard()).unwrap(), "ab界".as_bytes());
+    drive("click 1");
+    pump(&|| visible.borrow().selection == Some(((0, 0), (0, 4))));
+    // Let GTK end the run of clicks, so that the next one is the first.
+    settle(Duration::from_secs(1));
+    drive("click 1");
+    pump(&|| visible.borrow().selection.is_none());
+    // With nothing to paste, typing goes on.
+    area.clipboard()
+        .set_content(None::<&gdk::ContentProvider>)
+        .unwrap();
+    drive("key ctrl+shift+v");
+    settle(Duration::from_millis(500));
+    assert!(!viewer.input.lock().unwrap().paused);
+    area.clipboard().set_text("different");
+    drive("key ctrl+shift+v");
+    assert!(matches!(take(), Some(Input::Paste(v)) if v == b"different"));
+    assert!(!viewer.input.lock().unwrap().paused);
+    // Something which is not text is a failed paste, and pauses it.
+    let image = glib::Bytes::from_static(b"not text");
+    area.clipboard()
+        .set_content(Some(&gdk::ContentProvider::for_bytes("image/png", &image)))
+        .unwrap();
+    drive("key ctrl+shift+v");
+    pump(&|| viewer.input.lock().unwrap().paused);
+    viewer.input.lock().unwrap().paused = false;
+    area.clipboard().set_text("different");
     // Holding Ctrl+Shift through Unicode entry must not steal C for Copy.
     drive("keydown ctrl keydown shift key u key 0 key 4 key 1 key c keyup shift keyup ctrl");
     pump(&|| committed.borrow().as_str() == "\u{041c}");
@@ -1953,6 +2125,12 @@ fn paste(clipboard: gdk::Clipboard, sender: &Rc<Viewer>, banner: &gtk::Button) {
     if sender.input.lock().unwrap().access != Access::Writable {
         return;
     }
+    // Nothing to paste is not a failed paste, and must not pause typing.
+    // Something other than text still is one.
+    let formats = clipboard.formats();
+    if formats.types().is_empty() && formats.mime_types().is_empty() {
+        return;
+    }
     if !sender.offer(Input::Paste(Vec::new())) {
         banner.set_visible(true);
         clipboard.display().beep();
@@ -2034,19 +2212,28 @@ fn clipboard_controls(
         glib::Propagation::Proceed
     });
     area.add_controller(keys.clone());
-    let drag = gtk::GestureDrag::new();
-    drag.set_button(1);
+    let click = gtk::GestureClick::new();
+    click.set_button(1);
     let view = visible.clone();
-    drag.connect_drag_begin(move |gesture, x, y| {
+    click.connect_pressed(move |gesture, presses, x, y| {
         let Some(widget) = gesture.widget() else {
             return;
         };
         widget.grab_focus();
         let mut view = view.borrow_mut();
-        view.anchor = view.hit(x, y, w, h);
+        let hit = view.hit(x, y, w, h);
+        view.anchor = None;
         view.selection = None;
+        match (hit, (presses - 1) % 3) {
+            (Some(hit), 1) => view.select_word(hit),
+            (Some(hit), 2) => view.select_line(hit.0),
+            _ => view.anchor = hit,
+        }
         widget.queue_draw();
     });
+    area.add_controller(click.clone());
+    let drag = gtk::GestureDrag::new();
+    drag.set_button(1);
     let view = visible.clone();
     drag.connect_drag_update(move |gesture, dx, dy| {
         let Some((x, y)) = gesture.start_point() else {
@@ -2069,7 +2256,8 @@ fn clipboard_controls(
             widget.primary_clipboard().set_text(&text);
         }
     });
-    area.add_controller(drag);
+    area.add_controller(drag.clone());
+    drag.group_with(&click);
     (keys, im)
 }
 
