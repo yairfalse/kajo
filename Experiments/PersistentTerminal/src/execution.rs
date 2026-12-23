@@ -389,13 +389,27 @@ impl Direct {
     /// Apply ready output before encoding a new key, with a bounded turn
     /// for each desktop. Check the leader once, even on a dry drain.
     pub fn drain_desktop(&mut self) -> Result<bool> {
+        self.drain_blocks::<0>()
+    }
+
+    // Darwin often splits one large write into 1 KiB reads with a brief
+    // gap between them. Retry only after progress, within the same turn
+    // budget. Never wait for more data or retry past a blocked reply.
+    pub(super) fn drain_blocks<const RETRIES: u8>(&mut self) -> Result<bool> {
         let mut changed = false;
+        let mut empty = 0;
         let blocks = if cfg!(target_os = "linux") { 16 } else { 32 };
         for _ in 0..blocks {
-            if !self.read_block(Duration::ZERO)? {
-                break;
+            if self.read_block(Duration::ZERO)? {
+                changed = true;
+                empty = 0;
+            } else {
+                let e = self.inner.as_mut().unwrap();
+                if !changed || empty == RETRIES || e.eof || !e.term.pending_replies().is_empty() {
+                    break;
+                }
+                empty += 1;
             }
-            changed = true;
         }
         self.inner.as_mut().unwrap().reap()?;
         Ok(changed)
