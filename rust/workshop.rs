@@ -602,6 +602,15 @@ impl Workshop {
         }
     }
 
+    #[cfg(feature = "ghostty-pane")]
+    fn new_ghostty_shell(&self) {
+        if let Some(window) = self.window() {
+            if let Err(error) = self.deck.open_ghostty(&window, &self.panel.status) {
+                self.status(&error.to_string());
+            }
+        }
+    }
+
     fn split(&self, stacked: bool) {
         if let Some(window) = self.window() {
             if let Err(error) = self.deck.split(&window, &self.panel.status, stacked) {
@@ -1045,6 +1054,15 @@ impl Workshop {
             })
             .collect();
         entries.extend(self.navigation.commands());
+        #[cfg(feature = "ghostty-pane")]
+        entries.push({
+            let bench = self.clone();
+            palette::Entry::new(
+                "New Ghostty Shell",
+                "Experimental: open a shell drawn by Ghostty in a new tab",
+                move || bench.new_ghostty_shell(),
+            )
+        });
         entries
     }
 }
