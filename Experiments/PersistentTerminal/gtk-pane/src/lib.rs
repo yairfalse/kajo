@@ -1954,6 +1954,15 @@ fn check_clipboard_controls(
     drive("key ctrl+shift+v");
     assert!(matches!(take(), Some(Input::Paste(v)) if v == b"different"));
     assert!(!viewer.input.lock().unwrap().paused);
+    // Something which is not text is a failed paste, and pauses it.
+    let image = glib::Bytes::from_static(b"not text");
+    area.clipboard()
+        .set_content(Some(&gdk::ContentProvider::for_bytes("image/png", &image)))
+        .unwrap();
+    drive("key ctrl+shift+v");
+    pump(&|| viewer.input.lock().unwrap().paused);
+    viewer.input.lock().unwrap().paused = false;
+    area.clipboard().set_text("different");
     // Holding Ctrl+Shift through Unicode entry must not steal C for Copy.
     drive("keydown ctrl keydown shift key u key 0 key 4 key 1 key c keyup shift keyup ctrl");
     pump(&|| committed.borrow().as_str() == "\u{041c}");
@@ -2117,12 +2126,9 @@ fn paste(clipboard: gdk::Clipboard, sender: &Rc<Viewer>, banner: &gtk::Button) {
         return;
     }
     // Nothing to paste is not a failed paste, and must not pause typing.
+    // Something other than text still is one.
     let formats = clipboard.formats();
-    if !formats.contains_type(glib::Type::STRING)
-        && !["text/plain;charset=utf-8", "text/plain"]
-            .iter()
-            .any(|kind| formats.contain_mime_type(kind))
-    {
+    if formats.types().is_empty() && formats.mime_types().is_empty() {
         return;
     }
     if !sender.offer(Input::Paste(Vec::new())) {

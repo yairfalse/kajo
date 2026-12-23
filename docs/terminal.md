@@ -305,15 +305,13 @@ read-only or ended hosted pane, but paste requires a writable shell.
 Copy keeps wide and combined characters together, joins soft wraps,
 keeps explicit line breaks and omits concealed text. Changing the selected
 rows, grid size, history depth or active screen clears the highlight.
-Pasting with nothing on the clipboard does nothing.
-
 The primary selection keeps the text from the last completed selection.
 
 Paste accepts up to 8,186 bytes of UTF-8 text. Newlines can execute
 commands. The terminal owner applies bracketed paste when the application
 requests it. A failed, oversized or non-text paste pauses input and
 discards later queued keystrokes, including Return. Check the line before
-resuming with Ctrl+Shift+R.
+resuming with Ctrl+Shift+R. Pasting from an empty clipboard does nothing.
 
 ### Input and direct-shell exit
 
