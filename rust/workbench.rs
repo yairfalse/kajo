@@ -162,10 +162,10 @@ impl Stream {
             }
             Keep::Last => {
                 self.bytes.extend_from_slice(chunk);
-                // Drop the oldest bytes in batches, not on every read.
+                // Drop in batches, keeping one byte before the tail so
+                // finish can distinguish a whole line from a cut one.
                 if self.bytes.len() > 2 * self.limit {
-                    self.bytes.drain(..self.bytes.len() - self.limit);
-                    self.truncated = true;
+                    self.bytes.drain(..self.bytes.len() - self.limit - 1);
                 }
             }
         }
@@ -175,12 +175,12 @@ impl Stream {
     /// a line.
     fn finish(mut self) -> (Vec<u8>, bool, bool) {
         let mut line_cut = false;
-        if matches!(self.keep, Keep::Last) {
-            if self.bytes.len() > self.limit {
-                self.bytes.drain(..self.bytes.len() - self.limit);
-                self.truncated = true;
-            }
-            if self.truncated {
+        if matches!(self.keep, Keep::Last) && self.bytes.len() > self.limit {
+            let cut = self.bytes.len() - self.limit;
+            let whole_line = self.bytes[cut - 1] == b'\n';
+            self.bytes.drain(..cut);
+            self.truncated = true;
+            if !whole_line {
                 match self.bytes.iter().position(|&byte| byte == b'\n') {
                     // Start on a whole line rather than in the middle of one.
                     Some(newline) if newline + 1 < self.bytes.len() => {
@@ -198,6 +198,41 @@ impl Stream {
         }
         (self.bytes, self.truncated, line_cut)
     }
+}
+
+/// Drain the producer before publishing. Only the end of the stream is
+/// retained, even for one unterminated line much larger than the socket.
+pub fn log_tail(mut input: impl Read) -> io::Result<String> {
+    let mut stream = Stream::new(Keep::Last, PREVIEW_LIMIT);
+    let mut chunk = [0; 32 * 1024];
+    loop {
+        match input.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => stream.take(&chunk[..n]),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    let (bytes, truncated, partial) = stream.finish();
+    let text = String::from_utf8_lossy(&bytes)
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
+    // A final newline terminates the last line; it doesn't add an empty one.
+    let start = text
+        .strip_suffix('\n')
+        .unwrap_or(&text)
+        .rmatch_indices('\n')
+        .nth(19)
+        .map_or(0, |(at, _)| at + 1);
+    let mut tail = String::new();
+    if truncated || start > 0 {
+        tail.push_str("[Earlier output omitted]\n");
+        if partial && start == 0 {
+            tail.push('…');
+        }
+    }
+    tail.push_str(&text[start..]);
+    Ok(tail)
 }
 
 /// Who stops a tool that runs too long.

@@ -131,6 +131,17 @@ later.
 
 ### Publish from the shell
 
+With Kajo running, send a build's last 20 lines to the Log inspector:
+
+```sh
+cargo build 2>&1 | kajo view log
+```
+
+Kajo reads until the pipe closes, then shows plain text beside your shell.
+It keeps up to the last 128 KiB and marks omitted output. To see the build's
+failure status in a Bash or Zsh pipeline, run `set -o pipefail` first.
+The viewer reports whether it published the log, not whether the build passed.
+
 `kajo view json` reads standard input. Any program that writes JSON can use
 it without registering a plugin. From a Git checkout, you can also publish
 a commit or a file reference:

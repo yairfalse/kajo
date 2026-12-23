@@ -1049,6 +1049,28 @@ fn vessa_warnings_stay_whole_above_a_cut_history() {
 }
 
 #[test]
+fn log_tail_marks_a_cut_line_but_keeps_a_whole_line_at_the_byte_boundary() {
+    use crate::workbench;
+
+    let tail = |s: &str| workbench::log_tail(s.as_bytes()).unwrap();
+    let last = "é".repeat(workbench::PREVIEW_LIMIT / 2);
+    let notice = "[Earlier output omitted]\n";
+    assert_eq!(tail(&last), last);
+    let prefix = "x".repeat(workbench::PREVIEW_LIMIT);
+    assert_eq!(
+        tail(&format!("{prefix}\n{last}")),
+        format!("{notice}{last}")
+    );
+    let partial = tail(&format!("{last}z"));
+    assert!(partial.starts_with(&format!("{notice}…é")));
+    assert!(partial.ends_with('z'));
+    assert!(!partial.contains('�'));
+    let twenty = "line\n".repeat(20);
+    assert_eq!(tail(&twenty), twenty);
+    assert_eq!(tail(&format!("old\n{twenty}")), format!("{notice}{twenty}"));
+}
+
+#[test]
 fn a_vessa_line_longer_than_the_limit_keeps_its_end_and_says_it_was_cut() {
     use crate::workbench::ToolView;
     use std::os::unix::fs::PermissionsExt;

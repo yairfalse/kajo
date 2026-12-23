@@ -12,7 +12,18 @@ its socket, so a script can publish right after it; if the app is not listening
 within 10 seconds, it exits with an error. On Linux, `kajo open` runs the
 desktop app in the foreground.
 
-Send one UTF-8 newline-delimited JSON request per connection and read one reply. The only supported protocol version is `1`; unsupported versions fail. For inspection, `kind` is `commit`, `path` or `json`. `value` is a string, including when it contains JSON. Relative path and commit inspection need an explicit absolute local `directory`. A request never infers that a remote path maps to a local one.
+Send one UTF-8 newline-delimited JSON request per connection and read one reply. The only supported protocol version is `1`; unsupported versions fail. For inspection, `kind` is `commit`, `path`, `log` or `json`. `value` is a string, including when it contains JSON. Relative path and commit inspection need an explicit absolute local `directory`. A request never infers that a remote path maps to a local one.
+
+A `log` request takes a plain text `value`, an optional `pane` and no
+`directory`. The inspector removes terminal control characters other than
+tabs and newlines, strips ANSI CSI sequences and shows `[No output]` for
+empty text. It never runs the text. The usual publication and Return rules apply.
+
+`kajo view log` drains standard input and sends one request at EOF, not a
+stream of updates. It keeps up to 20 trailing lines within the last 128 KiB
+of input, normalizes CRLF and CR to LF, and replaces invalid UTF-8. It marks
+omitted output and prefixes a partial final line with an ellipsis. Use
+`2>&1` on the producer to include standard error.
 
 Inspection requests can include an optional `pane` hint. Kajo puts a
 pane-specific value in each local shell's `KAJO_PANE_TOKEN`; the CLI copies it
