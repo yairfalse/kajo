@@ -213,10 +213,15 @@ pub fn log_tail(mut input: impl Read) -> io::Result<String> {
             Err(error) => return Err(error),
         }
     }
+    // Progress reports often end with CR alone. Mark their boundaries
+    // before finish discards a partial line, without shifting the byte cap.
+    for i in 0..stream.bytes.len() {
+        if stream.bytes[i] == b'\r' && stream.bytes.get(i + 1) != Some(&b'\n') {
+            stream.bytes[i] = b'\n';
+        }
+    }
     let (bytes, truncated, partial) = stream.finish();
-    let text = String::from_utf8_lossy(&bytes)
-        .replace("\r\n", "\n")
-        .replace('\r', "\n");
+    let text = String::from_utf8_lossy(&bytes).replace("\r\n", "\n");
     // A final newline terminates the last line; it doesn't add an empty one.
     let start = text
         .strip_suffix('\n')

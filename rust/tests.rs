@@ -1049,6 +1049,19 @@ fn vessa_warnings_stay_whole_above_a_cut_history() {
 }
 
 #[test]
+fn log_tail_keeps_diagnostics_after_carriage_return_progress() {
+    let input = "progress\r".repeat(20_000) + "error\rfailed\nsummary\r\n";
+    let tail = crate::workbench::log_tail(input.as_bytes()).unwrap();
+    assert_eq!(
+        tail,
+        format!(
+            "[Earlier output omitted]\n{}error\nfailed\nsummary\n",
+            "progress\n".repeat(17)
+        )
+    );
+}
+
+#[test]
 fn log_tail_marks_a_cut_line_but_keeps_a_whole_line_at_the_byte_boundary() {
     use crate::workbench;
 
