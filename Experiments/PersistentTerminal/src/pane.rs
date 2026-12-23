@@ -293,7 +293,9 @@ impl Frames {
     // Keep the full batch margin when deciding whether the wait fits.
     fn stream_wait(&self) -> Duration {
         if self.packed {
-            Duration::from_micros(15)
+            // A zero timeout can outrun the writer, forcing a dry read
+            // and another poll. Still give it a chance to refill.
+            Duration::from_micros(5)
         } else {
             Self::BATCH
         }
@@ -843,6 +845,7 @@ mod tests {
         assert_eq!(frames.stream_wait(), Frames::BATCH);
         producer.send(&[b'a'; 1024])?;
         assert!(Drain::One.read(&mut d, &mut frames)?);
+        assert!(!frames.stream_wait().is_zero());
         assert!(frames.stream_wait() < Frames::BATCH);
         producer.send(b"b")?;
         assert!(Drain::One.read(&mut d, &mut frames)?);
