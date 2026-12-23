@@ -293,6 +293,9 @@ engine boundary does not pass on the cursor shape a program asks for.
 
 This is experimental. Live GTK clipboard and pointer checks are still pending.
 
+Double-click selects a word and triple-click selects a line, through soft
+wraps.
+
 Drag across visible cells to highlight text and copy it to the Linux
 primary selection. Middle-click pastes that selection. **Ctrl+Shift+C**
 copies the highlight to the regular clipboard; **Ctrl+Shift+V** pastes
@@ -302,7 +305,9 @@ read-only or ended hosted pane, but paste requires a writable shell.
 Copy keeps wide and combined characters together, joins soft wraps,
 keeps explicit line breaks and omits concealed text. Changing the selected
 rows, grid size, history depth or active screen clears the highlight.
-The primary selection keeps the text from the last completed drag.
+Pasting with nothing on the clipboard does nothing.
+
+The primary selection keeps the text from the last completed selection.
 
 Paste accepts up to 8,186 bytes of UTF-8 text. Newlines can execute
 commands. The terminal owner applies bracketed paste when the application
