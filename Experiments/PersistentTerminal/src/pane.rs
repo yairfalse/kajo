@@ -53,11 +53,18 @@ enum Drain {
 
 impl Drain {
     fn read(self, direct: &mut Direct, frames: &mut Frames) -> Result<bool> {
-        frames.packed = false;
+        // A dry turn or an ordinary drain clears the run.
+        let mut run = std::mem::take(&mut frames.packed_reads);
+        let mut observe = |n| {
+            run = if n >= 1024 { run.saturating_add(1) } else { 0 };
+            frames.packed_reads = run;
+        };
         match self {
             Self::One => {
                 let block = direct.pump_block(Duration::ZERO)?;
-                frames.packed = matches!(block, Some(1024..));
+                if let Some(n) = block {
+                    observe(n);
+                }
                 Ok(block.is_some())
             }
             Self::Batch => {
@@ -70,7 +77,7 @@ impl Drain {
                 // a short header or tail alone says little about the rate.
                 let mut tiny = 0;
                 let changed = direct.drain_blocks::<2>(|n| {
-                    frames.packed = n >= 1024;
+                    observe(n);
                     tiny = if (1..128).contains(&n) { tiny + 1 } else { 0 };
                 })?;
                 if tiny >= 8 {
@@ -111,7 +118,8 @@ impl Source {
                     && !replies
                     && (0..libc::FD_SETSIZE as RawFd).contains(&wake)
                 {
-                    let pty = frames.packed.then(|| e.master.as_raw_fd());
+                    let pty =
+                        (frames.packed_reads >= Frames::PACKED_RUN).then(|| e.master.as_raw_fd());
                     return wait_for_input(wake, frames.stream_wait(), pty);
                 }
                 (
@@ -263,7 +271,7 @@ enum Damage {
 // The engine retains damage until present(); never drop a decoded delta.
 #[derive(Default)]
 struct Frames {
-    packed: bool,
+    packed_reads: u8,
     output_turns: u8,
     last_output: Option<Instant>,
     batch_after: Option<Instant>,
@@ -278,6 +286,10 @@ struct Frames {
 }
 
 impl Frames {
+    // A paced write can also start with a full KiB. Waking immediately
+    // for its short tail defeats batching. Require sustained full reads
+    // before watching the PTY, but shorten the timer after just one.
+    const PACKED_RUN: u8 = 16;
     const BATCH: Duration = Duration::from_micros(50);
     const FRAME: Duration = Duration::from_millis(8);
 
@@ -303,10 +315,10 @@ impl Frames {
     }
 
     // Darwin often delivers a backlogged PTY in 1 KiB chunks. Use that
-    // as a hint for just the next timed read, not a capacity or EOF rule.
+    // as a scheduling hint, not a capacity or EOF rule.
     // Keep the full batch margin when deciding whether the wait fits.
     fn stream_wait(&self) -> Duration {
-        if self.packed {
+        if self.packed_reads > 0 {
             // A zero timeout can outrun the writer, forcing a dry read
             // and another poll. Still give it a chance to refill.
             Duration::from_micros(5)
@@ -860,7 +872,6 @@ mod tests {
         reader.set_nonblocking(true)?;
         let wake = reader.as_raw_fd();
         let mut frames = Frames {
-            packed: true,
             output_turns: 4,
             damage: Damage::Output,
             next: Some(Instant::now() + Duration::from_secs(5)),
@@ -871,6 +882,19 @@ mod tests {
             wait_for_input(wake, frames.stream_wait(), Some(libc::FD_SETSIZE as RawFd))?,
             Drain::One
         );
+        // A paced write can arrive as a full block plus a short tail.
+        // The tail must break the run, even just before the threshold.
+        let run = [1024; Frames::PACKED_RUN as usize];
+        for size in run.into_iter().skip(1).chain([128]).chain(run) {
+            producer.send(&[b'a'; 1024][..size])?;
+            let drain = source.wait(wake, false, &frames)?;
+            assert_eq!(drain, Drain::One);
+            let Source::Local(d) = &mut source else {
+                unreachable!()
+            };
+            assert!(drain.read(d, &mut frames)?);
+        }
+        assert_eq!(source.wait(wake, false, &frames)?, Drain::One);
         producer.send(&[b'a'; 1024])?;
         let drain = source.wait(wake, false, &frames)?;
         assert_eq!(drain, Drain::Burst);
@@ -878,7 +902,7 @@ mod tests {
             unreachable!()
         };
         assert!(drain.read(d, &mut frames)?);
-        assert!(frames.packed);
+        assert!(frames.packed_reads >= Frames::PACKED_RUN);
         producer.send(b"tail")?;
         writer.write_all(b"x")?;
         assert_eq!(source.wait(wake, false, &frames)?, Drain::Full);
@@ -891,10 +915,10 @@ mod tests {
             unreachable!()
         };
         assert!(drain.read(d, &mut frames)?);
-        assert!(!frames.packed);
+        assert_eq!(frames.packed_reads, 0);
         producer.send(b"more")?;
         assert_eq!(source.wait(wake, false, &frames)?, Drain::One);
-        frames.packed = true;
+        frames.packed_reads = Frames::PACKED_RUN;
         writer.shutdown(std::net::Shutdown::Write)?;
         assert_eq!(source.wait(wake, false, &frames)?, Drain::Full);
         Ok(())
@@ -982,9 +1006,9 @@ mod tests {
 
     #[test]
     fn only_a_streaming_timeout_limits_reads_and_leaves_the_queue_edge_alone() -> Result<()> {
-        for packed in [false, true] {
+        for packed_reads in [0, Frames::PACKED_RUN] {
             let frames = Frames {
-                packed,
+                packed_reads,
                 ..Frames::default()
             };
             check_queue_edge(frames.stream_wait())?;
