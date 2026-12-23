@@ -52,14 +52,31 @@ enum Drain {
 }
 
 impl Drain {
-    fn read(self, direct: &mut Direct) -> Result<bool> {
+    fn read(self, direct: &mut Direct, frames: &mut Frames) -> Result<bool> {
+        frames.packed = false;
         match self {
-            Self::One => direct.pump(Duration::ZERO),
+            Self::One => {
+                let block = direct.pump_block(Duration::ZERO)?;
+                frames.packed = matches!(block, Some(1024..));
+                Ok(block.is_some())
+            }
             Self::Batch => {
                 thread::sleep(Frames::BATCH);
                 direct.drain_desktop()
             }
-            Self::Burst => direct.drain_blocks::<2>(),
+            Self::Burst => {
+                // Line-at-a-time writers can produce thousands of tiny
+                // reads during fast start. Require a streak in one turn:
+                // a short header or tail alone says little about the rate.
+                let mut tiny = 0;
+                let changed = direct.drain_blocks::<2>(|n| {
+                    tiny = if (1..128).contains(&n) { tiny + 1 } else { 0 };
+                })?;
+                if tiny >= 8 {
+                    frames.batch_after = None;
+                }
+                Ok(changed)
+            }
             Self::Full => direct.drain_desktop(),
         }
     }
@@ -93,7 +110,7 @@ impl Source {
                     && !replies
                     && (0..libc::FD_SETSIZE as RawFd).contains(&wake)
                 {
-                    return wait_for_input(wake);
+                    return wait_for_input(wake, frames.stream_wait());
                 }
                 (
                     e.master.as_raw_fd(),
@@ -183,11 +200,11 @@ impl Source {
 
 // Darwin poll takes whole milliseconds. Watch the queue edge (or its
 // closure) without consuming the byte owned by PaneWorker.
-fn wait_for_input(wake: RawFd) -> Result<Drain> {
+fn wait_for_input(wake: RawFd, delay: Duration) -> Result<Drain> {
     assert!((0..libc::FD_SETSIZE as RawFd).contains(&wake));
     let mut timeout = libc::timeval {
         tv_sec: 0,
-        tv_usec: Frames::BATCH.subsec_micros() as _,
+        tv_usec: delay.subsec_micros() as _,
     };
     // SAFETY: the borrowed descriptor fits fd_set and remains open
     // on this worker. Both output buffers live until select returns.
@@ -232,6 +249,7 @@ enum Damage {
 // The engine retains damage until present(); never drop a decoded delta.
 #[derive(Default)]
 struct Frames {
+    packed: bool,
     output_turns: u8,
     last_output: Option<Instant>,
     batch_after: Option<Instant>,
@@ -268,6 +286,17 @@ impl Frames {
 
     fn ordinary_output(&self) -> bool {
         self.damage == Damage::Output && self.recheck.is_none() && self.late_check.is_none()
+    }
+
+    // Darwin often delivers a backlogged PTY in 1 KiB chunks. Use that
+    // as a hint for just the next timed read, not a capacity or EOF rule.
+    // Keep the full batch margin when deciding whether the wait fits.
+    fn stream_wait(&self) -> Duration {
+        if self.packed {
+            Duration::from_micros(15)
+        } else {
+            Self::BATCH
+        }
     }
 
     fn streaming(&self, now: Instant) -> bool {
@@ -585,7 +614,7 @@ impl Pane {
                         }
                     }
                 }
-                changed |= drain.read(d)?;
+                changed |= drain.read(d, &mut self.frames)?;
                 let ended = d.ended();
                 if changed {
                     self.history_sequence += 1;
@@ -797,6 +826,59 @@ mod tests {
         }
     }
 
+    // A datagram pair preserves block boundaries without a timing race.
+    fn block_source() -> Result<(Direct, std::os::unix::net::UnixDatagram)> {
+        let mut d = shell("exit 0")?;
+        let (master, producer) = std::os::unix::net::UnixDatagram::pair()?;
+        master.set_nonblocking(true)?;
+        producer.set_nonblocking(true)?;
+        d.desktop().master = std::os::fd::OwnedFd::from(master).into();
+        Ok((d, producer))
+    }
+
+    #[test]
+    fn only_a_packed_timed_read_shortens_the_next_stream_wait() -> Result<()> {
+        let (mut d, producer) = block_source()?;
+        let mut frames = Frames::default();
+        assert_eq!(frames.stream_wait(), Frames::BATCH);
+        producer.send(&[b'a'; 1024])?;
+        assert!(Drain::One.read(&mut d, &mut frames)?);
+        assert!(frames.stream_wait() < Frames::BATCH);
+        producer.send(b"b")?;
+        assert!(Drain::One.read(&mut d, &mut frames)?);
+        assert_eq!(frames.stream_wait(), Frames::BATCH);
+        producer.send(&[b'c'; 1024])?;
+        assert!(Drain::One.read(&mut d, &mut frames)?);
+        assert!(!Drain::One.read(&mut d, &mut frames)?);
+        assert_eq!(frames.stream_wait(), Frames::BATCH);
+        Ok(())
+    }
+
+    #[test]
+    fn a_run_of_tiny_reads_ends_fast_start_but_one_short_tail_does_not() -> Result<()> {
+        let (mut d, producer) = block_source()?;
+        let now = Instant::now();
+        let mut frames = Frames::default();
+        frames.ready(now, true, false);
+        frames.ready(now, true, false);
+        let decision = |f: &Frames| f.after_poll(now, libc::POLLIN, 0, false);
+        producer.send(b"x")?;
+        assert!(Drain::Burst.read(&mut d, &mut frames)?);
+        assert_eq!(decision(&frames), Drain::Burst);
+        for _ in 0..8 {
+            producer.send(b"x")?;
+        }
+        assert!(Drain::Burst.read(&mut d, &mut frames)?);
+        assert_eq!(decision(&frames), Drain::Batch);
+        frames.ready(now + Duration::from_secs(1), true, false);
+        frames.ready(now + Duration::from_secs(1), true, false);
+        assert_eq!(
+            frames.after_poll(now + Duration::from_secs(1), libc::POLLIN, 0, false),
+            Drain::Burst
+        );
+        Ok(())
+    }
+
     #[test]
     fn only_a_readable_burst_without_pending_work_can_retry_a_short_gap() -> Result<()> {
         let mut d = shell("exit 0")?;
@@ -828,25 +910,36 @@ mod tests {
         let Source::Local(mut direct) = source else {
             unreachable!()
         };
-        assert!(drain.read(&mut direct)?);
-        assert!(!Drain::Burst.read(&mut direct)?);
+        assert!(drain.read(&mut direct, &mut frames)?);
+        assert!(!Drain::Burst.read(&mut direct, &mut frames)?);
         Ok(())
     }
 
     #[test]
     fn only_a_streaming_timeout_limits_reads_and_leaves_the_queue_edge_alone() -> Result<()> {
+        for packed in [false, true] {
+            let frames = Frames {
+                packed,
+                ..Frames::default()
+            };
+            check_queue_edge(frames.stream_wait())?;
+        }
+        Ok(())
+    }
+
+    fn check_queue_edge(delay: Duration) -> Result<()> {
         let (mut reader, mut writer) = UnixStream::pair()?;
         reader.set_nonblocking(true)?;
-        assert_eq!(wait_for_input(reader.as_raw_fd())?, Drain::One);
+        assert_eq!(wait_for_input(reader.as_raw_fd(), delay)?, Drain::One);
         writer.write_all(b"x")?;
-        assert_eq!(wait_for_input(reader.as_raw_fd())?, Drain::Full);
+        assert_eq!(wait_for_input(reader.as_raw_fd(), delay)?, Drain::Full);
         let mut edge = [0];
         reader.read_exact(&mut edge)?;
         assert_eq!(&edge, b"x");
         // A concurrent fork can hold a duplicate until exec. Signal EOF
         // on the socket itself rather than depending on the last close.
         writer.shutdown(std::net::Shutdown::Write)?;
-        assert_eq!(wait_for_input(reader.as_raw_fd())?, Drain::Full);
+        assert_eq!(wait_for_input(reader.as_raw_fd(), delay)?, Drain::Full);
         assert_eq!(reader.read(&mut edge)?, 0);
         Ok(())
     }
@@ -887,7 +980,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(8);
         // Force one successful single-block turn without relying on the
         // scheduler to fit four preceding turns into an 8 ms frame.
-        while !Drain::One.read(&mut direct)? {
+        while !Drain::One.read(&mut direct, &mut Frames::default())? {
             assert!(Instant::now() < deadline, "missing first block");
             thread::sleep(Duration::from_millis(1));
         }

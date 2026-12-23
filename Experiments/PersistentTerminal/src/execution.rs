@@ -335,6 +335,11 @@ impl Direct {
     /// Read at most one block; true for new output or the transition to EOF.
     /// Drain through EOF even if the child has already exited.
     pub fn pump(&mut self, timeout: Duration) -> Result<bool> {
+        Ok(self.pump_block(timeout)?.is_some())
+    }
+
+    // None means dry, Some(0) is the transition to EOF.
+    pub(super) fn pump_block(&mut self, timeout: Duration) -> Result<Option<usize>> {
         // A descendant can keep the PTY open after the shell exits.
         // Reap the leader independently, without discarding final output.
         self.inner.as_mut().unwrap().reap()?;
@@ -389,14 +394,23 @@ impl Direct {
     /// Apply ready output before encoding a new key, with a bounded turn
     /// for each desktop. Check the leader once, even on a dry drain.
     pub fn drain_desktop(&mut self) -> Result<bool> {
-        self.drain_blocks::<0>()
+        self.drain_blocks::<0>(|_| {})
     }
 
     // Darwin often splits one large write into 1 KiB reads with a brief
     // gap between them. Retry only after progress, within the same turn
     // budget. Never wait for more data or retry past a blocked reply.
-    pub(super) fn drain_blocks<const RETRIES: u8>(&mut self) -> Result<bool> {
-        self.drain_with::<RETRIES>(Self::read_block)
+    pub(super) fn drain_blocks<const RETRIES: u8>(
+        &mut self,
+        mut observe: impl FnMut(usize),
+    ) -> Result<bool> {
+        self.drain_with::<RETRIES>(|d, timeout| {
+            let block = d.read_block(timeout)?;
+            if let Some(n) = block {
+                observe(n);
+            }
+            Ok(block.is_some())
+        })
     }
 
     fn drain_with<const RETRIES: u8>(
@@ -422,13 +436,13 @@ impl Direct {
         Ok(changed)
     }
 
-    fn read_block(&mut self, timeout: Duration) -> Result<bool> {
+    fn read_block(&mut self, timeout: Duration) -> Result<Option<usize>> {
         let e = self.inner.as_mut().unwrap();
         if e.retired {
             return Err(bad("terminal unavailable"));
         }
         if e.eof {
-            return Ok(false);
+            return Ok(None);
         }
         let timeout = if e.term.pending_replies().is_empty() {
             timeout
@@ -436,26 +450,20 @@ impl Direct {
             timeout.min(e.retry_delay)
         };
         let mut buf = [0; 8192];
-        match read_pty(
+        let block = read_pty(
             &e.master,
             &mut buf,
             timeout.as_millis().min(i32::MAX as u128) as i32,
-        ) {
-            Ok(Some(0)) => e.end(),
-            Ok(Some(n)) if self.remaining != 0 => e.term.feed(&buf[..n]),
-            Ok(Some(n)) => e.feed(&buf[..n]),
-            Ok(None) => {
-                if self.remaining == 0 {
-                    e.flush_replies();
-                }
-                return Ok(false);
-            }
-            Err(err) => {
-                e.retired = true;
-                return Err(err);
-            }
+        )
+        .inspect_err(|_| e.retired = true)?;
+        match block {
+            Some(0) => e.end(),
+            Some(n) if self.remaining != 0 => e.term.feed(&buf[..n]),
+            Some(n) => e.feed(&buf[..n]),
+            None if self.remaining == 0 => e.flush_replies(),
+            None => (),
         }
-        Ok(true)
+        Ok(block)
     }
     fn live(&mut self) -> Result<&mut Execution> {
         let e = self.inner.as_mut().unwrap();
