@@ -821,9 +821,15 @@ mod tests {
         frames.late_check = Some(later);
         assert_eq!(source.wait(wake, false, &frames)?, Drain::Full);
         frames.late_check = None;
-        assert_eq!(source.wait(wake, false, &frames)?, Drain::Burst);
+        let drain = source.wait(wake, false, &frames)?;
+        assert_eq!(drain, Drain::Burst);
         writer.write_all(b"x")?;
         assert_eq!(source.wait(wake, false, &frames)?, Drain::Full);
+        let Source::Local(mut direct) = source else {
+            unreachable!()
+        };
+        assert!(drain.read(&mut direct)?);
+        assert!(!Drain::Burst.read(&mut direct)?);
         Ok(())
     }
 

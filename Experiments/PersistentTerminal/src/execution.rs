@@ -396,11 +396,18 @@ impl Direct {
     // gap between them. Retry only after progress, within the same turn
     // budget. Never wait for more data or retry past a blocked reply.
     pub(super) fn drain_blocks<const RETRIES: u8>(&mut self) -> Result<bool> {
+        self.drain_with::<RETRIES>(Self::read_block)
+    }
+
+    fn drain_with<const RETRIES: u8>(
+        &mut self,
+        mut read: impl FnMut(&mut Self, Duration) -> Result<bool>,
+    ) -> Result<bool> {
         let mut changed = false;
         let mut empty = 0;
         let blocks = if cfg!(target_os = "linux") { 16 } else { 32 };
         for _ in 0..blocks {
-            if self.read_block(Duration::ZERO)? {
+            if read(self, Duration::ZERO)? {
                 changed = true;
                 empty = 0;
             } else {
@@ -534,6 +541,29 @@ impl Direct {
         Ok(self.surface.grid.clone())
     }
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn burst_retries_only_after_progress_and_counts_gaps_against_the_turn() -> Result<()> {
+    let mut direct = Direct::spawn(Command::new("/usr/bin/true"))?;
+    for (pattern, expected_reads) in [
+        ("-+", 1),           // No initial progress.
+        ("+--+--+---+", 10), // Each success renews the allowance, not the turn.
+        ("+-", 32),          // Even alternating gaps must yield.
+    ] {
+        let mut blocks = pattern.bytes().cycle();
+        let mut reads = 0;
+        let changed = direct.drain_with::<2>(|_, timeout| {
+            assert!(timeout.is_zero());
+            reads += 1;
+            Ok(blocks.next() == Some(b'+'))
+        })?;
+        assert_eq!(changed, pattern.starts_with('+'));
+        assert_eq!(reads, expected_reads, "{pattern}");
+    }
+    Ok(())
+}
+
 impl Drop for Direct {
     fn drop(&mut self) {
         let Execution {
