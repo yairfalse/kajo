@@ -1,3 +1,42 @@
+# Hidden tabs give back their drawing buffers (macOS)
+
+Measured on 2026-12-25, macOS 27.2.1 on an M4 Pro on battery, display at 2×, with `kajo
+--tabs-probe`: six tabs in a 1500 × 700 point window, each filled with 200 coloured lines
+and visited once, then 30 tab switches, then an animated status line in the five hidden
+tabs. Kajo's own code is the only difference between the builds. Two runs of each, in the
+order before, after, after, before:
+
+| Measure | Before | After |
+| --- | ---: | ---: |
+| Footprint with one tab | 51.5 and 51.8 MiB | 51.5 and 51.8 MiB |
+| Footprint with six visited | 443.5 and 461.4 MiB | 208.4 and 208.6 MiB |
+| Footprint after 30 switches | 369.8 and 370.2 MiB | 210.9 and 211.0 MiB |
+| Switch to a drawn frame, median | 12.3 and 34.7 ms | 9.9 and 17.7 ms |
+| Typing echo beside five animated tabs, median | 2.6 and 3.2 ms | 1.7 and 3.0 ms |
+| CPU with five animated hidden tabs | 0.69 and 0.85% of one core | 0.44 and 0.61% |
+| Launch to output frame, median of 5 alternating launches | 141.8 ms | 139.9 ms |
+
+Only the footprint changed by more than the runs differ among themselves. A switch mostly
+waits for the display's refresh: the same build gave medians from 12 to 35 ms.
+
+A terminal out of sight drew nothing, but kept SwiftTerm's Metal renderer: up to three
+drawables the size of the window, a glyph atlas and a command queue. Now it gives that back,
+with Core Graphics' bitmap of the same view, once it has left the window. Shown again, it
+draws as a new terminal does: Core Graphics first, then Metal. In a prototype, turning
+Metal back on took 0.85 ms at the median and turning it off 0.55 ms. Shrinking the layer's
+drawables instead returned under a third as much in a separate Metal program, and dropping
+the renderer but not the bitmap left 327 to 352 MiB.
+
+A throwaway build captured its own window every 5 to 20 ms through each switch, looking for
+a blank terminal: 3 of 120 switches before, 0 of 150 after. That is too few to call the
+flash fixed, and a capture can miss a single frame. The change adds none that it saw.
+
+Checked: `--deck-probe` requires that a hidden tab has no renderer or bitmap, that its shell
+keeps running, and that it has a picture and its renderer when shown again. It failed with
+each of three breaks: never releasing, keeping the bitmap, and leaving Metal off.
+It passes with `KAJO_RENDERER=cpu` too. Not measured: full screen, other displays, and tabs
+hidden for hours.
+
 # Launch to the shell's first output on screen (macOS)
 
 For the matched Kajo baseline, Linux workloads and comparison rules, see

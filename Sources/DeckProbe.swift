@@ -1,4 +1,5 @@
 import AppKit
+import Metal
 import SwiftTerm
 
 /// `kajo --deck-probe`: what the window does with the core's deck that the
@@ -6,7 +7,8 @@ import SwiftTerm
 /// pane, a split or Next Attention moves focus; a pane that sets a title and
 /// exits stays ended; a saved layout leaves ended panes out and keeps a live
 /// split; Return names each pane's place in a split; the workspace picker
-/// lists live workspaces most recent first. Never activates Kajo.
+/// lists live workspaces most recent first; a hidden tab gives back its
+/// drawing buffers. Never activates Kajo.
 extension KajoApp {
     @MainActor
     func runDeckProbe(_ window: NSWindow) {
@@ -216,5 +218,31 @@ extension KajoApp {
             throw KajoError("The picker did not follow focus or listed an ended workspace: \(deck.liveWorkspaceRoots).")
         }
         print("PASS Kajo.app: Return names first and second panes, and the picker lists live workspaces by recent use.")
+
+#if !KAJO_NATIVE
+        // A tab out of sight holds no window-sized buffers. Its shell runs on, and shown
+        // again it has a picture behind the renderer from the start.
+        let behind = try openShell(try folder("behind"), workspace: try folder("behind"))
+        try await started(behind)
+        let fast = ProcessInfo.processInfo.environment["KAJO_RENDERER"] != "cpu" && MTLCreateSystemDefaultDevice() != nil
+        try await waitFor("a new tab to draw") {
+            behind.terminal.isUsingMetalRenderer == fast && behind.terminal.layer?.contents != nil
+        }
+        let front = try openShell(try folder("front"), workspace: try folder("front"))
+        try await started(front)
+        try await waitFor("the hidden tab to give back its renderer and bitmap") {
+            behind.terminal.window == nil && !behind.terminal.isUsingMetalRenderer && behind.terminal.layer?.contents == nil
+        }
+        behind.probeType("echo hidden$((40+2))\r")
+        try await waitFor("output in the hidden tab") { output(behind).contains("hidden42") }
+        deck.activate(behind)
+        try await waitFor("the hidden tab to draw again") {
+            behind.terminal.window != nil && behind.terminal.isUsingMetalRenderer == fast && !behind.terminal.needsDisplay
+        }
+        guard behind.terminal.layer?.contents != nil, output(behind).contains("hidden42") else {
+            throw KajoError("A tab shown again had no picture behind its renderer, or lost its output.")
+        }
+        print("PASS Kajo.app: a hidden tab gives back its drawing buffers, keeps running, and draws again when shown.")
+#endif
     }
 }

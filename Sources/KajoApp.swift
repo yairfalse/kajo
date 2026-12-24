@@ -91,6 +91,7 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         case .repository: runRepositoryProbe(window)
         case .shortcut: runShortcutProbe(window)
         case .deck: runDeckProbe(window)
+        case .tabs: runTabsProbe(window)
         case .views: runViewsProbe(window)
         case .workspace: runWorkspaceProbe(window)
         case .gitReview:
