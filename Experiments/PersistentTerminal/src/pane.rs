@@ -2,6 +2,7 @@
 //! open through drop. Only decoded rows cross into the native view.
 use super::*;
 use crate::Direct;
+use crate::execution::FrameClock;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::ffi::{CStr, CString, c_char};
@@ -253,7 +254,7 @@ struct Frames {
     output_turns: u8,
     last_output: Option<Instant>,
     batch_after: Option<Instant>,
-    next: Option<Instant>,
+    clock: FrameClock,
     damage: Damage,
     // Both early frames can be queued output. During a flood only,
     // pull one more projection forward, without waking a quiet PTY.
@@ -265,7 +266,7 @@ struct Frames {
 
 impl Frames {
     const BATCH: Duration = Duration::from_micros(50);
-    const FRAME: Duration = Duration::from_millis(8);
+    const FRAME: Duration = FrameClock::FRAME;
 
     // Let a fresh burst drain at PTY speed for three frame intervals.
     // Neither a projection nor a single empty read restarts the allowance.
@@ -281,7 +282,7 @@ impl Frames {
     }
 
     fn has_slack(&self, now: Instant) -> bool {
-        self.next.is_some_and(|next| now + Self::BATCH < next)
+        self.clock.next.is_some_and(|next| now + Self::BATCH < next)
     }
 
     fn ordinary_output(&self) -> bool {
@@ -327,9 +328,9 @@ impl Frames {
         // before the deadline. Keep capping until due or activity changes.
         self.late_check = self.late_check.filter(|at| now < *at);
         if let Some(at) = self.late_check
-            && self.next.is_some_and(|next| at < next)
+            && self.clock.next.is_some_and(|next| at < next)
         {
-            self.next = Some(at);
+            self.clock.next = Some(at);
             return true;
         }
         false
@@ -359,13 +360,8 @@ impl Frames {
     }
 
     fn timeout(&self, now: Instant, normal: i32) -> i32 {
-        if self.damage != Damage::Clean
-            && let Some(next) = self.next
-        {
-            let ns = next.saturating_duration_since(now).as_nanos();
-            return normal.min(ns.div_ceil(1_000_000) as i32);
-        }
-        normal
+        self.clock
+            .timeout(now, self.damage != Damage::Clean, normal)
     }
 
     fn after_write(&mut self, now: Instant, output: bool) -> bool {
@@ -393,12 +389,12 @@ impl Frames {
                 until: soon,
                 coalesce: false,
             };
-            self.next = None;
+            self.clock.next = None;
             return false;
         }
         // A write and its PTY reads can straddle the deadline. Pending
         // damage still identifies a burst; an old idle deadline does not.
-        if let Some(next) = self.next
+        if let Some(next) = self.clock.next
             && (now < next || (output && self.damage != Damage::Clean))
         {
             if output && next <= soon {
@@ -413,7 +409,7 @@ impl Frames {
                     // first echo may be the only read, so draw it now.
                     coalesce: self.damage != Damage::Clean,
                 };
-                self.next = None;
+                self.clock.next = None;
                 return true;
             }
             self.damage = if output {
@@ -421,7 +417,7 @@ impl Frames {
             } else {
                 Damage::BeforeWrite
             };
-            self.next = Some(soon.min(next));
+            self.clock.next = Some(soon.min(next));
             return false;
         }
         self.ready(now, output, true)
@@ -445,7 +441,7 @@ impl Frames {
                 return false;
             }
         }
-        if !urgent && (self.damage == Damage::Clean || self.next.is_some_and(|next| now < next)) {
+        if !self.clock.ready(now, self.damage != Damage::Clean, urgent) {
             return false;
         }
         // A byte stream has no echo acknowledgement. Old damage cannot
@@ -453,19 +449,17 @@ impl Frames {
         // the latter case allow one fast follow-up, then pace normally.
         let damage = std::mem::take(&mut self.damage);
         self.output_turns = 0;
-        self.next = match damage {
-            Damage::AfterWrite if !urgent => Some(now + Self::BATCH),
-            Damage::Output if !urgent => Some(now + Self::FRAME),
-            _ => None,
-        };
+        if !urgent && damage != Damage::Output {
+            self.clock.next = (damage == Damage::AfterWrite).then(|| now + Self::BATCH);
+        }
         // Keep the absolute cap until it is reached, even if queued
         // writes cause intervening projections. Never defer an immediate
         // read or let even a short batch overrun the original check.
         self.recheck = self.recheck.filter(|at| now < *at);
-        if let (Some(next), Some(at)) = (self.next, self.recheck)
+        if let (Some(next), Some(at)) = (self.clock.next, self.recheck)
             && at <= next
         {
-            self.next = Some(at);
+            self.clock.next = Some(at);
             self.reserve_draw = true;
         }
         damage != Damage::Clean
@@ -894,7 +888,7 @@ mod tests {
         producer.write_all(b"output")?;
         let later = Instant::now() + Duration::from_secs(5);
         let mut frames = Frames {
-            next: Some(later),
+            clock: FrameClock { next: Some(later) },
             batch_after: Some(later),
             damage: Damage::Output,
             ..Frames::default()
@@ -968,7 +962,7 @@ mod tests {
         p.serial = 1;
         p.frames.damage = Damage::Output;
         p.frames.output_turns = 4;
-        p.frames.next = Some(Instant::now() + Duration::from_secs(3));
+        p.frames.clock.next = Some(Instant::now() + Duration::from_secs(3));
         assert!(p.step(reader.as_raw_fd(), None)?.is_none());
         let frame = p.step(reader.as_raw_fd(), None)?.unwrap();
         assert_eq!(frame["text"][0], "last");
