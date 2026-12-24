@@ -259,7 +259,15 @@ struct Surface {
 impl Surface {
     fn refresh(&mut self, term: &mut Engine) -> Result<()> {
         let old = self.grid.meta;
-        let meta = super::metadata(&term.screen()?);
+        #[cfg_attr(not(target_os = "linux"), expect(unused_mut))]
+        let mut meta = super::metadata(&term.screen()?);
+        // The engine places the cursor on the running screen. Move it with a
+        // view that is scrolled up, until it leaves the grid.
+        #[cfg(target_os = "linux")]
+        match usize::from(meta[3]) + term.scrolled()? {
+            y if y < usize::from(meta[1]) => meta[3] = y as u16,
+            _ => meta[5] = 0,
+        }
         // Extracting rows consumes the engine's dirty flags. On any failure
         // rebuild from a full cut, never apply a delta to a stale base.
         let full = !std::mem::take(&mut self.valid) || old[..2] != meta[..2] || old[4] != meta[4];
@@ -567,6 +575,25 @@ impl Direct {
     pub fn mouse(&mut self, button: u8, release: bool, x: u16, y: u16) -> Result<()> {
         self.idle()?.mouse(button, release.into(), x, y)
     }
+    /// Scroll the view, up when negative. True if it moved. Works after the
+    /// shell has ended, because it sends nothing.
+    #[cfg(target_os = "linux")]
+    pub fn scroll(&mut self, rows: i32) -> Result<bool> {
+        let term = &mut self.inner.as_mut().unwrap().term;
+        let before = term.scrolled()?;
+        term.scroll(rows)?;
+        let moved = term.scrolled()? != before;
+        // Every row may show another line now.
+        self.surface.valid &= !moved;
+        Ok(moved)
+    }
+
+    /// How many rows the view is above the running screen.
+    #[cfg(target_os = "linux")]
+    pub fn scrolled(&self) -> Result<usize> {
+        self.inner.as_ref().unwrap().term.scrolled()
+    }
+
     fn refresh(&mut self) -> Result<()> {
         let e = self.inner.as_mut().unwrap();
         if e.retired {

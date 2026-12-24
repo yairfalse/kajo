@@ -190,6 +190,8 @@ impl Drop for Hosted {
 pub struct PaneFrame {
     pub rows: Vec<Arc<view::PaintedRow>>,
     pub meta: [u16; 10],
+    /// The view is above the running screen.
+    pub scrolled: bool,
     pub ended: bool,
     pub read_only: bool,
     pub notice: Option<String>,
@@ -226,6 +228,7 @@ impl Hosted {
             rows: self.core.replica.painted_rows(),
             meta: self.core.replica.grid().meta,
             ended: matches!(self.core.replica.status(), view::Status::Ended { .. }),
+            scrolled: false,
             read_only: !self.controls(),
             notice,
         }))

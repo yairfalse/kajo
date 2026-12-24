@@ -205,10 +205,17 @@ Shell**, and runs it with its own profile under `.build/ghostty-linux`. Set
 `install` and `package` leave the pane out.
 
 A Ghostty tab follows its shell's directory, title and exit, and the app's
-shortcuts work from it. It does not have search, scrollback, themes, font
-settings, text zoom or commands that act on selected text yet. Splitting it
-adds a VTE pane, and a saved workspace reopens it as a VTE shell. Grids stop
-at 160 × 60 cells.
+shortcuts work from it. It does not have search, themes, font settings,
+text zoom or commands that act on selected text yet. Splitting it adds a VTE
+pane, and a saved workspace reopens it as a VTE shell. Grids stop at 160 × 60
+cells.
+
+The wheel, a touchpad and Shift with Page Up, Page Down, Home or End move
+through up to 512 KiB of earlier output, in its colors. New output leaves the
+view where it is, and typing returns to the running screen. Once the limit is
+reached, new output drops the oldest rows, also under a view that shows them.
+Full-screen programs keep no earlier output, and the wheel does not reach
+them yet. A hosted pane does not scroll.
 
 ### Optional Wayland frame preview
 
@@ -338,8 +345,9 @@ Keys use xterm's encoding: cursor keys, Home, End, Insert, Delete, Page Up,
 Page Down and F1–F12, with Shift, Alt and Ctrl. Alt with a character sends
 Escape first. Cursor keys, Home and End without modifiers follow the mode the
 program asked for. Shift with Home, End, Page Up, Page Down or Insert is not
-sent, because VTE scrolls or pastes with them; the pane does neither yet.
-Keyboard protocols that programs can switch on are not supported.
+sent, because VTE scrolls or pastes with them. A direct pane scrolls too;
+pasting with Shift+Insert is still missing. Keyboard protocols that programs
+can switch on are not supported.
 
 On arm64 Xvfb, `wc -c` received 257 bytes (256 characters and Return)
 both paced and in a burst. After 200 rapid cursor keys, Return stayed
