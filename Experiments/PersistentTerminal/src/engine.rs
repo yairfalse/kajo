@@ -326,9 +326,10 @@ impl Engine {
         unsafe { check(ghostty_terminal_scroll_viewport(self.term, to)) }
     }
 
-    /// How many rows the view is above the running screen.
+    /// How many rows the view is above the running screen, and how many it
+    /// can be.
     #[cfg(target_os = "linux")]
-    pub fn scrolled(&self) -> Result<usize> {
+    pub fn scrolled(&self) -> Result<(usize, usize)> {
         let mut bar = Scrollbar::default();
         unsafe {
             check(ghostty_terminal_get(
@@ -337,7 +338,8 @@ impl Engine {
                 out(&mut bar),
             ))?;
         }
-        Ok(bar.total.saturating_sub(bar.offset + bar.len) as usize)
+        let most = bar.total.saturating_sub(bar.len);
+        Ok((most.saturating_sub(bar.offset) as usize, most as usize))
     }
 
     pub fn screen(&self) -> Result<Screen> {

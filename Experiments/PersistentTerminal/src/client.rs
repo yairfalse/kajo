@@ -192,6 +192,9 @@ pub struct PaneFrame {
     pub meta: [u16; 10],
     /// The view is above the running screen.
     pub scrolled: bool,
+    /// How far the first row is above the top edge, in parts of a `ROW`. If not
+    /// zero, one more row follows the grid.
+    pub part: u16,
     pub ended: bool,
     pub read_only: bool,
     pub notice: Option<String>,
@@ -229,6 +232,7 @@ impl Hosted {
             meta: self.core.replica.grid().meta,
             ended: matches!(self.core.replica.status(), view::Status::Ended { .. }),
             scrolled: false,
+            part: 0,
             read_only: !self.controls(),
             notice,
         }))

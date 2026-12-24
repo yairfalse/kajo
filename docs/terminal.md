@@ -211,9 +211,11 @@ pane, and a saved workspace reopens it as a VTE shell. Grids stop at 160 × 60
 cells.
 
 The wheel, a touchpad and Shift with Page Up, Page Down, Home or End move
-through up to 512 KiB of earlier output, in its colors. New output leaves the
-view where it is, and typing returns to the running screen. Once the limit is
-reached, new output drops the oldest rows, also under a view that shows them.
+through up to 512 KiB of earlier output, in its colors. The view glides:
+it follows fingers on a touchpad and rolls on after a flick, and the wheel and
+the page keys end on a whole row. With animations turned off in the desktop
+settings, it moves at once. New output leaves the view where it is, and typing
+returns to the running screen. Once the limit is reached, new output drops the oldest rows, also under a view that shows them.
 Full-screen programs keep no earlier output, and the wheel does not reach
 them yet. A hosted pane does not scroll.
 
