@@ -315,6 +315,26 @@ impl Engine {
         self.mode(1004)
     }
 
+    /// Keep about this many rows above the screen, instead of a number of
+    /// bytes. The engine drops whole pages, so the number is not exact.
+    #[cfg(target_os = "linux")]
+    pub fn keep_rows(&mut self, rows: usize) -> Result<()> {
+        // No bytes at all is what turns the scrollback off.
+        let bytes = if rows == 0 { 0 } else { usize::MAX };
+        unsafe {
+            check(ghostty_terminal_set(
+                self.term,
+                TERMINAL_OPT_SCROLLBACK_MAX_LINES,
+                val(&rows),
+            ))?;
+            check(ghostty_terminal_set(
+                self.term,
+                TERMINAL_OPT_SCROLLBACK_MAX_BYTES,
+                val(&bytes),
+            ))
+        }
+    }
+
     /// Move the view through the scrollback, up when negative. The engine
     /// stops at both ends. New output leaves a view above the end in place.
     #[cfg(target_os = "linux")]
@@ -566,6 +586,8 @@ mod abi {
         TERMINAL_OPT_KITTY_IMAGE_MEDIUM_TEMP_FILE = 18;
         TERMINAL_OPT_KITTY_IMAGE_MEDIUM_SHARED_MEM = 19;
         TERMINAL_OPT_SCROLLBACK_MAX_BYTES = 28;
+        #[cfg(target_os = "linux")]
+        TERMINAL_OPT_SCROLLBACK_MAX_LINES = 29;
         TERMINAL_OPT_CONTINUATION_MAX_BYTES = 32;
         TERMINAL_DATA_COLS = 1;
         TERMINAL_DATA_ROWS = 2;
