@@ -140,6 +140,8 @@ enum Input {
     Paste(Vec<u8>),
     Key(u8),
     Resize(u16, u16),
+    /// Rows to move the view, up when negative.
+    Scroll(i32),
 }
 
 // Batch adjacent text only. Keys must be encoded using the terminal mode
@@ -188,12 +190,14 @@ struct Inbox {
     pending: VecDeque<Input>,
     paused: bool,
     resize: Option<(u16, u16)>,
+    /// Sends nothing to the program, so it need not wait behind keys.
+    scroll: Option<i32>,
     report: Report,
 }
 
 impl Inbox {
     fn ready(&self) -> bool {
-        self.pending.front().is_some_and(|event| !event.waiting())
+        self.scroll.is_some() || self.pending.front().is_some_and(|event| !event.waiting())
     }
 
     fn finish_paste(&mut self, bytes: Option<Vec<u8>>) -> bool {
@@ -245,6 +249,11 @@ impl Inbox {
     }
 
     fn offer(&mut self, input: Input) -> bool {
+        if let Input::Scroll(rows) = input {
+            // Turns of the wheel add up while the worker is busy.
+            self.scroll = Some(self.scroll.unwrap_or(0).saturating_add(rows));
+            return true;
+        }
         if matches!(self.access, Access::ReadOnly | Access::Ended)
             || ((self.access == Access::Connecting || self.paused)
                 && !matches!(input, Input::Resize(..)))
@@ -347,10 +356,15 @@ impl Inbox {
         if !self.ready() {
             return Ok(None);
         }
-        let next = self.pending.pop_front().unwrap();
-        if let Some((w, h)) = self.resize.take() {
-            self.pending.push_back(Input::Resize(w, h));
-        }
+        let next = if let Some(rows) = self.scroll.take() {
+            Input::Scroll(rows)
+        } else {
+            let next = self.pending.pop_front().unwrap();
+            if let Some((w, h)) = self.resize.take() {
+                self.pending.push_back(Input::Resize(w, h));
+            }
+            next
+        };
         if !self.ready() {
             // The producer wrote exactly one byte under this same lock.
             socket.read_exact(&mut [0])?;
@@ -391,7 +405,8 @@ fn attached(host: &mut Hosted, rx: Inputs, latest: Latest, mut socket: UnixStrea
                 Some(Input::Key(key)) => host.cursor_key(key)?,
                 Some(Input::Paste(text)) => host.paste(&text)?,
                 Some(Input::Text(text)) => host.text(&text)?,
-                None => (),
+                // The host keeps the scrollback. Its view cannot move yet.
+                Some(Input::Scroll(_)) | None => (),
             }
         }
     }
@@ -468,6 +483,16 @@ fn serve(mut direct: Direct, rx: Inputs, latest: Latest, mut socket: UnixStream)
         } else {
             None
         };
+        // Typing returns to the running screen. A resize does not.
+        let rows = match next {
+            Some(Input::Scroll(rows)) => rows,
+            Some(Input::Text(_) | Input::Paste(_) | Input::Key(_)) => i32::MAX,
+            Some(Input::Resize(..)) | None => 0,
+        };
+        if rows != 0 && direct.scroll(rows)? {
+            dirty = true;
+            interactive = true;
+        }
         if !draining && !direct.ended() {
             let input = (|| -> Result<()> {
                 if offset == suffix.len() {
@@ -489,7 +514,7 @@ fn serve(mut direct: Direct, rx: Inputs, latest: Latest, mut socket: UnixStream)
                             suffix = text;
                             offset = 0;
                         }
-                        None => (),
+                        Some(Input::Scroll(_)) | None => (),
                     }
                 }
                 if offset < suffix.len() {
@@ -522,6 +547,7 @@ fn serve(mut direct: Direct, rx: Inputs, latest: Latest, mut socket: UnixStream)
                     frame.rows[y] = row;
                 }
             }
+            frame.scrolled = direct.scrolled()? > 0;
             if !publish(&latest, &mut socket, frame.clone(), report)? {
                 return Ok(());
             }
@@ -929,7 +955,7 @@ impl Viewport {
         if let Some((start, end)) = self.selection.or_else(|| self.anchor.map(|p| (p, p)))
             && (prior.meta[..2] != next.meta[..2]
                 || prior.meta[4] != next.meta[4]
-                || prior.meta[8] != next.meta[8]
+                || (prior.meta[8] != next.meta[8] && !(prior.scrolled && next.scrolled))
                 || (start.0..=end.0).any(|y| {
                     let (old, new) = (&prior.rows[y], &next.rows[y]);
                     !Arc::ptr_eq(old, new) && (old.runs != new.runs || old.widths != new.widths)
@@ -2441,6 +2467,49 @@ fn clipboard_controls(
     (keys, im)
 }
 
+/// Scrolls with the wheel or a touchpad, three rows for a turn of the wheel.
+fn wheel(tx: &Rc<Viewer>, h: f64) -> gtk::EventControllerScroll {
+    let scroll = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
+    let sender = tx.clone();
+    // A touchpad moves by less than a row at a time.
+    let rest = Cell::new(0.);
+    scroll.connect_scroll(move |scroll, _, dy| {
+        let rows = match scroll.unit() {
+            gdk::ScrollUnit::Surface => dy / h,
+            _ => dy * 3.,
+        };
+        let total = rest.get() + rows;
+        rest.set(total.fract());
+        if total.trunc() != 0. {
+            sender.offer(Input::Scroll(total as i32));
+        }
+        glib::Propagation::Stop
+    });
+    scroll
+}
+
+/// The keys that move the view instead of reaching the program. VTE uses the
+/// same ones.
+fn scroll_rows(key: gdk::Key, state: gdk::ModifierType, page: u16) -> Option<i32> {
+    use gdk::{Key, ModifierType as Mods};
+    let relevant = Mods::SHIFT_MASK
+        | Mods::ALT_MASK
+        | Mods::CONTROL_MASK
+        | Mods::SUPER_MASK
+        | Mods::META_MASK
+        | Mods::HYPER_MASK;
+    if state & relevant != Mods::SHIFT_MASK {
+        return None;
+    }
+    match key {
+        Key::Page_Up | Key::KP_Page_Up => Some(-i32::from(page)),
+        Key::Page_Down | Key::KP_Page_Down => Some(page.into()),
+        Key::Home | Key::KP_Home => Some(i32::MIN),
+        Key::End | Key::KP_End => Some(i32::MAX),
+        _ => None,
+    }
+}
+
 /// What a pressed key sends, in xterm's encoding. `None` leaves the key to
 /// the window. Plain text arrives through the input method instead.
 fn keystroke(key: gdk::Key, state: gdk::ModifierType) -> Option<Input> {
@@ -2529,6 +2598,182 @@ fn keystroke(key: gdk::Key, state: gdk::ModifierType) -> Option<Input> {
         bytes.insert(0, 27);
     }
     Some(Input::Text(bytes))
+}
+
+#[test]
+fn only_shift_with_a_paging_key_moves_the_view() {
+    use gdk::{Key, ModifierType as Mods};
+    let shift = Mods::SHIFT_MASK;
+    for (key, rows) in [
+        (Key::Page_Up, -24),
+        (Key::KP_Page_Down, 24),
+        (Key::Home, i32::MIN),
+        (Key::End, i32::MAX),
+    ] {
+        // Num Lock and Caps Lock do not count.
+        for state in [shift, shift | Mods::LOCK_MASK] {
+            assert_eq!(scroll_rows(key, state, 24), Some(rows));
+        }
+        for state in [Mods::empty(), shift | Mods::CONTROL_MASK, Mods::ALT_MASK] {
+            assert_eq!(scroll_rows(key, state, 24), None);
+        }
+    }
+    assert_eq!(scroll_rows(Key::Up, shift, 24), None);
+}
+
+#[test]
+fn wheel_turns_add_up_and_overtake_keys_without_a_stray_wake_up() {
+    let (viewer, mut worker) = Viewer::pair().unwrap();
+    worker.set_nonblocking(true).unwrap();
+    assert!(viewer.offer(Input::Text(b"x".to_vec())));
+    viewer.input.lock().unwrap().paused = true;
+    for rows in [-3, -3, 1] {
+        assert!(viewer.offer(Input::Scroll(rows)));
+    }
+    let mut pop = || viewer.input.lock().unwrap().pop(&mut worker).unwrap();
+    assert!(matches!(pop(), Some(Input::Scroll(-5))));
+    assert!(matches!(pop(), Some(Input::Text(_))));
+    // Opposite turns cancel, but the wake-up they sent must still be read.
+    assert!(viewer.offer(Input::Scroll(-2)));
+    assert!(viewer.offer(Input::Scroll(2)));
+    assert!(matches!(pop(), Some(Input::Scroll(0))));
+    assert!(pop().is_none());
+    assert_eq!(
+        worker.read(&mut [0]).unwrap_err().kind(),
+        ErrorKind::WouldBlock
+    );
+}
+
+#[test]
+fn a_scrolled_view_keeps_its_place_and_colours_until_something_is_typed() {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args([
+        "-c",
+        r"stty -echo; for i in $(seq 100); do printf '\033[31mrow %d\033[m\n' $i; done
+        printf READY; read a; seq 1000 1040; printf MORE; read b; printf DONE; read c",
+    ]);
+    let (viewer, socket) = Viewer::pair().unwrap();
+    let latest = Latest::default();
+    let (rx, output) = (viewer.input.clone(), latest.clone());
+    let worker = std::thread::spawn(move || drive(cmd, rx, output, socket));
+    let top = |frame: &Frame| frame.rows[0].text.trim_end().to_owned();
+    let after = |test: &dyn Fn(&Frame) -> bool| {
+        let until = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let frame = latest.lock().unwrap().clone().unwrap_or_default();
+            if !frame.rows.is_empty() && test(&frame) {
+                return frame;
+            }
+            assert!(std::time::Instant::now() < until, "no such frame");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let live = after(&|f| f.rows.iter().any(|r| r.text.contains("READY")));
+    assert!(!live.scrolled);
+    assert_eq!(top(&live), "row 78");
+
+    assert!(viewer.offer(Input::Scroll(-2)));
+    let up = after(&|f| f.scrolled);
+    assert_eq!(top(&up), "row 76");
+    assert_eq!(up.meta[5], 0, "the cursor is below the view");
+    assert!(up.rows[0].runs[0].fg.is_some(), "history keeps its colours");
+
+    // Another place shows other rows, so the selection goes.
+    let mut view = Viewport {
+        frame: up,
+        selection: Some(((0, 0), (1, 5))),
+        ..Default::default()
+    };
+    viewer.offer(Input::Scroll(i32::MIN));
+    let first = after(&|f| top(f) == "row 1");
+    view.accept(first);
+    assert!(view.selection.is_none());
+
+    // Typing returns to the running screen, which answers.
+    assert!(viewer.offer(Input::Text(vec![b'\n'])));
+    let end = after(&|f| f.rows.iter().any(|r| r.text.contains("MORE")));
+    assert!(!end.scrolled);
+    assert_eq!(end.meta[5], 1);
+
+    // The end stops the view: scrolling past it is not remembered.
+    assert!(viewer.offer(Input::Scroll(50)));
+    assert!(viewer.offer(Input::Text(vec![b'\n'])));
+    after(&|f| f.rows.iter().any(|r| r.text.contains("DONE")));
+    viewer.socket.shutdown(Shutdown::Both).unwrap();
+    worker.join().unwrap().unwrap();
+}
+
+#[test]
+fn output_does_not_move_a_scrolled_view_or_drop_its_selection() {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(["-c", "seq 100; sleep 1; seq 1000 1040; exec sleep 3"]);
+    let mut direct = Direct::spawn(cmd).unwrap();
+    let frame = |direct: &mut Direct| {
+        let cut = direct.present().unwrap();
+        let rows = (0..cut.grid.rows.len())
+            .map(|y| Arc::new(PaintedRow::at(cut.grid, y).unwrap()))
+            .collect();
+        let meta = cut.grid.meta;
+        Frame {
+            rows,
+            meta,
+            scrolled: direct.scrolled().unwrap() > 0,
+            ..Default::default()
+        }
+    };
+    let pump = |direct: &mut Direct, for_: u64| {
+        let until = std::time::Instant::now() + Duration::from_millis(for_);
+        while std::time::Instant::now() < until {
+            direct.pump(Duration::from_millis(20)).unwrap();
+        }
+    };
+    pump(&mut direct, 400);
+    assert!(direct.scroll(-10).unwrap());
+    let before = frame(&mut direct);
+    let mut view = Viewport {
+        selection: Some(((0, 0), (1, 1))),
+        frame: before.clone(),
+        ..Default::default()
+    };
+    let copied = view.text();
+    pump(&mut direct, 1200);
+    let after = frame(&mut direct);
+    assert!(after.meta[8] > before.meta[8], "no new output");
+    let text = |f: &Frame| f.rows.iter().map(|r| r.text.clone()).collect::<Vec<_>>();
+    assert_eq!(text(&before), text(&after));
+    view.accept(after);
+    assert_eq!(view.text(), copied);
+
+    // Back at the end, the cursor returns.
+    assert!(direct.scroll(i32::MAX).unwrap());
+    assert!(!direct.scroll(1).unwrap(), "already at the end");
+    let live = frame(&mut direct);
+    assert!(text(&live).iter().any(|r| r.trim_end() == "1040"));
+    assert_eq!(live.meta[5], 1);
+}
+
+#[test]
+fn dropping_the_oldest_rows_repaints_a_view_that_shows_them() {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(["-c", "seq 60000; read a; seq 100000 160000; exec sleep 5"]);
+    let mut direct = Direct::spawn(cmd).unwrap();
+    fn rows(direct: &mut Direct) -> Vec<String> {
+        let cut = direct.present().unwrap();
+        (0..cut.grid.rows.len())
+            .map(|y| PaintedRow::at(cut.grid, y).unwrap().text)
+            .collect()
+    }
+    let settle = |direct: &mut Direct| while direct.pump(Duration::from_millis(300)).unwrap() {};
+    settle(&mut direct);
+    assert!(direct.scroll(i32::MIN).unwrap());
+    let before = rows(&mut direct);
+    assert_eq!(direct.try_input(b"\n").unwrap(), 1);
+    settle(&mut direct);
+    let updated = rows(&mut direct);
+    assert_ne!(before, updated, "the oldest rows are still there");
+    // Moving away and back reads every row again.
+    assert!(direct.scroll(1).unwrap() && direct.scroll(-1).unwrap());
+    assert_eq!(updated, rows(&mut direct));
 }
 
 #[test]
@@ -2668,6 +2913,9 @@ fn open(source: Source, notify: impl Fn(Event) + 'static) -> Result<Pane> {
         view.borrow_mut().hollow = !(writable && area.has_focus());
         area.queue_draw();
     });
+    if !hosted {
+        area.add_controller(wheel(&tx, h.into()));
+    }
     let sender = tx.clone();
     resume.connect_clicked(move |button| {
         sender.input.lock().unwrap().paused = false;
@@ -2693,6 +2941,7 @@ fn open(source: Source, notify: impl Fn(Event) + 'static) -> Result<Pane> {
     });
     let sender = tx.clone();
     let tell = notify.clone();
+    let screen = visible.clone();
     keys.connect_key_pressed(move |_, key, _, state| {
         use gdk::Key;
         if hosted
@@ -2715,6 +2964,10 @@ fn open(source: Source, notify: impl Fn(Event) + 'static) -> Result<Pane> {
                 resume.set_visible(false);
                 return glib::Propagation::Stop;
             }
+        }
+        if !hosted && let Some(rows) = scroll_rows(key, state, screen.borrow().frame.meta[1]) {
+            sender.offer(Input::Scroll(rows));
+            return glib::Propagation::Stop;
         }
         let Some(input) = keystroke(key, state) else {
             return glib::Propagation::Proceed;

@@ -315,6 +315,31 @@ impl Engine {
         self.mode(1004)
     }
 
+    /// Move the view through the scrollback, up when negative. The engine
+    /// stops at both ends. New output leaves a view above the end in place.
+    #[cfg(target_os = "linux")]
+    pub fn scroll(&mut self, rows: i32) -> Result<()> {
+        let to = Scroll {
+            tag: TERMINAL_SCROLL_VIEWPORT_DELTA,
+            value: [rows as isize, 0],
+        };
+        unsafe { check(ghostty_terminal_scroll_viewport(self.term, to)) }
+    }
+
+    /// How many rows the view is above the running screen.
+    #[cfg(target_os = "linux")]
+    pub fn scrolled(&self) -> Result<usize> {
+        let mut bar = Scrollbar::default();
+        unsafe {
+            check(ghostty_terminal_get(
+                self.term,
+                TERMINAL_DATA_SCROLLBAR,
+                out(&mut bar),
+            ))?;
+        }
+        Ok(bar.total.saturating_sub(bar.offset + bar.len) as usize)
+    }
+
     pub fn screen(&self) -> Result<Screen> {
         // Every untyped C out parameter is paired with its header type here.
         macro_rules! read {
@@ -548,6 +573,8 @@ mod abi {
         TERMINAL_DATA_ACTIVE_SCREEN = 6;
         TERMINAL_DATA_CURSOR_VISIBLE = 7;
         TERMINAL_DATA_KITTY_KEYBOARD_FLAGS = 8;
+        #[cfg(target_os = "linux")]
+        TERMINAL_DATA_SCROLLBAR = 9;
         TERMINAL_DATA_TITLE = 12;
         TERMINAL_DATA_SCROLLBACK_ROWS = 15;
         TERMINAL_DATA_KITTY_IMAGE_MEDIUM_FILE = 27;
@@ -570,6 +597,8 @@ mod abi {
         CELL_WIDE_WIDE = 1;
         STYLE_FLAG_INVISIBLE = 32;
         POINT_TAG_HISTORY = 3;
+        #[cfg(target_os = "linux")]
+        TERMINAL_SCROLL_VIEWPORT_DELTA = 2;
         NO_VALUE = -4;
         UNSUPPORTED = -8;
     }
@@ -605,6 +634,11 @@ mod abi {
         layout!(Point, GhosttyPoint, tag, value);
         layout!(Coordinate, GhosttyPointValue);
         layout!(GridRef, GhosttyGridRef, node, x, y);
+        #[cfg(target_os = "linux")]
+        {
+            layout!(Scroll, GhosttyTerminalScrollViewport, tag, value);
+            layout!(Scrollbar, GhosttyTerminalScrollbar, total, offset, len);
+        }
         layout!([u8; 3], GhosttyColorRgb);
         layout!(u64, GhosttyCell);
         layout!(i32, GhosttyCellWide);
@@ -667,7 +701,25 @@ mod abi {
         x: u16,
         y: u16,
     }
+    /// Moves by `value` rows, up when negative. The C value is a union of
+    /// words, padded to 16 bytes.
+    #[cfg(target_os = "linux")]
+    #[repr(C)]
+    pub(super) struct Scroll {
+        pub tag: i32,
+        pub value: [isize; 2],
+    }
+    #[cfg(target_os = "linux")]
+    #[repr(C)]
+    #[derive(Default)]
+    pub(super) struct Scrollbar {
+        pub total: u64,
+        pub offset: u64,
+        pub len: u64,
+    }
     unsafe extern "C" {
+        #[cfg(target_os = "linux")]
+        pub(super) fn ghostty_terminal_scroll_viewport(t: H, to: Scroll) -> R;
         pub(super) fn ghostty_terminal_new(
             a: *const c_void,
             out: *mut H,
