@@ -618,6 +618,12 @@ fn the_last_deferred_row_needs_no_more_bytes_and_input_releases_the_next_echo() 
     assert_eq!(d.clock.timeout(before, d.deferred, 500), 2);
     assert_eq!(d.clock.timeout(before, d.deferred, 1), 1);
     d.clock.next = Some(now);
+    // With no new PTY bytes or input, poll must not take the 500 ms idle path.
+    use std::os::{fd::AsFd, unix::net::UnixStream};
+    let (wake, _writer) = UnixStream::pair()?;
+    let start = Instant::now();
+    assert!(d.wait_for_activity(wake.as_fd(), false)?);
+    assert!(start.elapsed() < Duration::from_millis(250));
     let cut = d.present_if_due(false, false)?.expect("quiet tail");
     assert_eq!(
         super::view::PaintedRow::at(cut.grid, 0).unwrap().text,

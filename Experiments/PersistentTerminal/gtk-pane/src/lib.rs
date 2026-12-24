@@ -707,21 +707,31 @@ fn slow_draw_coalesces_notices_and_rearms_for_the_final_frame() {
 }
 
 #[test]
-fn continuous_output_paces_projections_and_flushes_the_last_line() {
+fn continuous_output_paces_projections_and_shows_the_tail_before_exit() {
     let mut cmd = Command::new("/bin/sh");
-    cmd.args(["-c", "seq 1 32768; printf FINAL"]);
+    cmd.args([
+        "-c",
+        "stty -echo; seq 1 32768; printf FINAL; read line; printf DONE",
+    ]);
     let latest = Latest::default();
     let (viewer, socket) = Viewer::pair().unwrap();
-    CUTS.set(0);
+    let (rx, output) = (viewer.input.clone(), latest.clone());
     let start = std::time::Instant::now();
-    drive(cmd, viewer.input.clone(), latest.clone(), socket).unwrap();
+    let worker = std::thread::spawn(move || {
+        drive(cmd, rx, output, socket).unwrap();
+        CUTS.get()
+    });
+    // The shell cannot exit (forcing a final frame) until we see the tail.
+    wait_for(&latest, "FINAL");
+    assert!(shows(&latest, "32768"));
+    assert!(viewer.offer(Input::Text(vec![13])));
+    let cuts = worker.join().unwrap();
     let elapsed = start.elapsed();
-    assert!(shows(&latest, "32768") && shows(&latest, "FINAL"));
-    // Initial grid, first output and EOF may each draw immediately. A
-    // slow runner can legitimately produce more intervening frames.
-    let cuts = CUTS.get();
+    assert!(shows(&latest, "DONE"));
+    // Initial grid, first output, post-input read and EOF can each draw
+    // immediately. A slow runner can legitimately produce more frames.
     assert!(
-        cuts <= 3 + elapsed.as_millis() as usize / 8,
+        cuts <= 4 + elapsed.as_millis() as usize / 8,
         "{cuts} frames in {elapsed:?}"
     );
 }
