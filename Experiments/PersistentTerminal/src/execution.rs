@@ -5,7 +5,7 @@ use std::{
     io::{Read, Result},
     os::fd::AsRawFd,
     process::{Child, Command, ExitStatus},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 // A failed resize need not be atomic. Never forward a report for the
@@ -292,11 +292,44 @@ impl Surface {
     }
 }
 
+/// Pace projections, never the PTY. The engine retains changed rows until
+/// present(). Only outstanding damage needs a timer: the last bytes of a
+/// burst may be followed by silence, not another readable edge.
+#[derive(Default)]
+pub(super) struct FrameClock {
+    pub(super) next: Option<Instant>,
+}
+
+impl FrameClock {
+    pub(super) const FRAME: Duration = Duration::from_millis(8);
+
+    pub(super) fn ready(&mut self, now: Instant, pending: bool, urgent: bool) -> bool {
+        if !urgent && (!pending || self.next.is_some_and(|at| now < at)) {
+            return false;
+        }
+        // An input turn also releases the following read for immediate echo.
+        self.next = (!urgent).then(|| now + Self::FRAME);
+        true
+    }
+
+    pub(super) fn timeout(&self, now: Instant, pending: bool, normal: i32) -> i32 {
+        if pending && let Some(next) = self.next {
+            let ns = next.saturating_duration_since(now).as_nanos();
+            return normal.min(ns.div_ceil(1_000_000) as i32);
+        }
+        normal
+    }
+}
+
 /// A local terminal owned by one desktop worker. Construct, pump, write and
 /// drop it on that worker, never on a UI thread. There is no detached owner.
 /// Give this worker sole responsibility for waiting on its child.
 pub struct Direct {
     surface: Surface,
+    #[cfg(target_os = "linux")]
+    clock: FrameClock,
+    #[cfg(target_os = "linux")]
+    deferred: bool,
     // Taken only on drop, to close the master before waiting for the child.
     inner: Option<Execution>,
     // Keep reports behind a partial input, without owning a second copy.
@@ -313,6 +346,10 @@ impl Direct {
         Ok(Self {
             inner: Some(Execution::spawn(cmd)?),
             surface: Surface::default(),
+            #[cfg(target_os = "linux")]
+            clock: FrameClock::default(),
+            #[cfg(target_os = "linux")]
+            deferred: false,
             remaining: 0,
         })
     }
@@ -364,6 +401,7 @@ impl Direct {
         } else {
             500
         };
+        let timeout = self.clock.timeout(Instant::now(), self.deferred, timeout);
         let mut fds = [
             libc::pollfd {
                 fd: e.master.as_raw_fd(),
@@ -537,6 +575,23 @@ impl Direct {
         self.surface.refresh(&mut e.term)
     }
 
+    /// GTK drains before handling input. Flush on interaction and EOF;
+    /// otherwise retain pending damage across turns, including dry polls.
+    #[cfg(target_os = "linux")]
+    pub fn present_if_due(
+        &mut self,
+        changed: bool,
+        interactive: bool,
+    ) -> Result<Option<Presentation<'_>>> {
+        self.deferred |= changed;
+        let urgent = interactive || self.ended();
+        if !self.clock.ready(Instant::now(), self.deferred, urgent) || !self.deferred {
+            return Ok(None);
+        }
+        self.deferred = false;
+        self.present().map(Some)
+    }
+
     /// One local painter consumes accumulated damage; no packet or grid copy.
     pub fn present(&mut self) -> Result<Presentation<'_>> {
         self.refresh()?;
@@ -548,6 +603,31 @@ impl Direct {
         self.refresh()?;
         Ok(self.surface.grid.clone())
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_last_deferred_row_needs_no_more_bytes_and_input_releases_the_next_echo() -> Result<()> {
+    let mut d = Direct::spawn(Command::new("/bin/cat"))?;
+    let now = Instant::now();
+    d.clock.next = Some(now + Duration::from_secs(3));
+    d.inner.as_mut().unwrap().term.feed(b"last");
+    assert!(d.present_if_due(true, false)?.is_none());
+    let due = d.clock.next.unwrap();
+    let before = due - Duration::from_micros(1100);
+    assert_eq!(d.clock.timeout(before, d.deferred, 500), 2);
+    assert_eq!(d.clock.timeout(before, d.deferred, 1), 1);
+    d.clock.next = Some(now);
+    let cut = d.present_if_due(false, false)?.expect("quiet tail");
+    assert_eq!(
+        super::view::PaintedRow::at(cut.grid, 0).unwrap().text,
+        "last"
+    );
+    assert_eq!(d.clock.timeout(now, d.deferred, 500), 500);
+    assert!(d.present_if_due(false, true)?.is_none());
+    d.inner.as_mut().unwrap().term.feed(b"!");
+    assert!(d.present_if_due(true, false)?.is_some());
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]

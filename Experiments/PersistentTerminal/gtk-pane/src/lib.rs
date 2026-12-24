@@ -363,6 +363,8 @@ type Latest = Arc<Mutex<Option<Frame>>>;
 
 #[cfg(test)]
 thread_local!(static TURNS: Cell<usize> = const { Cell::new(0) });
+#[cfg(test)]
+thread_local!(static CUTS: Cell<usize> = const { Cell::new(0) });
 
 fn attached(host: &mut Hosted, rx: Inputs, latest: Latest, mut socket: UnixStream) -> Result<()> {
     while host.wait_for_activity(socket.as_fd())? {
@@ -440,14 +442,15 @@ fn serve(mut direct: Direct, rx: Inputs, latest: Latest, mut socket: UnixStream)
     let mut title = String::new();
     let mut exited = false;
     let mut frame = Frame::default();
-    let mut dirty = true;
+    let mut initial = true;
     let mut suffix = Vec::new();
     let mut offset = 0;
     let mut draining = false;
     loop {
         #[cfg(test)]
         TURNS.set(TURNS.get() + 1);
-        dirty |= direct.drain_desktop()?;
+        let mut dirty = direct.drain_desktop()? || initial;
+        let mut interactive = std::mem::take(&mut initial);
         let mut report = false;
         if dirty {
             let now = direct.title()?;
@@ -472,6 +475,7 @@ fn serve(mut direct: Direct, rx: Inputs, latest: Latest, mut socket: UnixStream)
                         Some(Input::Resize(w, h)) => {
                             direct.resize(w, h)?;
                             dirty = true;
+                            interactive = true;
                         }
                         Some(Input::Key(key)) => {
                             suffix = direct.cursor_bytes(key)?;
@@ -490,6 +494,7 @@ fn serve(mut direct: Direct, rx: Inputs, latest: Latest, mut socket: UnixStream)
                 }
                 if offset < suffix.len() {
                     offset += direct.try_input(&suffix[offset..])?;
+                    interactive |= offset == suffix.len();
                 }
                 Ok(())
             })();
@@ -502,8 +507,9 @@ fn serve(mut direct: Direct, rx: Inputs, latest: Latest, mut socket: UnixStream)
                 draining = true;
             }
         }
-        if dirty {
-            let cut = direct.present()?;
+        if let Some(cut) = direct.present_if_due(dirty, interactive)? {
+            #[cfg(test)]
+            CUTS.set(CUTS.get() + 1);
             frame.meta = cut.grid.meta;
             frame.rows.truncate(cut.grid.rows.len());
             for y in cut.repaint() {
@@ -519,7 +525,6 @@ fn serve(mut direct: Direct, rx: Inputs, latest: Latest, mut socket: UnixStream)
             if !publish(&latest, &mut socket, frame.clone(), report)? {
                 return Ok(());
             }
-            dirty = false;
         } else if report && !wake(&mut socket)? {
             return Ok(());
         }
@@ -698,6 +703,26 @@ fn slow_draw_coalesces_notices_and_rearms_for_the_final_frame() {
         viewer.socket.read(&mut [0]).unwrap(),
         0,
         "EOF after one notice"
+    );
+}
+
+#[test]
+fn continuous_output_paces_projections_and_flushes_the_last_line() {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(["-c", "seq 1 32768; printf FINAL"]);
+    let latest = Latest::default();
+    let (viewer, socket) = Viewer::pair().unwrap();
+    CUTS.set(0);
+    let start = std::time::Instant::now();
+    drive(cmd, viewer.input.clone(), latest.clone(), socket).unwrap();
+    let elapsed = start.elapsed();
+    assert!(shows(&latest, "32768") && shows(&latest, "FINAL"));
+    // Initial grid, first output and EOF may each draw immediately. A
+    // slow runner can legitimately produce more intervening frames.
+    let cuts = CUTS.get();
+    assert!(
+        cuts <= 3 + elapsed.as_millis() as usize / 8,
+        "{cuts} frames in {elapsed:?}"
     );
 }
 
