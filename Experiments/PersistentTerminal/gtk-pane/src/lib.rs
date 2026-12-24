@@ -7,7 +7,7 @@ use kajo_host::{Direct, Hosted, PaneFrame as Frame};
 mod preview;
 use std::{
     cell::{Cell, RefCell},
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     io::{Error, ErrorKind, Read, Result, Write},
     net::Shutdown,
     os::{
@@ -557,6 +557,11 @@ unsafe extern "C" {
     fn pango_cairo_show_layout(
         cr: *mut gtk::cairo::ffi::cairo_t,
         layout: *mut pango::ffi::PangoLayout,
+    );
+    fn pango_cairo_show_glyph_string(
+        cr: *mut gtk::cairo::ffi::cairo_t,
+        font: *mut pango::ffi::PangoFont,
+        glyphs: *mut pango::ffi::PangoGlyphString,
     );
 }
 
@@ -1268,12 +1273,39 @@ fn draw(area: &gtk::DrawingArea, cr: &gtk::cairo::Context, view: &Viewport, w: f
     draw_while(area, cr, view, w, h, || true, |_, _, _, _| false);
 }
 
+/// One laid-out unit. Laying out text costs far more than showing it, and
+/// a full screen repeats the same few letters thousands of times.
+struct Shaped {
+    layout: pango::Layout,
+    shift: f64,
+    baseline: f64,
+    /// The ink's left, top, right and bottom, rounded outwards.
+    ink: [f64; 4],
+    /// Set when the unit is one glyph, which can be shown with its neighbours.
+    single: Option<(pango::Font, pango::GlyphInfo)>,
+}
+
+/// Neighbouring glyphs in one font and color, waiting for one call.
+#[derive(Default)]
+struct Line {
+    font: Option<pango::Font>,
+    fg: [u8; 3],
+    /// Left edge of the first cell, and the baseline.
+    start: (f64, f64),
+    /// Left edge of the last glyph's cell.
+    last: f64,
+    glyphs: Vec<pango::GlyphInfo>,
+}
+
 /// Places glyphs and lines on the host's cell grid. Local font metrics
 /// decide the shape inside a cell, never which column comes next.
 struct Pen<'a> {
     cr: &'a gtk::cairo::Context,
     /// Regular, bold, italic, bold italic: indexed by the two lowest flags.
     layouts: [pango::Layout; 4],
+    /// Units already laid out for this draw, by the same index as `layouts`.
+    shaped: [RefCell<HashMap<Box<str>, Shaped>>; 4],
+    line: RefCell<Line>,
     cell: (f64, f64),
     baseline: i32,
     /// Top edges of the underline and strikethrough, and their thickness.
@@ -1310,6 +1342,8 @@ impl<'a> Pen<'a> {
         Self {
             cr,
             layouts,
+            shaped: Default::default(),
+            line: Default::default(),
             cell,
             baseline,
             under: line(metrics.underline_position()),
@@ -1350,21 +1384,104 @@ impl<'a> Pen<'a> {
         fg: [u8; 3],
     ) {
         use glib::translate::ToGlibPtr;
-        let layout = &self.layouts[usize::from(flags & (BOLD | ITALIC))];
-        layout.set_text(text);
-        // Styles and fallback fonts can have another ascent. Lines are
-        // placed on the regular baseline, so glyphs must sit there too.
-        let shift = f64::from(self.baseline - layout.baseline()) / f64::from(pango::SCALE);
+        let style = usize::from(flags & (BOLD | ITALIC));
+        let mut shaped = self.shaped[style].borrow_mut();
+        if !shaped.contains_key(text) {
+            shaped.insert(text.into(), self.shape(&self.layouts[style], text));
+        }
+        let unit = &shaped[text];
         let (x, y, w, h) = self.rect(&columns, y);
+        if let Some((font, glyph)) = &unit.single
+            && unit.ink[0] >= 0.
+            && unit.ink[1] >= 0.
+            && unit.ink[2] <= w
+            && unit.ink[3] <= h
+        {
+            let mut line = self.line.borrow_mut();
+            if line.fg != fg || line.font.as_ref() != Some(font) {
+                self.show(&mut line);
+            }
+            let gap = x - line.last;
+            if let Some(last) = line.glyphs.last_mut() {
+                // The grid decides where the next glyph starts.
+                let width = gap * f64::from(pango::SCALE);
+                last.geometry_mut().set_width(width as i32);
+            } else {
+                line.font = Some(font.clone());
+                line.fg = fg;
+                line.start = (x, y + unit.shift + unit.baseline);
+            }
+            line.last = x;
+            line.glyphs.push(*glyph);
+            return;
+        }
         let _ = self.cr.save();
         self.cr.rectangle(x, y, w, h);
         self.cr.clip();
         self.color(fg);
-        self.cr.move_to(x, y + shift.round());
+        self.cr.move_to(x, y + unit.shift);
         // SAFETY: GTK owns the context for this draw and the layout
         // stays live on the same thread for this synchronous call.
-        unsafe { pango_cairo_show_layout(self.cr.to_raw_none(), layout.to_glib_none().0) };
+        unsafe { pango_cairo_show_layout(self.cr.to_raw_none(), unit.layout.to_glib_none().0) };
         let _ = self.cr.restore();
+    }
+
+    fn shape(&self, style: &pango::Layout, text: &str) -> Shaped {
+        let px = |units: i32| f64::from(units) / f64::from(pango::SCALE);
+        let layout = style.copy();
+        layout.set_text(text);
+        // Styles and fallback fonts can have another ascent. Lines are
+        // placed on the regular baseline, so glyphs must sit there too.
+        let shift = px(self.baseline - layout.baseline()).round();
+        let ink = layout.pixel_extents().0;
+        let (left, top) = (f64::from(ink.x()), f64::from(ink.y()) + shift);
+        let single = match layout.line_readonly(0).map(|line| line.runs()).as_deref() {
+            Some([run]) if layout.line_count() == 1 => match run.glyph_string().glyph_info() {
+                [glyph] => Some((run.item().analysis().font(), *glyph)),
+                _ => None,
+            },
+            _ => None,
+        };
+        Shaped {
+            shift,
+            baseline: px(layout.baseline()),
+            ink: [
+                left,
+                top,
+                left + f64::from(ink.width()),
+                top + f64::from(ink.height()),
+            ],
+            single,
+            layout,
+        }
+    }
+
+    /// Draws the glyphs that are waiting in `line`.
+    fn show(&self, line: &mut Line) {
+        use glib::translate::{ToGlibPtr, ToGlibPtrMut};
+        let Some(font) = line.font.take().filter(|_| !line.glyphs.is_empty()) else {
+            return;
+        };
+        let mut glyphs = pango::GlyphString::new();
+        glyphs.set_size(line.glyphs.len() as i32);
+        glyphs.glyph_info_mut().copy_from_slice(&line.glyphs);
+        line.glyphs.clear();
+        self.color(line.fg);
+        self.cr.move_to(line.start.0, line.start.1);
+        // SAFETY: as for the layout above. The call only reads the glyphs.
+        unsafe {
+            pango_cairo_show_glyph_string(
+                self.cr.to_raw_none(),
+                font.to_glib_none().0,
+                glyphs.to_glib_none_mut().0,
+            );
+        }
+        self.cr.new_path();
+    }
+
+    /// Glyphs may wait to be drawn together. Call this before drawing over them.
+    fn flush(&self) {
+        self.show(&mut self.line.borrow_mut());
     }
 
     /// Underline, strikethrough and overline across `columns`, blanks included.
@@ -1460,6 +1577,7 @@ impl<'a> Pen<'a> {
         // A full block in the ground colour would hide the cursor.
         if flags & INVISIBLE == 0 && text != "█" {
             self.glyph(flags, columns.clone(), y, &text, GROUND);
+            self.flush();
             self.lines(flags, columns, y, GROUND);
         }
     }
@@ -1496,6 +1614,8 @@ fn draw_while(
             };
             pen.glyph(run.flags, x..x + n, y, s, fg);
         });
+        // Lines go over the letters.
+        pen.flush();
         for run in &row.runs {
             if run.flags & INVISIBLE != 0 || run.flags & LINES == 0 {
                 continue;
@@ -1644,6 +1764,31 @@ fn check_styles(area: &gtk::DrawingArea) {
     assert_eq!(hollow[0][0], CURSOR);
     assert_eq!(hollow[0][W + 1], GROUND, "the outline is not filled");
     assert!(has(&hollow[0], TEXT), "the letter keeps its colour");
+
+    // Neighbours are drawn together. Each must look as it does alone, also
+    // across gaps, colours and glyphs that leave their cell.
+    for style in [0, BOLD, ITALIC, BOLD | ITALIC] {
+        let text: Vec<char> = ('!'..='~').chain("界éß→─█gÅ|".chars()).collect();
+        for letters in text.chunks(8) {
+            let runs: Vec<_> = letters
+                .iter()
+                .enumerate()
+                .map(|(x, c)| Run {
+                    fg: (x % 4 == 3).then_some([90, 160, 10]),
+                    ..run(x as u16, &c.to_string(), None, style)
+                })
+                .collect();
+            for step in [1, 2] {
+                let some: Vec<_> = runs.iter().step_by(step).cloned().collect();
+                let together = paint(some.clone(), None, &plain);
+                for one in some {
+                    let (x, name) = (usize::from(one.x), one.text.clone());
+                    let alone = paint(vec![one], None, &plain);
+                    assert!(alone[x] == together[x], "{name} in style {style}");
+                }
+            }
+        }
+    }
 }
 
 /// Run on an isolated display: xvfb-run -a cargo test --locked
