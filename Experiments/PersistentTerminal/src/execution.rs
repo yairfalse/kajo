@@ -241,7 +241,21 @@ pub(super) fn read_pty(mut reader: &File, b: &mut [u8], timeout_ms: i32) -> Resu
 pub struct Presentation<'a> {
     pub grid: &'a super::wire::View,
     pub(crate) damage: u64,
+    /// The view is above the running screen.
+    #[cfg(target_os = "linux")]
+    pub scrolled: bool,
+    /// How far the first row is above the top edge, in parts of a [`ROW`].
+    #[cfg(target_os = "linux")]
+    pub part: u16,
+    /// The row that comes into view at the bottom while `part` is not zero,
+    /// as a grid of one row with its own cursor.
+    #[cfg(target_os = "linux")]
+    pub below: Option<&'a super::wire::View>,
 }
+
+/// The parts of a row a view can scroll by.
+#[cfg(target_os = "linux")]
+pub const ROW: i32 = 256;
 
 impl Presentation<'_> {
     pub fn repaint(&self) -> impl Iterator<Item = usize> + '_ {
@@ -254,6 +268,12 @@ struct Surface {
     grid: super::wire::View,
     damage: u64,
     valid: bool,
+    #[cfg(target_os = "linux")]
+    scrolled: bool,
+    #[cfg(target_os = "linux")]
+    part: u16,
+    #[cfg(target_os = "linux")]
+    below: Option<super::wire::View>,
 }
 
 impl Surface {
@@ -264,10 +284,26 @@ impl Surface {
         // The engine places the cursor on the running screen. Move it with a
         // view that is scrolled up, until it leaves the grid.
         #[cfg(target_os = "linux")]
-        match usize::from(meta[3]) + term.scrolled()? {
-            y if y < usize::from(meta[1]) => meta[3] = y as u16,
-            _ => meta[5] = 0,
-        }
+        let next = {
+            let next = [
+                meta[0], 1, meta[2], 0, meta[4], 0, meta[6], meta[7], 0, meta[9],
+            ];
+            let (up, _) = term.scrolled()?;
+            self.scrolled = up > 0;
+            if up == 0 {
+                self.part = 0;
+            }
+            let (y, rows) = (usize::from(meta[3]) + up, usize::from(meta[1]));
+            let visible = std::mem::take(&mut meta[5]);
+            if y < rows {
+                (meta[3], meta[5]) = (y as u16, visible);
+                next
+            } else {
+                let mut next = next;
+                next[5] = if y == rows { visible } else { 0 };
+                next
+            }
+        };
         // Extracting rows consumes the engine's dirty flags. On any failure
         // rebuild from a full cut, never apply a delta to a stale base.
         let full = !std::mem::take(&mut self.valid) || old[..2] != meta[..2] || old[4] != meta[4];
@@ -289,6 +325,21 @@ impl Surface {
             }
         }
         self.valid = true;
+        #[cfg(target_os = "linux")]
+        {
+            self.below = None;
+            if self.part > 0 {
+                // Reading another view takes the dirty flags of this one.
+                self.valid = false;
+                term.scroll(1)?;
+                let rows = term.rows(true, super::row_capacity(meta[0]), super::append_cell);
+                term.scroll(-1)?;
+                let (_, last) = rows?.pop().ok_or_else(|| bad("incomplete viewport"))?;
+                let mut below = super::wire::View::default();
+                below.apply_rows(next, vec![(0, last)]).map_err(bad)?;
+                self.below = Some(below);
+            }
+        }
         Ok(())
     }
 
@@ -296,6 +347,12 @@ impl Surface {
         Presentation {
             grid: &self.grid,
             damage: std::mem::take(&mut self.damage),
+            #[cfg(target_os = "linux")]
+            scrolled: self.scrolled,
+            #[cfg(target_os = "linux")]
+            part: self.part,
+            #[cfg(target_os = "linux")]
+            below: self.below.as_ref(),
         }
     }
 }
@@ -575,23 +632,24 @@ impl Direct {
     pub fn mouse(&mut self, button: u8, release: bool, x: u16, y: u16) -> Result<()> {
         self.idle()?.mouse(button, release.into(), x, y)
     }
-    /// Scroll the view, up when negative. True if it moved. Works after the
-    /// shell has ended, because it sends nothing.
+    /// Scroll the view by parts of a [`ROW`], up when negative. True if it
+    /// moved. Works after the shell has ended, because it sends nothing.
     #[cfg(target_os = "linux")]
-    pub fn scroll(&mut self, rows: i32) -> Result<bool> {
+    pub fn scroll(&mut self, by: i32) -> Result<bool> {
         let term = &mut self.inner.as_mut().unwrap().term;
-        let before = term.scrolled()?;
-        term.scroll(rows)?;
-        let moved = term.scrolled()? != before;
+        let row = i64::from(ROW);
+        let (up, most) = term.scrolled()?;
+        // The engine stands on the row at the top edge, or the one just above
+        // it. So even a view less than a row up is held still.
+        let part = if up == 0 { 0 } else { self.surface.part };
+        let from = up as i64 * row - i64::from(part);
+        let to = (from - i64::from(by)).clamp(0, most as i64 * row);
+        let rows = (to + row - 1) / row;
+        term.scroll((up as i64 - rows) as i32)?;
+        self.surface.part = (rows * row - to) as u16;
         // Every row may show another line now.
-        self.surface.valid &= !moved;
-        Ok(moved)
-    }
-
-    /// How many rows the view is above the running screen.
-    #[cfg(target_os = "linux")]
-    pub fn scrolled(&self) -> Result<usize> {
-        self.inner.as_ref().unwrap().term.scrolled()
+        self.surface.valid &= to == from;
+        Ok(to != from)
     }
 
     fn refresh(&mut self) -> Result<()> {

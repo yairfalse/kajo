@@ -2,7 +2,7 @@
 //! A pane is one widget. Its caller owns the window, the main loop and what a finish means.
 use gtk::{gdk, glib, pango, prelude::*};
 use kajo_client_core::view::PaintedRow;
-use kajo_host::{Direct, Hosted, PaneFrame as Frame};
+use kajo_host::{Direct, Hosted, PaneFrame as Frame, ROW};
 #[cfg(feature = "wayland-preview")]
 mod preview;
 use std::{
@@ -140,7 +140,7 @@ enum Input {
     Paste(Vec<u8>),
     Key(u8),
     Resize(u16, u16),
-    /// Rows to move the view, up when negative.
+    /// Parts of a `ROW` to move the view, up when negative.
     Scroll(i32),
 }
 
@@ -305,6 +305,7 @@ impl Input {
 struct Viewer {
     input: Inputs,
     socket: UnixStream,
+    glide: Cell<Glide>,
     #[cfg(feature = "wayland-preview")]
     preview: RefCell<Option<preview::Layer>>,
 }
@@ -317,6 +318,7 @@ impl Viewer {
             Self {
                 input: Inputs::default(),
                 socket,
+                glide: Cell::default(),
                 #[cfg(feature = "wayland-preview")]
                 preview: RefCell::default(),
             },
@@ -325,6 +327,10 @@ impl Viewer {
     }
 
     fn offer(&self, input: Input) -> bool {
+        // Typing returns to the running screen. Nothing may carry on from there.
+        if matches!(input, Input::Key(_) | Input::Text(_) | Input::Paste(_)) {
+            self.glide.set(Glide::default());
+        }
         #[cfg(feature = "wayland-preview")]
         let key = matches!(input, Input::Key(_) | Input::Text(_));
         let accepted = self.update(|inbox| inbox.offer(input));
@@ -547,7 +553,14 @@ fn serve(mut direct: Direct, rx: Inputs, latest: Latest, mut socket: UnixStream)
                     frame.rows[y] = row;
                 }
             }
-            frame.scrolled = direct.scrolled()? > 0;
+            (frame.scrolled, frame.part) = (cut.scrolled, cut.part);
+            if let Some(below) = cut.below {
+                if below.meta[5] == 1 {
+                    (frame.meta[3], frame.meta[5]) = (frame.meta[1], 1);
+                }
+                let row = PaintedRow::at(below, 0).ok_or_else(|| Error::other("invalid row"))?;
+                frame.rows.push(Arc::new(row));
+            }
             if !publish(&latest, &mut socket, frame.clone(), report)? {
                 return Ok(());
             }
@@ -957,7 +970,9 @@ impl Viewport {
                 || prior.meta[4] != next.meta[4]
                 || (prior.meta[8] != next.meta[8] && !(prior.scrolled && next.scrolled))
                 || (start.0..=end.0).any(|y| {
-                    let (old, new) = (&prior.rows[y], &next.rows[y]);
+                    let (Some(old), Some(new)) = (prior.rows.get(y), next.rows.get(y)) else {
+                        return true;
+                    };
                     !Arc::ptr_eq(old, new) && (old.runs != new.runs || old.widths != new.widths)
                 }))
         {
@@ -967,7 +982,14 @@ impl Viewport {
         self.frame = next;
     }
 
+    /// How far the rows are drawn above their places, in whole pixels to keep
+    /// the letters sharp.
+    fn shift(&self, h: f64) -> f64 {
+        (f64::from(self.frame.part) / f64::from(ROW) * h).round()
+    }
+
     fn hit(&self, x: f64, y: f64, w: f64, h: f64) -> Option<Hit> {
+        let y = y + self.shift(h);
         let last = self.frame.rows.len().checked_sub(1)?;
         let right = usize::from(self.frame.meta[0]).checked_sub(1)?;
         Some((((y / h) as usize).min(last), ((x / w) as usize).min(right)))
@@ -1621,6 +1643,13 @@ fn draw_while(
     let pen = Pen::new(area, cr, (w, h));
     pen.color(GROUND);
     let _ = cr.paint();
+    if view.frame.part > 0 {
+        // Whole rows end here too, so the space below them stays empty.
+        let (columns, rows) = (view.frame.meta[0], view.frame.meta[1]);
+        cr.rectangle(0., 0., w * f64::from(columns), h * f64::from(rows));
+        cr.clip();
+        cr.translate(0., -view.shift(h));
+    }
     for (y, row) in view.frame.rows.iter().enumerate() {
         if !ready() {
             return false;
@@ -2467,23 +2496,134 @@ fn clipboard_controls(
     (keys, im)
 }
 
+/// Movement of the view that is still to come, in rows, down when positive.
+#[derive(Clone, Copy, Default)]
+struct Glide {
+    /// Left over from the wheel and the paging keys.
+    rest: f64,
+    /// Rows a second, after fingers leave a moving touchpad.
+    speed: f64,
+}
+
+impl Glide {
+    /// What to move `dt` seconds later, in parts of a row.
+    fn step(&mut self, dt: f64) -> i32 {
+        // Most of a turn of the wheel shows within a tenth of a second.
+        let near = self.rest * (1. - (-dt / 0.05).exp());
+        let slower = self.speed * (-dt * 4.).exp();
+        // The distance covered while slowing down by that much.
+        let rolled = (self.speed - slower) / 4.;
+        self.speed = if slower.abs() < 1. { 0. } else { slower };
+        self.rest += rolled;
+        let row = f64::from(ROW);
+        let parts = ((near + rolled) * row).round();
+        // The last bit lands exactly, so the wheel always ends on a row.
+        let parts = if self.speed == 0. && (self.rest * row - parts).abs() < row / 32. {
+            (self.rest * row).round()
+        } else {
+            parts
+        };
+        self.rest -= parts / row;
+        if self.speed == 0. && (self.rest * row).round() == 0. {
+            self.rest = 0.;
+        }
+        parts as i32
+    }
+
+    fn done(&self) -> bool {
+        self.rest == 0. && self.speed == 0.
+    }
+}
+
+/// Continue or start moving the view, one step for each frame on screen.
+fn glide(area: &impl IsA<gtk::Widget>, tx: &Rc<Viewer>, change: impl FnOnce(&mut Glide)) {
+    let mut now = tx.glide.get();
+    let idle = now.done();
+    change(&mut now);
+    if !area.settings().is_gtk_enable_animations() {
+        tx.offer(Input::Scroll((now.rest * f64::from(ROW)).round() as i32));
+        return;
+    }
+    tx.glide.set(now);
+    if !idle || now.done() {
+        return;
+    }
+    let sender = tx.clone();
+    let last = Cell::new(None);
+    area.add_tick_callback(move |_, clock| {
+        let time = clock.frame_time();
+        // A stalled window must not jump when it draws again.
+        let dt = last
+            .replace(Some(time))
+            .map_or(1. / 60., |last| (time - last) as f64 / 1e6)
+            .min(0.1);
+        let mut now = sender.glide.get();
+        let parts = now.step(dt);
+        sender.glide.set(now);
+        if parts != 0 {
+            sender.offer(Input::Scroll(parts));
+        }
+        if now.done() {
+            glib::ControlFlow::Break
+        } else {
+            glib::ControlFlow::Continue
+        }
+    });
+}
+
+/// How fast fingers moved just before they left the touchpad, in rows a
+/// second. Fingers that rested first leave no speed.
+fn flick(moves: &VecDeque<(u32, f64)>, now: u32) -> f64 {
+    let recent = || (moves.iter()).filter(|(time, _)| now.wrapping_sub(*time) <= 100);
+    match recent().next() {
+        Some((first, _)) if recent().count() > 1 => {
+            let rows: f64 = recent().map(|(_, rows)| rows).sum();
+            rows * 1000. / f64::from(now.wrapping_sub(*first).max(8))
+        }
+        _ => 0.,
+    }
+}
+
 /// Scrolls with the wheel or a touchpad, three rows for a turn of the wheel.
 fn wheel(tx: &Rc<Viewer>, h: f64) -> gtk::EventControllerScroll {
-    let scroll = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
+    use gtk::EventControllerScrollFlags as Flags;
+    let scroll = gtk::EventControllerScroll::new(Flags::VERTICAL | Flags::KINETIC);
+    let moves = Rc::new(RefCell::new(VecDeque::new()));
     let sender = tx.clone();
-    // A touchpad moves by less than a row at a time.
+    let recent = moves.clone();
+    // A touchpad moves by less than a part of a row at a time.
     let rest = Cell::new(0.);
     scroll.connect_scroll(move |scroll, _, dy| {
-        let rows = match scroll.unit() {
-            gdk::ScrollUnit::Surface => dy / h,
-            _ => dy * 3.,
-        };
-        let total = rest.get() + rows;
-        rest.set(total.fract());
-        if total.trunc() != 0. {
-            sender.offer(Input::Scroll(total as i32));
+        if scroll.unit() != gdk::ScrollUnit::Surface {
+            if let Some(area) = scroll.widget() {
+                glide(&area, &sender, |glide| {
+                    glide.speed = 0.;
+                    glide.rest += dy * 3.;
+                });
+            }
+            return glib::Propagation::Stop;
+        }
+        // Fingers on the touchpad hold the view directly.
+        sender.glide.set(Glide::default());
+        let mut recent = recent.borrow_mut();
+        recent.push_back((scroll.current_event_time(), dy / h));
+        if recent.len() > 32 {
+            recent.pop_front();
+        }
+        let parts = rest.get() + dy / h * f64::from(ROW);
+        rest.set(parts.fract());
+        if parts.trunc() != 0. {
+            sender.offer(Input::Scroll(parts as i32));
         }
         glib::Propagation::Stop
+    });
+    let sender = tx.clone();
+    scroll.connect_decelerate(move |scroll, _, _| {
+        let moves = std::mem::take(&mut *moves.borrow_mut());
+        let speed = flick(&moves, scroll.current_event_time());
+        if let Some(area) = scroll.widget() {
+            glide(&area, &sender, |glide| glide.speed = speed);
+        }
     });
     scroll
 }
@@ -2672,7 +2812,7 @@ fn a_scrolled_view_keeps_its_place_and_colours_until_something_is_typed() {
     assert!(!live.scrolled);
     assert_eq!(top(&live), "row 78");
 
-    assert!(viewer.offer(Input::Scroll(-2)));
+    assert!(viewer.offer(Input::Scroll(-2 * ROW)));
     let up = after(&|f| f.scrolled);
     assert_eq!(top(&up), "row 76");
     assert_eq!(up.meta[5], 0, "the cursor is below the view");
@@ -2695,8 +2835,23 @@ fn a_scrolled_view_keeps_its_place_and_colours_until_something_is_typed() {
     assert!(!end.scrolled);
     assert_eq!(end.meta[5], 1);
 
+    // Half a row up, a row more comes with the frame and the cursor is on it.
+    assert!(viewer.offer(Input::Scroll(-ROW / 2)));
+    let half = after(&|f| f.part > 0);
+    assert_eq!((half.part, half.rows.len()), (128, 25));
+    assert_eq!((half.meta[3], half.meta[5]), (24, 1));
+    assert!(half.scrolled);
+    for (y, row) in end.rows.iter().enumerate() {
+        assert_eq!(half.rows[y + 1].text, row.text);
+    }
+    // Another half ends on a row again.
+    assert!(viewer.offer(Input::Scroll(-ROW / 2)));
+    let whole = after(&|f| f.scrolled && f.part == 0);
+    assert_eq!(whole.rows.len(), 24);
+    assert_eq!(whole.rows[0].text, half.rows[0].text);
+
     // The end stops the view: scrolling past it is not remembered.
-    assert!(viewer.offer(Input::Scroll(50)));
+    assert!(viewer.offer(Input::Scroll(50 * ROW)));
     assert!(viewer.offer(Input::Text(vec![b'\n'])));
     after(&|f| f.rows.iter().any(|r| r.text.contains("DONE")));
     viewer.socket.shutdown(Shutdown::Both).unwrap();
@@ -2717,7 +2872,7 @@ fn output_does_not_move_a_scrolled_view_or_drop_its_selection() {
         Frame {
             rows,
             meta,
-            scrolled: direct.scrolled().unwrap() > 0,
+            scrolled: cut.scrolled,
             ..Default::default()
         }
     };
@@ -2728,7 +2883,7 @@ fn output_does_not_move_a_scrolled_view_or_drop_its_selection() {
         }
     };
     pump(&mut direct, 400);
-    assert!(direct.scroll(-10).unwrap());
+    assert!(direct.scroll(-10 * ROW).unwrap());
     let before = frame(&mut direct);
     let mut view = Viewport {
         selection: Some(((0, 0), (1, 1))),
@@ -2772,8 +2927,65 @@ fn dropping_the_oldest_rows_repaints_a_view_that_shows_them() {
     let updated = rows(&mut direct);
     assert_ne!(before, updated, "the oldest rows are still there");
     // Moving away and back reads every row again.
-    assert!(direct.scroll(1).unwrap() && direct.scroll(-1).unwrap());
+    assert!(direct.scroll(ROW).unwrap() && direct.scroll(-ROW).unwrap());
     assert_eq!(updated, rows(&mut direct));
+}
+
+#[test]
+fn a_glide_covers_its_distance_exactly_at_any_frame_rate() {
+    for hz in [30., 60., 144.] {
+        for rows in [3., -3., 24., -45.] {
+            let mut glide = Glide {
+                rest: rows,
+                speed: 0.,
+            };
+            let (mut moved, mut time) = (0, 0.);
+            while !glide.done() {
+                let step = glide.step(1. / hz);
+                assert!(f64::from(step) * rows >= 0., "moved back");
+                moved += step;
+                time += 1. / hz;
+                assert!(time < 1., "still moving");
+            }
+            assert_eq!(moved, rows as i32 * ROW, "at {hz} Hz");
+        }
+        // A flick slows down and stops. The speed is 40 rows a second.
+        let mut glide = Glide {
+            rest: 0.,
+            speed: 40.,
+        };
+        let mut steps = vec![];
+        while !glide.done() {
+            steps.push(glide.step(1. / hz));
+            assert!(steps.len() < 2 * hz as usize, "never stops");
+        }
+        let rows = f64::from(steps.iter().sum::<i32>()) / f64::from(ROW);
+        assert!((9. ..=10.5).contains(&rows), "{rows} rows at {hz} Hz");
+        assert!(steps[0] > steps[steps.len() / 2]);
+    }
+}
+
+#[test]
+fn only_fingers_that_are_still_moving_leave_a_speed() {
+    let moves: VecDeque<_> = (0..20).map(|i| (1000 + i * 10, 0.5)).collect();
+    let speed = flick(&moves, 1200);
+    assert!((45. ..=55.).contains(&speed), "{speed}");
+    assert_eq!(flick(&moves, 1400), 0.);
+    assert_eq!(flick(&VecDeque::new(), 1400), 0.);
+}
+
+#[test]
+fn typing_stops_a_glide() {
+    let (viewer, _worker) = Viewer::pair().unwrap();
+    let moving = Glide {
+        rest: 4.,
+        speed: 9.,
+    };
+    viewer.glide.set(moving);
+    viewer.offer(Input::Resize(90, 20));
+    assert!(!viewer.glide.get().done());
+    viewer.offer(Input::Text(b"x".to_vec()));
+    assert!(viewer.glide.get().done());
 }
 
 #[test]
@@ -2942,7 +3154,7 @@ fn open(source: Source, notify: impl Fn(Event) + 'static) -> Result<Pane> {
     let sender = tx.clone();
     let tell = notify.clone();
     let screen = visible.clone();
-    keys.connect_key_pressed(move |_, key, _, state| {
+    keys.connect_key_pressed(move |controller, key, _, state| {
         use gdk::Key;
         if hosted
             && matches!(key, Key::D | Key::d)
@@ -2966,7 +3178,15 @@ fn open(source: Source, notify: impl Fn(Event) + 'static) -> Result<Pane> {
             }
         }
         if !hosted && let Some(rows) = scroll_rows(key, state, screen.borrow().frame.meta[1]) {
-            sender.offer(Input::Scroll(rows));
+            match controller.widget() {
+                Some(area) if rows.abs_diff(0) < u32::from(u16::MAX) => {
+                    glide(&area, &sender, |glide| glide.rest += f64::from(rows));
+                }
+                _ => {
+                    sender.glide.set(Glide::default());
+                    sender.offer(Input::Scroll(rows));
+                }
+            }
             return glib::Propagation::Stop;
         }
         let Some(input) = keystroke(key, state) else {
