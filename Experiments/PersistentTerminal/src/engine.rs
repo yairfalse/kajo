@@ -44,7 +44,6 @@ struct Replies {
     limit: usize,
     omitted: u64,
     /// The bell rang since it was last read.
-    #[cfg(target_os = "linux")]
     rang: bool,
 }
 
@@ -86,7 +85,6 @@ unsafe extern "C" fn response(_: H, user: H, p: *const u8, n: usize) {
         .extend_from_slice(unsafe { std::slice::from_raw_parts(p, n) });
 }
 
-#[cfg(target_os = "linux")]
 unsafe extern "C" fn bell(_: H, user: H) {
     if !user.is_null() {
         unsafe { &*user.cast::<RefCell<Replies>>() }
@@ -131,7 +129,6 @@ impl Engine {
                 buf: Vec::new(),
                 limit: c.reply_bytes,
                 omitted: 0,
-                #[cfg(target_os = "linux")]
                 rang: false,
             })),
         };
@@ -167,7 +164,6 @@ impl Engine {
                 TERMINAL_OPT_WRITE_PTY,
                 callback as *const c_void,
             ))?;
-            #[cfg(target_os = "linux")]
             {
                 // GhosttyTerminalBellFn, checked in the same way.
                 let callback: unsafe extern "C" fn(H, H) = bell;
@@ -258,7 +254,6 @@ impl Engine {
         std::mem::take(&mut self.replies.borrow_mut().buf)
     }
     /// Whether the bell rang since the last call.
-    #[cfg(target_os = "linux")]
     pub fn take_bell(&mut self) -> bool {
         std::mem::take(&mut self.replies.borrow_mut().rang)
     }
@@ -346,7 +341,6 @@ impl Engine {
 
     /// Keep about this many rows above the screen, instead of a number of
     /// bytes. The engine drops whole pages, so the number is not exact.
-    #[cfg(target_os = "linux")]
     pub fn keep_rows(&mut self, rows: usize) -> Result<()> {
         // No bytes at all is what turns the scrollback off.
         let bytes = if rows == 0 { 0 } else { usize::MAX };
@@ -366,7 +360,6 @@ impl Engine {
 
     /// Move the view through the scrollback, up when negative. The engine
     /// stops at both ends. New output leaves a view above the end in place.
-    #[cfg(target_os = "linux")]
     pub fn scroll(&mut self, rows: i32) -> Result<()> {
         let to = Scroll {
             tag: TERMINAL_SCROLL_VIEWPORT_DELTA,
@@ -377,7 +370,6 @@ impl Engine {
 
     /// How many rows the view is above the running screen, and how many it
     /// can be.
-    #[cfg(target_os = "linux")]
     pub fn scrolled(&self) -> Result<(usize, usize)> {
         let mut bar = Scrollbar::default();
         unsafe {
@@ -609,7 +601,6 @@ mod abi {
     selectors! {
         TERMINAL_OPT_USERDATA = 1;
         TERMINAL_OPT_WRITE_PTY = 2;
-        #[cfg(target_os = "linux")]
         TERMINAL_OPT_BELL = 3;
         TERMINAL_OPT_COLOR_PALETTE = 15;
         TERMINAL_OPT_KITTY_IMAGE_STORAGE_LIMIT = 16;
@@ -617,7 +608,6 @@ mod abi {
         TERMINAL_OPT_KITTY_IMAGE_MEDIUM_TEMP_FILE = 18;
         TERMINAL_OPT_KITTY_IMAGE_MEDIUM_SHARED_MEM = 19;
         TERMINAL_OPT_SCROLLBACK_MAX_BYTES = 28;
-        #[cfg(target_os = "linux")]
         TERMINAL_OPT_SCROLLBACK_MAX_LINES = 29;
         TERMINAL_OPT_CONTINUATION_MAX_BYTES = 32;
         TERMINAL_DATA_COLS = 1;
@@ -628,7 +618,6 @@ mod abi {
         TERMINAL_DATA_ACTIVE_SCREEN = 6;
         TERMINAL_DATA_CURSOR_VISIBLE = 7;
         TERMINAL_DATA_KITTY_KEYBOARD_FLAGS = 8;
-        #[cfg(target_os = "linux")]
         TERMINAL_DATA_SCROLLBAR = 9;
         TERMINAL_DATA_TITLE = 12;
         TERMINAL_DATA_SCROLLBACK_ROWS = 15;
@@ -652,7 +641,6 @@ mod abi {
         CELL_WIDE_WIDE = 1;
         STYLE_FLAG_INVISIBLE = 32;
         POINT_TAG_HISTORY = 3;
-        #[cfg(target_os = "linux")]
         TERMINAL_SCROLL_VIEWPORT_DELTA = 2;
         NO_VALUE = -4;
         UNSUPPORTED = -8;
@@ -689,7 +677,6 @@ mod abi {
         layout!(Point, GhosttyPoint, tag, value);
         layout!(Coordinate, GhosttyPointValue);
         layout!(GridRef, GhosttyGridRef, node, x, y);
-        #[cfg(target_os = "linux")]
         {
             layout!(Scroll, GhosttyTerminalScrollViewport, tag, value);
             layout!(Scrollbar, GhosttyTerminalScrollbar, total, offset, len);
@@ -758,13 +745,11 @@ mod abi {
     }
     /// Moves by `value` rows, up when negative. The C value is a union of
     /// words, padded to 16 bytes.
-    #[cfg(target_os = "linux")]
     #[repr(C)]
     pub(super) struct Scroll {
         pub tag: i32,
         pub value: [isize; 2],
     }
-    #[cfg(target_os = "linux")]
     #[repr(C)]
     #[derive(Default)]
     pub(super) struct Scrollbar {
@@ -773,7 +758,6 @@ mod abi {
         pub len: u64,
     }
     unsafe extern "C" {
-        #[cfg(target_os = "linux")]
         pub(super) fn ghostty_terminal_scroll_viewport(t: H, to: Scroll) -> R;
         pub(super) fn ghostty_terminal_new(
             a: *const c_void,

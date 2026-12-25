@@ -40,7 +40,7 @@ fn history_event(page: std::result::Result<HistoryPage, HistoryError>) -> Value 
 }
 
 enum Source {
-    Local(Direct),
+    Local(Box<Direct>),
     Remote(Box<Hosted>),
 }
 
@@ -94,7 +94,7 @@ impl Source {
             .current_dir(config.directory)
             .env_clear()
             .envs(config.environment);
-        Direct::spawn(command).map(Self::Local)
+        Direct::spawn(command).map(Box::new).map(Self::Local)
     }
 
     fn wait(&mut self, wake: RawFd, pending: bool, frames: &Frames) -> Result<Drain> {
@@ -811,7 +811,7 @@ mod tests {
 
     fn pane(d: Direct) -> Pane {
         Pane {
-            source: Ok(Source::Local(d)),
+            source: Ok(Source::Local(Box::new(d))),
             pending: Vec::new(),
             answer: CString::default(),
             serial: 0,
@@ -882,7 +882,7 @@ mod tests {
         let (master, mut producer) = UnixStream::pair()?;
         master.set_nonblocking(true)?;
         d.desktop().master = std::os::fd::OwnedFd::from(master).into();
-        let mut source = Source::Local(d);
+        let mut source = Source::Local(Box::new(d));
         let (reader, mut writer) = UnixStream::pair()?;
         let wake = reader.as_raw_fd();
         producer.write_all(b"output")?;

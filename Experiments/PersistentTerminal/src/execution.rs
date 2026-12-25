@@ -242,19 +242,15 @@ pub struct Presentation<'a> {
     pub grid: &'a super::wire::View,
     pub(crate) damage: u64,
     /// The view is above the running screen.
-    #[cfg(target_os = "linux")]
     pub scrolled: bool,
     /// How far the first row is above the top edge, in parts of a [`ROW`].
-    #[cfg(target_os = "linux")]
     pub part: u16,
     /// The row that comes into view at the bottom while `part` is not zero,
     /// as a grid of one row with its own cursor.
-    #[cfg(target_os = "linux")]
     pub below: Option<&'a super::wire::View>,
 }
 
 /// The parts of a row a view can scroll by.
-#[cfg(target_os = "linux")]
 pub const ROW: i32 = 256;
 
 impl Presentation<'_> {
@@ -268,22 +264,17 @@ struct Surface {
     grid: super::wire::View,
     damage: u64,
     valid: bool,
-    #[cfg(target_os = "linux")]
     scrolled: bool,
-    #[cfg(target_os = "linux")]
     part: u16,
-    #[cfg(target_os = "linux")]
     below: Option<super::wire::View>,
 }
 
 impl Surface {
     fn refresh(&mut self, term: &mut Engine) -> Result<()> {
         let old = self.grid.meta;
-        #[cfg_attr(not(target_os = "linux"), expect(unused_mut))]
         let mut meta = super::metadata(&term.screen()?);
         // The engine places the cursor on the running screen. Move it with a
         // view that is scrolled up, until it leaves the grid.
-        #[cfg(target_os = "linux")]
         let next = {
             let next = [
                 meta[0], 1, meta[2], 0, meta[4], 0, meta[6], meta[7], 0, meta[9],
@@ -325,7 +316,6 @@ impl Surface {
             }
         }
         self.valid = true;
-        #[cfg(target_os = "linux")]
         {
             self.below = None;
             if self.part > 0 {
@@ -347,11 +337,8 @@ impl Surface {
         Presentation {
             grid: &self.grid,
             damage: std::mem::take(&mut self.damage),
-            #[cfg(target_os = "linux")]
             scrolled: self.scrolled,
-            #[cfg(target_os = "linux")]
             part: self.part,
-            #[cfg(target_os = "linux")]
             below: self.below.as_ref(),
         }
     }
@@ -391,9 +378,7 @@ impl FrameClock {
 /// Give this worker sole responsibility for waiting on its child.
 pub struct Direct {
     surface: Surface,
-    #[cfg(target_os = "linux")]
     clock: FrameClock,
-    #[cfg(target_os = "linux")]
     deferred: bool,
     // Taken only on drop, to close the master before waiting for the child.
     inner: Option<Execution>,
@@ -411,9 +396,7 @@ impl Direct {
         Ok(Self {
             inner: Some(Execution::spawn(cmd)?),
             surface: Surface::default(),
-            #[cfg(target_os = "linux")]
             clock: FrameClock::default(),
-            #[cfg(target_os = "linux")]
             deferred: false,
             remaining: 0,
         })
@@ -422,12 +405,10 @@ impl Direct {
         self.inner.as_ref().unwrap().child.id()
     }
     /// The title the running program last set, empty until it sets one.
-    #[cfg(target_os = "linux")]
     pub fn title(&self) -> Result<std::borrow::Cow<'_, str>> {
         self.inner.as_ref().unwrap().term.title()
     }
     /// Whether the terminal bell rang since the last call.
-    #[cfg(target_os = "linux")]
     pub fn take_bell(&mut self) -> bool {
         self.inner.as_mut().unwrap().term.take_bell()
     }
@@ -456,7 +437,6 @@ impl Direct {
     /// Sleep until the PTY, a viewer command or a pending write needs service.
     /// The viewer's socket is a notification only; the PTY stays with its owner.
     /// A closed viewer must interrupt even a write waiting behind a full PTY.
-    #[cfg(target_os = "linux")]
     pub fn wait_for_activity(
         &mut self,
         wake: std::os::fd::BorrowedFd<'_>,
@@ -639,7 +619,6 @@ impl Direct {
     }
     /// Keep about this many rows above the screen. Fewer than before drops the
     /// oldest at once.
-    #[cfg(target_os = "linux")]
     pub fn keep_rows(&mut self, rows: usize) -> Result<()> {
         // A view of dropped rows now shows others.
         self.surface.valid = false;
@@ -648,7 +627,6 @@ impl Direct {
 
     /// Scroll the view by parts of a [`ROW`], up when negative. True if it
     /// moved. Works after the shell has ended, because it sends nothing.
-    #[cfg(target_os = "linux")]
     pub fn scroll(&mut self, by: i32) -> Result<bool> {
         let term = &mut self.inner.as_mut().unwrap().term;
         let row = i64::from(ROW);
@@ -674,9 +652,8 @@ impl Direct {
         self.surface.refresh(&mut e.term)
     }
 
-    /// GTK drains before handling input. Flush on interaction and EOF;
+    /// For a viewer that drains before handling input. Flush on interaction and EOF;
     /// otherwise retain pending damage across turns, including dry polls.
-    #[cfg(target_os = "linux")]
     pub fn present_if_due(
         &mut self,
         changed: bool,
@@ -704,7 +681,6 @@ impl Direct {
     }
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn the_last_deferred_row_needs_no_more_bytes_and_input_releases_the_next_echo() -> Result<()> {
     let mut d = Direct::spawn(Command::new("/bin/cat"))?;
