@@ -211,10 +211,11 @@ from terminal output.
 A tool in a Kajo shell can call `kajo attention 'Review ready'` without
 stealing focus. **Next Attention** jumps to the tab when you ask.
 
-On macOS, a terminal bell marks a tab too, if that tab is out of sight. It
-makes no sound, and going to the tab clears it. Any program can ring, so
-the mark says that the terminal rang, not why. The opt-in Ghostty build
-does not report bells from its shells.
+On macOS, a terminal bell marks a tab too, while another tab is showing. It
+makes no sound, and going to the tab clears it. Hover over the tab to see
+what marked it. Any program can ring, so **Next Attention** goes to every
+tool's request first. The opt-in Ghostty build does not report bells from
+its shells.
 
 Claude Code does not ring in Kajo by default. To have it ring when it waits
 for you, set `"preferredNotifChannel": "terminal_bell"` in

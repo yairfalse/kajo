@@ -666,9 +666,11 @@ final class TerminalDeck: ObservableObject {
         tab(of: session)?.name
     }
 
-    /// Whether either pane of the tab asked for attention.
-    func needsAttention(tabOf session: TerminalSession) -> Bool {
-        tab(of: session)?.attention ?? false
+    /// Why the tab needs attention, for either of its panes; nil if it does not.
+    func attention(tabOf session: TerminalSession) -> String? {
+        guard let tab = tab(of: session), tab.attention else { return nil }
+        return [tab.owner, tab.split].compactMap { id in view.panes.first { $0.id == id }?.attention }
+            .joined(separator: " · ")
     }
 
     func returnTitle(for session: TerminalSession) -> String {

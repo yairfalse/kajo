@@ -12,7 +12,8 @@ struct TerminalTab: View {
     @ObservedObject var session: TerminalSession
     let customName: String?
     let selected: Bool
-    let attention: Bool
+    /// Why the tab needs attention, if it does.
+    let attention: String?
     let activate: () -> Void
     let close: () -> Void
     let rename: () -> Void
@@ -26,8 +27,8 @@ struct TerminalTab: View {
         HStack(spacing: 0) {
             Button(action: activate) {
                 HStack(spacing: 7) {
-                    if attention {
-                        // Signal marks a request; the words carry the meaning.
+                    if attention != nil {
+                        // Signal marks a request or a bell; the words carry the meaning.
                         Rectangle().fill(Color(nsColor: InstrumentStyle.attention)).frame(width: 6, height: 6)
                             .accessibilityHidden(true)
                     }
@@ -36,9 +37,10 @@ struct TerminalTab: View {
                 }.padding(.leading, 12).padding(.trailing, 4).frame(height: 36)
                     .contentShape(Rectangle())
             }
-            .help(session.worktree.map { "\(title)\n\($0)" } ?? title)
+            .help([title, attention.map { "Needs attention: \($0)" }, session.worktree]
+                .compactMap { $0 }.joined(separator: "\n"))
             .accessibilityAddTraits(selected ? .isSelected : [])
-            .accessibilityValue([attention ? "Needs attention" : nil,
+            .accessibilityValue([attention.map { "Needs attention: \($0)" },
                                  session.finished ? "Ended" : nil].compactMap { $0 }.joined(separator: ", "))
             Button(action: close) {
                 Image(systemName: "xmark").font(.system(size: 8, weight: .bold))
@@ -387,7 +389,7 @@ struct KajoView: View {
                     ForEach(deck.tabs) { session in
                         TerminalTab(session: session, customName: deck.customTabName(for: session),
                                     selected: deck.active.map { deck.tabID(for: $0) } == session.id,
-                                    attention: deck.needsAttention(tabOf: session),
+                                    attention: deck.attention(tabOf: session),
                                     activate: { deck.activate(deck.preferredPane(in: session)); deck.focus() },
                                     close: { model.closeTerminal(deck.preferredPane(in: session)) },
                                     rename: { model.renameTab(session) })

@@ -180,7 +180,8 @@ extension KajoApp {
         elsewhere.probeType("printf '\\a'\r")
         try await waitFor("a bell to mark the tab out of sight") { elsewhere.pending != nil }
         try await waitFor("the tab strip to draw the mark") { stripShowsMark() }
-        guard deck.active === asking, asking.pending == nil, elsewhere.attentionReceipt == nil else {
+        guard deck.active === asking, asking.pending == nil, elsewhere.attentionReceipt == nil,
+              deck.attention(tabOf: elsewhere) == "Terminal bell", deck.attention(tabOf: asking) == nil else {
             throw KajoError("A bell moved focus, marked another tab or claimed a saved request.")
         }
         try press("n", code: 45, [.command, .shift])
@@ -195,11 +196,14 @@ extension KajoApp {
         asking.probeType("printf '\\a'\r")
         try await waitFor("the next bell out of sight") { asking.pending != nil }
         guard elsewhere.pending == nil else { throw KajoError("A bell marked the tab on screen.") }
+        guard deck.attention(tabOf: first) == "Terminal bell" else {
+            throw KajoError("The tab does not say why its second pane needs attention.")
+        }
         try await waitFor("the tab strip to draw a split pane's mark") { stripShowsMark() }
         deck.activate(first)
         guard asking.pending == nil else { throw KajoError("Going to a tab that rang left its mark.") }
         try await waitFor("the tab strip to drop the split pane's mark") { !stripShowsMark() }
-        print("PASS Kajo.app: a bell marks only a tab out of sight, either pane of it, and clears when you go there.")
+        print("PASS Kajo.app: a bell marks only a tab that is not showing, either pane of it, and clears when you go there.")
 #endif
 
         // A pane that sets a title and exits stays ended, whichever news arrives last.
