@@ -216,10 +216,10 @@ makes no sound, and going to the tab clears it. Any program can ring, so
 the mark says that the terminal rang, not why. The opt-in Ghostty build
 does not report bells from its shells.
 
-Claude Code does not ring in Kajo by default. Set `"preferredNotifChannel":
-"terminal_bell"` in `~/.claude/settings.json`, and it rings about a minute
-after it finishes if you have not typed since, and sooner when it waits for
-a permission.
+Claude Code does not ring in Kajo by default. To have it ring when it waits
+for you, set `"preferredNotifChannel": "terminal_bell"` in
+`~/.claude/settings.json`. Its [documentation](https://code.claude.com/docs/en/terminal-config)
+says when it notifies.
 
 For a review, `kajo review 'Two tests passed'` puts the tool's summary,
 the live worktree diff, and the originating terminal in one Return entry.
