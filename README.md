@@ -217,6 +217,9 @@ Any program can ring, so **Next Attention** goes to every tool's request
 first. On macOS the bell makes no sound, and the opt-in Ghostty build does not
 report bells from its shells.
 
+On macOS the Dock icon counts the tabs that wait for you. While another app is
+in front, a bell in the open tab counts too, until you come back.
+
 Claude Code does not ring in Kajo by default. To have it ring when it waits
 for you, set `"preferredNotifChannel": "terminal_bell"` in
 `~/.claude/settings.json`. Its [documentation](https://code.claude.com/docs/en/terminal-config)
