@@ -9,7 +9,8 @@ import SwiftTerm
 /// exits stays ended; a saved layout leaves ended panes out and keeps a live
 /// split; Return names each pane's place in a split; the workspace picker
 /// lists live workspaces most recent first; a hidden tab gives back its
-/// drawing buffers. Never activates Kajo.
+/// drawing buffers; the Dock icon counts the tabs that wait. Never activates
+/// Kajo: it posts the notifications AppKit sends when you leave and return.
 extension KajoApp {
     @MainActor
     func runDeckProbe(_ window: NSWindow) {
@@ -101,6 +102,13 @@ extension KajoApp {
             try await waitFor("a shell to end") { session.finished }
         }
 
+        func dockCount(_ expected: String?, _ when: String) throws {
+            let shown = NSApp.dockTile.badgeLabel
+            guard shown == expected else {
+                throw KajoError("The Dock icon said \(shown ?? "nothing"), not \(expected ?? "nothing"), \(when).")
+            }
+        }
+
         guard let first = deck.active else { throw KajoError("The probe shell did not open.") }
         try await started(first)
 
@@ -135,7 +143,9 @@ extension KajoApp {
 #endif
         let rows = first.probeRows
         asking.probeType("'\(cli)' attention 'Deck probe'\r")
+        try dockCount(nil, "before anything asked")
         try await waitFor("the other pane's kajo attention to mark it") { asking.pending == "Deck probe" }
+        try dockCount("1", "after a tool asked")
         // Lay the window out now, so anything the request adds has already moved the panes.
         window.contentView?.layoutSubtreeIfNeeded()
 #if KAJO_NATIVE
@@ -150,9 +160,15 @@ extension KajoApp {
               !first.probeSelectionActive else {
             throw KajoError("Next Attention did not focus the pane, close Find and clear the match.")
         }
+        try dockCount(nil, "after Next Attention")
         print("PASS Kajo.app: Next Attention focuses the pane that asked, closes Find and clears the old match.")
 
 #if !KAJO_NATIVE
+        /// Ring a real bell. SwiftTerm drops one that comes within 100 ms of the terminal's last.
+        func ring(_ session: TerminalSession, then command: String = ":") async throws {
+            try await Task.sleep(for: .milliseconds(150))
+            session.probeType("printf '\\a'; \(command)\r")
+        }
         // A real bell marks a tab out of sight and moves nothing; going there clears it.
         guard let elsewhere = deck.sessions.first(where: { deck.tabID(for: $0) != deck.tabID(for: asking) }) else {
             throw KajoError("No second tab to ring from.")
@@ -177,7 +193,7 @@ extension KajoApp {
             return found >= 20 * scale * scale // most of a 6-point square
         }
         guard !stripShowsMark() else { throw KajoError("The tab strip drew a mark before anything rang.") }
-        elsewhere.probeType("printf '\\a'\r")
+        try await ring(elsewhere)
         try await waitFor("a bell to mark the tab out of sight") { elsewhere.pending != nil }
         try await waitFor("the tab strip to draw the mark") { stripShowsMark() }
         guard deck.active === asking, asking.pending == nil, elsewhere.attentionReceipt == nil,
@@ -191,9 +207,9 @@ extension KajoApp {
         try await waitFor("the tab strip to drop the mark") { !stripShowsMark() }
         // The tab on screen rings, then the second pane of a split out of sight: only
         // the split is marked, and its tab shows it.
-        elsewhere.probeType("printf '\\a'; print -n RANG_$((40+2))\r")
+        try await ring(elsewhere, then: "print -n RANG_$((40+2))")
         try await waitFor("the visible tab to ring") { elsewhere.probeOutput.contains("RANG_42") }
-        asking.probeType("printf '\\a'\r")
+        try await ring(asking)
         try await waitFor("the next bell out of sight") { asking.pending != nil }
         guard elsewhere.pending == nil else { throw KajoError("A bell marked the tab on screen.") }
         guard deck.attention(tabOf: first) == "Terminal bell" else {
@@ -204,6 +220,61 @@ extension KajoApp {
         guard asking.pending == nil else { throw KajoError("Going to a tab that rang left its mark.") }
         try await waitFor("the tab strip to drop the split pane's mark") { !stripShowsMark() }
         print("PASS Kajo.app: a bell marks only a tab that is not showing, either pane of it, and clears when you go there.")
+
+        // With another app in front, the open tab waits for you too. The Dock icon counts
+        // tabs, not panes or bells, and coming back clears only the tab you then see.
+        try dockCount(nil, "before you left")
+        // The probe is never in front, so this is a launch behind another app.
+        readPresence()
+        try await ring(first)
+        try await waitFor("the open tab's bell while you are away") { first.pending != nil }
+        try dockCount("1", "after the open tab rang")
+        try await ring(asking)
+        try await waitFor("the open tab's second pane to ring") { asking.pending != nil }
+        try dockCount("1", "after both panes of one tab rang")
+        try await ring(elsewhere)
+        try await waitFor("a hidden tab's bell while you are away") { elsewhere.pending != nil }
+        try dockCount("2", "after a second tab rang")
+        guard deck.active === first else { throw KajoError("A bell moved focus while you were away.") }
+        NotificationCenter.default.post(name: NSApplication.didBecomeActiveNotification, object: NSApp)
+        guard first.pending == nil, asking.pending == nil, elsewhere.pending != nil else {
+            throw KajoError("Coming back did not clear the open tab's bells alone.")
+        }
+        try dockCount("1", "after you came back")
+        NotificationCenter.default.post(name: NSApplication.didResignActiveNotification, object: NSApp)
+        try await ring(first)
+        try await waitFor("the open tab's bell after you left again") { first.pending != nil }
+        try dockCount("2", "after you left again")
+        NotificationCenter.default.post(name: NSApplication.didBecomeActiveNotification, object: NSApp)
+        try dockCount("1", "after you came back again")
+        deck.activate(elsewhere)
+        try dockCount(nil, "after you saw every tab")
+        deck.activate(first)
+
+        // Nobody sees a minimized window, whichever app is in front.
+        window.miniaturize(nil)
+        try await waitFor("the window to minimize") { window.isMiniaturized }
+        try await ring(first)
+        try await waitFor("the open tab's bell in a minimized window") { first.pending != nil }
+        NotificationCenter.default.post(name: NSApplication.didBecomeActiveNotification, object: NSApp)
+        try dockCount("1", "after you came back to a minimized window")
+        window.deminiaturize(nil)
+        try await waitFor("the window's return to clear the bell") { !window.isMiniaturized && first.pending == nil }
+        try dockCount(nil, "after the window came back")
+
+        // Next Attention brings the window back: you asked to see the tab.
+        window.miniaturize(nil)
+        try await waitFor("the window to minimize again") { window.isMiniaturized }
+        try await ring(elsewhere)
+        try await waitFor("a hidden tab's bell in a minimized window") { elsewhere.pending != nil }
+        try press("n", code: 45, [.command, .shift])
+        try await waitFor("Next Attention to bring the window back") { !window.isMiniaturized }
+        guard deck.active === elsewhere, elsewhere.pending == nil else {
+            throw KajoError("Next Attention brought the window back without the tab that rang.")
+        }
+        deck.activate(first)
+        window.orderFrontRegardless()
+        print("PASS Kajo.app: the Dock icon counts the tabs that wait, the open one too while another app is in front or the window is minimized.")
 #endif
 
         // A pane that sets a title and exits stays ended, whichever news arrives last.

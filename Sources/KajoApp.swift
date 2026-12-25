@@ -11,6 +11,10 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var gitReviewProbe: Bool { probeMode == .gitReview }
     private var shortcutMonitor: Any?
     private var paletteObserver: AnyCancellable?
+    private var waitingObserver: AnyCancellable?
+    /// Whether Kajo is the app in front, as macOS last said. The self-tests never are,
+    /// and run as if they were.
+    private var inFront = true
     /// When `main` began, for `--launch-probe`.
     static var mainStarted: Date?
     /// The launch probe's temporary data folder, removed when it exits.
@@ -67,6 +71,9 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             window?.appearance = NSAppearance(named: palette.chrome.dark ? .darkAqua : .aqua)
             window?.backgroundColor = NSColor(rgb: palette.chrome.ground)
         }
+        // How many tabs wait for you, for when another app is in front.
+        waitingObserver = model.terminals.$view.map { $0.tabs.filter(\.attention).count }.removeDuplicates()
+            .sink { NSApplication.shared.dockTile.badgeLabel = $0 == 0 ? nil : String($0) }
         let probing = probeMode != nil
         model.introVisible = !probing && !UserDefaults.standard.bool(forKey: Workshop.introDismissedKey)
         window.contentView = NSHostingView(rootView: KajoView(model: model, deck: model.terminals))
@@ -101,7 +108,21 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         case .terminal: runProbe(window)
         case nil:
             NSApplication.shared.activate(ignoringOtherApps: true)
+            readPresence()
         }
+    }
+
+    /// macOS may open Kajo behind another app, and then no notification follows.
+    func readPresence() { notePresence(inFront: NSApplication.shared.isActive) }
+    func applicationDidBecomeActive(_ notification: Notification) { notePresence(inFront: true) }
+    func applicationDidResignActive(_ notification: Notification) { notePresence(inFront: false) }
+    func windowDidMiniaturize(_ notification: Notification) { notePresence(inFront: inFront) }
+    func windowDidDeminiaturize(_ notification: Notification) { notePresence(inFront: inFront) }
+
+    /// You see the open tab while Kajo is in front and its window is not minimized.
+    private func notePresence(inFront: Bool) {
+        self.inFront = inFront
+        model.terminals.setAway(!inFront || window?.isMiniaturized == true)
     }
 
     /// Every registry command in the menu bar runs through here.

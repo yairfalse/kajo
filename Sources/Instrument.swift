@@ -603,6 +603,7 @@ enum DeckModel {
         var directories: [PaneDirectory]? = nil
         var entry: NavigationEntry? = nil
         var child_directory: String? = nil
+        var away: Bool? = nil
     }
 
     private static func send<Result: Decodable>(_ request: Call) throws -> Reply<Result> {
@@ -639,6 +640,9 @@ enum DeckModel {
     }
     static func bell(_ pane: UInt64) throws -> View {
         try (send(Call(action: "bell", pane: pane)) as Reply<Bool>).view
+    }
+    static func setAway(_ away: Bool) throws -> View {
+        try (send(Call(action: "set_away", away: away)) as Reply<Nothing?>).view
     }
     static func nextAttention() throws -> Reply<Next?> { try send(Call(action: "next_attention")) }
     static func workspacePane(_ root: String) throws -> UInt64? {

@@ -673,6 +673,11 @@ final class TerminalDeck: ObservableObject {
             .joined(separator: " · ")
     }
 
+    /// Tell the deck whether nobody can see the open tab.
+    func setAway(_ away: Bool) {
+        if let view = deck({ try DeckModel.setAway(away) }) { show(view) }
+    }
+
     func returnTitle(for session: TerminalSession) -> String {
         view.panes.first { $0.id == session.paneID }?.return_title ?? session.displayTitle
     }
@@ -855,6 +860,7 @@ final class TerminalDeck: ObservableObject {
     }
 
     func nextAttention() {
+        let previous = active
         guard let next = deck({ try DeckModel.nextAttention() }) else { return }
         // The deck has already moved focus to the pane that asked, so
         // `activate` below returns early: close Find here, while `active`
@@ -865,6 +871,8 @@ final class TerminalDeck: ObservableObject {
             status = "No terminals have requested attention."
             return
         }
+        // You asked to see it, so a minimized window comes back. The old pane still has the window.
+        if let window = previous?.surface.window, window.isMiniaturized { window.deminiaturize(nil) }
         activate(session)
         focus()
         status = "Attention: \(found.reason)"
