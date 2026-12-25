@@ -78,6 +78,8 @@ pub struct Pane {
     pub workspace: String,
     /// The tool label of an agent pane, such as "Claude Code".
     pub agent: Option<String>,
+    /// A host runs its program, which goes on when the pane or Kajo closes.
+    pub lasting: bool,
     pub finished: bool,
     /// The pane finished because its program could not start.
     pub failed: bool,
@@ -182,6 +184,9 @@ pub struct Open {
     pub agent: Option<String>,
     /// Split the active tab instead of opening a new one.
     pub split: Option<Split>,
+    /// See `Pane::lasting`.
+    #[serde(default)]
+    pub lasting: bool,
 }
 
 /// What a new shell inherits from the active pane.
@@ -451,6 +456,7 @@ impl Deck {
             worktree: open.worktree,
             workspace,
             agent: open.agent,
+            lasting: open.lasting,
             finished: false,
             failed: false,
             program_title: None,
@@ -610,8 +616,11 @@ impl Deck {
         }
     }
 
+    /// Whether closing Kajo would end a program.
     pub fn has_live_panes(&self) -> bool {
-        self.panes.iter().any(|pane| !pane.finished)
+        self.panes
+            .iter()
+            .any(|pane| !pane.finished && !pane.lasting)
     }
 
     /// Remove a pane. Returns the pane to activate when the active one closed.
@@ -1517,6 +1526,24 @@ mod tests {
         assert!(!deck.has_live_panes());
         let again = deck.open(shell("/tmp")).unwrap();
         assert!(again > first);
+    }
+
+    #[test]
+    fn only_programs_that_closing_would_end_count_as_live() {
+        let mut deck = Deck::default();
+        deck.open(Open {
+            lasting: true,
+            ..shell("/tmp")
+        })
+        .unwrap();
+        assert!(!deck.has_live_panes());
+        let own = deck.open(shell("/tmp")).unwrap();
+        assert!(deck.has_live_panes());
+        deck.finished(own);
+        assert!(!deck.has_live_panes());
+        // The Mac app opens panes without saying which kind.
+        let open: Open = serde_json::from_str(r#"{"directory":"/tmp"}"#).unwrap();
+        assert!(!open.lasting);
     }
 
     #[test]

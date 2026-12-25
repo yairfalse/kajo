@@ -92,6 +92,7 @@
         "rust/graph.rs",
         "rust/hints.rs",
         "rust/lib.rs",
+        "rust/lasting.rs",
         "rust/navigation.rs",
         "rust/palette.rs",
         "rust/paths.rs",
