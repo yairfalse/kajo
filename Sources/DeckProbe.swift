@@ -261,6 +261,18 @@ extension KajoApp {
         window.deminiaturize(nil)
         try await waitFor("the window's return to clear the bell") { !window.isMiniaturized && first.pending == nil }
         try dockCount(nil, "after the window came back")
+
+        // Next Attention brings the window back: you asked to see the tab.
+        window.miniaturize(nil)
+        try await waitFor("the window to minimize again") { window.isMiniaturized }
+        try await ring(elsewhere)
+        try await waitFor("a hidden tab's bell in a minimized window") { elsewhere.pending != nil }
+        try press("n", code: 45, [.command, .shift])
+        try await waitFor("Next Attention to bring the window back") { !window.isMiniaturized }
+        guard deck.active === elsewhere, elsewhere.pending == nil else {
+            throw KajoError("Next Attention brought the window back without the tab that rang.")
+        }
+        deck.activate(first)
         window.orderFrontRegardless()
         print("PASS Kajo.app: the Dock icon counts the tabs that wait, the open one too while another app is in front or the window is minimized.")
 #endif
