@@ -12,6 +12,9 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var shortcutMonitor: Any?
     private var paletteObserver: AnyCancellable?
     private var waitingObserver: AnyCancellable?
+    /// Whether Kajo is the app in front, as macOS last said. The self-tests never are,
+    /// and run as if they were.
+    private var inFront = true
     /// When `main` began, for `--launch-probe`.
     static var mainStarted: Date?
     /// The launch probe's temporary data folder, removed when it exits.
@@ -105,13 +108,22 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         case .terminal: runProbe(window)
         case nil:
             NSApplication.shared.activate(ignoringOtherApps: true)
-            // macOS may leave another app in front, and then no notification follows.
-            model.terminals.setAway(!NSApplication.shared.isActive)
+            readPresence()
         }
     }
 
-    func applicationDidBecomeActive(_ notification: Notification) { model.terminals.setAway(false) }
-    func applicationDidResignActive(_ notification: Notification) { model.terminals.setAway(true) }
+    /// macOS may open Kajo behind another app, and then no notification follows.
+    func readPresence() { notePresence(inFront: NSApplication.shared.isActive) }
+    func applicationDidBecomeActive(_ notification: Notification) { notePresence(inFront: true) }
+    func applicationDidResignActive(_ notification: Notification) { notePresence(inFront: false) }
+    func windowDidMiniaturize(_ notification: Notification) { notePresence(inFront: inFront) }
+    func windowDidDeminiaturize(_ notification: Notification) { notePresence(inFront: inFront) }
+
+    /// You see the open tab while Kajo is in front and its window is not minimized.
+    private func notePresence(inFront: Bool) {
+        self.inFront = inFront
+        model.terminals.setAway(!inFront || window?.isMiniaturized == true)
+    }
 
     /// Every registry command in the menu bar runs through here.
     @objc func runCommand(_ sender: NSMenuItem) {

@@ -58,7 +58,7 @@ on dark presets, ANSI 15 on light ones) is exempt.
 | Text | Paper | Ink | Terminal and native text |
 | Cursor | Signal block | Signal block | Where typing goes (a red Signal cursor block) |
 | Focus | Sun | Ink | Active tab, active pane, selected row: a 2 px bar |
-| Attention | Signal | dark Signal | A tool asked for attention, or a terminal rang in a tab you were not looking at; always beside words. The macOS Dock icon counts these tabs in the system's own badge |
+| Attention | Signal | dark Signal | A tool asked for attention, or a terminal rang in a tab not showing (on macOS also the open tab, while another app is in front or the window is minimized); always beside words. The macOS Dock icon counts these tabs in the system's own badge |
 | Selection | Machine | Machine tint | Selected terminal text; an instrument's primary action |
 | Detail | Neutral (mixed) | mixed | Inactive tabs, paths, hints, key caps |
 | Graph lanes | the terminal's blue, green, magenta, cyan, yellow, red | the same | One colour per lane, blue (a data path) first and red (attention) last; 3:1 on the rail |

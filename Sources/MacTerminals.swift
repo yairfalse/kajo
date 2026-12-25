@@ -673,7 +673,7 @@ final class TerminalDeck: ObservableObject {
             .joined(separator: " · ")
     }
 
-    /// Tell the deck whether another app is in front: then nobody sees the open tab.
+    /// Tell the deck whether nobody can see the open tab.
     func setAway(_ away: Bool) {
         if let view = deck({ try DeckModel.setAway(away) }) { show(view) }
     }

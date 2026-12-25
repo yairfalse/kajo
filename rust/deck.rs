@@ -319,7 +319,7 @@ pub struct Deck {
     focus_order: Vec<PaneId>,
     next_id: PaneId,
     attention_sequence: u64,
-    /// Another app is in front, so nobody is looking at the tab on screen.
+    /// Nobody can see the active tab: another app is in front, or the window is minimized.
     away: bool,
 }
 
@@ -499,7 +499,7 @@ impl Deck {
         true
     }
 
-    /// The tab in sight, if any: the one on screen, while the app is in front.
+    /// The tab in sight, if any: the active one, unless you are away.
     fn tab_in_sight(&self) -> Option<usize> {
         self.active
             .filter(|_| !self.away)
@@ -521,8 +521,8 @@ impl Deck {
         }
     }
 
-    /// Whether another app is in front. Coming back shows you the tab on screen.
-    /// A desktop that never says is taken to be in front.
+    /// Whether nobody can see the active tab. Coming back shows it to you.
+    /// A desktop that never says is taken to be in sight.
     pub fn set_away(&mut self, away: bool) {
         self.away = away;
         self.clear_seen_bells();

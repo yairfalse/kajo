@@ -378,7 +378,7 @@ pub(crate) enum DeckCall {
     Bell {
         pane: PaneId,
     },
-    /// Whether another app is in front.
+    /// Whether nobody can see the active tab.
     SetAway {
         away: bool,
     },

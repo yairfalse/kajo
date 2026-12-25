@@ -219,7 +219,8 @@ extension KajoApp {
         // With another app in front, the open tab waits for you too. The Dock icon counts
         // tabs, not panes or bells, and coming back clears only the tab you then see.
         try dockCount(nil, "before you left")
-        NotificationCenter.default.post(name: NSApplication.didResignActiveNotification, object: NSApp)
+        // The probe is never in front, so this is a launch behind another app.
+        readPresence()
         first.probeType("printf '\\a'\r")
         try await waitFor("the open tab's bell while you are away") { first.pending != nil }
         try dockCount("1", "after the open tab rang")
@@ -235,10 +236,30 @@ extension KajoApp {
             throw KajoError("Coming back did not clear the open tab's bells alone.")
         }
         try dockCount("1", "after you came back")
+        NotificationCenter.default.post(name: NSApplication.didResignActiveNotification, object: NSApp)
+        // SwiftTerm reports at most one bell from a terminal in 100 ms, and this one just rang.
+        try await Task.sleep(for: .milliseconds(150))
+        first.probeType("printf '\\a'\r")
+        try await waitFor("the open tab's bell after you left again") { first.pending != nil }
+        try dockCount("2", "after you left again")
+        NotificationCenter.default.post(name: NSApplication.didBecomeActiveNotification, object: NSApp)
+        try dockCount("1", "after you came back again")
         deck.activate(elsewhere)
         try dockCount(nil, "after you saw every tab")
         deck.activate(first)
-        print("PASS Kajo.app: the Dock icon counts the tabs that wait, the open one too while another app is in front.")
+
+        // Nobody sees a minimized window, whichever app is in front.
+        window.miniaturize(nil)
+        try await waitFor("the window to minimize") { window.isMiniaturized }
+        first.probeType("printf '\\a'\r")
+        try await waitFor("the open tab's bell in a minimized window") { first.pending != nil }
+        NotificationCenter.default.post(name: NSApplication.didBecomeActiveNotification, object: NSApp)
+        try dockCount("1", "after you came back to a minimized window")
+        window.deminiaturize(nil)
+        try await waitFor("the window's return to clear the bell") { !window.isMiniaturized && first.pending == nil }
+        try dockCount(nil, "after the window came back")
+        window.orderFrontRegardless()
+        print("PASS Kajo.app: the Dock icon counts the tabs that wait, the open one too while another app is in front or the window is minimized.")
 #endif
 
         // A pane that sets a title and exits stays ended, whichever news arrives last.
