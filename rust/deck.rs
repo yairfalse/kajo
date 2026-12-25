@@ -288,7 +288,8 @@ pub struct TabView {
     pub name: Option<String>,
     /// The pane that takes focus when the tab is shown.
     pub preferred: PaneId,
-    /// A pane in this tab asked for attention, or rang while out of sight.
+    /// A pane in this tab asked for attention, or rang while out of sight. A desktop
+    /// that counts what waits for you counts these tabs.
     pub attention: bool,
 }
 
@@ -318,6 +319,8 @@ pub struct Deck {
     focus_order: Vec<PaneId>,
     next_id: PaneId,
     attention_sequence: u64,
+    /// Another app is in front, so nobody is looking at the tab on screen.
+    away: bool,
 }
 
 impl Deck {
@@ -492,17 +495,37 @@ impl Deck {
         self.focus_order.retain(|pane| *pane != id);
         self.focus_order.insert(0, id);
         self.active = Some(id);
-        // Its tab is on screen now, so a bell there has done its work. A tool's
-        // request stays until it is answered.
-        let shown = self.tab_index(id);
+        self.clear_seen_bells();
+        true
+    }
+
+    /// The tab in sight, if any: the one on screen, while the app is in front.
+    fn tab_in_sight(&self) -> Option<usize> {
+        self.active
+            .filter(|_| !self.away)
+            .and_then(|active| self.tab_index(active))
+    }
+
+    /// A bell in the tab in sight has done its work. A tool's request stays until
+    /// it is answered.
+    fn clear_seen_bells(&mut self) {
+        let Some(seen) = self.tab_in_sight() else {
+            return;
+        };
         for index in 0..self.panes.len() {
-            if self.tab_index(self.panes[index].id) == shown {
+            if self.tab_index(self.panes[index].id) == Some(seen) {
                 self.panes[index]
                     .pending
                     .take_if(|pending| pending.receipt.is_none());
             }
         }
-        true
+    }
+
+    /// Whether another app is in front. Coming back shows you the tab on screen.
+    /// A desktop that never says is taken to be in front.
+    pub fn set_away(&mut self, away: bool) {
+        self.away = away;
+        self.clear_seen_bells();
     }
 
     /// The pane focus goes to when `tab` is shown.
@@ -670,6 +693,7 @@ impl Deck {
         *self = Self {
             next_id: self.next_id,
             attention_sequence: self.attention_sequence,
+            away: self.away,
             ..Self::default()
         };
     }
@@ -711,8 +735,8 @@ impl Deck {
     /// you go there. Any program can ring, so a bell only marks: it moves nothing,
     /// is not saved, and never replaces a tool's request. Returns whether it marked.
     pub fn bell(&mut self, id: PaneId) -> bool {
-        let shown = self.active.and_then(|active| self.tab_index(active));
-        if self.tab_index(id) == shown {
+        let seen = self.tab_in_sight();
+        if seen.is_some() && self.tab_index(id) == seen {
             return false;
         }
         let order = self.attention_sequence + 1;
@@ -1203,6 +1227,58 @@ mod tests {
         deck.finished(ringing);
         assert!(!deck.bell(ringing));
         assert_eq!(deck.next_attention(), None);
+    }
+
+    #[test]
+    fn a_bell_while_you_are_away_marks_the_open_tab_until_you_come_back() {
+        let mut deck = Deck::default();
+        let hidden = deck.open(shell("/tmp/hidden")).unwrap();
+        let open = deck.open(shell("/tmp/open")).unwrap();
+        let beside = deck.open(split("/tmp/beside")).unwrap();
+        let marked = |deck: &Deck| -> Vec<bool> {
+            deck.view().tabs.iter().map(|tab| tab.attention).collect()
+        };
+
+        deck.set_away(true);
+        assert_eq!(marked(&deck), [false, false], "leaving marks nothing");
+        assert!(deck.bell(open) && deck.bell(beside) && deck.bell(hidden));
+        assert_eq!(marked(&deck), [true, true]);
+        assert_eq!(deck.active_id(), Some(beside), "a bell does not move focus");
+
+        // Coming back shows you the open tab only.
+        deck.set_away(false);
+        assert_eq!(marked(&deck), [true, false]);
+        assert!(!deck.bell(open), "you are looking at it again");
+    }
+
+    #[test]
+    fn coming_back_leaves_a_request_and_a_tab_shown_while_away_keeps_its_bell() {
+        let mut deck = Deck::default();
+        let ringing = deck.open(shell("/tmp/ringing")).unwrap();
+        let ending = deck.open(shell("/tmp/ending")).unwrap();
+        assert!(deck.bell(ringing));
+
+        // Its neighbour closes by itself, so the tab is on screen but nobody saw it.
+        deck.set_away(true);
+        assert_eq!(deck.close(ending), Some(ringing));
+        assert_eq!(deck.pane(ringing).unwrap().attention(), Some(BELL));
+        deck.set_away(false);
+        assert_eq!(deck.pane(ringing).unwrap().attention(), None);
+
+        deck.set_away(true);
+        deck.note_attention(signal(&deck, ringing, "Review ready"), "r1".into())
+            .unwrap();
+        deck.set_away(false);
+        assert_eq!(
+            deck.pane(ringing).unwrap().attention(),
+            Some("Review ready")
+        );
+
+        // Closing everything does not bring you back.
+        deck.set_away(true);
+        deck.close_all();
+        let fresh = deck.open(shell("/tmp/fresh")).unwrap();
+        assert!(deck.bell(fresh));
     }
 
     #[test]

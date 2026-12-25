@@ -9,7 +9,8 @@ import SwiftTerm
 /// exits stays ended; a saved layout leaves ended panes out and keeps a live
 /// split; Return names each pane's place in a split; the workspace picker
 /// lists live workspaces most recent first; a hidden tab gives back its
-/// drawing buffers. Never activates Kajo.
+/// drawing buffers; the Dock icon counts the tabs that wait. Never activates
+/// Kajo: it posts the notifications AppKit sends when you leave and return.
 extension KajoApp {
     @MainActor
     func runDeckProbe(_ window: NSWindow) {
@@ -101,6 +102,13 @@ extension KajoApp {
             try await waitFor("a shell to end") { session.finished }
         }
 
+        func dockCount(_ expected: String?, _ when: String) throws {
+            let shown = NSApp.dockTile.badgeLabel
+            guard shown == expected else {
+                throw KajoError("The Dock icon said \(shown ?? "nothing"), not \(expected ?? "nothing"), \(when).")
+            }
+        }
+
         guard let first = deck.active else { throw KajoError("The probe shell did not open.") }
         try await started(first)
 
@@ -135,7 +143,9 @@ extension KajoApp {
 #endif
         let rows = first.probeRows
         asking.probeType("'\(cli)' attention 'Deck probe'\r")
+        try dockCount(nil, "before anything asked")
         try await waitFor("the other pane's kajo attention to mark it") { asking.pending == "Deck probe" }
+        try dockCount("1", "after a tool asked")
         // Lay the window out now, so anything the request adds has already moved the panes.
         window.contentView?.layoutSubtreeIfNeeded()
 #if KAJO_NATIVE
@@ -150,6 +160,7 @@ extension KajoApp {
               !first.probeSelectionActive else {
             throw KajoError("Next Attention did not focus the pane, close Find and clear the match.")
         }
+        try dockCount(nil, "after Next Attention")
         print("PASS Kajo.app: Next Attention focuses the pane that asked, closes Find and clears the old match.")
 
 #if !KAJO_NATIVE
@@ -204,6 +215,30 @@ extension KajoApp {
         guard asking.pending == nil else { throw KajoError("Going to a tab that rang left its mark.") }
         try await waitFor("the tab strip to drop the split pane's mark") { !stripShowsMark() }
         print("PASS Kajo.app: a bell marks only a tab that is not showing, either pane of it, and clears when you go there.")
+
+        // With another app in front, the open tab waits for you too. The Dock icon counts
+        // tabs, not panes or bells, and coming back clears only the tab you then see.
+        try dockCount(nil, "before you left")
+        NotificationCenter.default.post(name: NSApplication.didResignActiveNotification, object: NSApp)
+        first.probeType("printf '\\a'\r")
+        try await waitFor("the open tab's bell while you are away") { first.pending != nil }
+        try dockCount("1", "after the open tab rang")
+        asking.probeType("printf '\\a'\r")
+        try await waitFor("the open tab's second pane to ring") { asking.pending != nil }
+        try dockCount("1", "after both panes of one tab rang")
+        elsewhere.probeType("printf '\\a'\r")
+        try await waitFor("a hidden tab's bell while you are away") { elsewhere.pending != nil }
+        try dockCount("2", "after a second tab rang")
+        guard deck.active === first else { throw KajoError("A bell moved focus while you were away.") }
+        NotificationCenter.default.post(name: NSApplication.didBecomeActiveNotification, object: NSApp)
+        guard first.pending == nil, asking.pending == nil, elsewhere.pending != nil else {
+            throw KajoError("Coming back did not clear the open tab's bells alone.")
+        }
+        try dockCount("1", "after you came back")
+        deck.activate(elsewhere)
+        try dockCount(nil, "after you saw every tab")
+        deck.activate(first)
+        print("PASS Kajo.app: the Dock icon counts the tabs that wait, the open one too while another app is in front.")
 #endif
 
         // A pane that sets a title and exits stays ended, whichever news arrives last.

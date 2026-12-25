@@ -11,6 +11,7 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var gitReviewProbe: Bool { probeMode == .gitReview }
     private var shortcutMonitor: Any?
     private var paletteObserver: AnyCancellable?
+    private var waitingObserver: AnyCancellable?
     /// When `main` began, for `--launch-probe`.
     static var mainStarted: Date?
     /// The launch probe's temporary data folder, removed when it exits.
@@ -67,6 +68,9 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             window?.appearance = NSAppearance(named: palette.chrome.dark ? .darkAqua : .aqua)
             window?.backgroundColor = NSColor(rgb: palette.chrome.ground)
         }
+        // How many tabs wait for you, for when another app is in front.
+        waitingObserver = model.terminals.$view.map { $0.tabs.filter(\.attention).count }.removeDuplicates()
+            .sink { NSApplication.shared.dockTile.badgeLabel = $0 == 0 ? nil : String($0) }
         let probing = probeMode != nil
         model.introVisible = !probing && !UserDefaults.standard.bool(forKey: Workshop.introDismissedKey)
         window.contentView = NSHostingView(rootView: KajoView(model: model, deck: model.terminals))
@@ -101,8 +105,13 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         case .terminal: runProbe(window)
         case nil:
             NSApplication.shared.activate(ignoringOtherApps: true)
+            // macOS may leave another app in front, and then no notification follows.
+            model.terminals.setAway(!NSApplication.shared.isActive)
         }
     }
+
+    func applicationDidBecomeActive(_ notification: Notification) { model.terminals.setAway(false) }
+    func applicationDidResignActive(_ notification: Notification) { model.terminals.setAway(true) }
 
     /// Every registry command in the menu bar runs through here.
     @objc func runCommand(_ sender: NSMenuItem) {

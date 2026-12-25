@@ -378,6 +378,10 @@ pub(crate) enum DeckCall {
     Bell {
         pane: PaneId,
     },
+    /// Whether another app is in front.
+    SetAway {
+        away: bool,
+    },
     WorkspacePane {
         root: String,
     },
@@ -670,6 +674,10 @@ fn drive(call: DeckCall) -> Result<Value> {
             .next_attention()
             .map(|(pane, reason)| json!({ "pane": pane, "reason": reason }))),
         DeckCall::Bell { pane } => json!(deck.bell(pane)),
+        DeckCall::SetAway { away } => {
+            deck.set_away(away);
+            Value::Null
+        }
         DeckCall::WorkspacePane { root } => json!(deck.workspace_pane(&root)),
         DeckCall::PreviousWorkspacePane {} => json!(deck.previous_workspace_pane()),
         DeckCall::Layout { root, directories } => {
