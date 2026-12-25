@@ -164,6 +164,11 @@ extension KajoApp {
         print("PASS Kajo.app: Next Attention focuses the pane that asked, closes Find and clears the old match.")
 
 #if !KAJO_NATIVE
+        /// Ring a real bell. SwiftTerm drops one that comes within 100 ms of the terminal's last.
+        func ring(_ session: TerminalSession, then command: String = ":") async throws {
+            try await Task.sleep(for: .milliseconds(150))
+            session.probeType("printf '\\a'; \(command)\r")
+        }
         // A real bell marks a tab out of sight and moves nothing; going there clears it.
         guard let elsewhere = deck.sessions.first(where: { deck.tabID(for: $0) != deck.tabID(for: asking) }) else {
             throw KajoError("No second tab to ring from.")
@@ -188,7 +193,7 @@ extension KajoApp {
             return found >= 20 * scale * scale // most of a 6-point square
         }
         guard !stripShowsMark() else { throw KajoError("The tab strip drew a mark before anything rang.") }
-        elsewhere.probeType("printf '\\a'\r")
+        try await ring(elsewhere)
         try await waitFor("a bell to mark the tab out of sight") { elsewhere.pending != nil }
         try await waitFor("the tab strip to draw the mark") { stripShowsMark() }
         guard deck.active === asking, asking.pending == nil, elsewhere.attentionReceipt == nil,
@@ -202,9 +207,9 @@ extension KajoApp {
         try await waitFor("the tab strip to drop the mark") { !stripShowsMark() }
         // The tab on screen rings, then the second pane of a split out of sight: only
         // the split is marked, and its tab shows it.
-        elsewhere.probeType("printf '\\a'; print -n RANG_$((40+2))\r")
+        try await ring(elsewhere, then: "print -n RANG_$((40+2))")
         try await waitFor("the visible tab to ring") { elsewhere.probeOutput.contains("RANG_42") }
-        asking.probeType("printf '\\a'\r")
+        try await ring(asking)
         try await waitFor("the next bell out of sight") { asking.pending != nil }
         guard elsewhere.pending == nil else { throw KajoError("A bell marked the tab on screen.") }
         guard deck.attention(tabOf: first) == "Terminal bell" else {
@@ -221,13 +226,13 @@ extension KajoApp {
         try dockCount(nil, "before you left")
         // The probe is never in front, so this is a launch behind another app.
         readPresence()
-        first.probeType("printf '\\a'\r")
+        try await ring(first)
         try await waitFor("the open tab's bell while you are away") { first.pending != nil }
         try dockCount("1", "after the open tab rang")
-        asking.probeType("printf '\\a'\r")
+        try await ring(asking)
         try await waitFor("the open tab's second pane to ring") { asking.pending != nil }
         try dockCount("1", "after both panes of one tab rang")
-        elsewhere.probeType("printf '\\a'\r")
+        try await ring(elsewhere)
         try await waitFor("a hidden tab's bell while you are away") { elsewhere.pending != nil }
         try dockCount("2", "after a second tab rang")
         guard deck.active === first else { throw KajoError("A bell moved focus while you were away.") }
@@ -237,9 +242,7 @@ extension KajoApp {
         }
         try dockCount("1", "after you came back")
         NotificationCenter.default.post(name: NSApplication.didResignActiveNotification, object: NSApp)
-        // SwiftTerm reports at most one bell from a terminal in 100 ms, and this one just rang.
-        try await Task.sleep(for: .milliseconds(150))
-        first.probeType("printf '\\a'\r")
+        try await ring(first)
         try await waitFor("the open tab's bell after you left again") { first.pending != nil }
         try dockCount("2", "after you left again")
         NotificationCenter.default.post(name: NSApplication.didBecomeActiveNotification, object: NSApp)
@@ -251,7 +254,7 @@ extension KajoApp {
         // Nobody sees a minimized window, whichever app is in front.
         window.miniaturize(nil)
         try await waitFor("the window to minimize") { window.isMiniaturized }
-        first.probeType("printf '\\a'\r")
+        try await ring(first)
         try await waitFor("the open tab's bell in a minimized window") { first.pending != nil }
         NotificationCenter.default.post(name: NSApplication.didBecomeActiveNotification, object: NSApp)
         try dockCount("1", "after you came back to a minimized window")
