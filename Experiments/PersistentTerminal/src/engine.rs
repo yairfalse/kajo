@@ -291,6 +291,10 @@ impl Engine {
     pub fn paste(&self) -> Result<bool> {
         self.mode(2004)
     }
+    /// Whether the wheel sends arrow keys to a full-screen program.
+    pub fn alternate_scroll(&self) -> Result<bool> {
+        self.mode(1007)
+    }
     pub fn application_cursor(&self) -> Result<bool> {
         self.mode(1)
     }
