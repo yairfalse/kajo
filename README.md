@@ -211,6 +211,12 @@ from terminal output.
 A tool in a Kajo shell can call `kajo attention 'Review ready'` without
 stealing focus. **Next Attention** jumps to the tab when you ask.
 
+On macOS, a terminal bell marks a tab too, if that tab is out of sight. It
+makes no sound, and going to the tab clears it. Any program can ring, so
+the mark says that the terminal rang, not why. Claude Code does not ring in
+Kajo by default: set `"preferredNotifChannel": "terminal_bell"` in
+`~/.claude/settings.json`.
+
 For a review, `kajo review 'Two tests passed'` puts the tool's summary,
 the live worktree diff, and the originating terminal in one Return entry.
 You can [attach a saved diagnostic](docs/return.md#leave-a-review-in-one-place).
