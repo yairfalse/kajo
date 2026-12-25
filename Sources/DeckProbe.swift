@@ -152,6 +152,60 @@ extension KajoApp {
         }
         print("PASS Kajo.app: Next Attention focuses the pane that asked, closes Find and clears the old match.")
 
+#if !KAJO_NATIVE
+        // A real bell marks a tab out of sight and moves nothing; going there clears it.
+        guard let elsewhere = deck.sessions.first(where: { deck.tabID(for: $0) != deck.tabID(for: asking) }) else {
+            throw KajoError("No second tab to ring from.")
+        }
+        /// Whether the tab strip draws an attention square, whatever the model says.
+        func stripShowsMark() -> Bool {
+            guard let content = window.contentView,
+                  let image = content.bitmapImageRepForCachingDisplay(in: content.bounds),
+                  let signal = InstrumentStyle.attention.usingColorSpace(.sRGB) else { return false }
+            content.cacheDisplay(in: content.bounds, to: image)
+            // The picture is in the display's colours, so compare loosely; the focus line is yellow.
+            let scale = image.pixelsHigh / max(1, Int(content.bounds.height))
+            var found = 0
+            for y in 0..<(40 * scale) {
+                for x in 0..<image.pixelsWide {
+                    guard let color = image.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { continue }
+                    if abs(color.redComponent - signal.redComponent) < 0.15,
+                       abs(color.greenComponent - signal.greenComponent) < 0.15,
+                       abs(color.blueComponent - signal.blueComponent) < 0.15 { found += 1 }
+                }
+            }
+            return found >= 20 * scale * scale // most of a 6-point square
+        }
+        guard !stripShowsMark() else { throw KajoError("The tab strip drew a mark before anything rang.") }
+        elsewhere.probeType("printf '\\a'\r")
+        try await waitFor("a bell to mark the tab out of sight") { elsewhere.pending != nil }
+        try await waitFor("the tab strip to draw the mark") { stripShowsMark() }
+        guard deck.active === asking, asking.pending == nil, elsewhere.attentionReceipt == nil,
+              deck.attention(tabOf: elsewhere) == "Terminal bell", deck.attention(tabOf: asking) == nil else {
+            throw KajoError("A bell moved focus, marked another tab or claimed a saved request.")
+        }
+        try press("n", code: 45, [.command, .shift])
+        guard deck.active === elsewhere, elsewhere.pending == nil else {
+            throw KajoError("Next Attention did not go to the tab that rang and clear its mark.")
+        }
+        try await waitFor("the tab strip to drop the mark") { !stripShowsMark() }
+        // The tab on screen rings, then the second pane of a split out of sight: only
+        // the split is marked, and its tab shows it.
+        elsewhere.probeType("printf '\\a'; print -n RANG_$((40+2))\r")
+        try await waitFor("the visible tab to ring") { elsewhere.probeOutput.contains("RANG_42") }
+        asking.probeType("printf '\\a'\r")
+        try await waitFor("the next bell out of sight") { asking.pending != nil }
+        guard elsewhere.pending == nil else { throw KajoError("A bell marked the tab on screen.") }
+        guard deck.attention(tabOf: first) == "Terminal bell" else {
+            throw KajoError("The tab does not say why its second pane needs attention.")
+        }
+        try await waitFor("the tab strip to draw a split pane's mark") { stripShowsMark() }
+        deck.activate(first)
+        guard asking.pending == nil else { throw KajoError("Going to a tab that rang left its mark.") }
+        try await waitFor("the tab strip to drop the split pane's mark") { !stripShowsMark() }
+        print("PASS Kajo.app: a bell marks only a tab that is not showing, either pane of it, and clears when you go there.")
+#endif
+
         // A pane that sets a title and exits stays ended, whichever news arrives last.
         let ending = try openShell(try folder("ending"), workspace: try folder("ending"))
         try await started(ending)

@@ -85,11 +85,15 @@ pub struct Pane {
     pending: Option<Pending>,
 }
 
+/// What a bell says when you jump to it. The terminal rang; it did not say why.
+pub const BELL: &str = "Terminal bell";
+
 #[derive(Clone, Debug, Serialize)]
 struct Pending {
     order: u64,
     reason: String,
-    receipt: String,
+    /// The saved request in Return. A bell has none: there is nothing to answer.
+    receipt: Option<String>,
 }
 
 impl Pane {
@@ -125,7 +129,7 @@ impl Pane {
         }
     }
 
-    /// The reason of an attention request nobody has answered yet.
+    /// The reason of an attention request nobody has answered yet, or `BELL`.
     pub fn attention(&self) -> Option<&str> {
         self.pending.as_ref().map(|pending| pending.reason.as_str())
     }
@@ -279,7 +283,7 @@ pub struct TabView {
     pub name: Option<String>,
     /// The pane that takes focus when the tab is shown.
     pub preferred: PaneId,
-    /// A pane in this tab asked for attention.
+    /// A pane in this tab asked for attention, or rang while out of sight.
     pub attention: bool,
 }
 
@@ -294,7 +298,7 @@ pub struct PaneView {
     pub status_title: String,
     /// What Return calls this pane (`Deck::return_title`).
     pub return_title: String,
-    /// The reason of the attention request nobody has answered yet.
+    /// The reason of the attention request nobody has answered yet, or `BELL`.
     pub attention: Option<String>,
 }
 
@@ -482,6 +486,16 @@ impl Deck {
         self.focus_order.retain(|pane| *pane != id);
         self.focus_order.insert(0, id);
         self.active = Some(id);
+        // Its tab is on screen now, so a bell there has done its work. A tool's
+        // request stays until it is answered.
+        let shown = self.tab_index(id);
+        for index in 0..self.panes.len() {
+            if self.tab_index(self.panes[index].id) == shown {
+                self.panes[index]
+                    .pending
+                    .take_if(|pending| pending.receipt.is_none());
+            }
+        }
         true
     }
 
@@ -665,11 +679,15 @@ impl Deck {
             .iter_mut()
             .find(|pane| signal.matches(&pane.attention_token) && !pane.finished)
             .ok_or_else(|| Error::new("No open Kajo terminal matches this attention token."))?;
-        let order = pane.pending.as_ref().map_or(order, |pending| pending.order);
+        let order = pane
+            .pending
+            .as_ref()
+            .filter(|pending| pending.receipt.is_some())
+            .map_or(order, |pending| pending.order);
         pane.pending = Some(Pending {
             order,
             reason: signal.reason,
-            receipt: receipt.clone(),
+            receipt: Some(receipt.clone()),
         });
         Ok((
             pane.workspace.clone(),
@@ -678,6 +696,30 @@ impl Deck {
                 receipt: Some(receipt),
             },
         ))
+    }
+
+    /// The terminal bell rang in a pane. Mark it if its tab is out of sight, until
+    /// you go there. Any program can ring, so a bell only marks: it moves nothing,
+    /// is not saved, and never replaces a tool's request. Returns whether it marked.
+    pub fn bell(&mut self, id: PaneId) -> bool {
+        let shown = self.active.and_then(|active| self.tab_index(active));
+        if self.tab_index(id) == shown {
+            return false;
+        }
+        let order = self.attention_sequence + 1;
+        let Some(pane) = self
+            .pane_mut(id)
+            .filter(|pane| !pane.finished && pane.pending.is_none())
+        else {
+            return false;
+        };
+        pane.pending = Some(Pending {
+            order,
+            reason: BELL.into(),
+            receipt: None,
+        });
+        self.attention_sequence = order;
+        true
     }
 
     /// Resolve a live origin without replacing its pending attention. Review
@@ -712,13 +754,14 @@ impl Deck {
                 && pane
                     .pending
                     .as_ref()
-                    .is_some_and(|pending| pending.receipt == receipt)
+                    .is_some_and(|pending| pending.receipt.as_deref() == Some(receipt))
         }) {
             pane.pending = None;
         }
     }
 
-    /// Take the oldest outstanding request and activate its pane.
+    /// Take the oldest outstanding request, or with none left the oldest bell, and
+    /// activate its pane. Any program can ring, so a bell never goes ahead of a tool.
     pub fn next_attention(&mut self) -> Option<(PaneId, String)> {
         let pane = self
             .panes
@@ -727,10 +770,10 @@ impl Deck {
             .filter_map(|pane| {
                 pane.pending
                     .as_ref()
-                    .map(|pending| (pending.order, pane.id))
+                    .map(|pending| (pending.receipt.is_none(), pending.order, pane.id))
             })
             .min()
-            .map(|(_, id)| id)?;
+            .map(|(_, _, id)| id)?;
         let reason = self.pane_mut(pane)?.pending.take()?.reason;
         self.activate(pane);
         Some((pane, reason))
@@ -1120,6 +1163,99 @@ mod tests {
         assert_eq!(titles(&deck), ["Claude Code · repo"]);
         deck.set_program_title(id, "editing lib.rs");
         assert_eq!(titles(&deck), ["Claude Code · repo — editing lib.rs"]);
+    }
+
+    #[test]
+    fn a_bell_marks_only_a_tab_out_of_sight_until_you_go_there() {
+        let mut deck = Deck::default();
+        let quiet = deck.open(shell("/tmp/quiet")).unwrap();
+        let ringing = deck.open(shell("/tmp/ringing")).unwrap();
+        let beside = deck.open(split("/tmp/beside")).unwrap();
+
+        // Both panes of the tab on screen are in sight, whichever has focus.
+        assert!(!deck.bell(ringing) && !deck.bell(beside));
+        assert!(deck.view().tabs.iter().all(|tab| !tab.attention));
+        assert!(!deck.bell(999), "a pane the deck does not have");
+
+        deck.activate(quiet);
+        assert!(deck.bell(ringing) && deck.bell(beside));
+        assert_eq!(deck.active_id(), Some(quiet), "a bell does not move focus");
+        let marked: Vec<bool> = deck.view().tabs.iter().map(|tab| tab.attention).collect();
+        assert_eq!(marked, [false, true]);
+
+        // Showing the tab shows both panes, so neither has anything left to say.
+        deck.activate(ringing);
+        assert!(deck.view().tabs.iter().all(|tab| !tab.attention));
+        assert_eq!(deck.next_attention(), None);
+
+        // A bell from a program that then ends leaves no mark to jump to.
+        deck.activate(quiet);
+        assert!(deck.bell(ringing));
+        deck.finished(ringing);
+        assert!(!deck.bell(ringing));
+        assert_eq!(deck.next_attention(), None);
+    }
+
+    #[test]
+    fn a_bell_never_replaces_or_clears_a_request() {
+        let mut deck = Deck::default();
+        let asking = deck.open(shell("/tmp/asking")).unwrap();
+        let ringing = deck.open(shell("/tmp/ringing")).unwrap();
+        deck.open(shell("/tmp/here")).unwrap();
+
+        // A bell cannot take the place of what a tool said; a request replaces a bell.
+        deck.note_attention(signal(&deck, asking, "Review ready"), "r1".into())
+            .unwrap();
+        assert!(!deck.bell(asking));
+        assert_eq!(deck.pane(asking).unwrap().attention(), Some("Review ready"));
+        assert!(deck.bell(ringing));
+        deck.note_attention(signal(&deck, ringing, "Tests failed"), "r2".into())
+            .unwrap();
+        deck.activate(ringing);
+        assert_eq!(
+            deck.pane(ringing).unwrap().attention(),
+            Some("Tests failed"),
+            "going to the tab clears a bell, not a request"
+        );
+    }
+
+    #[test]
+    fn next_attention_answers_every_request_before_any_bell() {
+        let mut deck = Deck::default();
+        let noisy = deck.open(shell("/tmp/noisy")).unwrap();
+        let both = deck.open(shell("/tmp/both")).unwrap();
+        let asking = deck.open(shell("/tmp/asking")).unwrap();
+        let later = deck.open(shell("/tmp/later")).unwrap();
+        deck.open(shell("/tmp/here")).unwrap();
+
+        // Any program can ring, so ringing first must not decide where the keys go
+        // when a tool asks, nor move the pane's own later request up the queue.
+        assert!(deck.bell(noisy) && deck.bell(both));
+        deck.note_attention(signal(&deck, asking, "Review ready"), "r1".into())
+            .unwrap();
+        deck.note_attention(signal(&deck, both, "Tests failed"), "r2".into())
+            .unwrap();
+        assert!(deck.bell(later));
+
+        assert_eq!(deck.next_attention(), Some((asking, "Review ready".into())));
+        assert_eq!(deck.next_attention(), Some((both, "Tests failed".into())));
+        assert_eq!(deck.next_attention(), Some((noisy, BELL.into())));
+        assert_eq!(deck.next_attention(), Some((later, BELL.into())));
+        assert_eq!(deck.next_attention(), None);
+    }
+
+    #[test]
+    fn closing_panes_keeps_a_hidden_bell_and_clears_a_revealed_one() {
+        let mut deck = Deck::default();
+        let owner = deck.open(shell("/tmp/owner")).unwrap();
+        let beside = deck.open(split("/tmp/beside")).unwrap();
+        let here = deck.open(shell("/tmp/here")).unwrap();
+        assert!(deck.bell(beside));
+        deck.close(owner);
+        assert_eq!(deck.pane(beside).unwrap().attention(), Some(BELL));
+        // Closing the tab on screen shows the one that rang.
+        assert_eq!(deck.close(here), Some(beside));
+        assert_eq!(deck.pane(beside).unwrap().attention(), None);
     }
 
     #[test]

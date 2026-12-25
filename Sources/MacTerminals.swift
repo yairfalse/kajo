@@ -198,6 +198,8 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProc
     var onNaturalExit: ((String, UInt8?) -> Void)?
     /// The program set a title; the deck cleans and stores it.
     var onTitle: ((String) -> Void)?
+    /// The terminal bell rang.
+    var onBell: (() -> Void)?
     /// The process ended or never started.
     var onFinished: (() -> Void)?
     @Published var failure: String?
@@ -242,6 +244,7 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProc
 #endif
         terminal.font = InstrumentStyle.defaultFont()
         apply(preferences, palette: palette)
+        boundary.onBell = { [weak self] in self?.onBell?() }
         terminal.terminalDelegate = boundary
         terminal.processDelegate = self
         let firstOutput = OSAllocatedUnfairLock(initialState: false)
@@ -551,6 +554,12 @@ final class TerminalDeck: ObservableObject {
                 if let view = self.deck({ try DeckModel.setProgramTitle(session.paneID, title) }) { self.show(view) }
             }
         }
+        session.onBell = { [weak self, weak session] in
+            DispatchQueue.main.async {
+                guard let self, let session, self.byPane[session.paneID] === session else { return }
+                if let view = self.deck({ try DeckModel.bell(session.paneID) }) { self.show(view) }
+            }
+        }
         session.onFinished = { [weak self, weak session] in
             DispatchQueue.main.async {
                 guard let self, let session, self.byPane[session.paneID] === session else { return }
@@ -655,6 +664,13 @@ final class TerminalDeck: ObservableObject {
 
     func customTabName(for session: TerminalSession) -> String? {
         tab(of: session)?.name
+    }
+
+    /// Why the tab needs attention, for either of its panes; nil if it does not.
+    func attention(tabOf session: TerminalSession) -> String? {
+        guard let tab = tab(of: session), tab.attention else { return nil }
+        return [tab.owner, tab.split].compactMap { id in view.panes.first { $0.id == id }?.attention }
+            .joined(separator: " · ")
     }
 
     func returnTitle(for session: TerminalSession) -> String {

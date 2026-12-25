@@ -509,7 +509,8 @@ enum DeckModel {
         struct Pane: Decodable, Equatable {
             struct Pending: Decodable, Equatable {
                 let reason: String
-                let receipt: String
+                /// None for a terminal bell, which is not saved in Return.
+                let receipt: String?
             }
             let id: UInt64
             let attention_token: String
@@ -635,6 +636,9 @@ enum DeckModel {
     static func dismissAttention(workspace: String, source: ContextSource) throws -> View {
         try (send(Call(action: "dismiss_attention", workspace: workspace, context_source: source))
              as Reply<Nothing?>).view
+    }
+    static func bell(_ pane: UInt64) throws -> View {
+        try (send(Call(action: "bell", pane: pane)) as Reply<Bool>).view
     }
     static func nextAttention() throws -> Reply<Next?> { try send(Call(action: "next_attention")) }
     static func workspacePane(_ root: String) throws -> UInt64? {

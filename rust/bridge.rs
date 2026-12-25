@@ -374,6 +374,10 @@ pub(crate) enum DeckCall {
         context_source: context::Source,
     },
     NextAttention {},
+    /// The terminal bell rang in a pane.
+    Bell {
+        pane: PaneId,
+    },
     WorkspacePane {
         root: String,
     },
@@ -665,6 +669,7 @@ fn drive(call: DeckCall) -> Result<Value> {
         DeckCall::NextAttention {} => json!(deck
             .next_attention()
             .map(|(pane, reason)| json!({ "pane": pane, "reason": reason }))),
+        DeckCall::Bell { pane } => json!(deck.bell(pane)),
         DeckCall::WorkspacePane { root } => json!(deck.workspace_pane(&root)),
         DeckCall::PreviousWorkspacePane {} => json!(deck.previous_workspace_pane()),
         DeckCall::Layout { root, directories } => {
