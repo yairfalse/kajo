@@ -1,5 +1,6 @@
 import AppKit
 import Metal
+import os
 import SwiftTerm
 
 /// `kajo --deck-probe`: what the window does with the core's deck that the
@@ -12,6 +13,8 @@ import SwiftTerm
 extension KajoApp {
     @MainActor
     func runDeckProbe(_ window: NSWindow) {
+        // SwiftTerm draws nothing in a covered window, and one check needs a frame.
+        window.level = .floating
         window.orderFrontRegardless()
         Task { @MainActor in
             var result: Int32 = 0
@@ -43,7 +46,10 @@ extension KajoApp {
         func waitFor(_ description: String, _ condition: () -> Bool) async throws {
             let deadline = ContinuousClock.now.advanced(by: .seconds(8))
             while !condition() {
-                guard ContinuousClock.now < deadline else { throw KajoError("Timed out waiting for \(description).") }
+                guard ContinuousClock.now < deadline else {
+                    let visible = window.occlusionState.contains(.visible)
+                    throw KajoError("Timed out waiting for \(description).\(visible ? "" : " The window is off screen.")")
+                }
                 try await Task.sleep(for: .milliseconds(5))
             }
         }
@@ -220,29 +226,44 @@ extension KajoApp {
         print("PASS Kajo.app: Return names first and second panes, and the picker lists live workspaces by recent use.")
 
 #if !KAJO_NATIVE
-        // A tab out of sight holds no window-sized buffers. Its shell runs on, and shown
-        // again it has a picture behind the renderer from the start.
+        // A tab out of sight keeps its renderer for a moment, then holds no window-sized
+        // buffers. Its shell runs on, and shown again it draws with the same renderer.
         let behind = try openShell(try folder("behind"), workspace: try folder("behind"))
         try await started(behind)
         let fast = ProcessInfo.processInfo.environment["KAJO_RENDERER"] != "cpu" && MTLCreateSystemDefaultDevice() != nil
         try await waitFor("a new tab to draw") {
             behind.terminal.isUsingMetalRenderer == fast && behind.terminal.layer?.contents != nil
         }
+        let usual = MountedTerminal.releaseDelay
+        MountedTerminal.releaseDelay = 0.5
+        defer { MountedTerminal.releaseDelay = usual }
         let front = try openShell(try folder("front"), workspace: try folder("front"))
-        try await started(front)
+        try await waitFor("the tab to be hidden") { behind.terminal.window == nil }
+        deck.activate(behind)
+        try await waitFor("the tab to be shown") { behind.terminal.window != nil }
+        try await Task.sleep(for: .milliseconds(700))
+        guard behind.terminal.isUsingMetalRenderer == fast, behind.terminal.layer?.contents != nil else {
+            throw KajoError("A tab hidden only for a moment gave back its renderer or bitmap.")
+        }
+        deck.activate(front)
         try await waitFor("the hidden tab to give back its renderer and bitmap") {
             behind.terminal.window == nil && !behind.terminal.isUsingMetalRenderer && behind.terminal.layer?.contents == nil
         }
         behind.probeType("echo hidden$((40+2))\r")
         try await waitFor("output in the hidden tab") { output(behind).contains("hidden42") }
         deck.activate(behind)
-        try await waitFor("the hidden tab to draw again") {
-            behind.terminal.window != nil && behind.terminal.isUsingMetalRenderer == fast && !behind.terminal.needsDisplay
+        try await waitFor("the hidden tab's renderer to return") {
+            behind.terminal.window != nil && behind.terminal.isUsingMetalRenderer == fast && behind.terminal.layer?.contents != nil
         }
-        guard behind.terminal.layer?.contents != nil, output(behind).contains("hidden42") else {
-            throw KajoError("A tab shown again had no picture behind its renderer, or lost its output.")
+        // Core Graphics draws on the main thread; SwiftTerm's Metal frames complete off it.
+        let drawn = OSAllocatedUnfairLock(initialState: false)
+        TerminalView.onFramePresented = { if !(fast && Thread.isMainThread) { drawn.withLock { $0 = true } } }
+        defer { TerminalView.onFramePresented = nil }
+        behind.probeType("echo shown$((40+2))\r")
+        try await waitFor("a frame of new output in the tab shown again") {
+            output(behind).contains("shown42") && drawn.withLock { $0 }
         }
-        print("PASS Kajo.app: a hidden tab gives back its drawing buffers, keeps running, and draws again when shown.")
+        print("PASS Kajo.app: a tab that stays hidden gives back its drawing buffers, keeps running, and draws again when shown.")
 #endif
     }
 }

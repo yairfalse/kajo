@@ -22,6 +22,10 @@ enum TerminalEnvironment {
 }
 
 final class MountedTerminal: LocalProcessTerminalView {
+    /// How long a terminal out of sight keeps what draws it. Drawing it afresh holds up the
+    /// main thread, so moving back and forth between tabs should not have to.
+    static var releaseDelay: TimeInterval = 10
+    private var release: DispatchWorkItem?
     var onMount: (() -> Void)?
     var shouldFocusOnMount: (() -> Bool)?
     var onClick: (() -> Void)?
@@ -125,12 +129,11 @@ final class MountedTerminal: LocalProcessTerminalView {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        release?.cancel()
         guard window != nil else {
-            // Later, since a changing layout can take the view out and put it straight back.
-            DispatchQueue.main.async { [weak self] in
-                guard let self, self.window == nil else { return }
-                self.releaseDrawing()
-            }
+            let release = DispatchWorkItem { [weak self] in self?.releaseDrawing() }
+            self.release = release
+            DispatchQueue.main.asyncAfter(deadline: .now() + Self.releaseDelay, execute: release)
             return
         }
         DispatchQueue.main.async { [weak self] in
