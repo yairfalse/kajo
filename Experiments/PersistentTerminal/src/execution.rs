@@ -632,6 +632,15 @@ impl Direct {
     pub fn mouse(&mut self, button: u8, release: bool, x: u16, y: u16) -> Result<()> {
         self.idle()?.mouse(button, release.into(), x, y)
     }
+    /// Keep about this many rows above the screen. Fewer than before drops the
+    /// oldest at once.
+    #[cfg(target_os = "linux")]
+    pub fn keep_rows(&mut self, rows: usize) -> Result<()> {
+        // A view of dropped rows now shows others.
+        self.surface.valid = false;
+        self.inner.as_mut().unwrap().term.keep_rows(rows)
+    }
+
     /// Scroll the view by parts of a [`ROW`], up when negative. True if it
     /// moved. Works after the shell has ended, because it sends nothing.
     #[cfg(target_os = "linux")]

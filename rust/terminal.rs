@@ -59,7 +59,7 @@ struct Pane {
     launcher: Rc<Cell<Option<(i32, u64)>>>,
     /// Owns the shell; dropping it closes the terminal.
     #[cfg(feature = "ghostty-pane")]
-    _ghostty: Option<kajo_gtk_pane::Pane>,
+    ghostty: Option<kajo_gtk_pane::Pane>,
 }
 
 /// What draws a new pane.
@@ -641,7 +641,7 @@ impl Deck {
             child_pid: child_pid.clone(),
             launcher: launcher.clone(),
             #[cfg(feature = "ghostty-pane")]
-            _ghostty: ghostty,
+            ghostty,
         });
         let index = if let Some(index) = self.widget.page_num(&page) {
             if let Some(tabs) = self.widget.tab_label(&page).and_downcast::<gtk::Box>() {
@@ -852,8 +852,8 @@ impl Deck {
         );
     }
 
-    /// Start a shell drawn by Ghostty. It has no search, themes, font
-    /// settings or scrollback yet.
+    /// Start a shell drawn by Ghostty. It has no search, themes or font
+    /// settings yet.
     #[cfg(feature = "ghostty-pane")]
     fn ghostty_pane(&self, run: Run) -> Result<kajo_gtk_pane::Pane> {
         use kajo_gtk_pane::{Event, Pane, Source};
@@ -898,6 +898,7 @@ impl Deck {
             }
         })
         .map_err(|error| Error::new(format!("Could not open a Ghostty pane: {error}")))?;
+        pane.set_scrollback_lines(self.preferences.borrow().scrollback_lines);
         pane.widget().add_css_class("kajo-screen");
         Ok(pane)
     }
@@ -1227,6 +1228,10 @@ impl Deck {
         for pane in self.panes.borrow().iter() {
             if let Some(terminal) = pane.terminal.upgrade() {
                 screen::apply(&terminal, &preferences);
+            }
+            #[cfg(feature = "ghostty-pane")]
+            if let Some(ghostty) = &pane.ghostty {
+                ghostty.set_scrollback_lines(preferences.scrollback_lines);
             }
         }
         if let Some(callback) = self.on_appearance.borrow().as_ref() {

@@ -95,6 +95,12 @@ impl Pane {
         self.area.grab_focus();
     }
 
+    /// Keep about this many rows of earlier output in a local shell, 512 KiB
+    /// until this is called. A host decides for its own shells.
+    pub fn set_scrollback_lines(&self, lines: u32) {
+        self.tx.offer(Input::Keep(lines));
+    }
+
     /// Call once the pane is on screen.
     #[cfg(feature = "wayland-preview")]
     pub fn start_preview(&self) {
@@ -142,6 +148,8 @@ enum Input {
     Resize(u16, u16),
     /// Parts of a `ROW` to move the view, up when negative.
     Scroll(i32),
+    /// How many rows to keep above the screen.
+    Keep(u32),
 }
 
 // Batch adjacent text only. Keys must be encoded using the terminal mode
@@ -192,12 +200,15 @@ struct Inbox {
     resize: Option<(u16, u16)>,
     /// Sends nothing to the program, so it need not wait behind keys.
     scroll: Option<i32>,
+    keep: Option<u32>,
     report: Report,
 }
 
 impl Inbox {
     fn ready(&self) -> bool {
-        self.scroll.is_some() || self.pending.front().is_some_and(|event| !event.waiting())
+        self.keep.is_some()
+            || self.scroll.is_some()
+            || self.pending.front().is_some_and(|event| !event.waiting())
     }
 
     fn finish_paste(&mut self, bytes: Option<Vec<u8>>) -> bool {
@@ -249,6 +260,10 @@ impl Inbox {
     }
 
     fn offer(&mut self, input: Input) -> bool {
+        if let Input::Keep(rows) = input {
+            self.keep = Some(rows);
+            return true;
+        }
         if let Input::Scroll(rows) = input {
             // Turns of the wheel add up while the worker is busy.
             self.scroll = Some(self.scroll.unwrap_or(0).saturating_add(rows));
@@ -362,7 +377,9 @@ impl Inbox {
         if !self.ready() {
             return Ok(None);
         }
-        let next = if let Some(rows) = self.scroll.take() {
+        let next = if let Some(rows) = self.keep.take() {
+            Input::Keep(rows)
+        } else if let Some(rows) = self.scroll.take() {
             Input::Scroll(rows)
         } else {
             let next = self.pending.pop_front().unwrap();
@@ -412,7 +429,7 @@ fn attached(host: &mut Hosted, rx: Inputs, latest: Latest, mut socket: UnixStrea
                 Some(Input::Paste(text)) => host.paste(&text)?,
                 Some(Input::Text(text)) => host.text(&text)?,
                 // The host keeps the scrollback. Its view cannot move yet.
-                Some(Input::Scroll(_)) | None => (),
+                Some(Input::Scroll(_) | Input::Keep(_)) | None => (),
             }
         }
     }
@@ -493,8 +510,12 @@ fn serve(mut direct: Direct, rx: Inputs, latest: Latest, mut socket: UnixStream)
         let rows = match next {
             Some(Input::Scroll(rows)) => rows,
             Some(Input::Text(_) | Input::Paste(_) | Input::Key(_)) => i32::MAX,
-            Some(Input::Resize(..)) | None => 0,
+            Some(Input::Resize(..) | Input::Keep(_)) | None => 0,
         };
+        if let Some(Input::Keep(rows)) = next {
+            direct.keep_rows(rows as usize)?;
+            dirty = true;
+        }
         if rows != 0 && direct.scroll(rows)? {
             dirty = true;
             interactive = true;
@@ -520,7 +541,7 @@ fn serve(mut direct: Direct, rx: Inputs, latest: Latest, mut socket: UnixStream)
                             suffix = text;
                             offset = 0;
                         }
-                        Some(Input::Scroll(_)) | None => (),
+                        Some(Input::Scroll(_) | Input::Keep(_)) | None => (),
                     }
                 }
                 if offset < suffix.len() {
@@ -2986,6 +3007,42 @@ fn typing_stops_a_glide() {
     assert!(!viewer.glide.get().done());
     viewer.offer(Input::Text(b"x".to_vec()));
     assert!(viewer.glide.get().done());
+}
+
+#[test]
+fn the_number_of_rows_to_keep_can_change_while_a_shell_runs() {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args([
+        "-c",
+        "stty -echo; read a; seq 30000; printf FULL; read b; seq 200; printf OFF; read c",
+    ]);
+    let (viewer, socket) = Viewer::pair().unwrap();
+    let latest = Latest::default();
+    let (rx, output) = (viewer.input.clone(), latest.clone());
+    let worker = std::thread::spawn(move || drive(cmd, rx, output, socket));
+    let rows = || latest.lock().unwrap().as_ref().map_or(0, |f| f.meta[8]);
+    let wait = |test: &dyn Fn(u16) -> bool| {
+        let until = std::time::Instant::now() + Duration::from_secs(3);
+        while !test(rows()) {
+            assert!(std::time::Instant::now() < until, "{} rows", rows());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    assert!(viewer.offer(Input::Keep(10_000)));
+    assert!(viewer.offer(Input::Text(vec![b'\n'])));
+    wait_for(&latest, "FULL");
+    wait(&|rows| (9000..12_000).contains(&rows));
+    // Fewer rows go at once, under a view that shows them.
+    assert!(viewer.offer(Input::Scroll(i32::MIN)));
+    assert!(viewer.offer(Input::Keep(2000)));
+    wait(&|rows| (1000..4000).contains(&rows));
+    // None at all leaves nothing to scroll to.
+    assert!(viewer.offer(Input::Keep(0)));
+    assert!(viewer.offer(Input::Text(vec![b'\n'])));
+    wait_for(&latest, "OFF");
+    wait(&|rows| rows == 0);
+    viewer.socket.shutdown(Shutdown::Both).unwrap();
+    worker.join().unwrap().unwrap();
 }
 
 #[test]
