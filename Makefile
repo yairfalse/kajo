@@ -250,15 +250,16 @@ build: $(CLI) $(GIT_PLUGIN) $(WORKFLOW_PLUGIN) .build/kajo-desktop
 run: build
 	.build/kajo-desktop
 
-# Experimental: the same app with a New Ghostty Shell command. It has its own
+# Experimental: the same app with Ghostty and lasting shells. It has its own
 # folder and profile, and is never installed or packaged.
 .PHONY: ghostty-desktop run-ghostty
 GHOSTTY_DESKTOP = $(abspath .build)/ghostty-linux
 ghostty-desktop: $(CLI) $(GIT_PLUGIN) $(WORKFLOW_PLUGIN)
 	@test -n "$(KAJO_VT_LIB_DIR)" || { echo 'Set KAJO_VT_LIB_DIR to the pinned library directory (see docs/terminal.md).' >&2; exit 2; }
 	$(CARGO) rustc --locked --release --features ghostty-pane --bin kajo-desktop -- -C 'link-arg=-Wl,-rpath,$$ORIGIN'
+	$(CARGO) rustc --locked --release --manifest-path Experiments/PersistentTerminal/Cargo.toml --bin kajo-host -- -C 'link-arg=-Wl,-rpath,$$ORIGIN'
 	install -d "$(GHOSTTY_DESKTOP)"
-	install -m 755 "$(CARGO_TARGET_DIR)/release/kajo-desktop" $(CLI) $(GIT_PLUGIN) $(WORKFLOW_PLUGIN) "$(GHOSTTY_DESKTOP)/"
+	install -m 755 "$(CARGO_TARGET_DIR)/release/kajo-desktop" "$(CARGO_TARGET_DIR)/release/kajo-host" $(CLI) $(GIT_PLUGIN) $(WORKFLOW_PLUGIN) "$(GHOSTTY_DESKTOP)/"
 	install -m 755 "$(KAJO_VT_LIB_DIR)/libghostty-vt.so" "$(GHOSTTY_DESKTOP)/libghostty-vt.so.1"
 
 run-ghostty: ghostty-desktop

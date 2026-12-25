@@ -216,6 +216,29 @@ lines to keep, as for VTE shells, and a change reaches open tabs at once.
 Ghostty drops old lines in blocks, so the number is not exact. The standalone
 pane keeps 512 KiB.
 
+### Lasting shells in the Linux app
+
+`make run-ghostty` also adds **New Lasting Shell**. Its program keeps running
+when you close the tab or Kajo, and when Kajo crashes. **Open Lasting Shell**
+lists the ones still there and opens one with its screen as it is now. Kajo
+says when it starts if any are waiting. Closing Kajo does not ask about them,
+because it does not end them. To end one, exit its shell; the tab keeps the
+last screen and Kajo clears the rest away. `kajo terminal stop HANDLE` ends one
+from outside.
+
+`kajo-host` beside the app owns these shells, one process each, in the same
+catalogue as `kajo terminal`: every profile sees the same list. They do not
+survive a restart of the computer, and logging out may end them. One window
+controls a shell at a time.
+
+A lasting tab keeps the name of the folder it started in. It does not follow
+the shell's directory or title, does not report a bell, and cannot scroll back
+yet. Its shell starts with a clean environment, so `kajo attention` and
+`kajo review` do not work in it. A saved workspace reopens it as a VTE shell.
+
+`rust/lasting.rs` starts, lists and forgets lasting shells for either desktop.
+The macOS app does not use it yet.
+
 The view glides: it follows fingers on a touchpad and rolls on after a flick,
 and the wheel and the page keys end on a whole row. With animations turned off
 in the desktop settings, it moves at once. New output leaves the view where it

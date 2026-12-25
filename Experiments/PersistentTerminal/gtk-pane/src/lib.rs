@@ -38,8 +38,7 @@ impl Source {
     }
 }
 
-/// What a pane tells its owner, from a GTK callback on the main thread. Attached
-/// states can repeat.
+/// What a pane tells its owner, from a GTK callback on the main thread.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
     /// A local shell started, with its process ID.
@@ -177,11 +176,17 @@ struct Report {
     title: Option<String>,
     bell: bool,
     exited: Option<Option<u8>>,
+    /// `Hosted`, `ReadOnly` or `Ended`, for an attached pane.
+    attached: Option<Event>,
 }
 
 impl Report {
     fn is_empty(&self) -> bool {
-        self.started.is_none() && self.title.is_none() && !self.bell && self.exited.is_none()
+        self.started.is_none()
+            && self.title.is_none()
+            && !self.bell
+            && self.exited.is_none()
+            && self.attached.is_none()
     }
 
     fn events(self) -> impl Iterator<Item = Event> {
@@ -190,6 +195,7 @@ impl Report {
             self.title.map(Event::Title),
             self.bell.then_some(Event::Bell),
             self.exited.map(Event::Exited),
+            self.attached,
         ]
         .into_iter()
         .flatten()
@@ -408,6 +414,7 @@ thread_local!(static TURNS: Cell<usize> = const { Cell::new(0) });
 thread_local!(static CUTS: Cell<usize> = const { Cell::new(0) });
 
 fn attached(host: &mut Hosted, rx: Inputs, latest: Latest, mut socket: UnixStream) -> Result<()> {
+    let mut told = None;
     while host.wait_for_activity(socket.as_fd())? {
         if let Some(mut frame) = host.read_frame()? {
             if let Some(message) = frame.notice.take() {
@@ -421,7 +428,20 @@ fn attached(host: &mut Hosted, rx: Inputs, latest: Latest, mut socket: UnixStrea
                     Access::ReadOnly
                 };
             }
-            if !publish(&latest, &mut socket, frame, false)? || ended {
+            // Not from the draw function: a background tab is never drawn.
+            let state = if ended {
+                Event::Ended
+            } else if frame.read_only {
+                Event::ReadOnly
+            } else {
+                Event::Hosted
+            };
+            let mut report = false;
+            if told.as_ref() != Some(&state) {
+                told = Some(state.clone());
+                report = rx.lock().unwrap().tell(|r| r.attached = Some(state));
+            }
+            if !publish(&latest, &mut socket, frame, report)? || ended {
                 return Ok(());
             }
         }
@@ -3311,18 +3331,8 @@ fn open(source: Source, notify: impl Fn(Event) + 'static) -> Result<Pane> {
             if let Some(cut) = cut {
                 if hosted {
                     let mut queue = input.lock().unwrap();
-                    if cut.read_only || queue.access == Access::Connecting {
-                        if !cut.read_only {
-                            queue.access = Access::Writable;
-                        }
-                        drop(queue);
-                        notify(if cut.ended {
-                            Event::Ended
-                        } else if cut.read_only {
-                            Event::ReadOnly
-                        } else {
-                            Event::Hosted
-                        });
+                    if !cut.read_only && queue.access == Access::Connecting {
+                        queue.access = Access::Writable;
                     }
                 }
                 im.set_cursor_location(&gdk::Rectangle::new(

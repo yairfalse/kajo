@@ -202,7 +202,15 @@ pub(crate) fn wire_plugins(
                 .chain(
                     entries
                         .iter()
-                        .filter(|entry| !plugins_only && entry.id == "builtin.new-ghostty-shell")
+                        .filter(|entry| {
+                            !plugins_only
+                                && matches!(
+                                    entry.id.as_str(),
+                                    "builtin.new-ghostty-shell"
+                                        | "builtin.new-lasting-shell"
+                                        | "builtin.open-lasting-shell"
+                                )
+                        })
                         .cloned()
                         .map(|mut entry| {
                             entry.bindable = false;

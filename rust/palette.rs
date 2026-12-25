@@ -77,6 +77,7 @@ pub enum Mode {
     Commands,
     Plugins,
     Repositories,
+    LastingShells,
 }
 
 impl Mode {
@@ -85,6 +86,7 @@ impl Mode {
             Self::Commands => "Run a command",
             Self::Plugins => "Search plugin commands",
             Self::Repositories => "Git Graph · choose a repository",
+            Self::LastingShells => "Open a lasting shell",
         }
     }
 }

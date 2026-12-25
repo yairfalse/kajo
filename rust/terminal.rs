@@ -60,6 +60,9 @@ struct Pane {
     /// Owns the shell; dropping it closes the terminal.
     #[cfg(feature = "ghostty-pane")]
     ghostty: Option<kajo_gtk_pane::Pane>,
+    /// The host's name for the shell in a lasting pane.
+    #[cfg(feature = "ghostty-pane")]
+    lasting: Option<String>,
 }
 
 /// What draws a new pane.
@@ -67,6 +70,9 @@ enum Engine {
     Vte,
     #[cfg(feature = "ghostty-pane")]
     Ghostty,
+    /// Ghostty drawing a shell that a host owns, by its handle.
+    #[cfg(feature = "ghostty-pane")]
+    Lasting(String),
 }
 
 /// What a new pane runs, and where its process is reported.
@@ -120,6 +126,7 @@ impl WorkspaceLayout {
             workspace: Some(self.root.clone()),
             agent: None,
             split,
+            lasting: false,
         }
     }
 }
@@ -478,6 +485,7 @@ impl Deck {
             workspace: None,
             agent: Some(tool.label().to_owned()),
             split: None,
+            lasting: false,
         };
         self.start(window, open, status, tool.launch_args(context, task)?, None)
     }
@@ -511,6 +519,7 @@ impl Deck {
             workspace: inherited.workspace,
             agent: None,
             split,
+            lasting: false,
         })
     }
 
@@ -580,12 +589,21 @@ impl Deck {
         };
         let (child_pid, launcher) = (run.child_pid.clone(), run.launcher.clone());
         #[cfg(feature = "ghostty-pane")]
+        let lasting = match &engine {
+            Engine::Lasting(handle) => Some(handle.clone()),
+            _ => None,
+        };
+        #[cfg(feature = "ghostty-pane")]
         let mut ghostty = None;
         let (terminal, waiting): (gtk::Widget, _) = match engine {
             Engine::Vte => (self.vte_screen().upcast(), Some(run)),
             #[cfg(feature = "ghostty-pane")]
-            Engine::Ghostty => {
-                let pane = match self.ghostty_pane(run) {
+            Engine::Ghostty | Engine::Lasting(_) => {
+                let opened = match engine {
+                    Engine::Lasting(handle) => self.lasting_pane(run, handle),
+                    _ => self.ghostty_pane(run),
+                };
+                let pane = match opened {
                     Ok(pane) => pane,
                     Err(error) => {
                         self.model.borrow_mut().close(id);
@@ -641,6 +659,8 @@ impl Deck {
             launcher: launcher.clone(),
             #[cfg(feature = "ghostty-pane")]
             ghostty,
+            #[cfg(feature = "ghostty-pane")]
+            lasting,
         });
         let index = if let Some(index) = self.widget.page_num(&page) {
             if let Some(tabs) = self.widget.tab_label(&page).and_downcast::<gtk::Box>() {
@@ -699,7 +719,7 @@ impl Deck {
                     .model
                     .borrow()
                     .pane(id)
-                    .is_some_and(|pane| !pane.finished);
+                    .is_some_and(|pane| !pane.finished && !pane.lasting);
                 let button = button.clone();
                 button.set_sensitive(false);
                 glib::spawn_future_local(async move {
@@ -901,7 +921,7 @@ impl Deck {
                         }
                     }
                 }
-                // Only a pane attached to a host sends these.
+                // Only `lasting_pane` gets these.
                 Event::Hosted | Event::ReadOnly | Event::Ended | Event::Detach => (),
             }
         })
@@ -909,6 +929,117 @@ impl Deck {
         pane.set_scrollback_lines(self.preferences.borrow().scrollback_lines);
         pane.widget().add_css_class("kajo-screen");
         Ok(pane)
+    }
+
+    /// Draw a shell that a host owns. Closing the pane only lets go of it.
+    #[cfg(feature = "ghostty-pane")]
+    fn lasting_pane(&self, run: Run, handle: String) -> Result<kajo_gtk_pane::Pane> {
+        use kajo_gtk_pane::{Event, Pane, Source};
+        let deck = self.downgrade();
+        let id = run.id;
+        let connected = Cell::new(false);
+        let source = Source::Attached(handle.clone());
+        let pane = Pane::open(source, move |event| {
+            let Some(deck) = deck.upgrade() else {
+                return;
+            };
+            let say = |text: &str| {
+                if let Some(status) = run.status.upgrade() {
+                    status.set_text(text);
+                }
+            };
+            match event {
+                Event::Hosted => connected.set(true),
+                Event::ReadOnly => {
+                    connected.set(true);
+                    say("This lasting shell is read-only now. Close the tab and open it again to type.");
+                }
+                Event::Ended => {
+                    connected.set(true);
+                    deck.exited(id, &run.workspace, None);
+                    // The tab keeps the last screen, so the host need not.
+                    let handle = handle.clone();
+                    std::thread::spawn(move || {
+                        let _ = kajo::lasting::host()
+                            .and_then(|host| kajo::lasting::forget(&host, &handle));
+                    });
+                }
+                Event::Detach => {
+                    // A pane must not be dropped inside its own callback.
+                    glib::idle_add_local_once(move || deck.close_pane(id));
+                }
+                Event::Finished => {
+                    let live = {
+                        let model = deck.model.borrow();
+                        model.pane(id).is_some_and(|pane| !pane.finished)
+                    };
+                    if live {
+                        deck.model.borrow_mut().failed(id);
+                        deck.render();
+                        say(if connected.get() {
+                            "Lost the lasting shell. It may still be running: try Open Lasting Shell."
+                        } else {
+                            "Could not open the lasting shell. It may be open in another window."
+                        });
+                    }
+                }
+                Event::Started(_) | Event::Title(_) | Event::Bell | Event::Exited(_) => (),
+            }
+        })
+        .map_err(|error| Error::new(format!("Could not open a lasting shell: {error}")))?;
+        pane.widget().add_css_class("kajo-screen");
+        Ok(pane)
+    }
+
+    /// Show the tab that already has this lasting shell, if one does.
+    #[cfg(feature = "ghostty-pane")]
+    pub fn show_lasting(&self, handle: &str) -> bool {
+        let terminal = self
+            .panes
+            .borrow()
+            .iter()
+            .filter(|pane| pane.lasting.as_deref() == Some(handle))
+            .find(|pane| {
+                let model = self.model.borrow();
+                model.pane(pane.id).is_some_and(|pane| !pane.finished)
+            })
+            .and_then(|pane| pane.terminal.upgrade());
+        if let Some(terminal) = &terminal {
+            self.activate(terminal);
+        }
+        terminal.is_some()
+    }
+
+    /// Where a new shell starts: as the active pane, or at home.
+    #[cfg(feature = "ghostty-pane")]
+    pub fn here(&self) -> Result<Open> {
+        self.inherited(None)
+    }
+
+    #[cfg(feature = "ghostty-pane")]
+    pub fn open_lasting(
+        &self,
+        window: &gtk::ApplicationWindow,
+        status: &gtk::Label,
+        (handle, name): (String, &str),
+        open: Open,
+    ) -> Result<()> {
+        let open = Open {
+            lasting: true,
+            ..open
+        };
+        let engine = Engine::Lasting(handle.clone());
+        self.start_in(engine, window, open, status, Vec::new(), None)?;
+        let id = self
+            .panes
+            .borrow()
+            .iter()
+            .find(|pane| pane.lasting.as_deref() == Some(&*handle))
+            .map(|pane| pane.id);
+        if let Some(id) = id {
+            self.titled(id, name);
+        }
+        Ok(())
     }
 
     fn focused(&self, id: PaneId, terminal: &gtk::Widget) {

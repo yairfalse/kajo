@@ -290,7 +290,7 @@ pub(crate) fn open(app: &gtk::Application, server: Server, path: PathBuf, data: 
         &chrome.controls,
         &chrome.pinned,
         &host,
-        bench.commands(),
+        bench.commands(&chrome.palette),
     );
     window.connect_close_request({
         let deck = bench.deck.clone();
@@ -329,6 +329,8 @@ pub(crate) fn open(app: &gtk::Application, server: Server, path: PathBuf, data: 
     if let Err(error) = bench.deck.open_initial(&window, &bench.panel.status) {
         bench.panel.status.set_text(&safe(&error.to_string()));
     }
+    #[cfg(feature = "ghostty-pane")]
+    bench.mention_lasting_shells();
 }
 
 impl Workshop {
@@ -609,6 +611,127 @@ impl Workshop {
                 self.status(&error.to_string());
             }
         }
+    }
+
+    /// Start a shell that goes on running when its tab or Kajo closes.
+    #[cfg(feature = "ghostty-pane")]
+    fn new_lasting_shell(&self) {
+        use kajo::lasting;
+        let open = match self.deck.here() {
+            Ok(open) => open,
+            Err(error) => return self.status(&error.to_string()),
+        };
+        self.status("Starting a lasting shell…");
+        let bench = self.clone();
+        glib::spawn_future_local(async move {
+            let directory = open.directory.clone();
+            let name = lasting::name_for(&directory);
+            let started = {
+                let name = name.clone();
+                gio::spawn_blocking(move || lasting::create(&lasting::host()?, &name, &directory))
+                    .await
+                    .unwrap_or_else(|_| Err(kajo::Error::new("Could not start the shell.")))
+            };
+            bench.open_lasting(started.map(|handle| (handle, name)), open);
+        });
+    }
+
+    #[cfg(feature = "ghostty-pane")]
+    fn open_lasting(&self, shell: kajo::Result<(String, String)>, open: kajo::deck::Open) {
+        let Some(window) = self.window() else {
+            return;
+        };
+        let opened = shell.and_then(|(handle, name)| {
+            let status = &self.panel.status;
+            self.deck
+                .open_lasting(&window, status, (handle, &name), open)
+        });
+        self.status(&opened.map_or_else(|error| error.to_string(), |()| String::new()));
+    }
+
+    /// Choose one of the lasting shells to open in a tab.
+    #[cfg(feature = "ghostty-pane")]
+    fn choose_lasting_shell(&self, palette: &Rc<palette::Palette>) {
+        use kajo::lasting::{self, State};
+        let mode = palette::Mode::LastingShells;
+        let token = palette.show_loading(mode, Vec::new(), None, "Looking for lasting shells…");
+        let (bench, palette) = (self.clone(), palette.clone());
+        glib::spawn_future_local(async move {
+            let found = gio::spawn_blocking(|| lasting::list(&lasting::host()?))
+                .await
+                .unwrap_or_else(|_| Err(kajo::Error::new("Could not list lasting shells.")));
+            let found = match found {
+                Ok(found) if !found.shells.is_empty() => found,
+                other => {
+                    palette.dismiss();
+                    return bench.status(&match other {
+                        Err(error) => error.to_string(),
+                        Ok(found) if found.unclear > 0 => {
+                            "Kajo could not read its lasting shells. They may still be running."
+                                .into()
+                        }
+                        Ok(_) => "No lasting shells are running.".into(),
+                    });
+                }
+            };
+            let entries = found.shells.into_iter().map(|shell| {
+                let state = match (shell.state, shell.in_use) {
+                    (State::Ended, _) => "ended",
+                    (State::Running, true) => "open now",
+                    (State::Running, false) => "running",
+                };
+                let detail = safe(&format!("{state} · {}", shell.directory));
+                let (id, title) = (shell.handle.clone(), safe(&shell.name));
+                let bench = bench.clone();
+                palette::Entry::new(&title, &detail, move || {
+                    bench.return_to_lasting(shell.clone());
+                })
+                .choice(&id)
+            });
+            palette.fill(token, entries.collect());
+        });
+    }
+
+    #[cfg(feature = "ghostty-pane")]
+    fn return_to_lasting(&self, shell: kajo::lasting::Shell) {
+        if self.deck.show_lasting(&shell.handle) {
+            return;
+        }
+        let bench = self.clone();
+        glib::spawn_future_local(async move {
+            let directory = shell.directory.clone();
+            let worktree =
+                gio::spawn_blocking(move || kajo::resolve_worktree(Path::new(&directory)).ok())
+                    .await
+                    .ok()
+                    .flatten();
+            let open = kajo::deck::Open {
+                directory: shell.directory,
+                worktree,
+                ..Default::default()
+            };
+            bench.open_lasting(Ok((shell.handle, shell.name)), open);
+        });
+    }
+
+    /// Say so when shells outlived the last window.
+    #[cfg(feature = "ghostty-pane")]
+    fn mention_lasting_shells(&self) {
+        use kajo::lasting;
+        let bench = self.clone();
+        glib::spawn_future_local(async move {
+            let found = gio::spawn_blocking(|| lasting::list(&lasting::host()?)).await;
+            let Ok(Ok(found)) = found else {
+                return;
+            };
+            let waiting = found.shells.iter().filter(|shell| !shell.in_use).count();
+            if waiting > 0 && bench.panel.status.text().is_empty() {
+                bench.status(&match waiting {
+                    1 => "1 lasting shell is waiting: Open Lasting Shell.".into(),
+                    count => format!("{count} lasting shells are waiting: Open Lasting Shell."),
+                });
+            }
+        });
     }
 
     fn split(&self, stacked: bool) {
@@ -1045,7 +1168,9 @@ impl Workshop {
 
     /// The built-in commands this desktop implements, for the palette and
     /// the registry; plugins and Git Graph join them in `wire_plugins`.
-    fn commands(&self) -> Vec<palette::Entry> {
+    fn commands(&self, palette: &Rc<palette::Palette>) -> Vec<palette::Entry> {
+        #[cfg(not(feature = "ghostty-pane"))]
+        let _ = palette;
         let mut entries: Vec<palette::Entry> = command_table()
             .into_iter()
             .map(|(id, action)| {
@@ -1055,15 +1180,36 @@ impl Workshop {
             .collect();
         entries.extend(self.navigation.commands());
         #[cfg(feature = "ghostty-pane")]
-        entries.push({
-            let bench = self.clone();
+        entries.extend(self.ghostty_commands(palette));
+        entries
+    }
+
+    #[cfg(feature = "ghostty-pane")]
+    fn ghostty_commands(&self, palette: &Rc<palette::Palette>) -> [palette::Entry; 3] {
+        let bench = [self.clone(), self.clone(), self.clone()];
+        let [ghostty, new, open] = bench;
+        let palette = Rc::downgrade(palette);
+        [
             palette::Entry::new(
                 "New Ghostty Shell",
                 "Experimental: open a shell drawn by Ghostty in a new tab",
-                move || bench.new_ghostty_shell(),
-            )
-        });
-        entries
+                move || ghostty.new_ghostty_shell(),
+            ),
+            palette::Entry::new(
+                "New Lasting Shell",
+                "Experimental: a shell that keeps running when Kajo closes",
+                move || new.new_lasting_shell(),
+            ),
+            palette::Entry::new(
+                "Open Lasting Shell",
+                "Experimental: return to a shell that is still running",
+                move || {
+                    if let Some(palette) = palette.upgrade() {
+                        open.choose_lasting_shell(&palette);
+                    }
+                },
+            ),
+        ]
     }
 }
 
