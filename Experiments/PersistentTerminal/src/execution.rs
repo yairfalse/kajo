@@ -426,6 +426,11 @@ impl Direct {
     pub fn title(&self) -> Result<std::borrow::Cow<'_, str>> {
         self.inner.as_ref().unwrap().term.title()
     }
+    /// Whether the terminal bell rang since the last call.
+    #[cfg(target_os = "linux")]
+    pub fn take_bell(&mut self) -> bool {
+        self.inner.as_mut().unwrap().term.take_bell()
+    }
     pub fn ended(&self) -> bool {
         self.inner.as_ref().unwrap().eof
     }

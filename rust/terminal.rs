@@ -281,7 +281,7 @@ impl Deck {
                 }
             }
             if let Some(mark) = pane.mark.upgrade() {
-                show_attention(&mark, state.attention().is_some() && !state.finished);
+                show_attention(&mark, state.attention().filter(|_| !state.finished));
             }
         }
         let mut split = false;
@@ -604,7 +604,6 @@ impl Deck {
         let mark = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         mark.add_css_class("kajo-attention");
         mark.set_valign(gtk::Align::Center);
-        mark.set_tooltip_text(Some("Needs attention"));
         mark.set_visible(false);
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 5);
         row.append(&label);
@@ -791,6 +790,14 @@ impl Deck {
                 }
             }
         });
+        terminal.connect_bell({
+            let deck = self.downgrade();
+            move |_| {
+                if let Some(deck) = deck.upgrade() {
+                    deck.rang(id);
+                }
+            }
+        });
         terminal.connect_child_exited({
             let deck = self.downgrade();
             move |terminal, status| {
@@ -875,6 +882,7 @@ impl Deck {
             match event {
                 Event::Started(pid) => run.child_pid.set(i32::try_from(pid).ok()),
                 Event::Title(title) => deck.titled(id, &title),
+                Event::Bell => deck.rang(id),
                 Event::Exited(code) => deck.exited(id, &run.workspace, code),
                 Event::Finished => {
                     let started = run.child_pid.get().is_some();
@@ -917,6 +925,14 @@ impl Deck {
             model.pane(id).is_some_and(|pane| !pane.finished) && model.set_program_title(id, title)
         };
         if changed {
+            self.render();
+        }
+    }
+
+    /// The terminal bell rang. The model decides whether that marks the tab.
+    fn rang(&self, id: PaneId) {
+        let marked = self.model.borrow_mut().bell(id);
+        if marked {
             self.render();
         }
     }
@@ -1466,12 +1482,15 @@ impl WeakDeck {
 }
 
 /// Show or clear a tab's attention square. Colour is never the only cue:
-/// the square is a shape, and the tab carries the words for assistive tools.
-fn show_attention(mark: &gtk::Box, pending: bool) {
-    mark.set_visible(pending);
+/// the square is a shape, its tooltip says what asked, and the tab carries the
+/// same words for assistive tools.
+fn show_attention(mark: &gtk::Box, reason: Option<&str>) {
+    mark.set_visible(reason.is_some());
+    mark.set_tooltip_text(reason);
     if let Some(tab) = mark.parent() {
-        if pending {
-            tab.update_property(&[gtk::accessible::Property::Description("Needs attention")]);
+        if let Some(reason) = reason {
+            let words = format!("Needs attention: {reason}");
+            tab.update_property(&[gtk::accessible::Property::Description(&words)]);
         } else {
             tab.reset_property(gtk::AccessibleProperty::Description);
         }
@@ -1777,6 +1796,83 @@ mod tests {
             }
             assert!(deck.source_route(&terminal).is_none());
             window.close();
+        });
+    }
+
+    #[test]
+    fn a_bell_marks_a_tab_out_of_sight_until_it_is_shown() {
+        gtk::test_synced(|| {
+            let deck = Deck::new(&gtk::Label::new(None), Preferences::default());
+            let window = gtk::ApplicationWindow::builder()
+                .child(&deck.widget)
+                .build();
+            window.present();
+            let fixture = std::env::temp_dir().join(format!("kajo-bell-{}", std::process::id()));
+            std::fs::create_dir(&fixture).unwrap();
+            let context = glib::MainContext::default();
+            let wait = |what: &str, done: &dyn Fn() -> bool| {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !done() {
+                    assert!(Instant::now() < deadline, "Timed out: {what}");
+                    while context.pending() {
+                        context.iteration(false);
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            };
+            // Each shell sets a title, which ends in a BEL that must not ring.
+            // It rings once a file named after it appears.
+            let start = |engine: Engine, name: &str| {
+                let script = format!(
+                    "printf '\\033]0;ready {name}\\007'; until [ -e {name} ]; do sleep .02; done; \
+                     printf '\\a\\033]0;rang {name}\\007'; sleep 20"
+                );
+                let open = Open {
+                    directory: fixture.to_str().unwrap().into(),
+                    ..Open::default()
+                };
+                let argv = vec!["/bin/sh".into(), "-c".into(), script];
+                deck.start_in(engine, &window, open, &gtk::Label::new(None), argv, None)
+                    .unwrap();
+                deck.model.borrow().active_id().unwrap()
+            };
+            let titled = |id: PaneId, title: &str| {
+                let model = deck.model.borrow();
+                model.pane(id).unwrap().status_title().contains(title)
+            };
+            let mark = |id: PaneId| {
+                let panes = deck.panes.borrow();
+                let mark = panes.iter().find(|pane| pane.id == id).unwrap();
+                let mark = mark.mark.upgrade().unwrap();
+                (mark.property::<bool>("visible"), mark.tooltip_text())
+            };
+            let rung = (true, Some(kajo::deck::BELL.into()));
+
+            let mut tabs = vec![("vte", start(Engine::Vte, "vte"))];
+            #[cfg(feature = "ghostty-pane")]
+            tabs.push(("ghostty", start(Engine::Ghostty, "ghostty")));
+            let here = start(Engine::Vte, "here");
+            for (name, id) in &tabs {
+                wait("the title", &|| titled(*id, &format!("ready {name}")));
+                assert_eq!(mark(*id), (false, None), "a title rang in {name}");
+                std::fs::write(fixture.join(name), "").unwrap();
+                wait("the bell", &|| mark(*id) == rung);
+                assert_eq!(deck.model.borrow().active_id(), Some(here));
+            }
+            // The tab in sight stays unmarked.
+            std::fs::write(fixture.join("here"), "").unwrap();
+            wait("the end of the ring", &|| titled(here, "rang here"));
+            assert_eq!(mark(here), (false, None));
+
+            // Going there answers it, by Next Attention or by choosing the tab.
+            assert_eq!(deck.next_attention().as_deref(), Some(kajo::deck::BELL));
+            wait("the first mark to clear", &|| !mark(tabs[0].1).0);
+            if let Some((_, id)) = tabs.get(1) {
+                deck.widget.set_current_page(Some(1));
+                wait("the second mark to clear", &|| !mark(*id).0);
+            }
+            window.close();
+            std::fs::remove_dir_all(&fixture).unwrap();
         });
     }
 
