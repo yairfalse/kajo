@@ -22,6 +22,10 @@ enum TerminalEnvironment {
 }
 
 final class MountedTerminal: LocalProcessTerminalView {
+    /// How long a terminal out of sight keeps what draws it. Drawing it afresh holds up the
+    /// main thread, so moving back and forth between tabs should not have to.
+    static var releaseDelay: TimeInterval = 10
+    private var release: DispatchWorkItem?
     var onMount: (() -> Void)?
     var shouldFocusOnMount: (() -> Bool)?
     var onClick: (() -> Void)?
@@ -42,6 +46,20 @@ final class MountedTerminal: LocalProcessTerminalView {
         guard ProcessInfo.processInfo.environment["KAJO_RENDERER"] != "cpu" else { return }
         do { try setUseMetal(true) }
         catch { Logger(subsystem: "app.kajo.instrument", category: "terminal").info("Metal unavailable; using Core Graphics") }
+    }
+
+    /// Gives back what draws a terminal that is in no window: SwiftTerm's Metal renderer
+    /// and Core Graphics' bitmap, each with buffers the size of the window. The shell and
+    /// its scrollback stay. Shown again, it draws as a new terminal does: Core Graphics
+    /// first, then Metal.
+    private func releaseDrawing() {
+        do { try setUseMetal(false) }
+        catch {
+            Logger(subsystem: "app.kajo.instrument", category: "terminal").info("Renderer busy; a hidden terminal keeps it")
+            return
+        }
+        layer?.contents = nil
+        needsDisplay = true
     }
 
     /// What SwiftTerm's frame driver needs before it draws: the app shown and this
@@ -111,7 +129,13 @@ final class MountedTerminal: LocalProcessTerminalView {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        guard window != nil else { return }
+        release?.cancel()
+        guard window != nil else {
+            let release = DispatchWorkItem { [weak self] in self?.releaseDrawing() }
+            self.release = release
+            DispatchQueue.main.asyncAfter(deadline: .now() + Self.releaseDelay, execute: release)
+            return
+        }
         DispatchQueue.main.async { [weak self] in
             guard let self, let window = self.window, !self.isHiddenOrHasHiddenAncestor else { return }
             if self.shouldFocusOnMount?() == true { window.makeFirstResponder(self) }
@@ -186,7 +210,6 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProc
     @Published private(set) var displayTitle: String
     private lazy var boundary = TerminalBoundary(terminal)
     private var started = false
-    private var rendererEnabled = false
     private let executable: String
     private let arguments: [String]
     private var explicitlyStopped = false
@@ -210,7 +233,7 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProc
 #if KAJO_NATIVE
         // Only the SwiftTerm-specific measurement and renderer probes
         // need the reference widget. Workbench tests use the real pane.
-        if !isAgent && ![Probe.reference, .terminal, .typing].contains(where: { $0 == Probe.current }) {
+        if !isAgent && ![Probe.reference, .terminal, .typing, .tabs].contains(where: { $0 == Probe.current }) {
             let view = GhostPane(session: self, attach: GhostPane.takeAttachment())
             native = view
             view.configure(preferences, palette)
@@ -239,11 +262,10 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProc
         }
         terminal.onMount = { [weak self] in
             guard let self else { return }
-            // The fast renderer needs the window; the process may already be running.
-            if !self.rendererEnabled {
-                self.rendererEnabled = true
-                self.terminal.enableFastRenderer()
-            }
+            // The fast renderer needs the window; the process may already be running. Its
+            // first frame comes later, so have Core Graphics' picture behind it by then.
+            self.terminal.displayIfNeeded()
+            self.terminal.enableFastRenderer()
             self.start()
         }
     }
