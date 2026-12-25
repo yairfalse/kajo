@@ -185,7 +185,6 @@ impl Drop for Hosted {
     }
 }
 
-#[cfg(target_os = "linux")]
 #[derive(Clone, Default)]
 pub struct PaneFrame {
     pub rows: Vec<Arc<view::PaintedRow>>,
@@ -200,7 +199,6 @@ pub struct PaneFrame {
     pub notice: Option<String>,
 }
 
-#[cfg(target_os = "linux")]
 impl Hosted {
     pub fn controls(&self) -> bool {
         self.core.controls()
