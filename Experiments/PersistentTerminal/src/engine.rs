@@ -43,6 +43,9 @@ struct Replies {
     buf: Vec<u8>,
     limit: usize,
     omitted: u64,
+    /// The bell rang since it was last read.
+    #[cfg(target_os = "linux")]
+    rang: bool,
 }
 
 // All four frees accept null, so the same path unwinds partial construction.
@@ -83,6 +86,15 @@ unsafe extern "C" fn response(_: H, user: H, p: *const u8, n: usize) {
         .extend_from_slice(unsafe { std::slice::from_raw_parts(p, n) });
 }
 
+#[cfg(target_os = "linux")]
+unsafe extern "C" fn bell(_: H, user: H) {
+    if !user.is_null() {
+        unsafe { &*user.cast::<RefCell<Replies>>() }
+            .borrow_mut()
+            .rang = true;
+    }
+}
+
 fn check(code: i32) -> Result<()> {
     match code {
         0 => Ok(()),
@@ -119,6 +131,8 @@ impl Engine {
                 buf: Vec::new(),
                 limit: c.reply_bytes,
                 omitted: 0,
+                #[cfg(target_os = "linux")]
+                rang: false,
             })),
         };
         unsafe {
@@ -153,6 +167,16 @@ impl Engine {
                 TERMINAL_OPT_WRITE_PTY,
                 callback as *const c_void,
             ))?;
+            #[cfg(target_os = "linux")]
+            {
+                // GhosttyTerminalBellFn, checked in the same way.
+                let callback: unsafe extern "C" fn(H, H) = bell;
+                check(ghostty_terminal_set(
+                    h,
+                    TERMINAL_OPT_BELL,
+                    callback as *const c_void,
+                ))?;
+            }
             engine.state = allocate(|out| ghostty_render_state_new(null(), out))?;
             engine.iter = allocate(|out| ghostty_render_state_row_iterator_new(null(), out))?;
             engine.cells = allocate(|out| ghostty_render_state_row_cells_new(null(), out))?;
@@ -232,6 +256,11 @@ impl Engine {
     #[cfg(test)]
     pub fn take_replies(&mut self) -> Vec<u8> {
         std::mem::take(&mut self.replies.borrow_mut().buf)
+    }
+    /// Whether the bell rang since the last call.
+    #[cfg(target_os = "linux")]
+    pub fn take_bell(&mut self) -> bool {
+        std::mem::take(&mut self.replies.borrow_mut().rang)
     }
     pub fn omitted_replies(&self) -> u64 {
         self.replies.borrow().omitted
@@ -580,6 +609,8 @@ mod abi {
     selectors! {
         TERMINAL_OPT_USERDATA = 1;
         TERMINAL_OPT_WRITE_PTY = 2;
+        #[cfg(target_os = "linux")]
+        TERMINAL_OPT_BELL = 3;
         TERMINAL_OPT_COLOR_PALETTE = 15;
         TERMINAL_OPT_KITTY_IMAGE_STORAGE_LIMIT = 16;
         TERMINAL_OPT_KITTY_IMAGE_MEDIUM_FILE = 17;
@@ -672,7 +703,7 @@ mod abi {
             "_Static_assert(offsetof(GhosttyPointCoordinate, y) == {}, \"coordinate.y\");\n",
             offset_of!(Coordinate, y)
         );
-        c += "void reply(GhosttyTerminal, void *, const uint8_t *, size_t);\nGhosttyTerminalWritePtyFn callback = reply;\n";
+        c += "void reply(GhosttyTerminal, void *, const uint8_t *, size_t);\nGhosttyTerminalWritePtyFn callback = reply;\nvoid ring(GhosttyTerminal, void *);\nGhosttyTerminalBellFn bell = ring;\n";
         let mut cc = Command::new("cc")
             .args(["-std=c11", "-Werror", "-fsyntax-only", "-x", "c", "-I"])
             .arg(std::env::var_os("KAJO_VT_HEADERS").expect("set KAJO_VT_HEADERS"))

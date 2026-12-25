@@ -46,6 +46,8 @@ pub enum Event {
     Started(u32),
     /// The program in a local shell set this title, or cleared it.
     Title(String),
+    /// The terminal bell rang, once or more.
+    Bell,
     /// A local shell exited, with its code unless a signal ended it. Programs
     /// it left behind can still draw until the pane finishes.
     Exited(Option<u8>),
@@ -173,18 +175,20 @@ enum Access {
 struct Report {
     started: Option<u32>,
     title: Option<String>,
+    bell: bool,
     exited: Option<Option<u8>>,
 }
 
 impl Report {
     fn is_empty(&self) -> bool {
-        self.started.is_none() && self.title.is_none() && self.exited.is_none()
+        self.started.is_none() && self.title.is_none() && !self.bell && self.exited.is_none()
     }
 
     fn events(self) -> impl Iterator<Item = Event> {
         [
             self.started.map(Event::Started),
             self.title.map(Event::Title),
+            self.bell.then_some(Event::Bell),
             self.exited.map(Event::Exited),
         ]
         .into_iter()
@@ -496,6 +500,9 @@ fn serve(mut direct: Direct, rx: Inputs, latest: Latest, mut socket: UnixStream)
                 title = now.into_owned();
                 report |= rx.lock().unwrap().tell(|r| r.title = Some(title.clone()));
             }
+        }
+        if direct.take_bell() {
+            report |= rx.lock().unwrap().tell(|r| r.bell = true);
         }
         if !exited && let Some(status) = direct.status()? {
             exited = true;
@@ -3041,6 +3048,34 @@ fn the_number_of_rows_to_keep_can_change_while_a_shell_runs() {
     assert!(viewer.offer(Input::Text(vec![b'\n'])));
     wait_for(&latest, "OFF");
     wait(&|rows| rows == 0);
+    viewer.socket.shutdown(Shutdown::Both).unwrap();
+    worker.join().unwrap().unwrap();
+}
+
+#[test]
+fn a_bell_is_reported_but_not_the_one_that_ends_a_title() {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args([
+        "-c",
+        r"printf '\033]0;name\007'; read a; printf '\a\a'; read b",
+    ]);
+    let (viewer, socket) = Viewer::pair().unwrap();
+    let latest = Latest::default();
+    let (rx, output) = (viewer.input.clone(), latest.clone());
+    let worker = std::thread::spawn(move || drive(cmd, rx, output, socket));
+    let wait = |test: &dyn Fn(&Report) -> bool| {
+        let until = std::time::Instant::now() + Duration::from_secs(3);
+        while !test(&viewer.input.lock().unwrap().report) {
+            assert!(std::time::Instant::now() < until, "no such report");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    wait(&|report| report.title.as_deref() == Some("name"));
+    assert!(!viewer.input.lock().unwrap().report.bell);
+    assert!(viewer.offer(Input::Text(vec![b'\n'])));
+    wait(&|report| report.bell);
+    let report = std::mem::take(&mut viewer.input.lock().unwrap().report);
+    assert_eq!(report.events().filter(|e| *e == Event::Bell).count(), 1);
     viewer.socket.shutdown(Shutdown::Both).unwrap();
     worker.join().unwrap().unwrap();
 }
