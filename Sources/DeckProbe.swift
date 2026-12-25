@@ -239,6 +239,12 @@ extension KajoApp {
         defer { MountedTerminal.releaseDelay = usual }
         let front = try openShell(try folder("front"), workspace: try folder("front"))
         try await waitFor("the tab to be hidden") { behind.terminal.window == nil }
+        // Look while it is still hidden: a renderer released and rebuilt looks the same later.
+        try await Task.sleep(for: .milliseconds(150))
+        guard behind.terminal.window == nil, behind.terminal.isUsingMetalRenderer == fast,
+              behind.terminal.layer?.contents != nil else {
+            throw KajoError("A tab gave back its renderer or bitmap as soon as it was hidden.")
+        }
         deck.activate(behind)
         try await waitFor("the tab to be shown") { behind.terminal.window != nil }
         try await Task.sleep(for: .milliseconds(700))
@@ -256,6 +262,9 @@ extension KajoApp {
             behind.terminal.window != nil && behind.terminal.isUsingMetalRenderer == fast && behind.terminal.layer?.contents != nil
         }
         // Core Graphics draws on the main thread; SwiftTerm's Metal frames complete off it.
+        // With a steady cursor and the return's own frames over, only new output draws one.
+        behind.terminal.setCursorStyle(.steadyBlock)
+        try await Task.sleep(for: .milliseconds(300))
         let drawn = OSAllocatedUnfairLock(initialState: false)
         TerminalView.onFramePresented = { if !(fast && Thread.isMainThread) { drawn.withLock { $0 = true } } }
         defer { TerminalView.onFramePresented = nil }

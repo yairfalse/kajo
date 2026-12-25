@@ -116,8 +116,8 @@ extension KajoApp {
             MountedTerminal.releaseDelay = delay
             var gaps: [Double] = []
             for index in 0..<(Self.probeTabs * 6) {
-                deck.cycle(1)
                 let start = DispatchTime.now().uptimeNanoseconds
+                deck.cycle(1)
                 var last = start, longest: UInt64 = 0
                 while last - start < 120_000_000 {
                     await withCheckedContinuation { turn in DispatchQueue.main.async { turn.resume() } }

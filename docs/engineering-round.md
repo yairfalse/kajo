@@ -7,16 +7,21 @@ each, in the order before, after, after, before; times are medians of 30 switche
 
 | Measure | Before | After |
 | --- | ---: | ---: |
-| Footprint with one tab | 172.5 and 172.2 MiB | 172.2 and 172.4 MiB |
-| Footprint with six just visited | 494.0 and 493.7 MiB | 494.2 and 494.2 MiB |
-| Footprint 11 s later | 363.1 and 362.8 MiB | 126.8 and 126.8 MiB |
-| Switch to the first Metal frame, renderer kept | 35.8 and 37.0 ms | 36.1 and 35.9 ms |
-| Main thread held up by that switch, tabs flooding | 7.7 and 7.6 ms | 7.7 and 7.8 ms |
-| Switch to the first picture, renderer given back | – | 32.5 and 30.5 ms |
-| Switch to the first Metal frame, renderer given back | – | 47.1 and 44.4 ms |
-| Main thread held up by that switch, tabs flooding | – | 13.1 and 13.0 ms |
-| Typing echo beside five animated tabs | 3.0 and 3.6 ms | 3.0 and 3.2 ms |
-| CPU with five animated hidden tabs | 0.94 and 0.96% of one core | 2.70 and 1.09% |
+| Footprint with one tab | 171.8 and 171.8 MiB | 172.0 and 172.0 MiB |
+| Footprint with six just visited | 493.6 and 524.4 MiB | 493.6 and 493.5 MiB |
+| Footprint 11 s later | 362.6 and 368.9 MiB | 126.2 and 125.8 MiB |
+| Main thread held up by a switch, tabs flooding, renderer kept | 8.0 and 8.3 ms | 8.0 and 8.2 ms |
+| The same, renderer given back | – | 13.3 and 13.0 ms |
+| Switch to the first Metal frame, renderer kept | 28.6 and 33.9 ms | 39.1 and 36.4 ms |
+| Switch to the first picture, renderer given back | – | 38.1 and 34.1 ms |
+| Switch to the first Metal frame, renderer given back | – | 53.6 and 51.0 ms |
+| Typing echo beside five animated tabs | 3.4 and 2.8 ms | 3.0 and 2.9 ms |
+| CPU with five animated hidden tabs | 1.27 and 0.77% of one core | 1.17 and 1.17% |
+
+Someone moved the window during the last run (before, second figures). A switch to a
+frame mostly waits for the display's refresh and varies with it: over ten such rounds the
+old build's medians ran from 28.6 to 37.9 ms, and over five the new build's, with the
+renderer kept, from 35.9 to 39.1 ms. The main-thread figures are the steadier comparison.
 
 A terminal out of sight drew nothing, but kept SwiftTerm's Metal renderer: up to three
 drawables the size of the window, a glyph atlas and a command queue. Now it gives that
@@ -29,8 +34,8 @@ Shown again, it draws as a new terminal does: Core Graphics first, then Metal.
 - **Some memory came back before too.** Unused drawables are freed without this change: tabs that
   had printed one burst instead of half a second went from 447 to 209 MiB in the same 11
   seconds, and to 104 MiB with it.
-- **The 2.70% CPU reading** is not explained. A pair of runs before these gave 1.14% before
-  and 1.09% after.
+- **One CPU reading was high.** An earlier run after the change gave 2.70% of one core; the
+  other four gave 1.09 to 1.17%. It is not explained.
 - **Releasing** waits for a frame still being drawn, up to five seconds if the GPU hangs.
   Leaving a tab that flooded output, with no delay, it took at most 1.4 ms over 60
   switches. After ten seconds out of sight no frame is left to wait for.
@@ -40,9 +45,9 @@ Shown again, it draws as a new terminal does: Core Graphics first, then Metal.
 
 Checked: `--deck-probe` requires that a tab hidden for a moment keeps its renderer, that one
 hidden for longer has no renderer or bitmap and its shell keeps running, and that new output
-reaches a Metal frame when it is shown again. It failed with each of four breaks: never
-releasing, releasing a tab that is back on screen, keeping the bitmap, and leaving Metal off. It
-passes with `KAJO_RENDERER=cpu` too. Not measured: full screen, other displays, and tabs
+reaches a Metal frame when it is shown again. It failed with each of five breaks: never
+releasing, releasing at once, releasing a tab that is back on screen, keeping the bitmap,
+and leaving Metal off. It passes with `KAJO_RENDERER=cpu` too. Not measured: full screen, other displays, and tabs
 hidden for hours.
 
 # Launch to the shell's first output on screen (macOS)
