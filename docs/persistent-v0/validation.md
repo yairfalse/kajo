@@ -544,6 +544,70 @@ the kernel. Times moved by up to 15% between three runs. A paint costs more when
 screen before it was shown: without showing, scrolling took 390 to 450 µs to paint. The
 run shows neither an iPhone, a GPU nor the time until the screen lights up.
 
+### Stock engine or a fork of it (#108)
+
+**Recommendation: stay on the stock libghostty-vt.** No patched engine was built. A
+change to it would be worth keeping if it did one of these, a bar set on 26 December
+2026 with the times of #119 already known:
+
+- save 1 ms at the 95th percentile between a key's echo and the painted screen, quiet
+  or during a flood;
+- add something the workbench needs that the public C API cannot give.
+
+**Typing.** One changed row at 120 × 40, medians in µs, M4 Pro, release builds. The
+first four are from the ignored test `projection_stages`, the rest from `make screen-costs`:
+
+| Step | Whose | Time |
+|---|---|---:|
+| Parse the bytes | engine | 0.05 |
+| Read the changed row | engine and adapter | 1.8 |
+| Encode, send to the viewer's copy | Kajo | 0.5 |
+| Prepare the rows | Kajo | 1.1 |
+| Build and encode JSON | Kajo | 1.2 |
+| Decode it | Kajo | 11 |
+| Paint | Kajo | 82 |
+| Show, on the main thread | Kajo | 560 |
+
+The engine has about 2 of 660 µs, so no change to it can save 1 ms. Sockets, thread
+hand-overs and the display are not in the table and would only make its share smaller.
+Reading only changed rows through the public API already took that step from 66 µs to 2.
+When every row changes, reading them takes 66 µs of about 1,600.
+
+**Floods.** The ignored test `flood_stages` sends 32 MiB from `cat`, median MiB/s of ten runs, with a
+screen prepared every 8 ms and nothing drawn:
+
+| Output | Engine alone | Whole path |
+|---|---:|---:|
+| Lines of one letter | 133 | 109 |
+| Coloured build log | 832 | 259 |
+
+For one-letter lines the engine **is** most of the work, so a faster one would help
+there. That is about 38 million lines a second, and under a flood of `yes` a submission
+got its receipt after 0.13 ms (p95 up to 1.4 ms) in the soak above. For a build log it is
+under a third.
+
+**Capabilities.** Everything Kajo does with this engine today uses the public C API of
+an unmodified build ([Rebuilt from source](#rebuilt-from-source)). Images are off by
+choice, not for lack of an API.
+
+**What each way costs to keep:**
+
+| | A new version means | Risk |
+|---|---|---|
+| Stock | Qualify one library per platform and run the replay | Upstream may change the API |
+| Patch sent upstream | The same, after waiting for it to be accepted | It may be refused |
+| Own patches | Carry them over, build all platforms ourselves, qualify each | We answer for parser and security bugs in them |
+
+A fork would keep the MIT notice either way. Going back to stock is a change of library
+and digest as long as no Kajo code calls a function that only the fork has.
+
+**What would reopen this:** a needed capability the API lacks, or a real program, not
+`yes`, whose output or echo is held up by the engine.
+
+Not measured: Linux, searching the history during a flood, the first useful picture and
+physical key to display. The comparison is between stages of one build, not between two
+engines.
+
 Separate fault injection on macOS arm64 at `4c4f49a`: in a disposable
 source copy only, the creator RPC recorded a checkpoint then raised
 SIGKILL on itself. The unmodified CLI front end failed without returning a
