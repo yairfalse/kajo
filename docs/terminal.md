@@ -7,7 +7,7 @@ Kajo embeds SwiftTerm on macOS and VTE GTK 4 on Linux. Both terminal hosts own t
 **Proposal: no default switch on any platform.** The owner decides, for each platform
 separately. This replaces the page of 19 December for
 [#107](https://github.com/yairfalse/kajo/issues/107) and describes the default branch at
-`a4cef73`. It releases nothing.
+`298e798`. It releases nothing.
 
 | Target | Proposal | What has to happen before that changes |
 |---|---|---|
@@ -28,6 +28,7 @@ separately. This replaces the page of 19 December for
 | Find | Yes | Yes | Yes | — | — |
 | Mouse in programs | Yes | Yes | Yes | Yes | — |
 | Font, theme, text zoom | Yes | Yes | Yes | — | — |
+| Cursor shape, from the settings and from programs | Yes | — | Yes | — | — |
 | Commands on selected text | Yes | Yes | Yes | — | — |
 | Splits of the same kind | Yes | Yes | Yes | —, adds a VTE pane | —, adds a VTE pane |
 | Reopened with a saved workspace | Yes | Yes | Yes | As a VTE shell | As a VTE shell |
@@ -60,10 +61,10 @@ start at a physical key.
    rebind and reset a command, a refused collision, Git Graph after changing worktrees,
    Escape back to the shell. Commit inspection from a real selection is tested on Linux
    (#196). No person has walked through it in one go.
-2. **Native instruments: shown on both, one part left.** JSON, Return and Git Graph open
-   beside a live shell and keep its focus. On Linux a slow and a failing plugin leave a
-   half-written line alone (#196). Publishing JSON beside a half-written line is not
-   tested.
+2. **Native instruments: shown on both.** JSON, Return and Git Graph open
+   beside a live shell and keep its focus. On Linux a slow plugin, a failing one and
+   published JSON leave a half-written line alone (#196, #198). The same check for the
+   Mac is not merged yet (#190).
 3. **Leaving the desk: not accepted.** A shell keeps its process and private state across
    detaching and reattaching, on both desktops. In separate runs, four quiet hosts ran for
    75 minutes and three flooded ones for one minute
