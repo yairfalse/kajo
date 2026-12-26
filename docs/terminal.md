@@ -224,9 +224,9 @@ sends arrow keys. A lasting tab does not do either yet.
 **Find in Terminal** searches the screen and all earlier output, from the newest
 match, and says which one shows and how many it found. It takes the text as it
 is; only ASCII letters match in either case. A match can cross a soft wrap. The
-highlight stays on its words while you scroll, and copies like a selection.
-A plus after the number means there may be older ones
-that it has not looked for yet. Lasting tabs cannot be searched yet.
+highlight stays on its words while you scroll. A plus after the number means
+there may be older matches that it has not looked for yet. Lasting tabs cannot
+be searched yet.
 
 ### Lasting shells in the Linux app
 
