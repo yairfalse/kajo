@@ -171,6 +171,8 @@ enum Input {
     Text(Vec<u8>),
     // Empty while GTK reads the clipboard. Later keys cannot pass this slot.
     Paste(Vec<u8>),
+    /// Forget a search that has no answer yet.
+    Stay,
     Key(u8),
     Resize(u16, u16),
     Mouse(Mouse),
@@ -256,12 +258,17 @@ struct Inbox {
     keep: Option<u32>,
     /// Only the last text counts, and every step for it.
     find: VecDeque<(String, bool)>,
+    /// The last search has no answer yet.
+    seeking: bool,
+    /// Something was typed since, so that search must not scroll any more.
+    stay: bool,
     report: Report,
 }
 
 impl Inbox {
     fn ready(&self) -> bool {
         self.keep.is_some()
+            || self.stay
             || !self.find.is_empty()
             || self.scroll.is_some()
             || self.pending.front().is_some_and(|event| !event.waiting())
@@ -306,6 +313,15 @@ impl Inbox {
         empty
     }
 
+    /// Say where a search stands, unless a newer one is waiting to be asked.
+    fn tell_found(&mut self, count: Matches) -> bool {
+        if !self.find.is_empty() {
+            return false;
+        }
+        self.seeking = false;
+        self.tell(|r| r.found = Some(count))
+    }
+
     fn check_detached(&self) -> Result<()> {
         if self.pending.iter().any(|i| !matches!(i, Input::Resize(..))) {
             return Err(Error::other(
@@ -316,6 +332,17 @@ impl Inbox {
     }
 
     fn offer(&mut self, input: Input) -> bool {
+        let typed = matches!(input, Input::Text(_) | Input::Paste(_) | Input::Key(_));
+        let accepted = self.accept(input);
+        if typed && accepted && std::mem::take(&mut self.seeking) {
+            // Whoever types is back at the prompt. Only a search's end still counts.
+            self.find.retain(|(text, _)| text.is_empty());
+            self.stay = true;
+        }
+        accepted
+    }
+
+    fn accept(&mut self, input: Input) -> bool {
         if let Input::Keep(rows) = input {
             self.keep = Some(rows);
             return true;
@@ -327,6 +354,8 @@ impl Inbox {
             self.find
                 .retain(|(waiting, _)| !ends && (waiting.is_empty() || *waiting == text));
             self.find.push_back((text, up));
+            self.seeking = !ends;
+            self.report.found = None;
             return true;
         }
         if let Input::Scroll(rows) = input {
@@ -471,6 +500,8 @@ impl Inbox {
         }
         let next = if let Some(rows) = self.keep.take() {
             Input::Keep(rows)
+        } else if std::mem::take(&mut self.stay) {
+            Input::Stay
         } else if let Some((text, up)) = self.find.pop_front() {
             Input::Find(text, up)
         } else if let Some(rows) = self.scroll.take() {
@@ -539,7 +570,7 @@ fn attached(host: &mut Hosted, rx: Inputs, latest: Latest, mut socket: UnixStrea
                 // The host keeps the scrollback. Its view cannot move yet.
                 Some(Input::Scroll(_) | Input::Keep(_)) | None => (),
                 // The pane does not offer these for a host yet.
-                Some(Input::Mouse(_) | Input::Wheel(_) | Input::Find(..)) => (),
+                Some(Input::Mouse(_) | Input::Wheel(_) | Input::Find(..) | Input::Stay) => (),
             }
         }
     }
@@ -629,6 +660,9 @@ fn serve(mut direct: Direct, rx: Inputs, latest: Latest, mut socket: UnixStream)
             direct.keep_rows(rows as usize)?;
             dirty = true;
         }
+        if let Some(Input::Stay) = next {
+            direct.stop_finding();
+        }
         if let Some(Input::Find(text, up)) = &next {
             direct.find(text, *up)?;
             // The end of a search takes its highlight away.
@@ -639,7 +673,7 @@ fn serve(mut direct: Direct, rx: Inputs, latest: Latest, mut socket: UnixStream)
             frame.finds = frame.finds.wrapping_add(1);
             dirty = true;
             interactive = true;
-            report |= rx.lock().unwrap().tell(|r| r.found = Some(count));
+            report |= rx.lock().unwrap().tell_found(count);
         }
         if rows != 0 && direct.scroll(rows)? {
             dirty = true;
@@ -674,7 +708,8 @@ fn serve(mut direct: Direct, rx: Inputs, latest: Latest, mut socket: UnixStream)
                             suffix = text;
                             offset = 0;
                         }
-                        Some(Input::Scroll(_) | Input::Keep(_) | Input::Find(..)) | None => (),
+                        Some(Input::Scroll(_) | Input::Keep(_) | Input::Find(..) | Input::Stay)
+                        | None => (),
                     }
                 }
                 if offset < suffix.len() {
@@ -3240,6 +3275,97 @@ fn a_search_overtakes_keys_and_only_the_last_text_counts() {
     assert!(matches!(pop(), Some(Input::Find(text, _)) if text.is_empty()));
     assert!(matches!(pop(), Some(Input::Find(text, _)) if text == "ab"));
     assert!(pop().is_none());
+}
+
+#[test]
+fn typing_drops_a_search_without_an_answer_and_a_new_search_the_old_answer() {
+    let (viewer, mut worker) = Viewer::pair().unwrap();
+    worker.set_nonblocking(true).unwrap();
+    let find = |text: &str| assert!(viewer.offer(Input::Find(text.into(), true)));
+    let text = |text: &str| viewer.offer(Input::Text(text.into()));
+    // Reads the one byte that says there is something, once it took the last input.
+    let mut pop = || viewer.input.lock().unwrap().pop(&mut worker).unwrap();
+    // Typed before the search, so it does not end it. Nothing extra for typing alone.
+    assert!(text("x"));
+    find("a");
+    assert!(matches!(pop(), Some(Input::Find(..))));
+    assert!(matches!(pop(), Some(Input::Text(_))));
+    assert!(pop().is_none());
+    // The worker has that search, and another one waits.
+    find("b");
+    assert!(text("y"));
+    assert!(matches!(pop(), Some(Input::Stay)));
+    assert!(matches!(pop(), Some(Input::Text(_))));
+    assert!(pop().is_none());
+    // The clipboard has not answered, so nothing else is ready behind it.
+    find("c");
+    assert!(viewer.offer(Input::Paste(vec![])));
+    assert!(matches!(pop(), Some(Input::Stay)));
+    assert!(pop().is_none());
+    assert!(viewer.update(|inbox| inbox.finish_paste(Some(b"z".to_vec()))));
+    assert!(matches!(pop(), Some(Input::Paste(_))));
+    assert!(pop().is_none());
+    // An answered search has nothing left to stop, and closing Find always counts.
+    let count = Matches {
+        at: 1,
+        total: 2,
+        more: false,
+    };
+    find("d");
+    assert!(matches!(pop(), Some(Input::Find(..))));
+    assert!(viewer.input.lock().unwrap().tell_found(count));
+    find("");
+    assert!(text("w"));
+    assert!(matches!(pop(), Some(Input::Find(text, _)) if text.is_empty()));
+    assert!(matches!(pop(), Some(Input::Text(_))));
+    assert!(pop().is_none());
+    // An answer to the search before belongs to nobody, read or not.
+    viewer.input.lock().unwrap().tell_found(count);
+    find("e");
+    let mut inbox = viewer.input.lock().unwrap();
+    assert!(inbox.report.found.is_none());
+    assert!(!inbox.tell_found(count) && inbox.report.found.is_none());
+}
+
+#[test]
+fn a_search_still_running_does_not_scroll_away_from_what_is_typed() {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args([
+        "-c",
+        "stty -echo; echo needle; seq 300000; printf READY; read a; printf DONE; read b",
+    ]);
+    let (viewer, socket) = Viewer::pair().unwrap();
+    assert!(viewer.offer(Input::Keep(400_000)));
+    let latest = Latest::default();
+    let (rx, output) = (viewer.input.clone(), latest.clone());
+    let worker = std::thread::spawn(move || drive(cmd, rx, output, socket));
+    let last = |text: &str| {
+        let until = std::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let frame = latest.lock().unwrap().clone().unwrap_or_default();
+            if frame.rows.iter().any(|row| row.text.contains(text)) {
+                return;
+            }
+            assert!(std::time::Instant::now() < until, "no {text}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    last("READY");
+    assert!(viewer.offer(Input::Find("needle".into(), true)));
+    // It has begun, and needs many turns to get to the oldest row.
+    std::thread::sleep(Duration::from_millis(10));
+    assert!(viewer.input.lock().unwrap().report.found.is_none());
+    assert!(viewer.offer(Input::Text(b"\n".to_vec())));
+    last("DONE");
+    std::thread::sleep(Duration::from_secs(1));
+    let frame = latest.lock().unwrap().clone().unwrap();
+    assert!(!frame.scrolled, "the search scrolled away from the prompt");
+    assert!(frame.rows.iter().any(|row| row.text.contains("DONE")));
+    // The same search again is answered.
+    assert!(viewer.offer(Input::Find("needle".into(), true)));
+    last("needle");
+    assert!(viewer.offer(Input::Text(b"\n".to_vec())));
+    worker.join().unwrap().unwrap();
 }
 
 #[test]

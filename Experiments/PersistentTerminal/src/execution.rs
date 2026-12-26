@@ -752,6 +752,11 @@ impl Direct {
         Ok(())
     }
 
+    /// Forget the searches without an answer, so that none moves the view later.
+    pub fn stop_finding(&mut self) {
+        self.finding.clear();
+    }
+
     /// Search for a moment. When that ends the search, the answer is where
     /// it stands now.
     pub fn find_step(&mut self) -> Result<Option<Matches>> {
