@@ -118,6 +118,10 @@ extension KajoApp {
         guard model.monitoredKeys.values.allSatisfy({ !$0.hasPrefix("builtin.new-shell") }) else {
             throw KajoError("A command with a menu item was also left to the key monitor.")
         }
+        // The same key on a Hebrew keyboard, whichever one this Mac uses now.
+        guard CommandRegistry.Key(HebrewKey()) == pluginKey, RecordedChord.label(HebrewKey()) == "⌘J" else {
+            throw KajoError("A Hebrew keyboard's ⌘J is not ⌘J: \(String(describing: CommandRegistry.Key(HebrewKey()))).")
+        }
         let tabs = model.terminals.tabs.count
         NSApp.postEvent(try key("j", code: 38, .command), atStart: false)
         do {
@@ -137,7 +141,24 @@ extension KajoApp {
         }
         guard model.terminals.tabs.count == tabs else { throw KajoError("⌘J also opened a shell.") }
         model.backToTerminal()
-        print("PASS Kajo.app: menu titles and keys follow the registry; a corrupt shortcuts file keeps every default and is never overwritten; a rebound command frees its old key, and a key bound to a plugin runs it.")
+
+        // Ctrl-C, bound to nothing, reaches the program: with a Latin letter and with a Hebrew one.
+        guard let pane = model.terminals.active else { throw KajoError("No shell to press Ctrl-C in.") }
+        for (letter, mark) in [("c", "LATIN"), ("ב", "HEBREW")] {
+            // One process says it is ready and then waits, so the key cannot fall in between.
+            pane.probeType("sh -c 'echo WAIT$((1+1))\(mark); exec sleep 30'\r")
+            try await waitFor("a program to interrupt") { pane.probeOutput.contains("WAIT2\(mark)") }
+            guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .control,
+                                               timestamp: ProcessInfo.processInfo.systemUptime,
+                                               windowNumber: window.windowNumber, context: nil, characters: "\u{3}",
+                                               charactersIgnoringModifiers: letter, isARepeat: false, keyCode: 8) else {
+                throw KajoError("Could not create Ctrl-C.")
+            }
+            pane.surface.keyDown(with: event)
+            pane.probeType("echo STOPPED$((1+1))\(mark)\r")
+            try await waitFor("Ctrl-C typed as \(letter) to stop the program") { pane.probeOutput.contains("STOPPED2\(mark)") }
+        }
+        print("PASS Kajo.app: menu titles and keys follow the registry; a corrupt shortcuts file keeps every default and is never overwritten; a rebound command frees its old key, and a key bound to a plugin runs it, also on a Hebrew keyboard; Ctrl-C reaches the program on both.")
     }
 
     @MainActor
@@ -307,4 +328,12 @@ private final class DialogAnswers {
     }
 
     private static func all(in view: NSView) -> [NSView] { [view] + view.subviews.flatMap { all(in: $0) } }
+}
+
+/// ⌘J on a Hebrew keyboard: the key types ח, and J only with Command.
+private final class HebrewKey: NSEvent {
+    override var modifierFlags: NSEvent.ModifierFlags { .command }
+    override func characters(byApplyingModifiers modifiers: NSEvent.ModifierFlags) -> String? {
+        modifiers.contains(.command) ? "j" : "ח"
+    }
 }
