@@ -267,7 +267,11 @@ impl Inbox {
         self.keep.is_some()
             || !self.find.is_empty()
             || self.scroll.is_some()
-            || self.pending.front().is_some_and(|event| !event.waiting())
+            || self.ready_to_send()
+    }
+
+    fn ready_to_send(&self) -> bool {
+        self.pending.front().is_some_and(|event| !event.waiting())
     }
 
     fn finish_paste(&mut self, bytes: Option<Vec<u8>>) -> bool {
@@ -355,6 +359,10 @@ impl Inbox {
                 .retain(|(waiting, _)| !ends && (waiting.is_empty() || *waiting == text));
             self.find.push_back((text, up));
             self.report.found = None;
+            if !ends {
+                // Turned before the search, so it must not move the match away.
+                self.scroll = None;
+            }
             return true;
         }
         if let Input::Scroll(rows) = input {
@@ -494,11 +502,12 @@ impl Viewer {
 
 impl Inbox {
     fn pop(&mut self, socket: &mut UnixStream) -> Result<Option<Input>> {
-        Ok(self.take(socket)?.1)
+        Ok(self.take(socket, false)?.1)
     }
 
-    /// Whether to go back to the running screen, and then the next input.
-    fn take(&mut self, socket: &mut UnixStream) -> Result<(bool, Option<Input>)> {
+    /// Whether to go back to the running screen, and then the next input. While the
+    /// program does not read, that is only what concerns the view.
+    fn take(&mut self, socket: &mut UnixStream, blocked: bool) -> Result<(bool, Option<Input>)> {
         let home = std::mem::take(&mut self.home);
         if !self.ready() {
             return Ok((home, None));
@@ -509,6 +518,8 @@ impl Inbox {
             Some(Input::Find(text, up))
         } else if let Some(rows) = self.scroll.take() {
             Some(Input::Scroll(rows))
+        } else if blocked {
+            return Ok((home, None));
         } else {
             let next = self.pending.pop_front();
             if let Some((w, h)) = self.resize.take() {
@@ -648,11 +659,8 @@ fn serve(mut direct: Direct, rx: Inputs, latest: Latest, mut socket: UnixStream)
             exited = true;
             report |= rx.lock().unwrap().tell(|r| r.exited = Some(code(status)));
         }
-        let (home, next) = if draining || offset == suffix.len() {
-            rx.lock().unwrap().take(&mut socket)?
-        } else {
-            (false, None)
-        };
+        let blocked = !draining && offset < suffix.len();
+        let (home, next) = rx.lock().unwrap().take(&mut socket, blocked)?;
         if home {
             direct.stop_finding();
             if direct.scroll(i32::MAX)? {
@@ -772,7 +780,11 @@ fn serve(mut direct: Direct, rx: Inputs, latest: Latest, mut socket: UnixStream)
             }
             return Ok(());
         }
-        if !direct.wait_for_activity(socket.as_fd(), !draining && offset < suffix.len())? {
+        // Keys behind the rest of a suffix keep the socket readable, so do not listen then.
+        // The view is still looked after, twice a second.
+        let blocked = !draining && offset < suffix.len();
+        let listen = !blocked || !rx.lock().unwrap().ready_to_send();
+        if !direct.wait_for_activity(socket.as_fd(), blocked, listen)? {
             return Ok(());
         }
     }
@@ -856,7 +868,11 @@ fn a_ready_paste_uses_one_bracket_pair_before_the_following_return() {
     cmd.args(["-c", r"stty raw -echo; printf '\033[?2004h'; timeout --foreground 3 dd bs=1 count=16 status=none | od -An -tx1"]);
     let mut direct = Direct::spawn(cmd).unwrap();
     let (tx, worker) = Viewer::pair().unwrap();
-    assert!(direct.wait_for_activity(worker.as_fd(), false).unwrap());
+    assert!(
+        direct
+            .wait_for_activity(worker.as_fd(), false, true)
+            .unwrap()
+    );
     assert!(tx.offer(Input::Paste(Vec::new())));
     assert!(tx.offer(Input::Text(vec![13])));
     assert!(tx.update(|q| q.finish_paste(Some("界".as_bytes().to_vec()))));
@@ -875,7 +891,11 @@ fn a_ready_mode_change_precedes_a_simultaneously_ready_cursor_key() {
     let mut direct = Direct::spawn(cmd).unwrap();
     let (tx, worker) = Viewer::pair().unwrap();
     // Let both sources become readable before the first worker turn.
-    assert!(direct.wait_for_activity(worker.as_fd(), false).unwrap());
+    assert!(
+        direct
+            .wait_for_activity(worker.as_fd(), false, true)
+            .unwrap()
+    );
     assert!(tx.offer(Input::Key(b'A')));
     let latest = Latest::default();
     serve(direct, tx.input.clone(), latest.clone(), worker).unwrap();
@@ -3286,7 +3306,14 @@ fn the_view_goes_back_when_something_is_typed_not_when_it_is_sent() {
     let find = |text: &str| assert!(viewer.offer(Input::Find(text.into(), true)));
     let text = |text: &str| viewer.offer(Input::Text(text.into()));
     // Reads the one byte that says there is something, once it took the last input.
-    let mut take = || viewer.input.lock().unwrap().take(&mut worker).unwrap();
+    let mut take = || {
+        viewer
+            .input
+            .lock()
+            .unwrap()
+            .take(&mut worker, false)
+            .unwrap()
+    };
     // A search after some keys overtakes them. When they are sent, the match stays.
     assert!(text("x"));
     find("a");
@@ -3318,7 +3345,7 @@ fn the_view_goes_back_when_something_is_typed_not_when_it_is_sent() {
 }
 
 #[test]
-fn a_new_search_drops_the_answer_to_the_one_before() {
+fn a_new_search_drops_the_answer_and_the_scrolling_before_it() {
     let mut inbox = Inbox::default();
     let count = Matches {
         at: 1,
@@ -3326,9 +3353,50 @@ fn a_new_search_drops_the_answer_to_the_one_before() {
         more: false,
     };
     assert!(inbox.tell_found(count));
+    assert!(inbox.offer(Input::Scroll(-9)));
     assert!(inbox.offer(Input::Find("b".into(), true)));
-    assert!(inbox.report.found.is_none());
+    assert!(inbox.report.found.is_none() && inbox.scroll.is_none());
+    // Closing Find moves nothing, so a turn of the wheel counts as ever.
+    assert!(inbox.offer(Input::Scroll(-9)));
+    assert!(inbox.offer(Input::Find(String::new(), true)));
+    assert_eq!(inbox.scroll, Some(-9));
     assert!(!inbox.tell_found(count) && inbox.report.found.is_none());
+}
+
+#[test]
+fn a_program_that_stops_reading_does_not_stop_find_and_gets_every_byte_later() {
+    const BYTES: usize = 16 * CHUNK;
+    let mut cmd = Command::new("/bin/sh");
+    let script = format!(
+        "stty raw -echo; echo needle; seq 1000; printf READY; sleep 2; head -c {BYTES} | wc -c; read end"
+    );
+    cmd.args(["-c", &script]);
+    let (viewer, socket) = Viewer::pair().unwrap();
+    let latest = Latest::default();
+    let (rx, output) = (viewer.input.clone(), latest.clone());
+    let worker = std::thread::spawn(move || drive(cmd, rx, output, socket));
+    wait_for(&latest, "READY");
+    for _ in 0..BYTES / CHUNK {
+        assert!(viewer.offer(Input::Text(vec![b'x'; CHUNK])));
+    }
+    let waiting = || viewer.input.lock().unwrap().pending.len();
+    std::thread::sleep(Duration::from_millis(300));
+    let before = waiting();
+    assert!(before > 0, "the program was given everything at once");
+    assert!(viewer.offer(Input::Find("needle".into(), true)));
+    wait_for(&latest, "needle");
+    assert_eq!(waiting(), before, "the program read before Find answered");
+    // What is sent now was typed before the search, so the match stays in view.
+    let until = std::time::Instant::now() + Duration::from_secs(5);
+    while waiting() > 0 {
+        assert!(std::time::Instant::now() < until, "the rest was not sent");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(shows(&latest, "needle"));
+    assert!(viewer.offer(Input::Scroll(i32::MAX)));
+    wait_for(&latest, &BYTES.to_string());
+    assert!(viewer.offer(Input::Text(b"\n".to_vec())));
+    worker.join().unwrap().unwrap();
 }
 
 #[test]
