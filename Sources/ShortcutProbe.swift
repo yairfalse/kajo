@@ -181,7 +181,7 @@ extension KajoApp {
         } catch {
             throw KajoError("\(error.localizedDescription) The program shows: \(pane.probeOutput.suffix(300).debugDescription)")
         }
-        print("PASS Kajo.app: menu titles and keys follow the registry; a corrupt shortcuts file keeps every default and is never overwritten; a rebound command frees its old key, and a key bound to a plugin runs it, also on a Hebrew keyboard; Ctrl-C reaches the program on both, and so does every other Ctrl letter.")
+        print("PASS Kajo.app: menu titles and keys follow the registry; a corrupt shortcuts file keeps every default and is never overwritten; a rebound command frees its old key, and a key bound to a plugin runs it, also on a Hebrew keyboard; Ctrl-C reaches the program on both, and every Ctrl letter on a Latin one.")
     }
 
     @MainActor
