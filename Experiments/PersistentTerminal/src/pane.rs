@@ -585,6 +585,7 @@ impl Pane {
         let mut exit = None;
         let mut reaped = false;
         let mut title_changed = false;
+        let mut rang = false;
         let mut reserve_late = false;
         let (pid, shape, ended, m) = match source {
             Source::Local(d) => {
@@ -643,6 +644,7 @@ impl Pane {
                 exit = status.and_then(|s| s.code());
                 let pid = if status.is_none() { d.pid() } else { 0 };
                 let shape = d.desktop().term.pointer()?;
+                rang = d.take_bell();
                 let title = d.desktop().term.title()?;
                 if title != self.title {
                     self.title = title.into_owned();
@@ -709,6 +711,9 @@ impl Pane {
         }
         if title_changed {
             event["title"] = self.title.as_str().into();
+        }
+        if rang {
+            event["bell"] = true.into();
         }
         // Private direct-view hint. This frame was due during the write,
         // before we've had a chance to gather the response.
@@ -1626,6 +1631,23 @@ mod tests {
         assert!(draw(b"running")?.get("title").is_none());
         assert_eq!(draw("\x1b]2;界\x1b\\".as_bytes())?["title"], "界");
         assert_eq!(draw(b"\x1bc")?["title"], "");
+        Ok(())
+    }
+
+    #[test]
+    fn a_direct_frame_reports_the_bell_once() -> Result<()> {
+        let mut pane = pane(shell("exec cat")?);
+        let mut draw = |text: &[u8]| -> Result<Value> {
+            let Source::Local(d) = pane.source.as_mut().unwrap() else {
+                unreachable!()
+            };
+            d.desktop().feed(text);
+            Ok(pane.step(-1, Some(Action::Size(40, 12)))?.unwrap())
+        };
+        // The end of a title is not a bell.
+        assert!(draw(b"\x1b]0;build\x07")?.get("bell").is_none());
+        assert_eq!(draw(b"\x07\x07")?["bell"], true);
+        assert!(draw(b"running")?.get("bell").is_none());
         Ok(())
     }
 
