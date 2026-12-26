@@ -1205,9 +1205,9 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
 
         // The bar stays above the keyboard while the page scrolls under it, so
         // over a draft it names the terminal the text goes to.
-        let target = "To \(called) on \(Listing.plain(machine.address, most: 28))"
+        let target = self.target(called, on: machine.address)
         if composing.needsDeliveryReview {
-            bar.set("Check", writing ? "\(target) · delivery uncertain" : "Delivery uncertain", attention: true)
+            bar.set("Check", writing ? "Delivery uncertain · \(target)" : "Delivery uncertain", attention: true)
         } else if live {
             bar.set(
                 composing.controller ? "Write" : "Live",
@@ -1219,6 +1219,17 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
         } else {
             bar.set("Wait", composing.status)
         }
+    }
+
+    /// The terminal and its machine, or with large text on a small phone only the
+    /// terminal, so that what the status bar shows is never cut in the middle.
+    private func target(_ name: String, on address: String) -> String {
+        func short(_ text: String, _ most: Int) -> String {
+            let whole = Listing.plain(text, most: most + 1)
+            return whole.count > most ? whole.prefix(most - 1) + "…" : whole
+        }
+        let terminal = "To \(short(name, 14))", both = "\(terminal) on \(short(address, 18))"
+        return bar.fits(both) ? both : terminal
     }
 
     /// Keep the start of a new receipt in view through keyboard and rotation
@@ -1565,7 +1576,7 @@ extension WatchController {
             }
         }
         // Where the text will go stays in sight, however far the page is scrolled.
-        guard bar.accessibilityLabel?.contains("To \(called) on ") == true, !bar.isHidden,
+        guard bar.accessibilityLabel?.contains(target(called, on: machine.address)) == true, !bar.isHidden,
               bar.convert(bar.bounds, to: view).maxY <= view.keyboardLayoutGuide.layoutFrame.minY + 1 else {
             throw Failure(why: "The draft does not say where it goes: \(bar.accessibilityLabel ?? "no status")")
         }
@@ -1578,6 +1589,10 @@ extension WatchController {
         try await wait("busy writer") { composing.outcome.contains("Another device has control") }
         try outcomeInView("Control refusal")
         try await rotate(landscape: false)
+        let long = target(String(repeating: "w", count: 60), on: String(repeating: "m", count: 60))
+        guard long.contains("…"), bar.fits(long), bar.fits("Delivery uncertain") else {
+            throw Failure(why: "Too long for the status bar of this phone: \(long)")
+        }
         try await check(false)
         fputs("watch: busy\n", stderr)
         try await wait("desk release") { FileManager.default.fileExists(atPath: released) }

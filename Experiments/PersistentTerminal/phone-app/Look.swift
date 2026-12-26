@@ -411,6 +411,12 @@ final class StatusLine: UIView {
         isAccessibilityElement = true
         accessibilityLabel = "\(mode). \(rest)"
     }
+
+    /// Whether the line would show all of `text` where it stands now.
+    func fits(_ text: String) -> Bool {
+        let wide = NSAttributedString(string: text, attributes: [.font: Look.mono(11), .kern: 0.4]).size().width
+        return ceil(wide) <= bounds.width - rest.frame.minX - 10
+    }
 }
 
 /// Every screen: the index line on top, the words in a scroll view, the actions under
