@@ -92,9 +92,117 @@ func test(_ name: String, _ body: () -> Void) {
     print("\(failures == before ? "PASS" : "FAIL") \(name)")
 }
 
+/// What one screen costs a native viewer, from the binding's JSON to painted pixels.
+/// `make screen-costs` runs it with the events `native_bridge_stages` wrote.
+enum ScreenCosts {
+    nonisolated(unsafe) static var count = 0
+    nonisolated(unsafe) static var bytes = 0
+    /// Kept here, so the optimiser cannot remove the blocks that check the counting.
+    nonisolated(unsafe) static var held: UnsafeMutableRawPointer?
+
+    /// The hook malloc offers to profilers, so blocks made by Foundation and Core Text count too.
+    typealias Logger = @convention(c) (UInt32, UInt, UInt, UInt, UInt, UInt32) -> Void
+    static func counting(_ on: Bool) {
+        guard let hook = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "malloc_logger") else {
+            print("screen costs: malloc has no hook here")
+            exit(1)
+        }
+        hook.assumingMemoryBound(to: Logger?.self).pointee = !on ? nil : { type, _, size, resized, _, _ in
+            // Everything measured runs on the main thread; other threads' blocks are not its cost.
+            guard type & 2 != 0, pthread_main_np() == 1 else { return }
+            ScreenCosts.count += 1
+            // A block that is resized reports its old address first, then its new size.
+            ScreenCosts.bytes += Int(type & 4 != 0 ? resized : size)
+        }
+    }
+
+    static func run(_ path: String) {
+        // The first round also counts what Swift sets up once.
+        for _ in 0..<2 {
+            (count, bytes) = (0, 0)
+            counting(true)
+            held = malloc(100)
+            held = realloc(held, 5000)
+            counting(false)
+            free(held)
+        }
+        guard count == 2, bytes == 5100 else {
+            print("screen costs: counted \(count) blocks and \(bytes) bytes, not 2 and 5100")
+            exit(1)
+        }
+        guard let all = try? String(contentsOfFile: path, encoding: .utf8) else {
+            print("screen costs: no events at \(path)")
+            exit(1)
+        }
+        // An app decodes and paints on the reader's thread and shows on the main one. Here
+        // all three take turns on one thread, so none of them waits for another.
+        print("style,work,sent,decode_us,paint_us,show_us,decode_allocations,decode_bytes,paint_allocations,paint_bytes")
+        let events = all.split(separator: "\n").map { $0.split(separator: "\t", maxSplits: 1) }
+        let font = CTFontCreateWithName("Menlo" as CFString, 13, nil)
+        var start = 0
+        while start < events.count {
+            let name = events[start][0]
+            let end = events[start...].firstIndex { $0[0] != name } ?? events.count
+            let painter = Painter(font: font, scale: 2)
+            let size = CGSize(width: 120 * painter.cell.width, height: 40 * painter.cell.height)
+            guard painter.warm(), let canvas = painter.bitmap(size), let view = painter.bitmap(size) else { exit(1) }
+            // As ScreenModel sets its canvas up.
+            canvas.translateBy(x: 0, y: size.height)
+            canvas.scaleBy(x: 1, y: -1)
+            var frame: ScreenFrame?
+            var samples = [[Double]](repeating: [], count: 7)
+            for (i, event) in events[start..<end].enumerated() {
+                autoreleasepool {
+                    let json = Data(event[1].utf8)
+                    func measured(_ work: () -> Void) -> [Double] {
+                        (count, bytes) = (0, 0)
+                        let began = DispatchTime.now().uptimeNanoseconds
+                        work()
+                        return [Double(DispatchTime.now().uptimeNanoseconds - began) / 1e3, Double(count), Double(bytes)]
+                    }
+                    var next: ScreenFrame?
+                    // Every other sample counts, so counting never slows the timed ones.
+                    counting(i % 2 == 1)
+                    let decode = measured {
+                        let object = try? JSONSerialization.jsonObject(with: json) as? [String: Any]
+                        next = object.flatMap { SessionEvent(reading: $0, over: frame).frame }
+                    }
+                    var painted = false
+                    let paint = measured {
+                        painted = next.map { painter.paint($0.screen, role: .controller, in: canvas, over: frame?.screen) } ?? false
+                    }
+                    // As ScreenModel draws it into a view.
+                    let show = measured {
+                        guard let image = canvas.makeImage() else { return painted = false }
+                        view.setFillColor(painter.theme.ground.cg)
+                        view.fill(CGRect(origin: .zero, size: size))
+                        view.draw(image, in: CGRect(origin: .zero, size: size))
+                    }
+                    counting(false)
+                    guard painted else {
+                        print("screen costs: \(name) stopped at event \(i)")
+                        exit(1)
+                    }
+                    frame = next
+                    guard i >= 20 else { return }
+                    let values = i % 2 == 1 ? [(3, decode[1]), (4, decode[2]), (5, paint[1]), (6, paint[2])]
+                        : [(0, decode[0]), (1, paint[0]), (2, show[0])]
+                    for (column, value) in values { samples[column].append(value) }
+                }
+            }
+            let middle = samples.map { $0.sorted()[$0.count / 2] }
+            print(name, String(format: "%.1f,%.1f,%.1f,%.0f,%.0f,%.0f,%.0f", middle[0], middle[1], middle[2], middle[3], middle[4], middle[5], middle[6]), separator: ",")
+            start = end
+        }
+    }
+}
+
 @main
 enum PhoneLogicTests {
     static func main() {
+        if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--costs" {
+            return ScreenCosts.run(CommandLine.arguments[2])
+        }
         test("leaving twice cannot strand a second grant behind a stalled control write") {
             let started = DispatchSemaphore(value: 0), resume = DispatchSemaphore(value: 0)
             let closed = DispatchSemaphore(value: 0)
