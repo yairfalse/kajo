@@ -113,6 +113,30 @@ fn resources(root: &Path) -> R<()> {
     fs::rename(root.join("usage.tmp"), root.join("usage"))?;
     Ok(())
 }
+/// The second tab's shell: paint at once, then say which engine draws it.
+fn tab(root: &Path) -> R<()> {
+    mark(true)?;
+    fs::write(root.join("tab-ready"), "")?;
+    print!("\x1b[>q\x1b[c");
+    io::stdout().flush()?;
+    // Every engine answers the second question, so its end is the end of both.
+    let mut answer = vec![];
+    while answer.last() != Some(&b'c') {
+        let mut byte = [0];
+        io::stdin().read_exact(&mut byte)?;
+        answer.push(byte[0]);
+    }
+    fs::write(root.join("engine.tmp"), answer.escape_ascii().to_string())?;
+    fs::rename(root.join("engine.tmp"), root.join("engine"))?;
+    let (mut byte, mut on) = ([0], true);
+    loop {
+        io::stdin().read_exact(&mut byte)?;
+        if byte[0] == b'a' {
+            on = !on;
+            mark(on)?;
+        }
+    }
+}
 fn job(root: &Path) -> R<()> {
     if !Command::new("/usr/bin/stty")
         .args(["raw", "-echo"])
@@ -120,6 +144,9 @@ fn job(root: &Path) -> R<()> {
         .success()
     {
         return Err("not a PTY".into());
+    }
+    if env::var_os("KPT_TABS_ONLY").is_some() && root.join("ready").exists() {
+        return tab(root);
     }
     let ime = root.join("test-ime").exists();
     if ime {
@@ -454,6 +481,103 @@ fn trial(d: D, app: &str, base: &Path, round: usize, kind: u8, flood: bool) -> R
     drop(legacy);
     Ok(())
 }
+/// Open a second tab through the command palette and time it, then its key echo.
+fn tab_trial(d: D, app: &str, base: &Path, round: usize, name: &str, title: &str) -> R<()> {
+    let root = base.join(format!("{name}{round}"));
+    fs::DirBuilder::new().mode(0o700).create(&root)?;
+    let h = End {
+        app: Command::new(app)
+            .env("KAJO_DATA_DIR", root.join("profile"))
+            .env("SHELL", env::current_exe()?)
+            .env("FRAME_ROOT", &root)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .spawn()?,
+        root: root.clone(),
+        mux: false,
+    };
+    let wait = |file: &str| -> R<()> {
+        let start = Instant::now();
+        while !root.join(file).is_file() {
+            if start.elapsed() > Duration::from_secs(10) {
+                return Err(format!("no {file} in {name} {round}").into());
+            }
+            thread::sleep(Duration::from_micros(500));
+        }
+        Ok(())
+    };
+    let xdotool = |args: &[&str]| -> R<String> {
+        let out = Command::new("xdotool").args(args).output()?;
+        if !out.status.success() {
+            return Err(format!("xdotool {args:?}").into());
+        }
+        Ok(String::from_utf8(out.stdout)?)
+    };
+    wait("ready")?;
+    let pid = h.app.id().to_string();
+    let found = xdotool(&[
+        "search",
+        "--sync",
+        "--onlyvisible",
+        "--pid",
+        &pid,
+        "--name",
+        "^Kajo",
+    ])?;
+    let id = found.lines().next().ok_or("no window")?;
+    let w: c_ulong = id.parse()?;
+    xdotool(&["windowfocus", "--sync", id])?;
+    thread::sleep(Duration::from_millis(400));
+    xdotool(&["key", "--clearmodifiers", "ctrl+shift+k"])?;
+    thread::sleep(Duration::from_millis(300));
+    xdotool(&["type", "--delay", "8", title])?;
+    thread::sleep(Duration::from_millis(300));
+    if root.join("tab-ready").exists() {
+        return Err("the tab opened before Return".into());
+    }
+    let press = |key: c_ulong| unsafe {
+        let k = XKeysymToKeycode(d, key) as c_uint;
+        XTestFakeKeyEvent(d, k, 1, 0);
+        XTestFakeKeyEvent(d, k, 0, 0);
+        XFlush(d);
+    };
+    // The palette and the first tab's red are not green. The second tab paints green at once.
+    let green = |p: c_ulong| (p >> 8 & 0xff) > (p >> 16 & 0xff) + 10;
+    let begin = Instant::now();
+    press(0xff0d);
+    let until = |colour: bool, start: Instant| -> R<Duration> {
+        while green(pix(d, w)?) != colour {
+            if start.elapsed() > Duration::from_secs(5) {
+                return Err(format!("no picture in {name} {round}").into());
+            }
+            thread::sleep(Duration::from_micros(250));
+        }
+        Ok(start.elapsed())
+    };
+    let picture = until(true, begin)?;
+    wait("engine")?;
+    let engine = fs::read_to_string(root.join("engine"))?;
+    // The app falls back to VTE wherever it was not told otherwise.
+    if engine.to_lowercase().contains("ghostty") != (name == "ghostty") {
+        return Err(format!("the {name} tab says it is {engine}").into());
+    }
+    println!("tab_first_picture,{name},{round},{}", picture.as_micros());
+    thread::sleep(Duration::from_millis(400));
+    for n in 0..54 {
+        let start = Instant::now();
+        press(b'a' as c_ulong);
+        let shown = until(n % 2 == 1, start)?;
+        if n >= 4 {
+            println!(
+                "tab_key_to_xpixel,{name},{},{}",
+                round * 50 + n - 4,
+                shown.as_micros()
+            );
+        }
+        thread::sleep(Duration::from_millis(8 + n as u64 % 9));
+    }
+    Ok(())
+}
 fn main() -> R<()> {
     let a: Vec<_> = env::args().collect();
     if a.get(1).is_some_and(|s| s == "-i" || s == "job") {
@@ -527,6 +651,19 @@ fn main() -> R<()> {
         println!("sample,grid,idle_ticks,idle_us,idle_rss_kib,drain_us,after_rss_kib");
         for round in 0..5 {
             trial(d, &a[1], base, round, 0, false)?;
+        }
+        return Ok(());
+    }
+    if env::var_os("KPT_TABS_ONLY").is_some() {
+        println!("metric,tab,sample,us");
+        for round in 0..6 {
+            let mut tabs = [("vte", "New Shell"), ("ghostty", "New Ghostty Shell")];
+            if round % 2 == 1 {
+                tabs.reverse();
+            }
+            for (name, title) in tabs {
+                tab_trial(d, &a[1], base, round, name, title)?;
+            }
         }
         return Ok(());
     }

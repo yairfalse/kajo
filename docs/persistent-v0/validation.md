@@ -544,6 +544,29 @@ the kernel. Times moved by up to 15% between three runs. A paint costs more when
 screen before it was shown: without showing, scrolling took 390 to 450 µs to paint. The
 run shows neither an iPhone, a GPU nor the time until the screen lights up.
 
+### A Ghostty tab beside a VTE tab on Linux (#94)
+
+Both kinds of tab in one Linux app, `make ghostty-desktop` at `68546a0`, opened the same
+way: a window with one VTE shell, then **New Shell** or **New Ghostty Shell** chosen in
+the command palette. The clock starts at Return, or at a key, and stops when a pixel of
+the window has the new colour. Milliseconds from [two](results/linux-tabs-1.raw)
+[runs](results/linux-tabs-2.raw), in alternating order:
+
+| | Tab | Samples | Median | p95 | Longest |
+|---|---|---:|---:|---:|---:|
+| First output of a new tab | VTE | 12 | 42.5 | 54.7 | 54.7 |
+| | Ghostty | 12 | 34.4 | 35.8 | 35.8 |
+| Echo of a key | VTE | 600 | 18.8 | 27.6 | 32.0 |
+| | Ghostty | 600 | 6.3 | 10.5 | 17.7 |
+
+The program in the tab repaints 18 rows for each key, so this is not the time of one
+typed letter. It also asks its terminal for its name, and the run stops if the wrong
+engine answers: a first comparison of two separate apps had timed VTE twice.
+
+This was Ubuntu 24.04 arm64 with GTK 4.14.5 and VTE 0.76, in a virtual machine on an
+M4 Pro, under Xvfb and without a GPU. It says how the two compare there, not how long
+either takes on a real screen. Wayland, output floods and lasting shells were not timed.
+
 ### Stock engine or a fork of it (#108)
 
 **Recommendation: stay on the stock libghostty-vt**, since nothing measured so far needs
@@ -767,6 +790,9 @@ KPT_INPUT_ONLY=1 dbus-run-session -- xvfb-run -a "$out/xframe" "$PWD/.build/kajo
 # XDG_RUNTIME_DIR (0700); fixture selects wlroots X11/pixman and GDK_BACKEND=wayland.
 rustc --edition 2024 "$lab/quantiles.rs" -o "$out/quantiles"
 "$out/quantiles" x11 "$out/x11.raw"
+# Ghostty tabs against VTE tabs, in the app that `make ghostty-desktop` builds:
+KPT_TABS_ONLY=1 dbus-run-session -- xvfb-run -a -s "-screen 0 1280x1024x24" \
+  "$out/xframe" "$PWD/.build/ghostty-linux/kajo-desktop" "$out/tabs" > "$out/tabs.raw"
 ```
 
 For A, build `native-host` from the [included host sources and instructions](../../research/native-execution/lab/host/README.md). The viewer’s two reference modules are byte-for-byte copies of the included research engine and host protocol and are explicit gate inputs. Build `rustc --edition 2024 -O "$lab/snapshot-frame.rs" -L "$KAJO_VT_LIB_DIR" -C "link-arg=-Wl,-rpath,$KAJO_VT_LIB_DIR" -o "$out/a-view"`. Repeat the xframe invocation with `KPT_SNAPSHOT_ONLY=1 KPT_RESEARCH_HOST=/absolute/native-host KPT_RESEARCH_VIEW="$out/a-view"` and a new output directory. This binary is **not** a production attachment option. Earlier exploratory comparator trials are retained separately, not pooled. Select the expected run profile (x11, wayland, snapshot-x11, snapshot-wayland or resources); even a wholly missing series must be reported. The quantile tool exits **4** on an incomplete series.
