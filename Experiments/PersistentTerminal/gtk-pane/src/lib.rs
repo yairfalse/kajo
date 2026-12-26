@@ -3357,21 +3357,26 @@ fn keys_end_a_running_search_and_leave_one_that_was_asked_for_after_them() {
     last("READY");
     // Type once the worker has the search and no answer yet. That takes many turns, down
     // to the oldest row, but a busy machine may be slower here than there.
-    let running = || {
+    let typed_while_running = || {
         for text in ["", "needle"] {
             assert!(viewer.offer(Input::Find(text.into(), true)));
         }
         loop {
-            let inbox = viewer.input.lock().unwrap();
-            if inbox.find.is_empty() {
-                return inbox.report.found.is_none();
+            let mut taken = false;
+            let typed = viewer.update(|inbox| {
+                taken = inbox.find.is_empty();
+                taken && inbox.report.found.is_none() && inbox.offer(Input::Text(b"\n".to_vec()))
+            });
+            if taken {
+                return typed;
             }
-            drop(inbox);
             std::thread::yield_now();
         }
     };
-    assert!((0..50).any(|_| running()), "no search was still running");
-    assert!(viewer.offer(Input::Text(b"\n".to_vec())));
+    assert!(
+        (0..50).any(|_| typed_while_running()),
+        "no search was still running"
+    );
     last("DONE");
     std::thread::sleep(Duration::from_secs(1));
     let frame = latest.lock().unwrap().clone().unwrap();
