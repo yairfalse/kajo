@@ -145,7 +145,8 @@ extension KajoApp {
         // Ctrl-C, bound to nothing, reaches the program: with a Latin letter and with a Hebrew one.
         guard let pane = model.terminals.active else { throw KajoError("No shell to press Ctrl-C in.") }
         for (letter, mark) in [("c", "LATIN"), ("ב", "HEBREW")] {
-            pane.probeType("echo WAIT$((1+1))\(mark); sleep 30\r")
+            // One process says it is ready and then waits, so the key cannot fall in between.
+            pane.probeType("sh -c 'echo WAIT$((1+1))\(mark); exec sleep 30'\r")
             try await waitFor("a program to interrupt") { pane.probeOutput.contains("WAIT2\(mark)") }
             guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .control,
                                                timestamp: ProcessInfo.processInfo.systemUptime,
