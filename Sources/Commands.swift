@@ -270,10 +270,11 @@ extension NSMenuItem {
 }
 
 extension CommandRegistry.Key {
-    /// The key a Command chord presses, as the registry spells it.
+    /// The key a Command chord presses, as the registry spells it and the menu bar
+    /// reads it: J on a Hebrew or Russian keyboard too, where it types no Latin letter.
     init?(_ event: NSEvent) {
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-        guard flags.contains(.command), let key = event.characters(byApplyingModifiers: [])?.lowercased(),
+        guard flags.contains(.command), let key = event.characters(byApplyingModifiers: .command)?.lowercased(),
               key.count == 1 else { return nil }
         self.init(key_equivalent: key, command: true, shift: flags.contains(.shift),
                   option: flags.contains(.option), control: flags.contains(.control))
@@ -285,7 +286,7 @@ extension CommandRegistry.Key {
 enum RecordedChord {
     static func label(_ event: NSEvent) -> String? {
         let flags = event.modifierFlags
-        guard flags.contains(.command), let key = event.characters(byApplyingModifiers: [])?.lowercased(),
+        guard flags.contains(.command), let key = event.characters(byApplyingModifiers: .command)?.lowercased(),
               key.utf8.count == 1, let byte = key.utf8.first,
               (97...122).contains(byte) || (48...57).contains(byte) else { return nil }
         return (flags.contains(.control) ? "⌃" : "") + (flags.contains(.option) ? "⌥" : "")
