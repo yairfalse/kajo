@@ -1594,13 +1594,20 @@ extension WatchController {
         try await rotate(landscape: false)
         let (name, address) = (String(repeating: "w", count: 60), String(repeating: "m", count: 60))
         for (mode, warning) in [("Live", ""), ("Check", "Uncertain · ")] {
-            bar.set(mode, firstOf: Self.targets(name, on: address, warning: warning, role: " · read only"),
-                    attention: !warning.isEmpty)
-            guard bar.shown.whole, bar.shown.text.hasPrefix("\(warning)To www") else {
-                throw Failure(why: "The status bar cuts long names: \(bar.shown)")
+            // As when the phone is turned: only the width changes after the words are set.
+            let line = StatusLine()
+            line.frame = CGRect(x: 0, y: 0, width: 900, height: 40)
+            line.layoutIfNeeded()
+            line.set(mode, firstOf: Self.targets(name, on: address, warning: warning, role: " · read only"),
+                     attention: !warning.isEmpty)
+            guard line.shown.text.contains(" on m") else { throw Failure(why: "A wide status bar hides the machine") }
+            for width in [667, 375] {
+                line.frame = CGRect(x: 0, y: 0, width: width, height: 40)
+                guard line.shown.whole, line.shown.text.hasPrefix("\(warning)To www") else {
+                    throw Failure(why: "The status bar cuts long names at \(width) points: \(line.shown)")
+                }
             }
         }
-        refresh()
         try await check(false)
         fputs("watch: busy\n", stderr)
         try await wait("desk release") { FileManager.default.fileExists(atPath: released) }

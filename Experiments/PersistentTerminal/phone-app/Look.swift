@@ -400,26 +400,41 @@ final class StatusLine: UIView {
     required init?(coder: NSCoder) { nil }
 
     func set(_ mode: String, _ rest: String, attention: Bool = false) {
+        set(mode, firstOf: [rest], attention: attention)
+    }
+
+    /// Shows the first of `choices` that fits whole, or the last, and chooses again
+    /// when the room changes. VoiceOver always gets the first.
+    func set(_ mode: String, firstOf choices: [String], attention: Bool = false) {
         self.mode.attributedText = NSAttributedString(
             string: mode.uppercased(),
             attributes: [.font: Look.mono(11, .semibold), .kern: 0.5, .foregroundColor: Look.ground])
-        self.rest.attributedText = NSAttributedString(
-            string: rest, attributes: [.font: Look.mono(11), .kern: 0.4, .foregroundColor: Look.text])
+        self.choices = choices
         block.isHidden = !attention
         alone?.isActive = !attention
         beside?.isActive = attention
         isAccessibilityElement = true
-        accessibilityLabel = "\(mode). \(rest)"
+        accessibilityLabel = "\(mode). \(choices.first ?? "")"
+        choose()
+        setNeedsLayout()
     }
 
-    /// Shows the first of `choices` that fits whole, or the last. VoiceOver always
-    /// gets the first.
-    func set(_ mode: String, firstOf choices: [String], attention: Bool = false) {
-        guard let full = choices.first, let least = choices.last else { return }
-        set(mode, least, attention: attention)
-        layoutIfNeeded()
-        if let fitting = choices.first(where: { fits($0) }) { set(mode, fitting, attention: attention) }
-        accessibilityLabel = "\(mode). \(full)"
+    private var choices: [String] = []
+    private var chosen: NSAttributedString?
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        choose()
+    }
+
+    private func choose() {
+        let text = NSAttributedString(
+            string: choices.first(where: fits) ?? choices.last ?? "",
+            attributes: [.font: Look.mono(11), .kern: 0.4, .foregroundColor: Look.text])
+        // Setting it lays this line out again, so only when the words or their size change.
+        guard text != chosen else { return }
+        chosen = text
+        rest.attributedText = text
     }
 
     /// What the line shows after the mode, and whether that is cut.
