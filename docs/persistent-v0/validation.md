@@ -500,6 +500,119 @@ what else the machine does. The run does not show days, a full history (the busy
 owners wrote about 4,400 short lines), the host's viewers and relays, battery
 use, Linux, or whether the host still counted the stalled viewer at the end.
 
+### What one screen costs a native viewer (#99)
+
+`make screen-costs`, M4 Pro, macOS 27.2, release builds, 120 × 40 cells, Menlo 13 at
+2×. The binding builds 221 screens for each case and writes them to a file, and the
+viewer's own decoder and painter then read that file. The first 20 are left out.
+Medians, in µs:
+
+| Text | Work | Sent | JSON bytes | Binding | Decode | Paint | Show |
+|---|---|---|---:|---:|---:|---:|---:|
+| Plain | Typing | every row | 15,188 | 9 | 90 | 150 | 560 |
+| Plain | Typing | changed rows | 577 | 1.2 | 11 | 82 | 560 |
+| Plain | Cursor only | changed rows | 204 | 0.8 | 8 | 30 | 560 |
+| Plain | Scrolling | every row | 15,188 | 9 | 89 | 800 | 575 |
+| Styled | Typing | every row | 26,988 | 37 | 425 | 120 | 570 |
+| Styled | Typing | changed rows | 872 | 1.9 | 20 | 106 | 560 |
+| Styled | Cursor only | changed rows | 204 | 0.8 | 7 | 25 | 525 |
+| Styled | Scrolling | every row | 26,988 | 37 | 430 | 780 | 575 |
+
+Blocks allocated and KiB asked for, the same in every run:
+
+| Text | Work | Sent | Binding | Decode | Paint |
+|---|---|---|---:|---:|---:|
+| Plain | Typing | every row | 193 / 71 | 142 / 26 | 83 / 18 |
+| Plain | Typing | changed rows | 36 / 6 | 24 / 12 | 83 / 18 |
+| Plain | Scrolling | every row | 193 / 71 | 145 / 27 | 323 / 50 |
+| Styled | Typing | every row | 754 / 225 | 221 / 144 | 153 / 25 |
+| Styled | Typing | changed rows | 50 / 9 | 26 / 15 | 153 / 25 |
+| Styled | Scrolling | every row | 754 / 225 | 222 / 144 | 393 / 57 |
+
+"Every row" is what a viewer without a screen gets. When every row changes, the
+binding sends that by itself, so scrolling costs the same either way.
+
+In the apps, decoding and painting run on the reader's thread. "Show" is the main
+thread's part, copying the finished canvas into the view, and it does not get cheaper
+for one changed row. Copying only that row took about 110 µs in a trial. That is not
+built: it would save under half a millisecond of a 16.7 ms frame here. The measurement
+runs all three in turn on one thread, so it does not show them waiting for each other.
+
+Block counts come from a counting allocator in Rust and from the `malloc_logger` hook
+in Swift, so they include Foundation and Core Text but not memory taken directly from
+the kernel. Times moved by up to 15% between three runs. A paint costs more when the
+screen before it was shown: without showing, scrolling took 390 to 450 µs to paint. The
+run shows neither an iPhone, a GPU nor the time until the screen lights up.
+
+### Stock engine or a fork of it (#108)
+
+**Recommendation: stay on the stock libghostty-vt**, since nothing measured so far needs
+a patched one. None was built. A
+change to it would be worth keeping if it did one of these, a bar set on 26 December
+2026 with the times of #119 already known:
+
+- save 1 ms at the 95th percentile between a key's echo and the painted screen, quiet
+  or during a flood;
+- add something the workbench needs that the public C API cannot give.
+
+**Typing.** One changed row at 120 × 40, medians in µs, M4 Pro, release builds. The
+first four are from the ignored test `projection_stages`, the rest from `make screen-costs`:
+
+| Step | Whose | Time |
+|---|---|---:|
+| Parse the bytes | engine | 0.05 |
+| Read the changed row | engine and adapter | 1.8 |
+| Encode, send to the viewer's copy | Kajo | 0.5 |
+| Prepare the rows | Kajo | 1.1 |
+| Build and encode JSON | Kajo | 1.2 |
+| Decode it | Kajo | 11 |
+| Paint | Kajo | 82 |
+| Show, on the main thread | Kajo | 560 |
+
+The engine has about 2 of 660 µs. At the 95th percentile its two steps take 2 µs for a
+typed key and 70 µs when every row changes, so on a quiet terminal no change to it can
+take 1 ms off this work. Whether a picture makes the next display refresh can still turn
+on less, and that is not measured. Sockets, thread hand-overs and the display are not in the table and would only
+make its share smaller. Reading only changed rows through the public API already took
+that step from 66 µs to 2.
+
+**Floods.** The ignored test `flood_stages` sends 32 MiB from `cat`, median MiB/s of ten runs, with a
+screen prepared every 8 ms and nothing drawn:
+
+| Output | Engine alone | Whole path |
+|---|---:|---:|
+| Lines of one letter | 133 | 109 |
+| Coloured build log | 832 | 259 |
+
+For one-letter lines the engine **is** most of the work, so a faster one would help
+there. That is about 38 million lines a second, and under a flood of `yes` a submission
+got its receipt after 0.13 ms (p95 up to 1.4 ms) in the soak above. A receipt says the
+input was written, not that its echo was painted. That time is not measured, so for a
+flood the first bar is still open. For a build log the engine is under a third of the
+work.
+
+**Capabilities.** Everything Kajo does with this engine today uses the public C API of
+an unmodified build ([Rebuilt from source](#rebuilt-from-source)). Images are off by
+choice, not for lack of an API.
+
+**What each way costs to keep:**
+
+| | A new version means | Risk |
+|---|---|---|
+| Stock | Qualify one library per platform and run the replay | Upstream may change the API |
+| Patch sent upstream | The same, after waiting for it to be accepted | It may be refused |
+| Own patches | Carry them over, build all platforms ourselves, qualify each | We answer for parser and security bugs in them |
+
+A fork would keep the MIT notice either way. Going back to stock is a change of library
+and digest as long as no Kajo code calls a function that only the fork has.
+
+**What would reopen this:** a needed capability the API lacks, or a real program, not
+`yes`, whose output or echo is held up by the engine.
+
+Not measured: Linux, echo to paint or searching the history during a flood, the first
+useful picture and physical key to display. The comparison is between stages of one build, not between two
+engines.
+
 Separate fault injection on macOS arm64 at `4c4f49a`: in a disposable
 source copy only, the creator RPC recorded a checkpoint then raised
 SIGKILL on itself. The unmodified CLI front end failed without returning a
@@ -565,7 +678,58 @@ and check bundled third-party notices separately. This does not ship an engine.
 
 #### Pinned artifacts
 
-Use [Ghostty revision 2f1c682bc2443198540ddf5eca5e863b65489fb5](https://github.com/ghostty-org/ghostty/tree/2f1c682bc2443198540ddf5eca5e863b65489fb5), **not current tip**. The live contract forbids reuse: a cached pass cannot substitute for testing the provisioned engine. The FFI uses that C ABI, not GhosttyKit. Research source/build instructions: [native lab build notes](../../research/native-execution/lab/remote/README.md). macOS upstream asset ID 858711838, zip SHA-256 `8d2c07e67b16354f1af6a7c83501aa3c51d66dfe9564760b25e72119d67fe130`; use the universal macOS slice. The "tip" release has since moved on and that asset ID now returns 404. Ghostty's release workflow also keeps every tip build per commit; on 11 December 2026 both pinned files were fetched from `https://tip.files.ghostty.org/2f1c682bc2443198540ddf5eca5e863b65489fb5/ghostty-vt.xcframework.zip` and `…/libghostty-vt-source.tar.gz` and matched these digests, and the macOS slice matched the digest in `build.rs`. Verify the digest whatever the source; the address is not the identity. Linux source archive SHA-256 `0bd41903000c1bb53e34fcb776880b65a4be1df8f70c5f4c6ebce4a33b3c42ef`; Zig aarch64 Linux 0.17.0 archive `9e8d11661d4ae3bd57702a3832781e23ad151dde5798e16a5ccd503f65234ff8`. Build the extracted source with `zig build -j3 -Demit-lib-vt=true -Doptimize=ReleaseFast --prefix "$scratch/prefix"`. Check [actual linked artifact digests](../../Experiments/PersistentTerminal/build.rs); a different build, even from the same revision, is unqualified. Builds of this source are not bit-reproducible. On 11 December 2026 the build with `libghostty-vt.so` SHA-256 `549e7781f81375a07ba811a78b472a82bd7f339464aead165da13077017e286e` was qualified, and a second fresh build gave `21b82a58a60282bc21925a021df48e8401afb8705a2abbd921327a5f98b38d78`. So the qualified artifact itself must be kept: it is installed in a private directory on the qualifying guest and backed up outside the repository. If both copies are lost, Linux cannot be tested again until a new build is qualified. Missing/wrong engine is not a reason to bypass that check. Linux loads the shared object at run time: keep that directory trusted and stable. Additional CPU architectures need separately qualified artifacts. For x86_64 Linux, the build qualified on 15 December 2026 has `libghostty-vt.so` SHA-256 `1f5decc7f43865aed286b82d63a30b9cdc4afbdcf560d1a45b57ebb4e849f4af`: the same source archive, built with the Zig 0.17.0 x86_64 Linux archive (`1cbe9df9f27e6b78d14ccbca43b6703a404ef79ef1c463de901d7f088d4e2026`, as ziglang.org's index lists it) and `-j8`. It is kept the same way: in a private directory on the qualifying machine, with a copy outside the repository.
+Use [Ghostty revision 2f1c682bc2443198540ddf5eca5e863b65489fb5](https://github.com/ghostty-org/ghostty/tree/2f1c682bc2443198540ddf5eca5e863b65489fb5), **not current tip**. The live contract forbids reuse: a cached pass cannot substitute for testing the provisioned engine. The FFI uses that C ABI, not GhosttyKit. Research source/build instructions: [native lab build notes](../../research/native-execution/lab/remote/README.md). macOS upstream asset ID 858711838, zip SHA-256 `8d2c07e67b16354f1af6a7c83501aa3c51d66dfe9564760b25e72119d67fe130`; use the universal macOS slice. The "tip" release has since moved on and that asset ID now returns 404. Ghostty's release workflow also keeps every tip build per commit; on 11 December 2026 both pinned files were fetched from `https://tip.files.ghostty.org/2f1c682bc2443198540ddf5eca5e863b65489fb5/ghostty-vt.xcframework.zip` and `…/libghostty-vt-source.tar.gz` and matched these digests, and the macOS slice matched the digest in `build.rs`. Verify the digest whatever the source; the address is not the identity. Linux source archive SHA-256 `0bd41903000c1bb53e34fcb776880b65a4be1df8f70c5f4c6ebce4a33b3c42ef`; Zig aarch64 Linux 0.17.0 archive `9e8d11661d4ae3bd57702a3832781e23ad151dde5798e16a5ccd503f65234ff8`. Build the extracted source with `zig build -j3 -Demit-lib-vt=true -Doptimize=ReleaseFast --prefix "$scratch/prefix"`. Check [actual linked artifact digests](../../Experiments/PersistentTerminal/build.rs); a different build, even from the same revision, is unqualified. No two builds tried so far had the same file digest, but with the same compiler their code was the same; see [Rebuilt from source](#rebuilt-from-source). On 11 December 2026 the build with `libghostty-vt.so` SHA-256 `549e7781f81375a07ba811a78b472a82bd7f339464aead165da13077017e286e` was qualified, and a second fresh build gave `21b82a58a60282bc21925a021df48e8401afb8705a2abbd921327a5f98b38d78`. So the qualified artifact itself must be kept: it is installed in a private directory on the qualifying guest and backed up outside the repository. If both copies are lost, build the source again and compare its content as below; a new file digest still has to be qualified and reviewed. Missing/wrong engine is not a reason to bypass that check. Linux loads the shared object at run time: keep that directory trusted and stable. Additional CPU architectures need separately qualified artifacts. For x86_64 Linux, the build qualified on 15 December 2026 has `libghostty-vt.so` SHA-256 `1f5decc7f43865aed286b82d63a30b9cdc4afbdcf560d1a45b57ebb4e849f4af`: the same source archive, built with the Zig 0.17.0 x86_64 Linux archive (`1cbe9df9f27e6b78d14ccbca43b6703a404ef79ef1c463de901d7f088d4e2026`, as ziglang.org's index lists it) and `-j8`. It is kept the same way: in a private directory on the qualifying machine, with a copy outside the repository.
+
+#### Rebuilt from source
+
+On 26 December 2026 the archives above were fetched again, matched their digests and
+were built in new folders with new caches, on an M4 Pro (macOS 27.2, Xcode 27.2) and
+in an Ubuntu 24.04 aarch64 VM. Zig fetches further sources by the hashes in
+`build.zig.zon`, so a build needs the network. The file digests differed every time.
+The content did not:
+
+| Library | Compiler | Content against the pinned file |
+|---|---|---|
+| macOS arm64, one build | Zig 0.17.1 | The same |
+| macOS arm64, three builds | Zig 0.17.0 | 3 of 13 objects have other code; the replay lines are still the same |
+| Linux aarch64, three builds in two folders | Zig 0.17.0 | The same |
+
+**Upstream built the macOS library with Zig 0.17.1**, not the 0.17.0 used for Linux
+(archive for Apple silicon `75f1bc7a1e9852f17ec9a0c1895f767c4ec56d46bc8a834920eece1d0359dd8d`).
+
+What differs between files with the same content: the build folder's path and cache
+folder names in the debug information, names of unnamed symbols, and on Linux the
+version of Ubuntu's compiler package in `.comment`. To compare a library, run one of
+these. The macOS one looks at the arm64 slice only.
+
+```sh
+# macOS: 109851d76aec28296b6e7712d2c9cfebfdd95897da97a378c01d5c2becc2b905
+content() (
+  set -eu   # stop without a digest if any step fails
+  lib=$(cd "$(dirname "$1")" && pwd)/$(basename "$1"); cd "$(mktemp -d)"
+  if lipo "$lib" -thin arm64 -output thin.a 2>/dev/null; then lib=$PWD/thin.a; fi
+  ar x "$lib"; chmod 644 *.o
+  for o in *.o; do strip -S -x -o "$o.s" "$o"; done
+  shasum -a 256 *.o.s > all; shasum -a 256 < all
+)
+content libghostty-vt.a
+
+# Linux aarch64: 70119739a8a82ee4a3988de1148d01487fccbf7db1be591528dbb4422a00bda7
+objcopy --strip-all --remove-section=.comment libghostty-vt.so content.so && sha256sum content.so
+```
+
+`strip` and `objcopy` write the compared files, so another version of them can give
+another digest: compare with the pinned file on the same machine. This does not
+replace the file digest in `build.rs`, which alone decides what may be linked. x86_64
+Linux was not rebuilt.
+
+The refusals were tried on macOS: a missing file, an x86_64 Linux library under the
+expected name, the right library with one byte added, and a relative path each stop the
+build. `make cli` needs neither the library nor Swift, and the phone app contains no
+engine symbol. A copy of the Ghostty `Kajo.app` links only system libraries; with an
+empty environment, a new home and the source folders made unreadable, its host started
+a shell, took a line, showed the answer, and was stopped and removed. That is one Mac
+with its developer tools installed, not a clean machine, and the window was not opened.
 
 ```sh
 # In each target checkout, with the verified artifact installed outside the repository:

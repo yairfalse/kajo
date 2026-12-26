@@ -111,16 +111,27 @@ OBJC_RESERVED = release|retain|autorelease|retainCount|dealloc|finalize|copy|mut
 PHONE_BINDING = $(CARGO_TARGET_DIR)/aarch64-apple-ios-sim/release/libkajo_client_binding.a
 .PHONY: phone-app
 # Screen decoding and the composer's decisions: no simulator and no host.
+PHONE_LOGIC = Experiments/PersistentTerminal/client-app/Screen.swift \
+	Experiments/PersistentTerminal/client-app/SessionEvent.swift \
+	Experiments/PersistentTerminal/phone-app/MachineStore.swift \
+	Experiments/PersistentTerminal/phone-app/Composing.swift \
+	Experiments/PersistentTerminal/phone-app/ComposingTests.swift
 .PHONY: phone-logic-test
 phone-logic-test:
 	@mkdir -p .build
-	xcrun swiftc -swift-version 5 -warnings-as-errors \
-		Experiments/PersistentTerminal/client-app/Screen.swift \
-		Experiments/PersistentTerminal/client-app/SessionEvent.swift \
-		Experiments/PersistentTerminal/phone-app/MachineStore.swift \
-		Experiments/PersistentTerminal/phone-app/Composing.swift \
-		Experiments/PersistentTerminal/phone-app/ComposingTests.swift -o .build/phone-logic-test
+	xcrun swiftc -swift-version 5 -warnings-as-errors $(PHONE_LOGIC) -o .build/phone-logic-test
 	.build/phone-logic-test
+
+# What one changed screen costs a native viewer: time, allocations and JSON bytes, first in
+# the binding, then from the same events to painted pixels. Not part of the gate.
+.PHONY: screen-costs
+screen-costs:
+	@mkdir -p .build
+	xcrun swiftc -O -swift-version 5 -warnings-as-errors $(PHONE_LOGIC) -o .build/screen-costs
+	KAJO_SCREEN_EVENTS="$(CURDIR)/.build/screen-events" $(CARGO) test --locked --release \
+		--manifest-path Experiments/PersistentTerminal/Cargo.toml -p kajo-client-binding --lib \
+		-- native_bridge_stages --ignored --nocapture
+	.build/screen-costs --costs .build/screen-events
 
 phone-app: phone-logic-test
 	@rm -rf $(PHONE_APP) $(PHONE_APP).new
