@@ -7,7 +7,7 @@ Kajo embeds SwiftTerm on macOS and VTE GTK 4 on Linux. Both terminal hosts own t
 **Proposal: no default switch on any platform.** The owner decides, for each platform
 separately. This replaces the page of 19 December for
 [#107](https://github.com/yairfalse/kajo/issues/107) and describes the default branch at
-`da3d0fb`. It releases nothing.
+`2313949`. It releases nothing.
 
 | Target | Proposal | What has to happen before that changes |
 |---|---|---|
@@ -52,7 +52,8 @@ someone was also using. Medians, and 95th percentiles where there are two number
 | Mac, taking in 1,040 KiB, two runs of five launches, taking turns ([summary](performance/mac-engines-work.raw)) | 5.9, 5.3 ms | 12.6, 6.0 ms | None set | Slower in both runs; ranges overlap |
 | Mac, app memory when idle, same runs | 156, 156 MiB | 48, 48 MiB | None set | A third |
 | Mac, app memory after that output | 166, 166 MiB | 181, 187 MiB | None set | **A bit more** |
-| Linux, echo of a key, X11 without a GPU, two runs ([#94](persistent-v0/validation.md#a-ghostty-tab-beside-a-vte-tab-on-linux-94)) | 18.4 · 26.8, 19.5 · 27.9 ms | 6.3 · 10.3, 6.3 · 10.5 ms | 2 ms more | Passes |
+| Linux arm64 VM, echo of a key, X11 without a GPU, two runs ([#94](persistent-v0/validation.md#a-ghostty-tab-beside-a-vte-tab-on-linux-94)) | 18.4 · 26.8, 19.5 · 27.9 ms | 6.3 · 10.3, 6.3 · 10.5 ms | 2 ms more | Passes |
+| Linux x86_64 PC, the same, GTK's own renderer, three runs (#203) | 19.3 · 23.4, 19.1 · 23.1, 19.0 · 22.7 ms | 21.0 · 30.3, 20.4 · 24.5, 20.4 · 24.7 ms | 2 ms more | Passes: over it once, not again |
 
 The two clocks stop at different moments. SwiftTerm's stops at the first finished frame
 after output, which may still be blank; Ghostty's only at a frame with text. So the
@@ -62,8 +63,10 @@ On 18 December the Ghostty build still took 72 to 77 ms to take in that output
 ([#151](https://github.com/yairfalse/kajo/pull/151)). Why its memory grows by about 135 MiB
 is not known.
 
-Not compared: Linux during a flood and on Wayland, memory on Linux, and anything on
-x86_64. None of the times reach the screen or start at a physical key.
+On that PC Ghostty has no lead, so the one in the VM is not the engine's alone. Why is
+not known.
+
+Not compared: Linux during a flood and on Wayland, and memory on Linux. None of the times reach the screen or start at a physical key.
 
 ### The three journeys of #89
 
