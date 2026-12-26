@@ -210,7 +210,8 @@ extension KajoApp {
             guard let tab = deck.active else { throw KajoError("A tab did not open.") }
             _ = try await wait(tab, "A new tab")
         }
-        for tab in deck.tabs { tab.probeType("\u{1b}[2 q") }
+        // A steady cursor, set by the shell's output: a blink would count as a frame.
+        for tab in deck.tabs { tab.probeType("print -n '\\e[2 q'\r") }
         var switches: [Double] = [], splits: [Double] = []
         for index in 0..<33 {
             // Quiet shells: the next frame can only be the new tab's.
@@ -237,13 +238,17 @@ extension KajoApp {
         }
         // Many switches with no pause: the last tab must still be drawn.
         let start = Date()
-        for _ in 0..<100 {
+        for _ in 0..<99 {
             deck.cycle(1)
             await Task.yield()
         }
-        guard let last = deck.active else { throw KajoError("No tab is shown after 100 switches.") }
+        let tabs = deck.tabs
+        guard let shown = deck.active, let index = tabs.firstIndex(where: { $0 === shown }) else {
+            throw KajoError("No tab is shown after 99 switches.")
+        }
+        let last = tabs[(index + 1) % tabs.count]
         arm(last)
-        last.surface.needsDisplay = true
+        deck.activate(last)
         let settled = try await wait(last, "The tab after 100 switches")
         print("\(engine): another tab \(Self.summary(switches)); a new split's first output \(Self.summary(splits)); "
               + String(format: "100 switches without a pause %.0f ms", settled.timeIntervalSince(start) * 1000))
@@ -252,8 +257,10 @@ extension KajoApp {
     private static func summary(_ samples: [Double]) -> String {
         guard !samples.isEmpty else { return "not drawn" }
         let sorted = samples.sorted()
+        // Nearest rank, as in docs/performance.
+        func rank(_ percent: Int) -> Double { sorted[(sorted.count * percent + 99) / 100 - 1] }
         return String(format: "median %.2f ms, p95 %.2f ms, max %.2f ms (%d samples)",
-                      sorted[sorted.count / 2], sorted[sorted.count * 95 / 100], sorted[sorted.count - 1], sorted.count)
+                      rank(50), rank(95), rank(100), sorted.count)
     }
 
     private static func usage() throws -> (footprint: UInt64, cpu: UInt64, at: UInt64) {
