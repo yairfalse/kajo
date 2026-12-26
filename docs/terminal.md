@@ -12,7 +12,7 @@ separately. This replaces the page of 19 December for
 | Target | Proposal | What has to happen before that changes |
 |---|---|---|
 | macOS arm64 | Ghostty stays an opt-in build, SwiftTerm the default | Memory after output explained; an input method and VoiceOver tried by a person; agent panes on the same engine; an install on a Mac without developer tools |
-| Linux arm64 and x86_64 | Ghostty tabs stay experimental, VTE the default | The gaps in the next table; timings on a real screen, Wayland included; a package that contains the pane |
+| Linux arm64 and x86_64 | Ghostty tabs stay experimental, VTE the default | The gaps in the next table; key echo within the limit on x86_64; timings on a real screen, Wayland included; a package that contains the pane |
 | Intel Mac | SwiftTerm only | An engine qualified for it. The build refuses the Apple silicon library |
 | iPhone | Experimental | A real iPhone and an independently powered host ([#103](https://github.com/yairfalse/kajo/issues/103), [#105](https://github.com/yairfalse/kajo/issues/105)). Everything so far ran in the simulator |
 
@@ -53,7 +53,7 @@ someone was also using. Medians, and 95th percentiles where there are two number
 | Mac, app memory when idle, same runs | 156, 156 MiB | 48, 48 MiB | None set | A third |
 | Mac, app memory after that output | 166, 166 MiB | 181, 187 MiB | None set | **A bit more** |
 | Linux arm64 VM, echo of a key, X11 without a GPU, two runs ([#94](persistent-v0/validation.md#a-ghostty-tab-beside-a-vte-tab-on-linux-94)) | 18.4 · 26.8, 19.5 · 27.9 ms | 6.3 · 10.3, 6.3 · 10.5 ms | 2 ms more | Passes |
-| Linux x86_64 PC, the same, GTK's own renderer, three runs (#203) | 19.3 · 23.4, 19.1 · 23.1, 19.0 · 22.7 ms | 21.0 · 30.3, 20.4 · 24.5, 20.4 · 24.7 ms | 2 ms more | Passes: over it once, not again |
+| Linux x86_64 PC, the same, GTK's own renderer, three runs (#203) | 19.3 · 23.4, 19.1 · 23.1, 19.0 · 22.7 ms | 21.0 · 30.3, 20.4 · 24.5, 20.4 · 24.7 ms | 2 ms more | **Does not pass**: the 95th percentile is 6.9 and 2.1 ms more in two of three runs |
 
 The two clocks stop at different moments. SwiftTerm's stops at the first finished frame
 after output, which may still be blank; Ghostty's only at a frame with text. So the
@@ -64,9 +64,10 @@ On 18 December the Ghostty build still took 72 to 77 ms to take in that output
 is not known.
 
 On that PC Ghostty has no lead, so the one in the VM is not the engine's alone. Why is
-not known.
+not known. With GTK's Cairo renderer, two runs there were level and within the limit.
 
-Not compared: Linux during a flood and on Wayland, and memory on Linux. None of the times reach the screen or start at a physical key.
+Not compared: Linux during a flood and on Wayland, and memory on Linux.
+None of the times reach the screen or start at a physical key.
 
 ### The three journeys of #89
 
