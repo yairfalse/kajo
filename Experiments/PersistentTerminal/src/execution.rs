@@ -967,6 +967,14 @@ fn flood_stages() -> Result<()> {
                 }
             }
             rate("whole path", bytes, start.elapsed());
+            assert_eq!(bytes, text.len(), "part of the output is missing");
+            let status = loop {
+                match shell.status()? {
+                    Some(status) => break status,
+                    None => std::thread::sleep(Duration::from_millis(1)),
+                }
+            };
+            assert!(status.success(), "cat failed: {status}");
         }
         std::fs::remove_file(&path)?;
     }

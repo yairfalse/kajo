@@ -546,7 +546,8 @@ run shows neither an iPhone, a GPU nor the time until the screen lights up.
 
 ### Stock engine or a fork of it (#108)
 
-**Recommendation: stay on the stock libghostty-vt.** No patched engine was built. A
+**Recommendation: stay on the stock libghostty-vt**, since nothing measured so far needs
+a patched one. None was built. A
 change to it would be worth keeping if it did one of these, a bar set on 26 December
 2026 with the times of #119 already known:
 
@@ -568,10 +569,11 @@ first four are from the ignored test `projection_stages`, the rest from `make sc
 | Paint | Kajo | 82 |
 | Show, on the main thread | Kajo | 560 |
 
-The engine has about 2 of 660 µs, so no change to it can save 1 ms. Sockets, thread
-hand-overs and the display are not in the table and would only make its share smaller.
-Reading only changed rows through the public API already took that step from 66 µs to 2.
-When every row changes, reading them takes 66 µs of about 1,600.
+The engine has about 2 of 660 µs. At the 95th percentile its two steps take 2 µs for a
+typed key and 70 µs when every row changes, so on a quiet terminal no change to it can
+save 1 ms. Sockets, thread hand-overs and the display are not in the table and would only
+make its share smaller. Reading only changed rows through the public API already took
+that step from 66 µs to 2.
 
 **Floods.** The ignored test `flood_stages` sends 32 MiB from `cat`, median MiB/s of ten runs, with a
 screen prepared every 8 ms and nothing drawn:
@@ -583,8 +585,10 @@ screen prepared every 8 ms and nothing drawn:
 
 For one-letter lines the engine **is** most of the work, so a faster one would help
 there. That is about 38 million lines a second, and under a flood of `yes` a submission
-got its receipt after 0.13 ms (p95 up to 1.4 ms) in the soak above. For a build log it is
-under a third.
+got its receipt after 0.13 ms (p95 up to 1.4 ms) in the soak above. A receipt says the
+input was written, not that its echo was painted: that time during a flood is not
+measured, so the first bar is only shown to be out of reach on a quiet terminal. For a
+build log the engine is under a third of the work.
 
 **Capabilities.** Everything Kajo does with this engine today uses the public C API of
 an unmodified build ([Rebuilt from source](#rebuilt-from-source)). Images are off by
@@ -604,8 +608,8 @@ and digest as long as no Kajo code calls a function that only the fork has.
 **What would reopen this:** a needed capability the API lacks, or a real program, not
 `yes`, whose output or echo is held up by the engine.
 
-Not measured: Linux, searching the history during a flood, the first useful picture and
-physical key to display. The comparison is between stages of one build, not between two
+Not measured: Linux, echo to paint or searching the history during a flood, the first
+useful picture and physical key to display. The comparison is between stages of one build, not between two
 engines.
 
 Separate fault injection on macOS arm64 at `4c4f49a`: in a disposable
