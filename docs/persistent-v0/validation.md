@@ -470,8 +470,35 @@ collecting, not a deadline on parsing). Queues: 32 PTY events, 64 calls,
 four packets per viewer. A pending reply shortens the normal ten-second
 idle wait. The [ID budget](../input-receipts.md) is independent of the 64
 receipts. This minute-long stress sample does not establish days-long
-retention, idle wakeup counts or physical input latency. The lifecycle
-fixtures simulate interrupted publication on disk.
+retention or physical input latency; the next section counts idle wakeups.
+The lifecycle fixtures simulate interrupted publication on disk.
+
+### Four quiet owners for 75 minutes (#104)
+
+M4 Pro, macOS 27.2, on AC power with sleep held off, release build of `f4dc9a9`
+(#171, whose hosted loop is the default branch's), 80 × 24,
+[one sample a minute](results/mac-owner-idle.csv) from `proc_pid_rusage`. Two
+owners held an idle `/bin/sh`; two ran `while :; do date; sleep 1; done`. A
+viewer is `kajo-host watch`; the stalled one and its relay were stopped with
+SIGSTOP after a second and never read again.
+
+| Owner | Memory footprint KiB at start → 20 min → end | CPU per minute | Wakeups per minute |
+|---|---:|---:|---:|
+| Idle, no viewer | 1408 → 1408 → 1408 | 0.1 ms | 6 |
+| Idle, one viewer | 1648 → 1648 → 1648 | 0.1 ms | 6 |
+| A line a second, one viewer | 1696 → 2624 → 2624 | 8.7 ms | 59 |
+| A line a second, stalled viewer | 1664 → 2496 → 2496 | 2.8 ms | 59 |
+
+Wakeups are the counter `ri_interrupt_wkups`. Six a minute for an idle owner fits
+the ten-second wait above, and 59 fits one for each line; the counter does not say
+what caused any of them. The footprint of the two busy owners grew for 20 minutes
+and then stayed within 16 KiB for the other 55, with the stalled viewer too.
+Afterwards each stop took 22 to 41 ms and each remove 12 to 17 ms.
+
+Rates leave out the first minute. Resident size is in the samples but moves with
+what else the machine does. The run does not show days, a full history (the busy
+owners wrote about 4,400 short lines), the host's viewers and relays, battery
+use, Linux, or whether the host still counted the stalled viewer at the end.
 
 Separate fault injection on macOS arm64 at `4c4f49a`: in a disposable
 source copy only, the creator RPC recorded a checkpoint then raised
