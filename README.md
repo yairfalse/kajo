@@ -140,9 +140,9 @@ kajo inspect commit "$(git rev-parse --short HEAD)" "$PWD"
 kajo inspect path README.md "$PWD"
 ```
 
-A valid result updates the inspector without moving keyboard focus. If a plugin
-view such as Git, Workshop or Return is open in the macOS sidebar, the result
-waits. Invalid requests
+A valid result updates the inspector without moving keyboard focus. If Workshop,
+a plugin view such as Git, or Return is open, the result waits until you close
+it. Invalid requests
 leave the current view alone. To preview a file at a compiler location, select
 a reference such as `src/lib.rs:42:7` in a worktree pane and choose **Open
 File Reference**.

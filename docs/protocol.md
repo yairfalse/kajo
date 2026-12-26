@@ -25,11 +25,12 @@ hint carries no permission and is not the agent attention token.
 {"version":1,"kind":"json","value":"{\"runs\":[1,2]}"}
 ```
 
-A successful reply follows installation of the native inspector model. On
-macOS, while a plugin view such as Git, Workshop or Return is open in the
-sidebar, the view is
-queued instead and the reply still succeeds; it appears when that view
-closes:
+A successful reply follows installation of the native inspector model.
+While Workshop, a plugin view such as Git, or Return is open, the result
+waits instead and the reply still succeeds; it appears when nothing else is
+open. Only a newer published result replaces one that waits. On Linux,
+plugin views and Return are windows of their own, so it waits until the last
+of them closes:
 
 ```json
 {"version":1}
@@ -41,7 +42,7 @@ A `saved` request opens a previously retained result in the native inspector.
 Its `value` is the reference printed by `kajo result save`; it takes neither
 `directory` nor `pane`. It reads only the current profile's saved snapshot,
 does not inspect the current file, and does not create another Return entry.
-On macOS it waits behind an open view, as an ordinary publication does.
+It waits behind an open view, as an ordinary publication does.
 An invalid or unavailable reference fails without changing the open view.
 The reference identifies local data; it is not a credential.
 

@@ -374,6 +374,34 @@ mod tests {
     }
 
     #[test]
+    fn every_view_that_opens_has_a_number_of_its_own_and_closing_gives_none() {
+        let (deck, _) = deck(&["/a"]);
+        let mut side = Side::default();
+        let opens: [fn(&mut Side<&'static str>, &Deck); 6] = [
+            |side, _| side.open_plugin(None),
+            |side, _| side.open_plugin(None),
+            |side, deck| side.open_return(deck).unwrap(),
+            |side, deck| side.open_return(deck).unwrap(),
+            |side, _| drop(side.show("one", "JSON", None)),
+            |side, _| drop(side.show("two", "JSON", None)),
+        ];
+        for open in opens {
+            let before = side.opening();
+            open(&mut side, &deck);
+            assert_ne!(side.opening(), before, "{:?}", side.open());
+        }
+        let before = side.opening();
+        side.close(&deck);
+        assert_eq!(side.opening(), before);
+        // A result that waited is a view that opens, too.
+        side.open_plugin(None);
+        side.publish(&deck, "waits", "JSON", None);
+        let before = side.opening();
+        side.close(&deck);
+        assert_ne!(side.opening(), before);
+    }
+
+    #[test]
     fn return_closes_when_another_workspace_comes_to_the_front() {
         let (mut deck, panes) = deck(&["/a", "/b"]);
         let mut side = Side::default();
