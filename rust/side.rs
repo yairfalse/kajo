@@ -6,8 +6,8 @@
 //! `window_closed`.
 //!
 //! A tool can publish a result at any moment. It never takes over a view you
-//! opened: it waits, and appears when nothing else is open. Only a newer
-//! published result replaces one that waits.
+//! opened: it waits, and appears once those are closed. Only a newer published
+//! result replaces one that waits.
 //!
 //! The desktop owns the widgets and draws `Side::open`. `R` is its handle on a
 //! result: the view itself, or a number it knows the view by.
@@ -51,6 +51,8 @@ struct Waiting<R> {
     result: R,
     title: String,
     origin: Option<PaneId>,
+    /// The `opening` when it arrived.
+    since: u64,
 }
 
 #[derive(Debug)]
@@ -110,6 +112,7 @@ impl<R> Side<R> {
             result,
             title: title.to_owned(),
             origin,
+            since: self.opening,
         });
         format!("{title} received. Close the current view to see it.")
     }
@@ -192,9 +195,16 @@ impl<R> Side<R> {
         self.open = Some(open);
     }
 
-    /// Show the waiting result once nothing else is open.
+    /// Show the waiting result once nothing is in its way: no window, no view,
+    /// and no result the person asked for after it arrived.
     fn reveal(&mut self) -> Option<String> {
-        if self.open.is_some() || self.windows > 0 {
+        let since = self.waiting.as_ref()?.since;
+        let free = match &self.open {
+            None => true,
+            Some(Open::Result { .. }) => self.opening == since,
+            Some(_) => false,
+        };
+        if !free || self.windows > 0 {
             return None;
         }
         let waiting = self.waiting.take()?;
@@ -330,6 +340,14 @@ mod tests {
         assert_eq!(side.close(&deck).message, None, "a window is still open");
         assert_eq!(side.window_closed().as_deref(), Some("Inspecting JSON."));
         assert_eq!(shown(&side), Some("result"));
+
+        // It takes the place of a result that was there before it arrived, as it
+        // would have with no window open.
+        side.window_opened();
+        side.publish(&deck, "newer", "JSON", None);
+        assert_eq!(shown(&side), Some("result"));
+        assert_eq!(side.window_closed().as_deref(), Some("Inspecting JSON."));
+        assert_eq!((shown(&side), side.waiting()), (Some("newer"), None));
 
         // Closing the last window leaves a view beside the terminals alone.
         side.open_workshop();

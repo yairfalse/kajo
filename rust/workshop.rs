@@ -1399,8 +1399,9 @@ mod tests {
     use crate::workspace_navigation::Navigator;
     use gtk::{gio, glib, prelude::*};
     use kajo::commands::BUILTINS;
+    use kajo::deck::Pane;
     use kajo::navigation::{Entry, Tab};
-    use kajo::plugin::{text_manifest, Context};
+    use kajo::plugin::{bundled, text_manifest, Context, Manifest};
     use kajo::transport::{self, Server};
     use kajo::{Request, Selection};
     use std::{
@@ -1439,18 +1440,24 @@ mod tests {
                 wait("settling", &|| Instant::now() >= until);
             };
             // Over the real socket, which answers once the window has the result.
-            let publish = |name: &str| {
+            let publish_from = |name: &str, pane: Option<String>| {
                 fs::write(data.join(name), "").unwrap();
                 let directory = data.to_str().map(str::to_owned);
-                let request = Request::new(Selection::Path, name.into(), directory);
+                let mut request = Request::new(Selection::Path, name.into(), directory);
+                request.pane = pane;
                 let data = data.clone();
                 let sent = thread::spawn(move || transport::publish(&data, &request));
                 wait("the publication", &|| sent.is_finished());
                 sent.join().unwrap().unwrap();
             };
+            let publish = |name: &str| publish_from(name, None);
             let status = || bench.panel.status.text().to_string();
             let beside = || bench.panel.layout.is_visible();
-            let shown = || bench.panel.inspector.shown();
+            let shown = || -> String {
+                let text = bench.panel.inspector.text.buffer();
+                let (start, end) = text.bounds();
+                text.text(&start, &end, false).into()
+            };
             let views = || -> Vec<gtk::Window> {
                 gtk::Window::list_toplevels()
                     .into_iter()
@@ -1467,21 +1474,31 @@ mod tests {
             assert!(!beside());
 
             // Return and plugin views are windows of their own here.
+            // The plugin's program still runs when its window closes.
             let plugin = || {
-                let echo = vec!["hello".into()];
                 let manifest = text_manifest(
                     "probe",
                     "Probe",
-                    "/bin/echo".into(),
-                    echo,
+                    "/bin/sleep".into(),
+                    vec!["30".into()],
                     Context::None,
                     false,
                 );
                 let command = manifest.commands[0].clone();
                 open_plugin(&host, manifest, command);
             };
-            let opens: [(&str, &dyn Fn()); 2] =
-                [("Return", &|| bench.open_return()), ("a plugin", &plugin)];
+            let graph = || {
+                let is_git = |manifest: &Manifest| manifest.id == "kajo.git";
+                let git = bundled().into_iter().find(is_git).unwrap();
+                let history = git.commands.iter().find(|run| run.id == "history");
+                let history = history.unwrap().clone();
+                open_plugin(&host, git, history);
+            };
+            let opens: [(&str, &dyn Fn()); 3] = [
+                ("Return", &|| bench.open_return()),
+                ("a plugin", &plugin),
+                ("Git Graph", &graph),
+            ];
             for (view, open_view) in opens {
                 open_view();
                 wait(view, &|| views().len() == 1);
@@ -1495,6 +1512,21 @@ mod tests {
                 bench.dismiss();
                 assert!(!beside());
             }
+
+            let active = || {
+                bench
+                    .deck
+                    .ask(|deck| deck.active().unwrap().workspace.clone())
+            };
+            // It takes the place of a result that was there when it arrived.
+            publish("already there");
+            bench.open_return();
+            publish("newer");
+            assert!(beside() && shown().contains("already there"));
+            views()[0].close();
+            wait("the newer result", &|| shown().contains("newer"));
+            bench.dismiss();
+            assert!(!beside());
 
             // Return for another workspace replaces the window, not the wait.
             bench.open_return();
@@ -1516,14 +1548,39 @@ mod tests {
                 .deck
                 .restore_workspace(&window, layout, &bench.panel.status)
                 .unwrap();
+            let before = views()[0].downgrade();
+            assert_eq!(active(), other.to_str().unwrap());
             bench.open_return();
             wait("one Return window", &|| views().len() == 1);
+            assert_ne!(Some(&views()[0]), before.upgrade().as_ref(), "same window");
             settle();
             assert!(!beside(), "the result appeared between two Return windows");
             views()[0].close();
             wait("the waiting result", &beside);
             assert!(shown().contains("behind both"), "{}", shown());
             bench.dismiss();
+
+            // Closing a result goes back to the tab it was published from.
+            // The last one named no tab: that is the tab you were in when it arrived.
+            let here = active();
+            assert_ne!(here, other.to_str().unwrap());
+            let token = bench.deck.ask(|deck| {
+                let elsewhere = |pane: &&Pane| pane.workspace != here;
+                let pane = deck.panes().iter().find(elsewhere).unwrap();
+                pane.pane_token.clone()
+            });
+            publish_from("from the other tab", Some(token));
+            assert_eq!(active(), here, "a result moved you");
+            // A window that closes meanwhile leaves the result as you left it.
+            bench.panel.inspector.text.buffer().set_text("scrolled");
+            plugin();
+            wait("a plugin", &|| views().len() == 1);
+            views()[0].close();
+            wait("the plugin to close", &|| views().is_empty());
+            settle();
+            assert_eq!(shown(), "scrolled", "the open result was drawn again");
+            bench.dismiss();
+            assert_ne!(active(), here);
 
             // Workshop shares its panel with the result: it stays, and shows it.
             bench.toggle_workshop();

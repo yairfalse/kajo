@@ -43,7 +43,7 @@ pub(crate) fn refresh_worktrees(
 pub(crate) struct Inspector {
     title: gtk::Label,
     stack: gtk::Stack,
-    text: gtk::TextView,
+    pub(crate) text: gtk::TextView,
     tree: gtk::TreeStore,
     tree_view: gtk::TreeView,
 }
@@ -101,13 +101,6 @@ impl Inspector {
         } else {
             self.stack.set_visible_child_name("text");
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn shown(&self) -> String {
-        let text = self.text.buffer();
-        let (start, end) = text.bounds();
-        text.text(&start, &end, false).into()
     }
 
     pub(crate) fn fill(&self, parent: Option<&gtk::TreeIter>, node: &JsonNode) {

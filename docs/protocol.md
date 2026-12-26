@@ -18,7 +18,7 @@ Inspection requests can include an optional `pane` hint. Kajo puts a
 pane-specific value in each local shell's `KAJO_PANE_TOKEN`; the CLI copies it
 to requests from that shell. Publishing does not change keyboard focus. When
 the user dismisses the inspector, Kajo returns to that pane if it is still
-open, or uses the pane that was active when it displayed the result. The
+open, or uses the pane that was active when the result arrived. The
 hint carries no permission and is not the agent attention token.
 
 ```json
@@ -27,8 +27,8 @@ hint carries no permission and is not the agent attention token.
 
 A successful reply follows installation of the native inspector model.
 While Workshop, a plugin view such as Git, or Return is open, the result
-waits instead and the reply still succeeds; it appears when nothing else is
-open. Only a newer published result replaces one that waits. On Linux,
+waits instead and the reply still succeeds; it appears once that view is
+closed. Only a newer published result replaces one that waits. On Linux,
 plugin views and Return are windows of their own, so it waits until the last
 of them closes:
 

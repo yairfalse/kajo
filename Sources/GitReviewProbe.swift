@@ -113,6 +113,9 @@ extension KajoApp {
         guard model.resultVisible, model.inspector?.title == "JSON" else {
             throw KajoError("Closing Git History did not reveal the waiting publication.")
         }
+        guard model.graph == nil, model.pluginPages.isEmpty, model.pluginTicket == nil else {
+            throw KajoError("Closing Git History left its pages or its program behind.")
+        }
         model.backToTerminal()
         guard window.firstResponder === peer.surface, model.terminals.active === peer else {
             throw KajoError("Closing the published JSON did not refocus its sending pane.")
