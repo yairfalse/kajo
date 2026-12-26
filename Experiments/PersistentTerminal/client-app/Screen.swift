@@ -156,6 +156,10 @@ struct Screen: Equatable {
     }
 }
 
+/// The wire crate's HOSTED_LIMIT and LOCAL_LIMIT. Only a local shell, whose
+/// screen never crosses the attachment protocol, may use the larger grid.
+func gridLimit(hosted: Bool) -> (columns: Int, rows: Int) { hosted ? (160, 60) : (512, 256) }
+
 /// One accepted native cut. A patch is relative to the frame this session
 /// supplied to the binding, never to the last paint or a host sequence.
 struct ScreenFrame {
@@ -166,8 +170,8 @@ struct ScreenFrame {
     init?(_ event: [String: Any], over previous: ScreenFrame?) {
         guard let number = event["frame"] as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
             let id = UInt64(exactly: number), id > 0,
-            let columns = integer(event["columns"]), (1...160).contains(columns),
-            let rows = integer(event["rows"]), (1...60).contains(rows),
+            let columns = integer(event["columns"]), (1...gridLimit(hosted: false).columns).contains(columns),
+            let rows = integer(event["rows"]), (1...gridLimit(hosted: false).rows).contains(rows),
             let cursor = event["cursor"] as? [NSNumber], cursor.count == 2,
             let x = integer(cursor[0]), (0..<columns).contains(x),
             let y = integer(cursor[1]), (0..<rows).contains(y),

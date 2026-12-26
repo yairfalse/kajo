@@ -1,3 +1,44 @@
+/// The largest grid the attachment protocol carries, as columns and rows.
+/// Existing viewers refuse a larger one, so raising it needs negotiation.
+pub const HOSTED_LIMIT: [u16; 2] = [160, 60];
+/// The largest grid of a local execution, which no packet ever carries.
+pub const LOCAL_LIMIT: [u16; 2] = [512, 256];
+
+/// A set of grid rows, one bit for each row up to `LOCAL_LIMIT`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RowSet([u64; LOCAL_LIMIT[1] as usize / 64]);
+impl RowSet {
+    /// Rows `0..n`.
+    pub fn first(n: u16) -> Self {
+        let mut set = Self::default();
+        (0..n).for_each(|y| {
+            set.insert(y);
+        });
+        set
+    }
+    /// Whether `y` was absent. `y` must be below the local row limit.
+    pub fn insert(&mut self, y: u16) -> bool {
+        let (word, bit) = (&mut self.0[usize::from(y / 64)], 1 << (y % 64));
+        let absent = *word & bit == 0;
+        *word |= bit;
+        absent
+    }
+    pub fn union(&mut self, other: Self) {
+        for (word, more) in self.0.iter_mut().zip(other.0) {
+            *word |= more;
+        }
+    }
+    pub fn iter(self) -> impl Iterator<Item = usize> {
+        self.0.into_iter().enumerate().flat_map(|(i, mut word)| {
+            std::iter::from_fn(move || {
+                let y = (word != 0).then(|| i * 64 + word.trailing_zeros() as usize);
+                word &= word.wrapping_sub(1);
+                y
+            })
+        })
+    }
+}
+
 #[derive(Debug, Default, PartialEq, Eq, Clone)]
 pub struct View {
     pub meta: [u16; 10],
@@ -8,7 +49,7 @@ impl View {
         self.apply_tracked(p).map(|_| ())
     }
 
-    pub(crate) fn apply_tracked(&mut self, p: &[u8]) -> Result<u64, &'static str> {
+    pub(crate) fn apply_tracked(&mut self, p: &[u8]) -> Result<RowSet, &'static str> {
         if p.len() < 20 {
             return Err("metadata");
         }
@@ -24,23 +65,23 @@ impl View {
             }
             let y = u16::from_le_bytes(data[..2].try_into().unwrap());
             let n = u32::from_le_bytes(data[2..6].try_into().unwrap()) as usize;
-            if updates.len() >= 60 || n > data.len() - 6 {
+            if updates.len() >= usize::from(HOSTED_LIMIT[1]) || n > data.len() - 6 {
                 return Err("row bounds or duplicate");
             }
             updates.push((y, &data[6..6 + n]));
             data = &data[6 + n..];
         }
-        self.commit(m, updates)
+        self.commit(m, updates, HOSTED_LIMIT)
     }
 
-    /// Apply in-memory rows without a packet round trip. Bit y marks changed
+    /// Apply in-memory rows without a packet round trip. The result names changed
     /// cell contents; a painter also needs to account for the cursor.
     pub fn apply_rows(
         &mut self,
         m: [u16; 10],
         rows: Vec<(u16, Vec<u8>)>,
-    ) -> Result<u64, &'static str> {
-        self.commit(m, rows)
+    ) -> Result<RowSet, &'static str> {
+        self.commit(m, rows, LOCAL_LIMIT)
     }
 
     // Both borrowed packet slices and owned local rows must pass the same
@@ -49,20 +90,20 @@ impl View {
         &mut self,
         m: [u16; 10],
         updates: Vec<(u16, T)>,
-    ) -> Result<u64, &'static str> {
+        limit: [u16; 2],
+    ) -> Result<RowSet, &'static str> {
         if m[2] >= m[0] || m[3] >= m[1] || m[4] > 1 || m[5] > 1 || m[6] > 1 || m[9] > 3 {
             return Err("cursor");
         }
-        if !(1..=160).contains(&m[0]) || !(1..=60).contains(&m[1]) {
+        if !(1..=limit[0]).contains(&m[0]) || !(1..=limit[1]).contains(&m[1]) {
             return Err("dimensions");
         }
         let reset = self.meta[..2] != m[..2];
-        let mut seen = 0u64;
+        let mut seen = RowSet::default();
         for (y, r) in &updates {
-            if *y >= m[1] || seen & (1u64 << y) != 0 {
+            if *y >= m[1] || !seen.insert(*y) {
                 return Err("row bounds or duplicate");
             }
-            seen |= 1u64 << y;
             read_cells(r.as_ref(), m[0], |_, _, _, _, _, _| {})?;
         }
         if reset && updates.len() != usize::from(m[1]) {
@@ -70,12 +111,12 @@ impl View {
         }
         self.meta = m;
         self.rows.resize_with(m[1] as usize, Vec::new);
-        let mut changed = 0;
+        let mut changed = RowSet::default();
         for (y, r) in updates {
             let old = &mut self.rows[usize::from(y)];
             if reset || old.as_slice() != r.as_ref() {
                 *old = r.into();
-                changed |= 1u64 << y;
+                changed.insert(y);
             }
         }
         Ok(changed)
@@ -170,5 +211,56 @@ pub fn read_cells<'a>(
         Ok(())
     } else {
         Err("excess cell bytes")
+    }
+}
+
+#[test]
+fn a_row_set_reaches_every_local_row_in_order() {
+    let rows = [0, 59, 60, 63, 64, 127, 128, 255];
+    let mut set = RowSet::default();
+    for y in rows.into_iter().rev() {
+        assert!(set.insert(y));
+        assert!(!set.insert(y));
+    }
+    assert!(set.iter().eq(rows.map(usize::from)));
+    for n in [0, 1, 63, 64, 65, LOCAL_LIMIT[1]] {
+        assert!(RowSet::first(n).iter().eq(0..usize::from(n)));
+    }
+    set.union(RowSet::first(3));
+    assert!(set.iter().take(4).eq([0, 1, 2, 59]));
+}
+
+#[test]
+fn only_local_rows_may_exceed_the_hosted_grid() {
+    let grid = |[cols, rows]: [u16; 2]| {
+        let row = [0, 0, 0, 1, 0, b'a', 0, 0].repeat(cols.into());
+        let meta = [cols, rows, 0, rows - 1, 0, 1, 0, 0, 0, 0];
+        (
+            meta,
+            (0..rows).map(|y| (y, row.clone())).collect::<Vec<_>>(),
+        )
+    };
+    let [cols, rows] = HOSTED_LIMIT;
+    for (size, hosted) in [
+        ([cols, rows], true),
+        ([cols + 1, rows], false),
+        ([cols, rows + 1], false),
+        (LOCAL_LIMIT, false),
+    ] {
+        let (meta, cells) = grid(size);
+        let mut view = View::default();
+        assert_eq!(view.apply(&delta(meta, &cells)).is_ok(), hosted, "{size:?}");
+        let mut view = View::default();
+        let changed = view.apply_rows(meta, cells).unwrap();
+        assert_eq!(changed, RowSet::first(size[1]));
+        // One row far below the old limit is one changed row.
+        let (last, mut row) = (size[1] - 1, view.rows[0].clone());
+        row[5] = b'b';
+        let changed = view.apply_rows(meta, vec![(last, row)]).unwrap();
+        assert!(changed.iter().eq([usize::from(last)]));
+    }
+    for size in [[LOCAL_LIMIT[0] + 1, 1], [1, LOCAL_LIMIT[1] + 1]] {
+        let (meta, cells) = grid(size);
+        assert!(View::default().apply_rows(meta, cells).is_err());
     }
 }

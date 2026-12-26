@@ -398,6 +398,7 @@ final class GhostPane: NSView, NSTextInputClient {
             session?.receivedOutput()
         }
         if attach == nil, let title = event["title"] as? String { session?.onTitle?(title) }
+        if event["bell"] as? Bool == true { session?.onBell?() }
         // ScreenFrame validated the delta indices in increasing order.
         // Include both cursor rows, even on a cursor-only hosted frame.
         if let rows, let prior, !hasMarkedText() {
@@ -488,8 +489,9 @@ final class GhostPane: NSView, NSTextInputClient {
 
     private func resizeOwner() {
         guard cut?.screen.live == true, window != nil, bounds.width > 0, bounds.height > 0 else { return }
-        let size = [min(160, max(10, Int(bounds.width / painter.cell.width))),
-                    min(60, max(2, Int(bounds.height / painter.cell.height)))]
+        let limit = gridLimit(hosted: attach != nil)
+        let size = [min(limit.columns, max(10, Int(bounds.width / painter.cell.width))),
+                    min(limit.rows, max(2, Int(bounds.height / painter.cell.height)))]
         if size != sentSize && send("size", size) { sentSize = size }
     }
 

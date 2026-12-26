@@ -161,16 +161,15 @@ impl Replica {
                     return self.fail(format!("update gap: had {}, got {seq}", self.seq));
                 }
                 // `apply` validates the whole update before it changes the grid.
-                let mut changed = match self.grid.apply_tracked(payload) {
-                    Ok(mask) => mask,
+                let changed = match self.grid.apply_tracked(payload) {
+                    Ok(rows) => rows,
                     Err(e) => return self.fail(format!("invalid update: {e}")),
                 };
                 if self.painted.len() != self.grid.rows.len() {
                     self.painted.clear();
                 } else {
-                    while changed != 0 {
-                        self.painted[changed.trailing_zeros() as usize] = None;
-                        changed &= changed - 1;
+                    for y in changed.iter() {
+                        self.painted[y] = None;
                     }
                 }
                 self.seq = seq;
