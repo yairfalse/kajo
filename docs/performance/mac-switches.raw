@@ -1,0 +1,8 @@
+SwiftTerm: another tab median 13.38 ms, p95 23.22 ms, max 27.00 ms (30 samples); a new split's first output median 26.56 ms, p95 28.53 ms, max 28.53 ms (20 samples); 100 switches without a pause 267 ms
+Ghostty: another tab median 8.35 ms, p95 22.59 ms, max 23.53 ms (30 samples); a new split's first output median 39.38 ms, p95 44.91 ms, max 44.91 ms (20 samples); 100 switches without a pause 755 ms
+Ghostty: another tab median 8.33 ms, p95 23.22 ms, max 23.49 ms (30 samples); a new split's first output median 39.06 ms, p95 43.80 ms, max 43.80 ms (20 samples); 100 switches without a pause 758 ms
+SwiftTerm: another tab median 13.16 ms, p95 27.52 ms, max 28.12 ms (30 samples); a new split's first output median 26.52 ms, p95 30.56 ms, max 30.56 ms (20 samples); 100 switches without a pause 267 ms
+SwiftTerm: another tab median 13.34 ms, p95 22.53 ms, max 22.55 ms (30 samples); a new split's first output median 26.68 ms, p95 29.19 ms, max 29.19 ms (20 samples); 100 switches without a pause 274 ms
+Ghostty: another tab median 8.39 ms, p95 25.62 ms, max 25.91 ms (30 samples); a new split's first output median 38.51 ms, p95 46.84 ms, max 46.84 ms (20 samples); 100 switches without a pause 760 ms
+Ghostty: another tab median 8.35 ms, p95 23.38 ms, max 24.08 ms (30 samples); a new split's first output median 38.58 ms, p95 44.67 ms, max 44.67 ms (20 samples); 100 switches without a pause 790 ms
+SwiftTerm: another tab median 13.85 ms, p95 27.53 ms, max 27.72 ms (30 samples); a new split's first output median 26.91 ms, p95 29.63 ms, max 29.63 ms (20 samples); 100 switches without a pause 269 ms

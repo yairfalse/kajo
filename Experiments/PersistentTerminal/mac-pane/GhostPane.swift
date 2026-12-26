@@ -253,6 +253,8 @@ final class GhostPane: NSView, NSTextInputClient {
     private var probingLaunch: Bool
     private(set) var launchFirstFrame: Date?
     private(set) var launchOutputFrame: Date?
+    /// For the switch probe: record the next draw that covers text, as at launch.
+    func probeNextDraw() { (probingLaunch, launchOutputFrame) = (true, nil) }
     // Only the native probe supplies these monotonic timestamps. The first
     // draw of a frame, not a later exposure, ends an echo measurement.
     var traceReply: (returned: UInt64, decoded: UInt64, accepted: UInt64)?
@@ -333,7 +335,7 @@ final class GhostPane: NSView, NSTextInputClient {
         return value
     }
 
-    init(session: TerminalSession, attach: String?, probingLaunch: Bool = Probe.current == .launch) {
+    init(session: TerminalSession, attach: String?, probingLaunch: Bool = Probe.current == .launch || Probe.current == .switches) {
         self.probingLaunch = probingLaunch
         self.session = session
         self.attach = attach
