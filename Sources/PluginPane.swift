@@ -637,7 +637,7 @@ extension Workshop {
         let focusPane = terminals.active
         let focusWindow = focusPane?.surface.window
         let firstResponder = focusWindow?.firstResponder
-        let finding = terminals.findVisible
+        let finds = terminals.findFocus
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let result = Result {
                 let root = try path.map { try Workspace.resolveWorktree(URL(fileURLWithPath: $0)) }
@@ -656,7 +656,7 @@ extension Workshop {
                     // pane or opened Find or the palette, but leaves the
                     // keyboard there. Explicit navigation can replace its own
                     // control, but a background request cannot reclaim focus.
-                    let searching = self.paletteVisible || (self.terminals.findVisible && !finding)
+                    let searching = self.paletteVisible || (self.terminals.findVisible && self.terminals.findFocus != finds)
                     self.pluginWantsFocus = focus && !searching && self.terminals.active === focusPane && (self.graph == nil ||
                         (focusWindow != nil && (!checkResponder || focusWindow?.firstResponder === firstResponder)))
                     switch mode {
