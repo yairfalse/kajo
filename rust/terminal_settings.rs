@@ -33,10 +33,8 @@ pub fn apply(terminal: &vte::Terminal, preferences: &Preferences) {
         Cursor::Bar => vte::CursorShape::Ibeam,
         Cursor::Underline => vte::CursorShape::Underline,
     });
-    terminal.set_cursor_blink_mode(match preferences.cursor {
-        Cursor::System => vte::CursorBlinkMode::System,
-        _ => vte::CursorBlinkMode::Off,
-    });
+    // The preference picks a shape; the desktop decides whether it blinks.
+    terminal.set_cursor_blink_mode(vte::CursorBlinkMode::System);
     let mut font = pango::FontDescription::new();
     font.set_family(
         preferences
@@ -488,7 +486,7 @@ mod tests {
                 },
             );
             assert_eq!(terminal.cursor_shape(), vte::CursorShape::Ibeam);
-            assert_eq!(terminal.cursor_blink_mode(), vte::CursorBlinkMode::Off);
+            assert_eq!(terminal.cursor_blink_mode(), vte::CursorBlinkMode::System);
             assert_eq!(terminal.cell_height_scale(), 1.25);
             assert_eq!(terminal.scrollback_lines(), 2050);
 
@@ -496,6 +494,25 @@ mod tests {
             assert_eq!(terminal.cursor_shape(), vte::CursorShape::Block);
             assert_eq!(terminal.cursor_blink_mode(), vte::CursorBlinkMode::System);
             assert_eq!(terminal.cell_height_scale(), 1.0);
+
+            for (cursor, shape) in [
+                (Cursor::Block, vte::CursorShape::Block),
+                (Cursor::Bar, vte::CursorShape::Ibeam),
+                (Cursor::Underline, vte::CursorShape::Underline),
+            ] {
+                terminal.set_cursor_blink_mode(vte::CursorBlinkMode::Off);
+                let preferences = Preferences {
+                    cursor,
+                    ..Preferences::default()
+                };
+                apply(&terminal, &preferences);
+                assert_eq!(terminal.cursor_shape(), shape);
+                assert_eq!(
+                    terminal.cursor_blink_mode(),
+                    vte::CursorBlinkMode::System,
+                    "{cursor:?} follows the desktop blink setting"
+                );
+            }
         });
     }
 }

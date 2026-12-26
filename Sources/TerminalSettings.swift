@@ -17,12 +17,12 @@ extension TerminalPreferences {
 
     @MainActor
     func applyCursor(to terminal: MountedTerminal) {
+        // The preference picks a shape; Reduce Motion decides whether it blinks.
+        let steady = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         switch cursor {
-        case .system:
-            terminal.setCursorStyle(NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? .steadyBlock : .blinkBlock)
-        case .block: terminal.setCursorStyle(.steadyBlock)
-        case .bar: terminal.setCursorStyle(.steadyBar)
-        case .underline: terminal.setCursorStyle(.steadyUnderline)
+        case .system, .block: terminal.setCursorStyle(steady ? .steadyBlock : .blinkBlock)
+        case .bar: terminal.setCursorStyle(steady ? .steadyBar : .blinkBar)
+        case .underline: terminal.setCursorStyle(steady ? .steadyUnderline : .blinkUnderline)
         }
     }
 
