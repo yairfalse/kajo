@@ -500,6 +500,50 @@ what else the machine does. The run does not show days, a full history (the busy
 owners wrote about 4,400 short lines), the host's viewers and relays, battery
 use, Linux, or whether the host still counted the stalled viewer at the end.
 
+### What one screen costs a native viewer (#99)
+
+`make screen-costs`, M4 Pro, macOS 27.2, release builds, 120 × 40 cells, Menlo 13 at
+2×. The binding builds 221 screens for each case and writes them to a file, and the
+viewer's own decoder and painter then read that file. The first 20 are left out.
+Medians, in µs:
+
+| Text | Work | Sent | JSON bytes | Binding | Decode | Paint | Show |
+|---|---|---|---:|---:|---:|---:|---:|
+| Plain | Typing | every row | 15,188 | 9 | 90 | 150 | 560 |
+| Plain | Typing | changed rows | 577 | 1.2 | 11 | 82 | 560 |
+| Plain | Cursor only | changed rows | 204 | 0.8 | 8 | 30 | 560 |
+| Plain | Scrolling | every row | 15,188 | 9 | 89 | 800 | 575 |
+| Styled | Typing | every row | 26,988 | 37 | 425 | 120 | 570 |
+| Styled | Typing | changed rows | 872 | 1.9 | 20 | 106 | 560 |
+| Styled | Cursor only | changed rows | 204 | 0.8 | 7 | 25 | 525 |
+| Styled | Scrolling | every row | 26,988 | 37 | 430 | 780 | 575 |
+
+Blocks allocated and KiB asked for, the same in every run:
+
+| Text | Work | Sent | Binding | Decode | Paint |
+|---|---|---|---:|---:|---:|
+| Plain | Typing | every row | 193 / 71 | 142 / 26 | 83 / 18 |
+| Plain | Typing | changed rows | 36 / 6 | 24 / 12 | 83 / 18 |
+| Plain | Scrolling | every row | 193 / 71 | 145 / 27 | 323 / 50 |
+| Styled | Typing | every row | 754 / 225 | 221 / 144 | 153 / 25 |
+| Styled | Typing | changed rows | 50 / 9 | 26 / 15 | 153 / 25 |
+| Styled | Scrolling | every row | 754 / 225 | 222 / 144 | 393 / 57 |
+
+"Every row" is what a viewer without a screen gets. When every row changes, the
+binding sends that by itself, so scrolling costs the same either way.
+
+In the apps, decoding and painting run on the reader's thread. "Show" is the main
+thread's part, copying the finished canvas into the view, and it does not get cheaper
+for one changed row. Copying only that row took about 110 µs in a trial. That is not
+built: it would save under half a millisecond of a 16.7 ms frame here. The measurement
+runs all three in turn on one thread, so it does not show them waiting for each other.
+
+Block counts come from a counting allocator in Rust and from the `malloc_logger` hook
+in Swift, so they include Foundation and Core Text but not memory taken directly from
+the kernel. Times moved by up to 15% between three runs. A paint costs more when the
+screen before it was shown: without showing, scrolling took 390 to 450 µs to paint. The
+run shows neither an iPhone, a GPU nor the time until the screen lights up.
+
 Separate fault injection on macOS arm64 at `4c4f49a`: in a disposable
 source copy only, the creator RPC recorded a checkpoint then raised
 SIGKILL on itself. The unmodified CLI front end failed without returning a

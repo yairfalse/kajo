@@ -11,6 +11,50 @@ use kajo_client_core::{
 };
 use std::{io::Write, os::fd::IntoRawFd, os::unix::net::UnixStream};
 
+/// Counts what each thread allocates, for `native_bridge_stages`.
+struct Counting;
+#[global_allocator]
+static COUNTING: Counting = Counting;
+thread_local! {
+    static ALLOCATED: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+/// Allocations and their bytes on this thread so far. A block that grows counts again.
+pub(crate) fn allocated() -> (u64, u64) {
+    ALLOCATED.get()
+}
+fn count(bytes: usize) {
+    let _ = ALLOCATED.try_with(|n| n.set((n.get().0 + 1, n.get().1 + bytes as u64)));
+}
+// SAFETY: every call goes to the system allocator unchanged; counting allocates nothing.
+unsafe impl std::alloc::GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+        count(layout.size());
+        unsafe { std::alloc::System.alloc(layout) }
+    }
+    unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
+        count(layout.size());
+        unsafe { std::alloc::System.alloc_zeroed(layout) }
+    }
+    unsafe fn realloc(&self, p: *mut u8, layout: std::alloc::Layout, size: usize) -> *mut u8 {
+        count(size);
+        unsafe { std::alloc::System.realloc(p, layout, size) }
+    }
+    unsafe fn dealloc(&self, p: *mut u8, layout: std::alloc::Layout) {
+        unsafe { std::alloc::System.dealloc(p, layout) }
+    }
+}
+
+#[test]
+fn the_allocation_count_sees_a_new_block_and_one_that_grows() {
+    let before = allocated();
+    let mut v = std::hint::black_box(Vec::<u8>::with_capacity(100));
+    let made = allocated();
+    v.reserve_exact(300);
+    let grown = allocated();
+    assert_eq!((made.0 - before.0, made.1 - before.1), (1, 100));
+    assert_eq!((grown.0 - made.0, grown.1 - made.1), (1, 300));
+}
+
 fn take(p: *mut c_char) -> Value {
     assert!(!p.is_null());
     // SAFETY: this library's answer, read once and freed once.

@@ -611,55 +611,95 @@ fn screen(
     event
 }
 
+/// Building and encoding one screen after typing (one new row), scrolling (every row
+/// new) or moving the cursor. `make screen-costs` runs it, then gives the events it
+/// writes to KAJO_SCREEN_EVENTS to the native half.
 #[test]
 #[ignore = "release native bridge stage measurements"]
 fn native_bridge_stages() {
+    let mut events = std::env::var_os("KAJO_SCREEN_EVENTS")
+        .map(|path| std::io::BufWriter::new(std::fs::File::create(path).unwrap()));
+    println!("style,work,sent,build_us,encode_us,allocations,allocated_bytes,json_bytes");
     for step in [120, 8] {
-        let row = |letter: char| {
+        let row = |n: usize| {
+            let text = format!("{n:08}").repeat(15);
             Arc::new(view::PaintedRow {
-                text: letter.to_string().repeat(120),
                 widths: "0".repeat(120),
                 runs: (0..120)
                     .step_by(step)
                     .map(|x| view::Run {
                         x,
-                        text: letter.to_string().repeat(step),
+                        text: text[usize::from(x)..][..step].into(),
                         span: None,
                         flags: if step == 120 { 0 } else { (x / 8) % 4 },
                         fg: (step == 8).then_some([13, 15, x as u8]),
                         bg: None,
                     })
                     .collect(),
+                text,
             })
         };
-        let mut rows: Vec<_> = (0..40).map(|_| row('a')).collect();
-        for sparse in [false, true] {
-            let mut delivery = Delivery::default();
-            let edits = [row('b'), row('c')];
-            for i in 0..221 {
-                rows[5] = edits[i % 2].clone();
-                let start = Instant::now();
-                let mut cut = rows.clone();
-                let change = sparse.then(|| delivery.select(delivery.frame, &mut cut));
-                let event = screen(
-                    view::Status::Live { seq: i as u64 },
-                    [120, 40, 4, 5, 0, 1, 0, 0, 0, 0],
-                    cut,
-                    Lines::Compact,
-                    change,
+        for work in ["typing", "scrolling", "cursor"] {
+            for changes in [false, true] {
+                let style = if step == 120 { "plain" } else { "styled" };
+                let name = format!(
+                    "{style},{work},{}",
+                    if changes { "changes" } else { "full" }
                 );
-                let built = start.elapsed();
-                let start = Instant::now();
-                let json = std::ffi::CString::new(event.to_string()).unwrap();
-                let encoded = start.elapsed();
-                if i >= 20 {
-                    println!(
-                        "run_width={step},changed={sparse},{i},{},{},{}",
-                        built.as_nanos(),
-                        encoded.as_nanos(),
-                        json.as_bytes().len()
+                let mut delivery = Delivery::default();
+                let mut rows: Vec<_> = (0..40).map(row).collect();
+                let mut samples: [Vec<u64>; 5] = Default::default();
+                for i in 0..221 {
+                    match work {
+                        "typing" => rows[5] = row(100 + i),
+                        "scrolling" => {
+                            rows.remove(0);
+                            rows.push(row(100 + i));
+                        }
+                        _ => {}
+                    }
+                    let before = super::tests::allocated();
+                    let start = Instant::now();
+                    let mut cut = rows.clone();
+                    // Base 0 is what a viewer without a screen asks with.
+                    let base = if changes { delivery.frame } else { 0 };
+                    let change = Some(delivery.select(base, &mut cut));
+                    let event = screen(
+                        view::Status::Live { seq: i as u64 },
+                        [120, 40, i as u16 % 120, 5, 0, 1, 0, 0, 0, 0],
+                        cut,
+                        Lines::Compact,
+                        change,
                     );
+                    let built = start.elapsed();
+                    let start = Instant::now();
+                    let json = std::ffi::CString::new(event.to_string()).unwrap();
+                    let encoded = start.elapsed();
+                    let after = super::tests::allocated();
+                    if let Some(events) = &mut events {
+                        writeln!(events, "{name}\t{}", json.to_str().unwrap()).unwrap();
+                    }
+                    if i >= 20 {
+                        for (all, one) in samples.iter_mut().zip([
+                            built.as_nanos() as u64,
+                            encoded.as_nanos() as u64,
+                            after.0 - before.0,
+                            after.1 - before.1,
+                            json.as_bytes().len() as u64,
+                        ]) {
+                            all.push(one);
+                        }
+                    }
                 }
+                let [built, encoded, count, bytes, json] = samples.map(|mut all| {
+                    all.sort_unstable();
+                    all[all.len() / 2]
+                });
+                println!(
+                    "{name},{:.2},{:.2},{count},{bytes},{json}",
+                    built as f64 / 1e3,
+                    encoded as f64 / 1e3,
+                );
             }
         }
     }
