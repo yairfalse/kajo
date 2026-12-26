@@ -226,8 +226,8 @@ extension KajoApp {
                     throw KajoError("Inspect Commit did not show the selected commit: \(model.status)")
                 }
             } else {
-                guard model.inspector == nil, !model.status.isEmpty else {
-                    throw KajoError("Inspect Commit showed a commit from another worktree: \(model.inspector?.title ?? "nothing").")
+                guard model.inspector == nil, model.status.contains("No unique Git object matches this ID") else {
+                    throw KajoError("Inspect Commit did not say the commit is missing here: \(model.inspector?.title ?? "nothing") opened, \(model.status)")
                 }
             }
             // As after a click on the result: Esc or its close button brings you back.
