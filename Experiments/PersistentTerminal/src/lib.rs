@@ -940,7 +940,7 @@ impl Owner {
         }
         let c = u16::from_le_bytes(r.data[..2].try_into().unwrap());
         let rows = u16::from_le_bytes(r.data[2..].try_into().unwrap());
-        if let Err(e) = self.exec.resize(c, rows) {
+        if let Err(e) = self.exec.resize(c, rows, wire::HOSTED_LIMIT) {
             if !self.exec.retired {
                 return Err(e);
             }
