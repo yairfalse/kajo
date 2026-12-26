@@ -157,6 +157,7 @@ extension KajoApp {
         print("PASS Kajo.app: Git History opened; Review Changes replaced it without changing tabs.")
         try await verifyReturn(origin: origin, linked: linked, directory: directory, window: window)
         try await verifyWorkshop(origin: origin, directory: directory, window: window)
+        try await verifySlowPlugin(root, window: window)
         if let reference = ProcessInfo.processInfo.environment["KAJO_GIT_PROBE_RESULT"] {
             let workspace = origin.workspaceKey
             let worktree = try Workspace.resolveWorktree(URL(fileURLWithPath: workspace))
@@ -393,5 +394,87 @@ extension KajoApp {
             throw KajoError("Back to Terminal did not close Workshop.")
         }
         print("PASS Kajo.app: a publication waited behind Workshop, survived Review Changes and appeared; Back to Terminal closed Workshop.")
+    }
+
+    /// A plugin takes two seconds, and another fails, while you work in the shells beside it.
+    private func verifySlowPlugin(_ root: String, window: NSWindow) async throws {
+        func waitFor(_ condition: () -> Bool) async throws -> Bool {
+            let deadline = ContinuousClock.now.advanced(by: .seconds(6))
+            while !condition() && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+            return condition()
+        }
+        // Rows take the keyboard when a view opens, as the bundled ones do. A text answer has none.
+        let answer = #"{"version":1,"view":{"title":"Slow","rows":[{"label":"late"}]}}"#
+        let folder = try LocalTransport.directory().appendingPathComponent("plugins", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        for (id, script) in [("probe-rows", "echo '\(answer)'"), ("probe-slow", "sleep 2; echo '\(answer)'"),
+                             ("probe-fail", "sleep 1; echo broken >&2; exit 3")] {
+            let command: [String: Any] = ["id": "run", "label": id, "context": "none", "arguments": ["-c", script]]
+            let manifest: [String: Any] = ["version": 1, "id": id, "label": id, "executable": "/bin/sh", "commands": [command]]
+            try JSONSerialization.data(withJSONObject: manifest).write(to: folder.appendingPathComponent("\(id).json"))
+        }
+        model.loadPlugins()
+        guard try await waitFor({ ["probe-rows.run", "probe-slow.run", "probe-fail.run"].allSatisfy { model.pluginActions[$0] != nil } }) else {
+            throw KajoError("The slow and failing plugins did not load.")
+        }
+        let before = model.terminals.active
+        try model.terminals.openShell(worktree: root, probe: true)
+        guard let origin = model.terminals.active else { throw KajoError("The first shell did not open.") }
+        try model.terminals.openShell(worktree: root, probe: true, split: true)
+        guard let peer = model.terminals.active, peer !== origin,
+              try await waitFor({ origin.hasOutput && peer.hasOutput }) else {
+            throw KajoError("The shells for the slow plugin did not start.")
+        }
+        // Stay where you are, and the rows you asked for take the keyboard.
+        model.terminals.activate(origin)
+        model.terminals.focus()
+        model.run("probe-rows.run")
+        guard try await waitFor({ model.pluginPages.last?.provider.id == "probe-rows" && window.firstResponder !== origin.surface }) else {
+            throw KajoError("A plugin's rows did not take the keyboard from the pane that opened them: \(model.pluginError ?? "no error").")
+        }
+        model.backToTerminal()
+        // Short markers: a split beside the plugin view is narrow, and a long word wraps.
+        for (id, mark) in [("probe-slow", "S"), ("probe-fail", "F")] {
+            model.terminals.activate(origin)
+            model.terminals.focus()
+            origin.probeType("echo D\(mark)")
+            guard try await waitFor({ origin.probeOutput.contains("echo D\(mark)") }) else {
+                throw KajoError("The first pane did not take a half-written line.")
+            }
+            model.run("\(id).run")
+            guard model.pluginVisible, model.pluginTicket != nil else { throw KajoError("\(id) did not start.") }
+            // Work in the other pane while it runs.
+            model.terminals.activate(peer)
+            model.terminals.focus()
+            let asked = ContinuousClock.now
+            peer.probeType("echo B\(mark)$((6*7))\r")
+            guard try await waitFor({ peer.probeOutput.contains("B\(mark)42") }), model.pluginTicket != nil,
+                  asked.duration(to: .now) < .seconds(1) else {
+                throw KajoError("A shell did not answer within a second beside \(id), still running: \(model.pluginTicket != nil), after \(asked.duration(to: .now)), shell ended: \(peer.finished), it shows: \(peer.probeOutput.suffix(160).debugDescription)")
+            }
+            guard try await waitFor({ model.pluginTicket == nil }),
+                  id == "probe-fail" ? model.pluginError?.contains("broken") == true
+                      : model.pluginPages.last?.provider.id == id else {
+                throw KajoError("\(id) did not end as expected: \(model.pluginError ?? "no error").")
+            }
+            // Its answer is drawn now. The keyboard stays where you moved it.
+            try await Task.sleep(for: .milliseconds(250))
+            guard model.pluginVisible, model.terminals.active === peer, window.firstResponder === peer.surface else {
+                throw KajoError("The late answer of \(id) took the keyboard from the pane you moved to: it is with \(window.firstResponder.map { String(describing: type(of: $0)) } ?? "nothing"), in the second pane: \(model.terminals.active === peer), asked for: \(model.pluginWantsFocus), view open: \(model.pluginVisible).")
+            }
+            guard !origin.finished, !peer.finished, origin.probeOutput.contains("echo D\(mark)") else {
+                throw KajoError("\(id) ended a shell or lost its half-written line.")
+            }
+            model.backToTerminal()
+            guard model.terminals.active === origin, window.firstResponder === origin.surface else {
+                throw KajoError("Closing \(id) did not return to the pane it was opened from.")
+            }
+            origin.probeType("$((40+2))\r")
+            guard try await waitFor({ origin.probeOutput.contains("D\(mark)42") }) else {
+                throw KajoError("The half-written line did not survive \(id).")
+            }
+        }
+        if let before { model.terminals.activate(before) }
+        print("PASS Kajo.app: shells answered beside a slow and a failing plugin; the late answer left the keyboard, the drafts and both shells alone.")
     }
 }
