@@ -13,11 +13,18 @@ fn install_pattern(terminal: &vte::Terminal, text: &str) -> Result<(), glib::Err
     Ok(())
 }
 
+/// Searches a terminal that VTE does not draw: for a text, up or down, then
+/// says what to show about it. No text ends the search.
+/// False if that terminal cannot be searched.
+pub type Search = dyn Fn(Option<(&str, bool)>, Box<dyn Fn(&str)>) -> bool;
+
 pub struct FindBar {
     row: gtk::Box,
     entry: gtk::Entry,
     status: gtk::Label,
-    terminal: RefCell<Option<vte::Terminal>>,
+    terminal: RefCell<Option<gtk::Widget>>,
+    /// Set while the terminal is not a VTE one.
+    search: RefCell<Option<Box<Search>>>,
 }
 
 impl FindBar {
@@ -45,6 +52,7 @@ impl FindBar {
             entry,
             status,
             terminal: RefCell::new(None),
+            search: RefCell::new(None),
         });
         for (label, icon, action) in [
             ("Previous Match", "go-up-symbolic", Some(false)),
@@ -76,9 +84,7 @@ impl FindBar {
         let handle = Rc::downgrade(&bar);
         bar.entry.connect_changed(move |_| {
             if let Some(bar) = handle.upgrade() {
-                if let Some(terminal) = bar.terminal.borrow().as_ref() {
-                    Self::clear_match(terminal);
-                }
+                bar.clear_match();
                 bar.status.set_text("");
             }
         });
@@ -104,13 +110,14 @@ impl FindBar {
         bar
     }
 
-    pub fn open(&self, screen: &gtk::Widget) {
-        let Some(terminal) = screen.downcast_ref::<vte::Terminal>().cloned() else {
+    pub fn open(&self, screen: &gtk::Widget, search: Option<Box<Search>>) {
+        if search.is_none() && !screen.is::<vte::Terminal>() {
             return;
-        };
-        if self.terminal.borrow().as_ref() != Some(&terminal) {
+        }
+        if self.terminal.borrow().as_ref() != Some(screen) {
             self.close(false);
-            self.terminal.replace(Some(terminal));
+            self.terminal.replace(Some(screen.clone()));
+            self.search.replace(search);
         }
         self.row.set_visible(true);
         self.entry.grab_focus();
@@ -125,7 +132,7 @@ impl FindBar {
             .terminal
             .borrow()
             .as_ref()
-            .is_some_and(|found| found.upcast_ref::<gtk::Widget>() != terminal)
+            .is_some_and(|found| found != terminal)
         {
             self.close(false);
         }
@@ -140,8 +147,20 @@ impl FindBar {
             self.status.set_text("Use 512 UTF-8 bytes or fewer.");
             return;
         }
+        if let Some(search) = self.search.borrow().as_ref() {
+            let status = self.status.downgrade();
+            let found = move |text: &str| {
+                if let Some(status) = status.upgrade() {
+                    status.set_text(text);
+                }
+            };
+            if !search(Some((&query, !forward)), Box::new(found)) {
+                self.status.set_text("This terminal cannot be searched.");
+            }
+            return;
+        }
         let active = self.terminal.borrow();
-        let Some(terminal) = active.as_ref() else {
+        let Some(terminal) = active.and_downcast_ref::<vte::Terminal>() else {
             return;
         };
         if terminal.search_get_regex().is_none() && install_pattern(terminal, &query).is_err() {
@@ -157,7 +176,14 @@ impl FindBar {
             .set_text(if found { "Match" } else { "No matches" });
     }
 
-    fn clear_match(terminal: &vte::Terminal) {
+    fn clear_match(&self) {
+        if let Some(search) = self.search.borrow().as_ref() {
+            search(None, Box::new(|_| ()));
+        }
+        let active = self.terminal.borrow();
+        let Some(terminal) = active.and_downcast_ref::<vte::Terminal>() else {
+            return;
+        };
         if terminal.search_get_regex().is_some() {
             terminal.search_set_regex(None, 0);
             terminal.unselect_all();
@@ -171,15 +197,14 @@ impl FindBar {
     }
 
     fn close(&self, restore_focus: bool) {
+        self.clear_match();
+        self.search.take();
         let terminal = self.terminal.take();
-        if let Some(terminal) = terminal.as_ref() {
-            Self::clear_match(terminal);
-        }
         self.row.set_visible(false);
         self.entry.set_text("");
         self.status.set_text("");
         if let Some(terminal) = terminal.filter(|_| restore_focus) {
-            terminal.grab_focus();
+            crate::screen::focus_target(&terminal).grab_focus();
         }
     }
 }

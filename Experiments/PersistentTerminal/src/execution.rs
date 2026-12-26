@@ -248,7 +248,27 @@ pub struct Presentation<'a> {
     /// The row that comes into view at the bottom while `part` is not zero,
     /// as a grid of one row with its own cursor.
     pub below: Option<&'a super::wire::View>,
+    /// The match a search stands on, if it is in view.
+    pub found: Option<Found>,
 }
+
+/// Where a search stands. Zeros if it found nothing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Matches {
+    /// Which match is selected, counted from the newest.
+    pub at: usize,
+    pub total: usize,
+    /// There can be older ones that were not looked for yet.
+    pub more: bool,
+}
+
+/// How many matches to find ahead of the selected one. The engine goes through
+/// all it knows for every frame, and one letter can match millions of times.
+const AHEAD: usize = 1000;
+
+/// The first and last cell of a match in a view, as row and column. Both are
+/// in the match.
+pub type Found = [(usize, usize); 2];
 
 /// The parts of a row a view can scroll by.
 pub const ROW: i32 = 256;
@@ -267,10 +287,12 @@ struct Surface {
     scrolled: bool,
     part: u16,
     below: Option<super::wire::View>,
+    found: Option<Found>,
 }
 
 impl Surface {
     fn refresh(&mut self, term: &mut Engine) -> Result<()> {
+        self.found = found(term)?;
         let old = self.grid.meta;
         let mut meta = super::metadata(&term.screen()?);
         // The engine places the cursor on the running screen. Move it with a
@@ -340,6 +362,11 @@ impl Surface {
             scrolled: self.scrolled,
             part: self.part,
             below: self.below.as_ref(),
+            found: self.found.and_then(|[from, to]| {
+                let last = self.grid.rows.len() - usize::from(self.below.is_none());
+                let edge = (last, usize::from(self.grid.meta[0]) - 1);
+                (from.0 <= last).then_some([from, to.min(edge)])
+            }),
         }
     }
 }
@@ -373,6 +400,25 @@ impl FrameClock {
     }
 }
 
+/// Where the selected match is in the view, cut to its first row.
+fn found(term: &mut Engine) -> Result<Option<Found>> {
+    if term.searched()?.is_none() {
+        return Ok(None);
+    }
+    // The terminal may have changed since the search last saw it.
+    term.search_feed()?;
+    let Some([from, to]) = term.searched()? else {
+        return Ok(None);
+    };
+    let (up, most) = term.scrolled()?;
+    let top = most - up;
+    let Some(end) = to.0.checked_sub(top) else {
+        return Ok(None);
+    };
+    let start = (from.0.checked_sub(top)).map_or((0, 0), |y| (y, from.1));
+    Ok(Some([start, (end, to.1)]))
+}
+
 /// A local terminal owned by one desktop worker. Construct, pump, write and
 /// drop it on that worker, never on a UI thread. There is no detached owner.
 /// Give this worker sole responsibility for waiting on its child.
@@ -380,6 +426,10 @@ pub struct Direct {
     surface: Surface,
     clock: FrameClock,
     deferred: bool,
+    /// Which way to go once the running search has seen everything.
+    finding: Option<bool>,
+    /// What the search is for, and whether it has seen everything.
+    sought: (String, bool),
     // Taken only on drop, to close the master before waiting for the child.
     inner: Option<Execution>,
     // Keep reports behind a partial input, without owning a second copy.
@@ -398,6 +448,8 @@ impl Direct {
             surface: Surface::default(),
             clock: FrameClock::default(),
             deferred: false,
+            finding: None,
+            sought: Default::default(),
             remaining: 0,
         })
     }
@@ -452,6 +504,8 @@ impl Direct {
             500
         };
         let timeout = self.clock.timeout(Instant::now(), self.deferred, timeout);
+        // A search goes on between two looks at the terminal and the viewer.
+        let timeout = if self.finding.is_some() { 0 } else { timeout };
         let mut fds = [
             libc::pollfd {
                 fd: e.master.as_raw_fd(),
@@ -668,6 +722,56 @@ impl Direct {
         // Every row may show another line now.
         self.surface.valid &= to == from;
         Ok(to != from)
+    }
+
+    /// Go to the next match of `text`, up or down, once `find_step` has looked
+    /// everywhere. An empty text ends the search.
+    pub fn find(&mut self, text: &str, up: bool) -> Result<()> {
+        self.inner.as_mut().unwrap().term.search(text)?;
+        if self.sought.0 != text {
+            self.sought = (text.to_owned(), false);
+        }
+        self.finding = (!text.is_empty()).then_some(up);
+        Ok(())
+    }
+
+    /// Search for a moment. When that ends the search, the answer is where
+    /// it stands now.
+    pub fn find_step(&mut self) -> Result<Option<Matches>> {
+        let Some(up) = self.finding else {
+            return Ok(None);
+        };
+        let term = &mut self.inner.as_mut().unwrap().term;
+        let start = Instant::now();
+        loop {
+            let (at, total) = term.search_count()?;
+            if total - at > AHEAD {
+                break;
+            }
+            if term.search_step()? {
+                self.sought.1 = true;
+                break;
+            }
+            if start.elapsed() > Duration::from_millis(2) {
+                return Ok(None);
+            }
+        }
+        self.finding = None;
+        let before = term.scrolled()?;
+        if term.search_select(up)? {
+            // Rows line up with the top edge, so none of the match is cut off.
+            self.surface.part = 0;
+            self.surface.valid = false;
+            // With its surroundings, rather than at the edge.
+            if term.scrolled()? != before
+                && let Some([(y, _), _]) = found(term)?
+            {
+                term.scroll(y as i32 - i32::from(term.screen()?.rows / 2))?;
+            }
+        }
+        let (at, total) = term.search_count()?;
+        let more = !self.sought.1;
+        Ok(Some(Matches { at, total, more }))
     }
 
     fn refresh(&mut self) -> Result<()> {
@@ -1035,5 +1139,125 @@ fn the_wheel_is_arrow_keys_only_in_a_full_screen_program() -> Result<()> {
     // less and vim ask for the other form of the arrows.
     assert_eq!(sent("\x1b[?1h", 2), "\x1bOB\x1bOB");
     assert_eq!(sent("\x1b[?1007l", 2), "");
+    Ok(())
+}
+
+#[cfg(test)]
+fn found_text(d: &mut Direct, text: &str, up: bool) -> Result<(usize, usize, String)> {
+    d.find(text, up)?;
+    let Matches { at, total, .. } = loop {
+        if let Some(count) = d.find_step()? {
+            break count;
+        }
+    };
+    let cut = d.present()?;
+    let mut seen = String::new();
+    if let Some([from, to]) = cut.found {
+        for y in from.0..=to.0 {
+            let row = super::view::PaintedRow::at(cut.grid, y).unwrap();
+            let start = if y == from.0 { from.1 } else { 0 };
+            let end = if y == to.0 { to.1 + 1 } else { usize::MAX };
+            seen.extend(row.text.chars().take(end).skip(start));
+        }
+    }
+    Ok((at, total, seen))
+}
+
+#[test]
+fn a_search_goes_up_from_the_newest_match_and_brings_each_into_view() -> Result<()> {
+    let mut d = Direct::spawn(Command::new("/bin/cat"))?;
+    d.resize(20, 5)?;
+    for i in 0..60 {
+        let line = if i % 20 == 7 { "an Error here" } else { "fine" };
+        d.inner
+            .as_mut()
+            .unwrap()
+            .term
+            .feed(format!("{line} {i}\r\n").as_bytes());
+    }
+    let hit = |at| (at, 3, "Error".to_owned());
+    assert_eq!(found_text(&mut d, "error", false)?, hit(1));
+    assert!(d.present()?.scrolled);
+    assert_eq!(found_text(&mut d, "error", true)?, hit(2));
+    assert_eq!(found_text(&mut d, "error", true)?, hit(3));
+    // Around at the end, and back down.
+    assert_eq!(found_text(&mut d, "error", true)?, hit(1));
+    assert_eq!(found_text(&mut d, "error", false)?, hit(3));
+    assert_eq!(found_text(&mut d, "error", false)?, hit(2));
+    // The highlight stays on its words when output and scrolling move them.
+    let before = d.present()?.found.unwrap();
+    d.inner.as_mut().unwrap().term.feed(b"more\r\nmore\r\n");
+    assert_eq!(d.present()?.found, Some(before));
+    d.scroll(ROW)?;
+    assert_eq!(d.present()?.found.unwrap()[0].0, before[0].0 - 1);
+    d.scroll(i32::MAX)?;
+    assert_eq!(d.present()?.found, None);
+
+    assert_eq!(found_text(&mut d, "missing", true)?, (0, 0, String::new()));
+    d.find("", true)?;
+    assert!(d.find_step()?.is_none());
+    Ok(())
+}
+
+#[test]
+fn a_search_crosses_a_soft_wrap_and_takes_its_text_literally() -> Result<()> {
+    let mut d = Direct::spawn(Command::new("/bin/cat"))?;
+    d.resize(10, 5)?;
+    let term = &mut d.inner.as_mut().unwrap().term;
+    term.feed("01234567ab[c]*\r\n界界 é\r\n".as_bytes());
+    assert_eq!(found_text(&mut d, "b[C]*", true)?, (1, 1, "b[c]*".into()));
+    d.find("界 é", true)?;
+    while d.find_step()?.is_none() {}
+    // A wide letter takes two columns.
+    assert_eq!(d.present()?.found, Some([(2, 2), (2, 5)]));
+    Ok(())
+}
+
+#[test]
+fn a_match_longer_than_the_view_is_cut_to_it() -> Result<()> {
+    let mut d = Direct::spawn(Command::new("/bin/cat"))?;
+    d.resize(10, 3)?;
+    let long = "abcdefghij".repeat(6);
+    let term = &mut d.inner.as_mut().unwrap().term;
+    term.feed(format!("{long}\r\n").as_bytes());
+    d.find(&long, true)?;
+    while d.find_step()?.is_none() {}
+    for _ in 0..8 {
+        let cut = d.present()?;
+        let rows = cut.grid.rows.len();
+        if let Some([from, to]) = cut.found {
+            assert!(from <= to && to.0 < rows && to.1 < 10, "{from:?} {to:?}");
+        }
+        d.scroll(-ROW)?;
+    }
+    assert!(d.present()?.found.is_some());
+    Ok(())
+}
+
+#[test]
+fn a_letter_that_is_everywhere_is_found_a_part_at_a_time() -> Result<()> {
+    let mut d = Direct::spawn(Command::new("/bin/cat"))?;
+    d.resize(80, 24)?;
+    d.keep_rows(20_000)?;
+    let lines = "e\r\n".repeat(10_000);
+    d.inner.as_mut().unwrap().term.feed(lines.as_bytes());
+    let mut step = |up| -> Result<Matches> {
+        d.find("e", up)?;
+        loop {
+            if let Some(found) = d.find_step()? {
+                return Ok(found);
+            }
+        }
+    };
+    let first = step(true)?;
+    assert!(first.at == 1 && first.more, "{first:?}");
+    assert!((AHEAD..2 * AHEAD).contains(&first.total), "{first:?}");
+    // Going up finds more in time, and no sooner.
+    for at in 2..=first.total - AHEAD {
+        let next = step(true)?;
+        assert_eq!((next.at, next.total), (at, first.total));
+    }
+    let next = (0..2).map(|_| step(true)).last().unwrap()?;
+    assert!(next.more && next.total > first.total, "{next:?}");
     Ok(())
 }

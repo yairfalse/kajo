@@ -55,6 +55,8 @@ pub struct Engine {
     state: H,
     iter: H,
     cells: H,
+    /// Null until something is searched for.
+    search: H,
     pixels: (u32, u32),
     replies: Rc<RefCell<Replies>>,
     #[cfg(test)]
@@ -63,6 +65,7 @@ pub struct Engine {
 impl Drop for Engine {
     fn drop(&mut self) {
         unsafe {
+            ghostty_search_free(self.search);
             ghostty_render_state_row_cells_free(self.cells);
             ghostty_render_state_row_iterator_free(self.iter);
             ghostty_render_state_free(self.state);
@@ -122,6 +125,7 @@ impl Engine {
             state: null_mut(),
             iter: null_mut(),
             cells: null_mut(),
+            search: null_mut(),
             pixels: c.cell_pixels,
             #[cfg(test)]
             fail_after_resize: false,
@@ -387,6 +391,118 @@ impl Engine {
         Ok((most.saturating_sub(bar.offset) as usize, most as usize))
     }
 
+    /// Search the screen and everything above it for `text`. ASCII letters
+    /// match in either case. The same text again keeps what was found, and an
+    /// empty one lets go of it.
+    pub fn search(&mut self, text: &str) -> Result<()> {
+        if self.search.is_null() {
+            if text.is_empty() {
+                return Ok(());
+            }
+            unsafe {
+                check(ghostty_search_new(
+                    std::ptr::null(),
+                    &mut self.search,
+                    self.term,
+                ))?;
+            }
+        }
+        let needle = Str {
+            ptr: text.as_ptr(),
+            len: text.len(),
+        };
+        unsafe {
+            check(ghostty_search_set(
+                self.search,
+                SEARCH_OPT_NEEDLE,
+                val(&needle),
+            ))
+        }
+    }
+
+    /// Do a bounded part of the search. True once it has seen everything.
+    pub fn search_step(&mut self) -> Result<bool> {
+        let mut status = SEARCH_STATUS_COMPLETE;
+        unsafe {
+            check(ghostty_search_tick(self.search, &mut status))?;
+            if status == SEARCH_STATUS_FEED_REQUIRED {
+                check(ghostty_search_feed(self.search))?;
+            }
+        }
+        Ok(status == SEARCH_STATUS_COMPLETE)
+    }
+
+    /// Show the terminal as it is now to the search, before `searched`.
+    pub fn search_feed(&mut self) -> Result<()> {
+        unsafe { check(ghostty_search_feed(self.search)) }
+    }
+
+    /// Go to the next match, up or down, and around at the ends. The first one
+    /// is the newest. Moves the view if the match is not in it. False if there
+    /// is none.
+    pub fn search_select(&mut self, up: bool) -> Result<bool> {
+        let go = if up || self.searched()?.is_none() {
+            ghostty_search_select_next
+        } else {
+            ghostty_search_select_prev
+        };
+        match unsafe { go(self.search) } {
+            NO_VALUE => Ok(false),
+            code => check(code).map(|()| true),
+        }
+    }
+
+    /// Which match is selected, counted from the newest, and how many there are.
+    pub fn search_count(&self) -> Result<(usize, usize)> {
+        let (mut at, mut total) = (0usize, 0usize);
+        unsafe {
+            check(ghostty_search_get(
+                self.search,
+                SEARCH_DATA_TOTAL_MATCHES,
+                out(&mut total),
+            ))?;
+            match ghostty_search_get(self.search, SEARCH_DATA_SELECTED_INDEX, out(&mut at)) {
+                NO_VALUE => return Ok((0, total)),
+                code => check(code)?,
+            }
+        }
+        Ok((at + 1, total))
+    }
+
+    /// The first and last cell of the selected match, as row and column. Rows
+    /// count from the oldest one kept. Call `search_feed` first if the terminal
+    /// changed.
+    pub fn searched(&self) -> Result<Option<[(usize, usize); 2]>> {
+        if self.search.is_null() {
+            return Ok(None);
+        }
+        let mut found = Selection::default();
+        unsafe {
+            match ghostty_search_get(self.search, SEARCH_DATA_SELECTED_MATCH, out(&mut found)) {
+                NO_VALUE => return Ok(None),
+                code => check(code)?,
+            }
+        }
+        let mut ends = [(0, 0); 2];
+        for (cell, end) in [&found.start, &found.end].into_iter().zip(&mut ends) {
+            let mut at = Place::default();
+            unsafe {
+                match ghostty_terminal_point_from_grid_ref(
+                    self.term,
+                    cell,
+                    POINT_TAG_SCREEN,
+                    &mut at,
+                ) {
+                    NO_VALUE => return Ok(None),
+                    code => check(code)?,
+                }
+            }
+            *end = (at.y as usize, at.x.into());
+        }
+        ends.sort_unstable();
+        Ok(Some(ends))
+    }
+
     pub fn screen(&self) -> Result<Screen> {
         // Every untyped C out parameter is paired with its header type here.
         macro_rules! read {
@@ -644,7 +760,14 @@ mod abi {
         CELL_WIDE_SPACER_TAIL = 2;
         CELL_WIDE_WIDE = 1;
         STYLE_FLAG_INVISIBLE = 32;
+        POINT_TAG_SCREEN = 2;
         POINT_TAG_HISTORY = 3;
+        SEARCH_STATUS_FEED_REQUIRED = 1;
+        SEARCH_STATUS_COMPLETE = 2;
+        SEARCH_OPT_NEEDLE = 1;
+        SEARCH_DATA_TOTAL_MATCHES = 3;
+        SEARCH_DATA_SELECTED_INDEX = 4;
+        SEARCH_DATA_SELECTED_MATCH = 5;
         TERMINAL_SCROLL_VIEWPORT_DELTA = 2;
         NO_VALUE = -4;
         UNSUPPORTED = -8;
@@ -681,6 +804,10 @@ mod abi {
         layout!(Point, GhosttyPoint, tag, value);
         layout!(Coordinate, GhosttyPointValue);
         layout!(GridRef, GhosttyGridRef, node, x, y);
+        layout!(Selection, GhosttySelection, start, end, rectangle);
+        layout!(Place, GhosttyPointCoordinate, x, y);
+        layout!(i32, GhosttySearchStatus);
+        layout!(i32, GhosttyPointTag);
         {
             layout!(Scroll, GhosttyTerminalScrollViewport, tag, value);
             layout!(Scrollbar, GhosttyTerminalScrollbar, total, offset, len);
@@ -747,6 +874,19 @@ mod abi {
         x: u16,
         y: u16,
     }
+    #[repr(C)]
+    #[derive(Default)]
+    pub(super) struct Selection {
+        pub start: GridRef,
+        pub end: GridRef,
+        rectangle: bool,
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    pub(super) struct Place {
+        pub x: u16,
+        pub y: u32,
+    }
     /// Moves by `value` rows, up when negative. The C value is a union of
     /// words, padded to 16 bytes.
     #[repr(C)]
@@ -762,6 +902,20 @@ mod abi {
         pub len: u64,
     }
     unsafe extern "C" {
+        pub(super) fn ghostty_search_new(a: *const c_void, s: *mut H, t: H) -> R;
+        pub(super) fn ghostty_search_free(s: H);
+        pub(super) fn ghostty_search_tick(s: H, status: *mut i32) -> R;
+        pub(super) fn ghostty_search_feed(s: H) -> R;
+        pub(super) fn ghostty_search_select_next(s: H) -> R;
+        pub(super) fn ghostty_search_select_prev(s: H) -> R;
+        pub(super) fn ghostty_search_set(s: H, key: i32, value: *const c_void) -> R;
+        pub(super) fn ghostty_search_get(s: H, key: i32, value: *mut c_void) -> R;
+        pub(super) fn ghostty_terminal_point_from_grid_ref(
+            t: H,
+            cell: *const GridRef,
+            tag: i32,
+            out: *mut Place,
+        ) -> R;
         pub(super) fn ghostty_terminal_scroll_viewport(t: H, to: Scroll) -> R;
         pub(super) fn ghostty_terminal_new(
             a: *const c_void,

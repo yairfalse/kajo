@@ -879,8 +879,40 @@ impl Deck {
         );
     }
 
-    /// Start a shell drawn by Ghostty. It has no search, themes or font
-    /// settings yet.
+    /// Searches a pane that VTE does not draw.
+    pub fn searcher(&self, terminal: &gtk::Widget) -> Option<Box<crate::terminal_find::Search>> {
+        #[cfg(feature = "ghostty-pane")]
+        if !terminal.is::<vte::Terminal>() {
+            let (deck, id) = (self.downgrade(), self.id_of(terminal)?);
+            return Some(Box::new(move |query, found| {
+                let Some(deck) = deck.upgrade() else {
+                    return false;
+                };
+                let panes = deck.panes.borrow();
+                let pane = panes.iter().find(|pane| pane.id == id);
+                let Some(pane) = pane.and_then(|pane| pane.ghostty.as_ref()) else {
+                    return false;
+                };
+                match query {
+                    Some((text, up)) => pane.find(text, up, move |matches| {
+                        found(&match (matches.at, matches.total) {
+                            (_, 0) => "No matches".into(),
+                            (at, total) if matches.more => format!("{at} of {total}+"),
+                            (at, total) => format!("{at} of {total}"),
+                        })
+                    }),
+                    None => {
+                        pane.stop_find();
+                        true
+                    }
+                }
+            }));
+        }
+        let _ = terminal;
+        None
+    }
+
+    /// Start a shell drawn by Ghostty. It has no themes or font settings yet.
     #[cfg(feature = "ghostty-pane")]
     fn ghostty_pane(&self, run: Run) -> Result<kajo_gtk_pane::Pane> {
         use kajo_gtk_pane::{Event, Pane, Source};
@@ -1815,7 +1847,7 @@ mod tests {
                 deck.focus_other();
                 assert_eq!(GtkWindowExt::focus(&window), Some(left.clone().upcast()));
                 let switch = start.elapsed();
-                find.open(&left);
+                find.open(&left, None);
                 let query = (110 + i).to_string();
                 let start = Instant::now();
                 find.probe_search(&query);

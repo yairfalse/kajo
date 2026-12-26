@@ -4,10 +4,10 @@ mod engine;
 mod execution;
 pub use client::{Hosted, PaneFrame};
 use execution::Execution;
-pub use execution::ROW;
 #[cfg(test)]
 use execution::resize_requires_retirement;
-pub use execution::{Direct, Presentation};
+pub use execution::{Direct, Matches, Presentation};
+pub use execution::{Found, ROW};
 mod io;
 mod registry;
 use engine::Engine;

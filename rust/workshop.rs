@@ -832,7 +832,8 @@ impl Workshop {
             Some(forward) if self.find_bar.is_open() => self.find_bar.find(forward),
             _ => {
                 if let Some(terminal) = self.deck.active() {
-                    self.find_bar.open(&terminal);
+                    let search = self.deck.searcher(&terminal);
+                    self.find_bar.open(&terminal, search);
                 }
             }
         }
