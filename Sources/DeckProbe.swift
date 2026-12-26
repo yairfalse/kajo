@@ -399,12 +399,23 @@ extension KajoApp {
 #endif
         // A small font in a large window: the shell gets every row and column the pane shows.
         // The command keeps running, because zsh clears the rows below a new prompt.
+        for pane in [left, right] { deck.close(pane) } // the deck holds a limited number
         try deck.openShell(worktree: try folder("large"), probe: true)
         guard let large = deck.active else { throw KajoError("The shell for the large grid did not open.") }
         try await started(large)
         window.setContentSize(NSSize(width: 1700, height: 1000))
         for _ in 0..<30 { model.run("builtin.decrease-text-size") }
-        try await waitFor("a pane of more than 60 rows") { large.probeRows > 60 }
+        // Kajo resizes the pane in steps, and the shell is asked only once.
+        var size = ""
+        var since = ContinuousClock.now
+        try await waitFor("a pane of more than 60 rows that keeps its size") {
+            let shown = "\(large.probeRows) \(large.probeColumns)"
+            if shown != size {
+                size = shown
+                since = ContinuousClock.now
+            }
+            return large.probeRows > 60 && since.duration(to: ContinuousClock.now) > Duration.milliseconds(400)
+        }
         large.probeType("clear; printf '\\033[999;999H\\033[3D'; echo -n EDGE; printf '\\033[2;1Hsize '; stty size; sleep 9\r")
         let columns = large.probeColumns
         guard columns > 160 else { throw KajoError("A large window shows only \(columns) columns.") }
