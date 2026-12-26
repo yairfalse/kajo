@@ -1203,12 +1203,15 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
         mic.text = dictation.isListening ? "Stop" : "Mic"
         mic.said = dictation.isListening ? "Stop listening" : "Speak into the draft"
 
+        // The bar stays above the keyboard while the page scrolls under it, so
+        // over a draft it names the terminal the text goes to.
+        let target = "To \(called) on \(Listing.plain(machine.address, most: 28))"
         if composing.needsDeliveryReview {
-            bar.set("Check", "Delivery uncertain", attention: true)
+            bar.set("Check", writing ? "\(target) · delivery uncertain" : "Delivery uncertain", attention: true)
         } else if live {
             bar.set(
                 composing.controller ? "Write" : "Live",
-                "\(size) · \(composing.controller ? "you have control" : "read only")")
+                "\(writing ? target : size) · \(composing.controller ? "you have control" : "read only")")
         } else if composing.ended {
             bar.set("Ended", "Final screen · read only")
         } else if old {
@@ -1317,12 +1320,15 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
                 self.draft.text = self.spokenAfter + gap + text
                 self.refresh()
             },
-            ended: { [weak self] refusal in
-                guard let self else { return }
-                self.composing.say(refusal?.why ?? "Stopped listening. Read the draft before you send it.")
-                self.refresh()
-            })
+            ended: { [weak self] refusal in self?.stoppedListening(refusal) })
         refresh()
+    }
+
+    private func stoppedListening(_ refusal: Dictation.Refusal?) {
+        composing.say(refusal?.why ?? "Stopped listening. Read the draft before you send it.")
+        refresh()
+        // The reason can be below the keyboard, and the button alone looks broken.
+        if refusal != nil { reportOutcome() }
     }
 
     @objc private func pressKey(_ button: UIControl) {
@@ -1550,16 +1556,27 @@ extension WatchController {
         try await wait("landscape software keyboard (Simulator: disconnect the hardware keyboard)") {
             self.view.keyboardLayoutGuide.layoutFrame.height > self.view.safeAreaInsets.bottom + 44
         }
+        func outcomeInView(_ what: String) throws {
+            view.layoutIfNeeded()
+            let receipt = outcome.convert(outcome.bounds, to: scroll)
+            guard view.keyboardLayoutGuide.layoutFrame.height > view.safeAreaInsets.bottom + 44,
+                  scroll.bounds.intersection(receipt).height >= min(20, receipt.height), receipt.height > 0 else {
+                throw Failure(why: "\(what) offscreen: \(receipt), viewport \(scroll.bounds)")
+            }
+        }
+        // Where the text will go stays in sight, however far the page is scrolled.
+        guard bar.accessibilityLabel?.contains("To \(called) on ") == true, !bar.isHidden,
+              bar.convert(bar.bounds, to: view).maxY <= view.keyboardLayoutGuide.layoutFrame.minY + 1 else {
+            throw Failure(why: "The draft does not say where it goes: \(bar.accessibilityLabel ?? "no status")")
+        }
+        scroll.setContentOffset(.zero, animated: false)
+        stoppedListening(Dictation.Refusal(why: "The microphone is off for Kajo. Turn it on in Settings."))
+        try outcomeInView("Dictation refusal")
         scroll.setContentOffset(.zero, animated: false)
         let tab = Composing.Intent.key(name: "tab", said: "Tab")
         ask(tab)
         try await wait("busy writer") { composing.outcome.contains("Another device has control") }
-        view.layoutIfNeeded()
-        let receipt = outcome.convert(outcome.bounds, to: scroll)
-        guard view.keyboardLayoutGuide.layoutFrame.height > view.safeAreaInsets.bottom + 44,
-              scroll.bounds.intersection(receipt).height >= min(20, receipt.height), receipt.height > 0 else {
-            throw Failure(why: "Control refusal offscreen: \(receipt), viewport \(scroll.bounds)")
-        }
+        try outcomeInView("Control refusal")
         try await rotate(landscape: false)
         try await check(false)
         fputs("watch: busy\n", stderr)
