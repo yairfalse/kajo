@@ -1,5 +1,6 @@
 //! Single-threaded PTY and Ghostty state. No registry, lease, socket or renderer.
 use super::{Engine, PTY_WRITE, REPLY_FAILED, REPLY_PENDING, RETRY_MIN, bad, engine, io, terminal};
+use crate::wire::{LOCAL_LIMIT, RowSet};
 use std::{
     fs::File,
     io::{Read, Result},
@@ -163,8 +164,10 @@ impl Execution {
         let bytes = if self.term.sgr_mouse()? {
             format!("\x1b[<{button};{x};{y}{}", if end == 1 { 'm' } else { 'M' }).into_bytes()
         } else {
+            // One byte holds each position, so a program that asked for this
+            // format cannot be told about the far cells of a large grid.
             if x > 223 || y > 223 {
-                return Err(bad("pointer outside classic mouse range"));
+                return Ok(Vec::new());
             }
             vec![
                 27,
@@ -179,8 +182,8 @@ impl Execution {
         Ok(bytes)
     }
 
-    pub fn resize(&mut self, c: u16, rows: u16) -> Result<()> {
-        if !(10..=160).contains(&c) || !(2..=60).contains(&rows) {
+    pub fn resize(&mut self, c: u16, rows: u16, limit: [u16; 2]) -> Result<()> {
+        if !(10..=limit[0]).contains(&c) || !(2..=limit[1]).contains(&rows) {
             return Err(bad("size outside limits"));
         }
         let old = self.term.screen()?;
@@ -240,7 +243,7 @@ pub(super) fn read_pty(mut reader: &File, b: &mut [u8], timeout_ms: i32) -> Resu
 /// repaint() if it presented the previous frame, including its cursor.
 pub struct Presentation<'a> {
     pub grid: &'a super::wire::View,
-    pub(crate) damage: u64,
+    pub(crate) damage: RowSet,
     /// The view is above the running screen.
     pub scrolled: bool,
     /// How far the first row is above the top edge, in parts of a [`ROW`].
@@ -255,14 +258,14 @@ pub const ROW: i32 = 256;
 
 impl Presentation<'_> {
     pub fn repaint(&self) -> impl Iterator<Item = usize> + '_ {
-        (0..self.grid.rows.len()).filter(|y| self.damage & (1u64 << y) != 0)
+        self.damage.iter()
     }
 }
 
 #[derive(Default)]
 struct Surface {
     grid: super::wire::View,
-    damage: u64,
+    damage: RowSet,
     valid: bool,
     scrolled: bool,
     part: u16,
@@ -304,13 +307,13 @@ impl Surface {
         }
         let changed = self.grid.apply_rows(meta, rows).map_err(bad)?;
         if full {
-            self.damage = (1u64 << meta[1]) - 1;
+            self.damage = RowSet::first(meta[1]);
         } else {
-            self.damage |= changed;
+            self.damage.union(changed);
             if old[2..6] != meta[2..6] {
                 for m in [old, meta] {
                     if m[5] != 0 {
-                        self.damage |= 1u64 << m[3];
+                        self.damage.insert(m[3]);
                     }
                 }
             }
@@ -568,7 +571,7 @@ impl Direct {
         self.live()
     }
     pub fn resize(&mut self, cols: u16, rows: u16) -> Result<()> {
-        self.idle()?.resize(cols, rows)
+        self.idle()?.resize(cols, rows, LOCAL_LIMIT)
     }
     /// One nonblocking input attempt. Advance only by the returned count.
     /// On a short write (including zero), pump output and retry just the
@@ -902,7 +905,7 @@ fn rejected_projection_forces_full_repaint_at_the_previous_size() -> Result<()> 
 
     // Ghostty accepts this geometry, but the shared view rejects it after
     // extraction has cleaned the dirty flags. Keep the last good cut.
-    term.resize(161, 24)?;
+    term.resize(LOCAL_LIMIT[0] + 1, 24)?;
     term.feed(b"lost delta");
     assert!(surface.refresh(&mut term).is_err());
     assert_eq!(surface.grid, last);
@@ -1036,4 +1039,23 @@ fn the_wheel_is_arrow_keys_only_in_a_full_screen_program() -> Result<()> {
     assert_eq!(sent("\x1b[?1h", 2), "\x1bOB\x1bOB");
     assert_eq!(sent("\x1b[?1007l", 2), "");
     Ok(())
+}
+
+#[test]
+fn a_click_past_what_the_classic_mouse_format_can_say_sends_nothing() -> Result<()> {
+    let mut d = Direct::spawn(Command::new("/bin/cat"))?;
+    d.resize(LOCAL_LIMIT[0], LOCAL_LIMIT[1])?;
+    let mut click = |modes: &str, x, y| -> Result<Vec<u8>> {
+        d.inner.as_mut().unwrap().term.feed(modes.as_bytes());
+        d.pointer_bytes(0, false, x, y)
+    };
+    assert_eq!(click("\x1b[?1000h", 223, 223)?, b"\x1b[M \xff\xff");
+    for (x, y) in [(224, 1), (1, 224), LOCAL_LIMIT.into()] {
+        assert_eq!(click("", x, y)?, b"", "{x}, {y}");
+    }
+    // The newer format has no such limit.
+    assert_eq!(click("\x1b[?1006h", 512, 256)?, b"\x1b[<0;512;256M");
+    d.mouse(0, false, 512, 256)?;
+    d.inner.as_mut().unwrap().term.feed(b"\x1b[?1006l");
+    d.mouse(0, false, 512, 256)
 }

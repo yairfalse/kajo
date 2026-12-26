@@ -1,8 +1,8 @@
 //! Experimental AppKit adapter. One background thread owns this value from
 //! open through drop. Only decoded rows cross into the native view.
 use super::*;
-use crate::Direct;
 use crate::execution::FrameClock;
+use crate::{Direct, wire::RowSet};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::ffi::{CStr, CString, c_char};
@@ -254,7 +254,7 @@ struct Frames {
     // pull one more projection forward, without waking a quiet PTY.
     recheck: Option<Instant>,
     reserve_draw: bool,
-    last_activity: (u64, u16),
+    last_activity: (RowSet, u16),
     late_check: Option<Instant>,
 }
 
@@ -306,16 +306,18 @@ impl Frames {
     // A repeating partial repaint suggests the same stream is still
     // scrolling. A changed footprint is not an echo acknowledgement,
     // but it's a reason to stop spending extra frames on this write.
-    fn presented(&mut self, now: Instant, rows: u64, height: u16, cursor: u16) -> bool {
+    fn presented(&mut self, now: Instant, rows: RowSet, height: u16, cursor: u16) -> bool {
         // A cut between text and newline can include the cursor's row
         // or leave it blank. Compare activity, not the exact paint list.
         // A moving cursor damages both its old and new rows; require
         // a stable cursor row too, even if those two dirty bits repeat.
-        let cursor_bit = 1u64 << cursor;
-        let rows = rows | cursor_bit;
+        let mut cursor_row = RowSet::default();
+        cursor_row.insert(cursor);
+        let mut rows = rows;
+        rows.insert(cursor);
         let activity = (rows, cursor);
         let previous = std::mem::replace(&mut self.last_activity, activity);
-        if activity != previous || rows == cursor_bit || rows == (1u64 << height) - 1 {
+        if activity != previous || rows == cursor_row || rows == RowSet::first(height) {
             self.late_check = None;
         }
         // Scheduling is not delivery: another write can replace next
@@ -802,6 +804,14 @@ unsafe extern "C" fn kajo_pane_close(p: *mut Pane) {
 mod tests {
     use super::*;
 
+    fn rows(mask: u64) -> RowSet {
+        let mut set = RowSet::default();
+        for y in (0..64).filter(|y| mask & (1 << y) != 0) {
+            set.insert(y);
+        }
+        set
+    }
+
     fn shell(script: &str) -> Result<Direct> {
         let mut cmd = Command::new("/bin/sh");
         cmd.args(["-c", script]);
@@ -1172,20 +1182,20 @@ mod tests {
         ] {
             let mut frames = Frames::default();
             assert!(frames.ready(t, true, false));
-            assert!(!frames.presented(t, before, 3, 2));
+            assert!(!frames.presented(t, rows(before), 3, 2));
             assert!(!frames.ready(t, true, false));
             assert!(!frames.after_write(write, true));
             for us in [250, 700] {
                 assert!(frames.ready(at(us), true, false));
-                assert!(!frames.presented(at(us), first, 3, 2));
+                assert!(!frames.presented(at(us), rows(first), 3, 2));
             }
             assert!(frames.ready(at(2000), true, false));
-            assert_eq!(frames.presented(at(2000), check, 3, 2), late);
+            assert_eq!(frames.presented(at(2000), rows(check), 3, 2), late);
             assert_eq!(frames.timeout(at(2000), 500), 500);
             assert!(!frames.ready(at(5499), true, false));
             assert_eq!(frames.ready(at(5500), true, false), late);
             if late {
-                assert!(!frames.presented(at(5500), check, 3, 2));
+                assert!(!frames.presented(at(5500), rows(check), 3, 2));
                 assert!(!frames.ready(at(13499), true, false));
                 assert!(frames.ready(at(13500), false, false));
             }
@@ -1197,7 +1207,7 @@ mod tests {
         let t = Instant::now();
         let mut frames = Frames::default();
         assert!(frames.ready(t, true, false));
-        assert!(!frames.presented(t, 0b110, 3, 1));
+        assert!(!frames.presented(t, rows(0b110), 3, 1));
         assert!(!frames.ready(t, true, false));
         let write = t + Duration::from_millis(1);
         assert!(!frames.after_write(write, true));
@@ -1205,7 +1215,7 @@ mod tests {
         for (us, cursor) in [(250, 2), (700, 1), (2000, 2)] {
             let now = write + Duration::from_micros(us);
             assert!(frames.ready(now, true, false));
-            assert!(!frames.presented(now, 0b110, 3, cursor));
+            assert!(!frames.presented(now, rows(0b110), 3, cursor));
         }
         assert!(!frames.ready(write + Duration::from_micros(5500), true, false));
     }
@@ -1217,12 +1227,12 @@ mod tests {
         for (pending, second) in [(false, 2100), (true, 2100), (true, 4500)] {
             let mut frames = Frames::default();
             assert!(frames.ready(t, true, false));
-            assert!(!frames.presented(t, 0b110, 3, 2));
+            assert!(!frames.presented(t, rows(0b110), 3, 2));
             assert!(!frames.ready(t, true, false));
             assert!(!frames.after_write(at(0), true));
             for us in [250, 700, 2000] {
                 assert!(frames.ready(at(us), true, false));
-                assert_eq!(frames.presented(at(us), 0b110, 3, 2), us == 2000);
+                assert_eq!(frames.presented(at(us), rows(0b110), 3, 2), us == 2000);
             }
             if pending {
                 assert!(!frames.ready(at(second - 1), true, false));
@@ -1230,15 +1240,15 @@ mod tests {
             assert!(!frames.after_write(at(second), true));
             for us in [second + 250, second + 700] {
                 assert!(frames.ready(at(us), true, false));
-                frames.presented(at(us), 0b110, 3, 2);
+                frames.presented(at(us), rows(0b110), 3, 2);
             }
             if pending && second == 2100 {
                 assert!(frames.ready(at(4100), true, false));
-                frames.presented(at(4100), 0b110, 3, 2);
+                frames.presented(at(4100), rows(0b110), 3, 2);
             }
             assert!(!frames.ready(at(5499), true, false));
             assert!(frames.ready(at(5500), false, false));
-            assert!(!frames.presented(at(5500), 0b110, 3, 2));
+            assert!(!frames.presented(at(5500), rows(0b110), 3, 2));
             if second == 4500 {
                 // A late frame for the first key can precede the second echo.
                 assert!(frames.reserve_draw);

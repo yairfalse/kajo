@@ -5799,3 +5799,53 @@ mod ssh_route {
         Ok(())
     }
 }
+
+#[test]
+fn a_direct_shell_fills_a_grid_larger_than_an_attached_one_may_ask_for() -> R<()> {
+    use kajo_client_core::wire::{HOSTED_LIMIT, LOCAL_LIMIT};
+    let l = lab("largegrid")?;
+    let mut d = local_shell(&l)?;
+    d.resize(300, 100)?;
+    let script = "stty -echo; printf '\\033[2J\\033[Hsize %s' \"$(stty size)\"; read x; \
+                  printf '\\033[100;299Hzz\\033[H'; read x\n";
+    send_local(&mut d, script.as_bytes())?;
+    let grid = local_frame(&mut d, "size 100 300")?;
+    assert_eq!(&grid.meta[..2], &[300, 100]);
+    assert_eq!(d.present()?.repaint().count(), 100);
+
+    // A change at the last cell repaints that row and the cursor's, no other.
+    send_local(&mut d, b"\n")?;
+    let start = Instant::now();
+    loop {
+        d.pump(Duration::from_millis(100))?;
+        let frame = d.present()?;
+        if kajo_client_core::view::text(frame.grid)[99].ends_with("zz") {
+            let rows: Vec<_> = frame.repaint().collect();
+            assert!(
+                rows.contains(&99) && rows.iter().all(|y| [0, 1, 99].contains(y)),
+                "{rows:?}"
+            );
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "missing last cell"
+        );
+    }
+    d.resize(LOCAL_LIMIT[0], LOCAL_LIMIT[1])?;
+    assert_eq!(d.present()?.repaint().count(), usize::from(LOCAL_LIMIT[1]));
+    assert!(d.resize(LOCAL_LIMIT[0] + 1, 24).is_err());
+    assert!(d.resize(80, LOCAL_LIMIT[1] + 1).is_err());
+    assert_eq!(&d.snapshot()?.meta[..2], &LOCAL_LIMIT);
+
+    // The protocol's limit has not moved: a host still refuses more.
+    let id = l.cli(&["create", "hosted", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    let mut p = l.attach(&id, "control")?;
+    for (cols, rows) in [(HOSTED_LIMIT[0] + 1, 24), (80, HOSTED_LIMIT[1] + 1)] {
+        p.send(6, &[cols.to_le_bytes(), rows.to_le_bytes()].concat())?;
+        let why = String::from_utf8(p.until(0)?)?;
+        assert!(why.contains("size outside limits"), "{why}");
+    }
+    Ok(())
+}
