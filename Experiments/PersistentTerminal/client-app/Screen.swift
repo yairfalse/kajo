@@ -145,7 +145,7 @@ struct Screen: Equatable {
     }
 
     fileprivate init(metadata event: [String: Any]) {
-        // The binding sends at most 160 by 60; anything past 4,096 is no screen.
+        // The binding stays within gridLimit; anything past 4,096 is no screen.
         columns = min(max((event["columns"] as? NSNumber)?.intValue ?? 0, 0), 4096)
         rows = min(max((event["rows"] as? NSNumber)?.intValue ?? 0, 0), 4096)
         let cursor = event["cursor"] as? [NSNumber] ?? []
@@ -415,9 +415,10 @@ final class Painter {
     // short lines. Only shorten rows whose glyphs fit a known font box.
     private lazy var rightMargins = fonts.map { font in
         // The glyph origin is centered by advance; allow another cell
-        // for its offset and edge antialiasing. Invalid bounds opt out.
+        // for its offset and edge antialiasing. Invalid bounds opt out:
+        // no screen is wider than this margin.
         let edge = CTFontGetBoundingBox(font).maxX / cell.width
-        return edge > 0 && edge < 160 ? Int(ceil(edge)) + 1 : 160
+        return edge > 0 && edge < 160 ? Int(ceil(edge)) + 1 : gridLimit(hosted: false).columns
     }
 
     private func strip(_ screen: Screen, _ rows: ClosedRange<Int>, over previous: Screen) -> CGImage? {
