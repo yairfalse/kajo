@@ -408,11 +408,12 @@ extension KajoApp {
         large.probeType("clear; printf '\\033[999;999H\\033[3D'; echo -n EDGE; printf '\\033[2;1Hsize '; stty size; sleep 9\r")
         let columns = large.probeColumns
         guard columns > 160 else { throw KajoError("A large window shows only \(columns) columns.") }
-        // The marker ends in the last cell of the last row, so nothing may follow it.
+        // The size is on the second row and the marker ends in the last cell of the last one.
         try await waitFor("\(large.probeRows) rows and \(columns) columns, and text in the last cell") {
-            let rows = output(large).split(separator: "\n").filter { !$0.allSatisfy { $0 == " " || $0 == "\0" } }
-            return rows.contains { $0.hasPrefix("size \(large.probeRows) \(columns)") }
-                && rows.last.map { $0.count == columns && $0.hasSuffix("EDGE") } == true
+            let rows = output(large).split(separator: "\n", omittingEmptySubsequences: false)
+            guard let size = rows.lastIndex(where: { $0.hasPrefix("size \(large.probeRows) \(columns)") }),
+                  let edge = rows.lastIndex(where: { $0.hasSuffix("EDGE") }) else { return false }
+            return edge - size == large.probeRows - 2 && rows[edge].count == columns
         }
         print("PASS Kajo.app: a large window gives its shell all \(columns) × \(large.probeRows) cells, down to the last one.")
     }
