@@ -909,6 +909,87 @@ fn projection_stages() -> Result<()> {
     Ok(())
 }
 
+/// How much of a flood is the engine's work: the same output through the engine alone,
+/// and through a direct shell's whole path from `cat` to a prepared screen.
+#[test]
+#[ignore = "release throughput measurement"]
+fn flood_stages() -> Result<()> {
+    const SIZE: usize = 32 << 20;
+    let build = |i: usize| {
+        format!(
+            "\x1b[1;32m   Compiling\x1b[0m unit-{i} v0.{}.0 (/work/crates/unit-{i})\r\n",
+            i % 90
+        )
+    };
+    println!("output,path,run,mib_per_s");
+    for (name, line) in [
+        (
+            "short lines",
+            &(|_| "y\r\n".to_string()) as &dyn Fn(usize) -> String,
+        ),
+        ("build log", &build),
+    ] {
+        let mut text = String::with_capacity(SIZE + 100);
+        for i in 0.. {
+            if text.len() >= SIZE {
+                break;
+            }
+            text.push_str(&line(i));
+        }
+        let path = std::env::temp_dir().join(format!("kajo-flood-{}", std::process::id()));
+        // A PTY adds the carriage returns itself.
+        std::fs::write(&path, text.replace("\r\n", "\n"))?;
+        let cat = || {
+            let mut cmd = Command::new("/bin/cat");
+            cmd.arg(&path);
+            cmd
+        };
+        for run in 0..5 {
+            let rate = |path: &str, bytes: usize, took: Duration| {
+                let rate = bytes as f64 / f64::from(1 << 20) / took.as_secs_f64();
+                println!("{name},{path},{run},{rate:.0}");
+            };
+            let mut term = terminal()?;
+            let start = Instant::now();
+            // What one read from a macOS PTY returns at most.
+            for block in text.as_bytes().chunks(1024) {
+                term.feed(block);
+            }
+            rate("engine alone", text.len(), start.elapsed());
+
+            let mut shell = Direct::spawn(cat())?;
+            let (mut bytes, mut drawn, start) = (0, Instant::now(), Instant::now());
+            while !shell.ended() {
+                bytes += shell.pump_block(Duration::from_secs(1))?.unwrap_or(0);
+                if drawn.elapsed() >= Duration::from_millis(8) {
+                    shell.present()?;
+                    drawn = Instant::now();
+                }
+            }
+            rate("whole path", bytes, start.elapsed());
+            // macOS repeats a carriage return when its buffer fills just after one, so
+            // more bytes can arrive than were written. The end has to look the same.
+            assert!(bytes >= text.len(), "part of the output is missing");
+            let mut expected = Surface::default();
+            expected.refresh(&mut term)?;
+            assert_eq!(
+                shell.snapshot()?,
+                expected.grid,
+                "another end of the output"
+            );
+            let status = loop {
+                match shell.status()? {
+                    Some(status) => break status,
+                    None => std::thread::sleep(Duration::from_millis(1)),
+                }
+            };
+            assert!(status.success(), "cat failed: {status}");
+        }
+        std::fs::remove_file(&path)?;
+    }
+    Ok(())
+}
+
 #[test]
 fn rejected_projection_forces_full_repaint_at_the_previous_size() -> Result<()> {
     let mut term = terminal()?;
