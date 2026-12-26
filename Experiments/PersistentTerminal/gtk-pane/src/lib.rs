@@ -321,7 +321,11 @@ impl Inbox {
             return true;
         }
         if let Input::Find(text, up) = input {
-            self.find.retain(|(waiting, _)| *waiting == text);
+            // An empty text ends the search before it. That still counts, so that
+            // the same text after it starts from the newest match again.
+            let ends = text.is_empty();
+            self.find
+                .retain(|(waiting, _)| !ends && (waiting.is_empty() || *waiting == text));
             self.find.push_back((text, up));
             return true;
         }
@@ -3227,6 +3231,14 @@ fn a_search_overtakes_keys_and_only_the_last_text_counts() {
     assert!(matches!(pop(), Some(Input::Find(text, true)) if text == "ab"));
     assert!(matches!(pop(), Some(Input::Find(text, false)) if text == "ab"));
     assert!(matches!(pop(), Some(Input::Text(_))));
+    assert!(pop().is_none());
+    // Closing Find and searching for the same text again starts over.
+    for text in ["ab", "", "ab"] {
+        assert!(viewer.offer(Input::Find(text.into(), true)));
+    }
+    let mut pop = || viewer.input.lock().unwrap().pop(&mut worker).unwrap();
+    assert!(matches!(pop(), Some(Input::Find(text, _)) if text.is_empty()));
+    assert!(matches!(pop(), Some(Input::Find(text, _)) if text == "ab"));
     assert!(pop().is_none());
 }
 
