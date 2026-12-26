@@ -1101,8 +1101,13 @@ fn closing_a_session_on_one_socket_ends_the_connection_for_both_ends() {
             Err(e) => break e,
         }
     };
-    // The end of the stream, not a wait that ran out.
-    assert_eq!(end.kind(), std::io::ErrorKind::UnexpectedEof, "{end}");
+    // The end of the connection, not a wait that ran out. Linux calls it a reset
+    // when the closing end had not read everything yet.
+    use std::io::ErrorKind::{ConnectionReset, UnexpectedEof};
+    assert!(
+        matches!(end.kind(), UnexpectedEof | ConnectionReset),
+        "{end}"
+    );
 }
 
 #[test]
