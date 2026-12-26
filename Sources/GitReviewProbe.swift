@@ -411,7 +411,13 @@ extension KajoApp {
               !FileManager.default.fileExists(atPath: folder.path) else {
             throw KajoError("Set KAJO_DATA_DIR to a new folder: this check adds plugins.")
         }
-        defer { try? FileManager.default.removeItem(at: folder) }
+        // Only its own three plugins, and the folder if nothing else is in it.
+        defer {
+            for id in ["probe-rows", "probe-slow", "probe-fail"] {
+                try? FileManager.default.removeItem(at: folder.appendingPathComponent("\(id).json"))
+            }
+            rmdir(folder.path)
+        }
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         for (id, script) in [("probe-rows", "echo '\(answer)'"), ("probe-slow", "sleep 2; echo '\(answer)'"),
                              ("probe-fail", "sleep 1; echo broken >&2; exit 3")] {
