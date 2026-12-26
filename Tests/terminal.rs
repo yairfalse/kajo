@@ -376,7 +376,9 @@ preexec() {{ print -r -- "$1" > "$KAJO_TERMINAL_TEST_STATE/command"; }}
             .ok()
             .filter(|command| command.trim() == "pwd")
     });
-    println!("PASS Git Graph followed cd without taking the keyboard; Projects opened another review without moving the shell");
+    println!(
+        "PASS Git Graph followed cd without taking the keyboard; Projects opened another review without moving the shell"
+    );
 
     // Other worktree commands keep their chooser and in-place switch.
     // Seed both targets as known; discovery in Projects itself doesn't
@@ -547,7 +549,9 @@ fn real_keyboard_pty_vim_resize_and_worktree_switch() {
         !fixture.0.join("find-escaped").exists(),
         "The Find query reached the shell"
     );
-    println!("PASS the Find shortcut took keyboard focus and Escape returned it without resizing the PTY");
+    println!(
+        "PASS the Find shortcut took keyboard focus and Escape returned it without resizing the PTY"
+    );
     keys(&["windowsize", &window, "1140", "680"]);
     thread::sleep(Duration::from_millis(220));
     send(r#"stty size > "$KAJO_TERMINAL_TEST_STATE/after""#);
@@ -690,7 +694,9 @@ fn real_keyboard_pty_vim_resize_and_worktree_switch() {
     });
     send(r#"print -r -- "$PWD" > "$KAJO_TERMINAL_TEST_STATE/after-git""#);
     assert_eq!(observed(&fixture.0, "after-git"), repo.to_str().unwrap());
-    println!("PASS recorded Git shortcut opened the native staged diff and Escape focused the originating shell");
+    println!(
+        "PASS recorded Git shortcut opened the native staged diff and Escape focused the originating shell"
+    );
 
     let commit = Command::new("/usr/bin/git")
         .arg("-C")
@@ -894,9 +900,15 @@ fn real_keyboard_pty_vim_resize_and_worktree_switch() {
     wait_for("clearing the name restores the shell title", || {
         visible_window("^Kajo — Shell task running$")
     });
-    println!("PASS tab name survives a shell title update, split and pane close; clearing restores the automatic title");
-    println!("PASS split PTYs share the worktree but have distinct state, resize by keyboard, and restore the publishing pane without stealing focus");
-    println!("PASS closing a live pane hangs up its shell even with its Git result open; the other shell survives");
+    println!(
+        "PASS tab name survives a shell title update, split and pane close; clearing restores the automatic title"
+    );
+    println!(
+        "PASS split PTYs share the worktree but have distinct state, resize by keyboard, and restore the publishing pane without stealing focus"
+    );
+    println!(
+        "PASS closing a live pane hangs up its shell even with its Git result open; the other shell survives"
+    );
 
     // Xvfb supplies a private clipboard. Capture the exact bytes delivered to the live PTY.
     gtk::init().unwrap();
@@ -918,7 +930,9 @@ fn real_keyboard_pty_vim_resize_and_worktree_switch() {
             .filter(|bytes| bytes.len() >= expected.len())
     });
     assert_eq!(pasted, expected.as_bytes());
-    println!("PASS native clipboard paste preserved combining text, CJK and emoji inside bracketed-paste markers");
+    println!(
+        "PASS native clipboard paste preserved combining text, CJK and emoji inside bracketed-paste markers"
+    );
 
     if std::env::var_os("KAJO_TMUX_PROBE").is_some() {
         let socket = fixture.0.join("tmux.sock");
@@ -1032,7 +1046,9 @@ fn real_keyboard_pty_vim_resize_and_worktree_switch() {
     keys(&["key", "ctrl+shift+n"]);
     send("human decision");
     assert_eq!(observed(&fixture.0, "agent-reply"), "human decision");
-    println!("PASS a shell ran beside the agent in its worktree; attention returned to the waiting agent only on request");
+    println!(
+        "PASS a shell ran beside the agent in its worktree; attention returned to the waiting agent only on request"
+    );
     drop(app);
 
     fs::write(&workspace_file, b"{bad workspace").unwrap();
@@ -1171,7 +1187,9 @@ fn native_return_preserves_the_starting_workspace_after_cd_and_split() {
             .records
             .is_empty());
     }
-    println!("PASS new tab and split each inherited the live cwd, and socket publications and attention used the original workspace");
+    println!(
+        "PASS new tab and split each inherited the live cwd, and socket publications and attention used the original workspace"
+    );
 
     let outside = fixture.0.join("outside.json");
     fs::write(&outside, r#"{ "unattributed": true }"#).unwrap();
@@ -1194,7 +1212,9 @@ fn native_return_preserves_the_starting_workspace_after_cd_and_split() {
             .len(),
         2
     );
-    println!("PASS a publication without a pane token displayed without being attributed to the active workspace");
+    println!(
+        "PASS a publication without a pane token displayed without being attributed to the active workspace"
+    );
 
     let command = |title: &str| {
         keys(&["windowfocus", "--sync", &window]);
@@ -1222,7 +1242,9 @@ fn native_return_preserves_the_starting_workspace_after_cd_and_split() {
             .is_none()
             .then_some(())
     });
-    println!("PASS keyboard opened and closed native Return and settings, and Return restored its originating split");
+    println!(
+        "PASS keyboard opened and closed native Return and settings, and Return restored its originating split"
+    );
     keys(&["windowfocus", "--sync", &window]);
     send("exit 37");
     let ended = wait_for(
@@ -1474,7 +1496,9 @@ fn native_workspaces_reuse_live_shells_restore_layout_and_forget_without_closing
             .len(),
         1
     );
-    println!("PASS restart opened only the initial shell; explicit restore created three fresh shells in saved directories with the original Return key");
+    println!(
+        "PASS restart opened only the initial shell; explicit restore created three fresh shells in saved directories with the original Return key"
+    );
     drop(app);
 
     fs::remove_file(fixture.0.join("ready")).unwrap();
@@ -1546,7 +1570,9 @@ fn native_workspaces_reuse_live_shells_restore_layout_and_forget_without_closing
         format!("{}|kept", split.display())
     );
     assert_eq!(fs::read(&navigation_file).unwrap(), corrupt);
-    println!("PASS Workspaces switched to an existing zsh with unreadable saved navigation, leaving that file untouched");
+    println!(
+        "PASS Workspaces switched to an existing zsh with unreadable saved navigation, leaving that file untouched"
+    );
 }
 
 #[cfg(feature = "ghostty-pane")]
@@ -1728,7 +1754,9 @@ fn commands_are_described_rebound_and_reset_by_keyboard_and_other_ctrl_keys_reac
     ask(&["key", "Escape"]);
     assert!(bindings().is_empty(), "{:?}", bindings());
     new_shell_key();
-    println!("PASS Describe and the question before replacing a key close with Escape and change nothing");
+    println!(
+        "PASS Describe and the question before replacing a key close with Escape and change nothing"
+    );
 
     ask(&["key", "Tab", "Return"]);
     let moved = wait_for("the moved key", || {
@@ -1943,4 +1971,43 @@ fn a_commit_is_inspected_in_its_own_worktree_and_slow_or_failing_plugins_leave_a
     send(r#"print $$ > "$KAJO_TERMINAL_TEST_STATE/pid-after""#);
     assert_eq!(observed(&fixture.0, "pid-after"), pid);
     println!("PASS a half-written line and its shell outlived a slow and a failing plugin");
+
+    keys(&["windowfocus", "--sync", &window]);
+    let view = dialog(&app, &window).unwrap();
+    keys(&["windowfocus", "--sync", &view]);
+    keys(&["key", "Escape"]);
+    wait_for("the failing plugin's view closes", || {
+        dialog(&app, &window).is_none().then_some(())
+    });
+    keys(&["windowfocus", "--sync", &window]);
+    let repo = fixture.0.join("two");
+    let full = width(&repo).unwrap();
+    begin("two-");
+    let report = fixture.0.join("report.json");
+    fs::write(&report, r#"{"tests":"green"}"#).unwrap();
+    let published = Command::new(env!("CARGO_BIN_EXE_kajo"))
+        .env("KAJO_DATA_DIR", &data)
+        .env_remove("KAJO_PANE_TOKEN")
+        .args(["view", "json"])
+        .stdin(fs::File::open(&report).unwrap())
+        .output()
+        .unwrap();
+    assert!(published.status.success(), "{published:?}");
+    wait_for("the JSON beside the shell", || {
+        width(&repo).filter(|now| *now < full)
+    });
+    // Nothing gave the keyboard back, so this only arrives if it never left.
+    keys(&["type", "--delay", "7", "json"]);
+    // Go into the result and leave it by keyboard.
+    keys(&["mousemove", "--window", &window, "750", "300", "click", "1"]);
+    keys(&["key", "Escape"]);
+    wait_for("Escape closes the JSON", || {
+        width(&repo).filter(|now| *now == full)
+    });
+    finish("two-json");
+    send(r#"print $$ > "$KAJO_TERMINAL_TEST_STATE/pid-last""#);
+    assert_eq!(observed(&fixture.0, "pid-last"), pid);
+    println!(
+        "PASS published JSON left a half-written line and the keyboard alone, and Escape went back"
+    );
 }
