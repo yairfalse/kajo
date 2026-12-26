@@ -7,7 +7,7 @@ Kajo embeds SwiftTerm on macOS and VTE GTK 4 on Linux. Both terminal hosts own t
 **Proposal: no default switch on any platform.** The owner decides, for each platform
 separately. This replaces the page of 19 December for
 [#107](https://github.com/yairfalse/kajo/issues/107) and describes the default branch at
-`5566bc6`. It releases nothing.
+`da3d0fb`. It releases nothing.
 
 | Target | Proposal | What has to happen before that changes |
 |---|---|---|
@@ -73,7 +73,7 @@ x86_64. None of the times reach the screen or start at a physical key.
    walked through it in one go.
 2. **Native instruments: shown on both.** JSON, Return and Git Graph open
    beside a live shell and keep its focus. A slow and a failing plugin leave a
-   half-written line alone (#190, #196). So does published JSON, tested on Linux (#198).
+   half-written line alone (#190, #196), and the Mac leaves the keyboard in Find (#199). So does published JSON, tested on Linux (#198).
 3. **Leaving the desk: not accepted.** A shell keeps its process and private state across
    detaching and reattaching, on both desktops. In separate runs, four quiet hosts ran for
    75 minutes and three flooded ones for one minute
@@ -87,7 +87,7 @@ The Mac's Ghostty archive ran without a developer library on 19 December: 58 des
 and terminal checks, against 20 for the SwiftTerm package. A missing or wrong engine
 stops the build. The pinned library
 [rebuilds from source](persistent-v0/validation.md#rebuilt-from-source) with the same
-content on macOS and on Linux arm64; x86_64 is not rebuilt. [Going back](install.md#ghostty-desktop-build)
+content on macOS and on Linux arm64. On x86_64 it is not rebuilt, but the ready-made one draws the same replay (#201). [Going back](install.md#ghostty-desktop-build)
 means opening the other build: settings and workspaces are shared, live shells do not move.
 
 ## Ghostty desktop on macOS
