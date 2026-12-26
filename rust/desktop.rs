@@ -96,7 +96,9 @@ mod linux {
                     let workspace = paths.workspace();
                     Ok((server, workspace, paths.data))
                 }) {
-                    Ok((server, workspace, data)) => workshop::open(app, server, workspace, data),
+                    Ok((server, workspace, data)) => {
+                        workshop::open(app, server, workspace, data);
+                    }
                     Err(error) => {
                         eprintln!("kajo: Workshop unavailable: {error}");
                         failed.set(true);

@@ -130,7 +130,7 @@ extension KajoApp {
             }
             print("PASS Kajo.app: \(name) opened with \(reply.rows.count) rows\(reply.partial == nil ? "" : ", partial")")
             fflush(stdout)
-            model.closePlugin()
+            model.backToTerminal()
             try await waitFor("\(name) to close") { !model.pluginVisible }
         }
         try await show("kajo.git", "history", title: "Git: History", name: "git-graph")

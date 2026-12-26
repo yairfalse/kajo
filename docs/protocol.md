@@ -12,24 +12,36 @@ its socket, so a script can publish right after it; if the app is not listening
 within 10 seconds, it exits with an error. On Linux, `kajo open` runs the
 desktop app in the foreground.
 
-Send one UTF-8 newline-delimited JSON request per connection and read one reply. The only supported protocol version is `1`; unsupported versions fail. For inspection, `kind` is `commit`, `path` or `json`. `value` is a string, including when it contains JSON. Relative path and commit inspection need an explicit absolute local `directory`. A request never infers that a remote path maps to a local one.
+Send one UTF-8 newline-delimited JSON request per connection and read one reply. The only supported protocol version is `1`; unsupported versions fail. For inspection, `kind` is `commit`, `path`, `log` or `json`. `value` is a string, including when it contains JSON. Relative path and commit inspection need an explicit absolute local `directory`. A request never infers that a remote path maps to a local one.
+
+A `log` request takes a plain text `value`, an optional `pane` and no
+`directory`. The inspector removes terminal control characters other than
+tabs and newlines, strips ANSI CSI sequences and shows `[No output]` for
+empty text. It never runs the text. The usual publication and Return rules apply.
+
+`kajo view log` drains standard input and sends one request at EOF, not a
+stream of updates. It keeps up to 20 trailing lines within the last 128 KiB
+of input, normalizes CRLF and CR to LF, and replaces invalid UTF-8. It marks
+omitted output and prefixes a partial final line with an ellipsis. Use
+`2>&1` on the producer to include standard error.
 
 Inspection requests can include an optional `pane` hint. Kajo puts a
 pane-specific value in each local shell's `KAJO_PANE_TOKEN`; the CLI copies it
 to requests from that shell. Publishing does not change keyboard focus. When
 the user dismisses the inspector, Kajo returns to that pane if it is still
-open, or uses the pane that was active when it displayed the result. The
+open, or uses the pane that was active when the result arrived. The
 hint carries no permission and is not the agent attention token.
 
 ```json
 {"version":1,"kind":"json","value":"{\"runs\":[1,2]}"}
 ```
 
-A successful reply follows installation of the native inspector model. On
-macOS, while a plugin view such as Git, Workshop or Return is open in the
-sidebar, the view is
-queued instead and the reply still succeeds; it appears when that view
-closes:
+A successful reply follows installation of the native inspector model.
+While Workshop, a plugin view such as Git, or Return is open, the result
+waits instead and the reply still succeeds; it appears once that view is
+closed. Only a newer published result replaces one that waits. On Linux,
+plugin views and Return are windows of their own, so it waits until the last
+of them closes:
 
 ```json
 {"version":1}
@@ -41,7 +53,7 @@ A `saved` request opens a previously retained result in the native inspector.
 Its `value` is the reference printed by `kajo result save`; it takes neither
 `directory` nor `pane`. It reads only the current profile's saved snapshot,
 does not inspect the current file, and does not create another Return entry.
-On macOS it waits behind an open view, as an ordinary publication does.
+It waits behind an open view, as an ordinary publication does.
 An invalid or unavailable reference fails without changing the open view.
 The reference identifies local data; it is not a credential.
 

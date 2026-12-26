@@ -103,6 +103,7 @@
         "rust/preferences.rs",
         "rust/process.rs",
         "rust/repositories.rs",
+        "rust/side.rs",
         "rust/return_pane.rs",
         "rust/screen.rs",
         "rust/terminal.rs",

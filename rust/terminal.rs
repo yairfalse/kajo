@@ -1237,9 +1237,21 @@ impl Deck {
         self.terminal_of(id)
     }
 
-    pub fn pane_token(&self) -> Option<String> {
-        let id = self.active_id()?;
-        Some(self.model.borrow().pane(id)?.pane_token.clone())
+    /// The pane `terminal` is, while it is open.
+    pub fn pane_id(&self, terminal: &gtk::Widget) -> Option<PaneId> {
+        self.id_of(terminal)
+    }
+
+    /// Ask the shared model a question that may depend on which pane has focus.
+    pub fn ask<T>(&self, question: impl FnOnce(&model::Deck) -> T) -> T {
+        self.sync_focus();
+        question(&self.model.borrow())
+    }
+
+    /// Go to a pane by its ID. `false` when it has closed.
+    pub fn activate_pane(&self, id: PaneId) -> bool {
+        self.terminal_of(id)
+            .is_some_and(|terminal| self.activate(&terminal))
     }
 
     pub fn activate(&self, terminal: &gtk::Widget) -> bool {

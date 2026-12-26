@@ -759,15 +759,16 @@ extension KajoApp {
         print("PASS SGR left and right buttons keep their owner across Shift changes")
 
         let initialColumns = pane.cut?.screen.columns
-        model.inspector = try Inspector.inspect(Request(kind: .json, value: "{\"native\":true}"))
-        model.resultVisible = true
+        model.kind = .json
+        model.selection = "{\"native\":true}"
+        model.inspect()
         try await wait("live inspector and PTY resize") {
             pane.presented && pane.cut?.screen.columns != initialColumns && window.firstResponder === pane
         }
         guard let screen = pane.cut?.screen else { throw KajoError("No resized grid") }
         pane.text("stty size\r")
         try await wait("kernel PTY size") { pane.content.contains("\(screen.rows) \(screen.columns)") }
-        model.resultVisible = false
+        model.backToTerminal()
         try await wait("inspector dismissed") { pane.cut?.screen.columns == initialColumns }
         try deck.openShell(probe: true, split: true)
         guard let split = deck.active, let peer = split.native else { throw KajoError("No split") }

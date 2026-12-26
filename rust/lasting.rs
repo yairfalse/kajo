@@ -188,8 +188,16 @@ mod tests {
             let host = root.join("kajo-host");
             let log = root.join("log");
             let text = format!("#!/bin/sh\necho \"$*\" >> '{}'\n{script}\n", log.display());
-            std::fs::write(&host, text).unwrap();
-            std::fs::set_permissions(&host, std::fs::Permissions::from_mode(0o700)).unwrap();
+            // Another test can start a process while this one has a file open
+            // for writing, and Linux will not run a file that anything can
+            // still write. So let a finished process write the program.
+            let draft = root.join("draft");
+            std::fs::write(&draft, text).unwrap();
+            std::fs::set_permissions(&draft, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let copied = std::process::Command::new("cp")
+                .args([&draft, &host])
+                .status();
+            assert!(copied.unwrap().success());
             Self(root)
         }
 

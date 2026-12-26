@@ -1,9 +1,11 @@
 import SwiftUI
 
 struct ReturnTarget: Equatable {
-    let id = UUID()
+    /// Tells one opening of Return from the next.
+    let id: UInt64
     let workspace: String
-    let pane: UUID
+    /// The pane it was opened from.
+    let pane: UInt64?
 }
 
 struct ReturnPane: View {

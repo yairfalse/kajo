@@ -1046,6 +1046,41 @@ fn vessa_warnings_stay_whole_above_a_cut_history() {
 }
 
 #[test]
+fn log_tail_keeps_diagnostics_after_carriage_return_progress() {
+    let input = "progress\r".repeat(20_000) + "error\rfailed\nsummary\r\n";
+    let tail = crate::workbench::log_tail(input.as_bytes()).unwrap();
+    assert_eq!(
+        tail,
+        format!(
+            "[Earlier output omitted]\n{}error\nfailed\nsummary\n",
+            "progress\n".repeat(17)
+        )
+    );
+}
+
+#[test]
+fn log_tail_marks_a_cut_line_but_keeps_a_whole_line_at_the_byte_boundary() {
+    use crate::workbench;
+
+    let tail = |s: &str| workbench::log_tail(s.as_bytes()).unwrap();
+    let last = "é".repeat(workbench::PREVIEW_LIMIT / 2);
+    let notice = "[Earlier output omitted]\n";
+    assert_eq!(tail(&last), last);
+    let prefix = "x".repeat(workbench::PREVIEW_LIMIT);
+    assert_eq!(
+        tail(&format!("{prefix}\n{last}")),
+        format!("{notice}{last}")
+    );
+    let partial = tail(&format!("{last}z"));
+    assert!(partial.starts_with(&format!("{notice}…é")));
+    assert!(partial.ends_with('z'));
+    assert!(!partial.contains('�'));
+    let twenty = "line\n".repeat(20);
+    assert_eq!(tail(&twenty), twenty);
+    assert_eq!(tail(&format!("old\n{twenty}")), format!("{notice}{twenty}"));
+}
+
+#[test]
 fn a_vessa_line_longer_than_the_limit_keeps_its_end_and_says_it_was_cut() {
     use crate::workbench::ToolView;
     for ending in ["\n", ""] {
@@ -1823,6 +1858,47 @@ fn bridge_drives_the_deck_and_returns_the_tab_strip_with_every_reply() {
     let reply = call(json!({"operation": "deck", "deck": {"action": "activate", "panee": 1}}));
     assert!(reply["error"].as_str().unwrap().contains("unknown field"));
     deck(json!({"action": "close_all"}));
+}
+
+#[test]
+fn bridge_says_what_is_open_beside_the_terminals_with_every_reply() {
+    use crate::bridge::{dispatch, respond};
+    use serde_json::{json, Value};
+    let call = |action: Value| {
+        let request = json!({"operation": "side", "side": action});
+        respond(request.to_string().as_bytes(), dispatch)
+    };
+    let side = |action: Value| {
+        let reply = call(action);
+        assert!(reply.get("error").is_none(), "{reply}");
+        reply["value"].clone()
+    };
+    let plugin = side(json!({"action": "open_plugin", "pane": null}));
+    assert_eq!(plugin["open"], json!({"kind": "plugin", "origin": null}));
+    let waits =
+        side(json!({"action": "publish", "result": 7, "title": "JSON", "pane_token": null}));
+    assert_eq!(waits["open"], plugin["open"]);
+    assert_eq!(waits["opening"], plugin["opening"]);
+    assert_eq!(waits["waiting"], 7);
+    assert_eq!(
+        waits["message"],
+        "JSON received. Close the current view to see it."
+    );
+    let shown = side(json!({"action": "close"}));
+    assert_eq!(shown["open"]["kind"], "result");
+    assert_eq!(shown["open"]["result"], 7);
+    assert_eq!(shown["waiting"], Value::Null);
+    assert_eq!(shown["back"], Value::Null);
+    assert_eq!(shown["message"], "Inspecting JSON.");
+    let workshop = side(json!({"action": "open_workshop"}));
+    assert_eq!(workshop["open"], json!({"kind": "workshop"}));
+    // No such pane: there is nowhere to go back to.
+    side(json!({"action": "show", "result": 8, "title": "File", "pane": 9_000_000}));
+    let closed = side(json!({"action": "close"}));
+    assert_eq!(closed["open"], Value::Null);
+    assert_eq!(closed["back"], Value::Null);
+    let reply = call(json!({"action": "close", "panee": 1}));
+    assert!(reply["error"].as_str().unwrap().contains("unknown field"));
 }
 
 /// Points the core at a scratch data directory for one test at a time. No

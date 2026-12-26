@@ -213,7 +213,7 @@ struct KajoView: View {
                 if model.visible { WorkshopView(model: model).frame(idealWidth: 440) }
                 if model.pluginVisible { PluginPane(model: model) }
                 else if let target = model.returnTarget {
-                    ReturnPane(target: target, close: model.closeReturn,
+                    ReturnPane(target: target, close: model.backToTerminal,
                                showEvidence: { model.openReturnEvidence($0, target: target) },
                                liveShells: { model.returnShells(in: target.workspace) },
                                jumpToShell: { model.jumpFromReturn(to: $0, target: target) },
@@ -427,7 +427,7 @@ struct KajoView: View {
                                                 configuration: NSWorkspace.OpenConfiguration())
                     }.font(.system(size: 12))
                 }
-                Button("Back to Terminal", systemImage: "xmark", action: model.hideResult)
+                Button("Back to Terminal", systemImage: "xmark", action: model.backToTerminal)
                     .labelStyle(.iconOnly).help("Back to Terminal (Esc)")
             }.buttonStyle(.borderless).padding(.horizontal, 16).frame(height: 44)
             Rectangle().fill(Color(nsColor: InstrumentStyle.rule)).frame(height: 1)
@@ -451,7 +451,7 @@ struct KajoView: View {
             }
         }.frame(minWidth: 300, idealWidth: 420, maxHeight: .infinity, alignment: .topLeading)
             .background(Color(nsColor: InstrumentStyle.rail))
-            .onExitCommand(perform: model.hideResult)
+            .onExitCommand(perform: model.backToTerminal)
     }
 
 }
