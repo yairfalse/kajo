@@ -108,7 +108,8 @@ enum ScreenCosts {
             exit(1)
         }
         hook.assumingMemoryBound(to: Logger?.self).pointee = !on ? nil : { type, _, size, resized, _, _ in
-            guard type & 2 != 0 else { return }
+            // Everything measured runs on the main thread; other threads' blocks are not its cost.
+            guard type & 2 != 0, pthread_main_np() == 1 else { return }
             ScreenCosts.count += 1
             // A block that is resized reports its old address first, then its new size.
             ScreenCosts.bytes += Int(type & 4 != 0 ? resized : size)
@@ -133,7 +134,8 @@ enum ScreenCosts {
             print("screen costs: no events at \(path)")
             exit(1)
         }
-        // Decoding and painting happen on the reader's thread, showing on the main one.
+        // An app decodes and paints on the reader's thread and shows on the main one. Here
+        // all three take turns on one thread, so none of them waits for another.
         print("style,work,sent,decode_us,paint_us,show_us,decode_allocations,decode_bytes,paint_allocations,paint_bytes")
         let events = all.split(separator: "\n").map { $0.split(separator: "\t", maxSplits: 1) }
         let font = CTFontCreateWithName("Menlo" as CFString, 13, nil)
@@ -144,6 +146,9 @@ enum ScreenCosts {
             let painter = Painter(font: font, scale: 2)
             let size = CGSize(width: 120 * painter.cell.width, height: 40 * painter.cell.height)
             guard painter.warm(), let canvas = painter.bitmap(size), let view = painter.bitmap(size) else { exit(1) }
+            // As ScreenModel sets its canvas up.
+            canvas.translateBy(x: 0, y: size.height)
+            canvas.scaleBy(x: 1, y: -1)
             var frame: ScreenFrame?
             var samples = [[Double]](repeating: [], count: 7)
             for (i, event) in events[start..<end].enumerated() {

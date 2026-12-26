@@ -532,15 +532,17 @@ Blocks allocated and KiB asked for, the same in every run:
 "Every row" is what a viewer without a screen gets. When every row changes, the
 binding sends that by itself, so scrolling costs the same either way.
 
-Decoding and painting run on the reader's thread. "Show" is the main thread's part,
-copying the finished canvas into the view, and it does not get cheaper for one changed
-row. Copying only that row took about 110 µs in a trial. That is not built: it would
-save under half a millisecond of a 16.7 ms frame here.
+In the apps, decoding and painting run on the reader's thread. "Show" is the main
+thread's part, copying the finished canvas into the view, and it does not get cheaper
+for one changed row. Copying only that row took about 110 µs in a trial. That is not
+built: it would save under half a millisecond of a 16.7 ms frame here. The measurement
+runs all three in turn on one thread, so it does not show them waiting for each other.
 
 Block counts come from a counting allocator in Rust and from the `malloc_logger` hook
 in Swift, so they include Foundation and Core Text but not memory taken directly from
-the kernel. The run shows neither an iPhone, a GPU nor the time until the screen lights
-up. Paint times moved by up to a factor of two between runs.
+the kernel. Times moved by up to 15% between three runs. A paint costs more when the
+screen before it was shown: without showing, scrolling took 390 to 450 µs to paint. The
+run shows neither an iPhone, a GPU nor the time until the screen lights up.
 
 Separate fault injection on macOS arm64 at `4c4f49a`: in a disposable
 source copy only, the creator RPC recorded a checkpoint then raised
