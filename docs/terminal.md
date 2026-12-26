@@ -520,7 +520,10 @@ and after output; this is not total child or peak memory.
 
 On Linux, run `make compare-terminal` from a Wayland session with Python 3,
 Noto Sans Mono, Ghostty and a compositor that supports `wp_presentation`.
-It opens isolated Kajo and Ghostty windows in alternating order. Keep the
+Turn cursor blinking off in the desktop's settings first, on GNOME with
+`gsettings set org.gnome.desktop.interface cursor-blink false`: Kajo's
+cursor follows that setting, and every blink would add a frame.
+The run opens isolated Kajo and Ghostty windows in alternating order. Keep the
 comparison windows visible. Both
 apps run the same PTY workload with a 13-point font and a steady bar cursor.
 The probe reports the median, 95th percentile and maximum time from a PTY
@@ -531,7 +534,8 @@ delivery and shell line editing.
 
 On Linux, `make probe-typing` opens a separate Kajo profile on Wayland
 and starts your shell through a PTY relay. It requires Python 3.11 or
-newer. Try a short line at the shell prompt. Use a second run for the
+newer, and cursor blinking turned off as above. Try a short line at the
+shell prompt. Use a second run for the
 terminal app where you notice rough typing. Exit the probe shell to
 display results. The window closes after two minutes if the shell is
 still open.
