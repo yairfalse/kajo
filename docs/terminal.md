@@ -216,6 +216,11 @@ lines to keep, as for VTE shells, and a change reaches open tabs at once.
 Ghostty drops old lines in blocks, so the number is not exact. The standalone
 pane keeps 512 KiB.
 
+In a program that follows the mouse, such as `vim` with `mouse=a`, clicks,
+drags and the wheel go to the program. Hold Shift to select text or scroll
+instead. In a full-screen program that does not, such as `less`, the wheel
+sends arrow keys. A lasting tab does not do either yet.
+
 ### Lasting shells in the Linux app
 
 `make run-ghostty` also adds **New Lasting Shell**. Its program keeps running

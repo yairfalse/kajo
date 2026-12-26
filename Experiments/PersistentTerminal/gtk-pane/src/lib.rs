@@ -147,10 +147,22 @@ enum Input {
     Paste(Vec<u8>),
     Key(u8),
     Resize(u16, u16),
+    Mouse(Mouse),
+    /// Rows turned on the wheel in a full-screen program, up when negative.
+    Wheel(i32),
     /// Parts of a `ROW` to move the view, up when negative.
     Scroll(i32),
     /// How many rows to keep above the screen.
     Keep(u32),
+}
+
+/// A pointer event for the program, in xterm's button codes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Mouse {
+    button: u8,
+    up: bool,
+    x: u16,
+    y: u16,
 }
 
 // Batch adjacent text only. Keys must be encoded using the terminal mode
@@ -285,6 +297,30 @@ impl Inbox {
         {
             return false;
         }
+        let full = self.pending.len() >= SLOTS;
+        match (&input, self.pending.back_mut()) {
+            // Only the newest place matters, and only the sum of the turns.
+            (Input::Mouse(new), Some(Input::Mouse(old)))
+                if new.button & 32 != 0 && new.button == old.button =>
+            {
+                *old = *new;
+                return true;
+            }
+            (Input::Wheel(new), Some(Input::Wheel(old))) => {
+                *old = old.saturating_add(*new);
+                return true;
+            }
+            // A lost movement is no reason to stop typing. A release is never
+            // lost: its press was accepted, and the program waits for it.
+            (Input::Mouse(Mouse { up: false, .. }) | Input::Wheel(_), _) if full => {
+                return false;
+            }
+            (Input::Mouse(Mouse { up: true, .. }), _) => {
+                self.pending.push_back(input);
+                return true;
+            }
+            _ => (),
+        }
         if input.waiting() && self.pending.iter().any(Input::waiting) {
             self.paused = true;
             return false;
@@ -302,7 +338,7 @@ impl Inbox {
                 return true;
             }
         }
-        if self.pending.len() == SLOTS {
+        if self.pending.len() >= SLOTS {
             // GTK may not send another resize. Reserve the latest geometry
             // for the next free slot, ahead of any later keyboard input.
             if let Input::Resize(w, h) = input {
@@ -331,6 +367,8 @@ struct Viewer {
     input: Inputs,
     socket: UnixStream,
     glide: Cell<Glide>,
+    /// Where the pointer is on the pane. Events of the wheel do not say.
+    over: Cell<(f64, f64)>,
     #[cfg(feature = "wayland-preview")]
     preview: RefCell<Option<preview::Layer>>,
 }
@@ -344,6 +382,7 @@ impl Viewer {
                 input: Inputs::default(),
                 socket,
                 glide: Cell::default(),
+                over: Cell::default(),
                 #[cfg(feature = "wayland-preview")]
                 preview: RefCell::default(),
             },
@@ -454,6 +493,8 @@ fn attached(host: &mut Hosted, rx: Inputs, latest: Latest, mut socket: UnixStrea
                 Some(Input::Text(text)) => host.text(&text)?,
                 // The host keeps the scrollback. Its view cannot move yet.
                 Some(Input::Scroll(_) | Input::Keep(_)) | None => (),
+                // The pane does not offer these for a host yet.
+                Some(Input::Mouse(_) | Input::Wheel(_)) => (),
             }
         }
     }
@@ -537,7 +578,9 @@ fn serve(mut direct: Direct, rx: Inputs, latest: Latest, mut socket: UnixStream)
         let rows = match next {
             Some(Input::Scroll(rows)) => rows,
             Some(Input::Text(_) | Input::Paste(_) | Input::Key(_)) => i32::MAX,
-            Some(Input::Resize(..) | Input::Keep(_)) | None => 0,
+            Some(Input::Resize(..) | Input::Keep(_) | Input::Mouse(_) | Input::Wheel(_)) | None => {
+                0
+            }
         };
         if let Some(Input::Keep(rows)) = next {
             direct.keep_rows(rows as usize)?;
@@ -558,6 +601,14 @@ fn serve(mut direct: Direct, rx: Inputs, latest: Latest, mut socket: UnixStream)
                         }
                         Some(Input::Key(key)) => {
                             suffix = direct.cursor_bytes(key)?;
+                            offset = 0;
+                        }
+                        Some(Input::Mouse(Mouse { button, up, x, y })) => {
+                            suffix = direct.pointer_bytes(button, up, x, y)?;
+                            offset = 0;
+                        }
+                        Some(Input::Wheel(rows)) => {
+                            suffix = direct.wheel_bytes(rows)?;
                             offset = 0;
                         }
                         Some(Input::Paste(text)) => {
@@ -2632,8 +2683,148 @@ fn flick(moves: &VecDeque<(u32, f64)>, now: u32) -> f64 {
     }
 }
 
+/// How a program on screen takes part in the mouse.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Program {
+    /// It follows the mouse.
+    Mouse,
+    /// It fills the screen and only knows keys.
+    Keys,
+}
+
+impl Viewport {
+    /// Who the wheel belongs to, unless it moves the view. Shift keeps the
+    /// mouse for the pane, and so does looking at earlier output.
+    fn program(&self, state: gdk::ModifierType) -> Option<Program> {
+        let meta = &self.frame.meta;
+        if self.frame.scrolled || state.contains(gdk::ModifierType::SHIFT_MASK) {
+            None
+        } else if meta[9] > 0 {
+            Some(Program::Mouse)
+        } else {
+            (meta[4] != 0).then_some(Program::Keys)
+        }
+    }
+
+    /// The cell under a place on the pane, from 1. Outside the grid, the
+    /// nearest one.
+    fn cell_under(&self, (x, y): (f64, f64), (w, h): (f64, f64)) -> (u16, u16) {
+        let cell = |at: f64, size: f64, count: u16| {
+            ((at / size).floor() + 1.).clamp(1., count.max(1).into()) as u16
+        };
+        let [cols, rows, ..] = self.frame.meta;
+        (cell(x, w, cols), cell(y, h, rows))
+    }
+}
+
+/// Where an event is on the pane.
+fn place(event: &gdk::Event, area: &gtk::Widget) -> Option<(f64, f64)> {
+    let (x, y) = event.position()?;
+    let native = area.native()?;
+    let (left, top) = native.surface_transform();
+    let place = gtk::graphene::Point::new((x - left) as f32, (y - top) as f32);
+    let place = native.compute_point(area, &place)?;
+    Some((place.x().into(), place.y().into()))
+}
+
+fn modifiers(state: gdk::ModifierType) -> u8 {
+    use gdk::ModifierType as Mods;
+    8 * u8::from(state.contains(Mods::ALT_MASK)) + 16 * u8::from(state.contains(Mods::CONTROL_MASK))
+}
+
+/// Gives buttons and movement to a program that follows the mouse, before the
+/// pane selects or pastes with them. A press decides for its whole drag.
+fn pointer(
+    tx: &Rc<Viewer>,
+    visible: &Rc<RefCell<Viewport>>,
+    (w, h): (f64, f64),
+) -> gtk::EventControllerLegacy {
+    let events = gtk::EventControllerLegacy::new();
+    events.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let (sender, view) = (tx.clone(), visible.clone());
+    let held = Cell::new(None);
+    let last = Cell::new((0, 0));
+    events.connect_event(move |events, event| {
+        use gdk::EventType as Type;
+        let kind = event.event_type();
+        if !matches!(
+            kind,
+            Type::ButtonPress | Type::ButtonRelease | Type::MotionNotify | Type::EnterNotify
+        ) {
+            return glib::Propagation::Proceed;
+        }
+        let Some(area) = events.widget() else {
+            return glib::Propagation::Proceed;
+        };
+        let Some(place) = place(event, &area) else {
+            return glib::Propagation::Proceed;
+        };
+        sender.over.set(place);
+        let state = event.modifier_state();
+        let ((x, y), follows, level) = {
+            let view = view.borrow();
+            (
+                view.cell_under(place, (w, h)),
+                view.program(state) == Some(Program::Mouse),
+                view.frame.meta[9],
+            )
+        };
+        let send = |button: u8, up| {
+            let button = button | modifiers(state);
+            last.set((x, y));
+            sender.offer(Input::Mouse(Mouse { button, up, x, y }))
+        };
+        let button = event
+            .downcast_ref::<gdk::ButtonEvent>()
+            .and_then(|event| u8::try_from(event.button()).ok())
+            .filter(|button| (1..=3).contains(button))
+            .map(|button| button - 1);
+        match (kind, button, held.get()) {
+            (Type::ButtonPress, Some(button), None) if follows => {
+                area.grab_focus();
+                if view.borrow_mut().selection.take().is_some() {
+                    area.queue_draw();
+                }
+                if send(button, false) {
+                    held.set(Some(button));
+                }
+            }
+            // Another button during a drag belongs to the program too.
+            (Type::ButtonPress, _, Some(_)) => (),
+            (Type::ButtonRelease, _, Some(down)) => {
+                if button == Some(down) {
+                    held.set(None);
+                    send(down, true);
+                }
+            }
+            (Type::MotionNotify, _, Some(down)) => {
+                if level >= 2 && last.get() != (x, y) {
+                    send(32 + down, false);
+                }
+            }
+            (Type::MotionNotify, _, None) if follows && level == 3 => {
+                let pressed = gdk::ModifierType::BUTTON1_MASK
+                    | gdk::ModifierType::BUTTON2_MASK
+                    | gdk::ModifierType::BUTTON3_MASK;
+                // A selection that began with Shift is still being dragged.
+                if !state.intersects(pressed) && last.get() != (x, y) {
+                    send(35, false);
+                }
+                return glib::Propagation::Proceed;
+            }
+            _ => return glib::Propagation::Proceed,
+        }
+        glib::Propagation::Stop
+    });
+    events
+}
+
 /// Scrolls with the wheel or a touchpad, three rows for a turn of the wheel.
-fn wheel(tx: &Rc<Viewer>, h: f64) -> gtk::EventControllerScroll {
+fn wheel(
+    tx: &Rc<Viewer>,
+    visible: &Rc<RefCell<Viewport>>,
+    (w, h): (f64, f64),
+) -> gtk::EventControllerScroll {
     use gtk::EventControllerScrollFlags as Flags;
     let scroll = gtk::EventControllerScroll::new(Flags::VERTICAL | Flags::KINETIC);
     let moves = Rc::new(RefCell::new(VecDeque::new()));
@@ -2641,8 +2832,41 @@ fn wheel(tx: &Rc<Viewer>, h: f64) -> gtk::EventControllerScroll {
     let recent = moves.clone();
     // A touchpad moves by less than a part of a row at a time.
     let rest = Cell::new(0.);
+    let owed = Cell::new(0.);
+    let view = visible.clone();
     scroll.connect_scroll(move |scroll, _, dy| {
-        if scroll.unit() != gdk::ScrollUnit::Surface {
+        let wheel = scroll.unit() != gdk::ScrollUnit::Surface;
+        let state = scroll.current_event_state();
+        let program = view.borrow().program(state);
+        if let Some(program) = program {
+            sender.glide.set(Glide::default());
+            let rows = if wheel { dy * 3. } else { dy / h };
+            let sum = rows
+                + if owed.get() * rows < 0. {
+                    0.
+                } else {
+                    owed.get()
+                };
+            // A program moves a few rows itself for each turn it is told of.
+            let unit = if program == Program::Mouse { 3. } else { 1. };
+            let turns = (sum / unit).trunc();
+            owed.set(sum - turns * unit);
+            let turns = turns as i32;
+            if program == Program::Keys {
+                if turns != 0 {
+                    sender.offer(Input::Wheel(turns));
+                }
+            } else {
+                let (x, y) = view.borrow().cell_under(sender.over.get(), (w, h));
+                let button = if turns < 0 { 64 } else { 65 } | modifiers(state);
+                for _ in 0..turns.unsigned_abs().min(8) {
+                    let up = false;
+                    sender.offer(Input::Mouse(Mouse { button, up, x, y }));
+                }
+            }
+            return glib::Propagation::Stop;
+        }
+        if wheel {
             if let Some(area) = scroll.widget() {
                 glide(&area, &sender, |glide| {
                     glide.speed = 0.;
@@ -2830,6 +3054,67 @@ fn wheel_turns_add_up_and_overtake_keys_without_a_stray_wake_up() {
         worker.read(&mut [0]).unwrap_err().kind(),
         ErrorKind::WouldBlock
     );
+}
+
+#[test]
+fn a_busy_program_loses_movement_but_never_a_release() {
+    let mut inbox = Inbox::default();
+    let at = |button, up, x| {
+        Input::Mouse(Mouse {
+            button,
+            up,
+            x,
+            y: 1,
+        })
+    };
+    assert!(inbox.offer(at(0, false, 1)));
+    for x in 2..100 {
+        assert!(inbox.offer(at(32, false, x)));
+    }
+    assert!(inbox.offer(Input::Wheel(-3)));
+    assert!(inbox.offer(Input::Wheel(1)));
+    assert_eq!(inbox.pending.len(), 3);
+    assert!(matches!(
+        inbox.pending[1],
+        Input::Mouse(Mouse {
+            button: 32,
+            x: 99,
+            ..
+        })
+    ));
+    assert!(matches!(inbox.pending[2], Input::Wheel(-2)));
+    while inbox.pending.len() < SLOTS {
+        assert!(inbox.offer(Input::Key(b'A')));
+    }
+    assert!(!inbox.offer(at(32, false, 7)));
+    assert!(!inbox.paused, "movement stopped the typing");
+    assert!(inbox.offer(at(0, true, 7)));
+    let last = inbox.pending.back();
+    assert!(matches!(last, Some(Input::Mouse(Mouse { up: true, .. }))));
+}
+
+#[test]
+fn the_pane_keeps_the_mouse_with_shift_or_above_the_screen() {
+    use gdk::ModifierType as Mods;
+    let mut view = Viewport::default();
+    assert_eq!(view.program(Mods::empty()), None);
+    view.frame.meta[4] = 1;
+    assert_eq!(view.program(Mods::empty()), Some(Program::Keys));
+    view.frame.meta[9] = 1;
+    assert_eq!(view.program(Mods::CONTROL_MASK), Some(Program::Mouse));
+    assert_eq!(view.program(Mods::SHIFT_MASK), None);
+    view.frame.scrolled = true;
+    assert_eq!(view.program(Mods::empty()), None);
+}
+
+#[test]
+fn a_place_on_the_pane_becomes_the_nearest_cell() {
+    let mut view = Viewport::default();
+    (view.frame.meta[0], view.frame.meta[1]) = (80, 24);
+    let size = (10., 20.);
+    assert_eq!(view.cell_under((0., 0.), size), (1, 1));
+    assert_eq!(view.cell_under((25., 39.9), size), (3, 2));
+    assert_eq!(view.cell_under((-5., 9000.), size), (1, 24));
 }
 
 #[test]
@@ -3238,7 +3523,9 @@ fn open(source: Source, notify: impl Fn(Event) + 'static) -> Result<Pane> {
         area.queue_draw();
     });
     if !hosted {
-        area.add_controller(wheel(&tx, h.into()));
+        let size = (w.into(), h.into());
+        area.add_controller(wheel(&tx, &visible, size));
+        area.add_controller(pointer(&tx, &visible, size));
     }
     let sender = tx.clone();
     resume.connect_clicked(move |button| {
