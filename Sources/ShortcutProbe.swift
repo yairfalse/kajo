@@ -230,6 +230,8 @@ extension KajoApp {
                     throw KajoError("Inspect Commit showed a commit from another worktree: \(model.inspector?.title ?? "nothing").")
                 }
             }
+            // As after a click on the result: Esc or its close button brings you back.
+            window.makeFirstResponder(nil)
             model.backToTerminal()
             try await waitFor("the starting pane to take the keyboard back") {
                 deck.active === pane && window.firstResponder === pane.surface && model.inspector == nil
