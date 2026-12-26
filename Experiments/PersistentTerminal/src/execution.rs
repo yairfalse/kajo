@@ -496,6 +496,7 @@ impl Direct {
         &mut self,
         wake: std::os::fd::BorrowedFd<'_>,
         writing: bool,
+        listen: bool,
     ) -> Result<bool> {
         let e = self.inner.as_mut().unwrap();
         let replies = self.remaining == 0 && !e.term.pending_replies().is_empty();
@@ -522,7 +523,7 @@ impl Direct {
             },
             libc::pollfd {
                 fd: wake.as_raw_fd(),
-                events: if writing { 0 } else { libc::POLLIN },
+                events: if listen { libc::POLLIN } else { 0 },
                 revents: 0,
             },
         ];
@@ -856,7 +857,7 @@ fn the_last_deferred_row_needs_no_more_bytes_and_input_releases_the_next_echo() 
     use std::os::{fd::AsFd, unix::net::UnixStream};
     let (wake, _writer) = UnixStream::pair()?;
     let start = Instant::now();
-    assert!(d.wait_for_activity(wake.as_fd(), false)?);
+    assert!(d.wait_for_activity(wake.as_fd(), false, true)?);
     assert!(start.elapsed() < Duration::from_millis(250));
     let cut = d.present_if_due(false, false)?.expect("quiet tail");
     assert_eq!(
