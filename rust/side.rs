@@ -349,6 +349,19 @@ mod tests {
         assert_eq!(side.window_closed().as_deref(), Some("Inspecting JSON."));
         assert_eq!((shown(&side), side.waiting()), (Some("newer"), None));
 
+        // But not of one you asked for since, such as evidence from Return,
+        // which closes its window. That one goes first.
+        side.window_opened();
+        side.publish(&deck, "last", "JSON", None);
+        side.show("evidence", "JSON", None);
+        assert_eq!(side.window_closed(), None);
+        assert_eq!(
+            (shown(&side), side.waiting()),
+            (Some("evidence"), Some(&"last"))
+        );
+        side.close(&deck);
+        assert_eq!(shown(&side), Some("last"));
+
         // Closing the last window leaves a view beside the terminals alone.
         side.open_workshop();
         side.window_opened();

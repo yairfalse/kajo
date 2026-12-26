@@ -1403,11 +1403,13 @@ mod tests {
     use kajo::navigation::{Entry, Tab};
     use kajo::plugin::{bundled, text_manifest, Context, Manifest};
     use kajo::transport::{self, Server};
+    use kajo::workbench::preview_file;
     use kajo::{Request, Selection};
     use std::{
         collections::BTreeSet,
         fs,
         os::unix::fs::DirBuilderExt,
+        sync::Arc,
         thread,
         time::{Duration, Instant},
     };
@@ -1525,6 +1527,19 @@ mod tests {
             assert!(beside() && shown().contains("already there"));
             views()[0].close();
             wait("the newer result", &|| shown().contains("newer"));
+            // But not of one you asked for since, such as evidence from Return.
+            bench.open_return();
+            publish("last");
+            bench.show(
+                Arc::new(preview_file(&data.join("newer"), None).unwrap()),
+                None,
+            );
+            views()[0].close();
+            wait("Return to close", &|| views().is_empty());
+            settle();
+            assert!(!shown().contains("last"), "{}", shown());
+            bench.dismiss();
+            assert!(beside() && shown().contains("last"), "{}", shown());
             bench.dismiss();
             assert!(!beside());
 
