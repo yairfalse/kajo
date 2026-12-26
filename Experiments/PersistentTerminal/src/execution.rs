@@ -785,6 +785,7 @@ impl Direct {
             // Down from the newest match goes around to the oldest. Until the
             // search is complete, nobody knows which that is: stay.
             if up || self.sought.1 || term.search_count()?.0 != 1 {
+                // This also looks at what arrived since, so do it with no match too.
                 moved |= term.search_select(up)?;
             }
         }
@@ -1310,6 +1311,24 @@ fn a_search_goes_up_from_the_newest_match_and_brings_each_into_view() -> Result<
     assert_eq!(found_text(&mut d, "missing", true)?, (0, 0, String::new()));
     d.find("", true)?;
     assert!(d.find_step()?.is_none());
+    Ok(())
+}
+
+#[test]
+fn searching_again_finds_what_arrived_after_there_was_no_match() -> Result<()> {
+    let mut d = Direct::spawn(Command::new("/bin/cat"))?;
+    d.resize(20, 5)?;
+    d.keep_rows(20_000)?;
+    let feed = |d: &mut Direct, bytes: &[u8]| d.inner.as_mut().unwrap().term.feed(bytes);
+    feed(&mut d, &b"fine\r\n".repeat(30));
+    assert_eq!(found_text(&mut d, "late", true)?, (0, 0, String::new()));
+    // Still on the screen, and then far up in the history.
+    feed(&mut d, b"late\r\n");
+    assert_eq!(found_text(&mut d, "late", true)?, (1, 1, "late".into()));
+    assert_eq!(found_text(&mut d, "gone", true)?, (0, 0, String::new()));
+    feed(&mut d, b"gone\r\n");
+    feed(&mut d, &b"fine\r\n".repeat(15_000));
+    assert_eq!(found_text(&mut d, "gone", true)?, (1, 1, "gone".into()));
     Ok(())
 }
 
