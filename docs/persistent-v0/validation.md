@@ -549,15 +549,16 @@ run shows neither an iPhone, a GPU nor the time until the screen lights up.
 Both kinds of tab in one Linux app, `make ghostty-desktop` at `68546a0`, opened the same
 way: a window with one VTE shell, then **New Shell** or **New Ghostty Shell** chosen in
 the command palette. The clock starts at Return, or at a key, and stops when a pixel of
-the window has the new colour. Milliseconds from [two](results/linux-tabs-1.raw)
-[runs](results/linux-tabs-2.raw), in alternating order:
+the window has the new colour. Medians and 95th percentiles in milliseconds, from
+[run 1](results/linux-tabs-1.raw) and [run 2](results/linux-tabs-2.raw), where the
+engines took turns:
 
-| | Tab | Samples | Median | p95 | Longest |
-|---|---|---:|---:|---:|---:|
-| First output of a new tab | VTE | 12 | 42.5 | 54.7 | 54.7 |
-| | Ghostty | 12 | 34.4 | 35.8 | 35.8 |
-| Echo of a key | VTE | 600 | 18.8 | 27.6 | 32.0 |
-| | Ghostty | 600 | 6.3 | 10.5 | 17.7 |
+| | Tab | Samples a run | Run 1 | Run 2 |
+|---|---|---:|---:|---:|
+| First output of a new tab | VTE | 6 | 38.6 · 54.7 | 42.5 · 47.0 |
+| | Ghostty | 6 | 35.2 · 35.8 | 32.1 · 35.4 |
+| Echo of a key | VTE | 300 | 18.4 · 26.8 | 19.5 · 27.9 |
+| | Ghostty | 300 | 6.3 · 10.3 | 6.3 · 10.5 |
 
 The program in the tab repaints 18 rows for each key, so this is not the time of one
 typed letter. It also asks its terminal for its name, and the run stops if the wrong
@@ -793,6 +794,7 @@ rustc --edition 2024 "$lab/quantiles.rs" -o "$out/quantiles"
 # Ghostty tabs against VTE tabs, in the app that `make ghostty-desktop` builds:
 KPT_TABS_ONLY=1 dbus-run-session -- xvfb-run -a -s "-screen 0 1280x1024x24" \
   "$out/xframe" "$PWD/.build/ghostty-linux/kajo-desktop" "$out/tabs" > "$out/tabs.raw"
+"$out/quantiles" tabs "$out/tabs.raw"
 ```
 
 For A, build `native-host` from the [included host sources and instructions](../../research/native-execution/lab/host/README.md). The viewer’s two reference modules are byte-for-byte copies of the included research engine and host protocol and are explicit gate inputs. Build `rustc --edition 2024 -O "$lab/snapshot-frame.rs" -L "$KAJO_VT_LIB_DIR" -C "link-arg=-Wl,-rpath,$KAJO_VT_LIB_DIR" -o "$out/a-view"`. Repeat the xframe invocation with `KPT_SNAPSHOT_ONLY=1 KPT_RESEARCH_HOST=/absolute/native-host KPT_RESEARCH_VIEW="$out/a-view"` and a new output directory. This binary is **not** a production attachment option. Earlier exploratory comparator trials are retained separately, not pooled. Select the expected run profile (x11, wayland, snapshot-x11, snapshot-wayland or resources); even a wholly missing series must be reported. The quantile tool exits **4** on an incomplete series.

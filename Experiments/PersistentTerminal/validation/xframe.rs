@@ -633,13 +633,14 @@ fn main() -> R<()> {
     let direct = env::var_os("KPT_DIRECT_ONLY").is_some();
     let snapshot = env::var_os("KPT_SNAPSHOT_ONLY").is_some();
     let usage = env::var_os("KPT_RESOURCE_ONLY").is_some();
-    if [input, direct, snapshot, usage]
+    let tabs = env::var_os("KPT_TABS_ONLY").is_some();
+    if [input, direct, snapshot, usage, tabs]
         .into_iter()
         .filter(|v| *v)
         .count()
         > 1
     {
-        return Err("select only one of input, direct, snapshot or resource trials".into());
+        return Err("select only one of input, direct, snapshot, resource or tab trials".into());
     }
     let base = Path::new(&a[2]);
     fs::DirBuilder::new().mode(0o700).create(base)?;
@@ -654,14 +655,14 @@ fn main() -> R<()> {
         }
         return Ok(());
     }
-    if env::var_os("KPT_TABS_ONLY").is_some() {
+    if tabs {
         println!("metric,tab,sample,us");
         for round in 0..6 {
-            let mut tabs = [("vte", "New Shell"), ("ghostty", "New Ghostty Shell")];
+            let mut order = [("vte", "New Shell"), ("ghostty", "New Ghostty Shell")];
             if round % 2 == 1 {
-                tabs.reverse();
+                order.reverse();
             }
-            for (name, title) in tabs {
+            for (name, title) in order {
                 tab_trial(d, &a[1], base, round, name, title)?;
             }
         }
