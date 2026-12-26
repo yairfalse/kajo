@@ -54,6 +54,10 @@ someone was also using. Medians, and 95th percentiles where there are two number
 | Mac, app memory after that output | 166, 166 MiB | 181, 187 MiB | None set | **A bit more** |
 | Linux, echo of a key, X11 without a GPU, two runs ([#94](persistent-v0/validation.md#a-ghostty-tab-beside-a-vte-tab-on-linux-94)) | 18.4 · 26.8, 19.5 · 27.9 ms | 6.3 · 10.3, 6.3 · 10.5 ms | 2 ms more | Passes |
 
+The two clocks stop at different moments. SwiftTerm's stops at the first finished frame
+after output, which may still be blank; Ghostty's only at a frame with text. So the
+comparison is harder on Ghostty.
+
 On 18 December the Ghostty build still took 72 to 77 ms to take in that output
 ([#151](https://github.com/yairfalse/kajo/pull/151)). Why its memory grows by about 135 MiB
 is not known.
