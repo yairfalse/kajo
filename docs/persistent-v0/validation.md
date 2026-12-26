@@ -587,9 +587,9 @@ screen prepared every 8 ms and nothing drawn:
 For one-letter lines the engine **is** most of the work, so a faster one would help
 there. That is about 38 million lines a second, and under a flood of `yes` a submission
 got its receipt after 0.13 ms (p95 up to 1.4 ms) in the soak above. A receipt says the
-input was written, not that its echo was painted: that time during a flood is not
-measured, so the first bar is only shown to be out of reach on a quiet terminal. For a
-build log the engine is under a third of the work.
+input was written, not that its echo was painted. That time is not measured, so for a
+flood the first bar is still open. For a build log the engine is under a third of the
+work.
 
 **Capabilities.** Everything Kajo does with this engine today uses the public C API of
 an unmodified build ([Rebuilt from source](#rebuilt-from-source)). Images are off by
