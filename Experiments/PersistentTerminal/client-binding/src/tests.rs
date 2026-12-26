@@ -326,6 +326,9 @@ fn native_changes_use_the_last_delivered_cut_not_the_previous_host_sequence() {
 /// A session over a socket pair; the test plays the relay on the other end.
 fn session() -> (u64, UnixStream) {
     let (ours, relay) = UnixStream::pair().unwrap();
+    // A test that waits for something that never comes fails, also with no renewals.
+    let limit = Some(Duration::from_secs(10));
+    relay.set_read_timeout(limit).unwrap();
     let fd = ours.into_raw_fd();
     let v = open_with(&json!({"handle": "h", "read_fd": fd, "write_fd": fd}).to_string());
     (
