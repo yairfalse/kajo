@@ -5,7 +5,7 @@ fn main() -> io::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let [profile, file] = args.as_slice() else {
         return Err(io::Error::other(
-            "usage: quantiles {resources|[direct-|snapshot-]x11|[direct-|snapshot-]wayland} FILE",
+            "usage: quantiles {resources|tabs|[direct-|snapshot-]x11|[direct-|snapshot-]wayland} FILE",
         ));
     };
     if report(
@@ -22,6 +22,11 @@ fn report(profile: &str, raw: &str, mut out: impl io::Write) -> io::Result<bool>
     if profile == "resources" {
         for key in ["subscribe_helper_us", "history_cli_us"] {
             groups.insert(key.into(), BTreeMap::new());
+        }
+    } else if profile == "tabs" {
+        for tab in ["vte", "ghostty"] {
+            groups.insert(format!("tab_first_picture/{tab}"), BTreeMap::new());
+            groups.insert(format!("tab_key_to_xpixel/{tab}"), BTreeMap::new());
         }
     } else {
         let (display, paths): (_, &[&str]) = match profile.split_once('-') {
@@ -46,6 +51,7 @@ fn report(profile: &str, raw: &str, mut out: impl io::Write) -> io::Result<bool>
             [name, path, load, i, v] if name.starts_with("key_to_") => {
                 (format!("{name}/{path}/{load}"), i, v)
             }
+            [name, tab, i, v] if name.starts_with("tab_") => (format!("{name}/{tab}"), i, v),
             [name @ ("subscribe_helper_us" | "history_cli_us"), i, v] => (name.to_string(), i, v),
             _ => continue,
         };
@@ -62,7 +68,12 @@ fn report(profile: &str, raw: &str, mut out: impl io::Write) -> io::Result<bool>
     }
     let mut partial = false;
     for (k, g) in groups {
-        let n = if k.starts_with("key_to_") { 100 } else { 101 };
+        let n = match k.split_once('/') {
+            Some(("tab_first_picture", _)) => 6,
+            Some(("tab_key_to_xpixel", _)) => 300,
+            Some(_) => 100,
+            None => 101,
+        };
         if !g.keys().copied().eq(0..n) {
             writeln!(out, "{k} PARTIAL {}/{}; quantiles withheld", g.len(), n)?;
             partial = true;
@@ -114,4 +125,23 @@ fn direct_baseline_requires_both_loads_on_the_declared_display() {
     );
     assert!(report("direct-wayland", &raw, io::sink()).is_err());
     assert!(report("x11", &raw, io::sink()).unwrap());
+}
+
+#[test]
+fn a_tab_run_needs_every_sample_of_both_engines() {
+    let rows = |tab: &str, keys| {
+        let first = (0..6).map(|n| format!("tab_first_picture,{tab},{n},{}\n", n + 1));
+        let key = (0..keys).map(|n| format!("tab_key_to_xpixel,{tab},{n},{}\n", n + 1));
+        first.chain(key).collect::<String>()
+    };
+    let mut out = vec![];
+    let raw = rows("vte", 300) + &rows("ghostty", 299);
+    assert!(report("tabs", &raw, &mut out).unwrap());
+    let out = String::from_utf8(out).unwrap();
+    assert!(out.contains("tab_key_to_xpixel/ghostty PARTIAL 299/300"));
+    assert!(out.contains("tab_key_to_xpixel/vte n=300 us p50=150 p95=285"));
+    assert!(out.contains("tab_first_picture/vte n=6 us p50=3 p95=6"));
+    let raw = rows("vte", 300) + &rows("ghostty", 300);
+    assert!(!report("tabs", &raw, io::sink()).unwrap());
+    assert!(report("tabs", &(raw + "tab_first_picture,other,0,1\n"), io::sink()).is_err());
 }
