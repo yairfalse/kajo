@@ -186,6 +186,49 @@ fn a_handoff_reference_reopens_the_saved_diagnostic_not_the_current_source() {
 }
 
 #[test]
+fn view_log_drains_a_large_build_and_publishes_its_tail_to_the_originating_pane() {
+    let scratch = Scratch::new();
+    let server = Server::bind(&scratch.0).unwrap();
+    let (send, received) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        server.serve(|request| {
+            let view = inspect(&request)?;
+            send.send((request.pane, view)).unwrap();
+            Ok(())
+        })
+    });
+    let pane = "0123456789abcdef0123456789abcdef";
+    let mut child = Command::new(env!("CARGO_BIN_EXE_kajo"))
+        .args(["view", "log"])
+        .env("KAJO_DATA_DIR", &scratch.0)
+        .env(kajo::PANE_TOKEN_ENV, pane)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let block = "old line\n".repeat(4096);
+    for _ in 0..64 {
+        input.write_all(block.as_bytes()).unwrap();
+    }
+    assert!(received.try_recv().is_err());
+    input.write_all(b"\x1b[31merror\x1b[0m\r\n").unwrap();
+    input.write_all("final: café".as_bytes()).unwrap();
+    drop(input);
+    assert!(child.wait().unwrap().success());
+    let (origin, view) = received.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(origin.as_deref(), Some(pane));
+    assert_eq!(view.title, "Log");
+    assert!(view.tree.is_none());
+    assert_eq!(
+        view.text,
+        format!(
+            "[Earlier output omitted]\n{}error\nfinal: café",
+            "old line\n".repeat(18)
+        )
+    );
+}
+
+#[test]
 fn socket_requests_get_the_documented_replies_and_views() {
     let scratch = Scratch::new();
     let server = Server::bind(&scratch.0).unwrap();
