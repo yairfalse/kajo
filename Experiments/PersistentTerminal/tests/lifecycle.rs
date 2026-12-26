@@ -4414,12 +4414,8 @@ mod ssh_route {
         }
         Ok(())
     }
-    fn sshd(l: &Lab) -> R<Sshd> {
-        let d = l.d.join("ssh");
-        fs::DirBuilder::new().mode(0o700).create(&d)?;
-        keygen(&d.join("host"))?;
-        keygen(&d.join("client"))?;
-        fs::copy(d.join("client.pub"), d.join("authorized_keys"))?;
+    /// The server and its port, or nothing if another listener has the port.
+    fn start_sshd(d: &std::path::Path) -> R<Option<(u16, Child)>> {
         let port = TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
         // `-f /dev/null`: none of this machine's sshd_config; no ~/.ssh/rc either.
         let log = fs::File::create(d.join("sshd.log"))?;
@@ -4446,14 +4442,30 @@ mod ssh_route {
             .stderr(log)
             .spawn()?;
         let up = Instant::now();
-        while TcpStream::connect(("127.0.0.1", port)).is_err() {
+        // Its own log, because a connection could reach another test's server.
+        while !fs::read_to_string(d.join("sshd.log"))?.contains("Server listening on") {
             if child.try_wait()?.is_some() || up.elapsed() > Duration::from_secs(5) {
                 let _ = child.kill();
                 let log = fs::read_to_string(d.join("sshd.log")).unwrap_or_default();
+                if log.contains("Address already in use") {
+                    return Ok(None);
+                }
                 return Err(format!("sshd did not start: {log}").into());
             }
             thread::sleep(Duration::from_millis(20));
         }
+        Ok(Some((port, child)))
+    }
+    fn sshd(l: &Lab) -> R<Sshd> {
+        let d = l.d.join("ssh");
+        fs::DirBuilder::new().mode(0o700).create(&d)?;
+        keygen(&d.join("host"))?;
+        keygen(&d.join("client"))?;
+        fs::copy(d.join("client.pub"), d.join("authorized_keys"))?;
+        // The port is free only until another test takes it. Then try another one.
+        let (port, child) = (0..5)
+            .find_map(|_| start_sshd(&d).transpose())
+            .ok_or("sshd found no free port")??;
         let user = String::from_utf8(Command::new("id").arg("-un").output()?.stdout)?;
         Ok(Sshd {
             port,
