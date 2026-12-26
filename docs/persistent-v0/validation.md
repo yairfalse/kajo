@@ -707,13 +707,17 @@ and check bundled third-party notices separately. This does not ship an engine.
    For the initial extraction the old host at `47ad7b9` plus the replay test
    and the extracted host produced identical lines on macOS and Linux arm64
    (SHA-256 `c58990c1a6e51345db4ce45b38a6716354a3faf4f66620a2e423f5c4b8852b22`,
-   including line feeds). Linux x86_64 replay is pending.
+   including line feeds). On 27 December 2026 the same digest came out on Linux
+   x86_64 (Fedora 45) from three versions: `47ad7b9` with the replay calls written
+   for its older interface, the extraction `4f7c08d`, and `5e46544`.
 3. Qualify new artifacts separately for each architecture. Change the
    revision, declarations, approved digests and provenance together under
    review. Check that a separate directory with a wrong same-named library
    fails `cargo check --locked --manifest-path "$manifest"` with
    `unverified libghostty-vt`, then run the live gate below with the real
-   library. Never replace a library underneath an active owner. Roll back
+   library. On Linux x86_64 at `5e46544`, a text file and the qualified
+   library with one byte added were both refused with that message, and an empty
+   directory with `provision the verified v0 test library`. Never replace a library underneath an active owner. Roll back
    by restoring the previously reviewed host and its matching artifact for
    new sessions, then repeat the checks. Do not mix revisions.
 
