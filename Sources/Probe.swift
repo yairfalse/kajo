@@ -89,6 +89,13 @@ extension TerminalSession {
         return Int(terminal.getWindowSize().ws_row)
     }
 
+    var probeColumns: Int {
+#if KAJO_NATIVE
+        if let native { return native.cut?.screen.columns ?? 0 }
+#endif
+        return terminal.terminalStateSnapshot().dimensions.cols
+    }
+
     var probeSelectionActive: Bool {
 #if KAJO_NATIVE
         if let native { return native.selection != nil }

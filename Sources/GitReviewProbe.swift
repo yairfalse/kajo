@@ -403,6 +403,10 @@ extension KajoApp {
             while !condition() && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
             return condition()
         }
+        // This writes plugins, so never into the data folder you use.
+        guard ProcessInfo.processInfo.environment["KAJO_DATA_DIR"] != nil else {
+            throw KajoError("Set KAJO_DATA_DIR to a new folder: this check adds plugins.")
+        }
         // Rows take the keyboard when a view opens, as the bundled ones do. A text answer has none.
         let answer = #"{"version":1,"view":{"title":"Slow","rows":[{"label":"late"}]}}"#
         let folder = try LocalTransport.directory().appendingPathComponent("plugins", isDirectory: true)

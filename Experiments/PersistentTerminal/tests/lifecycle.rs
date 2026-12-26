@@ -4414,15 +4414,6 @@ mod ssh_route {
         }
         Ok(())
     }
-    fn greets(port: u16) -> bool {
-        let Ok(mut to) = TcpStream::connect(("127.0.0.1", port)) else {
-            return false;
-        };
-        let mut greeting = [0; 4];
-        to.set_read_timeout(Some(Duration::from_secs(1))).is_ok()
-            && to.read_exact(&mut greeting).is_ok()
-            && greeting == *b"SSH-"
-    }
     /// The server and its port, or nothing if another listener has the port.
     fn start_sshd(d: &std::path::Path) -> R<Option<(u16, Child)>> {
         let port = TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
@@ -4451,7 +4442,8 @@ mod ssh_route {
             .stderr(log)
             .spawn()?;
         let up = Instant::now();
-        while !greets(port) {
+        // Its own log, because a connection could reach another test's server.
+        while !fs::read_to_string(d.join("sshd.log"))?.contains("Server listening on") {
             if child.try_wait()?.is_some() || up.elapsed() > Duration::from_secs(5) {
                 let _ = child.kill();
                 let log = fs::read_to_string(d.join("sshd.log")).unwrap_or_default();
@@ -4470,8 +4462,7 @@ mod ssh_route {
         keygen(&d.join("host"))?;
         keygen(&d.join("client"))?;
         fs::copy(d.join("client.pub"), d.join("authorized_keys"))?;
-        // The port is free only until another test takes it, so ask for the server's own
-        // greeting, and try another port if it could not listen on this one.
+        // The port is free only until another test takes it. Then try another one.
         let (port, child) = (0..5)
             .find_map(|_| start_sshd(&d).transpose())
             .ok_or("sshd found no free port")??;

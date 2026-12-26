@@ -10,8 +10,7 @@ import SwiftTerm
 /// split; Return names each pane's place in a split; the workspace picker
 /// lists live workspaces most recent first; a hidden tab gives back its
 /// drawing buffers; the Dock icon counts the tabs that wait; a large window
-/// gives its shell the whole grid. Never activates
-/// Kajo: it posts the notifications AppKit sends when you leave and return.
+/// gives its shell the whole grid. Never activates Kajo: it posts the notifications AppKit sends when you leave and return.
 extension KajoApp {
     @MainActor
     func runDeckProbe(_ window: NSWindow) {
@@ -406,14 +405,15 @@ extension KajoApp {
         window.setContentSize(NSSize(width: 1700, height: 1000))
         for _ in 0..<30 { model.run("builtin.decrease-text-size") }
         try await waitFor("a pane of more than 60 rows") { large.probeRows > 60 }
-        large.probeType("clear; printf '\\033[999;999H\\033[8D'; echo -n EDGE; printf '\\033[2;1Hsize '; stty size; sleep 9\r")
-        try await waitFor("the large grid's size and its last row") {
-            output(large).contains("EDGE") && output(large).contains("size \(large.probeRows) ")
+        large.probeType("clear; printf '\\033[999;999H\\033[3D'; echo -n EDGE; printf '\\033[2;1Hsize '; stty size; sleep 9\r")
+        let columns = large.probeColumns
+        guard columns > 160 else { throw KajoError("A large window shows only \(columns) columns.") }
+        // The marker ends in the last cell of the last row, so nothing may follow it.
+        try await waitFor("\(large.probeRows) rows and \(columns) columns, and text in the last cell") {
+            let rows = output(large).split(separator: "\n").filter { !$0.allSatisfy { $0 == " " || $0 == "\0" } }
+            return rows.contains { $0.hasPrefix("size \(large.probeRows) \(columns)") }
+                && rows.last.map { $0.count == columns && $0.hasSuffix("EDGE") } == true
         }
-        let size = output(large).split(separator: "\n").first { $0.hasPrefix("size ") } ?? ""
-        guard let columns = size.split(separator: " ").last.flatMap({ Int($0) }), columns > 160 else {
-            throw KajoError("The shell in a large window has \(size).")
-        }
-        print("PASS Kajo.app: a large window gives its shell the whole grid (\(size)) and draws its far corner.")
+        print("PASS Kajo.app: a large window gives its shell all \(columns) × \(large.probeRows) cells and draws the last one.")
     }
 }
