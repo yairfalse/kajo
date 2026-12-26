@@ -111,11 +111,11 @@ struct RussianKeyboard([String; 2]);
 
 impl RussianKeyboard {
     fn new() -> Self {
-        let before = keyboard();
+        let guard = Self(keyboard());
         set_keyboard(["ru,us", ""]);
         // An X server without other clients forgets it at once, and says nothing.
         assert_eq!(keyboard(), ["ru,us", ""], "the display kept its keyboard");
-        Self(before)
+        guard
     }
 }
 
@@ -135,9 +135,14 @@ fn keyboard() -> [String; 2] {
 }
 
 fn set_keyboard([layout, variant]: [&str; 2]) {
-    let _ = Command::new("setxkbmap")
+    let set = Command::new("setxkbmap")
         .args(["-layout", layout, "-variant", variant])
         .status();
+    // A second panic would hide the first one.
+    assert!(
+        thread::panicking() || set.is_ok_and(|status| status.success()),
+        "could not set the {layout} keyboard"
+    );
 }
 
 /// Type text and press Return. Not `--clearmodifiers`: it restores the
