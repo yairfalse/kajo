@@ -231,15 +231,13 @@ fn main() {
 "##,
     )
     .unwrap();
-    assert!(
-        Command::new("rustc")
-            .arg(&source)
-            .arg("-o")
-            .arg(bin.join("toimija"))
-            .status()
-            .unwrap()
-            .success()
-    );
+    assert!(Command::new("rustc")
+        .arg(&source)
+        .arg("-o")
+        .arg(bin.join("toimija"))
+        .status()
+        .unwrap()
+        .success());
 }
 
 #[test]
@@ -447,15 +445,13 @@ fn real_keyboard_pty_vim_resize_and_worktree_switch() {
     fs::write(home.join(".zshrc"), READY_ZSHRC).unwrap();
     DirBuilder::new().mode(0o700).create(&data).unwrap();
     fs::create_dir(&repo).unwrap();
-    assert!(
-        Command::new("/usr/bin/git")
-            .arg("-C")
-            .arg(&repo)
-            .args(["init", "-q"])
-            .status()
-            .unwrap()
-            .success()
-    );
+    assert!(Command::new("/usr/bin/git")
+        .arg("-C")
+        .arg(&repo)
+        .args(["init", "-q"])
+        .status()
+        .unwrap()
+        .success());
     let mut workspace = Workspace::default();
     let project = workspace.add_project("Test project").unwrap();
     workspace.add_worktree(&project, &repo).unwrap();
@@ -465,13 +461,11 @@ fn real_keyboard_pty_vim_resize_and_worktree_switch() {
     // Hold provider loading until after the toolbar is visible: loading
     // reads the list of plugins switched off first.
     let config = data.join("disabled-plugins.json");
-    assert!(
-        Command::new("mkfifo")
-            .arg(&config)
-            .status()
-            .unwrap()
-            .success()
-    );
+    assert!(Command::new("mkfifo")
+        .arg(&config)
+        .status()
+        .unwrap()
+        .success());
     let (mut app, window) = start(&fixture.0, &home, &data);
     assert_eq!(observed(&fixture.0, "ready"), home.to_str().unwrap());
     // Plugins stays unavailable while providers load: the click must leave
@@ -1130,7 +1124,7 @@ fn a_corrupt_shortcuts_file_keeps_every_default_key_and_is_never_overwritten() {
 
 #[test]
 fn native_return_preserves_the_starting_workspace_after_cd_and_split() {
-    use kajo::context::{RecordKind, snapshot};
+    use kajo::context::{snapshot, RecordKind};
     let _display = DISPLAY.lock().unwrap_or_else(|error| error.into_inner());
 
     let root = PathBuf::from("/tmp").join(format!("kajo-gtk-return-{}", std::process::id()));
@@ -1188,12 +1182,10 @@ fn native_return_preserves_the_starting_workspace_after_cd_and_split() {
     );
     assert!(result_source.receipt.is_none());
     for unexpected in [&first, &second] {
-        assert!(
-            snapshot(&data, unexpected.to_str().unwrap())
-                .unwrap()
-                .records
-                .is_empty()
-        );
+        assert!(snapshot(&data, unexpected.to_str().unwrap())
+            .unwrap()
+            .records
+            .is_empty());
     }
     println!(
         "PASS new tab and split each inherited the live cwd, and socket publications and attention used the original workspace"
@@ -1284,15 +1276,13 @@ fn native_workspaces_reuse_live_shells_restore_layout_and_forget_without_closing
     for path in [&home, &data, &workspace, &outside, &split] {
         DirBuilder::new().mode(0o700).create(path).unwrap();
     }
-    assert!(
-        Command::new("/usr/bin/git")
-            .arg("-C")
-            .arg(&workspace)
-            .args(["init", "-q"])
-            .status()
-            .unwrap()
-            .success()
-    );
+    assert!(Command::new("/usr/bin/git")
+        .arg("-C")
+        .arg(&workspace)
+        .args(["init", "-q"])
+        .status()
+        .unwrap()
+        .success());
     let mut registered = Workspace::default();
     let project = registered.add_project("Probe project").unwrap();
     registered.add_worktree(&project, &workspace).unwrap();
