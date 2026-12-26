@@ -1400,8 +1400,9 @@ mod tests {
     use gtk::{gio, glib, prelude::*};
     use kajo::commands::BUILTINS;
     use kajo::deck::Pane;
+    use kajo::git_workbench::graph_review;
     use kajo::navigation::{Entry, Tab};
-    use kajo::plugin::{bundled, text_manifest, Context, Manifest};
+    use kajo::plugin::{bundled, text_manifest, Context, Manifest, PluginCommand};
     use kajo::transport::{self, Server};
     use kajo::workbench::preview_file;
     use kajo::{Request, Selection};
@@ -1490,11 +1491,15 @@ mod tests {
                 open_plugin(&host, manifest, command);
             };
             let graph = || {
-                let is_git = |manifest: &Manifest| manifest.id == "kajo.git";
-                let git = bundled().into_iter().find(is_git).unwrap();
-                let history = git.commands.iter().find(|run| run.id == "history");
-                let history = history.unwrap().clone();
-                open_plugin(&host, git, history);
+                let draws_graph = |manifest: &Manifest| {
+                    let graph = |run: &&PluginCommand| graph_review(&manifest.id, run).is_some();
+                    manifest.commands.iter().find(graph).cloned()
+                };
+                let mut provided = bundled().into_iter();
+                let (provider, command) = provided
+                    .find_map(|manifest| draws_graph(&manifest).map(|run| (manifest, run)))
+                    .unwrap();
+                open_plugin(&host, provider, command);
             };
             let opens: [(&str, &dyn Fn()); 3] = [
                 ("Return", &|| bench.open_return()),
