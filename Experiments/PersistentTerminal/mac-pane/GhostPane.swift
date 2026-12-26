@@ -398,6 +398,7 @@ final class GhostPane: NSView, NSTextInputClient {
             session?.receivedOutput()
         }
         if attach == nil, let title = event["title"] as? String { session?.onTitle?(title) }
+        if event["bell"] as? Bool == true { session?.onBell?() }
         // ScreenFrame validated the delta indices in increasing order.
         // Include both cursor rows, even on a cursor-only hosted frame.
         if let rows, let prior, !hasMarkedText() {
