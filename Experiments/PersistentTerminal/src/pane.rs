@@ -161,13 +161,7 @@ impl Source {
                 return Ok(true);
             }
             Action::Mouse(button, release, x, y) => match self {
-                Self::Local(d) => {
-                    // A queued pointer may outlive the TUI or its geometry.
-                    let screen = d.desktop().term.screen()?;
-                    if screen.tracking != 0 && x <= screen.cols && y <= screen.rows {
-                        *pending = d.desktop().mouse_bytes(button, release.into(), x, y)?;
-                    }
-                }
+                Self::Local(d) => *pending = d.pointer_bytes(button, release, x, y)?,
                 Self::Remote(h) => {
                     let mut b = vec![button, release.into()];
                     b.extend(x.to_le_bytes());

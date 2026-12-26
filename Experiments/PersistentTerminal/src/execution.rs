@@ -617,6 +617,32 @@ impl Direct {
     pub fn mouse(&mut self, button: u8, release: bool, x: u16, y: u16) -> Result<()> {
         self.idle()?.mouse(button, release.into(), x, y)
     }
+    /// What a pointer event sends to a program that follows the mouse, in
+    /// xterm's button codes. Nothing if the program did not ask for this
+    /// kind: a queued event may outlive the program or its grid.
+    pub fn pointer_bytes(&mut self, button: u8, up: bool, x: u16, y: u16) -> Result<Vec<u8>> {
+        let e = self.inner.as_ref().unwrap();
+        let screen = e.term.screen()?;
+        let needed = match button & !28 {
+            35 => 3,
+            32..=34 => 2,
+            _ => 1,
+        };
+        if screen.tracking < needed || x > screen.cols || y > screen.rows {
+            return Ok(Vec::new());
+        }
+        e.mouse_bytes(button, up.into(), x, y)
+    }
+    /// The arrow keys that stand for `rows` turned on the wheel, up when
+    /// negative, in a full-screen program that does not follow the mouse.
+    pub fn wheel_bytes(&mut self, rows: i32) -> Result<Vec<u8>> {
+        let e = self.inner.as_ref().unwrap();
+        if !e.term.screen()?.alternate || !e.term.alternate_scroll()? {
+            return Ok(Vec::new());
+        }
+        let key = e.key_bytes(if rows < 0 { b"A" } else { b"B" })?;
+        Ok(key.repeat(rows.unsigned_abs().min(60) as usize))
+    }
     /// Keep about this many rows above the screen. Fewer than before drops the
     /// oldest at once.
     pub fn keep_rows(&mut self, rows: usize) -> Result<()> {
@@ -968,5 +994,46 @@ fn pumping_reaps_the_shell_without_a_status_request_and_keeps_final_output() -> 
     }
     assert_eq!(d.status()?.unwrap().code(), Some(23));
     assert_eq!(super::view::text(&d.snapshot()?)[0], "final");
+    Ok(())
+}
+
+#[test]
+fn a_program_gets_only_the_pointer_events_it_asked_for() -> Result<()> {
+    let mut d = Direct::spawn(Command::new("/bin/cat"))?;
+    let mut sent = |modes: &str, button, x| {
+        let term = &mut d.inner.as_mut().unwrap().term;
+        term.feed(b"\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l");
+        term.feed(modes.as_bytes());
+        String::from_utf8(d.pointer_bytes(button, false, x, 2).unwrap()).unwrap()
+    };
+    let (press, drag, hover, wheel) = (0, 32, 35, 64);
+    for button in [press, drag, hover, wheel] {
+        assert_eq!(sent("", button, 3), "");
+    }
+    let clicks = "\x1b[?1000h\x1b[?1006h";
+    assert_eq!(sent(clicks, press | 16, 3), "\x1b[<16;3;2M");
+    assert_eq!(sent(clicks, wheel, 3), "\x1b[<64;3;2M");
+    assert_eq!(sent(clicks, drag, 3), "");
+    let drags = "\x1b[?1002h\x1b[?1006h";
+    assert_eq!(sent(drags, drag | 8, 3), "\x1b[<40;3;2M");
+    assert_eq!(sent(drags, hover, 3), "");
+    assert_eq!(sent("\x1b[?1003h\x1b[?1006h", hover, 3), "\x1b[<35;3;2M");
+    // The grid shrank while the event waited.
+    assert_eq!(sent(clicks, press, 500), "");
+    Ok(())
+}
+
+#[test]
+fn the_wheel_is_arrow_keys_only_in_a_full_screen_program() -> Result<()> {
+    let mut d = Direct::spawn(Command::new("/bin/cat"))?;
+    let mut sent = |modes: &str, rows| {
+        d.inner.as_mut().unwrap().term.feed(modes.as_bytes());
+        String::from_utf8(d.wheel_bytes(rows).unwrap()).unwrap()
+    };
+    assert_eq!(sent("", -3), "");
+    assert_eq!(sent("\x1b[?1049h", -3), "\x1b[A\x1b[A\x1b[A");
+    // less and vim ask for the other form of the arrows.
+    assert_eq!(sent("\x1b[?1h", 2), "\x1bOB\x1bOB");
+    assert_eq!(sent("\x1b[?1007l", 2), "");
     Ok(())
 }
