@@ -254,6 +254,7 @@ private final class DialogAnswers {
     private var said: [String] = []
     private var problem: String?
     private var answered: NSWindow?
+    private var answeredAt = ContinuousClock.now
 
     private init(_ answers: [Answer]) { left = answers }
 
@@ -272,8 +273,13 @@ private final class DialogAnswers {
     }
 
     private func answer() {
-        guard let panel = NSApp.modalWindow, panel !== answered, panel.isVisible, let content = panel.contentView else { return }
-        answered = panel
+        guard let panel = NSApp.modalWindow, panel.isVisible, let content = panel.contentView else { return }
+        guard panel !== answered else {
+            // Without this a dialog that ignores its answer would hang the probe.
+            if ContinuousClock.now - answeredAt > .seconds(8) { stop("A dialog did not take its answer: \(said.last ?? "")") }
+            return
+        }
+        (answered, answeredAt) = (panel, .now)
         let views = Self.all(in: content)
         said.append(views.compactMap { ($0 as? NSTextField)?.stringValue }.joined(separator: "\n"))
         guard !left.isEmpty else { return stop("An unexpected dialog opened: \(said.last ?? "")") }

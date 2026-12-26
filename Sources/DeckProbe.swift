@@ -414,6 +414,6 @@ extension KajoApp {
             return rows.contains { $0.hasPrefix("size \(large.probeRows) \(columns)") }
                 && rows.last.map { $0.count == columns && $0.hasSuffix("EDGE") } == true
         }
-        print("PASS Kajo.app: a large window gives its shell all \(columns) × \(large.probeRows) cells and draws the last one.")
+        print("PASS Kajo.app: a large window gives its shell all \(columns) × \(large.probeRows) cells, down to the last one.")
     }
 }
