@@ -49,7 +49,7 @@ someone was also using. Medians, and 95th percentiles where there are two number
 | | Today | Ghostty | Limit | |
 |---|---:|---:|---|---|
 | Mac, start to first output, two rounds of 20 ([launches](performance/mac-engines-launch.raw)) | 170.8 · 207.1, 175.8 · 199.1 ms | 168.7 · 206.3, 171.9 · 195.0 ms | 10 ms more | Within it, but see below |
-| Mac, taking in 1,040 KiB, five launches in each order ([summary](performance/mac-engines-work.raw)) | 5.9, 5.3 ms | 12.6, 6.0 ms | None set | Slower in both orders; ranges overlap |
+| Mac, taking in 1,040 KiB, two runs of five launches, taking turns ([summary](performance/mac-engines-work.raw)) | 5.9, 5.3 ms | 12.6, 6.0 ms | None set | Slower in both runs; ranges overlap |
 | Mac, app memory when idle, same runs | 156, 156 MiB | 48, 48 MiB | None set | A third |
 | Mac, app memory after that output | 166, 166 MiB | 181, 187 MiB | None set | **A bit more** |
 | Linux, echo of a key, X11 without a GPU, two runs ([#94](persistent-v0/validation.md#a-ghostty-tab-beside-a-vte-tab-on-linux-94)) | 18.4 · 26.8, 19.5 · 27.9 ms | 6.3 · 10.3, 6.3 · 10.5 ms | 2 ms more | Passes |
@@ -73,7 +73,8 @@ x86_64. None of the times reach the screen or start at a physical key.
    walked through it in one go.
 2. **Native instruments: shown on both.** JSON, Return and Git Graph open
    beside a live shell and keep its focus. A slow and a failing plugin leave a
-   half-written line alone (#190, #196), and the Mac leaves the keyboard in Find (#199). So does published JSON, tested on Linux (#198).
+   half-written line alone (#190, #196). So does published JSON, tested on Linux (#198).
+   On the Mac they also leave the keyboard in Find (#199).
 3. **Leaving the desk: not accepted.** A shell keeps its process and private state across
    detaching and reattaching, on both desktops. In separate runs, four quiet hosts ran for
    75 minutes and three flooded ones for one minute
@@ -87,7 +88,8 @@ The Mac's Ghostty archive ran without a developer library on 19 December: 58 des
 and terminal checks, against 20 for the SwiftTerm package. A missing or wrong engine
 stops the build. The pinned library
 [rebuilds from source](persistent-v0/validation.md#rebuilt-from-source) with the same
-content on macOS and on Linux arm64. On x86_64 it is not rebuilt, but the ready-made one draws the same replay (#201). [Going back](install.md#ghostty-desktop-build)
+content on macOS and on Linux arm64. On x86_64 it is not rebuilt, but the
+ready-made one gives the same replay (#201). [Going back](install.md#ghostty-desktop-build)
 means opening the other build: settings and workspaces are shared, live shells do not move.
 
 ## Ghostty desktop on macOS
