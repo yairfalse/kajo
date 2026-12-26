@@ -1664,10 +1664,6 @@ fn commands_are_described_rebound_and_reset_by_keyboard_and_other_ctrl_keys_reac
     let (app, window) = start(&fixture.0, &home, &data);
     let shells =
         || fs::read_to_string(fixture.0.join("ready")).map_or(0, |text| text.lines().count());
-    let shell_answers = || {
-        keys(&["windowfocus", "--sync", &window]);
-        await_prompt(&fixture.0);
-    };
 
     // Kajo takes no plain Ctrl+letter from a program that reads every key.
     send(
@@ -1776,9 +1772,12 @@ fn a_commit_is_inspected_in_its_own_worktree_and_slow_or_failing_plugins_leave_a
     let sizes =
         r#"TRAPWINCH() { print -r -- "$COLUMNS $PWD" >> "$KAJO_TERMINAL_TEST_STATE/widths" }"#;
     fs::write(home.join(".zshrc"), format!("{READY_ZSHRC}{sizes}\n")).unwrap();
+    // Plugins get no variable of ours, so this one is told where to leave its mark.
+    let failed = fixture.0.join("failed");
+    let failing = format!("echo no > '{}'; exit 1", failed.display());
     for (id, label, command) in [
         ("slow", "Slow Probe", &["/bin/sleep", "4"][..]),
-        ("failing", "Failing Probe", &["/bin/false"][..]),
+        ("failing", "Failing Probe", &["/bin/sh", "-c", &failing][..]),
     ] {
         let added = Command::new(env!("CARGO_BIN_EXE_kajo"))
             .env("KAJO_DATA_DIR", &data)
@@ -1849,8 +1848,12 @@ fn a_commit_is_inspected_in_its_own_worktree_and_slow_or_failing_plugins_leave_a
         let repo = fixture.0.join(name);
         palette("Workshop");
         if name == "two" {
-            keys(&["mousemove", "--window", &window, "755", "157", "click", "1"]);
-            wait_for("the list of worktrees", || dialog(&app, &window));
+            // The panel may not be drawn yet, and a second click would close the list.
+            wait_for("the list of worktrees", || {
+                keys(&["mousemove", "--window", &window, "755", "157", "click", "1"]);
+                thread::sleep(Duration::from_millis(250));
+                dialog(&app, &window)
+            });
             keys(&["key", "Down", "Return"]);
             wait_for("the list closes", || {
                 dialog(&app, &window).is_none().then_some(())
@@ -1883,12 +1886,22 @@ fn a_commit_is_inspected_in_its_own_worktree_and_slow_or_failing_plugins_leave_a
                 width(&repo).filter(|now| *now == full)
             });
         } else {
-            thread::sleep(Duration::from_millis(700));
+            // Kajo asks again only once it has shown what the first answer led to.
+            wait_for("the end of the first inspection", || {
+                palette("Inspect Commit");
+                thread::sleep(Duration::from_millis(250));
+                dialog(&app, &window)
+            });
             assert_eq!(
                 width(&repo),
                 Some(full),
                 "a commit of another worktree opened"
             );
+            keys(&["windowfocus", "--sync", &dialog(&app, &window).unwrap()]);
+            keys(&["key", "Escape"]);
+            wait_for("the second question closes", || {
+                dialog(&app, &window).is_none().then_some(())
+            });
         }
         finish(name);
     }
@@ -1923,6 +1936,8 @@ fn a_commit_is_inspected_in_its_own_worktree_and_slow_or_failing_plugins_leave_a
     begin("two-failing");
     palette("Failing Probe");
     wait_for("the failing plugin's view", || dialog(&app, &window));
+    observed(&fixture.0, "failed");
+    // It has ended. Leave Kajo a moment to say so.
     thread::sleep(Duration::from_millis(300));
     finish("two-failing");
     send(r#"print $$ > "$KAJO_TERMINAL_TEST_STATE/pid-after""#);
