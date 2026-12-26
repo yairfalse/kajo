@@ -405,7 +405,7 @@ impl FrameClock {
 
 /// Where the selected match is in the view, cut to its first row.
 fn found(term: &mut Engine) -> Result<Option<Found>> {
-    if term.searched()?.is_none() {
+    if term.search_count()?.0 == 0 {
         return Ok(None);
     }
     // The terminal may have changed since the search last saw it.
@@ -429,8 +429,8 @@ pub struct Direct {
     surface: Surface,
     clock: FrameClock,
     deferred: bool,
-    /// Which way to go once the running search has seen everything.
-    finding: Option<bool>,
+    /// Which ways to go, up or down, once the running search has seen enough.
+    finding: Vec<bool>,
     /// What the search is for, and whether it has seen everything.
     sought: (String, bool),
     // Taken only on drop, to close the master before waiting for the child.
@@ -451,7 +451,7 @@ impl Direct {
             surface: Surface::default(),
             clock: FrameClock::default(),
             deferred: false,
-            finding: None,
+            finding: Vec::new(),
             sought: Default::default(),
             remaining: 0,
         })
@@ -508,7 +508,7 @@ impl Direct {
         };
         let timeout = self.clock.timeout(Instant::now(), self.deferred, timeout);
         // A search goes on between two looks at the terminal and the viewer.
-        let timeout = if self.finding.is_some() { 0 } else { timeout };
+        let timeout = if self.finding.is_empty() { timeout } else { 0 };
         let mut fds = [
             libc::pollfd {
                 fd: e.master.as_raw_fd(),
@@ -738,27 +738,31 @@ impl Direct {
     }
 
     /// Go to the next match of `text`, up or down, once `find_step` has looked
-    /// everywhere. An empty text ends the search.
+    /// far enough. Asking again before that goes further. An empty text ends
+    /// the search.
     pub fn find(&mut self, text: &str, up: bool) -> Result<()> {
         self.inner.as_mut().unwrap().term.search(text)?;
         if self.sought.0 != text {
             self.sought = (text.to_owned(), false);
+            self.finding.clear();
         }
-        self.finding = (!text.is_empty()).then_some(up);
+        if !text.is_empty() {
+            self.finding.push(up);
+        }
         Ok(())
     }
 
     /// Search for a moment. When that ends the search, the answer is where
     /// it stands now.
     pub fn find_step(&mut self) -> Result<Option<Matches>> {
-        let Some(up) = self.finding else {
+        if self.finding.is_empty() {
             return Ok(None);
-        };
+        }
         let term = &mut self.inner.as_mut().unwrap().term;
         let start = Instant::now();
         loop {
             let (at, total) = term.search_count()?;
-            if total - at > AHEAD {
+            if total - at > AHEAD.max(self.finding.len()) {
                 break;
             }
             if term.search_step()? {
@@ -769,9 +773,16 @@ impl Direct {
                 return Ok(None);
             }
         }
-        self.finding = None;
         let before = term.scrolled()?;
-        if term.search_select(up)? {
+        let mut moved = false;
+        for up in std::mem::take(&mut self.finding) {
+            // Down from the newest match goes around to the oldest. Until the
+            // search is complete, nobody knows which that is: stay.
+            if up || self.sought.1 || term.search_count()?.0 != 1 {
+                moved |= term.search_select(up)?;
+            }
+        }
+        if moved {
             // Rows line up with the top edge, so none of the match is cut off.
             self.surface.part = 0;
             self.surface.valid = false;
@@ -1295,4 +1306,30 @@ fn a_click_past_what_the_classic_mouse_format_can_say_sends_nothing() -> Result<
     d.mouse(0, false, 512, 256)?;
     d.inner.as_mut().unwrap().term.feed(b"\x1b[?1006l");
     d.mouse(0, false, 512, 256)
+}
+
+#[test]
+fn going_down_never_goes_around_to_a_match_that_is_only_the_oldest_so_far() -> Result<()> {
+    let mut d = Direct::spawn(Command::new("/bin/cat"))?;
+    d.resize(80, 24)?;
+    d.keep_rows(20_000)?;
+    let lines = "e\r\n".repeat(10_000);
+    d.inner.as_mut().unwrap().term.feed(lines.as_bytes());
+    let mut step = |ways: &[bool]| -> Result<Matches> {
+        for up in ways {
+            d.find("e", *up)?;
+        }
+        loop {
+            if let Some(found) = d.find_step()? {
+                return Ok(found);
+            }
+        }
+    };
+    assert_eq!(step(&[true])?.at, 1);
+    let stays = step(&[false])?;
+    assert!(stays.at == 1 && stays.more, "{stays:?}");
+    // Presses that come while a search runs all count.
+    assert_eq!(step(&[true; 5])?.at, 6);
+    assert_eq!(step(&[false, false, true])?.at, 5);
+    Ok(())
 }

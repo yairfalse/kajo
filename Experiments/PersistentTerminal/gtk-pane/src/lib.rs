@@ -254,15 +254,15 @@ struct Inbox {
     /// Sends nothing to the program, so it need not wait behind keys.
     scroll: Option<i32>,
     keep: Option<u32>,
-    /// Only the last one counts.
-    find: Option<(String, bool)>,
+    /// Only the last text counts, and every step for it.
+    find: VecDeque<(String, bool)>,
     report: Report,
 }
 
 impl Inbox {
     fn ready(&self) -> bool {
         self.keep.is_some()
-            || self.find.is_some()
+            || !self.find.is_empty()
             || self.scroll.is_some()
             || self.pending.front().is_some_and(|event| !event.waiting())
     }
@@ -321,7 +321,8 @@ impl Inbox {
             return true;
         }
         if let Input::Find(text, up) = input {
-            self.find = Some((text, up));
+            self.find.retain(|(waiting, _)| *waiting == text);
+            self.find.push_back((text, up));
             return true;
         }
         if let Input::Scroll(rows) = input {
@@ -466,7 +467,7 @@ impl Inbox {
         }
         let next = if let Some(rows) = self.keep.take() {
             Input::Keep(rows)
-        } else if let Some((text, up)) = self.find.take() {
+        } else if let Some((text, up)) = self.find.pop_front() {
             Input::Find(text, up)
         } else if let Some(rows) = self.scroll.take() {
             Input::Scroll(rows)
@@ -3214,16 +3215,17 @@ fn a_found_match_is_selected_until_the_user_or_a_new_search_changes_that() {
 }
 
 #[test]
-fn a_search_overtakes_keys_and_only_the_last_one_counts() {
+fn a_search_overtakes_keys_and_only_the_last_text_counts() {
     let (viewer, mut worker) = Viewer::pair().unwrap();
     worker.set_nonblocking(true).unwrap();
     assert!(viewer.offer(Input::Text(b"x".to_vec())));
     viewer.input.lock().unwrap().paused = true;
-    for text in ["a", "ab"] {
-        assert!(viewer.offer(Input::Find(text.into(), true)));
+    for (text, up) in [("a", true), ("ab", true), ("ab", false)] {
+        assert!(viewer.offer(Input::Find(text.into(), up)));
     }
     let mut pop = || viewer.input.lock().unwrap().pop(&mut worker).unwrap();
     assert!(matches!(pop(), Some(Input::Find(text, true)) if text == "ab"));
+    assert!(matches!(pop(), Some(Input::Find(text, false)) if text == "ab"));
     assert!(matches!(pop(), Some(Input::Text(_))));
     assert!(pop().is_none());
 }

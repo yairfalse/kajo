@@ -455,6 +455,9 @@ impl Engine {
     /// Which match is selected, counted from the newest, and how many there are.
     pub fn search_count(&self) -> Result<(usize, usize)> {
         let (mut at, mut total) = (0usize, 0usize);
+        if self.search.is_null() {
+            return Ok((at, total));
+        }
         unsafe {
             check(ghostty_search_get(
                 self.search,
