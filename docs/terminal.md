@@ -7,7 +7,7 @@ Kajo embeds SwiftTerm on macOS and VTE GTK 4 on Linux. Both terminal hosts own t
 **Proposal: no default switch on any platform.** The owner decides, for each platform
 separately. This replaces the page of 19 December for
 [#107](https://github.com/yairfalse/kajo/issues/107) and describes the default branch at
-`298e798`. It releases nothing.
+`5566bc6`. It releases nothing.
 
 | Target | Proposal | What has to happen before that changes |
 |---|---|---|
@@ -25,7 +25,7 @@ separately. This replaces the page of 19 December for
 | Works offline, needs no service | Yes | Yes | Yes | Yes | Its own host process, on this computer |
 | Keeps running when Kajo closes | — | Only a hosted shell opened with `--attach` | — | — | Yes, until a restart; logging out may end it |
 | Earlier output | Yes | Yes | Yes | Yes | — |
-| Find | Yes | Yes | Yes | — | — |
+| Find | Yes | Yes | Yes | Yes | — |
 | Mouse in programs | Yes | Yes | Yes | Yes | — |
 | Font, theme, text zoom | Yes | Yes | Yes | — | — |
 | Cursor shape, from the settings and from programs | Yes | — | Yes | — | — |
@@ -65,12 +65,11 @@ x86_64. None of the times reach the screen or start at a physical key.
 
 1. **Local shell and commands: shown on both desktops, by probes.** Describe, bind,
    rebind and reset a command, a refused collision, Git Graph after changing worktrees,
-   Escape back to the shell. Commit inspection from a real selection is tested on Linux
-   (#196). No person has walked through it in one go.
+   Escape back to the shell, and inspecting a selected commit (#190, #196). No person has
+   walked through it in one go.
 2. **Native instruments: shown on both.** JSON, Return and Git Graph open
-   beside a live shell and keep its focus. On Linux a slow plugin, a failing one and
-   published JSON leave a half-written line alone (#196, #198). The same check for the
-   Mac is not merged yet (#190).
+   beside a live shell and keep its focus. A slow and a failing plugin leave a
+   half-written line alone (#190, #196). So does published JSON, tested on Linux (#198).
 3. **Leaving the desk: not accepted.** A shell keeps its process and private state across
    detaching and reattaching, on both desktops. In separate runs, four quiet hosts ran for
    75 minutes and three flooded ones for one minute
