@@ -164,8 +164,10 @@ impl Execution {
         let bytes = if self.term.sgr_mouse()? {
             format!("\x1b[<{button};{x};{y}{}", if end == 1 { 'm' } else { 'M' }).into_bytes()
         } else {
+            // One byte holds each position, so a program that asked for this
+            // format cannot be told about the far cells of a large grid.
             if x > 223 || y > 223 {
-                return Err(bad("pointer outside classic mouse range"));
+                return Ok(Vec::new());
             }
             vec![
                 27,
@@ -1274,4 +1276,23 @@ fn a_letter_that_is_everywhere_is_found_a_part_at_a_time() -> Result<()> {
     let next = (0..2).map(|_| step(true)).last().unwrap()?;
     assert!(next.more && next.total > first.total, "{next:?}");
     Ok(())
+}
+
+#[test]
+fn a_click_past_what_the_classic_mouse_format_can_say_sends_nothing() -> Result<()> {
+    let mut d = Direct::spawn(Command::new("/bin/cat"))?;
+    d.resize(LOCAL_LIMIT[0], LOCAL_LIMIT[1])?;
+    let mut click = |modes: &str, x, y| -> Result<Vec<u8>> {
+        d.inner.as_mut().unwrap().term.feed(modes.as_bytes());
+        d.pointer_bytes(0, false, x, y)
+    };
+    assert_eq!(click("\x1b[?1000h", 223, 223)?, b"\x1b[M \xff\xff");
+    for (x, y) in [(224, 1), (1, 224), LOCAL_LIMIT.into()] {
+        assert_eq!(click("", x, y)?, b"", "{x}, {y}");
+    }
+    // The newer format has no such limit.
+    assert_eq!(click("\x1b[?1006h", 512, 256)?, b"\x1b[<0;512;256M");
+    d.mouse(0, false, 512, 256)?;
+    d.inner.as_mut().unwrap().term.feed(b"\x1b[?1006l");
+    d.mouse(0, false, 512, 256)
 }
