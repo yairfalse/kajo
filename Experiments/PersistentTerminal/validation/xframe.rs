@@ -317,7 +317,7 @@ fn trial(d: D, app: &str, base: &Path, round: usize, kind: u8, flood: bool) -> R
             .env("WLR_RENDERER", "pixman");
         c
     } else {
-        Command::new(app)
+        private(app)
     };
     cmd.env("KAJO_DATA_DIR", root.join("profile"))
         .env("SHELL", env::current_exe()?)
@@ -481,12 +481,19 @@ fn trial(d: D, app: &str, base: &Path, round: usize, kind: u8, flood: bool) -> R
     drop(legacy);
     Ok(())
 }
+/// The app on the private X display. Without this GTK prefers Wayland, and in a
+/// Wayland session the window opens on the person's own desktop.
+fn private(app: &str) -> Command {
+    let mut c = Command::new(app);
+    c.env("GDK_BACKEND", "x11").env_remove("WAYLAND_DISPLAY");
+    c
+}
 /// Open a second tab through the command palette and time it, then its key echo.
 fn tab_trial(d: D, app: &str, base: &Path, round: usize, name: &str, title: &str) -> R<()> {
     let root = base.join(format!("{name}{round}"));
     fs::DirBuilder::new().mode(0o700).create(&root)?;
     let h = End {
-        app: Command::new(app)
+        app: private(app)
             .env("KAJO_DATA_DIR", root.join("profile"))
             .env("SHELL", env::current_exe()?)
             .env("FRAME_ROOT", &root)
