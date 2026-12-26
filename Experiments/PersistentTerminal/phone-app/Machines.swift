@@ -1205,13 +1205,13 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
 
         // The bar stays above the keyboard while the page scrolls under it, so
         // over a draft it names the terminal the text goes to.
-        let target = self.target(called, on: machine.address)
+        let control = " · \(composing.controller ? "you have control" : "read only")"
         if composing.needsDeliveryReview {
-            bar.set("Check", writing ? "Delivery uncertain · \(target)" : "Delivery uncertain", attention: true)
+            bar.set("Check", firstOf: writing
+                ? Self.targets(called, on: machine.address, warning: "Uncertain · ") : ["Delivery uncertain"], attention: true)
         } else if live {
-            bar.set(
-                composing.controller ? "Write" : "Live",
-                "\(writing ? target : size) · \(composing.controller ? "you have control" : "read only")")
+            bar.set(composing.controller ? "Write" : "Live", firstOf: writing
+                ? Self.targets(called, on: machine.address, role: control) : [size + control])
         } else if composing.ended {
             bar.set("Ended", "Final screen · read only")
         } else if old {
@@ -1221,15 +1221,18 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
         }
     }
 
-    /// The terminal and its machine, or with large text on a small phone only the
-    /// terminal, so that what the status bar shows is never cut in the middle.
-    private func target(_ name: String, on address: String) -> String {
+    /// Ways to say where the draft goes, from the fullest to the shortest. The
+    /// terminal's name is never left out, nor is a warning before it.
+    private static func targets(_ name: String, on address: String, warning: String = "", role: String = "") -> [String] {
         func short(_ text: String, _ most: Int) -> String {
             let whole = Listing.plain(text, most: most + 1)
             return whole.count > most ? whole.prefix(most - 1) + "…" : whole
         }
-        let terminal = "To \(short(name, 14))", both = "\(terminal) on \(short(address, 18))"
-        return bar.fits(both) ? both : terminal
+        let both = "To \(short(name, 24)) on \(short(address, 28))"
+        var found = [warning + both + role, warning + both]
+        found.append("\(warning)To \(short(name, 14)) on \(short(address, 18))")
+        found += [14, 10, 7].map { "\(warning)To \(short(name, $0))" }
+        return found
     }
 
     /// Keep the start of a new receipt in view through keyboard and rotation
@@ -1576,9 +1579,9 @@ extension WatchController {
             }
         }
         // Where the text will go stays in sight, however far the page is scrolled.
-        guard bar.accessibilityLabel?.contains(target(called, on: machine.address)) == true, !bar.isHidden,
+        guard bar.shown.text.contains("To \(called)"), bar.shown.whole, !bar.isHidden,
               bar.convert(bar.bounds, to: view).maxY <= view.keyboardLayoutGuide.layoutFrame.minY + 1 else {
-            throw Failure(why: "The draft does not say where it goes: \(bar.accessibilityLabel ?? "no status")")
+            throw Failure(why: "The draft does not say where it goes: \(bar.shown)")
         }
         scroll.setContentOffset(.zero, animated: false)
         stoppedListening(Dictation.Refusal(why: "The microphone is off for Kajo. Turn it on in Settings."))
@@ -1589,10 +1592,15 @@ extension WatchController {
         try await wait("busy writer") { composing.outcome.contains("Another device has control") }
         try outcomeInView("Control refusal")
         try await rotate(landscape: false)
-        let long = target(String(repeating: "w", count: 60), on: String(repeating: "m", count: 60))
-        guard long.contains("…"), bar.fits(long), bar.fits("Delivery uncertain") else {
-            throw Failure(why: "Too long for the status bar of this phone: \(long)")
+        let (name, address) = (String(repeating: "w", count: 60), String(repeating: "m", count: 60))
+        for (mode, warning) in [("Live", ""), ("Check", "Uncertain · ")] {
+            bar.set(mode, firstOf: Self.targets(name, on: address, warning: warning, role: " · read only"),
+                    attention: !warning.isEmpty)
+            guard bar.shown.whole, bar.shown.text.hasPrefix("\(warning)To www") else {
+                throw Failure(why: "The status bar cuts long names: \(bar.shown)")
+            }
         }
+        refresh()
         try await check(false)
         fputs("watch: busy\n", stderr)
         try await wait("desk release") { FileManager.default.fileExists(atPath: released) }

@@ -412,8 +412,24 @@ final class StatusLine: UIView {
         accessibilityLabel = "\(mode). \(rest)"
     }
 
-    /// Whether the line would show all of `text` where it stands now.
-    func fits(_ text: String) -> Bool {
+    /// Shows the first of `choices` that fits whole, or the last. VoiceOver always
+    /// gets the first.
+    func set(_ mode: String, firstOf choices: [String], attention: Bool = false) {
+        guard let full = choices.first, let least = choices.last else { return }
+        set(mode, least, attention: attention)
+        layoutIfNeeded()
+        if let fitting = choices.first(where: { fits($0) }) { set(mode, fitting, attention: attention) }
+        accessibilityLabel = "\(mode). \(full)"
+    }
+
+    /// What the line shows after the mode, and whether that is cut.
+    var shown: (text: String, whole: Bool) {
+        layoutIfNeeded()
+        let text = rest.attributedText?.string ?? ""
+        return (text, fits(text))
+    }
+
+    private func fits(_ text: String) -> Bool {
         let wide = NSAttributedString(string: text, attributes: [.font: Look.mono(11), .kern: 0.4]).size().width
         return ceil(wide) <= bounds.width - rest.frame.minX - 10
     }
