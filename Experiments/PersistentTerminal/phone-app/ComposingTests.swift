@@ -513,6 +513,7 @@ enum PhoneLogicTests {
                     check(!b.composing.controller, "lease loss ignored")
                     b.take(["event": "disconnected"])
                     check(b.composing.outcome.contains(words), b.composing.outcome)
+                    check(b.composing.needsDeliveryReview, "lost the pinned warning")
                 }
             }
         }

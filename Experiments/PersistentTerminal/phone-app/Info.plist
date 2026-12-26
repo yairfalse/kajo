@@ -32,5 +32,16 @@
       </array>
     </dict>
   </dict>
+  <key>UISupportedInterfaceOrientations</key>
+  <array>
+    <string>UIInterfaceOrientationPortrait</string>
+    <string>UIInterfaceOrientationLandscapeLeft</string>
+    <string>UIInterfaceOrientationLandscapeRight</string>
+  </array>
+  <key>UIAppFonts</key>
+  <array>
+    <string>Geist-Variable.ttf</string>
+    <string>GeistMono-Variable.ttf</string>
+  </array>
 </dict>
 </plist>

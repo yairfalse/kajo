@@ -1,36 +1,62 @@
 // How Kajo's phone screens look (DESIGN.md): Ink ground, Paper type, Sun for the one
 // action on a screen, Signal only as a block beside words. The structure follows the
 // False Systems site and the terminal: a small index line on top, numbered sections,
-// ruled notes, and a status line at the bottom of every screen. System fonts, as
-// DESIGN.md asks of native controls. No glass, cards, pills or icons.
+// ruled notes, and a status line at the bottom of every screen. Geist for headings
+// and names and Geist Mono for everything else, the terminal too, as the drawings the
+// person chose have them; both are in the app (fonts/). No glass, cards, pills or icons.
 //
 // Nothing here decides anything: these are the parts the screens in Machines.swift are
 // made of. Text from a host is shown as text and nothing else.
 import UIKit
 
 enum Look {
-    static let ground = UIColor(cgColor: Theme().ground.cg)
-    static let text = UIColor(cgColor: Theme().text.cg)
+    /// A colour for a screen on Ink and one for a screen on Paper: a Page says which
+    /// it is, and every part on it follows.
+    private static func pair(_ ink: RGB, _ paper: RGB) -> UIColor {
+        UIColor { UIColor(cgColor: ($0.userInterfaceStyle == .light ? paper : ink).cg) }
+    }
+
+    /// DESIGN.md's two grounds, whatever the screen: the artwork's panel is always Ink.
+    static let ink = UIColor(cgColor: Theme().ground.cg)
+    static let paper = UIColor(cgColor: Theme().text.cg)
+    static let ground = pair(Theme().ground, Theme().text)
+    static let text = pair(Theme().text, RGB(0x17, 0x17, 0x17))
     static let signal = UIColor(cgColor: Theme().cursor.cg)
-    static let quiet = UIColor(cgColor: RGB(0xA4, 0x9E, 0x91).cg)
+    static let quiet = pair(RGB(0xA4, 0x9E, 0x91), RGB(0x6B, 0x66, 0x5C))
     static let sun = UIColor(cgColor: RGB(0xF4, 0xC3, 0x00).cg)
     static let onSun = UIColor(cgColor: RGB(0x17, 0x17, 0x17).cg)
-    static let faint = UIColor(cgColor: RGB(0x3B, 0x38, 0x33).cg)
-    static let bar = UIColor(cgColor: RGB(0x24, 0x22, 0x1F).cg)
+    static let faint = pair(RGB(0x3B, 0x38, 0x33), RGB(0xD2, 0xC7, 0xB1))
+    static let bar = pair(RGB(0x24, 0x22, 0x1F), RGB(0xE3, 0xD8, 0xC2))
+    /// The ground under a terminal's screen: a shade under the rest.
+    static let well = UIColor(cgColor: RGB(0x11, 0x10, 0x0F).cg)
     /// Space between a screen's edge and its words.
     static let margin: CGFloat = 20
     /// The terminal's own font: never scaled, so a host's columns keep their width.
-    static let terminal = UIFont.monospacedSystemFont(ofSize: 13, weight: .regular)
+    static let terminal = face("GeistMono-Regular", 13, .regular, else: .monospacedSystemFont(ofSize: 13, weight: .regular))
+
+    /// One of the app's two faces at a weight; the system's, should the face be missing.
+    private static func face(_ name: String, _ size: CGFloat, _ weight: UIFont.Weight, else other: UIFont) -> UIFont {
+        guard UIFont(name: name, size: size) != nil else { return other }
+        let heavy: CGFloat = weight == .bold ? 700 : weight == .semibold ? 600 : weight == .medium ? 500 : 400
+        // 'wght', the axis both faces vary along.
+        let axis = 0x7767_6874
+        return UIFont(
+            descriptor: UIFontDescriptor(fontAttributes: [
+                .name: name, kCTFontVariationAttribute as UIFontDescriptor.AttributeName: [axis: heavy],
+            ]), size: size)
+    }
 
     /// Mono for everything a machine says and every label; follows the person's text size.
     static func mono(_ size: CGFloat, _ weight: UIFont.Weight = .regular) -> UIFont {
         UIFontMetrics(forTextStyle: .body).scaledFont(
-            for: .monospacedSystemFont(ofSize: size, weight: weight), maximumPointSize: size * 1.5)
+            for: face("GeistMono-Regular", size, weight, else: .monospacedSystemFont(ofSize: size, weight: weight)),
+            maximumPointSize: size * 1.5)
     }
 
     static func sans(_ size: CGFloat, _ weight: UIFont.Weight = .regular) -> UIFont {
         UIFontMetrics(forTextStyle: .body).scaledFont(
-            for: .systemFont(ofSize: size, weight: weight), maximumPointSize: size * 1.5)
+            for: face("Geist-Regular", size, weight, else: .systemFont(ofSize: size, weight: weight)),
+            maximumPointSize: size * 1.5)
     }
 
     static func label(_ text: String, font: UIFont = sans(17), color: UIColor = Look.text) -> UILabel {
@@ -61,7 +87,7 @@ enum Look {
     static func title(_ label: UILabel, _ text: String, size: CGFloat) {
         label.attributedText = NSAttributedString(
             string: text,
-            attributes: [.font: sans(size, .semibold), .kern: -0.035 * size, .foregroundColor: Look.text])
+            attributes: [.font: sans(size, .semibold), .kern: -0.05 * size, .foregroundColor: Look.text])
     }
 
     static func rule(_ color: UIColor = Look.faint) -> UIView {
@@ -228,7 +254,6 @@ final class Press: UIControl {
                 backgroundColor = Look.sun
             } else {
                 layer.borderWidth = 1
-                layer.borderColor = Look.quiet.cgColor
             }
             layer.cornerRadius = 2
             label.textAlignment = .center
@@ -268,7 +293,14 @@ final class Press: UIControl {
         }
     }
 
+    /// A layer's colour does not follow the screen's ground by itself.
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        if layer.borderWidth > 0 { layer.borderColor = Look.quiet.resolvedColor(with: traitCollection).cgColor }
+    }
+
     private func dim() {
+        if isHighlighted, isEnabled, alpha == 1 { UIImpactFeedbackGenerator(style: .light).impactOccurred(intensity: 0.6) }
         alpha = !isEnabled ? 0.35 : isHighlighted ? 0.6 : 1
         accessibilityTraits = isEnabled ? .button : [.button, .notEnabled]
     }
@@ -318,7 +350,10 @@ final class Row: UIControl {
     required init?(coder: NSCoder) { nil }
 
     override var isHighlighted: Bool {
-        didSet { alpha = isHighlighted ? 0.6 : 1 }
+        didSet {
+            if isHighlighted { UISelectionFeedbackGenerator().selectionChanged() }
+            UIView.animate(withDuration: isHighlighted ? 0.04 : 0.25) { self.alpha = self.isHighlighted ? 0.55 : 1 }
+        }
     }
 }
 
@@ -365,16 +400,53 @@ final class StatusLine: UIView {
     required init?(coder: NSCoder) { nil }
 
     func set(_ mode: String, _ rest: String, attention: Bool = false) {
+        set(mode, firstOf: [rest], attention: attention)
+    }
+
+    /// Shows the first of `choices` that fits whole, or the last, and chooses again
+    /// when the room changes. VoiceOver always gets the first.
+    func set(_ mode: String, firstOf choices: [String], attention: Bool = false) {
         self.mode.attributedText = NSAttributedString(
             string: mode.uppercased(),
             attributes: [.font: Look.mono(11, .semibold), .kern: 0.5, .foregroundColor: Look.ground])
-        self.rest.attributedText = NSAttributedString(
-            string: rest, attributes: [.font: Look.mono(11), .kern: 0.4, .foregroundColor: Look.text])
+        self.choices = choices
         block.isHidden = !attention
         alone?.isActive = !attention
         beside?.isActive = attention
         isAccessibilityElement = true
-        accessibilityLabel = "\(mode). \(rest)"
+        accessibilityLabel = "\(mode). \(choices.first ?? "")"
+        choose()
+        setNeedsLayout()
+    }
+
+    private var choices: [String] = []
+    private var chosen: NSAttributedString?
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        choose()
+    }
+
+    private func choose() {
+        let text = NSAttributedString(
+            string: choices.first(where: fits) ?? choices.last ?? "",
+            attributes: [.font: Look.mono(11), .kern: 0.4, .foregroundColor: Look.text])
+        // Setting it lays this line out again, so only when the words or their size change.
+        guard text != chosen else { return }
+        chosen = text
+        rest.attributedText = text
+    }
+
+    /// What the line shows after the mode, and whether that is cut.
+    var shown: (text: String, whole: Bool) {
+        layoutIfNeeded()
+        let text = rest.attributedText?.string ?? ""
+        return (text, fits(text))
+    }
+
+    private func fits(_ text: String) -> Bool {
+        let wide = NSAttributedString(string: text, attributes: [.font: Look.mono(11), .kern: 0.4]).size().width
+        return ceil(wide) <= bounds.width - rest.frame.minX - 10
     }
 }
 
@@ -394,11 +466,20 @@ class Page: UIViewController {
     /// Whether the swipe from the edge leaves this screen now (main.swift asks).
     var swipesBack: Bool { true }
 
+    /// Whether this screen is set on Paper, as the pages around the work are; a
+    /// terminal's is on Ink.
+    var onPaper: Bool { true }
+
+    /// The terminal needs its scroll area even above a landscape keyboard.
+    var scrollsIndex: Bool { false }
+
+    override var preferredStatusBarStyle: UIStatusBarStyle { onPaper ? .darkContent : .lightContent }
+
     override func viewDidLoad() {
         super.viewDidLoad()
+        overrideUserInterfaceStyle = onPaper ? .light : .dark
         view.backgroundColor = Look.ground
         scroll.keyboardDismissMode = .interactive
-        scroll.indicatorStyle = .white
         scroll.alwaysBounceVertical = true
         body.axis = .vertical
         body.spacing = 11
@@ -406,29 +487,45 @@ class Page: UIViewController {
         foot.spacing = 10
         way.addTarget(self, action: #selector(wayBack), for: .touchUpInside)
         way.isHidden = true
+        if scrollsIndex { add(index) }
         add(way)
-        for part in [index, scroll, foot, bar] as [UIView] {
+        // The status line's ground runs on to the bottom edge of the phone.
+        let under = UIView()
+        under.backgroundColor = Look.bar
+        for part in [scroll, foot, under, bar] as [UIView] {
             part.translatesAutoresizingMaskIntoConstraints = false
             view.addSubview(part)
         }
         body.translatesAutoresizingMaskIntoConstraints = false
         scroll.addSubview(body)
         let safe = view.safeAreaLayoutGuide
+        if scrollsIndex {
+            scroll.topAnchor.constraint(equalTo: safe.topAnchor).isActive = true
+        } else {
+            index.translatesAutoresizingMaskIntoConstraints = false
+            view.addSubview(index)
+            NSLayoutConstraint.activate([
+                index.topAnchor.constraint(equalTo: safe.topAnchor, constant: 8),
+                index.leadingAnchor.constraint(equalTo: safe.leadingAnchor, constant: Look.margin),
+                index.trailingAnchor.constraint(equalTo: safe.trailingAnchor, constant: -Look.margin),
+                scroll.topAnchor.constraint(equalTo: index.bottomAnchor, constant: 4),
+            ])
+        }
         NSLayoutConstraint.activate([
-            index.topAnchor.constraint(equalTo: safe.topAnchor, constant: 8),
-            index.leadingAnchor.constraint(equalTo: safe.leadingAnchor, constant: Look.margin),
-            index.trailingAnchor.constraint(equalTo: safe.trailingAnchor, constant: -Look.margin),
-            scroll.topAnchor.constraint(equalTo: index.bottomAnchor, constant: 4),
+            under.topAnchor.constraint(equalTo: bar.topAnchor),
+            under.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            under.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            under.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             scroll.leadingAnchor.constraint(equalTo: safe.leadingAnchor),
             scroll.trailingAnchor.constraint(equalTo: safe.trailingAnchor),
-            scroll.bottomAnchor.constraint(equalTo: foot.topAnchor, constant: -8),
+            scroll.bottomAnchor.constraint(equalTo: foot.topAnchor, constant: scrollsIndex ? -2 : -8),
             body.topAnchor.constraint(equalTo: scroll.contentLayoutGuide.topAnchor),
             body.bottomAnchor.constraint(equalTo: scroll.contentLayoutGuide.bottomAnchor, constant: -8),
             body.leadingAnchor.constraint(equalTo: scroll.frameLayoutGuide.leadingAnchor),
             body.trailingAnchor.constraint(equalTo: scroll.frameLayoutGuide.trailingAnchor),
             foot.leadingAnchor.constraint(equalTo: safe.leadingAnchor, constant: Look.margin),
             foot.trailingAnchor.constraint(equalTo: safe.trailingAnchor, constant: -Look.margin),
-            foot.bottomAnchor.constraint(equalTo: bar.topAnchor, constant: -10),
+            foot.bottomAnchor.constraint(equalTo: bar.topAnchor, constant: scrollsIndex ? -2 : -10),
             bar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             bar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             bar.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor),
@@ -459,6 +556,14 @@ class Page: UIViewController {
         guard !bleed else { return body.addArrangedSubview(part) }
         let inset = Inset(part)
         body.addArrangedSubview(inset)
+    }
+
+    /// The height left for one part of the words when everything else keeps its own:
+    /// what a terminal's screen may fill.
+    func room(for part: UIView) -> CGFloat {
+        // The words are laid out after the screen that holds them: asked for now.
+        scroll.layoutIfNeeded()
+        return scroll.bounds.height - (body.bounds.height - part.bounds.height) - 8
     }
 
     func addAction(_ part: UIView) {
@@ -493,6 +598,73 @@ private final class Inset: UIView {
             part.topAnchor.constraint(equalTo: topAnchor), part.bottomAnchor.constraint(equalTo: bottomAnchor),
             part.leadingAnchor.constraint(equalTo: leadingAnchor, constant: Look.margin),
             part.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -Look.margin),
+        ])
+    }
+
+    required init?(coder: NSCoder) { nil }
+}
+
+/// Which of the host's columns are in view: a thin track with the part in view marked.
+final class Span: UIView {
+    private let part = UIView()
+
+    init() {
+        super.init(frame: .zero)
+        backgroundColor = Look.faint
+        part.backgroundColor = Look.text
+        addSubview(part)
+        isAccessibilityElement = false
+        heightAnchor.constraint(equalToConstant: 2).isActive = true
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    private var shown: (CGFloat, CGFloat) = (0, 1)
+
+    /// `start` and `end` as shares of the whole, 0 to 1.
+    func set(_ start: CGFloat, _ end: CGFloat) {
+        shown = (max(0, min(1, start)), max(0, min(1, end)))
+        setNeedsLayout()
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        part.frame = CGRect(
+            x: bounds.width * shown.0, y: 0, width: bounds.width * max(0.02, shown.1 - shown.0), height: bounds.height)
+    }
+}
+
+/// The Speaking Machine on its Ink panel, as Kajo's card shows it: the artwork whole
+/// and unchanged, a word in each far corner.
+final class Plate: UIView {
+    init() {
+        super.init(frame: .zero)
+        backgroundColor = Look.ink
+        let art = UIImageView(image: UIImage(named: "kajo-512"))
+        art.contentMode = .scaleAspectFit
+        art.isAccessibilityElement = true
+        art.accessibilityLabel = "Kajo, the Speaking Machine"
+        let (name, line) = (UILabel(), UILabel())
+        let caps = { (text: String) in
+            NSAttributedString(
+                string: text.uppercased(), attributes: [.font: Look.mono(10), .kern: 0.8, .foregroundColor: Look.paper])
+        }
+        name.attributedText = caps("Kajo")
+        line.attributedText = caps("The Speaking Machine")
+        for part in [art, name, line] as [UIView] {
+            part.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(part)
+        }
+        name.isAccessibilityElement = false
+        line.isAccessibilityElement = false
+        NSLayoutConstraint.activate([
+            heightAnchor.constraint(equalToConstant: 190),
+            art.centerXAnchor.constraint(equalTo: centerXAnchor), art.centerYAnchor.constraint(equalTo: centerYAnchor),
+            art.heightAnchor.constraint(equalToConstant: 150), art.widthAnchor.constraint(equalToConstant: 150),
+            name.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
+            name.topAnchor.constraint(equalTo: topAnchor, constant: 10),
+            line.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
+            line.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -10),
         ])
     }
 

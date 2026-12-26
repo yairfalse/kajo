@@ -149,6 +149,10 @@ phone-app: phone-logic-test
 		Experiments/PersistentTerminal/client-app/Screen.swift "$(PHONE_BINDING)" \
 		-framework UIKit -framework Speech -framework AVFoundation -Xlinker -dead_strip -o $(PHONE_APP).new/KajoPhone
 	cp Experiments/PersistentTerminal/phone-app/Info.plist $(PHONE_APP).new/Info.plist
+	cp Experiments/PersistentTerminal/phone-app/fonts/Geist-Variable.ttf \
+		Experiments/PersistentTerminal/phone-app/fonts/GeistMono-Variable.ttf \
+		Experiments/PersistentTerminal/phone-app/fonts/OFL.txt $(PHONE_APP).new/
+	cp assets/branding/kajo-512.png $(PHONE_APP).new/
 	@out=$$(nm -u $(PHONE_APP).new/KajoPhone); rc=$$?; \
 	  test $$rc = 0 -a -n "$$out" || { echo "phone app: could not read its imports" >&2; exit 1; }; \
 	  hits=$$(printf '%s\n' "$$out" | grep -E '$(CLIENT_APP_REFUSED)'); grc=$$?; \
@@ -160,7 +164,8 @@ phone-app: phone-logic-test
 
 # Runs the phone app's self-test in an iPhone simulator, against a local sshd and host
 # (the ignored live test). Boots the first available iPhone unless KAJO_SIMULATOR names
-# one, and leaves it running.
+# one, and leaves it running. The landscape check needs the software keyboard:
+# in Simulator, turn off I/O > Keyboard > Connect Hardware Keyboard.
 .PHONY: phone-test
 phone-test: phone-app
 	@test -n "$(KAJO_VT_LIB_DIR)" || { echo 'Provision .build/persistent-vt with the verified engine first.' >&2; exit 2; }
