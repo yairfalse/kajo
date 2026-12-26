@@ -180,10 +180,10 @@ final class PaneWorker: @unchecked Sendable {
                     // A direct shell may publish an empty initial grid before
                     // its prompt. Let the next patch replace that grid while
                     // AppKit is still building the window. Later full frames
-                    // are geometry changes: keep them, hosted frames, titles, history,
+                    // are geometry changes: keep them, hosted frames, titles, bells, history,
                     // errors and final rows ordered behind any pending screen.
                     if direct, let frame, frame.screen.live, initial || event["changed"] != nil,
-                       event["title"] == nil, event["history"] == nil,
+                       event["title"] == nil, event["bell"] == nil, event["history"] == nil,
                        post(Delivery(frame: frame, event: event, returned: returned, decoded: decoded),
                             writing: kajo_pane_pending(handle), replaced: &replaced) {
                         return true

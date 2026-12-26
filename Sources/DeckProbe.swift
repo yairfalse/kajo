@@ -163,7 +163,6 @@ extension KajoApp {
         try dockCount(nil, "after Next Attention")
         print("PASS Kajo.app: Next Attention focuses the pane that asked, closes Find and clears the old match.")
 
-#if !KAJO_NATIVE
         /// Ring a real bell. SwiftTerm drops one that comes within 100 ms of the terminal's last.
         func ring(_ session: TerminalSession, then command: String = ":") async throws {
             try await Task.sleep(for: .milliseconds(150))
@@ -275,7 +274,6 @@ extension KajoApp {
         deck.activate(first)
         window.orderFrontRegardless()
         print("PASS Kajo.app: the Dock icon counts the tabs that wait, the open one too while another app is in front or the window is minimized.")
-#endif
 
         // A pane that sets a title and exits stays ended, whichever news arrives last.
         let ending = try openShell(try folder("ending"), workspace: try folder("ending"))

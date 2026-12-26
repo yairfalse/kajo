@@ -1,8 +1,8 @@
 //! Experimental AppKit adapter. One background thread owns this value from
 //! open through drop. Only decoded rows cross into the native view.
 use super::*;
-use crate::Direct;
 use crate::execution::FrameClock;
+use crate::{Direct, wire::RowSet};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::ffi::{CStr, CString, c_char};
@@ -54,11 +54,18 @@ enum Drain {
 
 impl Drain {
     fn read(self, direct: &mut Direct, frames: &mut Frames) -> Result<bool> {
-        frames.packed = false;
+        // A dry turn or an ordinary drain clears the run.
+        let mut run = std::mem::take(&mut frames.packed_reads);
+        let mut observe = |n| {
+            run = if n >= 1024 { run.saturating_add(1) } else { 0 };
+            frames.packed_reads = run;
+        };
         match self {
             Self::One => {
                 let block = direct.pump_block(Duration::ZERO)?;
-                frames.packed = matches!(block, Some(1024..));
+                if let Some(n) = block {
+                    observe(n);
+                }
                 Ok(block.is_some())
             }
             Self::Batch => {
@@ -71,6 +78,7 @@ impl Drain {
                 // a short header or tail alone says little about the rate.
                 let mut tiny = 0;
                 let changed = direct.drain_blocks::<2>(|n| {
+                    observe(n);
                     tiny = if (1..128).contains(&n) { tiny + 1 } else { 0 };
                 })?;
                 if tiny >= 8 {
@@ -111,7 +119,9 @@ impl Source {
                     && !replies
                     && (0..libc::FD_SETSIZE as RawFd).contains(&wake)
                 {
-                    return wait_for_input(wake, frames.stream_wait());
+                    let pty =
+                        (frames.packed_reads >= Frames::PACKED_RUN).then(|| e.master.as_raw_fd());
+                    return wait_for_input(wake, frames.stream_wait(), pty);
                 }
                 (
                     e.master.as_raw_fd(),
@@ -195,24 +205,36 @@ impl Source {
 
 // Darwin poll takes whole milliseconds. Watch the queue edge (or its
 // closure) without consuming the byte owned by PaneWorker.
-fn wait_for_input(wake: RawFd, delay: Duration) -> Result<Drain> {
+// A packed stream can refill before the timeout. Watch its master too,
+// unless the descriptor needs the ordinary timed path outside fd_set.
+fn wait_for_input(wake: RawFd, delay: Duration, pty: Option<RawFd>) -> Result<Drain> {
     assert!((0..libc::FD_SETSIZE as RawFd).contains(&wake));
+    let pty = pty.filter(|fd| (0..libc::FD_SETSIZE as RawFd).contains(fd));
     let mut timeout = libc::timeval {
         tv_sec: 0,
         tv_usec: delay.subsec_micros() as _,
     };
-    // SAFETY: the borrowed descriptor fits fd_set and remains open
-    // on this worker. Both output buffers live until select returns.
+    // SAFETY: all watched descriptors fit fd_set and remain open
+    // on this worker. Inspect the returned set only on success.
     let n = unsafe {
         let mut read: libc::fd_set = std::mem::zeroed();
         libc::FD_SET(wake, &mut read);
-        libc::select(
-            wake + 1,
+        let mut highest = wake;
+        if let Some(fd) = pty {
+            libc::FD_SET(fd, &mut read);
+            highest = highest.max(fd);
+        }
+        let n = libc::select(
+            highest + 1,
             &mut read,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             &mut timeout,
-        )
+        );
+        if n > 0 && !libc::FD_ISSET(wake, &read) {
+            return Ok(Drain::Burst);
+        }
+        n
     };
     if n < 0 {
         let e = std::io::Error::last_os_error();
@@ -244,7 +266,7 @@ enum Damage {
 // The engine retains damage until present(); never drop a decoded delta.
 #[derive(Default)]
 struct Frames {
-    packed: bool,
+    packed_reads: u8,
     output_turns: u8,
     last_output: Option<Instant>,
     batch_after: Option<Instant>,
@@ -254,11 +276,15 @@ struct Frames {
     // pull one more projection forward, without waking a quiet PTY.
     recheck: Option<Instant>,
     reserve_draw: bool,
-    last_activity: (u64, u16),
+    last_activity: (RowSet, u16),
     late_check: Option<Instant>,
 }
 
 impl Frames {
+    // A paced write can also start with a full KiB. Waking immediately
+    // for its short tail defeats batching. Require sustained full reads
+    // before watching the PTY, but shorten the timer after just one.
+    const PACKED_RUN: u8 = 16;
     const BATCH: Duration = Duration::from_micros(50);
     const FRAME: Duration = FrameClock::FRAME;
 
@@ -284,10 +310,10 @@ impl Frames {
     }
 
     // Darwin often delivers a backlogged PTY in 1 KiB chunks. Use that
-    // as a hint for just the next timed read, not a capacity or EOF rule.
+    // as a scheduling hint, not a capacity or EOF rule.
     // Keep the full batch margin when deciding whether the wait fits.
     fn stream_wait(&self) -> Duration {
-        if self.packed {
+        if self.packed_reads > 0 {
             // A zero timeout can outrun the writer, forcing a dry read
             // and another poll. Still give it a chance to refill.
             Duration::from_micros(5)
@@ -306,16 +332,18 @@ impl Frames {
     // A repeating partial repaint suggests the same stream is still
     // scrolling. A changed footprint is not an echo acknowledgement,
     // but it's a reason to stop spending extra frames on this write.
-    fn presented(&mut self, now: Instant, rows: u64, height: u16, cursor: u16) -> bool {
+    fn presented(&mut self, now: Instant, rows: RowSet, height: u16, cursor: u16) -> bool {
         // A cut between text and newline can include the cursor's row
         // or leave it blank. Compare activity, not the exact paint list.
         // A moving cursor damages both its old and new rows; require
         // a stable cursor row too, even if those two dirty bits repeat.
-        let cursor_bit = 1u64 << cursor;
-        let rows = rows | cursor_bit;
+        let mut cursor_row = RowSet::default();
+        cursor_row.insert(cursor);
+        let mut rows = rows;
+        rows.insert(cursor);
         let activity = (rows, cursor);
         let previous = std::mem::replace(&mut self.last_activity, activity);
-        if activity != previous || rows == cursor_bit || rows == (1u64 << height) - 1 {
+        if activity != previous || rows == cursor_row || rows == RowSet::first(height) {
             self.late_check = None;
         }
         // Scheduling is not delivery: another write can replace next
@@ -583,6 +611,7 @@ impl Pane {
         let mut exit = None;
         let mut reaped = false;
         let mut title_changed = false;
+        let mut rang = false;
         let mut reserve_late = false;
         let (pid, shape, ended, m) = match source {
             Source::Local(d) => {
@@ -641,6 +670,7 @@ impl Pane {
                 exit = status.and_then(|s| s.code());
                 let pid = if status.is_none() { d.pid() } else { 0 };
                 let shape = d.desktop().term.pointer()?;
+                rang = d.take_bell();
                 let title = d.desktop().term.title()?;
                 if title != self.title {
                     self.title = title.into_owned();
@@ -707,6 +737,9 @@ impl Pane {
         }
         if title_changed {
             event["title"] = self.title.as_str().into();
+        }
+        if rang {
+            event["bell"] = true.into();
         }
         // Private direct-view hint. This frame was due during the write,
         // before we've had a chance to gather the response.
@@ -797,6 +830,14 @@ unsafe extern "C" fn kajo_pane_close(p: *mut Pane) {
 mod tests {
     use super::*;
 
+    fn rows(mask: u64) -> RowSet {
+        let mut set = RowSet::default();
+        for y in (0..64).filter(|y| mask & (1 << y) != 0) {
+            set.insert(y);
+        }
+        set
+    }
+
     fn shell(script: &str) -> Result<Direct> {
         let mut cmd = Command::new("/bin/sh");
         cmd.args(["-c", script]);
@@ -824,6 +865,68 @@ mod tests {
         producer.set_nonblocking(true)?;
         d.desktop().master = std::os::fd::OwnedFd::from(master).into();
         Ok((d, producer))
+    }
+
+    #[test]
+    fn a_packed_stream_wakes_for_output_but_gives_the_queue_priority() -> Result<()> {
+        let (direct, producer) = block_source()?;
+        let mut source = Source::Local(Box::new(direct));
+        let (mut reader, mut writer) = UnixStream::pair()?;
+        reader.set_nonblocking(true)?;
+        let wake = reader.as_raw_fd();
+        let mut frames = Frames {
+            output_turns: 4,
+            damage: Damage::Output,
+            clock: FrameClock {
+                next: Some(Instant::now() + Duration::from_secs(5)),
+            },
+            ..Frames::default()
+        };
+        assert_eq!(source.wait(wake, false, &frames)?, Drain::One);
+        assert_eq!(
+            wait_for_input(wake, frames.stream_wait(), Some(libc::FD_SETSIZE as RawFd))?,
+            Drain::One
+        );
+        // A paced write can arrive as a full block plus a short tail.
+        // The tail must break the run, even just before the threshold.
+        let run = [1024; Frames::PACKED_RUN as usize];
+        for size in run.into_iter().skip(1).chain([128]).chain(run) {
+            producer.send(&[b'a'; 1024][..size])?;
+            let drain = source.wait(wake, false, &frames)?;
+            assert_eq!(drain, Drain::One);
+            let Source::Local(d) = &mut source else {
+                unreachable!()
+            };
+            assert!(drain.read(d, &mut frames)?);
+        }
+        assert_eq!(source.wait(wake, false, &frames)?, Drain::One);
+        producer.send(&[b'a'; 1024])?;
+        let drain = source.wait(wake, false, &frames)?;
+        assert_eq!(drain, Drain::Burst);
+        let Source::Local(d) = &mut source else {
+            unreachable!()
+        };
+        assert!(drain.read(d, &mut frames)?);
+        assert!(frames.packed_reads >= Frames::PACKED_RUN);
+        producer.send(b"tail")?;
+        writer.write_all(b"x")?;
+        assert_eq!(source.wait(wake, false, &frames)?, Drain::Full);
+        let mut edge = [0];
+        reader.read_exact(&mut edge)?;
+        assert_eq!(edge, *b"x");
+        let drain = source.wait(wake, false, &frames)?;
+        assert_eq!(drain, Drain::Burst);
+        let Source::Local(d) = &mut source else {
+            unreachable!()
+        };
+        assert!(drain.read(d, &mut frames)?);
+        assert_eq!(frames.packed_reads, 0);
+        producer.send(b"more")?;
+        assert_eq!(source.wait(wake, false, &frames)?, Drain::One);
+        frames.packed_reads = Frames::PACKED_RUN;
+        writer.shutdown(std::net::Shutdown::Write)?;
+        assert_eq!(source.wait(wake, false, &frames)?, Drain::Full);
+        Ok(())
     }
 
     #[test]
@@ -908,9 +1011,9 @@ mod tests {
 
     #[test]
     fn only_a_streaming_timeout_limits_reads_and_leaves_the_queue_edge_alone() -> Result<()> {
-        for packed in [false, true] {
+        for packed_reads in [0, Frames::PACKED_RUN] {
             let frames = Frames {
-                packed,
+                packed_reads,
                 ..Frames::default()
             };
             check_queue_edge(frames.stream_wait())?;
@@ -921,16 +1024,22 @@ mod tests {
     fn check_queue_edge(delay: Duration) -> Result<()> {
         let (mut reader, mut writer) = UnixStream::pair()?;
         reader.set_nonblocking(true)?;
-        assert_eq!(wait_for_input(reader.as_raw_fd(), delay)?, Drain::One);
+        assert_eq!(wait_for_input(reader.as_raw_fd(), delay, None)?, Drain::One);
         writer.write_all(b"x")?;
-        assert_eq!(wait_for_input(reader.as_raw_fd(), delay)?, Drain::Full);
+        assert_eq!(
+            wait_for_input(reader.as_raw_fd(), delay, None)?,
+            Drain::Full
+        );
         let mut edge = [0];
         reader.read_exact(&mut edge)?;
         assert_eq!(&edge, b"x");
         // A concurrent fork can hold a duplicate until exec. Signal EOF
         // on the socket itself rather than depending on the last close.
         writer.shutdown(std::net::Shutdown::Write)?;
-        assert_eq!(wait_for_input(reader.as_raw_fd(), delay)?, Drain::Full);
+        assert_eq!(
+            wait_for_input(reader.as_raw_fd(), delay, None)?,
+            Drain::Full
+        );
         assert_eq!(reader.read(&mut edge)?, 0);
         Ok(())
     }
@@ -1167,20 +1276,20 @@ mod tests {
         ] {
             let mut frames = Frames::default();
             assert!(frames.ready(t, true, false));
-            assert!(!frames.presented(t, before, 3, 2));
+            assert!(!frames.presented(t, rows(before), 3, 2));
             assert!(!frames.ready(t, true, false));
             assert!(!frames.after_write(write, true));
             for us in [250, 700] {
                 assert!(frames.ready(at(us), true, false));
-                assert!(!frames.presented(at(us), first, 3, 2));
+                assert!(!frames.presented(at(us), rows(first), 3, 2));
             }
             assert!(frames.ready(at(2000), true, false));
-            assert_eq!(frames.presented(at(2000), check, 3, 2), late);
+            assert_eq!(frames.presented(at(2000), rows(check), 3, 2), late);
             assert_eq!(frames.timeout(at(2000), 500), 500);
             assert!(!frames.ready(at(5499), true, false));
             assert_eq!(frames.ready(at(5500), true, false), late);
             if late {
-                assert!(!frames.presented(at(5500), check, 3, 2));
+                assert!(!frames.presented(at(5500), rows(check), 3, 2));
                 assert!(!frames.ready(at(13499), true, false));
                 assert!(frames.ready(at(13500), false, false));
             }
@@ -1192,7 +1301,7 @@ mod tests {
         let t = Instant::now();
         let mut frames = Frames::default();
         assert!(frames.ready(t, true, false));
-        assert!(!frames.presented(t, 0b110, 3, 1));
+        assert!(!frames.presented(t, rows(0b110), 3, 1));
         assert!(!frames.ready(t, true, false));
         let write = t + Duration::from_millis(1);
         assert!(!frames.after_write(write, true));
@@ -1200,7 +1309,7 @@ mod tests {
         for (us, cursor) in [(250, 2), (700, 1), (2000, 2)] {
             let now = write + Duration::from_micros(us);
             assert!(frames.ready(now, true, false));
-            assert!(!frames.presented(now, 0b110, 3, cursor));
+            assert!(!frames.presented(now, rows(0b110), 3, cursor));
         }
         assert!(!frames.ready(write + Duration::from_micros(5500), true, false));
     }
@@ -1212,12 +1321,12 @@ mod tests {
         for (pending, second) in [(false, 2100), (true, 2100), (true, 4500)] {
             let mut frames = Frames::default();
             assert!(frames.ready(t, true, false));
-            assert!(!frames.presented(t, 0b110, 3, 2));
+            assert!(!frames.presented(t, rows(0b110), 3, 2));
             assert!(!frames.ready(t, true, false));
             assert!(!frames.after_write(at(0), true));
             for us in [250, 700, 2000] {
                 assert!(frames.ready(at(us), true, false));
-                assert_eq!(frames.presented(at(us), 0b110, 3, 2), us == 2000);
+                assert_eq!(frames.presented(at(us), rows(0b110), 3, 2), us == 2000);
             }
             if pending {
                 assert!(!frames.ready(at(second - 1), true, false));
@@ -1225,15 +1334,15 @@ mod tests {
             assert!(!frames.after_write(at(second), true));
             for us in [second + 250, second + 700] {
                 assert!(frames.ready(at(us), true, false));
-                frames.presented(at(us), 0b110, 3, 2);
+                frames.presented(at(us), rows(0b110), 3, 2);
             }
             if pending && second == 2100 {
                 assert!(frames.ready(at(4100), true, false));
-                frames.presented(at(4100), 0b110, 3, 2);
+                frames.presented(at(4100), rows(0b110), 3, 2);
             }
             assert!(!frames.ready(at(5499), true, false));
             assert!(frames.ready(at(5500), false, false));
-            assert!(!frames.presented(at(5500), 0b110, 3, 2));
+            assert!(!frames.presented(at(5500), rows(0b110), 3, 2));
             if second == 4500 {
                 // A late frame for the first key can precede the second echo.
                 assert!(frames.reserve_draw);
@@ -1616,6 +1725,23 @@ mod tests {
         assert!(draw(b"running")?.get("title").is_none());
         assert_eq!(draw("\x1b]2;界\x1b\\".as_bytes())?["title"], "界");
         assert_eq!(draw(b"\x1bc")?["title"], "");
+        Ok(())
+    }
+
+    #[test]
+    fn a_direct_frame_reports_the_bell_once() -> Result<()> {
+        let mut pane = pane(shell("exec cat")?);
+        let mut draw = |text: &[u8]| -> Result<Value> {
+            let Source::Local(d) = pane.source.as_mut().unwrap() else {
+                unreachable!()
+            };
+            d.desktop().feed(text);
+            Ok(pane.step(-1, Some(Action::Size(40, 12)))?.unwrap())
+        };
+        // The end of a title is not a bell.
+        assert!(draw(b"\x1b]0;build\x07")?.get("bell").is_none());
+        assert_eq!(draw(b"\x07\x07")?["bell"], true);
+        assert!(draw(b"running")?.get("bell").is_none());
         Ok(())
     }
 

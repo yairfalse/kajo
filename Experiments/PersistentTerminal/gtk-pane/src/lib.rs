@@ -2,6 +2,7 @@
 //! A pane is one widget. Its caller owns the window, the main loop and what a finish means.
 use gtk::{gdk, glib, pango, prelude::*};
 use kajo_client_core::view::PaintedRow;
+use kajo_client_core::wire::{HOSTED_LIMIT, LOCAL_LIMIT};
 use kajo_host::{Direct, Hosted, PaneFrame as Frame, ROW};
 #[cfg(feature = "wayland-preview")]
 mod preview;
@@ -3503,11 +3504,12 @@ fn open(source: Source, notify: impl Fn(Event) + 'static) -> Result<Pane> {
     }
     let owner = std::thread::spawn(move || run(source, rx, output, socket));
     let sender = tx.clone();
+    let limit = if hosted { HOSTED_LIMIT } else { LOCAL_LIMIT };
     let size = Cell::new((0, 0));
     area.connect_resize(move |_, width, height| {
         let next = (
-            (width / w).clamp(10, 160) as u16,
-            (height / h).clamp(2, 60) as u16,
+            (width / w).clamp(10, limit[0].into()) as u16,
+            (height / h).clamp(2, limit[1].into()) as u16,
         );
         if size.replace(next) != next {
             sender.offer(Input::Resize(next.0, next.1));
