@@ -113,7 +113,10 @@ extension KajoApp {
         guard model.resultVisible, model.inspector?.title == "JSON" else {
             throw KajoError("Closing Git History did not reveal the waiting publication.")
         }
-        model.hideResult()
+        guard model.graph == nil, model.pluginPages.isEmpty, model.pluginTicket == nil else {
+            throw KajoError("Closing Git History left its pages or its program behind.")
+        }
+        model.backToTerminal()
         guard window.firstResponder === peer.surface, model.terminals.active === peer else {
             throw KajoError("Closing the published JSON did not refocus its sending pane.")
         }
@@ -146,13 +149,14 @@ extension KajoApp {
         }
         model.terminals.focusOtherPane()
         guard model.terminals.active !== origin else { throw KajoError("The other pane did not take focus.") }
-        model.hideResult()
+        model.backToTerminal()
         guard try await waitFor({ !model.resultVisible && window.firstResponder === origin.surface }) else {
             throw KajoError("Closing the inspector did not return focus to the pane that opened it.")
         }
         print("PASS Kajo.app: Git History and review retain their originating pane inside a live split.")
         print("PASS Kajo.app: Git History opened; Review Changes replaced it without changing tabs.")
         try await verifyReturn(origin: origin, linked: linked, directory: directory, window: window)
+        try await verifyWorkshop(origin: origin, directory: directory, window: window)
         if let reference = ProcessInfo.processInfo.environment["KAJO_GIT_PROBE_RESULT"] {
             let workspace = origin.workspaceKey
             let worktree = try Workspace.resolveWorktree(URL(fileURLWithPath: workspace))
@@ -201,13 +205,13 @@ extension KajoApp {
             guard model.pluginVisible, !model.resultVisible else {
                 throw KajoError("Opening a saved result displaced the Git graph.")
             }
-            model.closePlugin()
+            model.backToTerminal()
             guard model.resultVisible,
                   model.inspector?.text.contains("Published diagnostic: Test diagnostic") == true,
                   window.firstResponder === origin.surface else {
                 throw KajoError("Closing Git Graph did not reveal the saved diagnostic and restore shell focus.")
             }
-            model.hideResult()
+            model.backToTerminal()
             print("PASS Kajo.app: a saved diagnostic waited for Git Graph and appeared without stealing shell focus.")
         }
         try Plugins.add(id: "setup-echo", name: "Setup Echo", executable: "/bin/echo",
@@ -297,11 +301,11 @@ extension KajoApp {
         }.value
         model.terminals.dismissAttention(newestSource, workspace: workspace)
         guard origin.pending == nil else { throw KajoError("Dismissing current attention left a live badge.") }
-        model.closeReturn()
+        model.backToTerminal()
         guard model.returnTarget == nil, window.firstResponder === origin.surface else {
             throw KajoError("Closing Return did not restore its terminal focus.")
         }
-        model.hideResult()
+        model.backToTerminal()
         model.toggleReturn()
         guard let refreshedTarget = model.returnTarget,
               let other = model.returnShells(in: workspace).first(where: { $0.id != origin.id }),
@@ -347,7 +351,7 @@ extension KajoApp {
         guard ended, !model.returnShells(in: workspace).contains(where: { $0.id == other.id }) else {
             throw KajoError("An observed exit was not recorded or its pane was still presented as live.")
         }
-        model.hideResult()
+        model.backToTerminal()
         model.terminals.activate(origin)
         model.terminals.focus()
         print("PASS Kajo.app: dismissing older attention preserved the newer badge; dismissing the current request cleared it.")
@@ -355,5 +359,39 @@ extension KajoApp {
         print("PASS Kajo.app: Return includes Git counts and can focus another live pane without replacing its PTY.")
         print("PASS Kajo.app: jumping from Return revealed the deferred untagged publication without moving terminal focus.")
         print("PASS Kajo.app: Return uses the stable workspace, stores tagged publications and attention only, and leaves keyboard focus with the shell.")
+    }
+
+    /// A result that waits behind Workshop is still there after you review
+    /// changes in between, and Back to Terminal closes each view in turn.
+    private func verifyWorkshop(origin: TerminalSession, directory: URL, window: NSWindow) async throws {
+        model.toggleWorkshop()
+        guard model.visible, window.firstResponder === origin.surface else {
+            throw KajoError("Workshop did not open beside the focused shell.")
+        }
+        try await Task.detached {
+            try LocalTransport.publish(Request(kind: .json, value: "{\"marker\":\"behind-workshop\"}"), directory: directory)
+        }.value
+        guard model.visible, !model.resultVisible,
+              model.status == "JSON received. Close the current view to see it." else {
+            throw KajoError("A publication took over Workshop instead of waiting. Status: \(model.status)")
+        }
+        model.review()
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while model.busy && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(25)) }
+        guard model.resultVisible, !model.visible, model.inspector?.title == "Worktree changes" else {
+            throw KajoError("Review Changes did not replace Workshop.")
+        }
+        model.builtinActions["builtin.back-to-terminal"]?()
+        guard model.resultVisible,
+              model.inspector?.tree?.children.first(where: { $0.key == "marker" })?.value == "behind-workshop" else {
+            throw KajoError("The publication that waited behind Workshop was lost after Review Changes.")
+        }
+        model.toggleWorkshop()
+        guard model.visible, !model.resultVisible else { throw KajoError("Workshop did not replace the result.") }
+        model.builtinActions["builtin.back-to-terminal"]?()
+        guard model.side.open == nil, window.firstResponder === origin.surface else {
+            throw KajoError("Back to Terminal did not close Workshop.")
+        }
+        print("PASS Kajo.app: a publication waited behind Workshop, survived Review Changes and appeared; Back to Terminal closed Workshop.")
     }
 }

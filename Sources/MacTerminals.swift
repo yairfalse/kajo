@@ -597,6 +597,10 @@ final class TerminalDeck: ObservableObject {
         if let view = deck({ try DeckModel.activate(session.paneID) }) { show(view) }
     }
 
+    func activate(pane id: UInt64) {
+        if let session = byPane[id] { activate(session) }
+    }
+
     var liveWorkspaceRoots: [String] { view.live_roots }
 
     @discardableResult

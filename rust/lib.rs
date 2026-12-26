@@ -12,6 +12,7 @@ pub mod plugin;
 pub mod preferences;
 mod process;
 pub mod repositories;
+pub mod side;
 pub mod theme;
 pub mod transport;
 pub mod workbench;

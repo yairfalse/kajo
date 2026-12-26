@@ -1,9 +1,7 @@
 //! The Workshop side panel: projects, registered worktrees and the inspector.
 
-use crate::terminal::Deck;
-use gtk::{glib, prelude::*};
-use kajo::{JsonNode, Result, ViewData};
-use std::cell::RefCell;
+use gtk::prelude::*;
+use kajo::{JsonNode, ViewData};
 
 use crate::ui::{button, safe};
 use crate::workspace_state::State;
@@ -45,10 +43,9 @@ pub(crate) fn refresh_worktrees(
 pub(crate) struct Inspector {
     title: gtk::Label,
     stack: gtk::Stack,
-    text: gtk::TextView,
+    pub(crate) text: gtk::TextView,
     tree: gtk::TreeStore,
     tree_view: gtk::TreeView,
-    origin: RefCell<Option<glib::WeakRef<gtk::Widget>>>,
 }
 
 impl Inspector {
@@ -87,13 +84,10 @@ impl Inspector {
             text,
             tree,
             tree_view,
-            origin: RefCell::new(None),
         }
     }
 
-    pub(crate) fn present(&self, view: &ViewData, origin: Option<&gtk::Widget>) {
-        self.origin
-            .replace(origin.map(|terminal| terminal.downgrade()));
+    pub(crate) fn present(&self, view: &ViewData) {
         let title = safe(&view.title);
         self.title.set_text(&title);
         self.title.set_tooltip_text(Some(&title));
@@ -106,18 +100,6 @@ impl Inspector {
             self.stack.set_visible_child_name("tree");
         } else {
             self.stack.set_visible_child_name("text");
-        }
-    }
-
-    pub(crate) fn dismiss(&self, panel: &gtk::Box, deck: &Deck) {
-        panel.set_visible(false);
-        if !self
-            .origin
-            .take()
-            .and_then(|origin| origin.upgrade())
-            .is_some_and(|origin| deck.activate(&origin))
-        {
-            deck.focus();
         }
     }
 
@@ -256,28 +238,6 @@ impl Panel {
             back,
             inspector,
             status,
-        }
-    }
-
-    /// Hide the panel and give focus back to the pane it was opened from.
-    pub(crate) fn dismiss(&self, deck: &Deck) {
-        self.inspector.dismiss(&self.layout, deck);
-    }
-
-    /// Show a finished workbench view, or say why there is none.
-    pub(crate) fn show(
-        &self,
-        result: std::thread::Result<Result<ViewData>>,
-        origin: Option<&gtk::Widget>,
-    ) {
-        match result {
-            Ok(Ok(view)) => {
-                self.status.set_text(&safe(&view.title));
-                self.inspector.present(&view, origin);
-                self.layout.set_visible(true);
-            }
-            Ok(Err(error)) => self.status.set_text(&safe(&error.to_string())),
-            Err(_) => self.status.set_text("The command could not finish."),
         }
     }
 }

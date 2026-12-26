@@ -4,6 +4,7 @@
 use crate::terminal::SourceRoute;
 use gtk::{glib, prelude::*};
 use kajo::attention::{issue_attention_token, AttentionSignal};
+use kajo::deck::PaneId;
 use kajo::{context, inspect, transport::Server, Error, Result, Selection, ViewData, Workspace};
 use std::{
     cell::Cell,
@@ -15,13 +16,17 @@ use std::{
     time::Duration,
 };
 
-pub(crate) type PublicationAck = mpsc::Sender<(Option<SourceRoute>, ViewData)>;
+/// Answers a publisher with the terminal it published from, for Return.
+pub(crate) type PublicationAck = mpsc::Sender<Option<SourceRoute>>;
 
 pub(crate) enum Event {
     Ready(PathBuf, Workspace),
     Attention(AttentionSignal, String, mpsc::Sender<Result<SourceRoute>>),
     ReviewOrigin(AttentionSignal, String, mpsc::Sender<Result<SourceRoute>>),
-    Present(ViewData, Option<String>, Option<PublicationAck>),
+    /// A tool published a result, from the pane the token names.
+    Publish(Arc<ViewData>, Option<String>, PublicationAck),
+    /// The person asked for a result, from this pane.
+    Show(Arc<ViewData>, Option<PaneId>),
     Worktree(String, Result<String>),
     Status(String),
 }
@@ -134,12 +139,12 @@ pub(crate) fn serve_publications(
                 }
                 return Ok(());
             }
-            let view = inspect(&request)?;
+            let view = Arc::new(inspect(&request)?);
             let (ack, applied) = mpsc::channel();
             publisher
-                .send(Event::Present(view, request.pane, Some(ack)))
+                .send(Event::Publish(view.clone(), request.pane, ack))
                 .map_err(|_| Error::new("Kajo is closing."))?;
-            let (route, view) = applied
+            let route = applied
                 .recv()
                 .map_err(|_| Error::new("Kajo did not install the inspection."))?;
             if let Some((workspace, source)) = route {
