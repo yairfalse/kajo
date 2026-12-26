@@ -481,7 +481,6 @@ fn trial(d: D, app: &str, base: &Path, round: usize, kind: u8, flood: bool) -> R
     drop(legacy);
     Ok(())
 }
-/// Open a second tab through the command palette and time it, then its key echo.
 /// The app on the private X display. Without this GTK prefers Wayland, and in a
 /// Wayland session the window opens on the person's own desktop.
 fn private(app: &str) -> Command {
@@ -489,6 +488,7 @@ fn private(app: &str) -> Command {
     c.env("GDK_BACKEND", "x11").env_remove("WAYLAND_DISPLAY");
     c
 }
+/// Open a second tab through the command palette and time it, then its key echo.
 fn tab_trial(d: D, app: &str, base: &Path, round: usize, name: &str, title: &str) -> R<()> {
     let root = base.join(format!("{name}{round}"));
     fs::DirBuilder::new().mode(0o700).create(&root)?;
