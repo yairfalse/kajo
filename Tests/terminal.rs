@@ -106,31 +106,38 @@ fn keys(args: &[&str]) {
 
 /// A Russian keyboard, with a U.S. one set up behind it, until this is dropped.
 /// Press its keys by number: xdotool changes the layout to find a letter.
-struct RussianKeyboard;
+/// Keeps the layout and variant to put back.
+struct RussianKeyboard([String; 2]);
 
 impl RussianKeyboard {
     fn new() -> Self {
-        layout("ru,us");
-        Self
+        let before = keyboard();
+        set_keyboard(["ru,us", ""]);
+        // An X server without other clients forgets it at once, and says nothing.
+        assert_eq!(keyboard(), ["ru,us", ""], "the display kept its keyboard");
+        Self(before)
     }
 }
 
 impl Drop for RussianKeyboard {
     fn drop(&mut self) {
-        layout("us");
+        set_keyboard([&self.0[0], &self.0[1]]);
     }
 }
 
-fn layout(name: &str) {
-    let run = |args: &[&str]| Command::new("setxkbmap").args(args).output();
-    run(&["-layout", name]).expect("install setxkbmap");
-    // An X server without other clients forgets it at once, and says nothing.
-    let now = String::from_utf8(run(&["-query"]).unwrap().stdout).unwrap();
-    assert!(
-        now.lines()
-            .any(|line| line.split_whitespace().eq(["layout:", name])),
-        "the test display did not take the {name} keyboard: {now}"
-    );
+fn keyboard() -> [String; 2] {
+    let query = Command::new("setxkbmap").arg("-query").output();
+    let text = String::from_utf8(query.expect("install setxkbmap").stdout).unwrap();
+    ["layout:", "variant:"].map(|name| {
+        let value = text.lines().find_map(|line| line.strip_prefix(name));
+        value.unwrap_or_default().trim().to_owned()
+    })
+}
+
+fn set_keyboard([layout, variant]: [&str; 2]) {
+    let _ = Command::new("setxkbmap")
+        .args(["-layout", layout, "-variant", variant])
+        .status();
 }
 
 /// Type text and press Return. Not `--clearmodifiers`: it restores the
