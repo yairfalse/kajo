@@ -1,0 +1,305 @@
+minute,kind,rss_kib,footprint_kib,cpu_ms,idle_wakeups,interrupt_wakeups
+0.0,idle / no viewer,2896,1408,2.7,0,6
+0.0,idle / one viewer,3152,1648,3.0,0,6
+0.0,a line a second / one viewer,3232,1696,4.2,0,4
+0.0,a line a second / stalled viewer,3184,1664,3.9,0,6
+1.0,idle / no viewer,2896,1408,2.8,1,12
+1.0,idle / one viewer,3152,1648,3.1,1,12
+1.0,a line a second / one viewer,3408,1856,12.1,0,63
+1.0,a line a second / stalled viewer,3280,1744,6.8,0,66
+2.0,idle / no viewer,2896,1408,2.9,1,18
+2.0,idle / one viewer,3152,1648,3.2,1,18
+2.0,a line a second / one viewer,3456,1904,21.5,2,122
+2.0,a line a second / stalled viewer,3312,1776,9.7,3,125
+3.0,idle / no viewer,2336,1408,3.0,1,24
+3.0,idle / one viewer,2880,1648,3.3,2,24
+3.0,a line a second / one viewer,3040,1936,30.1,2,181
+3.0,a line a second / stalled viewer,3072,1824,12.1,3,184
+4.0,idle / no viewer,2336,1408,3.1,1,30
+4.0,idle / one viewer,2880,1648,3.4,2,30
+4.0,a line a second / one viewer,3072,1968,36.6,2,241
+4.0,a line a second / stalled viewer,3104,1856,14.0,3,244
+5.0,idle / no viewer,2336,1408,3.2,1,36
+5.0,idle / one viewer,2880,1648,3.5,2,36
+5.0,a line a second / one viewer,3120,2016,45.5,5,300
+5.0,a line a second / stalled viewer,3136,1888,16.6,6,303
+6.0,idle / no viewer,2336,1408,3.3,1,42
+6.0,idle / one viewer,2016,1648,3.5,2,42
+6.0,a line a second / one viewer,3040,2048,52.6,5,360
+6.0,a line a second / stalled viewer,2656,1920,18.7,6,363
+7.0,idle / no viewer,2336,1408,3.4,1,48
+7.0,idle / one viewer,2016,1648,3.6,2,48
+7.0,a line a second / one viewer,3072,2080,59.6,5,419
+7.0,a line a second / stalled viewer,2688,1952,20.8,6,422
+8.0,idle / no viewer,2336,1408,3.5,1,54
+8.0,idle / one viewer,2016,1648,3.7,2,54
+8.0,a line a second / one viewer,3120,2128,67.0,5,479
+8.0,a line a second / stalled viewer,2720,1984,22.8,6,482
+9.0,idle / no viewer,2336,1408,3.5,1,60
+9.0,idle / one viewer,2016,1648,3.7,2,60
+9.0,a line a second / one viewer,3168,2176,73.8,5,538
+9.0,a line a second / stalled viewer,2768,2032,24.8,8,541
+10.0,idle / no viewer,2336,1408,3.6,1,66
+10.0,idle / one viewer,2016,1648,3.8,2,66
+10.0,a line a second / one viewer,3232,2240,82.4,5,597
+10.0,a line a second / stalled viewer,2864,2112,27.4,8,600
+11.0,idle / no viewer,2336,1408,3.7,1,72
+11.0,idle / one viewer,2016,1648,3.9,2,72
+11.0,a line a second / one viewer,3280,2288,89.8,5,656
+11.0,a line a second / stalled viewer,2896,2144,29.6,8,658
+12.0,idle / no viewer,2336,1408,3.8,1,78
+12.0,idle / one viewer,2016,1648,4.0,2,78
+12.0,a line a second / one viewer,3312,2320,96.6,5,716
+12.0,a line a second / stalled viewer,2944,2192,31.7,8,718
+13.0,idle / no viewer,2336,1408,3.8,1,84
+13.0,idle / one viewer,2016,1648,4.1,2,84
+13.0,a line a second / one viewer,3344,2352,102.8,6,775
+13.0,a line a second / stalled viewer,2976,2224,33.6,8,777
+14.0,idle / no viewer,2336,1408,3.9,1,90
+14.0,idle / one viewer,2016,1648,4.2,2,90
+14.0,a line a second / one viewer,3376,2384,109.7,9,834
+14.0,a line a second / stalled viewer,3008,2256,35.9,11,837
+15.0,idle / no viewer,2336,1408,4.0,1,96
+15.0,idle / one viewer,2016,1648,4.2,2,96
+15.0,a line a second / one viewer,3424,2432,116.5,10,894
+15.0,a line a second / stalled viewer,3056,2304,38.0,11,896
+16.0,idle / no viewer,2336,1408,4.0,1,102
+16.0,idle / one viewer,2016,1648,4.3,2,102
+16.0,a line a second / one viewer,3456,2464,122.7,10,953
+16.0,a line a second / stalled viewer,3088,2336,40.1,11,955
+17.0,idle / no viewer,2336,1408,4.1,1,108
+17.0,idle / one viewer,2016,1648,4.4,3,108
+17.0,a line a second / one viewer,3488,2496,130.2,11,1012
+17.0,a line a second / stalled viewer,3120,2368,42.4,13,1015
+18.0,idle / no viewer,2336,1408,4.2,1,114
+18.0,idle / one viewer,2016,1648,4.4,3,114
+18.0,a line a second / one viewer,3536,2544,136.7,11,1072
+18.0,a line a second / stalled viewer,3168,2416,44.4,13,1074
+19.0,idle / no viewer,2336,1408,4.3,1,120
+19.0,idle / one viewer,2016,1648,4.5,3,120
+19.0,a line a second / one viewer,3568,2576,144.4,11,1131
+19.0,a line a second / stalled viewer,3200,2448,46.9,13,1133
+20.0,idle / no viewer,2336,1408,4.4,1,126
+20.0,idle / one viewer,2016,1648,4.6,3,126
+20.0,a line a second / one viewer,3680,2624,150.9,11,1190
+20.0,a line a second / stalled viewer,3312,2496,48.9,13,1192
+21.0,idle / no viewer,2336,1408,4.5,1,132
+21.0,idle / one viewer,2016,1648,4.7,3,132
+21.0,a line a second / one viewer,3680,2624,158.2,14,1250
+21.0,a line a second / stalled viewer,3312,2496,51.0,14,1252
+22.0,idle / no viewer,2336,1408,4.5,1,138
+22.0,idle / one viewer,2016,1648,4.7,3,138
+22.0,a line a second / one viewer,3680,2624,166.0,18,1309
+22.0,a line a second / stalled viewer,3312,2496,53.3,18,1311
+23.0,idle / no viewer,2336,1408,4.6,2,144
+23.0,idle / one viewer,2016,1648,4.8,3,144
+23.0,a line a second / one viewer,3680,2624,174.5,20,1368
+23.0,a line a second / stalled viewer,3312,2496,55.9,20,1371
+24.0,idle / no viewer,2336,1408,4.7,2,150
+24.0,idle / one viewer,2016,1648,4.9,3,150
+24.0,a line a second / one viewer,3680,2624,181.1,20,1427
+24.0,a line a second / stalled viewer,3312,2496,58.0,20,1430
+25.0,idle / no viewer,2336,1408,4.8,2,156
+25.0,idle / one viewer,2016,1648,5.0,4,156
+25.0,a line a second / one viewer,3680,2624,188.2,21,1487
+25.0,a line a second / stalled viewer,3312,2496,60.1,21,1490
+26.0,idle / no viewer,2336,1408,4.8,2,162
+26.0,idle / one viewer,2016,1648,5.1,4,162
+26.0,a line a second / one viewer,3616,2624,195.3,21,1546
+26.0,a line a second / stalled viewer,3168,2480,62.4,21,1549
+27.0,idle / no viewer,1920,1408,4.9,2,168
+27.0,idle / one viewer,1952,1648,5.1,4,168
+27.0,a line a second / one viewer,2656,2608,203.0,22,1605
+27.0,a line a second / stalled viewer,2272,2480,65.0,23,1608
+28.0,idle / no viewer,1584,1408,5.0,2,174
+28.0,idle / one viewer,1616,1648,5.2,4,174
+28.0,a line a second / one viewer,2352,2608,211.9,22,1664
+28.0,a line a second / stalled viewer,1984,2480,67.8,23,1666
+29.0,idle / no viewer,1584,1408,5.1,2,180
+29.0,idle / one viewer,1616,1648,5.3,4,180
+29.0,a line a second / one viewer,2336,2608,219.0,22,1724
+29.0,a line a second / stalled viewer,2000,2480,70.2,23,1726
+30.0,idle / no viewer,1584,1408,5.2,2,186
+30.0,idle / one viewer,1616,1648,5.4,4,186
+30.0,a line a second / one viewer,2768,2608,227.2,22,1783
+30.0,a line a second / stalled viewer,2416,2496,72.7,23,1785
+31.0,idle / no viewer,1584,1408,5.3,2,192
+31.0,idle / one viewer,1616,1648,5.5,4,192
+31.0,a line a second / one viewer,2768,2608,238.2,24,1842
+31.0,a line a second / stalled viewer,2416,2496,75.9,24,1844
+32.0,idle / no viewer,1584,1408,5.4,2,198
+32.0,idle / one viewer,1616,1648,5.7,4,198
+32.0,a line a second / one viewer,2768,2608,247.8,25,1901
+32.0,a line a second / stalled viewer,2416,2496,78.9,24,1903
+33.0,idle / no viewer,1584,1408,5.6,2,204
+33.0,idle / one viewer,1616,1648,5.8,4,204
+33.0,a line a second / one viewer,2768,2608,258.5,25,1960
+33.0,a line a second / stalled viewer,2416,2496,81.8,24,1962
+34.0,idle / no viewer,1584,1408,5.7,2,210
+34.0,idle / one viewer,1616,1648,5.9,4,210
+34.0,a line a second / one viewer,2512,2608,268.9,25,2019
+34.0,a line a second / stalled viewer,2128,2496,85.1,24,2021
+35.0,idle / no viewer,1584,1408,5.8,2,216
+35.0,idle / one viewer,1616,1648,6.1,4,216
+35.0,a line a second / one viewer,2544,2608,280.8,25,2078
+35.0,a line a second / stalled viewer,2176,2496,89.0,24,2080
+36.0,idle / no viewer,1584,1408,5.9,2,222
+36.0,idle / one viewer,1616,1648,6.2,4,222
+36.0,a line a second / one viewer,2576,2608,291.6,25,2137
+36.0,a line a second / stalled viewer,2208,2496,92.6,24,2139
+37.0,idle / no viewer,1584,1408,6.1,2,228
+37.0,idle / one viewer,1616,1648,6.3,4,228
+37.0,a line a second / one viewer,2624,2608,302.2,26,2197
+37.0,a line a second / stalled viewer,2240,2496,95.8,25,2199
+38.0,idle / no viewer,1584,1408,6.2,2,234
+38.0,idle / one viewer,1616,1648,6.4,4,234
+38.0,a line a second / one viewer,2656,2608,309.1,26,2256
+38.0,a line a second / stalled viewer,2288,2496,97.9,25,2258
+39.0,idle / no viewer,1584,1408,6.3,2,240
+39.0,idle / one viewer,1616,1648,6.5,4,240
+39.0,a line a second / one viewer,2688,2608,318.2,28,2315
+39.0,a line a second / stalled viewer,2320,2496,100.9,27,2317
+40.0,idle / no viewer,1584,1408,6.4,2,246
+40.0,idle / one viewer,1616,1648,6.6,4,246
+40.0,a line a second / one viewer,3056,2608,327.2,31,2374
+40.0,a line a second / stalled viewer,2704,2496,104.3,27,2376
+41.0,idle / no viewer,1584,1408,6.5,2,252
+41.0,idle / one viewer,1616,1648,6.7,4,252
+41.0,a line a second / one viewer,3056,2608,336.6,32,2434
+41.0,a line a second / stalled viewer,2704,2496,107.5,28,2436
+42.0,idle / no viewer,1584,1408,6.7,2,258
+42.0,idle / one viewer,1616,1648,6.8,4,258
+42.0,a line a second / one viewer,3056,2608,345.8,36,2493
+42.0,a line a second / stalled viewer,2704,2496,110.3,32,2495
+43.0,idle / no viewer,1584,1408,6.8,2,264
+43.0,idle / one viewer,1616,1648,7.0,4,264
+43.0,a line a second / one viewer,3056,2608,356.5,37,2552
+43.0,a line a second / stalled viewer,2704,2496,113.5,34,2554
+44.0,idle / no viewer,1584,1408,7.0,2,270
+44.0,idle / one viewer,1616,1648,7.1,4,270
+44.0,a line a second / one viewer,3056,2608,366.6,39,2611
+44.0,a line a second / stalled viewer,2704,2496,116.6,35,2613
+45.0,idle / no viewer,1584,1408,7.1,2,276
+45.0,idle / one viewer,1616,1648,7.3,4,276
+45.0,a line a second / one viewer,3056,2608,377.5,40,2670
+45.0,a line a second / stalled viewer,2704,2496,120.1,37,2672
+46.0,idle / no viewer,1584,1408,7.2,2,282
+46.0,idle / one viewer,1616,1648,7.4,4,282
+46.0,a line a second / one viewer,3056,2608,387.7,40,2730
+46.0,a line a second / stalled viewer,2704,2496,123.6,39,2732
+47.0,idle / no viewer,1584,1408,7.3,2,288
+47.0,idle / one viewer,1616,1648,7.5,4,288
+47.0,a line a second / one viewer,3056,2608,399.3,41,2789
+47.0,a line a second / stalled viewer,2704,2496,127.2,40,2791
+48.0,idle / no viewer,1584,1408,7.4,3,294
+48.0,idle / one viewer,1616,1648,7.6,5,294
+48.0,a line a second / one viewer,2720,2624,407.5,43,2849
+48.0,a line a second / stalled viewer,2272,2496,129.7,41,2850
+49.0,idle / no viewer,1584,1408,7.5,3,300
+49.0,idle / one viewer,1616,1648,7.7,5,300
+49.0,a line a second / one viewer,2768,2624,415.7,44,2908
+49.0,a line a second / stalled viewer,2336,2496,132.4,41,2909
+50.0,idle / no viewer,1584,1408,7.6,3,306
+50.0,idle / one viewer,1616,1648,7.8,5,306
+50.0,a line a second / one viewer,2848,2624,424.5,46,2967
+50.0,a line a second / stalled viewer,2480,2496,135.3,42,2968
+51.0,idle / no viewer,1584,1408,7.7,3,312
+51.0,idle / one viewer,1616,1648,7.9,5,312
+51.0,a line a second / one viewer,2848,2624,432.3,46,3027
+51.0,a line a second / stalled viewer,2480,2496,137.5,42,3028
+52.0,idle / no viewer,1584,1408,7.8,3,318
+52.0,idle / one viewer,1616,1648,8.0,5,318
+52.0,a line a second / one viewer,2848,2624,438.8,46,3086
+52.0,a line a second / stalled viewer,2480,2496,139.6,42,3087
+53.0,idle / no viewer,1584,1408,7.9,3,324
+53.0,idle / one viewer,1616,1648,8.0,5,324
+53.0,a line a second / one viewer,2768,2624,447.2,46,3145
+53.0,a line a second / stalled viewer,2336,2496,142.1,42,3146
+54.0,idle / no viewer,1584,1408,8.0,3,330
+54.0,idle / one viewer,1616,1648,8.2,5,330
+54.0,a line a second / one viewer,2768,2624,457.5,46,3204
+54.0,a line a second / stalled viewer,2336,2496,145.1,43,3205
+55.0,idle / no viewer,1584,1408,8.2,3,336
+55.0,idle / one viewer,1616,1648,8.3,5,336
+55.0,a line a second / one viewer,2320,2624,466.4,46,3263
+55.0,a line a second / stalled viewer,1952,2496,147.6,43,3263
+56.0,idle / no viewer,1584,1408,8.3,3,342
+56.0,idle / one viewer,1616,1648,8.5,5,342
+56.0,a line a second / one viewer,2336,2624,473.4,46,3322
+56.0,a line a second / stalled viewer,1968,2496,150.1,43,3323
+57.0,idle / no viewer,1584,1408,8.4,3,348
+57.0,idle / one viewer,1616,1648,8.6,5,348
+57.0,a line a second / one viewer,2384,2624,482.9,46,3381
+57.0,a line a second / stalled viewer,2000,2496,153.1,43,3382
+58.0,idle / no viewer,1584,1408,8.5,3,354
+58.0,idle / one viewer,1616,1648,8.7,5,354
+58.0,a line a second / one viewer,2416,2624,490.6,46,3440
+58.0,a line a second / stalled viewer,2048,2496,155.7,43,3441
+59.0,idle / no viewer,1584,1408,8.6,3,360
+59.0,idle / one viewer,1616,1648,8.8,5,360
+59.0,a line a second / one viewer,2416,2624,499.0,47,3500
+59.0,a line a second / stalled viewer,2048,2496,158.4,43,3500
+60.0,idle / no viewer,1584,1408,8.9,3,366
+60.0,idle / one viewer,1616,1648,9.1,5,366
+60.0,a line a second / one viewer,2320,2624,507.9,47,3559
+60.0,a line a second / stalled viewer,1952,2496,161.7,43,3559
+61.0,idle / no viewer,1584,1408,9.0,3,372
+61.0,idle / one viewer,1616,1648,9.2,5,372
+61.0,a line a second / one viewer,2336,2624,515.6,48,3618
+61.0,a line a second / stalled viewer,1952,2496,164.3,46,3618
+62.0,idle / no viewer,1584,1408,9.0,3,378
+62.0,idle / one viewer,1616,1648,9.2,5,378
+62.0,a line a second / one viewer,2352,2624,522.0,48,3677
+62.0,a line a second / stalled viewer,2000,2496,166.5,46,3678
+63.0,idle / no viewer,1584,1408,9.1,3,384
+63.0,idle / one viewer,1616,1648,9.3,5,384
+63.0,a line a second / one viewer,2384,2624,529.8,48,3737
+63.0,a line a second / stalled viewer,2032,2496,169.0,46,3737
+64.0,idle / no viewer,1584,1408,9.2,3,390
+64.0,idle / one viewer,1616,1648,9.4,5,390
+64.0,a line a second / one viewer,2416,2624,537.7,48,3796
+64.0,a line a second / stalled viewer,2048,2496,171.7,46,3796
+65.0,idle / no viewer,1584,1408,9.3,3,396
+65.0,idle / one viewer,1616,1648,9.5,5,396
+65.0,a line a second / one viewer,2432,2624,544.8,48,3855
+65.0,a line a second / stalled viewer,2080,2496,174.1,46,3856
+66.0,idle / no viewer,1584,1408,9.4,3,402
+66.0,idle / one viewer,1616,1648,9.6,5,402
+66.0,a line a second / one viewer,2448,2624,553.3,48,3914
+66.0,a line a second / stalled viewer,2096,2496,176.8,46,3915
+67.0,idle / no viewer,1584,1408,9.5,3,408
+67.0,idle / one viewer,1616,1648,9.7,5,408
+67.0,a line a second / one viewer,2480,2624,560.8,49,3974
+67.0,a line a second / stalled viewer,2112,2496,179.3,46,3974
+68.0,idle / no viewer,1584,1408,9.6,4,414
+68.0,idle / one viewer,1616,1648,9.8,5,414
+68.0,a line a second / one viewer,2480,2624,568.7,49,4033
+68.0,a line a second / stalled viewer,2112,2496,181.8,46,4033
+69.0,idle / no viewer,1584,1408,9.7,4,420
+69.0,idle / one viewer,1616,1648,9.9,5,420
+69.0,a line a second / one viewer,2512,2624,577.7,49,4092
+69.0,a line a second / stalled viewer,2128,2496,184.8,46,4093
+70.0,idle / no viewer,1584,1408,9.9,4,426
+70.0,idle / one viewer,1616,1648,10.1,5,426
+70.0,a line a second / one viewer,2960,2624,590.9,49,4151
+70.0,a line a second / stalled viewer,2576,2496,189.6,46,4152
+71.0,idle / no viewer,1584,1408,10.0,4,432
+71.0,idle / one viewer,1616,1648,10.3,5,432
+71.0,a line a second / one viewer,2928,2624,603.4,50,4210
+71.0,a line a second / stalled viewer,2560,2496,193.9,46,4210
+72.0,idle / no viewer,1584,1408,10.2,4,438
+72.0,idle / one viewer,1616,1648,10.4,5,438
+72.0,a line a second / one viewer,2592,2624,616.5,50,4269
+72.0,a line a second / stalled viewer,2208,2496,198.4,46,4269
+73.0,idle / no viewer,1584,1408,10.3,4,444
+73.0,idle / one viewer,1616,1648,10.6,5,444
+73.0,a line a second / one viewer,2624,2624,629.1,50,4328
+73.0,a line a second / stalled viewer,2240,2496,202.6,46,4328
+74.0,idle / no viewer,1584,1408,10.5,5,450
+74.0,idle / one viewer,1616,1648,10.7,5,450
+74.0,a line a second / one viewer,2640,2624,642.1,50,4387
+74.0,a line a second / stalled viewer,2240,2496,206.8,46,4387
+75.0,idle / no viewer,1584,1408,10.7,5,456
+75.0,idle / one viewer,1616,1648,10.9,5,456
+75.0,a line a second / one viewer,2672,2624,654.7,50,4446
+75.0,a line a second / stalled viewer,2288,2496,211.2,46,4446
