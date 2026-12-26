@@ -23,7 +23,7 @@ separately. This replaces the page of 19 December for
 | | Mac today | Mac Ghostty build | Linux today | Linux Ghostty tab | Linux lasting shell |
 |---|---|---|---|---|---|
 | Works offline, needs no service | Yes | Yes | Yes | Yes | Its own host process, on this computer |
-| Keeps running when Kajo closes | — | Only a hosted shell opened with `--attach` | — | — | Yes, until the computer restarts |
+| Keeps running when Kajo closes | — | Only a hosted shell opened with `--attach` | — | — | Yes, until a restart; logging out may end it |
 | Earlier output | Yes | Yes | Yes | Yes | — |
 | Find | Yes | Yes | Yes | — | — |
 | Mouse in programs | Yes | Yes | Yes | Yes | — |
@@ -65,8 +65,9 @@ start at a physical key.
    half-written line alone (#196). Publishing JSON beside a half-written line is not
    tested.
 3. **Leaving the desk: not accepted.** A shell keeps its process and private state across
-   detaching and reattaching, on both desktops. Four hosts ran for 75 minutes and three
-   were flooded ([#104](persistent-v0/validation.md#three-busy-owners-one-stalled-observer-each-104)).
+   detaching and reattaching, on both desktops. In separate runs, four quiet hosts ran for
+   75 minutes and three flooded ones for one minute
+   ([#104](persistent-v0/validation.md#three-busy-owners-one-stalled-observer-each-104)).
    The phone keeps an unsent draft while it is disconnected, in a simulator on the same
    Mac. A real phone, a second machine, locking and changing networks are all untried.
 
