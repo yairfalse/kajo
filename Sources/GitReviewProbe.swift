@@ -411,6 +411,7 @@ extension KajoApp {
               !FileManager.default.fileExists(atPath: folder.path) else {
             throw KajoError("Set KAJO_DATA_DIR to a new folder: this check adds plugins.")
         }
+        defer { try? FileManager.default.removeItem(at: folder) }
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         for (id, script) in [("probe-rows", "echo '\(answer)'"), ("probe-slow", "sleep 2; echo '\(answer)'"),
                              ("probe-fail", "sleep 1; echo broken >&2; exit 3")] {
