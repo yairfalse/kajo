@@ -1,6 +1,7 @@
 use crate::attention::{issue_attention_token, AttentionSignal};
 use crate::commands::{self, Platform, Registry};
 use crate::deck::{self, Deck, PaneId};
+use crate::side::Side;
 use crate::transport::{FRAME_TIMEOUT, REPLY_TIMEOUT};
 use crate::workbench::{preview_file, work_sessions};
 use crate::{
@@ -169,6 +170,15 @@ fn the_deck() -> MutexGuard<'static, Deck> {
         .unwrap_or_else(PoisonError::into_inner)
 }
 
+/// What is open beside the terminals. The app keeps each result's view and
+/// knows it by the number it chose. Lock the deck first when you need both.
+fn the_side() -> MutexGuard<'static, Side<u64>> {
+    static SIDE: OnceLock<Mutex<Side<u64>>> = OnceLock::new();
+    SIDE.get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
 /// One request from the macOS app. Unknown keys are refused, so a renamed
 /// Swift field fails loudly instead of being read as absent. Variants without
 /// fields are `{}` structs because serde skips that check for unit variants.
@@ -177,6 +187,9 @@ fn the_deck() -> MutexGuard<'static, Deck> {
 pub(crate) enum Call {
     Deck {
         deck: DeckCall,
+    },
+    Side {
+        side: SideCall,
     },
     Commands {
         commands: CommandsCall,
@@ -374,6 +387,14 @@ pub(crate) enum DeckCall {
         context_source: context::Source,
     },
     NextAttention {},
+    /// The terminal bell rang in a pane.
+    Bell {
+        pane: PaneId,
+    },
+    /// Whether nobody can see the active tab.
+    SetAway {
+        away: bool,
+    },
     WorkspacePane {
         root: String,
     },
@@ -389,6 +410,32 @@ pub(crate) enum DeckCall {
     Inherit {
         child_directory: Option<String>,
     },
+}
+
+/// An operation on what is open beside the terminals, named by `action`.
+/// Every reply carries what to draw. `result` is the app's number for a view.
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum SideCall {
+    /// A tool published a result, from the pane `pane_token` names.
+    Publish {
+        result: u64,
+        title: String,
+        pane_token: Option<String>,
+    },
+    /// The person asked for a result.
+    Show {
+        result: u64,
+        title: String,
+        pane: Option<PaneId>,
+    },
+    OpenWorkshop {},
+    OpenPlugin {
+        pane: Option<PaneId>,
+    },
+    OpenReturn {},
+    Close {},
+    WorkspaceChanged {},
 }
 
 /// A live shell's current directory. A list, not a map keyed by pane:
@@ -665,6 +712,11 @@ fn drive(call: DeckCall) -> Result<Value> {
         DeckCall::NextAttention {} => json!(deck
             .next_attention()
             .map(|(pane, reason)| json!({ "pane": pane, "reason": reason }))),
+        DeckCall::Bell { pane } => json!(deck.bell(pane)),
+        DeckCall::SetAway { away } => {
+            deck.set_away(away);
+            Value::Null
+        }
         DeckCall::WorkspacePane { root } => json!(deck.workspace_pane(&root)),
         DeckCall::PreviousWorkspacePane {} => json!(deck.previous_workspace_pane()),
         DeckCall::Layout { root, directories } => {
@@ -679,9 +731,53 @@ fn drive(call: DeckCall) -> Result<Value> {
     Ok(json!({ "result": result, "view": deck.view() }))
 }
 
+fn beside(call: SideCall) -> Result<Value> {
+    let deck = the_deck();
+    let mut side = the_side();
+    let mut back = None;
+    let message = match call {
+        SideCall::Publish {
+            result,
+            title,
+            pane_token,
+        } => Some(side.publish(&deck, result, &title, pane_token.as_deref())),
+        SideCall::Show {
+            result,
+            title,
+            pane,
+        } => Some(side.show(result, &title, pane)),
+        SideCall::OpenWorkshop {} => {
+            side.open_workshop();
+            None
+        }
+        SideCall::OpenPlugin { pane } => {
+            side.open_plugin(pane);
+            None
+        }
+        SideCall::OpenReturn {} => {
+            side.open_return(&deck)?;
+            None
+        }
+        SideCall::Close {} => {
+            let closed = side.close(&deck);
+            back = closed.back;
+            closed.message
+        }
+        SideCall::WorkspaceChanged {} => side.workspace_changed(&deck),
+    };
+    Ok(json!({
+        "open": side.open(),
+        "opening": side.opening(),
+        "waiting": side.waiting(),
+        "back": back,
+        "message": message,
+    }))
+}
+
 pub(crate) fn dispatch(call: Call) -> Result<Value> {
     Ok(match call {
         Call::Deck { deck } => drive(deck)?,
+        Call::Side { side } => beside(side)?,
         Call::Commands { commands } => consult(commands)?,
         Call::Transport { transport } => listen(transport)?,
         Call::CheckDesktopLaunch {} => {

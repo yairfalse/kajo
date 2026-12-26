@@ -63,6 +63,7 @@ fn run() -> Result<()> {
         handle.map_or_else(Source::shell, Source::Attached),
         move |event| {
             let title = match event {
+                Event::Started(_) | Event::Title(_) | Event::Bell | Event::Exited(_) => return,
                 Event::Finished => return done.quit(),
                 Event::Detach => {
                     if let Some(window) = view.upgrade() {

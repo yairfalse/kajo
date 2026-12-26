@@ -104,7 +104,10 @@ impl FindBar {
         bar
     }
 
-    pub fn open(&self, terminal: vte::Terminal) {
+    pub fn open(&self, screen: &gtk::Widget) {
+        let Some(terminal) = screen.downcast_ref::<vte::Terminal>().cloned() else {
+            return;
+        };
         if self.terminal.borrow().as_ref() != Some(&terminal) {
             self.close(false);
             self.terminal.replace(Some(terminal));
@@ -117,12 +120,12 @@ impl FindBar {
         self.row.is_visible()
     }
 
-    pub fn pane_focused(&self, terminal: &vte::Terminal) {
+    pub fn pane_focused(&self, terminal: &gtk::Widget) {
         if self
             .terminal
             .borrow()
             .as_ref()
-            .is_some_and(|found| found != terminal)
+            .is_some_and(|found| found.upcast_ref::<gtk::Widget>() != terminal)
         {
             self.close(false);
         }

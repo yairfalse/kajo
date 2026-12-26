@@ -250,6 +250,9 @@ final class GhostPane: NSView, NSTextInputClient {
     private(set) var drawn: UInt64 = 0
     private(set) var drawTime: UInt64 = 0
     private(set) var firstDraw: UInt64?
+    private var probingLaunch: Bool
+    private(set) var launchFirstFrame: Date?
+    private(set) var launchOutputFrame: Date?
     // Only the native probe supplies these monotonic timestamps. The first
     // draw of a frame, not a later exposure, ends an echo measurement.
     var traceReply: (returned: UInt64, decoded: UInt64, accepted: UInt64)?
@@ -330,7 +333,8 @@ final class GhostPane: NSView, NSTextInputClient {
         return value
     }
 
-    init(session: TerminalSession, attach: String?) {
+    init(session: TerminalSession, attach: String?, probingLaunch: Bool = Probe.current == .launch) {
+        self.probingLaunch = probingLaunch
         self.session = session
         self.attach = attach
         super.init(frame: NSRect(x: 0, y: 0, width: 560, height: 350))
@@ -389,7 +393,10 @@ final class GhostPane: NSView, NSTextInputClient {
             shape = pointer
             window?.invalidateCursorRects(for: self)
         }
-        session?.receivedOutput()
+        // The worker can publish an empty initial grid before any PTY bytes.
+        if !probingLaunch || next.text.contains(where: { !$0.allSatisfy(\.isWhitespace) }) {
+            session?.receivedOutput()
+        }
         if attach == nil, let title = event["title"] as? String { session?.onTitle?(title) }
         // ScreenFrame validated the delta indices in increasing order.
         // Include both cursor rows, even on a cursor-only hosted frame.
@@ -515,6 +522,16 @@ final class GhostPane: NSView, NSTextInputClient {
                 .backgroundColor: NSColor(rgb: palette.background), .underlineStyle: NSUnderlineStyle.single.rawValue])
         }
         if traceReply != nil { traceCount += 1 }
+        // A later exposure of the same cut can be the first draw that
+        // actually covers text. Do not count an adjacent dirty rectangle.
+        if probingLaunch {
+            let now = Date()
+            if launchFirstFrame == nil { launchFirstFrame = now }
+            if screen.live, pid > 0, drawsText(screen, in: dirtyRect) {
+                launchOutputFrame = now
+                probingLaunch = false
+            }
+        }
         guard drawn != cut.id else { return }
         drawn = cut.id
         drawTime = DispatchTime.now().uptimeNanoseconds
@@ -524,6 +541,21 @@ final class GhostPane: NSView, NSTextInputClient {
             if dirtyRect.minY < painter.cell.height { traceHeader?(cut, traceDraw) }
         }
         if firstDraw == nil { firstDraw = drawTime }
+    }
+
+    private func drawsText(_ screen: Screen, in dirty: NSRect) -> Bool {
+        let cell = painter.cell
+        for (row, runs) in screen.lines.enumerated() {
+            for run in runs where run.flags & 32 == 0 {
+                for (offset, scalar) in run.text.unicodeScalars.enumerated() where !scalar.properties.isWhitespace {
+                    let column = run.x + (run.span == nil ? offset : 0)
+                    let rect = NSRect(x: CGFloat(column) * cell.width, y: CGFloat(row) * cell.height,
+                                      width: CGFloat(run.span ?? 1) * cell.width, height: cell.height)
+                    if dirty.intersects(rect) && needsToDraw(rect) { return true }
+                }
+            }
+        }
+        return false
     }
 
     @discardableResult

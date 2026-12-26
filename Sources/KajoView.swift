@@ -12,6 +12,8 @@ struct TerminalTab: View {
     @ObservedObject var session: TerminalSession
     let customName: String?
     let selected: Bool
+    /// Why the tab needs attention, if it does.
+    let attention: String?
     let activate: () -> Void
     let close: () -> Void
     let rename: () -> Void
@@ -25,8 +27,8 @@ struct TerminalTab: View {
         HStack(spacing: 0) {
             Button(action: activate) {
                 HStack(spacing: 7) {
-                    if session.pending != nil {
-                        // Signal marks a request; the words carry the meaning.
+                    if attention != nil {
+                        // Signal marks a request or a bell; the words carry the meaning.
                         Rectangle().fill(Color(nsColor: InstrumentStyle.attention)).frame(width: 6, height: 6)
                             .accessibilityHidden(true)
                     }
@@ -35,9 +37,10 @@ struct TerminalTab: View {
                 }.padding(.leading, 12).padding(.trailing, 4).frame(height: 36)
                     .contentShape(Rectangle())
             }
-            .help(session.worktree.map { "\(title)\n\($0)" } ?? title)
+            .help([title, attention.map { "Needs attention: \($0)" }, session.worktree]
+                .compactMap { $0 }.joined(separator: "\n"))
             .accessibilityAddTraits(selected ? .isSelected : [])
-            .accessibilityValue([session.pending == nil ? nil : "Needs attention",
+            .accessibilityValue([attention.map { "Needs attention: \($0)" },
                                  session.finished ? "Ended" : nil].compactMap { $0 }.joined(separator: ", "))
             Button(action: close) {
                 Image(systemName: "xmark").font(.system(size: 8, weight: .bold))
@@ -210,7 +213,7 @@ struct KajoView: View {
                 if model.visible { WorkshopView(model: model).frame(idealWidth: 440) }
                 if model.pluginVisible { PluginPane(model: model) }
                 else if let target = model.returnTarget {
-                    ReturnPane(target: target, close: model.closeReturn,
+                    ReturnPane(target: target, close: model.backToTerminal,
                                showEvidence: { model.openReturnEvidence($0, target: target) },
                                liveShells: { model.returnShells(in: target.workspace) },
                                jumpToShell: { model.jumpFromReturn(to: $0, target: target) },
@@ -386,6 +389,7 @@ struct KajoView: View {
                     ForEach(deck.tabs) { session in
                         TerminalTab(session: session, customName: deck.customTabName(for: session),
                                     selected: deck.active.map { deck.tabID(for: $0) } == session.id,
+                                    attention: deck.attention(tabOf: session),
                                     activate: { deck.activate(deck.preferredPane(in: session)); deck.focus() },
                                     close: { model.closeTerminal(deck.preferredPane(in: session)) },
                                     rename: { model.renameTab(session) })
@@ -423,7 +427,7 @@ struct KajoView: View {
                                                 configuration: NSWorkspace.OpenConfiguration())
                     }.font(.system(size: 12))
                 }
-                Button("Back to Terminal", systemImage: "xmark", action: model.hideResult)
+                Button("Back to Terminal", systemImage: "xmark", action: model.backToTerminal)
                     .labelStyle(.iconOnly).help("Back to Terminal (Esc)")
             }.buttonStyle(.borderless).padding(.horizontal, 16).frame(height: 44)
             Rectangle().fill(Color(nsColor: InstrumentStyle.rule)).frame(height: 1)
@@ -447,7 +451,7 @@ struct KajoView: View {
             }
         }.frame(minWidth: 300, idealWidth: 420, maxHeight: .infinity, alignment: .topLeading)
             .background(Color(nsColor: InstrumentStyle.rail))
-            .onExitCommand(perform: model.hideResult)
+            .onExitCommand(perform: model.backToTerminal)
     }
 
 }

@@ -68,7 +68,10 @@ CLI still builds with `make cli` without any VT library.
 
 The desktop probes exercise Git Graph, Return, JSON, plugin shortcuts,
 workspace restore, Find and theme changes on the mounted Ghostty pane.
-The low-level SwiftTerm renderer and launch probes remain reference-only.
+The low-level SwiftTerm renderer and typing probes remain reference-only.
+The launch probe requires the mounted direct Ghostty pane in this build.
+It waits for a successful draw of a nonblank shell row, not the initial
+empty grid. See [launch measurements](performance/README.md) for limits.
 Use [the install and rollback instructions](install.md#ghostty-desktop-build)
 for the archive. Check the limits below before switching.
 
@@ -195,6 +198,61 @@ that paused reads for two seconds and checked application-mode Up after
 private runtime above.
 Do not install this copy system-wide. Use the standard VTE app for normal work.
 
+### In the Linux app
+
+`make run-ghostty` builds the Linux app with one more command, **New Ghostty
+Shell**, and runs it with its own profile under `.build/ghostty-linux`. Set
+`KAJO_VT_LIB_DIR` first. Every other shell still uses VTE, and `make build`,
+`install` and `package` leave the pane out.
+
+A Ghostty tab follows its shell's directory, title and exit, and the app's
+shortcuts work from it. It does not have search, themes, font settings,
+text zoom or commands that act on selected text yet. Splitting it adds a VTE
+pane, and a saved workspace reopens it as a VTE shell. Grids can grow to
+512 × 256 cells.
+
+The wheel, a touchpad and Shift with Page Up, Page Down, Home or End move
+through earlier output, in its colors. **Terminal Settings** sets how many
+lines to keep, as for VTE shells, and a change reaches open tabs at once.
+Ghostty drops old lines in blocks, so the number is not exact. The standalone
+pane keeps 512 KiB.
+
+In a program that follows the mouse, such as `vim` with `mouse=a`, clicks,
+drags and the wheel go to the program. Hold Shift to select text or scroll
+instead. In a full-screen program that does not, such as `less`, the wheel
+sends arrow keys. A lasting tab does not do either yet.
+
+### Lasting shells in the Linux app
+
+`make run-ghostty` also adds **New Lasting Shell**. Its program keeps running
+when you close the tab or Kajo, and when Kajo crashes. **Open Lasting Shell**
+lists the ones still there and opens one with its screen as it is now. Kajo
+says when it starts if any are waiting. Closing Kajo does not ask about them,
+because it does not end them. To end one, exit its shell; the tab keeps the
+last screen and Kajo clears the rest away. `kajo terminal stop HANDLE` ends one
+from outside.
+
+`kajo-host` beside the app owns these shells, one process each, in the same
+catalogue as `kajo terminal`: every profile sees the same list. They do not
+survive a restart of the computer, and logging out may end them. One window
+controls a shell at a time.
+
+A lasting tab keeps the name of the folder it started in. It does not follow
+the shell's directory or title, does not report a bell, and cannot scroll back
+yet. Its shell starts with a clean environment, so `kajo attention` and
+`kajo review` do not work in it. A saved workspace reopens it as a VTE shell.
+
+`rust/lasting.rs` starts, lists and forgets lasting shells for either desktop.
+The macOS app does not use it yet.
+
+The view glides: it follows fingers on a touchpad and rolls on after a flick,
+and the wheel and the page keys end on a whole row. With animations turned off
+in the desktop settings, it moves at once. New output leaves the view where it
+is, and typing returns to the running screen. Once the limit is reached, new
+output drops the oldest rows, also under a view that shows them.
+Full-screen programs keep no earlier output, and the wheel does not reach
+them yet. A hosted pane does not scroll.
+
 ### Optional Wayland frame preview
 
 For the standalone direct shell only, GTK 4.18+ with Wayland and
@@ -275,9 +333,44 @@ controller. Reopening recovered the same shell PID and unexported variable.
 Resizing to 900 × 512 gave `stty size` of 26 × 90. Both exit while attached
 and reopening after exit showed **Ended**.
 
+### Text styles and cursor (#101)
+
+The pane draws bold, italic, faint, inverse, concealed, struck and
+overlined text, and single, double, curly, dotted and dashed underlines.
+Colors are Kajo Ink. Every glyph stays in its host cell, so an italic that
+leans past the edge is clipped. Blinking text is steady and an underline
+uses the text color.
+
+The cursor is a solid block when typing reaches the shell. It becomes an
+outline when the pane is unfocused, connecting, read-only or ended. The
+engine boundary does not pass on the cursor shape a program asks for.
+
+### Full-screen painting (#101)
+
+Each draw lays out a character once per style and reuses it. Neighbouring
+glyphs in one font and color are shown in one Pango call, spaced by the host's
+grid. A glyph whose ink leaves its cell, or a character made of several
+glyphs, is still clipped and drawn alone.
+
+Median of 60 draws into an image, release build, Fedora 45 on x86_64,
+Cairo, two runs each on 2026-12-22 with other light work on the machine:
+
+| Screen, 120 × 40 | Before | After |
+| --- | ---: | ---: |
+| 4,800 letters | 65–71 ms | 5.0–5.2 ms |
+| 80 letters | 1.4–1.8 ms | 1.4 ms |
+
+This is drawing time only, not the time from a key to the display. Pictures
+before and after were identical at scale 1 and 2. At scale 1.25 and 1.5 up to
+0.3% of color values differed, only with cell sizes that do not land on whole
+screen pixels: letters that fit are no longer softened by the clip there.
+
 ### Selection and clipboard
 
 This is experimental. Live GTK clipboard and pointer checks are still pending.
+
+Double-click selects a word and triple-click selects a line, through soft
+wraps.
 
 Drag across visible cells to highlight text and copy it to the Linux
 primary selection. Middle-click pastes that selection. **Ctrl+Shift+C**
@@ -288,13 +381,13 @@ read-only or ended hosted pane, but paste requires a writable shell.
 Copy keeps wide and combined characters together, joins soft wraps,
 keeps explicit line breaks and omits concealed text. Changing the selected
 rows, grid size, history depth or active screen clears the highlight.
-The primary selection keeps the text from the last completed drag.
+The primary selection keeps the text from the last completed selection.
 
 Paste accepts up to 8,186 bytes of UTF-8 text. Newlines can execute
 commands. The terminal owner applies bracketed paste when the application
 requests it. A failed, oversized or non-text paste pauses input and
 discards later queued keystrokes, including Return. Check the line before
-resuming with Ctrl+Shift+R.
+resuming with Ctrl+Shift+R. Pasting from an empty clipboard does nothing.
 
 ### Input and direct-shell exit
 
@@ -303,6 +396,14 @@ it past keys or resizes. If a keystroke cannot fit in the 32 queued slots,
 input pauses, including Return. Check the incomplete line, then use Resume
 or Ctrl+Shift+R to continue; rejected keys are never replayed. A shell
 leader exiting stops writes, not the drain of its descendants' PTY output.
+
+Keys use xterm's encoding: cursor keys, Home, End, Insert, Delete, Page Up,
+Page Down and F1–F12, with Shift, Alt and Ctrl. Alt with a character sends
+Escape first. Cursor keys, Home and End without modifiers follow the mode the
+program asked for. Shift with Home, End, Page Up, Page Down or Insert is not
+sent, because VTE scrolls or pastes with them. A direct pane scrolls too;
+pasting with Shift+Insert is still missing. Keyboard protocols that programs
+can switch on are not supported.
 
 On arm64 Xvfb, `wc -c` received 257 bytes (256 characters and Return)
 both paced and in a burst. After 200 rapid cursor keys, Return stayed
@@ -354,7 +455,7 @@ type a marker, resize to 900 × 512 pixels, run `stty size` (26 × 90),
 exit. Build and Clippy passed. This checks X11 input and resize, not visual
 fidelity, Wayland, physical latency or AT-SPI (the accessibility bus was
 missing). The prototype supports direct shells and local hosted attachments,
-basic colors, cursor keys and IM commit. Full styling, search, application mouse reporting,
+text styles, editing and function keys, and IM commit. Search, application mouse reporting,
 preedit, accessibility and workbench integration still need qualification.
 
 ## Terminal settings

@@ -13,6 +13,9 @@ use std::{
     thread,
 };
 
+#[path = "../Tests/program/mod.rs"]
+mod program;
+
 #[test]
 fn workspace_directory_keeps_named_layout_when_recency_changes() {
     use crate::navigation::{self, Tab};
@@ -976,14 +979,10 @@ fn a_tool_that_times_out_is_stopped_with_the_processes_it_started() {
 #[test]
 fn a_tool_runs_in_the_callers_process_group_unless_given_its_own() {
     use crate::workbench::{capture, Keep, Watch, PREVIEW_LIMIT};
-    use std::{
-        os::unix::fs::PermissionsExt,
-        time::{Duration, Instant},
-    };
+    use std::time::{Duration, Instant};
     let fixture = Fixture::new();
     let tool = fixture.0.join("sykli");
-    fs::write(&tool, "#!/bin/sh\necho $$\n/bin/ps -o pgid= -p $$\n").unwrap();
-    fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+    program::write(&tool, "#!/bin/sh\necho $$\n/bin/ps -o pgid= -p $$\n").unwrap();
     let ours = unsafe { libc::getpgrp() };
     for own in [false, true] {
         let watch = if own {
@@ -1008,7 +1007,6 @@ fn a_tool_runs_in_the_callers_process_group_unless_given_its_own() {
 #[test]
 fn vessa_warnings_stay_whole_above_a_cut_history() {
     use crate::workbench::ToolView;
-    use std::os::unix::fs::PermissionsExt;
     let fixture = Fixture::new();
     let history = fixture.0.join("usage.txt");
     let lines: String = (0..4000)
@@ -1017,7 +1015,7 @@ fn vessa_warnings_stay_whole_above_a_cut_history() {
     fs::write(&history, &lines).unwrap();
     // Like vessa: warnings on stderr first, then the history on stdout.
     let command = fixture.0.join("vessa");
-    fs::write(
+    program::write(
         &command,
         format!(
             "#!/bin/sh\necho 'warning: 3 sessions could not be read' >&2\n/bin/cat '{}'\nexit 4\n",
@@ -1025,7 +1023,6 @@ fn vessa_warnings_stay_whole_above_a_cut_history() {
         ),
     )
     .unwrap();
-    fs::set_permissions(&command, fs::Permissions::from_mode(0o755)).unwrap();
     let (view, code, cut) = ToolView::Vessa.read(&command, &fixture.0).unwrap();
     assert!(cut, "a history over 128 KiB was cut");
     let warning = view
@@ -1051,7 +1048,6 @@ fn vessa_warnings_stay_whole_above_a_cut_history() {
 #[test]
 fn a_vessa_line_longer_than_the_limit_keeps_its_end_and_says_it_was_cut() {
     use crate::workbench::ToolView;
-    use std::os::unix::fs::PermissionsExt;
     for ending in ["\n", ""] {
         let fixture = Fixture::new();
         let history = fixture.0.join("usage.txt");
@@ -1062,12 +1058,11 @@ fn a_vessa_line_longer_than_the_limit_keeps_its_end_and_says_it_was_cut() {
         )
         .unwrap();
         let command = fixture.0.join("vessa");
-        fs::write(
+        program::write(
             &command,
             format!("#!/bin/sh\n/bin/cat '{}'\n", history.display()),
         )
         .unwrap();
-        fs::set_permissions(&command, fs::Permissions::from_mode(0o755)).unwrap();
         let (view, _, _) = ToolView::Vessa.read(&command, &fixture.0).unwrap();
         let notice = "[Earlier output cut: showing the last 128 KiB, from inside its last line]\n…";
         let (_, kept) = view
@@ -1090,7 +1085,6 @@ fn a_vessa_line_longer_than_the_limit_keeps_its_end_and_says_it_was_cut() {
 #[test]
 fn long_vessa_usage_keeps_the_newest_days_and_says_earlier_ones_were_cut() {
     use crate::workbench::ToolView;
-    use std::os::unix::fs::PermissionsExt;
     let fixture = Fixture::new();
     // Like `vessa stats --period day`: oldest day first, well over 128 KiB.
     let report = fixture.0.join("usage.txt");
@@ -1100,12 +1094,11 @@ fn long_vessa_usage_keeps_the_newest_days_and_says_earlier_ones_were_cut() {
     assert!(lines.len() > 2 * 128 * 1024);
     fs::write(&report, &lines).unwrap();
     let command = fixture.0.join("vessa");
-    fs::write(
+    program::write(
         &command,
         format!("#!/bin/sh\n/bin/cat '{}'\n", report.display()),
     )
     .unwrap();
-    fs::set_permissions(&command, fs::Permissions::from_mode(0o755)).unwrap();
     let (view, _, cut) = ToolView::Vessa.read(&command, &fixture.0).unwrap();
     assert!(cut);
     assert!(view.text.contains("day 03999 ·"), "the newest day was cut");
@@ -1176,12 +1169,11 @@ const TOIMIJA_SESSIONS: &str = r#"{
 
 /// A fake `toimija` that prints `report` and exits with `code` in any directory.
 fn fake_toimija(fixture: &Fixture, report: &str, code: i32) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     let report_path = fixture.0.join("toimija-report.json");
     fs::write(&report_path, report).unwrap();
     let command = fixture.0.join("bin").join("toimija");
     fs::create_dir_all(command.parent().unwrap()).unwrap();
-    fs::write(
+    program::write(
         &command,
         format!(
             "#!/bin/sh\n/bin/cat '{}'\nexit {code}\n",
@@ -1189,7 +1181,6 @@ fn fake_toimija(fixture: &Fixture, report: &str, code: i32) -> PathBuf {
         ),
     )
     .unwrap();
-    fs::set_permissions(&command, fs::Permissions::from_mode(0o755)).unwrap();
     command
 }
 
@@ -1265,7 +1256,6 @@ fn agent_sessions_keep_what_parsed_when_toimijas_elsewhere_list_is_broken() {
 #[test]
 fn agent_sessions_show_what_toimija_writes_on_stderr() {
     use crate::workbench::work_sessions;
-    use std::os::unix::fs::PermissionsExt;
     for (code, lines) in [(0, 2), (4, 25)] {
         let fixture = Fixture::new();
         let report = fixture.0.join("report.json");
@@ -1276,7 +1266,7 @@ fn agent_sessions_show_what_toimija_writes_on_stderr() {
         fs::write(fixture.0.join("said.txt"), &said).unwrap();
         let command = fixture.0.join("bin").join("toimija");
         fs::create_dir_all(command.parent().unwrap()).unwrap();
-        fs::write(
+        program::write(
             &command,
             format!(
                 "#!/bin/sh\n/bin/cat '{}' >&2\n/bin/cat '{}'\nexit {code}\n",
@@ -1285,7 +1275,6 @@ fn agent_sessions_show_what_toimija_writes_on_stderr() {
             ),
         )
         .unwrap();
-        fs::set_permissions(&command, fs::Permissions::from_mode(0o755)).unwrap();
         let worktrees = git_worktrees(&fixture, &["one"]);
         let result = work_sessions(&command, &worktrees).unwrap();
         assert_eq!(result.sessions.len(), 3, "exit {code}");
@@ -1631,7 +1620,6 @@ fn app_raises_its_open_file_limit_toward_the_hard_limit_without_lowering_it() {
 
 #[test]
 fn review_changes_refuses_external_git_filters_before_running_git_status() {
-    use std::os::unix::fs::PermissionsExt;
     let fixture = Fixture::new();
     let repo = fixture.0.join("filtered");
     fs::create_dir(&repo).unwrap();
@@ -1664,12 +1652,11 @@ fn review_changes_refuses_external_git_filters_before_running_git_status() {
     ]);
     let marker = fixture.0.join("filter-ran");
     let filter = fixture.0.join("clean-filter");
-    fs::write(
+    program::write(
         &filter,
         format!("#!/bin/sh\ntouch '{}'\nexec cat\n", marker.display()),
     )
     .unwrap();
-    fs::set_permissions(&filter, fs::Permissions::from_mode(0o700)).unwrap();
     git(&["config", "filter.marker.clean", filter.to_str().unwrap()]);
     fs::write(repo.join(".gitattributes"), b"* filter=marker\n").unwrap();
     let restat = || {
@@ -1836,6 +1823,47 @@ fn bridge_drives_the_deck_and_returns_the_tab_strip_with_every_reply() {
     let reply = call(json!({"operation": "deck", "deck": {"action": "activate", "panee": 1}}));
     assert!(reply["error"].as_str().unwrap().contains("unknown field"));
     deck(json!({"action": "close_all"}));
+}
+
+#[test]
+fn bridge_says_what_is_open_beside_the_terminals_with_every_reply() {
+    use crate::bridge::{dispatch, respond};
+    use serde_json::{json, Value};
+    let call = |action: Value| {
+        let request = json!({"operation": "side", "side": action});
+        respond(request.to_string().as_bytes(), dispatch)
+    };
+    let side = |action: Value| {
+        let reply = call(action);
+        assert!(reply.get("error").is_none(), "{reply}");
+        reply["value"].clone()
+    };
+    let plugin = side(json!({"action": "open_plugin", "pane": null}));
+    assert_eq!(plugin["open"], json!({"kind": "plugin", "origin": null}));
+    let waits =
+        side(json!({"action": "publish", "result": 7, "title": "JSON", "pane_token": null}));
+    assert_eq!(waits["open"], plugin["open"]);
+    assert_eq!(waits["opening"], plugin["opening"]);
+    assert_eq!(waits["waiting"], 7);
+    assert_eq!(
+        waits["message"],
+        "JSON received. Close the current view to see it."
+    );
+    let shown = side(json!({"action": "close"}));
+    assert_eq!(shown["open"]["kind"], "result");
+    assert_eq!(shown["open"]["result"], 7);
+    assert_eq!(shown["waiting"], Value::Null);
+    assert_eq!(shown["back"], Value::Null);
+    assert_eq!(shown["message"], "Inspecting JSON.");
+    let workshop = side(json!({"action": "open_workshop"}));
+    assert_eq!(workshop["open"], json!({"kind": "workshop"}));
+    // No such pane: there is nowhere to go back to.
+    side(json!({"action": "show", "result": 8, "title": "File", "pane": 9_000_000}));
+    let closed = side(json!({"action": "close"}));
+    assert_eq!(closed["open"], Value::Null);
+    assert_eq!(closed["back"], Value::Null);
+    let reply = call(json!({"action": "close", "panee": 1}));
+    assert!(reply["error"].as_str().unwrap().contains("unknown field"));
 }
 
 /// Points the core at a scratch data directory for one test at a time. No

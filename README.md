@@ -140,9 +140,9 @@ kajo inspect commit "$(git rev-parse --short HEAD)" "$PWD"
 kajo inspect path README.md "$PWD"
 ```
 
-A valid result updates the inspector without moving keyboard focus. If a plugin
-view such as Git, Workshop or Return is open in the macOS sidebar, the result
-waits. Invalid requests
+A valid result updates the inspector without moving keyboard focus. If Workshop,
+a plugin view such as Git, or Return is open, the result waits until you close
+it. Invalid requests
 leave the current view alone. To preview a file at a compiler location, select
 a reference such as `src/lib.rs:42:7` in a worktree pane and choose **Open
 File Reference**.
@@ -210,6 +210,21 @@ from terminal output.
 
 A tool in a Kajo shell can call `kajo attention 'Review ready'` without
 stealing focus. **Next Attention** jumps to the tab when you ask.
+
+A terminal bell marks a tab too, while another tab is showing. Going to the
+tab clears it. Hover over the mark, or on macOS the tab, to see what set it.
+Any program can ring, so **Next Attention** goes to every tool's request
+first. On macOS the bell makes no sound, and the opt-in Ghostty build does not
+report bells from its shells.
+
+On macOS the Dock icon counts the tabs that wait for you. While another app is
+in front or the window is minimized, a bell in the open tab counts too, until
+you come back.
+
+Claude Code does not ring in Kajo by default. To have it ring when it waits
+for you, set `"preferredNotifChannel": "terminal_bell"` in
+`~/.claude/settings.json`. Its [documentation](https://code.claude.com/docs/en/terminal-config)
+says when it notifies.
 
 For a review, `kajo review 'Two tests passed'` puts the tool's summary,
 the live worktree diff, and the originating terminal in one Return entry.

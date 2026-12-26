@@ -77,6 +77,10 @@ keys and palette, `plugin_host.rs` plugin commands and Git Graph,
   on close/cycle, titles and their cleaning, workspace focus order, saved
   layouts, the attention queue. The model exposes pane IDs and
   `Deck::view()` for desktop integration.
+- **`side.rs`** — what is open beside the terminals (Workshop, a plugin view,
+  Return or a result), the published result that waits behind it, and the
+  pane to go back to. Linux opens plugin views and Return in windows of
+  their own and reports those too (`hold_results_for` in `workshop.rs`).
 - **`commands.rs`** — every built-in command, default chords per platform,
   plugin rows from manifests, palette ranking, and binding resolution
   (`Registry`). The registry writes chords in a canonical form such as
@@ -97,7 +101,8 @@ keys and palette, `plugin_host.rs` plugin commands and Git Graph,
 - **`bridge.rs`** — the C ABI for Swift: `kajo_call(json) -> json`, a tagged
   `Call` enum with `deny_unknown_fields` so a renamed Swift key fails
   loudly. Stateful parts live here as process globals: the deck
-  (`operation: deck`, every reply carries the tab strip) and the socket
+  (`operation: deck`, every reply carries the tab strip), what is open
+  beside it (`operation: side`, drawn by `Workshop.draw`) and the socket
   listener (`operation: transport`: `bind`, `next`, `reply`). The macOS
   listener in `Sources/Transport.swift` delivers requests to
   `Workshop.acceptPublication` in `Sources/Workshop.swift`. The app uses

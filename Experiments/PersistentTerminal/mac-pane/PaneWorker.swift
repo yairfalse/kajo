@@ -160,6 +160,7 @@ final class PaneWorker: @unchecked Sendable {
                         DispatchQueue.main.sync { view?.hostNotice(notice) }
                         if event["frame"] == nil { return true }
                     }
+                    let initial = last == nil
                     let frame = ScreenFrame(event, over: last)
                     last = frame
                     let decoded = tracing ? DispatchTime.now().uptimeNanoseconds : 0
@@ -176,9 +177,12 @@ final class PaneWorker: @unchecked Sendable {
                             }
                         }
                     }
-                    // Keep hosted frames, geometry changes, titles, history,
+                    // A direct shell may publish an empty initial grid before
+                    // its prompt. Let the next patch replace that grid while
+                    // AppKit is still building the window. Later full frames
+                    // are geometry changes: keep them, hosted frames, titles, history,
                     // errors and final rows ordered behind any pending screen.
-                    if direct, let frame, frame.screen.live, event["changed"] != nil,
+                    if direct, let frame, frame.screen.live, initial || event["changed"] != nil,
                        event["title"] == nil, event["history"] == nil,
                        post(Delivery(frame: frame, event: event, returned: returned, decoded: decoded),
                             writing: kajo_pane_pending(handle), replaced: &replaced) {
