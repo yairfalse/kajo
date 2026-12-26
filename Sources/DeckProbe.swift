@@ -9,7 +9,8 @@ import SwiftTerm
 /// exits stays ended; a saved layout leaves ended panes out and keeps a live
 /// split; Return names each pane's place in a split; the workspace picker
 /// lists live workspaces most recent first; a hidden tab gives back its
-/// drawing buffers; the Dock icon counts the tabs that wait. Never activates
+/// drawing buffers; the Dock icon counts the tabs that wait; a large window
+/// gives its shell the whole grid. Never activates
 /// Kajo: it posts the notifications AppKit sends when you leave and return.
 extension KajoApp {
     @MainActor
@@ -397,5 +398,22 @@ extension KajoApp {
         }
         print("PASS Kajo.app: a tab that stays hidden gives back its drawing buffers, keeps running, and draws again when shown.")
 #endif
+        // A small font in a large window: the shell gets every row and column the pane shows.
+        // The command keeps running, because zsh clears the rows below a new prompt.
+        try deck.openShell(worktree: try folder("large"), probe: true)
+        guard let large = deck.active else { throw KajoError("The shell for the large grid did not open.") }
+        try await started(large)
+        window.setContentSize(NSSize(width: 1700, height: 1000))
+        for _ in 0..<30 { model.run("builtin.decrease-text-size") }
+        try await waitFor("a pane of more than 60 rows") { large.probeRows > 60 }
+        large.probeType("clear; printf '\\033[999;999H\\033[8D'; echo -n EDGE; printf '\\033[2;1Hsize '; stty size; sleep 9\r")
+        try await waitFor("the large grid's size and its last row") {
+            output(large).contains("EDGE") && output(large).contains("size \(large.probeRows) ")
+        }
+        let size = output(large).split(separator: "\n").first { $0.hasPrefix("size ") } ?? ""
+        guard let columns = size.split(separator: " ").last.flatMap({ Int($0) }), columns > 160 else {
+            throw KajoError("The shell in a large window has \(size).")
+        }
+        print("PASS Kajo.app: a large window gives its shell the whole grid (\(size)) and draws its far corner.")
     }
 }
