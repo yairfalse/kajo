@@ -5,7 +5,7 @@ use std::{
     io::{Read, Result},
     os::fd::AsRawFd,
     process::{Child, Command, ExitStatus},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 // A failed resize need not be atomic. Never forward a report for the
@@ -241,7 +241,17 @@ pub(super) fn read_pty(mut reader: &File, b: &mut [u8], timeout_ms: i32) -> Resu
 pub struct Presentation<'a> {
     pub grid: &'a super::wire::View,
     pub(crate) damage: u64,
+    /// The view is above the running screen.
+    pub scrolled: bool,
+    /// How far the first row is above the top edge, in parts of a [`ROW`].
+    pub part: u16,
+    /// The row that comes into view at the bottom while `part` is not zero,
+    /// as a grid of one row with its own cursor.
+    pub below: Option<&'a super::wire::View>,
 }
+
+/// The parts of a row a view can scroll by.
+pub const ROW: i32 = 256;
 
 impl Presentation<'_> {
     pub fn repaint(&self) -> impl Iterator<Item = usize> + '_ {
@@ -254,12 +264,37 @@ struct Surface {
     grid: super::wire::View,
     damage: u64,
     valid: bool,
+    scrolled: bool,
+    part: u16,
+    below: Option<super::wire::View>,
 }
 
 impl Surface {
     fn refresh(&mut self, term: &mut Engine) -> Result<()> {
         let old = self.grid.meta;
-        let meta = super::metadata(&term.screen()?);
+        let mut meta = super::metadata(&term.screen()?);
+        // The engine places the cursor on the running screen. Move it with a
+        // view that is scrolled up, until it leaves the grid.
+        let next = {
+            let next = [
+                meta[0], 1, meta[2], 0, meta[4], 0, meta[6], meta[7], 0, meta[9],
+            ];
+            let (up, _) = term.scrolled()?;
+            self.scrolled = up > 0;
+            if up == 0 {
+                self.part = 0;
+            }
+            let (y, rows) = (usize::from(meta[3]) + up, usize::from(meta[1]));
+            let visible = std::mem::take(&mut meta[5]);
+            if y < rows {
+                (meta[3], meta[5]) = (y as u16, visible);
+                next
+            } else {
+                let mut next = next;
+                next[5] = if y == rows { visible } else { 0 };
+                next
+            }
+        };
         // Extracting rows consumes the engine's dirty flags. On any failure
         // rebuild from a full cut, never apply a delta to a stale base.
         let full = !std::mem::take(&mut self.valid) || old[..2] != meta[..2] || old[4] != meta[4];
@@ -281,6 +316,20 @@ impl Surface {
             }
         }
         self.valid = true;
+        {
+            self.below = None;
+            if self.part > 0 {
+                // Reading another view takes the dirty flags of this one.
+                self.valid = false;
+                term.scroll(1)?;
+                let rows = term.rows(true, super::row_capacity(meta[0]), super::append_cell);
+                term.scroll(-1)?;
+                let (_, last) = rows?.pop().ok_or_else(|| bad("incomplete viewport"))?;
+                let mut below = super::wire::View::default();
+                below.apply_rows(next, vec![(0, last)]).map_err(bad)?;
+                self.below = Some(below);
+            }
+        }
         Ok(())
     }
 
@@ -288,7 +337,39 @@ impl Surface {
         Presentation {
             grid: &self.grid,
             damage: std::mem::take(&mut self.damage),
+            scrolled: self.scrolled,
+            part: self.part,
+            below: self.below.as_ref(),
         }
+    }
+}
+
+/// Pace projections, never the PTY. The engine retains changed rows until
+/// present(). Only outstanding damage needs a timer: the last bytes of a
+/// burst may be followed by silence, not another readable edge.
+#[derive(Default)]
+pub(super) struct FrameClock {
+    pub(super) next: Option<Instant>,
+}
+
+impl FrameClock {
+    pub(super) const FRAME: Duration = Duration::from_millis(8);
+
+    pub(super) fn ready(&mut self, now: Instant, pending: bool, urgent: bool) -> bool {
+        if !urgent && (!pending || self.next.is_some_and(|at| now < at)) {
+            return false;
+        }
+        // An input turn also releases the following read for immediate echo.
+        self.next = (!urgent).then(|| now + Self::FRAME);
+        true
+    }
+
+    pub(super) fn timeout(&self, now: Instant, pending: bool, normal: i32) -> i32 {
+        if pending && let Some(next) = self.next {
+            let ns = next.saturating_duration_since(now).as_nanos();
+            return normal.min(ns.div_ceil(1_000_000) as i32);
+        }
+        normal
     }
 }
 
@@ -297,6 +378,8 @@ impl Surface {
 /// Give this worker sole responsibility for waiting on its child.
 pub struct Direct {
     surface: Surface,
+    clock: FrameClock,
+    deferred: bool,
     // Taken only on drop, to close the master before waiting for the child.
     inner: Option<Execution>,
     // Keep reports behind a partial input, without owning a second copy.
@@ -313,6 +396,8 @@ impl Direct {
         Ok(Self {
             inner: Some(Execution::spawn(cmd)?),
             surface: Surface::default(),
+            clock: FrameClock::default(),
+            deferred: false,
             remaining: 0,
         })
     }
@@ -320,9 +405,12 @@ impl Direct {
         self.inner.as_ref().unwrap().child.id()
     }
     /// The title the running program last set, empty until it sets one.
-    #[cfg(target_os = "linux")]
     pub fn title(&self) -> Result<std::borrow::Cow<'_, str>> {
         self.inner.as_ref().unwrap().term.title()
+    }
+    /// Whether the terminal bell rang since the last call.
+    pub fn take_bell(&mut self) -> bool {
+        self.inner.as_mut().unwrap().term.take_bell()
     }
     pub fn ended(&self) -> bool {
         self.inner.as_ref().unwrap().eof
@@ -349,7 +437,6 @@ impl Direct {
     /// Sleep until the PTY, a viewer command or a pending write needs service.
     /// The viewer's socket is a notification only; the PTY stays with its owner.
     /// A closed viewer must interrupt even a write waiting behind a full PTY.
-    #[cfg(target_os = "linux")]
     pub fn wait_for_activity(
         &mut self,
         wake: std::os::fd::BorrowedFd<'_>,
@@ -364,6 +451,7 @@ impl Direct {
         } else {
             500
         };
+        let timeout = self.clock.timeout(Instant::now(), self.deferred, timeout);
         let mut fds = [
             libc::pollfd {
                 fd: e.master.as_raw_fd(),
@@ -539,12 +627,81 @@ impl Direct {
     pub fn mouse(&mut self, button: u8, release: bool, x: u16, y: u16) -> Result<()> {
         self.idle()?.mouse(button, release.into(), x, y)
     }
+    /// What a pointer event sends to a program that follows the mouse, in
+    /// xterm's button codes. Nothing if the program did not ask for this
+    /// kind: a queued event may outlive the program or its grid.
+    pub fn pointer_bytes(&mut self, button: u8, up: bool, x: u16, y: u16) -> Result<Vec<u8>> {
+        let e = self.inner.as_ref().unwrap();
+        let screen = e.term.screen()?;
+        let needed = match button & !28 {
+            35 => 3,
+            32..=34 => 2,
+            _ => 1,
+        };
+        if screen.tracking < needed || x > screen.cols || y > screen.rows {
+            return Ok(Vec::new());
+        }
+        e.mouse_bytes(button, up.into(), x, y)
+    }
+    /// The arrow keys that stand for `rows` turned on the wheel, up when
+    /// negative, in a full-screen program that does not follow the mouse.
+    pub fn wheel_bytes(&mut self, rows: i32) -> Result<Vec<u8>> {
+        let e = self.inner.as_ref().unwrap();
+        if !e.term.screen()?.alternate || !e.term.alternate_scroll()? {
+            return Ok(Vec::new());
+        }
+        let key = e.key_bytes(if rows < 0 { b"A" } else { b"B" })?;
+        Ok(key.repeat(rows.unsigned_abs().min(60) as usize))
+    }
+    /// Keep about this many rows above the screen. Fewer than before drops the
+    /// oldest at once.
+    pub fn keep_rows(&mut self, rows: usize) -> Result<()> {
+        // A view of dropped rows now shows others.
+        self.surface.valid = false;
+        self.inner.as_mut().unwrap().term.keep_rows(rows)
+    }
+
+    /// Scroll the view by parts of a [`ROW`], up when negative. True if it
+    /// moved. Works after the shell has ended, because it sends nothing.
+    pub fn scroll(&mut self, by: i32) -> Result<bool> {
+        let term = &mut self.inner.as_mut().unwrap().term;
+        let row = i64::from(ROW);
+        let (up, most) = term.scrolled()?;
+        // The engine stands on the row at the top edge, or the one just above
+        // it. So even a view less than a row up is held still.
+        let part = if up == 0 { 0 } else { self.surface.part };
+        let from = up as i64 * row - i64::from(part);
+        let to = (from - i64::from(by)).clamp(0, most as i64 * row);
+        let rows = (to + row - 1) / row;
+        term.scroll((up as i64 - rows) as i32)?;
+        self.surface.part = (rows * row - to) as u16;
+        // Every row may show another line now.
+        self.surface.valid &= to == from;
+        Ok(to != from)
+    }
+
     fn refresh(&mut self) -> Result<()> {
         let e = self.inner.as_mut().unwrap();
         if e.retired {
             return Err(bad("terminal unavailable"));
         }
         self.surface.refresh(&mut e.term)
+    }
+
+    /// For a viewer that drains before handling input. Flush on interaction and EOF;
+    /// otherwise retain pending damage across turns, including dry polls.
+    pub fn present_if_due(
+        &mut self,
+        changed: bool,
+        interactive: bool,
+    ) -> Result<Option<Presentation<'_>>> {
+        self.deferred |= changed;
+        let urgent = interactive || self.ended();
+        if !self.clock.ready(Instant::now(), self.deferred, urgent) || !self.deferred {
+            return Ok(None);
+        }
+        self.deferred = false;
+        self.present().map(Some)
     }
 
     /// One local painter consumes accumulated damage; no packet or grid copy.
@@ -558,6 +715,36 @@ impl Direct {
         self.refresh()?;
         Ok(self.surface.grid.clone())
     }
+}
+
+#[test]
+fn the_last_deferred_row_needs_no_more_bytes_and_input_releases_the_next_echo() -> Result<()> {
+    let mut d = Direct::spawn(Command::new("/bin/cat"))?;
+    let now = Instant::now();
+    d.clock.next = Some(now + Duration::from_secs(3));
+    d.inner.as_mut().unwrap().term.feed(b"last");
+    assert!(d.present_if_due(true, false)?.is_none());
+    let due = d.clock.next.unwrap();
+    let before = due - Duration::from_micros(1100);
+    assert_eq!(d.clock.timeout(before, d.deferred, 500), 2);
+    assert_eq!(d.clock.timeout(before, d.deferred, 1), 1);
+    d.clock.next = Some(now);
+    // With no new PTY bytes or input, poll must not take the 500 ms idle path.
+    use std::os::{fd::AsFd, unix::net::UnixStream};
+    let (wake, _writer) = UnixStream::pair()?;
+    let start = Instant::now();
+    assert!(d.wait_for_activity(wake.as_fd(), false)?);
+    assert!(start.elapsed() < Duration::from_millis(250));
+    let cut = d.present_if_due(false, false)?.expect("quiet tail");
+    assert_eq!(
+        super::view::PaintedRow::at(cut.grid, 0).unwrap().text,
+        "last"
+    );
+    assert_eq!(d.clock.timeout(now, d.deferred, 500), 500);
+    assert!(d.present_if_due(false, true)?.is_none());
+    d.inner.as_mut().unwrap().term.feed(b"!");
+    assert!(d.present_if_due(true, false)?.is_some());
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]
@@ -820,5 +1007,46 @@ fn pumping_reaps_the_shell_without_a_status_request_and_keeps_final_output() -> 
     }
     assert_eq!(d.status()?.unwrap().code(), Some(23));
     assert_eq!(super::view::text(&d.snapshot()?)[0], "final");
+    Ok(())
+}
+
+#[test]
+fn a_program_gets_only_the_pointer_events_it_asked_for() -> Result<()> {
+    let mut d = Direct::spawn(Command::new("/bin/cat"))?;
+    let mut sent = |modes: &str, button, x| {
+        let term = &mut d.inner.as_mut().unwrap().term;
+        term.feed(b"\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l");
+        term.feed(modes.as_bytes());
+        String::from_utf8(d.pointer_bytes(button, false, x, 2).unwrap()).unwrap()
+    };
+    let (press, drag, hover, wheel) = (0, 32, 35, 64);
+    for button in [press, drag, hover, wheel] {
+        assert_eq!(sent("", button, 3), "");
+    }
+    let clicks = "\x1b[?1000h\x1b[?1006h";
+    assert_eq!(sent(clicks, press | 16, 3), "\x1b[<16;3;2M");
+    assert_eq!(sent(clicks, wheel, 3), "\x1b[<64;3;2M");
+    assert_eq!(sent(clicks, drag, 3), "");
+    let drags = "\x1b[?1002h\x1b[?1006h";
+    assert_eq!(sent(drags, drag | 8, 3), "\x1b[<40;3;2M");
+    assert_eq!(sent(drags, hover, 3), "");
+    assert_eq!(sent("\x1b[?1003h\x1b[?1006h", hover, 3), "\x1b[<35;3;2M");
+    // The grid shrank while the event waited.
+    assert_eq!(sent(clicks, press, 500), "");
+    Ok(())
+}
+
+#[test]
+fn the_wheel_is_arrow_keys_only_in_a_full_screen_program() -> Result<()> {
+    let mut d = Direct::spawn(Command::new("/bin/cat"))?;
+    let mut sent = |modes: &str, rows| {
+        d.inner.as_mut().unwrap().term.feed(modes.as_bytes());
+        String::from_utf8(d.wheel_bytes(rows).unwrap()).unwrap()
+    };
+    assert_eq!(sent("", -3), "");
+    assert_eq!(sent("\x1b[?1049h", -3), "\x1b[A\x1b[A\x1b[A");
+    // less and vim ask for the other form of the arrows.
+    assert_eq!(sent("\x1b[?1h", 2), "\x1bOB\x1bOB");
+    assert_eq!(sent("\x1b[?1007l", 2), "");
     Ok(())
 }

@@ -114,6 +114,7 @@ pub(crate) fn open_plugin_at(
             Some(graph),
         );
         instrument.track(&view);
+        host.bench.hold_results_for(&view);
         return;
     }
     let input = if command.context.needs_selection() {
@@ -155,7 +156,7 @@ pub(crate) fn open_plugin_at(
         let still_active = || deck.active() == origin.as_ref().and_then(|origin| origin.upgrade());
         let show = {
             let (window, deck, origin) = (window.clone(), deck.clone(), origin.clone());
-            let host = host.clone();
+            let (host, held) = (host.clone(), host.clone());
             move |worktree: Option<String>| {
                 let exit = {
                     let (window, deck) = (window.downgrade(), deck.clone());
@@ -177,6 +178,7 @@ pub(crate) fn open_plugin_at(
                     &window, provider, command, worktree, input, exit, switch, None,
                 );
                 instrument.track(&view);
+                held.bench.hold_results_for(&view);
             }
         };
         if let Some(root) = explicit {

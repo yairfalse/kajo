@@ -14,11 +14,6 @@ pub fn selected_text(screen: &gtk::Widget) -> Option<glib::GString> {
     vte(screen)?.text_selected(vte::Format::Text)
 }
 
-/// Whether the screen still passes typing to its shell.
-pub fn accepts_input(screen: &gtk::Widget) -> bool {
-    vte(screen).is_some_and(|terminal| terminal.is_input_enabled())
-}
-
 pub fn apply(screen: &gtk::Widget, preferences: &Preferences) {
     if let Some(terminal) = vte(screen) {
         terminal_settings::apply(terminal, preferences);
@@ -32,5 +27,15 @@ pub fn zoom(screen: &gtk::Widget, size: f64, step: Option<i32>) {
             (terminal.font_scale() * size + f64::from(step)).clamp(8.0, 48.0) / size
         });
         terminal.set_font_scale(scale);
+    }
+}
+
+/// The widget that takes typing: the pane, or one it holds.
+pub fn focus_target(screen: &gtk::Widget) -> gtk::Widget {
+    let inner = std::iter::successors(screen.first_child(), |child| child.next_sibling())
+        .find(|child| child.is_focusable());
+    match inner {
+        Some(inner) if !screen.is_focusable() => inner,
+        _ => screen.clone(),
     }
 }

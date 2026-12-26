@@ -22,6 +22,10 @@ enum TerminalEnvironment {
 }
 
 final class MountedTerminal: LocalProcessTerminalView {
+    /// How long a terminal out of sight keeps what draws it. Drawing it afresh holds up the
+    /// main thread, so moving back and forth between tabs should not have to.
+    static var releaseDelay: TimeInterval = 10
+    private var release: DispatchWorkItem?
     var onMount: (() -> Void)?
     var shouldFocusOnMount: (() -> Bool)?
     var onClick: (() -> Void)?
@@ -42,6 +46,20 @@ final class MountedTerminal: LocalProcessTerminalView {
         guard ProcessInfo.processInfo.environment["KAJO_RENDERER"] != "cpu" else { return }
         do { try setUseMetal(true) }
         catch { Logger(subsystem: "app.kajo.instrument", category: "terminal").info("Metal unavailable; using Core Graphics") }
+    }
+
+    /// Gives back what draws a terminal that is in no window: SwiftTerm's Metal renderer
+    /// and Core Graphics' bitmap, each with buffers the size of the window. The shell and
+    /// its scrollback stay. Shown again, it draws as a new terminal does: Core Graphics
+    /// first, then Metal.
+    private func releaseDrawing() {
+        do { try setUseMetal(false) }
+        catch {
+            Logger(subsystem: "app.kajo.instrument", category: "terminal").info("Renderer busy; a hidden terminal keeps it")
+            return
+        }
+        layer?.contents = nil
+        needsDisplay = true
     }
 
     /// What SwiftTerm's frame driver needs before it draws: the app shown and this
@@ -111,7 +129,13 @@ final class MountedTerminal: LocalProcessTerminalView {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        guard window != nil else { return }
+        release?.cancel()
+        guard window != nil else {
+            let release = DispatchWorkItem { [weak self] in self?.releaseDrawing() }
+            self.release = release
+            DispatchQueue.main.asyncAfter(deadline: .now() + Self.releaseDelay, execute: release)
+            return
+        }
         DispatchQueue.main.async { [weak self] in
             guard let self, let window = self.window, !self.isHiddenOrHasHiddenAncestor else { return }
             if self.shouldFocusOnMount?() == true { window.makeFirstResponder(self) }
@@ -174,6 +198,8 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProc
     var onNaturalExit: ((String, UInt8?) -> Void)?
     /// The program set a title; the deck cleans and stores it.
     var onTitle: ((String) -> Void)?
+    /// The terminal bell rang.
+    var onBell: (() -> Void)?
     /// The process ended or never started.
     var onFinished: (() -> Void)?
     @Published var failure: String?
@@ -186,7 +212,6 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProc
     @Published private(set) var displayTitle: String
     private lazy var boundary = TerminalBoundary(terminal)
     private var started = false
-    private var rendererEnabled = false
     private let executable: String
     private let arguments: [String]
     private var explicitlyStopped = false
@@ -210,7 +235,7 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProc
 #if KAJO_NATIVE
         // Only the SwiftTerm-specific measurement and renderer probes
         // need the reference widget. Workbench tests use the real pane.
-        if !isAgent && ![Probe.reference, .terminal, .typing].contains(where: { $0 == Probe.current }) {
+        if !isAgent && ![Probe.reference, .terminal, .typing, .tabs].contains(where: { $0 == Probe.current }) {
             let view = GhostPane(session: self, attach: GhostPane.takeAttachment())
             native = view
             view.configure(preferences, palette)
@@ -219,6 +244,7 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProc
 #endif
         terminal.font = InstrumentStyle.defaultFont()
         apply(preferences, palette: palette)
+        boundary.onBell = { [weak self] in self?.onBell?() }
         terminal.terminalDelegate = boundary
         terminal.processDelegate = self
         let firstOutput = OSAllocatedUnfairLock(initialState: false)
@@ -239,11 +265,10 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProc
         }
         terminal.onMount = { [weak self] in
             guard let self else { return }
-            // The fast renderer needs the window; the process may already be running.
-            if !self.rendererEnabled {
-                self.rendererEnabled = true
-                self.terminal.enableFastRenderer()
-            }
+            // The fast renderer needs the window; the process may already be running. Its
+            // first frame comes later, so have Core Graphics' picture behind it by then.
+            self.terminal.displayIfNeeded()
+            self.terminal.enableFastRenderer()
             self.start()
         }
     }
@@ -529,6 +554,12 @@ final class TerminalDeck: ObservableObject {
                 if let view = self.deck({ try DeckModel.setProgramTitle(session.paneID, title) }) { self.show(view) }
             }
         }
+        session.onBell = { [weak self, weak session] in
+            DispatchQueue.main.async {
+                guard let self, let session, self.byPane[session.paneID] === session else { return }
+                if let view = self.deck({ try DeckModel.bell(session.paneID) }) { self.show(view) }
+            }
+        }
         session.onFinished = { [weak self, weak session] in
             DispatchQueue.main.async {
                 guard let self, let session, self.byPane[session.paneID] === session else { return }
@@ -564,6 +595,10 @@ final class TerminalDeck: ObservableObject {
         guard active !== session, byPane[session.paneID] === session else { return }
         dismissFind(restoreFocus: false)
         if let view = deck({ try DeckModel.activate(session.paneID) }) { show(view) }
+    }
+
+    func activate(pane id: UInt64) {
+        if let session = byPane[id] { activate(session) }
     }
 
     var liveWorkspaceRoots: [String] { view.live_roots }
@@ -633,6 +668,18 @@ final class TerminalDeck: ObservableObject {
 
     func customTabName(for session: TerminalSession) -> String? {
         tab(of: session)?.name
+    }
+
+    /// Why the tab needs attention, for either of its panes; nil if it does not.
+    func attention(tabOf session: TerminalSession) -> String? {
+        guard let tab = tab(of: session), tab.attention else { return nil }
+        return [tab.owner, tab.split].compactMap { id in view.panes.first { $0.id == id }?.attention }
+            .joined(separator: " · ")
+    }
+
+    /// Tell the deck whether nobody can see the open tab.
+    func setAway(_ away: Bool) {
+        if let view = deck({ try DeckModel.setAway(away) }) { show(view) }
     }
 
     func returnTitle(for session: TerminalSession) -> String {
@@ -817,6 +864,7 @@ final class TerminalDeck: ObservableObject {
     }
 
     func nextAttention() {
+        let previous = active
         guard let next = deck({ try DeckModel.nextAttention() }) else { return }
         // The deck has already moved focus to the pane that asked, so
         // `activate` below returns early: close Find here, while `active`
@@ -827,6 +875,8 @@ final class TerminalDeck: ObservableObject {
             status = "No terminals have requested attention."
             return
         }
+        // You asked to see it, so a minimized window comes back. The old pane still has the window.
+        if let window = previous?.surface.window, window.isMiniaturized { window.deminiaturize(nil) }
         activate(session)
         focus()
         status = "Attention: \(found.reason)"

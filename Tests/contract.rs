@@ -2,6 +2,8 @@
 //! the CLI use this code, so a fixture that passes here holds on every platform.
 //! An expected error of `"*"` accepts any message; others must match exactly.
 
+mod program;
+
 use kajo::{context, inspect, plugin::Manifest, transport::Server};
 use serde_json::{json, Value};
 use std::{
@@ -45,7 +47,7 @@ fn agent_launch_stops_before_opening_a_shared_desktop() {
     // No HOME or sibling desktop: even a broken guard cannot open the user's app.
     let scratch = Scratch::new();
     let cli = scratch.0.join("kajo");
-    fs::copy(env!("CARGO_BIN_EXE_kajo"), &cli).unwrap();
+    program::copy(env!("CARGO_BIN_EXE_kajo"), &cli).unwrap();
     for (args, name, value) in [
         (&[][..], "CLAUDECODE", "private-test-value"),
         (&["open"][..], "CODEX_THREAD_ID", ""),
@@ -70,7 +72,7 @@ fn agent_launch_stops_before_opening_a_shared_desktop() {
 fn an_alias_for_shared_data_or_runtime_is_not_an_isolated_desktop() {
     let scratch = Scratch::new();
     let cli = scratch.0.join("cli");
-    fs::copy(env!("CARGO_BIN_EXE_kajo"), &cli).unwrap();
+    program::copy(env!("CARGO_BIN_EXE_kajo"), &cli).unwrap();
     let alias = scratch.0.join("alias");
     std::os::unix::fs::symlink(&scratch.0, &alias).unwrap();
     for shared in ["XDG_DATA_HOME", "XDG_RUNTIME_DIR"] {
@@ -181,6 +183,49 @@ fn a_handoff_reference_reopens_the_saved_diagnostic_not_the_current_source() {
     )
     .unwrap();
     assert!(!kajo(&["result", "show", reference]).status.success());
+}
+
+#[test]
+fn view_log_drains_a_large_build_and_publishes_its_tail_to_the_originating_pane() {
+    let scratch = Scratch::new();
+    let server = Server::bind(&scratch.0).unwrap();
+    let (send, received) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        server.serve(|request| {
+            let view = inspect(&request)?;
+            send.send((request.pane, view)).unwrap();
+            Ok(())
+        })
+    });
+    let pane = "0123456789abcdef0123456789abcdef";
+    let mut child = Command::new(env!("CARGO_BIN_EXE_kajo"))
+        .args(["view", "log"])
+        .env("KAJO_DATA_DIR", &scratch.0)
+        .env(kajo::PANE_TOKEN_ENV, pane)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let block = "old line\n".repeat(4096);
+    for _ in 0..64 {
+        input.write_all(block.as_bytes()).unwrap();
+    }
+    assert!(received.try_recv().is_err());
+    input.write_all(b"\x1b[31merror\x1b[0m\r\n").unwrap();
+    input.write_all("final: café".as_bytes()).unwrap();
+    drop(input);
+    assert!(child.wait().unwrap().success());
+    let (origin, view) = received.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(origin.as_deref(), Some(pane));
+    assert_eq!(view.title, "Log");
+    assert!(view.tree.is_none());
+    assert_eq!(
+        view.text,
+        format!(
+            "[Earlier output omitted]\n{}error\nfinal: café",
+            "old line\n".repeat(18)
+        )
+    );
 }
 
 #[test]
