@@ -324,19 +324,23 @@ fn viewport(top: &str, bottom: &str) -> Vec<u8> {
         &[(0, row(top)), (1, row(bottom))],
     )
 }
-/// The attach request and the features question; then, as a real relay sends them,
-/// the profile, the first screen at sequence 5 and the word on control; then the answer
-/// to the features question. The app reads the role and the screen.
+/// An attachment whose relay has answered the features question.
 fn attached(s: u64, relay: &mut UnixStream, role: &[u8], features: Option<&[u8]>) {
+    unanswered(s, relay, role);
+    match features {
+        Some(f) => say(relay, FEATURES, 0, f),
+        None => say(relay, ERR, 0, b"unknown request"),
+    }
+}
+/// The attach request and the features question; then, as a real relay sends them,
+/// the profile, the first screen at sequence 5 and the word on control. The features
+/// question is still open. The app reads the role and the screen.
+fn unanswered(s: u64, relay: &mut UnixStream, role: &[u8]) {
     assert_eq!(expect(relay, CAPS), br#"["attach","h","interactive"]"#);
     expect(relay, FEATURES);
     say(relay, CAPS, 0, PROFILE);
     say(relay, ROWS, 5, &first_screen());
     say(relay, ACK, 0, role);
-    match features {
-        Some(f) => say(relay, FEATURES, 0, f),
-        None => say(relay, ERR, 0, b"unknown request"),
-    }
     let role = std::str::from_utf8(role).unwrap();
     // The screen and role need not be consumed in any particular order.
     let (a, b) = (next(s), next(s));
@@ -819,6 +823,96 @@ fn a_relay_without_receipts_turns_send_off() {
         "this terminal's host cannot confirm submissions"
     );
     kajo_client_close(s);
+}
+
+/// Sends text while the features question is open, on a thread of its own as the app does.
+fn submit_early(s: u64) -> std::sync::mpsc::Receiver<Value> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(act(s, json!({"act": "submit", "id": 7, "text": "ls\n"})));
+    });
+    assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
+    rx
+}
+
+#[test]
+fn text_sent_before_the_host_says_it_confirms_goes_once_when_it_does() {
+    let (s, mut relay) = session();
+    unanswered(s, &mut relay, b"controller");
+    let sent = submit_early(s);
+    // Other work does not wait behind it. Its key is the first thing the relay reads.
+    let start = std::time::Instant::now();
+    assert_eq!(
+        act(s, json!({"act": "key", "key": "tab"})),
+        json!({"ok": true})
+    );
+    assert!(start.elapsed() < Duration::from_millis(200));
+    assert_eq!(expect(&mut relay, INPUT), b"\t");
+    say(&mut relay, FEATURES, 0, b"receipt-v1");
+    assert_eq!(expect(&mut relay, SUBMIT)[8..], b"ls\n"[..]);
+    assert_eq!(
+        sent.recv_timeout(Duration::from_secs(5)).unwrap(),
+        json!({"ok": true})
+    );
+    say(&mut relay, RECEIPT, 9, &written(7, 3, false));
+    assert_eq!(next(s)["state"], "written");
+    kajo_client_close(s);
+    assert_eq!(submissions_left(relay), 0);
+}
+
+#[test]
+fn text_the_host_never_answers_for_is_refused_and_not_sent_by_a_later_answer() {
+    let (s, mut relay) = session();
+    unanswered(s, &mut relay, b"controller");
+    let sent = submit_early(s);
+    let refused = sent.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(
+        refused["error"],
+        "not yet known whether this host confirms submissions"
+    );
+    say(&mut relay, FEATURES, 0, b"receipt-v1");
+    // Only text sent again goes out. No receipt is owed for the first.
+    assert_eq!(
+        act(s, json!({"act": "submit", "id": 8, "text": "pwd\n"})),
+        json!({"ok": true})
+    );
+    let data = expect(&mut relay, SUBMIT);
+    assert_eq!(
+        (&data[..8], &data[8..]),
+        (&8u64.to_le_bytes()[..], &b"pwd\n"[..])
+    );
+    kajo_client_close(s);
+    assert_eq!(submissions_left(relay), 0);
+}
+
+#[test]
+fn going_back_while_text_waits_for_the_hosts_answer_never_sends_it() {
+    let (s, mut relay) = session();
+    unanswered(s, &mut relay, b"controller");
+    let sent = submit_early(s);
+    kajo_client_cancel(s);
+    let refused = sent.recv_timeout(Duration::from_millis(500)).unwrap();
+    assert!(refused["error"].is_string(), "{refused}");
+    // The answer comes too late for a view that is gone.
+    let _ = relay.write_all(&protocol::frame(FEATURES, 0, b"receipt-v1"));
+    kajo_client_close(s);
+    assert_eq!(submissions_left(relay), 0);
+}
+
+/// How many submissions the relay still has to read, once the session is closed.
+fn submissions_left(mut relay: UnixStream) -> usize {
+    // macOS refuses a timeout on a socket whose other end is closed: that one ends anyway.
+    let _ = relay.set_read_timeout(Some(Duration::from_secs(5)));
+    let mut n = 0;
+    loop {
+        match protocol::read(&mut relay) {
+            Ok((kind, _, _)) => n += usize::from(kind == SUBMIT),
+            Err(e) => {
+                assert_ne!(e.kind(), std::io::ErrorKind::WouldBlock, "still open");
+                return n;
+            }
+        }
+    }
 }
 
 #[test]
