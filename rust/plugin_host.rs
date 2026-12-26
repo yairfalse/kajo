@@ -1,8 +1,8 @@
 //! Running plugin commands, and the repository chooser of worktree views.
 
-use crate::palette;
 use crate::plugin_ui;
 use crate::terminal::Deck;
+use crate::{palette, screen};
 use gtk::{gio, glib, prelude::*};
 use kajo::plugin::{Manifest, PluginCommand};
 use kajo::repositories::{self, Repository, Source as RepositorySource};
@@ -12,7 +12,6 @@ use std::{
     path::{Path, PathBuf},
     rc::Rc,
 };
-use vte::prelude::*;
 
 use crate::{
     hints::KeyHints,
@@ -115,13 +114,11 @@ pub(crate) fn open_plugin_at(
             Some(graph),
         );
         instrument.track(&view);
+        host.bench.hold_results_for(&view);
         return;
     }
     let input = if command.context.needs_selection() {
-        match origin
-            .as_ref()
-            .and_then(|terminal| terminal.text_selected(vte::Format::Text))
-        {
+        match origin.as_ref().and_then(screen::selected_text) {
             Some(text) if !text.trim().is_empty() => serde_json::Value::String(text.into()),
             _ => {
                 status.set_text("Select text in the active terminal first.");
@@ -159,7 +156,7 @@ pub(crate) fn open_plugin_at(
         let still_active = || deck.active() == origin.as_ref().and_then(|origin| origin.upgrade());
         let show = {
             let (window, deck, origin) = (window.clone(), deck.clone(), origin.clone());
-            let host = host.clone();
+            let (host, held) = (host.clone(), host.clone());
             move |worktree: Option<String>| {
                 let exit = {
                     let (window, deck) = (window.downgrade(), deck.clone());
@@ -181,6 +178,7 @@ pub(crate) fn open_plugin_at(
                     &window, provider, command, worktree, input, exit, switch, None,
                 );
                 instrument.track(&view);
+                held.bench.hold_results_for(&view);
             }
         };
         if let Some(root) = explicit {

@@ -43,6 +43,8 @@ struct Replies {
     buf: Vec<u8>,
     limit: usize,
     omitted: u64,
+    /// The bell rang since it was last read.
+    rang: bool,
 }
 
 // All four frees accept null, so the same path unwinds partial construction.
@@ -83,6 +85,14 @@ unsafe extern "C" fn response(_: H, user: H, p: *const u8, n: usize) {
         .extend_from_slice(unsafe { std::slice::from_raw_parts(p, n) });
 }
 
+unsafe extern "C" fn bell(_: H, user: H) {
+    if !user.is_null() {
+        unsafe { &*user.cast::<RefCell<Replies>>() }
+            .borrow_mut()
+            .rang = true;
+    }
+}
+
 fn check(code: i32) -> Result<()> {
     match code {
         0 => Ok(()),
@@ -119,6 +129,7 @@ impl Engine {
                 buf: Vec::new(),
                 limit: c.reply_bytes,
                 omitted: 0,
+                rang: false,
             })),
         };
         unsafe {
@@ -153,6 +164,15 @@ impl Engine {
                 TERMINAL_OPT_WRITE_PTY,
                 callback as *const c_void,
             ))?;
+            {
+                // GhosttyTerminalBellFn, checked in the same way.
+                let callback: unsafe extern "C" fn(H, H) = bell;
+                check(ghostty_terminal_set(
+                    h,
+                    TERMINAL_OPT_BELL,
+                    callback as *const c_void,
+                ))?;
+            }
             engine.state = allocate(|out| ghostty_render_state_new(null(), out))?;
             engine.iter = allocate(|out| ghostty_render_state_row_iterator_new(null(), out))?;
             engine.cells = allocate(|out| ghostty_render_state_row_cells_new(null(), out))?;
@@ -233,6 +253,10 @@ impl Engine {
     pub fn take_replies(&mut self) -> Vec<u8> {
         std::mem::take(&mut self.replies.borrow_mut().buf)
     }
+    /// Whether the bell rang since the last call.
+    pub fn take_bell(&mut self) -> bool {
+        std::mem::take(&mut self.replies.borrow_mut().rang)
+    }
     pub fn omitted_replies(&self) -> u64 {
         self.replies.borrow().omitted
     }
@@ -267,13 +291,16 @@ impl Engine {
     pub fn paste(&self) -> Result<bool> {
         self.mode(2004)
     }
+    /// Whether the wheel sends arrow keys to a full-screen program.
+    pub fn alternate_scroll(&self) -> Result<bool> {
+        self.mode(1007)
+    }
     pub fn application_cursor(&self) -> Result<bool> {
         self.mode(1)
     }
     pub fn sgr_mouse(&self) -> Result<bool> {
         self.mode(1006)
     }
-    #[cfg(target_os = "macos")]
     pub fn title(&self) -> Result<std::borrow::Cow<'_, str>> {
         let mut title = Str::default();
         // DATA_TITLE borrows a GhosttyString until the next mutation.
@@ -314,6 +341,50 @@ impl Engine {
     #[cfg(target_os = "macos")]
     pub fn focus_reporting(&self) -> Result<bool> {
         self.mode(1004)
+    }
+
+    /// Keep about this many rows above the screen, instead of a number of
+    /// bytes. The engine drops whole pages, so the number is not exact.
+    pub fn keep_rows(&mut self, rows: usize) -> Result<()> {
+        // No bytes at all is what turns the scrollback off.
+        let bytes = if rows == 0 { 0 } else { usize::MAX };
+        unsafe {
+            check(ghostty_terminal_set(
+                self.term,
+                TERMINAL_OPT_SCROLLBACK_MAX_LINES,
+                val(&rows),
+            ))?;
+            check(ghostty_terminal_set(
+                self.term,
+                TERMINAL_OPT_SCROLLBACK_MAX_BYTES,
+                val(&bytes),
+            ))
+        }
+    }
+
+    /// Move the view through the scrollback, up when negative. The engine
+    /// stops at both ends. New output leaves a view above the end in place.
+    pub fn scroll(&mut self, rows: i32) -> Result<()> {
+        let to = Scroll {
+            tag: TERMINAL_SCROLL_VIEWPORT_DELTA,
+            value: [rows as isize, 0],
+        };
+        unsafe { check(ghostty_terminal_scroll_viewport(self.term, to)) }
+    }
+
+    /// How many rows the view is above the running screen, and how many it
+    /// can be.
+    pub fn scrolled(&self) -> Result<(usize, usize)> {
+        let mut bar = Scrollbar::default();
+        unsafe {
+            check(ghostty_terminal_get(
+                self.term,
+                TERMINAL_DATA_SCROLLBAR,
+                out(&mut bar),
+            ))?;
+        }
+        let most = bar.total.saturating_sub(bar.len);
+        Ok((most.saturating_sub(bar.offset) as usize, most as usize))
     }
 
     pub fn screen(&self) -> Result<Screen> {
@@ -534,12 +605,14 @@ mod abi {
     selectors! {
         TERMINAL_OPT_USERDATA = 1;
         TERMINAL_OPT_WRITE_PTY = 2;
+        TERMINAL_OPT_BELL = 3;
         TERMINAL_OPT_COLOR_PALETTE = 15;
         TERMINAL_OPT_KITTY_IMAGE_STORAGE_LIMIT = 16;
         TERMINAL_OPT_KITTY_IMAGE_MEDIUM_FILE = 17;
         TERMINAL_OPT_KITTY_IMAGE_MEDIUM_TEMP_FILE = 18;
         TERMINAL_OPT_KITTY_IMAGE_MEDIUM_SHARED_MEM = 19;
         TERMINAL_OPT_SCROLLBACK_MAX_BYTES = 28;
+        TERMINAL_OPT_SCROLLBACK_MAX_LINES = 29;
         TERMINAL_OPT_CONTINUATION_MAX_BYTES = 32;
         TERMINAL_DATA_COLS = 1;
         TERMINAL_DATA_ROWS = 2;
@@ -549,7 +622,7 @@ mod abi {
         TERMINAL_DATA_ACTIVE_SCREEN = 6;
         TERMINAL_DATA_CURSOR_VISIBLE = 7;
         TERMINAL_DATA_KITTY_KEYBOARD_FLAGS = 8;
-        #[cfg(target_os = "macos")]
+        TERMINAL_DATA_SCROLLBAR = 9;
         TERMINAL_DATA_TITLE = 12;
         TERMINAL_DATA_SCROLLBACK_ROWS = 15;
         TERMINAL_DATA_KITTY_IMAGE_MEDIUM_FILE = 27;
@@ -572,6 +645,7 @@ mod abi {
         CELL_WIDE_WIDE = 1;
         STYLE_FLAG_INVISIBLE = 32;
         POINT_TAG_HISTORY = 3;
+        TERMINAL_SCROLL_VIEWPORT_DELTA = 2;
         NO_VALUE = -4;
         UNSUPPORTED = -8;
     }
@@ -607,6 +681,10 @@ mod abi {
         layout!(Point, GhosttyPoint, tag, value);
         layout!(Coordinate, GhosttyPointValue);
         layout!(GridRef, GhosttyGridRef, node, x, y);
+        {
+            layout!(Scroll, GhosttyTerminalScrollViewport, tag, value);
+            layout!(Scrollbar, GhosttyTerminalScrollbar, total, offset, len);
+        }
         layout!([u8; 3], GhosttyColorRgb);
         layout!(u64, GhosttyCell);
         layout!(i32, GhosttyCellWide);
@@ -616,7 +694,7 @@ mod abi {
             "_Static_assert(offsetof(GhosttyPointCoordinate, y) == {}, \"coordinate.y\");\n",
             offset_of!(Coordinate, y)
         );
-        c += "void reply(GhosttyTerminal, void *, const uint8_t *, size_t);\nGhosttyTerminalWritePtyFn callback = reply;\n";
+        c += "void reply(GhosttyTerminal, void *, const uint8_t *, size_t);\nGhosttyTerminalWritePtyFn callback = reply;\nvoid ring(GhosttyTerminal, void *);\nGhosttyTerminalBellFn bell = ring;\n";
         let mut cc = Command::new("cc")
             .args(["-std=c11", "-Werror", "-fsyntax-only", "-x", "c", "-I"])
             .arg(std::env::var_os("KAJO_VT_HEADERS").expect("set KAJO_VT_HEADERS"))
@@ -669,7 +747,22 @@ mod abi {
         x: u16,
         y: u16,
     }
+    /// Moves by `value` rows, up when negative. The C value is a union of
+    /// words, padded to 16 bytes.
+    #[repr(C)]
+    pub(super) struct Scroll {
+        pub tag: i32,
+        pub value: [isize; 2],
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    pub(super) struct Scrollbar {
+        pub total: u64,
+        pub offset: u64,
+        pub len: u64,
+    }
     unsafe extern "C" {
+        pub(super) fn ghostty_terminal_scroll_viewport(t: H, to: Scroll) -> R;
         pub(super) fn ghostty_terminal_new(
             a: *const c_void,
             out: *mut H,

@@ -12,13 +12,10 @@ final class Workshop: ObservableObject {
     @Published var repository: String?
     @Published var selection = ""
     @Published var kind = Selection.commit
-    @Published var inspector: ViewData?
     @Published var status = ""
     @Published var busy = false
-    @Published var visible = false {
-        didSet { if visible { returnTarget = nil } }
-    }
-    @Published var resultVisible = false
+    /// What the core says is open beside the terminals.
+    @Published private(set) var side = SideModel.State.closed
     @Published var paletteVisible = false
     /// A one-line introduction to the keyboard, until the person dismisses it.
     @Published var introVisible = false
@@ -32,17 +29,12 @@ final class Workshop: ObservableObject {
     @Published var workspaceNavigatorVisible = false
     @Published var workspaceSaveRequest: WorkspaceSaveRequest?
     @Published var terminalSettingsVisible = false
-    @Published private(set) var returnTarget: ReturnTarget?
     @Published var sessionsVisible = false
     @Published private(set) var loadingSessions = false
     @Published private(set) var sessionReport: WorkSessionReport?
     @Published private(set) var sessionError: String?
-    @Published var previewURL: URL?
     @Published var pluginManifests: [PluginManifest] = []
     @Published var pluginPages: [PluginPage] = []
-    @Published var pluginVisible = false {
-        didSet { if pluginVisible { returnTarget = nil } }
-    }
     @Published var pluginRevision = 0
     @Published var pluginSelection: Int?
     @Published var pluginTicket: String?
@@ -61,11 +53,13 @@ final class Workshop: ObservableObject {
     var recordingShortcut = false
     /// Probes open hermetic shells (`zsh -dfi`) instead of the user's own.
     var probeShells = false
-    var pluginOrigin: UUID?
+    /// The pane that was active when Git Graph opened.
+    var graphOrigin: UUID?
     var pluginSetupChanged = false
     let pluginLoadQueue = DispatchQueue(label: "app.kajo.plugins", qos: .utility)
-    private var resultOrigin: UUID?
-    private var deferredPublication: (view: ViewData, origin: UUID?)?
+    /// The results the core shows or holds back, by the number it knows them by.
+    private var results: [UInt64: (view: ViewData, preview: URL?)] = [:]
+    private var lastResult: UInt64 = 0
     let palette = PaletteState()
     let terminals = TerminalDeck()
     private var directory: URL?
@@ -74,7 +68,7 @@ final class Workshop: ObservableObject {
     private let exitQueue = DispatchQueue(label: "app.kajo.return.exits", qos: .utility)
     private let exitSlots = DispatchSemaphore(value: 16)
 
-    func start() {
+    func start(tracking startup: DispatchGroup? = nil) {
         terminals.onNaturalExit = { [weak self] workspace, code in
             self?.recordExit(workspace: workspace, code: code)
         }
@@ -83,13 +77,15 @@ final class Workshop: ObservableObject {
         // the core's publication timeout, until it is served below. Binding takes about a
         // millisecond; loading the workspace stays off the main thread.
         let publicationListener = Result { try PublicationListener() }
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+        // Enqueue each continuation before the preceding group member
+        // returns, so probe cleanup cannot run between the two loads.
+        DispatchQueue.global(qos: .userInitiated).async(group: startup) { [weak self] in
             let loaded = Result {
                 let directory = try LocalTransport.directory()
                 let workspace = try Workspace.load(from: directory.appendingPathComponent("workspace.json"))
                 return (directory, workspace)
             }
-            DispatchQueue.main.async {
+            DispatchQueue.main.async(group: startup) {
                 guard let self else { return }
                 var failures: [String] = []
                 switch loaded {
@@ -101,7 +97,7 @@ final class Workshop: ObservableObject {
                 case let .failure(error):
                     failures.append("Workshop unavailable: \(error.localizedDescription)")
                 }
-                self.loadPlugins()
+                self.loadPlugins(tracking: startup)
                 switch publicationListener {
                 case let .success(listener):
                     listener.serve(report: { [weak self] message in
@@ -123,9 +119,7 @@ final class Workshop: ObservableObject {
     private nonisolated func acceptPublication(_ request: Request) throws {
         if request.kind == .saved {
             let view = try Inspector.inspect(request)
-            DispatchQueue.main.sync {
-                showPublication(view, from: terminals.active)
-            }
+            DispatchQueue.main.sync { publish(view, paneToken: nil) }
         } else if request.kind == .attention || request.kind == .review {
             let signal = try AttentionSignal.read(request)
             let receipt = UUID().uuidString.replacingOccurrences(of: "-", with: "")
@@ -149,9 +143,8 @@ final class Workshop: ObservableObject {
         } else {
             let view = try Inspector.inspect(request)
             let route: (String, ContextSource)? = DispatchQueue.main.sync {
-                let origin = request.pane.flatMap(terminals.pane)
-                showPublication(view, from: origin ?? terminals.active)
-                return origin.flatMap {
+                publish(view, paneToken: request.pane)
+                return request.pane.flatMap(terminals.pane).flatMap {
                     $0.finished || $0.shellPID <= 0 ? nil :
                         ($0.workspaceKey, ContextSource(terminal: $0.sourceID, receipt: nil))
                 }
@@ -281,49 +274,53 @@ final class Workshop: ObservableObject {
         }
     }
 
-    func toggleWorkshop() {
-        visible.toggle()
-        if visible { resultVisible = false; if pluginVisible { closePlugin() } }
-        if !visible { showDeferredPublication(); terminals.focus() }
+    var visible: Bool { side.open?.kind == .workshop }
+    var pluginVisible: Bool { side.open?.kind == .plugin }
+    var resultVisible: Bool { side.open?.kind == .result }
+    var inspector: ViewData? { side.open?.result.flatMap { results[$0]?.view } }
+    var previewURL: URL? { side.open?.result.flatMap { results[$0]?.preview } }
+    var returnTarget: ReturnTarget? {
+        guard let open = side.open, open.kind == .return, let workspace = open.workspace else { return nil }
+        return ReturnTarget(id: side.opening, workspace: workspace, pane: open.origin)
     }
 
-    func hideResult() {
-        let returnTo = resultVisible ? resultOrigin : nil
-        resultVisible = false
-        if let origin = returnTo.flatMap({ id in terminals.sessions.first { $0.id == id } }) {
-            terminals.activate(origin)
+    /// Tell the core what happened beside the terminals and draw what it says.
+    @discardableResult
+    func draw(_ operation: () throws -> SideModel.State) -> SideModel.State? {
+        let next: SideModel.State
+        do { next = try operation() }
+        catch {
+            status = error.localizedDescription
+            return nil
         }
-        resultOrigin = nil
-        showDeferredPublication()
+        if pluginVisible && (next.open == nil || next.opening != side.opening) { discardPlugin() }
+        results = results.filter { $0.key == next.open?.result || $0.key == next.waiting }
+        side = next
+        if let message = next.message { status = message }
+        return next
+    }
+
+    func toggleWorkshop() {
+        if visible { backToTerminal(); return }
+        draw(SideModel.openWorkshop)
         terminals.focus()
     }
 
     func toggleReturn() {
-        guard let session = terminals.active else { status = "Open a terminal to see its Return history."; return }
-        if returnTarget?.workspace == session.workspaceKey { closeReturn(); return }
-        if pluginVisible { discardPlugin() }
-        visible = false
-        resultVisible = false
-        resultOrigin = nil
-        returnTarget = ReturnTarget(workspace: session.workspaceKey, pane: session.id)
+        if let target = returnTarget, target.workspace == terminals.active?.workspaceKey { backToTerminal(); return }
+        draw(SideModel.openReturn)
         terminals.focus()
     }
 
-    func closeReturn() {
-        guard let target = returnTarget else { return }
-        returnTarget = nil
-        if terminals.active?.workspaceKey == target.workspace,
-           let origin = terminals.sessions.first(where: { $0.id == target.pane }) {
-            terminals.activate(origin)
-        }
-        showDeferredPublication()
+    /// Close what is open beside the terminals. A result that waited takes its place.
+    func backToTerminal() {
+        if let back = draw(SideModel.close)?.back { terminals.activate(pane: back) }
         terminals.focus()
     }
 
     func openReturnEvidence(_ view: ViewData, target: ReturnTarget) {
         guard returnTarget == target else { return }
-        let origin = terminals.sessions.first { $0.id == target.pane }
-        show(view, from: origin, clearDeferred: false)
+        show(view, from: target.pane)
     }
 
     func returnShells(in workspace: String) -> [ReturnPane.LiveShell] {
@@ -338,9 +335,8 @@ final class Workshop: ObservableObject {
             status = "That terminal is no longer live. Refresh Return."
             return
         }
-        returnTarget = nil
+        draw(SideModel.close)
         terminals.activate(pane)
-        showDeferredPublication()
         terminals.focus()
     }
 
@@ -396,10 +392,7 @@ final class Workshop: ObservableObject {
     }
 
     private func workspaceActivated() {
-        if let target = returnTarget, target.workspace != terminals.active?.workspaceKey {
-            returnTarget = nil
-            showDeferredPublication()
-        }
+        draw(SideModel.workspaceChanged)
         terminals.focus()
     }
 
@@ -609,7 +602,7 @@ final class Workshop: ObservableObject {
                     return
                 }
                 switch result {
-                case let .success(view): self.show(view, from: session); self.previewURL = preview
+                case let .success(view): self.show(view, from: session?.paneID, preview: preview)
                 case let .failure(error): self.status = error.localizedDescription
                 }
                 self.terminals.focus()
@@ -683,37 +676,28 @@ final class Workshop: ObservableObject {
                 guard let self else { return }
                 self.busy = false
                 switch result {
-                case let .success(view): self.show(view, from: origin)
+                case let .success(view): self.show(view, from: origin?.paneID)
                 case let .failure(error): self.status = error.localizedDescription
                 }
             }
         }
     }
 
-    private func showPublication(_ view: ViewData, from origin: TerminalSession?) {
-        guard !pluginVisible && !visible && returnTarget == nil else {
-            deferredPublication = (view, origin?.id)
-            status = "\(view.title) received. Close the current view to see it."
-            return
-        }
-        show(view, from: origin)
+    private func keep(_ view: ViewData, preview: URL? = nil) -> UInt64 {
+        lastResult += 1
+        results[lastResult] = (view, preview)
+        return lastResult
     }
 
-    func showDeferredPublication() {
-        guard !pluginVisible && !visible && returnTarget == nil, let publication = deferredPublication else { return }
-        let origin = terminals.sessions.first { $0.id == publication.origin }
-        show(publication.view, from: origin)
+    /// A tool published `view`. The core shows it now, or once nothing else is open.
+    private func publish(_ view: ViewData, paneToken: String?) {
+        let result = keep(view)
+        draw { try SideModel.publish(result, title: view.title, paneToken: paneToken) }
     }
 
-    private func show(_ view: ViewData, from origin: TerminalSession?, clearDeferred: Bool = true) {
-        if clearDeferred { deferredPublication = nil }
-        returnTarget = nil
-        if pluginVisible { discardPlugin() }
-        inspector = view
-        resultOrigin = origin?.id
-        previewURL = nil
-        visible = false
-        resultVisible = true
-        status = "Inspecting \(view.title)."
+    /// Show a view the person asked for, opened from `pane`.
+    private func show(_ view: ViewData, from pane: UInt64?, preview: URL? = nil) {
+        let result = keep(view, preview: preview)
+        draw { try SideModel.show(result, title: view.title, from: pane) }
     }
 }

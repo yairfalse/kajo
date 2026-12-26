@@ -1,0 +1,3652 @@
+//! Linux terminal pane drawn from Kajo screen state. No VTE parser or generated VT stream.
+//! A pane is one widget. Its caller owns the window, the main loop and what a finish means.
+use gtk::{gdk, glib, pango, prelude::*};
+use kajo_client_core::view::PaintedRow;
+use kajo_host::{Direct, Hosted, PaneFrame as Frame, ROW};
+#[cfg(feature = "wayland-preview")]
+mod preview;
+use std::{
+    cell::{Cell, RefCell},
+    collections::{HashMap, VecDeque},
+    io::{Error, ErrorKind, Read, Result, Write},
+    net::Shutdown,
+    os::{
+        fd::{AsFd, AsRawFd},
+        unix::net::UnixStream,
+    },
+    process::Command,
+    rc::Rc,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+/// What a new pane shows.
+pub enum Source {
+    /// A child of this process. It ends with the pane.
+    Shell(Command),
+    /// A shell owned by a Kajo host. Closing the pane leaves it running.
+    Attached(String),
+}
+
+impl Source {
+    /// The user's interactive shell.
+    pub fn shell() -> Self {
+        let shell = std::env::var_os("SHELL").unwrap_or_else(|| "/bin/sh".into());
+        let mut cmd = Command::new(shell);
+        cmd.arg("-i").env("TERM", "xterm-256color");
+        Self::Shell(cmd)
+    }
+}
+
+/// What a pane tells its owner, from a GTK callback on the main thread.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Event {
+    /// A local shell started, with its process ID.
+    Started(u32),
+    /// The program in a local shell set this title, or cleared it.
+    Title(String),
+    /// The terminal bell rang, once or more.
+    Bell,
+    /// A local shell exited, with its code unless a signal ended it. Programs
+    /// it left behind can still draw until the pane finishes.
+    Exited(Option<u8>),
+    /// An attached pane has control.
+    Hosted,
+    /// An attached pane can only watch.
+    ReadOnly,
+    /// An attached shell ended. The pane keeps its last screen and never finishes.
+    Ended,
+    /// The user asked to leave an attached shell.
+    Detach,
+    /// Nothing more will be drawn. Sent once; close the pane for the result.
+    Finished,
+}
+
+/// One terminal, with its worker thread. Dropping it stops the worker without
+/// waiting. Never drop it inside its own event callback.
+pub struct Pane {
+    content: gtk::Box,
+    area: gtk::DrawingArea,
+    im: gtk::IMMulticontext,
+    cell: (i32, i32),
+    #[cfg(feature = "wayland-preview")]
+    visible: Rc<RefCell<Viewport>>,
+    tx: Rc<Viewer>,
+    closed: Rc<Cell<bool>>,
+    watch: Option<Watch>,
+    owner: Option<std::thread::JoinHandle<Result<()>>>,
+}
+
+impl Pane {
+    /// GTK must be initialized. The worker starts at once.
+    pub fn open(source: Source, notify: impl Fn(Event) + 'static) -> Result<Self> {
+        open(source, notify)
+    }
+
+    pub fn widget(&self) -> &gtk::Widget {
+        self.content.upcast_ref()
+    }
+
+    /// One cell's width and height, in pixels.
+    pub fn cell(&self) -> (i32, i32) {
+        self.cell
+    }
+
+    pub fn grab_focus(&self) {
+        self.area.grab_focus();
+    }
+
+    /// Keep about this many rows of earlier output in a local shell, 512 KiB
+    /// until this is called. A host decides for its own shells.
+    pub fn set_scrollback_lines(&self, lines: u32) {
+        self.tx.offer(Input::Keep(lines));
+    }
+
+    /// Call once the pane is on screen.
+    #[cfg(feature = "wayland-preview")]
+    pub fn start_preview(&self) {
+        let (w, h) = self.cell;
+        let layer = preview::Layer::new(&self.area, self.visible.clone(), w.into(), h.into());
+        *self.tx.preview.borrow_mut() = layer;
+        let sender = self.tx.clone();
+        self.area.connect_unmap(move |_| {
+            sender.preview.borrow_mut().take();
+        });
+    }
+
+    /// Stop the worker and wait for its result.
+    pub fn close(mut self) -> Result<()> {
+        self.stop();
+        match self.owner.take().unwrap().join() {
+            Ok(result) => result,
+            Err(_) => Err(Error::other("terminal worker panicked")),
+        }
+    }
+
+    fn stop(&mut self) {
+        self.closed.set(true);
+        let _ = self.tx.socket.shutdown(Shutdown::Both);
+        self.watch.take();
+        #[cfg(feature = "wayland-preview")]
+        self.tx.preview.borrow_mut().take();
+        // The input method and the draw function would keep the widgets alive.
+        self.im.set_client_widget(None::<&gtk::Widget>);
+        self.area.unset_draw_func();
+    }
+}
+
+impl Drop for Pane {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+enum Input {
+    Text(Vec<u8>),
+    // Empty while GTK reads the clipboard. Later keys cannot pass this slot.
+    Paste(Vec<u8>),
+    Key(u8),
+    Resize(u16, u16),
+    Mouse(Mouse),
+    /// Rows turned on the wheel in a full-screen program, up when negative.
+    Wheel(i32),
+    /// Parts of a `ROW` to move the view, up when negative.
+    Scroll(i32),
+    /// How many rows to keep above the screen.
+    Keep(u32),
+}
+
+/// A pointer event for the program, in xterm's button codes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Mouse {
+    button: u8,
+    up: bool,
+    x: u16,
+    y: u16,
+}
+
+// Batch adjacent text only. Keys must be encoded using the terminal mode
+// at their position in the stream. Never hold this lock across PTY I/O.
+const CHUNK: usize = 8192;
+const MAX_PASTE: usize = CHUNK - b"paste:".len();
+const SLOTS: usize = 32;
+
+#[derive(Default, PartialEq)]
+enum Access {
+    Connecting,
+    #[default]
+    Writable,
+    ReadOnly,
+    Ended,
+}
+
+/// What the worker has to say apart from frames. A pane in a background tab
+/// is never drawn, so this must not wait for the frame slot.
+#[derive(Default)]
+struct Report {
+    started: Option<u32>,
+    title: Option<String>,
+    bell: bool,
+    exited: Option<Option<u8>>,
+    /// `Hosted`, `ReadOnly` or `Ended`, for an attached pane.
+    attached: Option<Event>,
+}
+
+impl Report {
+    fn is_empty(&self) -> bool {
+        self.started.is_none()
+            && self.title.is_none()
+            && !self.bell
+            && self.exited.is_none()
+            && self.attached.is_none()
+    }
+
+    fn events(self) -> impl Iterator<Item = Event> {
+        [
+            self.started.map(Event::Started),
+            self.title.map(Event::Title),
+            self.bell.then_some(Event::Bell),
+            self.exited.map(Event::Exited),
+            self.attached,
+        ]
+        .into_iter()
+        .flatten()
+    }
+}
+
+#[derive(Default)]
+struct Inbox {
+    access: Access,
+    pending: VecDeque<Input>,
+    paused: bool,
+    resize: Option<(u16, u16)>,
+    /// Sends nothing to the program, so it need not wait behind keys.
+    scroll: Option<i32>,
+    keep: Option<u32>,
+    report: Report,
+}
+
+impl Inbox {
+    fn ready(&self) -> bool {
+        self.keep.is_some()
+            || self.scroll.is_some()
+            || self.pending.front().is_some_and(|event| !event.waiting())
+    }
+
+    fn finish_paste(&mut self, bytes: Option<Vec<u8>>) -> bool {
+        if self.access != Access::Writable {
+            // Keep the unresolved slot and its suffix for detach accounting.
+            return false;
+        }
+        let Some(at) = self.pending.iter().position(Input::waiting) else {
+            return false;
+        };
+        if bytes.as_ref().is_some_and(Vec::is_empty) {
+            self.pending.remove(at);
+            return true;
+        }
+        if let Some(text) = bytes
+            && text.len() <= MAX_PASTE
+            && kajo_client_core::protocol::submittable(&text).is_ok()
+        {
+            self.pending[at] = Input::Paste(text);
+            return true;
+        }
+        // A rejected clipboard must never turn a queued Return into a
+        // submission of the incomplete line. Preserve only geometry.
+        let after = self.pending.split_off(at);
+        self.pending
+            .extend(after.into_iter().filter(|i| matches!(i, Input::Resize(..))));
+        if let Some((w, h)) = self.resize.take() {
+            self.pending.push_back(Input::Resize(w, h));
+        }
+        self.paused = true;
+        false
+    }
+
+    /// Add to the report. True if the viewer needs waking to read it: an
+    /// unread report already has a notice on its way.
+    fn tell(&mut self, change: impl FnOnce(&mut Report)) -> bool {
+        let empty = self.report.is_empty();
+        change(&mut self.report);
+        empty
+    }
+
+    fn check_detached(&self) -> Result<()> {
+        if self.pending.iter().any(|i| !matches!(i, Input::Resize(..))) {
+            return Err(Error::other(
+                "Detached with unsent keys. Check the line before continuing.",
+            ));
+        }
+        Ok(())
+    }
+
+    fn offer(&mut self, input: Input) -> bool {
+        if let Input::Keep(rows) = input {
+            self.keep = Some(rows);
+            return true;
+        }
+        if let Input::Scroll(rows) = input {
+            // Turns of the wheel add up while the worker is busy.
+            self.scroll = Some(self.scroll.unwrap_or(0).saturating_add(rows));
+            return true;
+        }
+        if matches!(self.access, Access::ReadOnly | Access::Ended)
+            || ((self.access == Access::Connecting || self.paused)
+                && !matches!(input, Input::Resize(..)))
+        {
+            return false;
+        }
+        let full = self.pending.len() >= SLOTS;
+        match (&input, self.pending.back_mut()) {
+            // Only the newest place matters, and only the sum of the turns.
+            (Input::Mouse(new), Some(Input::Mouse(old)))
+                if new.button & 32 != 0 && new.button == old.button =>
+            {
+                *old = *new;
+                return true;
+            }
+            (Input::Wheel(new), Some(Input::Wheel(old))) => {
+                *old = old.saturating_add(*new);
+                return true;
+            }
+            // A lost movement is no reason to stop typing. A release is never
+            // lost: its press was accepted, and the program waits for it.
+            (Input::Mouse(Mouse { up: false, .. }) | Input::Wheel(_), _) if full => {
+                return false;
+            }
+            (Input::Mouse(Mouse { up: true, .. }), _) => {
+                self.pending.push_back(input);
+                return true;
+            }
+            _ => (),
+        }
+        if input.waiting() && self.pending.iter().any(Input::waiting) {
+            self.paused = true;
+            return false;
+        }
+        if let Input::Text(bytes) = &input {
+            if bytes.len() > CHUNK {
+                self.paused = true;
+                return false;
+            }
+            if self.resize.is_none()
+                && let Some(Input::Text(tail)) = self.pending.back_mut()
+                && bytes.len() <= CHUNK - tail.len()
+            {
+                tail.extend_from_slice(bytes);
+                return true;
+            }
+        }
+        if self.pending.len() >= SLOTS {
+            // GTK may not send another resize. Reserve the latest geometry
+            // for the next free slot, ahead of any later keyboard input.
+            if let Input::Resize(w, h) = input {
+                self.resize = Some((w, h));
+            } else {
+                self.paused = true;
+            }
+            return false;
+        }
+        self.pending.push_back(input);
+        true
+    }
+}
+
+type Inputs = Arc<Mutex<Inbox>>;
+
+impl Input {
+    fn waiting(&self) -> bool {
+        matches!(self, Self::Paste(bytes) if bytes.is_empty())
+    }
+}
+
+/// One byte in each direction per empty-to-ready transition. The queue
+/// and frame slot hold the data, so neither socket can fill under load.
+struct Viewer {
+    input: Inputs,
+    socket: UnixStream,
+    glide: Cell<Glide>,
+    /// Where the pointer is on the pane. Events of the wheel do not say.
+    over: Cell<(f64, f64)>,
+    #[cfg(feature = "wayland-preview")]
+    preview: RefCell<Option<preview::Layer>>,
+}
+
+impl Viewer {
+    fn pair() -> Result<(Self, UnixStream)> {
+        let (socket, worker) = UnixStream::pair()?;
+        socket.set_nonblocking(true)?;
+        Ok((
+            Self {
+                input: Inputs::default(),
+                socket,
+                glide: Cell::default(),
+                over: Cell::default(),
+                #[cfg(feature = "wayland-preview")]
+                preview: RefCell::default(),
+            },
+            worker,
+        ))
+    }
+
+    fn offer(&self, input: Input) -> bool {
+        // Typing returns to the running screen. Nothing may carry on from there.
+        if matches!(input, Input::Key(_) | Input::Text(_) | Input::Paste(_)) {
+            self.glide.set(Glide::default());
+        }
+        #[cfg(feature = "wayland-preview")]
+        let key = matches!(input, Input::Key(_) | Input::Text(_));
+        let accepted = self.update(|inbox| inbox.offer(input));
+        #[cfg(feature = "wayland-preview")]
+        if accepted
+            && key
+            && let Some(layer) = self.preview.borrow_mut().as_mut()
+        {
+            layer.arm();
+        }
+        accepted
+    }
+
+    fn update(&self, change: impl FnOnce(&mut Inbox) -> bool) -> bool {
+        let mut inbox = self.input.lock().unwrap();
+        let ready = inbox.ready();
+        let accepted = change(&mut inbox);
+        if !ready && inbox.ready() && (&self.socket).write_all(&[1]).is_err() {
+            inbox.paused = true;
+            let _ = self.socket.shutdown(Shutdown::Both);
+            return false;
+        }
+        accepted
+    }
+}
+
+impl Inbox {
+    fn pop(&mut self, socket: &mut UnixStream) -> Result<Option<Input>> {
+        if !self.ready() {
+            return Ok(None);
+        }
+        let next = if let Some(rows) = self.keep.take() {
+            Input::Keep(rows)
+        } else if let Some(rows) = self.scroll.take() {
+            Input::Scroll(rows)
+        } else {
+            let next = self.pending.pop_front().unwrap();
+            if let Some((w, h)) = self.resize.take() {
+                self.pending.push_back(Input::Resize(w, h));
+            }
+            next
+        };
+        if !self.ready() {
+            // The producer wrote exactly one byte under this same lock.
+            socket.read_exact(&mut [0])?;
+        }
+        Ok(Some(next))
+    }
+}
+
+type Latest = Arc<Mutex<Option<Frame>>>;
+
+#[cfg(test)]
+thread_local!(static TURNS: Cell<usize> = const { Cell::new(0) });
+#[cfg(test)]
+thread_local!(static CUTS: Cell<usize> = const { Cell::new(0) });
+
+fn attached(host: &mut Hosted, rx: Inputs, latest: Latest, mut socket: UnixStream) -> Result<()> {
+    let mut told = None;
+    while host.wait_for_activity(socket.as_fd())? {
+        if let Some(mut frame) = host.read_frame()? {
+            if let Some(message) = frame.notice.take() {
+                eprintln!("{message}");
+            }
+            let ended = frame.ended;
+            if frame.read_only {
+                rx.lock().unwrap().access = if ended {
+                    Access::Ended
+                } else {
+                    Access::ReadOnly
+                };
+            }
+            // Not from the draw function: a background tab is never drawn.
+            let state = if ended {
+                Event::Ended
+            } else if frame.read_only {
+                Event::ReadOnly
+            } else {
+                Event::Hosted
+            };
+            let mut report = false;
+            if told.as_ref() != Some(&state) {
+                told = Some(state.clone());
+                report = rx.lock().unwrap().tell(|r| r.attached = Some(state));
+            }
+            if !publish(&latest, &mut socket, frame, report)? || ended {
+                return Ok(());
+            }
+        }
+        if host.controls() {
+            let next = rx.lock().unwrap().pop(&mut socket)?;
+            match next {
+                Some(Input::Resize(w, h)) => host.resize(w, h)?,
+                Some(Input::Key(key)) => host.cursor_key(key)?,
+                Some(Input::Paste(text)) => host.paste(&text)?,
+                Some(Input::Text(text)) => host.text(&text)?,
+                // The host keeps the scrollback. Its view cannot move yet.
+                Some(Input::Scroll(_) | Input::Keep(_)) | None => (),
+                // The pane does not offer these for a host yet.
+                Some(Input::Mouse(_) | Input::Wheel(_)) => (),
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn run(source: Source, rx: Inputs, latest: Latest, socket: UnixStream) -> Result<()> {
+    match source {
+        Source::Attached(handle) => {
+            let mut host = Hosted::open(&handle)?;
+            let result = attached(&mut host, rx.clone(), latest, socket);
+            result.and(host.detach())?;
+            rx.lock().unwrap().check_detached()
+        }
+        Source::Shell(cmd) => drive(cmd, rx, latest, socket),
+    }
+}
+
+// Replace only complete frames. Unchanged rows share their allocation.
+fn publish(latest: &Latest, socket: &mut UnixStream, frame: Frame, report: bool) -> Result<bool> {
+    let empty = latest.lock().unwrap().replace(frame).is_none();
+    if empty || report {
+        wake(socket)
+    } else {
+        Ok(true)
+    }
+}
+
+/// False once the pane is gone.
+fn wake(socket: &mut UnixStream) -> Result<bool> {
+    if let Err(e) = socket.write_all(&[1]) {
+        if matches!(e.kind(), ErrorKind::BrokenPipe | ErrorKind::ConnectionReset) {
+            return Ok(false);
+        }
+        return Err(e);
+    }
+    Ok(true)
+}
+
+fn drive(cmd: Command, rx: Inputs, latest: Latest, socket: UnixStream) -> Result<()> {
+    serve(Direct::spawn(cmd)?, rx, latest, socket)
+}
+
+fn serve(mut direct: Direct, rx: Inputs, latest: Latest, mut socket: UnixStream) -> Result<()> {
+    // Sent with the first frame, which always wakes the viewer.
+    rx.lock().unwrap().report.started = Some(direct.pid());
+    let mut title = String::new();
+    let mut exited = false;
+    let mut frame = Frame::default();
+    let mut initial = true;
+    let mut suffix = Vec::new();
+    let mut offset = 0;
+    let mut draining = false;
+    loop {
+        #[cfg(test)]
+        TURNS.set(TURNS.get() + 1);
+        let mut dirty = direct.drain_desktop()? || initial;
+        let mut interactive = std::mem::take(&mut initial);
+        let mut report = false;
+        if dirty {
+            let now = direct.title()?;
+            if now != title {
+                title = now.into_owned();
+                report |= rx.lock().unwrap().tell(|r| r.title = Some(title.clone()));
+            }
+        }
+        if direct.take_bell() {
+            report |= rx.lock().unwrap().tell(|r| r.bell = true);
+        }
+        if !exited && let Some(status) = direct.status()? {
+            exited = true;
+            report |= rx.lock().unwrap().tell(|r| r.exited = Some(code(status)));
+        }
+        let next = if draining || offset == suffix.len() {
+            rx.lock().unwrap().pop(&mut socket)?
+        } else {
+            None
+        };
+        // Typing returns to the running screen. A resize does not.
+        let rows = match next {
+            Some(Input::Scroll(rows)) => rows,
+            Some(Input::Text(_) | Input::Paste(_) | Input::Key(_)) => i32::MAX,
+            Some(Input::Resize(..) | Input::Keep(_) | Input::Mouse(_) | Input::Wheel(_)) | None => {
+                0
+            }
+        };
+        if let Some(Input::Keep(rows)) = next {
+            direct.keep_rows(rows as usize)?;
+            dirty = true;
+        }
+        if rows != 0 && direct.scroll(rows)? {
+            dirty = true;
+            interactive = true;
+        }
+        if !draining && !direct.ended() {
+            let input = (|| -> Result<()> {
+                if offset == suffix.len() {
+                    match next {
+                        Some(Input::Resize(w, h)) => {
+                            direct.resize(w, h)?;
+                            dirty = true;
+                            interactive = true;
+                        }
+                        Some(Input::Key(key)) => {
+                            suffix = direct.cursor_bytes(key)?;
+                            offset = 0;
+                        }
+                        Some(Input::Mouse(Mouse { button, up, x, y })) => {
+                            suffix = direct.pointer_bytes(button, up, x, y)?;
+                            offset = 0;
+                        }
+                        Some(Input::Wheel(rows)) => {
+                            suffix = direct.wheel_bytes(rows)?;
+                            offset = 0;
+                        }
+                        Some(Input::Paste(text)) => {
+                            suffix = direct.paste_bytes(&text)?;
+                            offset = 0;
+                        }
+                        Some(Input::Text(text)) => {
+                            suffix = text;
+                            offset = 0;
+                        }
+                        Some(Input::Scroll(_) | Input::Keep(_)) | None => (),
+                    }
+                }
+                if offset < suffix.len() {
+                    offset += direct.try_input(&suffix[offset..])?;
+                    interactive |= offset == suffix.len();
+                }
+                Ok(())
+            })();
+            if let Err(error) = input {
+                // A resize or write can race the leader exiting. Its
+                // descendants can still have a live PTY and output.
+                if direct.status()?.is_none() {
+                    return Err(error);
+                }
+                draining = true;
+            }
+        }
+        if let Some(cut) = direct.present_if_due(dirty, interactive)? {
+            #[cfg(test)]
+            CUTS.set(CUTS.get() + 1);
+            frame.meta = cut.grid.meta;
+            frame.rows.truncate(cut.grid.rows.len());
+            for y in cut.repaint() {
+                let row = Arc::new(
+                    PaintedRow::at(cut.grid, y).ok_or_else(|| Error::other("invalid row"))?,
+                );
+                if y == frame.rows.len() {
+                    frame.rows.push(row);
+                } else {
+                    frame.rows[y] = row;
+                }
+            }
+            (frame.scrolled, frame.part) = (cut.scrolled, cut.part);
+            if let Some(below) = cut.below {
+                if below.meta[5] == 1 {
+                    (frame.meta[3], frame.meta[5]) = (frame.meta[1], 1);
+                }
+                let row = PaintedRow::at(below, 0).ok_or_else(|| Error::other("invalid row"))?;
+                frame.rows.push(Arc::new(row));
+            }
+            if !publish(&latest, &mut socket, frame.clone(), report)? {
+                return Ok(());
+            }
+        } else if report && !wake(&mut socket)? {
+            return Ok(());
+        }
+        if direct.ended() {
+            // The terminal can close just before the shell is reaped. The
+            // viewer reads this report when the socket closes.
+            let until = std::time::Instant::now() + Duration::from_millis(250);
+            while !exited && std::time::Instant::now() < until {
+                if let Some(status) = direct.status()? {
+                    exited = true;
+                    rx.lock().unwrap().report.exited = Some(code(status));
+                } else {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            return Ok(());
+        }
+        if !direct.wait_for_activity(socket.as_fd(), !draining && offset < suffix.len())? {
+            return Ok(());
+        }
+    }
+}
+
+fn code(status: std::process::ExitStatus) -> Option<u8> {
+    status.code().and_then(|code| u8::try_from(code).ok())
+}
+
+#[link(name = "pangocairo-1.0")]
+unsafe extern "C" {
+    fn pango_cairo_show_layout(
+        cr: *mut gtk::cairo::ffi::cairo_t,
+        layout: *mut pango::ffi::PangoLayout,
+    );
+    fn pango_cairo_show_glyph_string(
+        cr: *mut gtk::cairo::ffi::cairo_t,
+        font: *mut pango::ffi::PangoFont,
+        glyphs: *mut pango::ffi::PangoGlyphString,
+    );
+}
+
+#[test]
+fn async_paste_holds_return_and_rearms_the_worker_only_for_ready_input() {
+    let (viewer, mut worker) = Viewer::pair().unwrap();
+    worker.set_nonblocking(true).unwrap();
+    assert!(viewer.offer(Input::Text(b"before".to_vec())));
+    assert!(viewer.offer(Input::Paste(Vec::new())));
+    assert!(viewer.offer(Input::Text(vec![13])));
+    let mut pop = || viewer.input.lock().unwrap().pop(&mut worker).unwrap();
+    assert!(matches!(pop(), Some(Input::Text(v)) if v == b"before"));
+    assert!(pop().is_none());
+    assert!(viewer.update(|q| q.finish_paste(Some("界".as_bytes().to_vec()))));
+    assert!(matches!(pop(), Some(Input::Paste(v)) if v == "界".as_bytes()));
+    assert!(matches!(pop(), Some(Input::Text(v)) if v == [13]));
+    assert_eq!(
+        worker.read(&mut [0]).unwrap_err().kind(),
+        ErrorKind::WouldBlock
+    );
+}
+
+#[test]
+fn async_paste_losing_control_remains_accounted_for_at_detach() {
+    let (viewer, _) = Viewer::pair().unwrap();
+    assert!(viewer.offer(Input::Paste(Vec::new())));
+    assert!(viewer.offer(Input::Text(vec![13])));
+    viewer.input.lock().unwrap().access = Access::ReadOnly;
+    assert!(!viewer.update(|q| q.finish_paste(Some(b"data".to_vec()))));
+    let queue = viewer.input.lock().unwrap();
+    assert!(!queue.ready());
+    assert!(queue.check_detached().is_err());
+}
+
+#[test]
+fn failed_clipboard_reads_cannot_submit_a_partial_line_or_discard_resize() {
+    for bad in [
+        None,
+        Some(vec![0xff]),
+        Some(b"\x1b[201~".to_vec()),
+        Some(vec![b'x'; MAX_PASTE + 1]),
+    ] {
+        let (viewer, mut worker) = Viewer::pair().unwrap();
+        worker.set_nonblocking(true).unwrap();
+        assert!(viewer.offer(Input::Paste(Vec::new())));
+        assert!(viewer.offer(Input::Text(vec![13])));
+        assert!(viewer.offer(Input::Resize(77, 29)));
+        assert!(!viewer.update(|q| q.finish_paste(bad)));
+        assert!(!viewer.offer(Input::Text(vec![13])));
+        let mut queue = viewer.input.lock().unwrap();
+        assert!(matches!(
+            queue.pop(&mut worker).unwrap(),
+            Some(Input::Resize(77, 29))
+        ));
+        assert!(queue.pop(&mut worker).unwrap().is_none());
+    }
+}
+
+#[test]
+fn a_ready_paste_uses_one_bracket_pair_before_the_following_return() {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(["-c", r"stty raw -echo; printf '\033[?2004h'; timeout --foreground 3 dd bs=1 count=16 status=none | od -An -tx1"]);
+    let mut direct = Direct::spawn(cmd).unwrap();
+    let (tx, worker) = Viewer::pair().unwrap();
+    assert!(direct.wait_for_activity(worker.as_fd(), false).unwrap());
+    assert!(tx.offer(Input::Paste(Vec::new())));
+    assert!(tx.offer(Input::Text(vec![13])));
+    assert!(tx.update(|q| q.finish_paste(Some("界".as_bytes().to_vec()))));
+    let latest = Latest::default();
+    serve(direct, tx.input.clone(), latest.clone(), worker).unwrap();
+    assert!(shows(
+        &latest,
+        "1b 5b 32 30 30 7e e7 95 8c 1b 5b 32 30 31 7e 0d"
+    ));
+}
+
+#[test]
+fn a_ready_mode_change_precedes_a_simultaneously_ready_cursor_key() {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(["-c", r"stty raw -echo; printf '\033[?1h'; timeout --foreground 3 dd bs=1 count=3 status=none | od -An -tx1"]);
+    let mut direct = Direct::spawn(cmd).unwrap();
+    let (tx, worker) = Viewer::pair().unwrap();
+    // Let both sources become readable before the first worker turn.
+    assert!(direct.wait_for_activity(worker.as_fd(), false).unwrap());
+    assert!(tx.offer(Input::Key(b'A')));
+    let latest = Latest::default();
+    serve(direct, tx.input.clone(), latest.clone(), worker).unwrap();
+    assert!(
+        shows(&latest, "1b 4f 41"),
+        "Up used stale normal cursor mode"
+    );
+}
+
+#[cfg(test)]
+fn shows(latest: &Latest, needle: &str) -> bool {
+    latest
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|frame| frame.rows.iter().any(|row| row.text.contains(needle)))
+}
+
+#[cfg(test)]
+fn wait_for(latest: &Latest, needle: &str) {
+    let until = std::time::Instant::now() + Duration::from_secs(3);
+    while !shows(latest, needle) {
+        assert!(std::time::Instant::now() < until, "missing {needle}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn slow_draw_coalesces_notices_and_rearms_for_the_final_frame() {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args([
+        "-c",
+        "stty -echo; printf FIRST; read a; printf SECOND; read b; printf FINAL",
+    ]);
+    let (mut viewer, worker) = Viewer::pair().unwrap();
+    let latest = Latest::default();
+    let output = latest.clone();
+    let rx = viewer.input.clone();
+    let owner = std::thread::spawn(move || drive(cmd, rx, output, worker));
+    viewer.socket.set_nonblocking(false).unwrap();
+    viewer
+        .socket
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    viewer.socket.read_exact(&mut [0]).unwrap();
+    wait_for(&latest, "FIRST");
+    assert!(viewer.offer(Input::Text(vec![13])));
+    wait_for(&latest, "SECOND");
+    viewer.socket.set_nonblocking(true).unwrap();
+    assert_eq!(
+        viewer.socket.read(&mut [0]).unwrap_err().kind(),
+        ErrorKind::WouldBlock
+    );
+    latest.lock().unwrap().take(); // draw, rearming the slot
+    assert!(viewer.offer(Input::Text(vec![13])));
+    owner.join().unwrap().unwrap();
+    viewer.socket.read_exact(&mut [0]).unwrap();
+    assert!(shows(&latest, "FINAL"));
+    assert_eq!(
+        viewer.socket.read(&mut [0]).unwrap(),
+        0,
+        "EOF after one notice"
+    );
+}
+
+#[test]
+fn continuous_output_paces_projections_and_shows_the_tail_before_exit() {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args([
+        "-c",
+        "stty -echo; seq 1 32768; printf FINAL; read line; printf DONE",
+    ]);
+    let latest = Latest::default();
+    let (viewer, socket) = Viewer::pair().unwrap();
+    let (rx, output) = (viewer.input.clone(), latest.clone());
+    let start = std::time::Instant::now();
+    let worker = std::thread::spawn(move || {
+        drive(cmd, rx, output, socket).unwrap();
+        CUTS.get()
+    });
+    // The shell cannot exit (forcing a final frame) until we see the tail.
+    wait_for(&latest, "FINAL");
+    assert!(shows(&latest, "32768"));
+    assert!(viewer.offer(Input::Text(vec![13])));
+    let cuts = worker.join().unwrap();
+    let elapsed = start.elapsed();
+    assert!(shows(&latest, "DONE"));
+    // Initial grid, first output, post-input read and EOF can each draw
+    // immediately. A slow runner can legitimately produce more frames.
+    assert!(
+        cuts <= 4 + elapsed.as_millis() as usize / 8,
+        "{cuts} frames in {elapsed:?}"
+    );
+}
+
+#[test]
+fn idle_worker_sleeps_but_still_receives_spontaneous_output() {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(["-c", "sleep 1; echo AWAKE"]);
+    let latest = Latest::default();
+    let (viewer, socket) = Viewer::pair().unwrap();
+    TURNS.set(0);
+    drive(cmd, viewer.input.clone(), latest.clone(), socket).unwrap();
+    assert!(
+        latest
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .rows
+            .iter()
+            .any(|r| r.text.contains("AWAKE"))
+    );
+    assert!(
+        TURNS.get() < 12,
+        "{} worker turns for a quiet second",
+        TURNS.get()
+    );
+}
+
+#[test]
+fn a_burst_of_character_commits_preserves_every_byte_before_return() {
+    let mut input = Inbox::default();
+    for _ in 0..256 {
+        assert!(input.offer(Input::Text(vec![b'x'])));
+    }
+    assert!(input.offer(Input::Text(vec![13])));
+    let mut bytes = vec![];
+    while let Some(Input::Text(chunk)) = input.pending.pop_front() {
+        bytes.extend(chunk);
+    }
+    assert_eq!(bytes, [vec![b'x'; 256], vec![13]].concat());
+}
+
+#[test]
+fn losing_a_key_fences_return_even_after_drain_but_resizes_can_retry() {
+    let (viewer, mut worker) = Viewer::pair().unwrap();
+    for _ in 1..SLOTS {
+        assert!(viewer.offer(Input::Key(b'A')));
+    }
+    assert!(viewer.offer(Input::Text(vec![b'y'])));
+    assert!(!viewer.offer(Input::Resize(80, 24)));
+    assert!(!viewer.offer(Input::Resize(91, 28)));
+    assert!(!viewer.input.lock().unwrap().paused);
+    assert!(
+        !viewer.offer(Input::Text(vec![b'x'])),
+        "text crossed deferred resize"
+    );
+    let mut pop = || viewer.input.lock().unwrap().pop(&mut worker).unwrap();
+    for _ in 1..SLOTS {
+        assert!(matches!(pop(), Some(Input::Key(b'A'))));
+    }
+    assert!(matches!(pop(), Some(Input::Text(b)) if b == b"y"));
+    assert!(matches!(pop(), Some(Input::Resize(91, 28))));
+    assert!(pop().is_none());
+    assert!(
+        viewer.offer(Input::Resize(40, 20)),
+        "the pause banner needs space"
+    );
+    assert!(matches!(pop(), Some(Input::Resize(40, 20))));
+    assert!(!viewer.offer(Input::Text(vec![13])));
+    assert!(viewer.input.lock().unwrap().paused);
+}
+
+#[test]
+fn closing_a_backlogged_pane_wakes_the_worker_without_spinning_on_queued_keys() {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(["-c", "stty raw -echo; printf READY; exec sleep 5"]);
+    let (tx, socket) = Viewer::pair().unwrap();
+    let rx = tx.input.clone();
+    let latest = Latest::default();
+    let output = latest.clone();
+    let worker = std::thread::spawn(move || {
+        drive(cmd, rx, output, socket).unwrap();
+        TURNS.get()
+    });
+    wait_for(&latest, "READY");
+    for _ in 0..8 {
+        assert!(tx.offer(Input::Text(vec![b'a'; CHUNK])));
+    }
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(!tx.input.lock().unwrap().pending.is_empty());
+    let start = std::time::Instant::now();
+    tx.socket.shutdown(Shutdown::Both).unwrap();
+    let turns = worker.join().unwrap();
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "close did not interrupt wait"
+    );
+    assert!(turns < 100, "spun for {turns} turns while blocked");
+}
+
+#[test]
+fn a_shells_exit_is_reported_while_a_program_it_left_behind_still_draws() {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(["-c", "trap '' HUP; (sleep 2; printf LATER) & exit 4"]);
+    let (viewer, socket) = Viewer::pair().unwrap();
+    let latest = Latest::default();
+    let (rx, output) = (viewer.input.clone(), latest.clone());
+    let worker = std::thread::spawn(move || drive(cmd, rx, output, socket));
+    let start = std::time::Instant::now();
+    while viewer.input.lock().unwrap().report.exited != Some(Some(4)) {
+        assert!(start.elapsed() < Duration::from_millis(1500), "late exit");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!worker.is_finished());
+    worker.join().unwrap().unwrap();
+    assert!(shows(&latest, "LATER"));
+}
+#[test]
+fn resize_and_typing_after_leader_exit_do_not_discard_descendant_output() {
+    for event in [Input::Resize(91, 27), Input::Text(vec![b'x'])] {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            "trap '' HUP; (sleep .2; echo DRAINING; sleep .4; echo FINAL) & exit",
+        ]);
+        let latest = Latest::default();
+        let output = latest.clone();
+        let (tx, socket) = Viewer::pair().unwrap();
+        let rx = tx.input.clone();
+        let worker = std::thread::spawn(move || drive(cmd, rx, output, socket));
+        wait_for(&latest, "DRAINING");
+        assert!(tx.offer(event));
+        worker.join().unwrap().unwrap();
+        assert!(shows(&latest, "FINAL"), "lost the final child output");
+    }
+}
+
+#[test]
+fn a_shell_that_stops_reading_keeps_its_session_and_gets_one_application_cursor_key() {
+    let mut cmd = Command::new("/bin/sh");
+    // timeout normally puts dd in a background process group, where a
+    // terminal read would suspend it with SIGTTIN.
+    cmd.args(["-c", r"stty raw -echo; printf '\033[?1hREADY'; sleep 2; timeout --foreground 5 dd bs=1 count=65539 status=none | od -An -tx1"]);
+    let latest = Latest::default();
+    let output = latest.clone();
+    let (tx, socket) = Viewer::pair().unwrap();
+    let rx = tx.input.clone();
+    let worker = std::thread::spawn(move || drive(cmd, rx, output, socket));
+    wait_for(&latest, "READY");
+    for _ in 0..8 {
+        assert!(tx.offer(Input::Text(vec![b'x'; 8192])));
+    }
+    assert!(tx.offer(Input::Key(b'A')));
+    worker.join().unwrap().unwrap();
+    assert!(
+        shows(&latest, "1b 4f 41"),
+        "expected one application-mode Up after the backlogged text: {:?}",
+        latest
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .rows
+            .iter()
+            .map(|r| r.text.trim_end())
+            .collect::<Vec<_>>()
+    );
+}
+
+// Coordinates sort in reading order. Both endpoints include the hit cell.
+type Hit = (usize, usize);
+
+/// Besides letters and digits, what a double click keeps in a word: enough for
+/// paths, options and links. VTE keeps the same marks.
+const WORD: &str = "-#%&+,./=?@\\_~\u{b7}";
+
+#[derive(Default)]
+struct Viewport {
+    frame: Frame,
+    anchor: Option<Hit>,
+    selection: Option<(Hit, Hit)>,
+    /// Outline the cursor: keys typed now would not reach this terminal.
+    hollow: bool,
+}
+
+impl Viewport {
+    fn accept(&mut self, next: Frame) {
+        let prior = &self.frame;
+        if let Some((start, end)) = self.selection.or_else(|| self.anchor.map(|p| (p, p)))
+            && (prior.meta[..2] != next.meta[..2]
+                || prior.meta[4] != next.meta[4]
+                || (prior.meta[8] != next.meta[8] && !(prior.scrolled && next.scrolled))
+                || (start.0..=end.0).any(|y| {
+                    let (Some(old), Some(new)) = (prior.rows.get(y), next.rows.get(y)) else {
+                        return true;
+                    };
+                    !Arc::ptr_eq(old, new) && (old.runs != new.runs || old.widths != new.widths)
+                }))
+        {
+            self.anchor = None;
+            self.selection = None;
+        }
+        self.frame = next;
+    }
+
+    /// How far the rows are drawn above their places, in whole pixels to keep
+    /// the letters sharp.
+    fn shift(&self, h: f64) -> f64 {
+        (f64::from(self.frame.part) / f64::from(ROW) * h).round()
+    }
+
+    fn hit(&self, x: f64, y: f64, w: f64, h: f64) -> Option<Hit> {
+        let y = y + self.shift(h);
+        let last = self.frame.rows.len().checked_sub(1)?;
+        let right = usize::from(self.frame.meta[0]).checked_sub(1)?;
+        Some((((y / h) as usize).min(last), ((x / w) as usize).min(right)))
+    }
+
+    fn columns(&self, y: usize) -> std::ops::Range<usize> {
+        let Some(((top, left), (bottom, right))) = self.selection else {
+            return 0..0;
+        };
+        if y < top || y > bottom {
+            return 0..0;
+        }
+        let start = if y == top { left } else { 0 };
+        let end = if y == bottom {
+            right + 1
+        } else {
+            usize::from(self.frame.meta[0])
+        };
+        start..end
+    }
+
+    /// Whether each column of a row belongs to a word. Both columns of a wide
+    /// character do.
+    fn word_columns(&self, y: usize) -> Vec<bool> {
+        let mut columns = vec![false; usize::from(self.frame.meta[0])];
+        self.frame.rows[y].visit_units(|run, x, width, glyph| {
+            // Concealed text stays out, as it does when copied.
+            let word = run.flags & 32 == 0
+                && glyph
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_alphanumeric() || WORD.contains(c));
+            let end = (x + width).min(columns.len());
+            if x < end {
+                columns[x..end].fill(word);
+            }
+        });
+        columns
+    }
+
+    /// Select the word at a cell, through soft wraps. A cell outside any word
+    /// is selected alone.
+    fn select_word(&mut self, (y, x): Hit) {
+        let columns = self.word_columns(y);
+        let (mut start, mut end) = ((y, x), (y, x));
+        if columns[x] {
+            let mut row = columns.clone();
+            loop {
+                start.1 = row[..start.1].iter().rposition(|w| !w).map_or(0, |i| i + 1);
+                if start.1 > 0 || start.0 == 0 || !self.frame.rows[start.0 - 1].wraps() {
+                    break;
+                }
+                row = self.word_columns(start.0 - 1);
+                if row.last() != Some(&true) {
+                    break;
+                }
+                start = (start.0 - 1, row.len() - 1);
+            }
+            row = columns;
+            loop {
+                let last = row.len() - 1;
+                end.1 = row[end.1..]
+                    .iter()
+                    .position(|w| !w)
+                    .map_or(last, |i| end.1 + i - 1);
+                if end.1 < last
+                    || end.0 + 1 == self.frame.rows.len()
+                    || !self.frame.rows[end.0].wraps()
+                {
+                    break;
+                }
+                row = self.word_columns(end.0 + 1);
+                if row.first() != Some(&true) {
+                    break;
+                }
+                end = (end.0 + 1, 0);
+            }
+        }
+        self.selection = Some((start, end));
+    }
+
+    /// Select the whole line at a row, through soft wraps.
+    fn select_line(&mut self, y: usize) {
+        let rows = &self.frame.rows;
+        let top = (0..y)
+            .rev()
+            .find(|&i| !rows[i].wraps())
+            .map_or(0, |i| i + 1);
+        let bottom = (y..rows.len() - 1)
+            .find(|&i| !rows[i].wraps())
+            .unwrap_or(rows.len() - 1);
+        let right = usize::from(self.frame.meta[0]) - 1;
+        self.selection = Some(((top, 0), (bottom, right)));
+    }
+
+    fn text(&self) -> Option<String> {
+        let ((top, _), (bottom, _)) = self.selection?;
+        let mut out = String::new();
+        for y in top..=bottom {
+            let row = &self.frame.rows[y];
+            out.push_str(&row.copy_columns(self.columns(y), y != bottom));
+            if y != bottom && !row.wraps() {
+                out.push('\n');
+            }
+        }
+        // A real, blank selection must replace any prior clipboard command.
+        Some(out)
+    }
+}
+
+#[test]
+fn double_and_triple_clicks_select_words_and_lines_through_soft_wraps() {
+    let mut cmd = Command::new("/bin/sh");
+    // Ten columns, so the path wraps twice and fills its middle row.
+    cmd.args([
+        "-c",
+        "read go; printf 'x a/b-c.d_e/f~g+h/i j\\r\\n(界界) z\\r\\nend'",
+    ]);
+    let (viewer, socket) = Viewer::pair().unwrap();
+    let latest = Latest::default();
+    assert!(viewer.offer(Input::Resize(10, 8)));
+    assert!(viewer.offer(Input::Text(vec![b'\n'])));
+    drive(cmd, viewer.input.clone(), latest.clone(), socket).unwrap();
+    let mut view = Viewport {
+        frame: latest.lock().unwrap().take().unwrap(),
+        ..Default::default()
+    };
+    let top = (view.frame.rows.iter())
+        .position(|row| row.text.starts_with("x a/"))
+        .unwrap();
+    let mut word = |y, x| {
+        view.select_word((top + y, x));
+        view.text().unwrap()
+    };
+    let path = "a/b-c.d_e/f~g+h/i";
+    for (y, x) in [(0, 2), (0, 9), (1, 0), (1, 8)] {
+        assert_eq!(word(y, x), path, "at {y}, {x}");
+    }
+    assert_eq!(word(0, 0), "x");
+    // A blank is selected alone, and copies as nothing.
+    assert_eq!(word(0, 1), "");
+    // Either half of a wide character finds its word; brackets are apart.
+    assert_eq!(word(3, 1), "界界");
+    assert_eq!(word(3, 4), "界界");
+    assert_eq!(word(3, 0), "(");
+    for y in 0..3 {
+        view.select_line(top + y);
+        assert_eq!(view.text().unwrap().trim_end(), format!("x {path} j"));
+    }
+    view.select_line(top + 4);
+    assert_eq!(view.text().unwrap().trim_end(), "end");
+}
+
+#[test]
+fn an_empty_paste_keeps_the_keys_typed_after_it() {
+    let (viewer, mut worker) = Viewer::pair().unwrap();
+    worker.set_nonblocking(true).unwrap();
+    assert!(viewer.offer(Input::Paste(Vec::new())));
+    assert!(viewer.offer(Input::Text(b"after".to_vec())));
+    assert!(viewer.update(|q| q.finish_paste(Some(Vec::new()))));
+    let mut queue = viewer.input.lock().unwrap();
+    assert!(matches!(queue.pop(&mut worker).unwrap(), Some(Input::Text(v)) if v == b"after"));
+    assert!(!queue.paused);
+}
+#[test]
+fn selection_joins_only_soft_wraps_and_does_not_follow_replaced_rows() {
+    use kajo_client_core::view::Run;
+    let row = |s: &str, flags| {
+        Arc::new(PaintedRow {
+            text: s.into(),
+            widths: "000".into(),
+            runs: vec![Run {
+                x: 0,
+                text: s.into(),
+                span: None,
+                flags,
+                fg: None,
+                bg: None,
+            }],
+        })
+    };
+    let mut frame = Frame::default();
+    frame.meta[0] = 3;
+    frame.meta[1] = 4;
+    frame.rows = vec![
+        row("abc", 0x8000),
+        row("def", 0),
+        row("ghi", 0),
+        row("jkl", 0),
+    ];
+    let mut view = Viewport {
+        frame: frame.clone(),
+        selection: Some(((0, 1), (2, 0))),
+        ..Default::default()
+    };
+    assert_eq!(view.text().as_deref(), Some("bcdef\ng"));
+    assert_eq!(view.hit(400., -3., 10., 20.), Some((0, 2)));
+    frame.meta[2] = 1;
+    frame.rows[3] = row("zzz", 0);
+    view.accept(frame.clone());
+    assert_eq!(view.text().as_deref(), Some("bcdef\ng"));
+    frame.rows[1] = row("new", 0);
+    view.accept(frame.clone());
+    assert!(view.text().is_none());
+    frame.rows[0] = row("abc", 32);
+    view.accept(frame.clone());
+    view.selection = Some(((0, 0), (0, 2)));
+    assert_eq!(
+        view.text().as_deref(),
+        Some(""),
+        "replace stale clipboard contents"
+    );
+    // Same visible runs, but a former word gap now holds a wrap spacer.
+    frame.rows[0] = row("ab", 0x8000);
+    view.accept(frame.clone());
+    view.selection = Some(((0, 0), (1, 2)));
+    assert_eq!(view.text().as_deref(), Some("ab new"));
+    frame.rows[0] = row("ab", 0x8000);
+    Arc::get_mut(&mut frame.rows[0]).unwrap().widths = "003".into();
+    view.accept(frame);
+    assert!(view.text().is_none());
+}
+
+#[test]
+fn backgrounds_keep_cell_widths_and_selection_without_filling_each_space() {
+    use kajo_client_core::view::Run;
+    let red = [200, 30, 40];
+    let blue = [30, 40, 200];
+    let run = |x, text: &str, span, flags| Run {
+        x,
+        text: text.into(),
+        span,
+        flags,
+        fg: Some(blue),
+        bg: Some(red),
+    };
+    let row = PaintedRow {
+        text: String::new(),
+        widths: String::new(),
+        runs: vec![
+            run(0, "é   ", None, 0),
+            run(5, "e\u{301}", Some(1), 16 | 32),
+            run(6, "界", Some(2), 0),
+            run(9, " ".repeat(80).as_str(), None, 0),
+        ],
+    };
+    let mut pixels = [GROUND; 90];
+    let mut fills = 0;
+    // Start on the continuation and end inside the long run, across a gap.
+    backgrounds(&row, 7..10, |columns, color| {
+        pixels[columns].fill(color);
+        fills += 1;
+    });
+    let selected = [0x17, 0x46, 0x9e];
+    assert_eq!(&pixels[..6], &[red, red, red, red, GROUND, blue]);
+    assert_eq!(&pixels[6..10], &[selected; 4]);
+    assert_eq!(&pixels[10..89], &[red; 79]);
+    assert_eq!(pixels[89], GROUND);
+    assert!(
+        fills <= 5,
+        "expected at most one fill per run plus selection"
+    );
+}
+
+// Kajo Ink, as in rust/theme.rs. This prototype has no theme setting yet.
+const GROUND: [u8; 3] = [0x19, 0x18, 0x16];
+const TEXT: [u8; 3] = [0xf2, 0xe8, 0xd5];
+const CURSOR: [u8; 3] = [0xe8, 0x3b, 0x18];
+const SELECTED: [u8; 3] = [0x17, 0x46, 0x9e];
+
+// Style bits of `Run::flags`. The engine reports blink; it is painted steady.
+const BOLD: u16 = 1;
+const ITALIC: u16 = 1 << 1;
+const FAINT: u16 = 1 << 2;
+const INVERSE: u16 = 1 << 4;
+const INVISIBLE: u16 = 1 << 5;
+const STRIKE: u16 = 1 << 6;
+const OVERLINE: u16 = 1 << 7;
+const UNDERLINE: u16 = 7 << 8;
+const LINES: u16 = STRIKE | OVERLINE | UNDERLINE;
+
+fn colors(run: &kajo_client_core::view::Run) -> ([u8; 3], [u8; 3]) {
+    let (mut fg, mut bg) = (run.fg.unwrap_or(TEXT), run.bg.unwrap_or(GROUND));
+    if run.flags & INVERSE != 0 {
+        (fg, bg) = (bg, fg);
+    }
+    if run.flags & FAINT != 0 {
+        // The same share of the background as the Mac painter.
+        fg = std::array::from_fn(|i| {
+            (f64::from(fg[i]) * 0.55 + f64::from(bg[i]) * 0.45).round() as u8
+        });
+    }
+    (fg, bg)
+}
+
+// Paint the row in layers: run backgrounds, selection (including gaps),
+// then individually clipped glyphs. The whole surface already has GROUND.
+fn backgrounds(
+    row: &PaintedRow,
+    mut selected: std::ops::Range<usize>,
+    mut fill: impl FnMut(std::ops::Range<usize>, [u8; 3]),
+) {
+    for run in &row.runs {
+        let bg = colors(run).1;
+        if bg == GROUND && run.span.is_none() {
+            continue;
+        }
+        let start = usize::from(run.x);
+        let width = run
+            .span
+            .map(usize::from)
+            .unwrap_or_else(|| run.text.chars().count());
+        let end = start + width;
+        if bg != GROUND {
+            fill(start..end, bg);
+        }
+        // A span is one indivisible glyph, even when only its tail is selected.
+        if run.span.is_some() && start < selected.end && end > selected.start {
+            selected.start = selected.start.min(start);
+            selected.end = selected.end.max(end);
+        }
+    }
+    if !selected.is_empty() {
+        fill(selected, SELECTED);
+    }
+}
+
+fn draw(area: &gtk::DrawingArea, cr: &gtk::cairo::Context, view: &Viewport, w: f64, h: f64) {
+    draw_while(area, cr, view, w, h, || true, |_, _, _, _| false);
+}
+
+/// One laid-out unit. Laying out text costs far more than showing it, and
+/// a full screen repeats the same few letters thousands of times.
+struct Shaped {
+    layout: pango::Layout,
+    shift: f64,
+    baseline: f64,
+    /// The ink's left, top, right and bottom, rounded outwards.
+    ink: [f64; 4],
+    /// Set when the unit is one glyph, which can be shown with its neighbours.
+    single: Option<(pango::Font, pango::GlyphInfo)>,
+}
+
+/// Neighbouring glyphs in one font and color, waiting for one call.
+#[derive(Default)]
+struct Line {
+    font: Option<pango::Font>,
+    fg: [u8; 3],
+    /// Left edge of the first cell, and the baseline.
+    start: (f64, f64),
+    /// Left edge of the last glyph's cell.
+    last: f64,
+    glyphs: Vec<pango::GlyphInfo>,
+}
+
+/// Places glyphs and lines on the host's cell grid. Local font metrics
+/// decide the shape inside a cell, never which column comes next.
+struct Pen<'a> {
+    cr: &'a gtk::cairo::Context,
+    /// Regular, bold, italic, bold italic: indexed by the two lowest flags.
+    layouts: [pango::Layout; 4],
+    /// Units already laid out for this draw, by the same index as `layouts`.
+    shaped: [RefCell<HashMap<Box<str>, Shaped>>; 4],
+    line: RefCell<Line>,
+    cell: (f64, f64),
+    baseline: i32,
+    /// Top edges of the underline and strikethrough, and their thickness.
+    under: f64,
+    strike: f64,
+    thin: f64,
+}
+
+impl<'a> Pen<'a> {
+    fn new(area: &gtk::DrawingArea, cr: &'a gtk::cairo::Context, cell: (f64, f64)) -> Self {
+        let mut font = pango::FontDescription::from_string("Monospace 12");
+        let metrics = area.pango_context().metrics(Some(&font), None);
+        let layouts = [0, BOLD, ITALIC, BOLD | ITALIC].map(|style| {
+            font.set_weight(if style & BOLD != 0 {
+                pango::Weight::Bold
+            } else {
+                pango::Weight::Normal
+            });
+            font.set_style(if style & ITALIC != 0 {
+                pango::Style::Italic
+            } else {
+                pango::Style::Normal
+            });
+            let layout = area.create_pango_layout(None);
+            layout.set_font_description(Some(&font));
+            layout.set_auto_dir(false);
+            layout
+        });
+        layouts[0].set_text("M");
+        let baseline = layouts[0].baseline();
+        let px = |units: i32| f64::from(units) / f64::from(pango::SCALE);
+        let thin = px(metrics.underline_thickness()).round().max(1.);
+        let line = |position: i32| px(baseline - position).round().clamp(0., cell.1 - thin);
+        Self {
+            cr,
+            layouts,
+            shaped: Default::default(),
+            line: Default::default(),
+            cell,
+            baseline,
+            under: line(metrics.underline_position()),
+            strike: line(metrics.strikethrough_position()),
+            thin,
+        }
+    }
+
+    fn color(&self, [r, g, b]: [u8; 3]) {
+        self.cr
+            .set_source_rgb(r as f64 / 255., g as f64 / 255., b as f64 / 255.);
+    }
+
+    /// The cells `columns` of row `y` as x, y, width and height.
+    fn rect(&self, columns: &std::ops::Range<usize>, y: usize) -> (f64, f64, f64, f64) {
+        let (w, h) = self.cell;
+        (
+            columns.start as f64 * w,
+            y as f64 * h,
+            columns.len() as f64 * w,
+            h,
+        )
+    }
+
+    fn fill(&self, columns: &std::ops::Range<usize>, y: usize, color: [u8; 3]) {
+        let (x, y, w, h) = self.rect(columns, y);
+        self.color(color);
+        self.cr.rectangle(x, y, w, h);
+        let _ = self.cr.fill();
+    }
+
+    fn glyph(
+        &self,
+        flags: u16,
+        columns: std::ops::Range<usize>,
+        y: usize,
+        text: &str,
+        fg: [u8; 3],
+    ) {
+        use glib::translate::ToGlibPtr;
+        let style = usize::from(flags & (BOLD | ITALIC));
+        let mut shaped = self.shaped[style].borrow_mut();
+        if !shaped.contains_key(text) {
+            shaped.insert(text.into(), self.shape(&self.layouts[style], text));
+        }
+        let unit = &shaped[text];
+        let (x, y, w, h) = self.rect(&columns, y);
+        if let Some((font, glyph)) = &unit.single
+            && unit.ink[0] >= 0.
+            && unit.ink[1] >= 0.
+            && unit.ink[2] <= w
+            && unit.ink[3] <= h
+        {
+            let mut line = self.line.borrow_mut();
+            if line.fg != fg || line.font.as_ref() != Some(font) {
+                self.show(&mut line);
+            }
+            let gap = x - line.last;
+            if let Some(last) = line.glyphs.last_mut() {
+                // The grid decides where the next glyph starts.
+                let width = gap * f64::from(pango::SCALE);
+                last.geometry_mut().set_width(width as i32);
+            } else {
+                line.font = Some(font.clone());
+                line.fg = fg;
+                line.start = (x, y + unit.shift + unit.baseline);
+            }
+            line.last = x;
+            line.glyphs.push(*glyph);
+            return;
+        }
+        let _ = self.cr.save();
+        self.cr.rectangle(x, y, w, h);
+        self.cr.clip();
+        self.color(fg);
+        self.cr.move_to(x, y + unit.shift);
+        // SAFETY: GTK owns the context for this draw and the layout
+        // stays live on the same thread for this synchronous call.
+        unsafe { pango_cairo_show_layout(self.cr.to_raw_none(), unit.layout.to_glib_none().0) };
+        let _ = self.cr.restore();
+    }
+
+    fn shape(&self, style: &pango::Layout, text: &str) -> Shaped {
+        let px = |units: i32| f64::from(units) / f64::from(pango::SCALE);
+        let layout = style.copy();
+        layout.set_text(text);
+        // Styles and fallback fonts can have another ascent. Lines are
+        // placed on the regular baseline, so glyphs must sit there too.
+        let shift = px(self.baseline - layout.baseline()).round();
+        let ink = layout.pixel_extents().0;
+        let (left, top) = (f64::from(ink.x()), f64::from(ink.y()) + shift);
+        let single = match layout.line_readonly(0).map(|line| line.runs()).as_deref() {
+            Some([run]) if layout.line_count() == 1 => match run.glyph_string().glyph_info() {
+                [glyph] => Some((run.item().analysis().font(), *glyph)),
+                _ => None,
+            },
+            _ => None,
+        };
+        Shaped {
+            shift,
+            baseline: px(layout.baseline()),
+            ink: [
+                left,
+                top,
+                left + f64::from(ink.width()),
+                top + f64::from(ink.height()),
+            ],
+            single,
+            layout,
+        }
+    }
+
+    /// Draws the glyphs that are waiting in `line`.
+    fn show(&self, line: &mut Line) {
+        use glib::translate::{ToGlibPtr, ToGlibPtrMut};
+        let Some(font) = line.font.take().filter(|_| !line.glyphs.is_empty()) else {
+            return;
+        };
+        let mut glyphs = pango::GlyphString::new();
+        glyphs.set_size(line.glyphs.len() as i32);
+        glyphs.glyph_info_mut().copy_from_slice(&line.glyphs);
+        line.glyphs.clear();
+        self.color(line.fg);
+        self.cr.move_to(line.start.0, line.start.1);
+        // SAFETY: as for the layout above. The call only reads the glyphs.
+        unsafe {
+            pango_cairo_show_glyph_string(
+                self.cr.to_raw_none(),
+                font.to_glib_none().0,
+                glyphs.to_glib_none_mut().0,
+            );
+        }
+        self.cr.new_path();
+    }
+
+    /// Glyphs may wait to be drawn together. Call this before drawing over them.
+    fn flush(&self) {
+        self.show(&mut self.line.borrow_mut());
+    }
+
+    /// Underline, strikethrough and overline across `columns`, blanks included.
+    fn lines(&self, flags: u16, columns: std::ops::Range<usize>, y: usize, fg: [u8; 3]) {
+        if flags & LINES == 0 || columns.is_empty() {
+            return;
+        }
+        let (cr, thin, cell) = (self.cr, self.thin, self.cell.0);
+        let (left, top, width, height) = self.rect(&columns, y);
+        let _ = cr.save();
+        cr.rectangle(left, top, width, height);
+        cr.clip();
+        self.color(fg);
+        let line = |at: f64| {
+            cr.rectangle(left, top + at, width, thin);
+            let _ = cr.fill();
+        };
+        match (flags & UNDERLINE) >> 8 {
+            1 => line(self.under),
+            2 => {
+                let low = (self.under + thin).min(height - thin);
+                line(low);
+                line(low - 2. * thin);
+            }
+            3 => {
+                // One wave per cell, so neighbouring runs join.
+                let middle = top + (self.under + thin / 2.).min(height - 1.5 * thin);
+                cr.set_line_width(thin);
+                cr.move_to(left, middle);
+                for column in 0..columns.len() {
+                    let x = left + column as f64 * cell;
+                    let (half, swing) = (cell / 2., 2. * thin);
+                    for (from, swing) in [(x, -swing), (x + half, swing)] {
+                        cr.curve_to(
+                            from + half / 3.,
+                            middle + swing,
+                            from + 2. * half / 3.,
+                            middle + swing,
+                            from + half,
+                            middle,
+                        );
+                    }
+                }
+                let _ = cr.stroke();
+            }
+            4 | 5 => {
+                let (dash, gap) = if (flags & UNDERLINE) >> 8 == 4 {
+                    (thin, thin)
+                } else {
+                    (cell / 2., cell / 4.)
+                };
+                cr.set_line_width(thin);
+                cr.set_dash(&[dash, gap], 0.);
+                cr.move_to(left, top + self.under + thin / 2.);
+                cr.rel_line_to(width, 0.);
+                let _ = cr.stroke();
+            }
+            _ => (),
+        }
+        if flags & STRIKE != 0 {
+            line(self.strike);
+        }
+        if flags & OVERLINE != 0 {
+            line(0.);
+        }
+        let _ = cr.restore();
+    }
+
+    fn cursor(&self, view: &Viewport) {
+        let meta = &view.frame.meta;
+        if meta[5] != 1 {
+            return;
+        }
+        let (at, y) = (usize::from(meta[2]), usize::from(meta[3]));
+        let mut under = (0, at..at + 1, String::new());
+        if let Some(row) = view.frame.rows.get(y) {
+            row.visit_units(|run, x, n, text| {
+                if (x..x + n).contains(&at) {
+                    under = (run.flags, x..x + n, text.to_owned());
+                }
+            });
+        }
+        let (flags, columns, text) = under;
+        if view.hollow {
+            let (x, y, w, h) = self.rect(&columns, y);
+            self.color(CURSOR);
+            self.cr.set_line_width(1.);
+            self.cr.rectangle(x + 0.5, y + 0.5, w - 1., h - 1.);
+            let _ = self.cr.stroke();
+            return;
+        }
+        self.fill(&columns, y, CURSOR);
+        // A full block in the ground colour would hide the cursor.
+        if flags & INVISIBLE == 0 && text != "█" {
+            self.glyph(flags, columns.clone(), y, &text, GROUND);
+            self.flush();
+            self.lines(flags, columns, y, GROUND);
+        }
+    }
+}
+
+fn draw_while(
+    area: &gtk::DrawingArea,
+    cr: &gtk::cairo::Context,
+    view: &Viewport,
+    w: f64,
+    h: f64,
+    ready: impl Fn() -> bool,
+    mut defer: impl FnMut(&kajo_client_core::view::Run, usize, usize, &str) -> bool,
+) -> bool {
+    let pen = Pen::new(area, cr, (w, h));
+    pen.color(GROUND);
+    let _ = cr.paint();
+    if view.frame.part > 0 {
+        // Whole rows end here too, so the space below them stays empty.
+        let (columns, rows) = (view.frame.meta[0], view.frame.meta[1]);
+        cr.rectangle(0., 0., w * f64::from(columns), h * f64::from(rows));
+        cr.clip();
+        cr.translate(0., -view.shift(h));
+    }
+    for (y, row) in view.frame.rows.iter().enumerate() {
+        if !ready() {
+            return false;
+        }
+        let selected = view.columns(y);
+        backgrounds(row, selected.clone(), |columns, bg| {
+            pen.fill(&columns, y, bg)
+        });
+        row.visit_units(|run, x, n, s| {
+            if run.flags & INVISIBLE != 0 || s == " " || (n == 1 && defer(run, x, y, s)) {
+                return;
+            }
+            let fg = if x < selected.end && x + n > selected.start {
+                TEXT
+            } else {
+                colors(run).0
+            };
+            pen.glyph(run.flags, x..x + n, y, s, fg);
+        });
+        // Lines go over the letters.
+        pen.flush();
+        for run in &row.runs {
+            if run.flags & INVISIBLE != 0 || run.flags & LINES == 0 {
+                continue;
+            }
+            let start = usize::from(run.x);
+            let end = start
+                + run
+                    .span
+                    .map_or_else(|| run.text.chars().count(), usize::from);
+            // Draw the selected part in the selection's text colour.
+            let (from, to) = (
+                selected.start.clamp(start, end),
+                selected.end.clamp(start, end),
+            );
+            let fg = colors(run).0;
+            if from < to {
+                pen.lines(run.flags, start..from, y, fg);
+                pen.lines(run.flags, from..to, y, TEXT);
+                pen.lines(run.flags, to..end, y, fg);
+            } else {
+                pen.lines(run.flags, start..end, y, fg);
+            }
+        }
+    }
+    pen.cursor(view);
+    true
+}
+
+/// Real Pango glyphs, read back from an image. Fonts differ between
+/// machines, so compare cells with each other, not with stored pictures.
+#[cfg(test)]
+fn check_styles(area: &gtk::DrawingArea) {
+    use gtk::cairo::{Context, Format, ImageSurface};
+    use kajo_client_core::view::Run;
+    const W: usize = 12;
+    const H: usize = 24;
+    let run = |x, text: &str, span, flags| Run {
+        x,
+        text: text.into(),
+        span,
+        flags,
+        fg: None,
+        bg: None,
+    };
+    let paint = |runs: Vec<Run>, cursor: Option<u16>, change: &dyn Fn(&mut Viewport)| {
+        let mut view = Viewport::default();
+        view.frame.meta[..2].copy_from_slice(&[8, 1]);
+        if let Some(x) = cursor {
+            (view.frame.meta[2], view.frame.meta[5]) = (x, 1);
+        }
+        view.frame.rows.push(Arc::new(PaintedRow {
+            text: String::new(),
+            widths: "0".repeat(8),
+            runs,
+        }));
+        change(&mut view);
+        let mut image = ImageSurface::create(Format::Rgb24, 8 * W as i32, H as i32).unwrap();
+        let cr = Context::new(&image).unwrap();
+        draw(area, &cr, &view, W as f64, H as f64);
+        drop(cr);
+        let stride = image.stride() as usize;
+        let data = image.data().unwrap();
+        // Cells of rows of RGB, left to right.
+        (0..8)
+            .map(|cell| {
+                (0..H)
+                    .flat_map(|y| (0..W).map(move |x| y * stride + (cell * W + x) * 4))
+                    .map(|at| {
+                        let pixel = u32::from_ne_bytes(data[at..at + 4].try_into().unwrap());
+                        let [_, r, g, b] = pixel.to_be_bytes();
+                        [r, g, b]
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>()
+    };
+    let plain = |_: &mut Viewport| ();
+    let ink = |cell: &[[u8; 3]]| cell.iter().filter(|&&p| p != GROUND).count();
+    let has = |cell: &[[u8; 3]], color| cell.contains(&color);
+
+    let cells = paint(
+        [0, BOLD, ITALIC, FAINT, INVERSE, INVISIBLE | LINES]
+            .into_iter()
+            .enumerate()
+            .map(|(x, flags)| run(x as u16, "H", None, flags))
+            .collect(),
+        None,
+        &plain,
+    );
+    let light = |cell: &[[u8; 3]]| cell.iter().map(|p| u32::from(p[0])).sum::<u32>();
+    assert!(light(&cells[1]) > light(&cells[0]), "bold is heavier");
+    assert_ne!(cells[2], cells[0], "italic is slanted");
+    assert!(ink(&cells[3]) > 0 && light(&cells[3]) < light(&cells[0]));
+    assert_eq!(cells[4][0], TEXT, "inverse swaps the ground");
+    assert_eq!(ink(&cells[5]), 0, "concealed text shows nothing");
+
+    // Blank cells show lines alone. Each kind has its own shape.
+    let lines = paint(
+        [1 << 8, 2 << 8, 3 << 8, 4 << 8, 5 << 8, STRIKE, OVERLINE, 0]
+            .into_iter()
+            .enumerate()
+            .map(|(x, flags)| run(x as u16, " ", None, flags))
+            .collect(),
+        None,
+        &plain,
+    );
+    for (i, a) in lines[..7].iter().enumerate() {
+        assert!(ink(a) > 0, "line {i} is missing");
+        for (j, b) in lines.iter().enumerate().skip(i + 1) {
+            assert_ne!(a, b, "lines {i} and {j} look the same");
+        }
+    }
+    let first = |cell: &[[u8; 3]]| cell.iter().position(|&p| p != GROUND).unwrap() / W;
+    assert_eq!(first(&lines[6]), 0, "overline is at the top");
+    assert!(first(&lines[5]) < first(&lines[0]), "strike is above");
+    let half = |cell: &[[u8; 3]]| ink(&cell[..H / 2 * W]);
+    assert_eq!(half(&lines[0]), 0, "underline stays low");
+    assert_eq!(ink(&lines[7]), 0);
+
+    // A selected blank keeps its line, in the selection's colours.
+    let picked = paint(vec![run(0, "   ", None, 1 << 8)], None, &|view| {
+        view.selection = Some(((0, 1), (0, 1)));
+    });
+    assert_eq!(picked[0], picked[2]);
+    assert!(has(&picked[1], SELECTED) && has(&picked[1], TEXT));
+    assert!(!has(&picked[1], GROUND));
+
+    let block = paint(vec![run(0, "HH", None, 0)], Some(1), &plain);
+    assert_eq!(block[0], cells[0], "the cursor changed its neighbour");
+    assert_eq!(block[1][0], CURSOR);
+    assert!(has(&block[1], GROUND), "the letter shows on the cursor");
+    assert!(!has(&block[1], TEXT));
+    for (text, flags) in [("H", INVISIBLE), ("█", 0)] {
+        let cells = paint(vec![run(0, text, None, flags)], Some(0), &plain);
+        assert!(cells[0].iter().all(|&p| p == CURSOR), "{text} {flags}");
+    }
+    let empty = paint(vec![], Some(7), &plain);
+    assert!(empty[7].iter().all(|&p| p == CURSOR), "past the last run");
+    // Either half of a wide character is the whole character.
+    for x in [2, 3] {
+        let wide = paint(vec![run(2, "界", Some(2), 0)], Some(x), &plain);
+        assert!(wide[2][0] == CURSOR && wide[3][W - 1] == CURSOR);
+        assert_eq!(ink(&wide[1]) + ink(&wide[4]), 0);
+    }
+    let hollow = paint(vec![run(0, "H", None, 0)], Some(0), &|v| v.hollow = true);
+    assert_eq!(hollow[0][0], CURSOR);
+    assert_eq!(hollow[0][W + 1], GROUND, "the outline is not filled");
+    assert!(has(&hollow[0], TEXT), "the letter keeps its colour");
+
+    // Neighbours are drawn together. Each must look as it does alone, also
+    // across gaps, colours and glyphs that leave their cell.
+    for style in [0, BOLD, ITALIC, BOLD | ITALIC] {
+        let text: Vec<char> = ('!'..='~').chain("界éß→─█gÅ|".chars()).collect();
+        for letters in text.chunks(8) {
+            let runs: Vec<_> = letters
+                .iter()
+                .enumerate()
+                .map(|(x, c)| Run {
+                    fg: (x % 4 == 3).then_some([90, 160, 10]),
+                    ..run(x as u16, &c.to_string(), None, style)
+                })
+                .collect();
+            for step in [1, 2] {
+                let some: Vec<_> = runs.iter().step_by(step).cloned().collect();
+                let together = paint(some.clone(), None, &plain);
+                for one in some {
+                    let (x, name) = (usize::from(one.x), one.text.clone());
+                    let alone = paint(vec![one], None, &plain);
+                    assert!(alone[x] == together[x], "{name} in style {style}");
+                }
+            }
+        }
+    }
+}
+
+/// Run on an isolated display: xvfb-run -a cargo test --locked
+/// --manifest-path Experiments/PersistentTerminal/gtk-pane/Cargo.toml
+/// -- --ignored gtk_draws
+#[test]
+#[ignore = "requires a private GTK display"]
+fn gtk_draws_the_final_cut_or_times_out_if_the_window_cannot_draw() {
+    gtk::init().unwrap();
+    // GTK belongs to one thread, so every private display check starts here.
+    let area = gtk::DrawingArea::new();
+    check_styles(&area);
+    #[cfg(feature = "wayland-preview")]
+    preview::check_preview_pixels(&area);
+    for mapped in [true, false] {
+        let area = gtk::DrawingArea::new();
+        let window = gtk::Window::builder()
+            .child(&area)
+            .default_width(400)
+            .default_height(180)
+            .build();
+        let (viewer, socket) = Viewer::pair().unwrap();
+        let latest = Latest::default();
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "printf FINAL"]);
+        // Both the last notification and EOF precede the very first GTK dispatch.
+        drive(cmd, viewer.input.clone(), latest.clone(), socket).unwrap();
+        assert!(shows(&latest, "FINAL"));
+        let drawn = Rc::new(Cell::new(false));
+        let seen = drawn.clone();
+        let main = glib::MainLoop::new(None, false);
+        let guard = main.clone();
+        let watchdog = glib::timeout_add_local_once(Duration::from_secs(3), move || guard.quit());
+        if mapped {
+            window.present();
+        }
+        let start = std::time::Instant::now();
+        let quit = main.clone();
+        let _watch = watch_frames(
+            Rc::new(|_| ()),
+            Rc::new(move || quit.quit()),
+            &area,
+            &Rc::new(viewer),
+            latest,
+            move |area, cr, cut, _| {
+                if let Some(frame) = cut {
+                    seen.set(frame.rows.iter().any(|row| row.text.contains("FINAL")));
+                    draw(
+                        area,
+                        cr,
+                        &Viewport {
+                            frame,
+                            ..Default::default()
+                        },
+                        8.,
+                        16.,
+                    );
+                }
+            },
+        );
+        main.run();
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "GTK did not finish before watchdog"
+        );
+        watchdog.remove();
+        assert_eq!(drawn.get(), mapped, "final frame draw for mapped={mapped}");
+        if !mapped {
+            assert!(
+                elapsed >= Duration::from_millis(200),
+                "no grace for a pending frame"
+            );
+        }
+        window.destroy();
+    }
+    check_two_panes_in_one_window();
+}
+
+#[cfg(test)]
+fn check_two_panes_in_one_window() {
+    let shell = |script: &str| {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", script]);
+        Source::Shell(cmd)
+    };
+    let pump = |what: &str, until: &dyn Fn() -> bool| {
+        let start = std::time::Instant::now();
+        while !until() {
+            assert!(start.elapsed() < Duration::from_secs(3), "{what}");
+            glib::MainContext::default().iteration(false);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let open = |name: &'static str, script: &str| {
+        let events = events.clone();
+        Pane::open(shell(script), move |event| {
+            events.borrow_mut().push((name, event))
+        })
+        .unwrap()
+    };
+    let window = gtk::Window::new();
+    let split = gtk::Paned::new(gtk::Orientation::Horizontal);
+    window.set_child(Some(&split));
+    window.set_default_size(800, 200);
+    let short = open("short", r"printf '\033]2;build\007'; read line; exit 3");
+    let long = open("long", "exec sleep 60");
+    split.set_start_child(Some(short.widget()));
+    split.set_end_child(Some(long.widget()));
+    window.present();
+    pump("panes never appeared", &|| {
+        short.area.is_mapped() && long.area.is_mapped()
+    });
+
+    // One shell's exit finishes its own pane, once, and leaves the other running.
+    assert!(short.tx.offer(Input::Text(vec![b'\n'])));
+    pump("short pane never finished", &|| {
+        events.borrow().contains(&("short", Event::Finished))
+    });
+    assert!(!long.owner.as_ref().unwrap().is_finished());
+    let gone = short.area.downgrade();
+    split.set_start_child(None::<&gtk::Widget>);
+    short.close().unwrap();
+    pump("closed pane kept its widgets", &|| gone.upgrade().is_none());
+
+    // Dropping a live pane stops its worker and reports nothing more.
+    let mut long = long;
+    let worker = long.owner.take().unwrap();
+    let gone = long.area.downgrade();
+    split.set_end_child(None::<&gtk::Widget>);
+    drop(long);
+    pump("dropped pane kept its worker", &|| worker.is_finished());
+    worker.join().unwrap().unwrap();
+    pump("dropped pane kept its widgets", &|| {
+        gone.upgrade().is_none()
+    });
+    let of = |name| {
+        let events = events.borrow();
+        events
+            .iter()
+            .filter(|(pane, _)| *pane == name)
+            .map(|(_, event)| event.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        of("short")[1..],
+        [
+            Event::Title("build".into()),
+            Event::Exited(Some(3)),
+            Event::Finished
+        ]
+    );
+    assert!(matches!(of("short")[0], Event::Started(pid) if pid > 0));
+    assert!(matches!(of("long")[..], [Event::Started(_)]));
+
+    // A background tab is never drawn, but its titles and exit still arrive.
+    let hidden = open(
+        "hidden",
+        r"printf '\033]2;one\007'; read a; printf '\033]2;two\007'; read b; kill -9 $$",
+    );
+    let sent = |event: &Event| of("hidden").contains(event);
+    pump("no first title", &|| sent(&Event::Title("one".into())));
+    assert!(hidden.tx.offer(Input::Text(vec![b'\n'])));
+    pump("no later title", &|| sent(&Event::Title("two".into())));
+    assert!(hidden.tx.offer(Input::Text(vec![b'\n'])));
+    pump("no exit", &|| sent(&Event::Finished));
+    assert!(sent(&Event::Exited(None)), "a signal has no exit code");
+    assert!(!hidden.area.is_mapped());
+    hidden.close().unwrap();
+    window.destroy();
+}
+
+#[test]
+#[ignore = "requires xvfb-run"]
+fn gtk_private_clipboards() {
+    // Never write to the developer's display, even on a Wayland desktop.
+    if std::env::var_os("KAJO_CLIPBOARD_XVFB_CHILD").is_none() {
+        let status = Command::new("xvfb-run")
+            .arg("-a")
+            .arg(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "gtk_private_clipboards"])
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("DISPLAY")
+            .env("GDK_BACKEND", "x11")
+            .env("GDK_SCALE", "1")
+            .env("GTK_IM_MODULE", "gtk-im-context-simple")
+            .env("KAJO_CLIPBOARD_XVFB_CHILD", "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    assert_eq!(std::env::var("GDK_BACKEND").as_deref(), Ok("x11"));
+    gtk::init().unwrap();
+    assert_eq!(
+        gdk::Display::default().unwrap().type_().name(),
+        "GdkX11Display"
+    );
+    let area = gtk::DrawingArea::new();
+    let primary = area.primary_clipboard();
+    let regular = area.clipboard();
+    let read = |clipboard| {
+        glib::MainContext::default().block_on(async {
+            glib::future_with_timeout(Duration::from_secs(3), clipboard_text(clipboard))
+                .await
+                .expect("clipboard timed out")
+        })
+    };
+    regular.set_text("unchanged");
+    primary.set_text("界e\u{301}\n👩‍💻");
+    assert_eq!(read(primary).unwrap(), "界e\u{301}\n👩‍💻".as_bytes());
+    assert_eq!(read(regular.clone()).unwrap(), b"unchanged");
+    regular.set_text(&"x".repeat(MAX_PASTE));
+    assert_eq!(read(regular.clone()).unwrap().len(), MAX_PASTE);
+    regular.set_text(&"x".repeat(MAX_PASTE + 1));
+    assert!(read(regular).is_none());
+    check_clipboard_controls(area, read);
+}
+
+#[cfg(test)]
+fn check_clipboard_controls(
+    area: gtk::DrawingArea,
+    read: impl Fn(gdk::Clipboard) -> Option<Vec<u8>>,
+) {
+    use kajo_client_core::view::Run;
+    let mut frame = Frame::default();
+    frame.meta[..2].copy_from_slice(&[5, 1]);
+    frame.rows.push(Arc::new(PaintedRow {
+        text: "ab界".into(),
+        widths: "00120".into(),
+        runs: vec![
+            Run {
+                x: 0,
+                text: "ab".into(),
+                span: None,
+                flags: 0,
+                fg: None,
+                bg: None,
+            },
+            Run {
+                x: 2,
+                text: "界".into(),
+                span: Some(2),
+                flags: 0,
+                fg: None,
+                bg: None,
+            },
+        ],
+    }));
+    let visible = Rc::new(RefCell::new(Viewport {
+        frame,
+        ..Default::default()
+    }));
+    let (viewer, mut worker) = Viewer::pair().unwrap();
+    worker.set_nonblocking(true).unwrap();
+    let viewer = Rc::new(viewer);
+    area.set_focusable(true);
+    let (_, im) = clipboard_controls(&area, &visible, &viewer, &gtk::Button::new(), 20., 30.);
+    let committed = Rc::new(RefCell::new(String::new()));
+    let received = committed.clone();
+    im.connect_commit(move |_, s| received.borrow_mut().push_str(s));
+    let window = gtk::Window::builder()
+        .title("KajoClipboardTest")
+        .decorated(false)
+        .default_width(160)
+        .default_height(60)
+        .child(&area)
+        .build();
+    window.present();
+    area.grab_focus();
+    let pump = |until: &dyn Fn() -> bool| {
+        glib::MainContext::default().block_on(async {
+            glib::future_with_timeout(Duration::from_secs(3), async {
+                while !until() {
+                    glib::timeout_future(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap()
+        });
+    };
+    let settle = |time| {
+        glib::MainContext::default().block_on(glib::timeout_future(time));
+    };
+    // GTK can map the window before allocating the drawing area. Wait
+    // until the first drag point below is actually inside the widget.
+    pump(&|| area.is_mapped() && area.width() > 70 && area.height() > 15);
+    gdk::Display::default().unwrap().sync();
+    let drive = |args: &str| {
+        assert!(
+            Command::new("xdotool")
+                .args(args.split_ascii_whitespace())
+                .status()
+                .unwrap()
+                .success()
+        );
+    };
+    // Drag backwards from the continuation cell, then test each clipboard
+    // with different contents so a swapped source cannot pass.
+    drive(
+        "search --onlyvisible --name ^KajoClipboardTest$ windowfocus mousemove --window %1 70 15 mousedown 1",
+    );
+    pump(&|| visible.borrow().anchor == Some((0, 3)));
+    drive("mousemove_relative -- -40 0 mouseup 1");
+    pump(&|| visible.borrow().selection.is_some() && visible.borrow().anchor.is_none());
+    assert_eq!(visible.borrow().text().as_deref(), Some("b界"));
+    let old = area.clipboard().content();
+    drive("key ctrl+shift+c");
+    pump(&|| area.clipboard().content() != old);
+    assert_eq!(read(area.clipboard()).unwrap(), "b界".as_bytes());
+    area.clipboard().set_text("different");
+    drive("key ctrl+shift+v");
+    let mut take = || {
+        pump(&|| viewer.input.lock().unwrap().ready());
+        viewer.input.lock().unwrap().pop(&mut worker).unwrap()
+    };
+    assert!(matches!(take(), Some(Input::Paste(v)) if v == b"different"));
+    drive("click 2");
+    assert!(matches!(take(), Some(Input::Paste(v)) if v == "b界".as_bytes()));
+    // A double click takes the word and a triple click the line. Each goes to
+    // the primary selection, and a plain click clears it from the screen.
+    area.primary_clipboard().set_text("old");
+    drive(
+        "search --onlyvisible --name ^KajoClipboardTest$ mousemove --window %1 30 15 click --repeat 2 --delay 40 1",
+    );
+    pump(&|| visible.borrow().selection == Some(((0, 0), (0, 3))));
+    assert_eq!(read(area.primary_clipboard()).unwrap(), "ab界".as_bytes());
+    drive("click 1");
+    pump(&|| visible.borrow().selection == Some(((0, 0), (0, 4))));
+    // Let GTK end the run of clicks, so that the next one is the first.
+    settle(Duration::from_secs(1));
+    drive("click 1");
+    pump(&|| visible.borrow().selection.is_none());
+    // With nothing to paste, typing goes on.
+    area.clipboard()
+        .set_content(None::<&gdk::ContentProvider>)
+        .unwrap();
+    drive("key ctrl+shift+v");
+    settle(Duration::from_millis(500));
+    assert!(!viewer.input.lock().unwrap().paused);
+    area.clipboard().set_text("different");
+    drive("key ctrl+shift+v");
+    assert!(matches!(take(), Some(Input::Paste(v)) if v == b"different"));
+    assert!(!viewer.input.lock().unwrap().paused);
+    // Something which is not text is a failed paste, and pauses it.
+    let image = glib::Bytes::from_static(b"not text");
+    area.clipboard()
+        .set_content(Some(&gdk::ContentProvider::for_bytes("image/png", &image)))
+        .unwrap();
+    drive("key ctrl+shift+v");
+    pump(&|| viewer.input.lock().unwrap().paused);
+    viewer.input.lock().unwrap().paused = false;
+    area.clipboard().set_text("different");
+    // Holding Ctrl+Shift through Unicode entry must not steal C for Copy.
+    drive("keydown ctrl keydown shift key u key 0 key 4 key 1 key c keyup shift keyup ctrl");
+    pump(&|| committed.borrow().as_str() == "\u{041c}");
+    assert_eq!(read(area.clipboard()).unwrap(), b"different");
+    window.destroy();
+}
+
+/// Stops listening to a worker which has not finished by itself.
+struct Watch {
+    source: Option<glib::SourceId>,
+    finished: Rc<Cell<bool>>,
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        if !self.finished.get()
+            && let Some(source) = self.source.take()
+        {
+            source.remove();
+        }
+    }
+}
+
+fn watch_frames(
+    tell: Rc<dyn Fn(Event)>,
+    finish: Rc<dyn Fn()>,
+    area: &gtk::DrawingArea,
+    tx: &Rc<Viewer>,
+    latest: Latest,
+    paint: impl Fn(&gtk::DrawingArea, &gtk::cairo::Context, Option<Frame>, bool) + 'static,
+) -> Watch {
+    // Do not empty the slot in the fd callback. While GTK waits for its
+    // next frame, newer complete screens replace the same pending cut.
+    let pending = Rc::new(Cell::new(false));
+    let finished = Rc::new(Cell::new(false));
+    let painting = pending.clone();
+    let quit_after_draw = Rc::new(Cell::new(false));
+    let last = quit_after_draw.clone();
+    let done = finish.clone();
+    #[cfg(feature = "wayland-preview")]
+    let (viewer, mirror) = (tx.clone(), latest.clone());
+    area.set_draw_func(move |area, cr, _, _| {
+        let cut = if painting.replace(false) {
+            latest.lock().unwrap().take()
+        } else {
+            None
+        };
+        #[cfg(feature = "wayland-preview")]
+        let painted = viewer
+            .preview
+            .borrow_mut()
+            .as_mut()
+            .is_some_and(|layer| layer.settle(area, cr, cut.as_ref()));
+        #[cfg(not(feature = "wayland-preview"))]
+        let painted = false;
+        paint(area, cr, cut, painted);
+        if last.get() {
+            done();
+        }
+    });
+    let done = finish.clone();
+    let receiver = tx.clone();
+    let view = area.clone();
+    let ended = finished.clone();
+    let reporter = tx.clone();
+    let report = move || {
+        let news = std::mem::take(&mut reporter.input.lock().unwrap().report);
+        news.events().for_each(|event| tell(event));
+    };
+    let source = glib::source::unix_fd_add_local(
+        tx.socket.as_raw_fd(),
+        glib::IOCondition::IN | glib::IOCondition::HUP | glib::IOCondition::ERR,
+        move |_, _| {
+            match (&receiver.socket).read(&mut [0]) {
+                Ok(1) => {
+                    report();
+                    pending.set(true);
+                    view.queue_draw();
+                    #[cfg(feature = "wayland-preview")]
+                    if let Some(layer) = receiver.preview.borrow_mut().as_mut() {
+                        layer.show(&view, &mirror);
+                    }
+                    return glib::ControlFlow::Continue;
+                }
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
+                    return glib::ControlFlow::Continue;
+                }
+                _ => (),
+            }
+            report();
+            ended.set(true);
+            // Only a sequence-checked END leaves a hosted screen open.
+            if receiver.input.lock().unwrap().access == Access::Ended {
+                return glib::ControlFlow::Break;
+            }
+            quit_after_draw.set(true);
+            if pending.get() {
+                // A minimized window may never draw the final frame.
+                let finish = done.clone();
+                glib::timeout_add_local_once(Duration::from_millis(250), move || finish());
+            } else {
+                done();
+            }
+            glib::ControlFlow::Break
+        },
+    );
+    Watch {
+        source: Some(source),
+        finished,
+    }
+}
+
+#[test]
+fn only_geometry_can_wait_for_control_and_no_input_survives_end() {
+    let (viewer, mut worker) = Viewer::pair().unwrap();
+    viewer.input.lock().unwrap().access = Access::Connecting;
+    assert!(!viewer.offer(Input::Text(b"ignored".to_vec())));
+    assert!(viewer.offer(Input::Resize(72, 18)));
+    assert!(viewer.input.lock().unwrap().check_detached().is_ok());
+    assert!(!viewer.offer(Input::Key(b'A')));
+    viewer.input.lock().unwrap().access = Access::Writable;
+    assert!(viewer.offer(Input::Text(vec![13])));
+    let mut queue = viewer.input.lock().unwrap();
+    assert!(queue.check_detached().is_err());
+    assert!(matches!(
+        queue.pop(&mut worker).unwrap(),
+        Some(Input::Resize(72, 18))
+    ));
+    assert!(matches!(queue.pop(&mut worker).unwrap(), Some(Input::Text(v)) if v == [13]));
+    assert!(queue.pending.is_empty());
+    assert!(queue.check_detached().is_ok());
+    queue.access = Access::Ended;
+    drop(queue);
+    assert!(!viewer.offer(Input::Resize(80, 24)));
+    assert!(!viewer.offer(Input::Text(vec![13])));
+}
+
+// Read one byte past the limit to distinguish an exact fit from a prefix.
+async fn clipboard_text(clipboard: gdk::Clipboard) -> Option<Vec<u8>> {
+    let priority = glib::Priority::DEFAULT;
+    let (stream, _) = clipboard
+        .read_future(&["text/plain;charset=utf-8", "text/plain"], priority)
+        .await
+        .ok()?;
+    let mut bytes = Vec::new();
+    while bytes.len() <= MAX_PASTE {
+        let chunk = stream
+            .read_bytes_future(MAX_PASTE + 1 - bytes.len(), priority)
+            .await
+            .ok()?;
+        if chunk.is_empty() {
+            return Some(bytes);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    None
+}
+
+fn paste(clipboard: gdk::Clipboard, sender: &Rc<Viewer>, banner: &gtk::Button) {
+    if sender.input.lock().unwrap().access != Access::Writable {
+        return;
+    }
+    // Nothing to paste is not a failed paste, and must not pause typing.
+    // Something other than text still is one.
+    let formats = clipboard.formats();
+    if formats.types().is_empty() && formats.mime_types().is_empty() {
+        return;
+    }
+    if !sender.offer(Input::Paste(Vec::new())) {
+        banner.set_visible(true);
+        clipboard.display().beep();
+        return;
+    }
+    let sender = sender.clone();
+    let banner = banner.clone();
+    glib::spawn_future_local(async move {
+        let text = glib::future_with_timeout(Duration::from_secs(3), clipboard_text(clipboard))
+            .await
+            .ok()
+            .flatten();
+        if !sender.update(|queue| queue.finish_paste(text))
+            && sender.input.lock().unwrap().access == Access::Writable
+        {
+            banner.set_visible(true);
+            gdk::Display::default().unwrap().beep();
+        }
+    });
+}
+
+fn clipboard_controls(
+    area: &gtk::DrawingArea,
+    visible: &Rc<RefCell<Viewport>>,
+    tx: &Rc<Viewer>,
+    resume: &gtk::Button,
+    w: f64,
+    h: f64,
+) -> (gtk::EventControllerKey, gtk::IMMulticontext) {
+    let middle = gtk::GestureClick::new();
+    middle.set_button(2);
+    let sender = tx.clone();
+    let banner = resume.clone();
+    middle.connect_pressed(move |gesture, _, _, _| {
+        if let Some(widget) = gesture.widget() {
+            paste(widget.primary_clipboard(), &sender, &banner);
+        }
+    });
+    area.add_controller(middle);
+    // The IM must filter events before either clipboard or terminal keys.
+    let keys = gtk::EventControllerKey::new();
+    let im = gtk::IMMulticontext::new();
+    im.set_client_widget(Some(area));
+    keys.set_im_context(Some(&im));
+    let focus = gtk::EventControllerFocus::new();
+    let context = im.clone();
+    focus.connect_enter(move |_| context.focus_in());
+    let context = im.clone();
+    focus.connect_leave(move |_| {
+        context.reset();
+        context.focus_out();
+    });
+    area.add_controller(focus);
+    let sender = tx.clone();
+    let resume = resume.clone();
+    let view = visible.clone();
+    keys.connect_key_pressed(move |controller, key, _, state| {
+        use gdk::Key;
+        use gdk::ModifierType as Mods;
+        let shortcut = Mods::CONTROL_MASK | Mods::SHIFT_MASK;
+        let relevant = shortcut | Mods::ALT_MASK | Mods::META_MASK | Mods::SUPER_MASK;
+        if state & relevant == shortcut
+            && let Some(widget) = controller.widget()
+        {
+            match key {
+                Key::C | Key::c => {
+                    if let Some(text) = view.borrow().text() {
+                        widget.clipboard().set_text(&text);
+                    }
+                    return glib::Propagation::Stop;
+                }
+                Key::V | Key::v => {
+                    paste(widget.clipboard(), &sender, &resume);
+                    return glib::Propagation::Stop;
+                }
+                _ => (),
+            }
+        }
+        glib::Propagation::Proceed
+    });
+    area.add_controller(keys.clone());
+    let click = gtk::GestureClick::new();
+    click.set_button(1);
+    let view = visible.clone();
+    click.connect_pressed(move |gesture, presses, x, y| {
+        let Some(widget) = gesture.widget() else {
+            return;
+        };
+        widget.grab_focus();
+        let mut view = view.borrow_mut();
+        let hit = view.hit(x, y, w, h);
+        view.anchor = None;
+        view.selection = None;
+        match (hit, (presses - 1) % 3) {
+            (Some(hit), 1) => view.select_word(hit),
+            (Some(hit), 2) => view.select_line(hit.0),
+            _ => view.anchor = hit,
+        }
+        widget.queue_draw();
+    });
+    area.add_controller(click.clone());
+    let drag = gtk::GestureDrag::new();
+    drag.set_button(1);
+    let view = visible.clone();
+    drag.connect_drag_update(move |gesture, dx, dy| {
+        let Some((x, y)) = gesture.start_point() else {
+            return;
+        };
+        let mut view = view.borrow_mut();
+        if let (Some(a), Some(b)) = (view.anchor, view.hit(x + dx, y + dy, w, h)) {
+            view.selection = Some((a.min(b), a.max(b)));
+            if let Some(widget) = gesture.widget() {
+                widget.queue_draw();
+            }
+        }
+    });
+    let view = visible.clone();
+    drag.connect_drag_end(move |gesture, _, _| {
+        view.borrow_mut().anchor = None;
+        if let Some(widget) = gesture.widget()
+            && let Some(text) = view.borrow().text()
+        {
+            widget.primary_clipboard().set_text(&text);
+        }
+    });
+    area.add_controller(drag.clone());
+    drag.group_with(&click);
+    (keys, im)
+}
+
+/// Movement of the view that is still to come, in rows, down when positive.
+#[derive(Clone, Copy, Default)]
+struct Glide {
+    /// Left over from the wheel and the paging keys.
+    rest: f64,
+    /// Rows a second, after fingers leave a moving touchpad.
+    speed: f64,
+}
+
+impl Glide {
+    /// What to move `dt` seconds later, in parts of a row.
+    fn step(&mut self, dt: f64) -> i32 {
+        // Most of a turn of the wheel shows within a tenth of a second.
+        let near = self.rest * (1. - (-dt / 0.05).exp());
+        let slower = self.speed * (-dt * 4.).exp();
+        // The distance covered while slowing down by that much.
+        let rolled = (self.speed - slower) / 4.;
+        self.speed = if slower.abs() < 1. { 0. } else { slower };
+        self.rest += rolled;
+        let row = f64::from(ROW);
+        let parts = ((near + rolled) * row).round();
+        // The last bit lands exactly, so the wheel always ends on a row.
+        let parts = if self.speed == 0. && (self.rest * row - parts).abs() < row / 32. {
+            (self.rest * row).round()
+        } else {
+            parts
+        };
+        self.rest -= parts / row;
+        if self.speed == 0. && (self.rest * row).round() == 0. {
+            self.rest = 0.;
+        }
+        parts as i32
+    }
+
+    fn done(&self) -> bool {
+        self.rest == 0. && self.speed == 0.
+    }
+}
+
+/// Continue or start moving the view, one step for each frame on screen.
+fn glide(area: &impl IsA<gtk::Widget>, tx: &Rc<Viewer>, change: impl FnOnce(&mut Glide)) {
+    let mut now = tx.glide.get();
+    let idle = now.done();
+    change(&mut now);
+    if !area.settings().is_gtk_enable_animations() {
+        tx.offer(Input::Scroll((now.rest * f64::from(ROW)).round() as i32));
+        return;
+    }
+    tx.glide.set(now);
+    if !idle || now.done() {
+        return;
+    }
+    let sender = tx.clone();
+    let last = Cell::new(None);
+    area.add_tick_callback(move |_, clock| {
+        let time = clock.frame_time();
+        // A stalled window must not jump when it draws again.
+        let dt = last
+            .replace(Some(time))
+            .map_or(1. / 60., |last| (time - last) as f64 / 1e6)
+            .min(0.1);
+        let mut now = sender.glide.get();
+        let parts = now.step(dt);
+        sender.glide.set(now);
+        if parts != 0 {
+            sender.offer(Input::Scroll(parts));
+        }
+        if now.done() {
+            glib::ControlFlow::Break
+        } else {
+            glib::ControlFlow::Continue
+        }
+    });
+}
+
+/// How fast fingers moved just before they left the touchpad, in rows a
+/// second. Fingers that rested first leave no speed.
+fn flick(moves: &VecDeque<(u32, f64)>, now: u32) -> f64 {
+    let recent = || (moves.iter()).filter(|(time, _)| now.wrapping_sub(*time) <= 100);
+    match recent().next() {
+        Some((first, _)) if recent().count() > 1 => {
+            let rows: f64 = recent().map(|(_, rows)| rows).sum();
+            rows * 1000. / f64::from(now.wrapping_sub(*first).max(8))
+        }
+        _ => 0.,
+    }
+}
+
+/// How a program on screen takes part in the mouse.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Program {
+    /// It follows the mouse.
+    Mouse,
+    /// It fills the screen and only knows keys.
+    Keys,
+}
+
+impl Viewport {
+    /// Who the wheel belongs to, unless it moves the view. Shift keeps the
+    /// mouse for the pane, and so does looking at earlier output.
+    fn program(&self, state: gdk::ModifierType) -> Option<Program> {
+        let meta = &self.frame.meta;
+        if self.frame.scrolled || state.contains(gdk::ModifierType::SHIFT_MASK) {
+            None
+        } else if meta[9] > 0 {
+            Some(Program::Mouse)
+        } else {
+            (meta[4] != 0).then_some(Program::Keys)
+        }
+    }
+
+    /// The cell under a place on the pane, from 1. Outside the grid, the
+    /// nearest one.
+    fn cell_under(&self, (x, y): (f64, f64), (w, h): (f64, f64)) -> (u16, u16) {
+        let cell = |at: f64, size: f64, count: u16| {
+            ((at / size).floor() + 1.).clamp(1., count.max(1).into()) as u16
+        };
+        let [cols, rows, ..] = self.frame.meta;
+        (cell(x, w, cols), cell(y, h, rows))
+    }
+}
+
+/// Where an event is on the pane.
+fn place(event: &gdk::Event, area: &gtk::Widget) -> Option<(f64, f64)> {
+    let (x, y) = event.position()?;
+    let native = area.native()?;
+    let (left, top) = native.surface_transform();
+    let place = gtk::graphene::Point::new((x - left) as f32, (y - top) as f32);
+    let place = native.compute_point(area, &place)?;
+    Some((place.x().into(), place.y().into()))
+}
+
+fn modifiers(state: gdk::ModifierType) -> u8 {
+    use gdk::ModifierType as Mods;
+    8 * u8::from(state.contains(Mods::ALT_MASK)) + 16 * u8::from(state.contains(Mods::CONTROL_MASK))
+}
+
+/// Gives buttons and movement to a program that follows the mouse, before the
+/// pane selects or pastes with them. A press decides for its whole drag.
+fn pointer(
+    tx: &Rc<Viewer>,
+    visible: &Rc<RefCell<Viewport>>,
+    (w, h): (f64, f64),
+) -> gtk::EventControllerLegacy {
+    let events = gtk::EventControllerLegacy::new();
+    events.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let (sender, view) = (tx.clone(), visible.clone());
+    let held = Cell::new(None);
+    let last = Cell::new((0, 0));
+    events.connect_event(move |events, event| {
+        use gdk::EventType as Type;
+        let kind = event.event_type();
+        if !matches!(
+            kind,
+            Type::ButtonPress | Type::ButtonRelease | Type::MotionNotify | Type::EnterNotify
+        ) {
+            return glib::Propagation::Proceed;
+        }
+        let Some(area) = events.widget() else {
+            return glib::Propagation::Proceed;
+        };
+        let Some(place) = place(event, &area) else {
+            return glib::Propagation::Proceed;
+        };
+        sender.over.set(place);
+        let state = event.modifier_state();
+        let ((x, y), follows, level) = {
+            let view = view.borrow();
+            (
+                view.cell_under(place, (w, h)),
+                view.program(state) == Some(Program::Mouse),
+                view.frame.meta[9],
+            )
+        };
+        let send = |button: u8, up| {
+            let button = button | modifiers(state);
+            last.set((x, y));
+            sender.offer(Input::Mouse(Mouse { button, up, x, y }))
+        };
+        let button = event
+            .downcast_ref::<gdk::ButtonEvent>()
+            .and_then(|event| u8::try_from(event.button()).ok())
+            .filter(|button| (1..=3).contains(button))
+            .map(|button| button - 1);
+        match (kind, button, held.get()) {
+            (Type::ButtonPress, Some(button), None) if follows => {
+                area.grab_focus();
+                if view.borrow_mut().selection.take().is_some() {
+                    area.queue_draw();
+                }
+                if send(button, false) {
+                    held.set(Some(button));
+                }
+            }
+            // Another button during a drag belongs to the program too.
+            (Type::ButtonPress, _, Some(_)) => (),
+            (Type::ButtonRelease, _, Some(down)) => {
+                if button == Some(down) {
+                    held.set(None);
+                    send(down, true);
+                }
+            }
+            (Type::MotionNotify, _, Some(down)) => {
+                if level >= 2 && last.get() != (x, y) {
+                    send(32 + down, false);
+                }
+            }
+            (Type::MotionNotify, _, None) if follows && level == 3 => {
+                let pressed = gdk::ModifierType::BUTTON1_MASK
+                    | gdk::ModifierType::BUTTON2_MASK
+                    | gdk::ModifierType::BUTTON3_MASK;
+                // A selection that began with Shift is still being dragged.
+                if !state.intersects(pressed) && last.get() != (x, y) {
+                    send(35, false);
+                }
+                return glib::Propagation::Proceed;
+            }
+            _ => return glib::Propagation::Proceed,
+        }
+        glib::Propagation::Stop
+    });
+    events
+}
+
+/// Scrolls with the wheel or a touchpad, three rows for a turn of the wheel.
+fn wheel(
+    tx: &Rc<Viewer>,
+    visible: &Rc<RefCell<Viewport>>,
+    (w, h): (f64, f64),
+) -> gtk::EventControllerScroll {
+    use gtk::EventControllerScrollFlags as Flags;
+    let scroll = gtk::EventControllerScroll::new(Flags::VERTICAL | Flags::KINETIC);
+    let moves = Rc::new(RefCell::new(VecDeque::new()));
+    let sender = tx.clone();
+    let recent = moves.clone();
+    // A touchpad moves by less than a part of a row at a time.
+    let rest = Cell::new(0.);
+    let owed = Cell::new(0.);
+    let view = visible.clone();
+    scroll.connect_scroll(move |scroll, _, dy| {
+        let wheel = scroll.unit() != gdk::ScrollUnit::Surface;
+        let state = scroll.current_event_state();
+        let program = view.borrow().program(state);
+        if let Some(program) = program {
+            sender.glide.set(Glide::default());
+            let rows = if wheel { dy * 3. } else { dy / h };
+            let sum = rows
+                + if owed.get() * rows < 0. {
+                    0.
+                } else {
+                    owed.get()
+                };
+            // A program moves a few rows itself for each turn it is told of.
+            let unit = if program == Program::Mouse { 3. } else { 1. };
+            let turns = (sum / unit).trunc();
+            owed.set(sum - turns * unit);
+            let turns = turns as i32;
+            if program == Program::Keys {
+                if turns != 0 {
+                    sender.offer(Input::Wheel(turns));
+                }
+            } else {
+                let (x, y) = view.borrow().cell_under(sender.over.get(), (w, h));
+                let button = if turns < 0 { 64 } else { 65 } | modifiers(state);
+                for _ in 0..turns.unsigned_abs().min(8) {
+                    let up = false;
+                    sender.offer(Input::Mouse(Mouse { button, up, x, y }));
+                }
+            }
+            return glib::Propagation::Stop;
+        }
+        if wheel {
+            if let Some(area) = scroll.widget() {
+                glide(&area, &sender, |glide| {
+                    glide.speed = 0.;
+                    glide.rest += dy * 3.;
+                });
+            }
+            return glib::Propagation::Stop;
+        }
+        // Fingers on the touchpad hold the view directly.
+        sender.glide.set(Glide::default());
+        let mut recent = recent.borrow_mut();
+        recent.push_back((scroll.current_event_time(), dy / h));
+        if recent.len() > 32 {
+            recent.pop_front();
+        }
+        let parts = rest.get() + dy / h * f64::from(ROW);
+        rest.set(parts.fract());
+        if parts.trunc() != 0. {
+            sender.offer(Input::Scroll(parts as i32));
+        }
+        glib::Propagation::Stop
+    });
+    let sender = tx.clone();
+    scroll.connect_decelerate(move |scroll, _, _| {
+        let moves = std::mem::take(&mut *moves.borrow_mut());
+        let speed = flick(&moves, scroll.current_event_time());
+        if let Some(area) = scroll.widget() {
+            glide(&area, &sender, |glide| glide.speed = speed);
+        }
+    });
+    scroll
+}
+
+/// The keys that move the view instead of reaching the program. VTE uses the
+/// same ones.
+fn scroll_rows(key: gdk::Key, state: gdk::ModifierType, page: u16) -> Option<i32> {
+    use gdk::{Key, ModifierType as Mods};
+    let relevant = Mods::SHIFT_MASK
+        | Mods::ALT_MASK
+        | Mods::CONTROL_MASK
+        | Mods::SUPER_MASK
+        | Mods::META_MASK
+        | Mods::HYPER_MASK;
+    if state & relevant != Mods::SHIFT_MASK {
+        return None;
+    }
+    match key {
+        Key::Page_Up | Key::KP_Page_Up => Some(-i32::from(page)),
+        Key::Page_Down | Key::KP_Page_Down => Some(page.into()),
+        Key::Home | Key::KP_Home => Some(i32::MIN),
+        Key::End | Key::KP_End => Some(i32::MAX),
+        _ => None,
+    }
+}
+
+/// What a pressed key sends, in xterm's encoding. `None` leaves the key to
+/// the window. Plain text arrives through the input method instead.
+fn keystroke(key: gdk::Key, state: gdk::ModifierType) -> Option<Input> {
+    use gdk::{Key, ModifierType as Mods};
+    if state.intersects(Mods::SUPER_MASK | Mods::META_MASK | Mods::HYPER_MASK) {
+        return None;
+    }
+    let has = |modifier| state.contains(modifier);
+    let (shift, alt, control) = (
+        has(Mods::SHIFT_MASK),
+        has(Mods::ALT_MASK),
+        has(Mods::CONTROL_MASK),
+    );
+    let modifiers = 1 + u8::from(shift) + 2 * u8::from(alt) + 4 * u8::from(control);
+    // Keys that end in a letter. The host picks the form of the first six
+    // when they are unmodified, because programs can change it.
+    let letter = match key {
+        Key::Up | Key::KP_Up => b'A',
+        Key::Down | Key::KP_Down => b'B',
+        Key::Right | Key::KP_Right => b'C',
+        Key::Left | Key::KP_Left => b'D',
+        Key::Home | Key::KP_Home => b'H',
+        Key::End | Key::KP_End => b'F',
+        Key::F1 | Key::KP_F1 => b'P',
+        Key::F2 | Key::KP_F2 => b'Q',
+        Key::F3 | Key::KP_F3 => b'R',
+        Key::F4 | Key::KP_F4 => b'S',
+        _ => 0,
+    };
+    // Keys that end in a tilde, by number.
+    let number = match key {
+        Key::Insert | Key::KP_Insert => 2,
+        Key::Delete | Key::KP_Delete => 3,
+        Key::Page_Up | Key::KP_Page_Up => 5,
+        Key::Page_Down | Key::KP_Page_Down => 6,
+        Key::F5 => 15,
+        Key::F6 => 17,
+        Key::F7 => 18,
+        Key::F8 => 19,
+        Key::F9 => 20,
+        Key::F10 => 21,
+        Key::F11 => 23,
+        Key::F12 => 24,
+        _ => 0,
+    };
+    // VTE scrolls and pastes with these. Don't send them to programs.
+    if modifiers == 2 && (matches!(letter, b'H' | b'F') || matches!(number, 2 | 5 | 6)) {
+        return None;
+    }
+    let sequence = match (letter, number, modifiers) {
+        (0, 0, _) => None,
+        (0, n, 1) => Some(format!("\x1b[{n}~")),
+        (0, n, m) => Some(format!("\x1b[{n};{m}~")),
+        (b'P'..=b'S', _, 1) => Some(format!("\x1bO{}", char::from(letter))),
+        (_, _, 1) => return Some(Input::Key(letter)),
+        (_, _, m) => Some(format!("\x1b[1;{m}{}", char::from(letter))),
+    };
+    if let Some(sequence) = sequence {
+        return Some(Input::Text(sequence.into_bytes()));
+    }
+    let mut bytes = match key {
+        Key::Return | Key::KP_Enter => vec![13],
+        Key::BackSpace if control => vec![8],
+        Key::BackSpace => vec![127],
+        Key::ISO_Left_Tab => b"\x1b[Z".to_vec(),
+        Key::Tab | Key::KP_Tab if shift => b"\x1b[Z".to_vec(),
+        Key::Tab | Key::KP_Tab => vec![9],
+        Key::Escape => vec![27],
+        _ => {
+            let c = key.to_unicode()?;
+            if control {
+                vec![match c {
+                    'a'..='z' | 'A'..='Z' | '[' | '\\' | ']' | '^' | '_' => c as u8 & 31,
+                    ' ' | '@' => 0,
+                    '/' => 31,
+                    _ => return None,
+                }]
+            } else if alt && !c.is_control() {
+                c.to_string().into_bytes()
+            } else {
+                return None;
+            }
+        }
+    };
+    if alt {
+        bytes.insert(0, 27);
+    }
+    Some(Input::Text(bytes))
+}
+
+#[test]
+fn only_shift_with_a_paging_key_moves_the_view() {
+    use gdk::{Key, ModifierType as Mods};
+    let shift = Mods::SHIFT_MASK;
+    for (key, rows) in [
+        (Key::Page_Up, -24),
+        (Key::KP_Page_Down, 24),
+        (Key::Home, i32::MIN),
+        (Key::End, i32::MAX),
+    ] {
+        // Num Lock and Caps Lock do not count.
+        for state in [shift, shift | Mods::LOCK_MASK] {
+            assert_eq!(scroll_rows(key, state, 24), Some(rows));
+        }
+        for state in [Mods::empty(), shift | Mods::CONTROL_MASK, Mods::ALT_MASK] {
+            assert_eq!(scroll_rows(key, state, 24), None);
+        }
+    }
+    assert_eq!(scroll_rows(Key::Up, shift, 24), None);
+}
+
+#[test]
+fn wheel_turns_add_up_and_overtake_keys_without_a_stray_wake_up() {
+    let (viewer, mut worker) = Viewer::pair().unwrap();
+    worker.set_nonblocking(true).unwrap();
+    assert!(viewer.offer(Input::Text(b"x".to_vec())));
+    viewer.input.lock().unwrap().paused = true;
+    for rows in [-3, -3, 1] {
+        assert!(viewer.offer(Input::Scroll(rows)));
+    }
+    let mut pop = || viewer.input.lock().unwrap().pop(&mut worker).unwrap();
+    assert!(matches!(pop(), Some(Input::Scroll(-5))));
+    assert!(matches!(pop(), Some(Input::Text(_))));
+    // Opposite turns cancel, but the wake-up they sent must still be read.
+    assert!(viewer.offer(Input::Scroll(-2)));
+    assert!(viewer.offer(Input::Scroll(2)));
+    assert!(matches!(pop(), Some(Input::Scroll(0))));
+    assert!(pop().is_none());
+    assert_eq!(
+        worker.read(&mut [0]).unwrap_err().kind(),
+        ErrorKind::WouldBlock
+    );
+}
+
+#[test]
+fn a_busy_program_loses_movement_but_never_a_release() {
+    let mut inbox = Inbox::default();
+    let at = |button, up, x| {
+        Input::Mouse(Mouse {
+            button,
+            up,
+            x,
+            y: 1,
+        })
+    };
+    assert!(inbox.offer(at(0, false, 1)));
+    for x in 2..100 {
+        assert!(inbox.offer(at(32, false, x)));
+    }
+    assert!(inbox.offer(Input::Wheel(-3)));
+    assert!(inbox.offer(Input::Wheel(1)));
+    assert_eq!(inbox.pending.len(), 3);
+    assert!(matches!(
+        inbox.pending[1],
+        Input::Mouse(Mouse {
+            button: 32,
+            x: 99,
+            ..
+        })
+    ));
+    assert!(matches!(inbox.pending[2], Input::Wheel(-2)));
+    while inbox.pending.len() < SLOTS {
+        assert!(inbox.offer(Input::Key(b'A')));
+    }
+    assert!(!inbox.offer(at(32, false, 7)));
+    assert!(!inbox.paused, "movement stopped the typing");
+    assert!(inbox.offer(at(0, true, 7)));
+    let last = inbox.pending.back();
+    assert!(matches!(last, Some(Input::Mouse(Mouse { up: true, .. }))));
+}
+
+#[test]
+fn the_pane_keeps_the_mouse_with_shift_or_above_the_screen() {
+    use gdk::ModifierType as Mods;
+    let mut view = Viewport::default();
+    assert_eq!(view.program(Mods::empty()), None);
+    view.frame.meta[4] = 1;
+    assert_eq!(view.program(Mods::empty()), Some(Program::Keys));
+    view.frame.meta[9] = 1;
+    assert_eq!(view.program(Mods::CONTROL_MASK), Some(Program::Mouse));
+    assert_eq!(view.program(Mods::SHIFT_MASK), None);
+    view.frame.scrolled = true;
+    assert_eq!(view.program(Mods::empty()), None);
+}
+
+#[test]
+fn a_place_on_the_pane_becomes_the_nearest_cell() {
+    let mut view = Viewport::default();
+    (view.frame.meta[0], view.frame.meta[1]) = (80, 24);
+    let size = (10., 20.);
+    assert_eq!(view.cell_under((0., 0.), size), (1, 1));
+    assert_eq!(view.cell_under((25., 39.9), size), (3, 2));
+    assert_eq!(view.cell_under((-5., 9000.), size), (1, 24));
+}
+
+#[test]
+fn a_scrolled_view_keeps_its_place_and_colours_until_something_is_typed() {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args([
+        "-c",
+        r"stty -echo; for i in $(seq 100); do printf '\033[31mrow %d\033[m\n' $i; done
+        printf READY; read a; seq 1000 1040; printf MORE; read b; printf DONE; read c",
+    ]);
+    let (viewer, socket) = Viewer::pair().unwrap();
+    let latest = Latest::default();
+    let (rx, output) = (viewer.input.clone(), latest.clone());
+    let worker = std::thread::spawn(move || drive(cmd, rx, output, socket));
+    let top = |frame: &Frame| frame.rows[0].text.trim_end().to_owned();
+    let after = |test: &dyn Fn(&Frame) -> bool| {
+        let until = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let frame = latest.lock().unwrap().clone().unwrap_or_default();
+            if !frame.rows.is_empty() && test(&frame) {
+                return frame;
+            }
+            assert!(std::time::Instant::now() < until, "no such frame");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let live = after(&|f| f.rows.iter().any(|r| r.text.contains("READY")));
+    assert!(!live.scrolled);
+    assert_eq!(top(&live), "row 78");
+
+    assert!(viewer.offer(Input::Scroll(-2 * ROW)));
+    let up = after(&|f| f.scrolled);
+    assert_eq!(top(&up), "row 76");
+    assert_eq!(up.meta[5], 0, "the cursor is below the view");
+    assert!(up.rows[0].runs[0].fg.is_some(), "history keeps its colours");
+
+    // Another place shows other rows, so the selection goes.
+    let mut view = Viewport {
+        frame: up,
+        selection: Some(((0, 0), (1, 5))),
+        ..Default::default()
+    };
+    viewer.offer(Input::Scroll(i32::MIN));
+    let first = after(&|f| top(f) == "row 1");
+    view.accept(first);
+    assert!(view.selection.is_none());
+
+    // Typing returns to the running screen, which answers.
+    assert!(viewer.offer(Input::Text(vec![b'\n'])));
+    let end = after(&|f| f.rows.iter().any(|r| r.text.contains("MORE")));
+    assert!(!end.scrolled);
+    assert_eq!(end.meta[5], 1);
+
+    // Half a row up, a row more comes with the frame and the cursor is on it.
+    assert!(viewer.offer(Input::Scroll(-ROW / 2)));
+    let half = after(&|f| f.part > 0);
+    assert_eq!((half.part, half.rows.len()), (128, 25));
+    assert_eq!((half.meta[3], half.meta[5]), (24, 1));
+    assert!(half.scrolled);
+    for (y, row) in end.rows.iter().enumerate() {
+        assert_eq!(half.rows[y + 1].text, row.text);
+    }
+    // Another half ends on a row again.
+    assert!(viewer.offer(Input::Scroll(-ROW / 2)));
+    let whole = after(&|f| f.scrolled && f.part == 0);
+    assert_eq!(whole.rows.len(), 24);
+    assert_eq!(whole.rows[0].text, half.rows[0].text);
+
+    // The end stops the view: scrolling past it is not remembered.
+    assert!(viewer.offer(Input::Scroll(50 * ROW)));
+    assert!(viewer.offer(Input::Text(vec![b'\n'])));
+    after(&|f| f.rows.iter().any(|r| r.text.contains("DONE")));
+    viewer.socket.shutdown(Shutdown::Both).unwrap();
+    worker.join().unwrap().unwrap();
+}
+
+#[test]
+fn output_does_not_move_a_scrolled_view_or_drop_its_selection() {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(["-c", "seq 100; sleep 1; seq 1000 1040; exec sleep 3"]);
+    let mut direct = Direct::spawn(cmd).unwrap();
+    let frame = |direct: &mut Direct| {
+        let cut = direct.present().unwrap();
+        let rows = (0..cut.grid.rows.len())
+            .map(|y| Arc::new(PaintedRow::at(cut.grid, y).unwrap()))
+            .collect();
+        let meta = cut.grid.meta;
+        Frame {
+            rows,
+            meta,
+            scrolled: cut.scrolled,
+            ..Default::default()
+        }
+    };
+    let pump = |direct: &mut Direct, for_: u64| {
+        let until = std::time::Instant::now() + Duration::from_millis(for_);
+        while std::time::Instant::now() < until {
+            direct.pump(Duration::from_millis(20)).unwrap();
+        }
+    };
+    pump(&mut direct, 400);
+    assert!(direct.scroll(-10 * ROW).unwrap());
+    let before = frame(&mut direct);
+    let mut view = Viewport {
+        selection: Some(((0, 0), (1, 1))),
+        frame: before.clone(),
+        ..Default::default()
+    };
+    let copied = view.text();
+    pump(&mut direct, 1200);
+    let after = frame(&mut direct);
+    assert!(after.meta[8] > before.meta[8], "no new output");
+    let text = |f: &Frame| f.rows.iter().map(|r| r.text.clone()).collect::<Vec<_>>();
+    assert_eq!(text(&before), text(&after));
+    view.accept(after);
+    assert_eq!(view.text(), copied);
+
+    // Back at the end, the cursor returns.
+    assert!(direct.scroll(i32::MAX).unwrap());
+    assert!(!direct.scroll(1).unwrap(), "already at the end");
+    let live = frame(&mut direct);
+    assert!(text(&live).iter().any(|r| r.trim_end() == "1040"));
+    assert_eq!(live.meta[5], 1);
+}
+
+#[test]
+fn dropping_the_oldest_rows_repaints_a_view_that_shows_them() {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(["-c", "seq 60000; read a; seq 100000 160000; exec sleep 5"]);
+    let mut direct = Direct::spawn(cmd).unwrap();
+    fn rows(direct: &mut Direct) -> Vec<String> {
+        let cut = direct.present().unwrap();
+        (0..cut.grid.rows.len())
+            .map(|y| PaintedRow::at(cut.grid, y).unwrap().text)
+            .collect()
+    }
+    let settle = |direct: &mut Direct| while direct.pump(Duration::from_millis(300)).unwrap() {};
+    settle(&mut direct);
+    assert!(direct.scroll(i32::MIN).unwrap());
+    let before = rows(&mut direct);
+    assert_eq!(direct.try_input(b"\n").unwrap(), 1);
+    settle(&mut direct);
+    let updated = rows(&mut direct);
+    assert_ne!(before, updated, "the oldest rows are still there");
+    // Moving away and back reads every row again.
+    assert!(direct.scroll(ROW).unwrap() && direct.scroll(-ROW).unwrap());
+    assert_eq!(updated, rows(&mut direct));
+}
+
+#[test]
+fn a_glide_covers_its_distance_exactly_at_any_frame_rate() {
+    for hz in [30., 60., 144.] {
+        for rows in [3., -3., 24., -45.] {
+            let mut glide = Glide {
+                rest: rows,
+                speed: 0.,
+            };
+            let (mut moved, mut time) = (0, 0.);
+            while !glide.done() {
+                let step = glide.step(1. / hz);
+                assert!(f64::from(step) * rows >= 0., "moved back");
+                moved += step;
+                time += 1. / hz;
+                assert!(time < 1., "still moving");
+            }
+            assert_eq!(moved, rows as i32 * ROW, "at {hz} Hz");
+        }
+        // A flick slows down and stops. The speed is 40 rows a second.
+        let mut glide = Glide {
+            rest: 0.,
+            speed: 40.,
+        };
+        let mut steps = vec![];
+        while !glide.done() {
+            steps.push(glide.step(1. / hz));
+            assert!(steps.len() < 2 * hz as usize, "never stops");
+        }
+        let rows = f64::from(steps.iter().sum::<i32>()) / f64::from(ROW);
+        assert!((9. ..=10.5).contains(&rows), "{rows} rows at {hz} Hz");
+        assert!(steps[0] > steps[steps.len() / 2]);
+    }
+}
+
+#[test]
+fn only_fingers_that_are_still_moving_leave_a_speed() {
+    let moves: VecDeque<_> = (0..20).map(|i| (1000 + i * 10, 0.5)).collect();
+    let speed = flick(&moves, 1200);
+    assert!((45. ..=55.).contains(&speed), "{speed}");
+    assert_eq!(flick(&moves, 1400), 0.);
+    assert_eq!(flick(&VecDeque::new(), 1400), 0.);
+}
+
+#[test]
+fn typing_stops_a_glide() {
+    let (viewer, _worker) = Viewer::pair().unwrap();
+    let moving = Glide {
+        rest: 4.,
+        speed: 9.,
+    };
+    viewer.glide.set(moving);
+    viewer.offer(Input::Resize(90, 20));
+    assert!(!viewer.glide.get().done());
+    viewer.offer(Input::Text(b"x".to_vec()));
+    assert!(viewer.glide.get().done());
+}
+
+#[test]
+fn the_number_of_rows_to_keep_can_change_while_a_shell_runs() {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args([
+        "-c",
+        "stty -echo; read a; seq 30000; printf FULL; read b; seq 200; printf OFF; read c",
+    ]);
+    let (viewer, socket) = Viewer::pair().unwrap();
+    let latest = Latest::default();
+    let (rx, output) = (viewer.input.clone(), latest.clone());
+    let worker = std::thread::spawn(move || drive(cmd, rx, output, socket));
+    let rows = || latest.lock().unwrap().as_ref().map_or(0, |f| f.meta[8]);
+    let wait = |test: &dyn Fn(u16) -> bool| {
+        let until = std::time::Instant::now() + Duration::from_secs(3);
+        while !test(rows()) {
+            assert!(std::time::Instant::now() < until, "{} rows", rows());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    assert!(viewer.offer(Input::Keep(10_000)));
+    assert!(viewer.offer(Input::Text(vec![b'\n'])));
+    wait_for(&latest, "FULL");
+    wait(&|rows| (9000..12_000).contains(&rows));
+    // Fewer rows go at once, under a view that shows them.
+    assert!(viewer.offer(Input::Scroll(i32::MIN)));
+    assert!(viewer.offer(Input::Keep(2000)));
+    wait(&|rows| (1000..4000).contains(&rows));
+    // None at all leaves nothing to scroll to.
+    assert!(viewer.offer(Input::Keep(0)));
+    assert!(viewer.offer(Input::Text(vec![b'\n'])));
+    wait_for(&latest, "OFF");
+    wait(&|rows| rows == 0);
+    viewer.socket.shutdown(Shutdown::Both).unwrap();
+    worker.join().unwrap().unwrap();
+}
+
+#[test]
+fn a_bell_is_reported_but_not_the_one_that_ends_a_title() {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args([
+        "-c",
+        r"printf '\033]0;name\007'; read a; printf '\a\a'; read b",
+    ]);
+    let (viewer, socket) = Viewer::pair().unwrap();
+    let latest = Latest::default();
+    let (rx, output) = (viewer.input.clone(), latest.clone());
+    let worker = std::thread::spawn(move || drive(cmd, rx, output, socket));
+    let wait = |test: &dyn Fn(&Report) -> bool| {
+        let until = std::time::Instant::now() + Duration::from_secs(3);
+        while !test(&viewer.input.lock().unwrap().report) {
+            assert!(std::time::Instant::now() < until, "no such report");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    wait(&|report| report.title.as_deref() == Some("name"));
+    assert!(!viewer.input.lock().unwrap().report.bell);
+    assert!(viewer.offer(Input::Text(vec![b'\n'])));
+    wait(&|report| report.bell);
+    let report = std::mem::take(&mut viewer.input.lock().unwrap().report);
+    assert_eq!(report.events().filter(|e| *e == Event::Bell).count(), 1);
+    viewer.socket.shutdown(Shutdown::Both).unwrap();
+    worker.join().unwrap().unwrap();
+}
+
+#[test]
+fn keys_send_what_xterm_sends() {
+    use gdk::{Key, ModifierType as Mods};
+    let none = Mods::empty();
+    let (shift, alt, control) = (Mods::SHIFT_MASK, Mods::ALT_MASK, Mods::CONTROL_MASK);
+    let sent = |key, state| match keystroke(key, state) {
+        Some(Input::Text(bytes)) => Some(bytes),
+        Some(Input::Key(key)) => Some(vec![b'<', key, b'>']),
+        Some(_) => panic!("a key only sends keys and text"),
+        None => None,
+    };
+    for (key, state, expected) in [
+        // Lock keys are not modifiers.
+        (Key::Up, Mods::LOCK_MASK, "<A>"),
+        (Key::Down, none, "<B>"),
+        (Key::Right, none, "<C>"),
+        (Key::KP_Left, none, "<D>"),
+        (Key::Home, none, "<H>"),
+        (Key::KP_End, none, "<F>"),
+        (Key::Right, control, "\x1b[1;5C"),
+        (Key::Up, shift, "\x1b[1;2A"),
+        (Key::Left, alt, "\x1b[1;3D"),
+        (Key::Home, control | shift, "\x1b[1;6H"),
+        (Key::Insert, none, "\x1b[2~"),
+        (Key::Delete, none, "\x1b[3~"),
+        (Key::KP_Delete, control, "\x1b[3;5~"),
+        (Key::Delete, shift, "\x1b[3;2~"),
+        (Key::Page_Up, none, "\x1b[5~"),
+        (Key::Page_Down, none, "\x1b[6~"),
+        (Key::F1, none, "\x1bOP"),
+        (Key::F2, none, "\x1bOQ"),
+        (Key::F3, none, "\x1bOR"),
+        (Key::F4, none, "\x1bOS"),
+        (Key::F4, shift, "\x1b[1;2S"),
+        (Key::F5, none, "\x1b[15~"),
+        (Key::F6, none, "\x1b[17~"),
+        (Key::F7, none, "\x1b[18~"),
+        (Key::F8, none, "\x1b[19~"),
+        (Key::F9, none, "\x1b[20~"),
+        (Key::F10, none, "\x1b[21~"),
+        (Key::F11, none, "\x1b[23~"),
+        (Key::F12, control | alt, "\x1b[24;7~"),
+        (Key::Return, none, "\r"),
+        (Key::KP_Enter, alt, "\x1b\r"),
+        (Key::BackSpace, none, "\x7f"),
+        (Key::BackSpace, alt, "\x1b\x7f"),
+        (Key::BackSpace, control, "\x08"),
+        (Key::Tab, none, "\t"),
+        (Key::ISO_Left_Tab, shift, "\x1b[Z"),
+        (Key::Escape, none, "\x1b"),
+        (Key::b, alt, "\x1bb"),
+        (Key::B, alt | shift, "\x1bB"),
+        (Key::period, alt, "\x1b."),
+        (Key::eacute, alt, "\x1bé"),
+        (Key::c, control, "\x03"),
+        (Key::C, control | shift, "\x03"),
+        (Key::x, control | alt, "\x1b\x18"),
+        (Key::space, control, "\0"),
+        (Key::bracketleft, control, "\x1b"),
+        (Key::bracketright, control, "\x1d"),
+        (Key::backslash, control, "\x1c"),
+        (Key::underscore, control | shift, "\x1f"),
+        (Key::slash, control, "\x1f"),
+    ] {
+        let sent = sent(key, state).map(|bytes| String::from_utf8(bytes).unwrap());
+        assert_eq!(sent.as_deref(), Some(expected), "{key:?} {state:?}");
+    }
+    for (key, state) in [
+        (Key::a, none),
+        (Key::A, shift),
+        (Key::Shift_L, none),
+        (Key::Alt_L, alt),
+        (Key::_1, control),
+        (Key::c, Mods::SUPER_MASK),
+        (Key::Left, Mods::SUPER_MASK),
+        (Key::Page_Up, shift),
+        (Key::Page_Down, shift),
+        (Key::Home, shift),
+        (Key::End, shift),
+        (Key::Insert, shift),
+    ] {
+        assert_eq!(sent(key, state), None, "{key:?} {state:?}");
+    }
+}
+
+fn open(source: Source, notify: impl Fn(Event) + 'static) -> Result<Pane> {
+    let hosted = matches!(source, Source::Attached(_));
+    let closed = Rc::new(Cell::new(false));
+    let silent = closed.clone();
+    let notify: Rc<dyn Fn(Event)> = Rc::new(move |event| {
+        if !silent.get() {
+            notify(event);
+        }
+    });
+    let area = gtk::DrawingArea::builder()
+        .focusable(true)
+        .vexpand(true)
+        .build();
+    let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    let resume =
+        gtk::Button::with_label("Input paused: check the incomplete line. Resume (Ctrl+Shift+R)");
+    resume.set_visible(false);
+    resume.set_focusable(false);
+    content.append(&resume);
+    content.append(&area);
+    let metrics = area.create_pango_layout(Some("M"));
+    metrics.set_font_description(Some(&pango::FontDescription::from_string("Monospace 12")));
+    let (w, h) = metrics.pixel_size();
+    let latest = Latest::default();
+    let output = latest.clone();
+    let (viewer, socket) = Viewer::pair()?;
+    let tx = Rc::new(viewer);
+    let rx = tx.input.clone();
+    if hosted {
+        rx.lock().unwrap().access = Access::Connecting;
+    }
+    let owner = std::thread::spawn(move || run(source, rx, output, socket));
+    let sender = tx.clone();
+    let size = Cell::new((0, 0));
+    area.connect_resize(move |_, width, height| {
+        let next = (
+            (width / w).clamp(10, 160) as u16,
+            (height / h).clamp(2, 60) as u16,
+        );
+        if size.replace(next) != next {
+            sender.offer(Input::Resize(next.0, next.1));
+        }
+    });
+    let visible = Rc::new(RefCell::new(Viewport::default()));
+    let (keys, im) = clipboard_controls(&area, &visible, &tx, &resume, w.into(), h.into());
+    let view = visible.clone();
+    let input = tx.input.clone();
+    area.connect_has_focus_notify(move |area| {
+        let writable = input.lock().unwrap().access == Access::Writable;
+        view.borrow_mut().hollow = !(writable && area.has_focus());
+        area.queue_draw();
+    });
+    if !hosted {
+        let size = (w.into(), h.into());
+        area.add_controller(wheel(&tx, &visible, size));
+        area.add_controller(pointer(&tx, &visible, size));
+    }
+    let sender = tx.clone();
+    resume.connect_clicked(move |button| {
+        sender.input.lock().unwrap().paused = false;
+        button.set_visible(false);
+    });
+    let sender = tx.clone();
+    let banner = resume.clone();
+    im.connect_commit(move |_, s| {
+        if sender.input.lock().unwrap().access != Access::Writable {
+            gdk::Display::default().unwrap().beep();
+            return;
+        }
+        let accepted = if s.len() > CHUNK {
+            sender.input.lock().unwrap().paused = true;
+            false
+        } else {
+            sender.offer(Input::Text(s.as_bytes().to_vec()))
+        };
+        if !accepted {
+            banner.set_visible(true);
+            gdk::Display::default().unwrap().beep();
+        }
+    });
+    let sender = tx.clone();
+    let tell = notify.clone();
+    let screen = visible.clone();
+    keys.connect_key_pressed(move |controller, key, _, state| {
+        use gdk::Key;
+        if hosted
+            && matches!(key, Key::D | Key::d)
+            && state.contains(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::SHIFT_MASK)
+        {
+            tell(Event::Detach);
+            return glib::Propagation::Stop;
+        }
+        if sender.input.lock().unwrap().access != Access::Writable {
+            return glib::Propagation::Stop;
+        }
+        if matches!(key, Key::R | Key::r)
+            && state.contains(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::SHIFT_MASK)
+        {
+            let mut queue = sender.input.lock().unwrap();
+            if queue.paused {
+                queue.paused = false;
+                drop(queue);
+                resume.set_visible(false);
+                return glib::Propagation::Stop;
+            }
+        }
+        if !hosted && let Some(rows) = scroll_rows(key, state, screen.borrow().frame.meta[1]) {
+            match controller.widget() {
+                Some(area) if rows.abs_diff(0) < u32::from(u16::MAX) => {
+                    glide(&area, &sender, |glide| glide.rest += f64::from(rows));
+                }
+                _ => {
+                    sender.glide.set(Glide::default());
+                    sender.offer(Input::Scroll(rows));
+                }
+            }
+            return glib::Propagation::Stop;
+        }
+        let Some(input) = keystroke(key, state) else {
+            return glib::Propagation::Proceed;
+        };
+        if !sender.offer(input) {
+            resume.set_visible(true);
+            gdk::Display::default().unwrap().beep();
+        }
+        glib::Propagation::Stop
+    });
+    let finished = Cell::new(false);
+    let tell = notify.clone();
+    let finish = Rc::new(move || {
+        if !finished.replace(true) {
+            tell(Event::Finished);
+        }
+    });
+    #[cfg(feature = "wayland-preview")]
+    let screen = visible.clone();
+    let context = im.clone();
+    let input = tx.input.clone();
+    let watch = watch_frames(
+        notify.clone(),
+        finish,
+        &area,
+        &tx,
+        latest,
+        move |area, cr, cut, painted| {
+            if let Some(cut) = cut {
+                if hosted {
+                    let mut queue = input.lock().unwrap();
+                    if !cut.read_only && queue.access == Access::Connecting {
+                        queue.access = Access::Writable;
+                    }
+                }
+                im.set_cursor_location(&gdk::Rectangle::new(
+                    i32::from(cut.meta[2]) * w,
+                    i32::from(cut.meta[3]) * h,
+                    w,
+                    h,
+                ));
+                visible.borrow_mut().accept(cut);
+            }
+            if !painted {
+                let writable = input.lock().unwrap().access == Access::Writable;
+                visible.borrow_mut().hollow = !(writable && area.has_focus());
+                draw(area, cr, &visible.borrow(), w.into(), h.into());
+            }
+        },
+    );
+    Ok(Pane {
+        content,
+        area,
+        im: context,
+        cell: (w, h),
+        #[cfg(feature = "wayland-preview")]
+        visible: screen,
+        tx,
+        closed,
+        watch: Some(watch),
+        owner: Some(owner),
+    })
+}

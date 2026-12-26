@@ -33,14 +33,20 @@ impl Peer {
         w.flush()?;
         Ok(())
     }
-    fn get(&mut self) -> R<(u8, Vec<u8>)> {
+    fn readable(&self, timeout_ms: i32) -> R<bool> {
         use std::os::fd::AsRawFd;
         let mut poll = libc::pollfd {
             fd: self.r.as_raw_fd(),
             events: libc::POLLIN,
             revents: 0,
         };
-        if unsafe { libc::poll(&mut poll, 1, 8000) } <= 0 {
+        match unsafe { libc::poll(&mut poll, 1, timeout_ms) } {
+            -1 => Err(std::io::Error::last_os_error().into()),
+            n => Ok(n > 0),
+        }
+    }
+    fn get(&mut self) -> R<(u8, Vec<u8>)> {
+        if !self.readable(8000)? {
             return Err("timeout waiting for a protocol frame".into());
         }
         let mut h = [0; 17];
@@ -2169,7 +2175,12 @@ fn rows_reading(l: &Lab, id: &str, line: &str) -> R<usize> {
     Ok(host_text(l, id)?.iter().filter(|r| *r == line).count())
 }
 /// Types into the view running in the viewer's terminal.
+/// These tests read the screen through other connections. Discard what this one was
+/// sent first: once its pipe fills, the relay blocks before the keys behind it.
 fn type_in_view(v: &mut Peer, bytes: &[u8]) -> R<()> {
+    while v.readable(0)? {
+        v.get()?;
+    }
     hold(v)?;
     v.send(5, bytes)
 }

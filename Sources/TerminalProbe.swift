@@ -7,7 +7,7 @@ import SwiftTerm
 /// menu bar and the keyboard.
 extension KajoApp {
     /// `--launch-probe`: times, from the kernel starting this process, the shell starting,
-    /// the first terminal frame, the shell's first output once SwiftTerm has parsed it, and
+    /// the first terminal frame, the shell's first output, and
     /// the first frame completed after that output (the output frame). A frame already being
     /// drawn when the output came can complete after it without showing it, so the output
     /// can appear up to one frame later than the output frame. The launch takes the usual
@@ -15,57 +15,95 @@ extension KajoApp {
     /// is the probes' `zsh -dfi`, so no startup file adds to it, or with
     /// KAJO_PROBE_OWN_SHELL=1 your own login shell, whose first output may come before its
     /// prompt. It fails if the launch did not bind the publication socket, or if the
-    /// shell did not start before AppKit finished launching.
+    /// shell was not requested and created before AppKit finished launching.
     @MainActor
     func runLaunchProbe(began: Date, appKitFinished: Date) {
         let finished = Date()
         NSApplication.shared.activate(ignoringOtherApps: true)
+        guard let session = model.terminals.active, let started = Self.processStart(),
+              let main = Self.mainStarted else {
+            fputs("FAIL: The launch probe has no shell or no start time.\n", stderr)
+            finishLaunchProbe(1)
+            return
+        }
+#if KAJO_NATIVE
+        guard let pane = session.native, !session.hosted else {
+            fputs("FAIL: Expected a direct Ghostty pane for the launch probe.\n", stderr)
+            finishLaunchProbe(1)
+            return
+        }
+        let renderer = "Ghostty"
+        func outputFrame() -> Date? { pane.launchOutputFrame }
+#else
+        let renderer = "SwiftTerm"
         let frames = OSAllocatedUnfairLock(initialState: [Date]())
         TerminalView.onFramePresented = {
             let now = Date()
             frames.withLock { if $0.count < 256 { $0.append(now) } }
         }
-        guard let session = model.terminals.active, let started = Self.processStart(),
-              let main = Self.mainStarted else {
-            fputs("FAIL: The launch probe has no shell or no start time.\n", stderr)
-            exit(1)
+        func outputFrame() -> Date? {
+            guard let output = session.firstOutputAt else { return nil }
+            return frames.withLock { $0.first { $0 > output } }
         }
+#endif
         Task { @MainActor in
-            @MainActor func outputFrame() -> Date? {
-                guard let output = session.firstOutputAt else { return nil }
-                return frames.withLock { $0.first { $0 > output } }
-            }
             let deadline = ContinuousClock.now.advanced(by: .seconds(4))
             while outputFrame() == nil && ContinuousClock.now < deadline {
                 try? await Task.sleep(for: .milliseconds(10))
             }
+#if KAJO_NATIVE
+            let firstFrame = pane.launchFirstFrame
+#else
             TerminalView.onFramePresented = nil
             let firstFrame = frames.withLock { $0.first }
+#endif
             var status: Int32 = 1
             // The usual launch binds the publication socket before the shell starts.
             var socket = stat()
             let socketPath = (ProcessInfo.processInfo.environment["KAJO_DATA_DIR"] ?? "") + "/socket"
+            let child = session.shellPID > 0 ? Self.processStart(session.shellPID) : nil
             if stat(socketPath, &socket) != 0 || socket.st_mode & S_IFMT != S_IFSOCK {
                 fputs("FAIL: The launch did not bind the publication socket.\n", stderr)
-            } else if let shell = session.processStartedAt, shell >= appKitFinished {
+            } else if let requested = session.processStartedAt, requested >= appKitFinished {
+                fputs("FAIL: The first shell was requested after AppKit finished launching.\n", stderr)
+            } else if let child, child >= appKitFinished {
                 fputs("FAIL: The first shell started after AppKit finished launching.\n", stderr)
-            } else if let firstFrame, let shell = session.processStartedAt, let output = session.firstOutputAt,
+            } else if session.processStartedAt != nil, let firstFrame, let shell = child, let output = session.firstOutputAt,
                       let shown = outputFrame() {
                 func ms(_ date: Date) -> Double { date.timeIntervalSince(started) * 1000 }
                 print(String(format: "Launch: main %.1f ms, launch handling %.1f to %.1f ms, shell started %.1f ms, "
-                             + "first frame %.1f ms, shell output %.1f ms, output frame %.1f ms",
+                             + "first frame %.1f ms, shell output %.1f ms, renderer \(renderer), output frame %.1f ms",
                              ms(main), ms(began), ms(finished), ms(shell), ms(firstFrame), ms(output), ms(shown)))
                 status = 0
             } else {
                 let missing = session.processStartedAt == nil ? "The shell did not start"
                     : firstFrame == nil ? "No terminal frame was drawn"
                     : session.firstOutputAt == nil ? "The shell printed nothing"
-                    : "No frame was drawn after the shell's output"
-                let screen = session.terminal.isOnScreen ? "" : " The window is off screen."
+                    : outputFrame() == nil ? "No frame was drawn after the shell's output"
+                    : "The shell has no live PID or kernel start time"
+                let screen = session.surface.window?.occlusionState.contains(.visible) == true ? "" : " The window is off screen."
                 fputs("FAIL: \(missing) within 4 seconds of launch.\(screen)\n", stderr)
             }
-            model.terminals.stopAll()
-            if let data = Self.launchProbeData { try? FileManager.default.removeItem(at: data) }
+            finishLaunchProbe(status)
+        }
+    }
+
+    @MainActor
+    private func finishLaunchProbe(_ status: Int32) {
+        model.terminals.stopAll()
+        let users = Self.launchProbeUsers
+#if KAJO_NATIVE
+        users.enter()
+        PaneWorker.exits.notify(queue: .main) { users.leave() }
+#endif
+        users.notify(queue: .main) {
+            if let data = Self.launchProbeData {
+                do { try FileManager.default.removeItem(at: data) }
+                catch {
+                    fputs("FAIL: Could not remove launch profile: \(error)\n", stderr)
+                    exit(1)
+                }
+            }
             exit(status)
         }
     }
@@ -79,6 +117,7 @@ extension KajoApp {
         let made = template.withUnsafeMutableBufferPointer { mkdtemp($0.baseAddress!) != nil }
         let path = template.withUnsafeBufferPointer { String(cString: $0.baseAddress!) }
         guard made, setenv("KAJO_DATA_DIR", path, 1) == 0 else {
+            if made { try? FileManager.default.removeItem(atPath: path) }
             fputs("FAIL: The launch probe could not make or use its data folder.\n", stderr)
             exit(1)
         }
@@ -86,11 +125,12 @@ extension KajoApp {
     }
 
     /// When the kernel started this process, from `sysctl`.
-    nonisolated static func processStart() -> Date? {
+    nonisolated static func processStart(_ pid: pid_t = getpid()) -> Date? {
         var info = kinfo_proc()
         var size = MemoryLayout<kinfo_proc>.stride
-        var name: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid()]
-        guard sysctl(&name, u_int(name.count), &info, &size, nil, 0) == 0 else { return nil }
+        var name: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
+        guard sysctl(&name, u_int(name.count), &info, &size, nil, 0) == 0,
+              size == MemoryLayout<kinfo_proc>.stride, info.kp_proc.p_pid == pid else { return nil }
         let start = info.kp_proc.p_un.__p_starttime
         return Date(timeIntervalSince1970: TimeInterval(start.tv_sec) + TimeInterval(start.tv_usec) / 1_000_000)
     }

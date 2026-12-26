@@ -213,6 +213,20 @@ func verifyDeckModel(in dir: URL) throws {
                 "Next Attention did not take the request")
 
     let third = try DeckModel.open(.init(directory: first.path, workspace: first.path)).result
+    view = try DeckModel.bell(third)
+    try require(view.panes.allSatisfy { $0.pending == nil }, "A bell marked the tab on screen")
+    view = try DeckModel.bell(split)
+    let rung = view.panes.first { $0.id == split }
+    try require(view.tabs.map(\.attention) == [true, false] && rung?.pending != nil && rung?.pending?.receipt == nil
+                && view.active == third, "A bell out of sight did not only mark its tab")
+    view = try DeckModel.activate(owner)
+    try require(view.tabs.allSatisfy { !$0.attention }, "Showing the tab did not clear its bell")
+    _ = try DeckModel.setAway(true)
+    view = try DeckModel.bell(split)
+    try require(view.tabs.map(\.attention) == [true, false], "A bell in the open tab did not mark it while away")
+    view = try DeckModel.setAway(false)
+    try require(view.tabs.allSatisfy { !$0.attention }, "Coming back did not clear the open tab's bell")
+    view = try DeckModel.activate(third)
     let cycled = try DeckModel.cycle(forward: true)
     try require(cycled == owner, "Cycling did not return to the first tab")
     let roots = try DeckModel.view().live_roots

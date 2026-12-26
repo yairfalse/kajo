@@ -4,6 +4,8 @@ import SwiftTerm
 @MainActor
 final class TerminalBoundary: TerminalViewDelegate {
     private weak var terminal: LocalProcessTerminalView?
+    /// The bell makes no sound; the deck decides whether it marks the tab.
+    var onBell: (() -> Void)?
     init(_ terminal: LocalProcessTerminalView) { self.terminal = terminal }
 
     func sizeChanged(source: TerminalView, newCols: Int, newRows: Int) {
@@ -15,7 +17,7 @@ final class TerminalBoundary: TerminalViewDelegate {
     func scrolled(source: TerminalView, position: Double) {}
     func requestOpenLink(source: TerminalView, request: TerminalLinkRequest) {}
     func requestOpenLink(source: TerminalView, link: String, params: [String: String]) {}
-    func bell(source: TerminalView) {}
+    func bell(source: TerminalView) { onBell?() }
     func clipboardCopy(source: TerminalView, content: Data) {}
     func clipboardRead(source: TerminalView) -> Data? { nil }
     func kittyClipboardCapabilities(source: TerminalView) -> KittyClipboardCapabilities { [] }

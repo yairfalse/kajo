@@ -1,3 +1,55 @@
+# Hidden tabs give back their drawing buffers (macOS)
+
+Measured on 2026-12-25, macOS 27.2.1 on an M4 Pro on battery, display at 2×, with `kajo
+--tabs-probe`: six tabs in a 1500 × 700 point window, each printing for about half a
+second while shown. Kajo's own code is the only difference between the builds. Two runs of
+each, in the order before, after, after, before; times are medians of 30 switches:
+
+| Measure | Before | After |
+| --- | ---: | ---: |
+| Footprint with one tab | 171.8 and 171.8 MiB | 172.0 and 172.0 MiB |
+| Footprint with six just visited | 493.6 and 524.4 MiB | 493.6 and 493.5 MiB |
+| Footprint 11 s later | 362.6 and 368.9 MiB | 126.2 and 125.8 MiB |
+| Main thread held up by a switch, tabs flooding, renderer kept | 8.0 and 8.3 ms | 8.0 and 8.2 ms |
+| The same, renderer given back | – | 13.3 and 13.0 ms |
+| Switch to the first Metal frame, renderer kept | 28.6 and 33.9 ms | 39.1 and 36.4 ms |
+| Switch to the first picture, renderer given back | – | 38.1 and 34.1 ms |
+| Switch to the first Metal frame, renderer given back | – | 53.6 and 51.0 ms |
+| Typing echo beside five animated tabs | 3.4 and 2.8 ms | 3.0 and 2.9 ms |
+| CPU with five animated hidden tabs | 1.27 and 0.77% of one core | 1.17 and 1.17% |
+
+Someone moved the window during the last run (before, second figures). A switch to a
+frame mostly waits for the display's refresh and varies with it: over ten such rounds the
+old build's medians ran from 28.6 to 37.9 ms, and over five the new build's, with the
+renderer kept, from 35.9 to 39.1 ms. The main-thread figures are the steadier comparison.
+
+A terminal out of sight drew nothing, but kept SwiftTerm's Metal renderer: up to three
+drawables the size of the window, a glyph atlas and a command queue. Now it gives that
+back, with Core Graphics' bitmap of the same view, after ten seconds out of the window.
+Shown again, it draws as a new terminal does: Core Graphics first, then Metal.
+
+- **The ten seconds** are there because drawing afresh costs about 5 ms more of the main
+  thread. A first version released a tab as soon as it was hidden and charged that to
+  every switch. Now only a return to a tab hidden for longer pays it.
+- **Some memory came back before too.** Unused drawables are freed without this change: tabs that
+  had printed one burst instead of half a second went from 447 to 209 MiB in the same 11
+  seconds, and to 104 MiB with it.
+- **One CPU reading was high.** An earlier run after the change gave 2.70% of one core; the
+  other four gave 1.09 to 1.17%. It is not explained.
+- **Releasing** waits for a frame still being drawn, up to five seconds if the GPU hangs.
+  Leaving a tab that flooded output, with no delay, it took at most 1.4 ms over 60
+  switches. After ten seconds out of sight no frame is left to wait for.
+- **Other ways** gave back less. In a separate Metal program, shrinking the layer's
+  drawables returned under a third of what dropping the renderer did. Dropping the renderer
+  but not the bitmap left 327 to 352 MiB with the first version.
+
+Checked: `--deck-probe` requires that a tab hidden for a moment keeps its renderer, that one
+hidden for longer has no renderer or bitmap and its shell keeps running, and that new output
+reaches a Metal frame when it is shown again. It failed with each of five breaks: never
+releasing, releasing at once, releasing a tab that is back on screen, keeping the bitmap,
+and leaving Metal off. It passes with `KAJO_RENDERER=cpu` too. Not measured: full screen, other displays, and tabs
+hidden for hours.
+
 # Launch to the shell's first output on screen (macOS)
 
 For the matched Kajo baseline, Linux workloads and comparison rules, see

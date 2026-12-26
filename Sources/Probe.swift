@@ -41,6 +41,7 @@ enum Probe: String, CaseIterable {
     case repository = "--repository-probe"
     case shortcut = "--shortcut-probe"
     case deck = "--deck-probe"
+    case tabs = "--tabs-probe"
     case views = "--views-probe"
 
     /// The probe this launch runs: exactly one argument that names it.

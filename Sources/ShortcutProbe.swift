@@ -133,7 +133,7 @@ extension KajoApp {
                 """)
         }
         guard model.terminals.tabs.count == tabs else { throw KajoError("⌘J also opened a shell.") }
-        model.closePlugin()
+        model.backToTerminal()
         print("PASS Kajo.app: menu titles and keys follow the registry; a corrupt shortcuts file keeps every default and is never overwritten; a rebound command frees its old key, and a key bound to a plugin runs it.")
     }
 }

@@ -138,7 +138,7 @@ extension KajoApp {
                 model.probeGitGraphVisible && model.pluginPages.last?.reply.rows.isEmpty == false
             }
             await snapshot("hero")
-            model.closePlugin()
+            model.backToTerminal()
             try await waitFor("focus back after the hero") { !model.pluginVisible }
             deck.activate(origin)
             deck.focus()
@@ -176,7 +176,7 @@ extension KajoApp {
         try await waitFor("ordinary Git Review in the second repository") {
             model.pluginPages.last?.worktree == beta && model.graph == nil
         }
-        model.closePlugin()
+        model.backToTerminal()
         try await waitFor("shell focus after the ordinary chooser") { window.firstResponder === origin.surface }
         model.probeOpenGitGraph()
         try await waitFor("Projects") {
@@ -257,7 +257,7 @@ extension KajoApp {
         try await waitFor("Git Graph to follow the focused tab") { model.pluginPages.last?.worktree == alpha }
         work.probeType("cd '\(parent.path)'\r")
         try await waitFor("Projects after leaving Git") { model.graph?.mode == .projects && model.graphProjects != nil }
-        model.closePlugin()
+        model.backToTerminal()
         try await waitFor("focus back in the current shell") {
             !model.pluginVisible && window.firstResponder === work.surface && deck.active === work
         }
@@ -283,7 +283,7 @@ extension KajoApp {
         guard window.firstResponder === work.surface, work.childDirectory == stationary.path else {
             throw KajoError("Recovering Git Graph moved or took focus from the stationary shell.")
         }
-        model.closePlugin()
+        model.backToTerminal()
 
         // Hold the real registered plugin request open until we switch
         // between two terminals in the same checkout.
@@ -314,7 +314,7 @@ extension KajoApp {
         guard window.firstResponder === work.surface else {
             throw KajoError("A late graph reply took the keyboard from the same-checkout tab.")
         }
-        model.closePlugin()
+        model.backToTerminal()
         try FileManager.default.removeItem(at: switches)
 
         // Restore the scene for the independent palette and theme checks below.
@@ -371,7 +371,7 @@ extension KajoApp {
                 model.probeGitGraphVisible && model.pluginPages.last?.reply.rows.isEmpty == false
             }
             await snapshot("paper-hero")
-            model.closePlugin()
+            model.backToTerminal()
             try await waitFor("Git Graph closed on Paper") { !model.pluginVisible }
             deck.activate(origin)
             deck.focus()
@@ -387,6 +387,6 @@ extension KajoApp {
         model.toggleReturn()
         try await waitFor("Return") { model.returnTarget != nil }
         await snapshot("return")
-        model.closeReturn()
+        model.backToTerminal()
     }
 }

@@ -183,7 +183,7 @@ pub(crate) fn wire_plugins(
         let (entries, registry) = (entries.clone(), registry.clone());
         move |plugins_only: bool| -> Vec<palette::Entry> {
             let entries = entries.borrow();
-            registry
+            let rows = registry
                 .borrow()
                 .entries(plugins_only)
                 .into_iter()
@@ -194,7 +194,31 @@ pub(crate) fn wire_plugins(
                         .cloned()
                         .map(|entry| entry.describe(row))
                 })
-                .collect()
+                .collect::<Vec<_>>();
+            // Not in the registry, which the macOS app shares.
+            #[cfg(feature = "ghostty-pane")]
+            let rows = rows
+                .into_iter()
+                .chain(
+                    entries
+                        .iter()
+                        .filter(|entry| {
+                            !plugins_only
+                                && matches!(
+                                    entry.id.as_str(),
+                                    "builtin.new-ghostty-shell"
+                                        | "builtin.new-lasting-shell"
+                                        | "builtin.open-lasting-shell"
+                                )
+                        })
+                        .cloned()
+                        .map(|mut entry| {
+                            entry.bindable = false;
+                            entry
+                        }),
+                )
+                .collect::<Vec<_>>();
+            rows
         }
     };
     let set_shortcut: palette::RowHandler = Rc::new({

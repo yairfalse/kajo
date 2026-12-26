@@ -1,5 +1,7 @@
 //! How Kajo runs a plugin: its working directory and environment.
 
+mod program;
+
 use kajo::plugin::Manifest;
 use serde_json::{json, Value};
 use std::{
@@ -28,8 +30,7 @@ impl Scratch {
     /// An executable shell script at `name`.
     fn script(&self, name: &str, body: &str) -> PathBuf {
         let path = self.0.join(name);
-        fs::write(&path, format!("#!/bin/sh\n{body}")).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        program::write(&path, format!("#!/bin/sh\n{body}")).unwrap();
         path
     }
 
@@ -2847,7 +2848,7 @@ fn a_bundled_plugins_program_is_found_only_beside_kajo() {
     // A copy of Kajo with no bundled program beside it, and a kajo-git on
     // PATH that is not the one it came with.
     let app = private_folder(scratch.0.join("app"));
-    fs::copy(env!("CARGO_BIN_EXE_kajo"), app.join("kajo")).unwrap();
+    program::copy(env!("CARGO_BIN_EXE_kajo"), app.join("kajo")).unwrap();
     scratch.script("bin/kajo-git", "exit 0\n");
     let list = Command::new(app.join("kajo"))
         .env("KAJO_DATA_DIR", &data)

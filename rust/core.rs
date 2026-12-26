@@ -336,6 +336,7 @@ pub enum Selection {
     Commit,
     Path,
     Json,
+    Log,
     Attention,
     Review,
     Saved,
@@ -487,6 +488,16 @@ pub fn inspect(request: &Request) -> Result<ViewData> {
                 0,
             )?),
         }),
+        Selection::Log => {
+            if request.directory.is_some() {
+                return Err(Error::new("A log does not take a directory."));
+            }
+            Ok(ViewData {
+                title: "Log".into(),
+                text: log_text(&request.value),
+                tree: None,
+            })
+        }
         Selection::Commit => inspect_commit(request),
         Selection::Path => inspect_path(request),
         Selection::Attention | Selection::Review => {
@@ -499,6 +510,24 @@ pub fn inspect(request: &Request) -> Result<ViewData> {
             crate::context::result(&crate::Locations::resolve()?.data, &request.value)
         }
     }
+}
+
+// Logs are plain text. Some tools force ANSI colours even on a pipe.
+fn log_text(value: &str) -> String {
+    let mut text = String::new();
+    let mut chars = value.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' && chars.next_if_eq(&'[').is_some() {
+            while chars.next_if(|c| (' '..='?').contains(c)).is_some() {}
+            chars.next_if(|c| ('@'..='~').contains(c));
+        } else if !ch.is_control() || matches!(ch, '\n' | '\t') {
+            text.push(ch);
+        }
+    }
+    if text.is_empty() {
+        return "[No output]".into();
+    }
+    text
 }
 
 fn directory(request: &Request, message: &str) -> Result<PathBuf> {

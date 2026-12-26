@@ -121,6 +121,7 @@ struct Raster {
     image: cairo::ImageSurface,
     context: gtk::pango::Context,
     serial: u32,
+    hollow: bool,
 }
 
 enum Preview {
@@ -200,6 +201,7 @@ fn snapshot(
     }
     Some(Viewport {
         frame,
+        hollow: visible.hollow,
         ..Default::default()
     })
 }
@@ -260,6 +262,10 @@ fn paint_cells(
         cell.1,
         &fresh,
         |run, x, y, text| {
+            // A repeat is matched by colour alone. Styled glyphs differ.
+            if run.flags & (super::BOLD | super::ITALIC | super::LINES) != 0 {
+                return false;
+            }
             let [c @ b'!'..=b'~'] = text.as_bytes() else {
                 return false;
             };
@@ -382,6 +388,7 @@ impl Layer {
         let [_, _, width, height] = bounds(area)?;
         let view = Viewport {
             frame: cut.clone(),
+            hollow: visible.hollow,
             ..Default::default()
         };
         let mut image = cairo::ImageSurface::create(cairo::Format::ARgb32, width, height).ok()?;
@@ -419,6 +426,7 @@ impl Layer {
             if rect == Some(child.bounds)
                 && raster.context == area.pango_context()
                 && raster.serial == raster.context.serial()
+                && raster.hollow == visible.hollow
                 && visible.anchor.is_none()
                 && visible.selection.is_none()
                 && cut.is_some_and(|frame| same_frame(frame, &source.frame))
@@ -514,6 +522,7 @@ impl Layer {
         let mut raster = Raster {
             image: cairo::ImageSurface::create(cairo::Format::ARgb32, width, height).ok()?,
             serial: context.serial(),
+            hollow: view.hollow,
             context,
         };
         paint_cells(area, &mut raster.image, &view, self.cell, fresh)?;
@@ -611,7 +620,7 @@ fn preview_neither_consumes_nor_waits_for_the_latest_frame() {
 // Use the normal GTK painter as the oracle, including the final partial
 // column and row. A cursor in the source or destination must not travel.
 #[cfg(test)]
-fn check_preview_pixels(area: &gtk::DrawingArea) {
+pub(super) fn check_preview_pixels(area: &gtk::DrawingArea) {
     use kajo_client_core::view::Run;
     let run = |x, text: &str, span, flags, fg, bg| Run {
         x,
@@ -639,8 +648,19 @@ fn check_preview_pixels(area: &gtk::DrawingArea) {
     let mut view = Viewport::default();
     view.frame.meta[..2].copy_from_slice(&[12, 3]);
     view.frame.meta[5] = 1;
-    view.frame.rows = vec![row; 3];
-    for cursor in [0, 1, 4, 11] {
+    // The same letter in the same colours, once per style.
+    let styled = Arc::new(super::PaintedRow {
+        text: "A".repeat(12),
+        widths: "0".repeat(12),
+        runs: [0, 1, 2, 3, 0, 4, 64, 128, 256, 768, 1024, 0]
+            .into_iter()
+            .enumerate()
+            .map(|(x, flags)| run(x as u16, "A", None, flags, None, None))
+            .collect(),
+    });
+    view.frame.rows = vec![row.clone(), styled, row];
+    for (cursor, hollow) in [(0, false), (1, false), (1, true), (4, false), (11, false)] {
+        view.hollow = hollow;
         view.frame.meta[2] = cursor;
         let surface = || cairo::ImageSurface::create(cairo::Format::ARgb32, 115, 55).unwrap();
         let mut expected = surface();
@@ -775,7 +795,7 @@ fn gtk_wayland_preview_hands_back_to_a_newer_complete_frame() {
         assert!(out.stdout.starts_with(b"P6\n1 1\n255\n"));
         <[u8; 3]>::try_from(&out.stdout[out.stdout.len() - 3..]).unwrap()
     };
-    pump("initial pixels", &|| pixel(28) == super::PAPER);
+    pump("initial pixels", &|| pixel(28) == super::GROUND);
     first.meta[2] = 3;
     // A missed budget is a normal fallback. Require an actual successful
     // submission, and do not let GTK consume this frame on a failed attempt.
@@ -814,7 +834,7 @@ fn gtk_wayland_preview_hands_back_to_a_newer_complete_frame() {
     let original = buffer();
     assert_eq!(visible.borrow().frame.meta[2], 3);
     assert!(showing());
-    assert_eq!(pixel(28), super::INK);
+    assert_eq!(pixel(28), super::CURSOR);
     assert!(Command::new("swaymsg")
         .arg("seat seat0 cursor set 28 15; seat seat0 cursor press button1; seat seat0 cursor release button1")
         .status().unwrap().success());
@@ -825,8 +845,8 @@ fn gtk_wayland_preview_hands_back_to_a_newer_complete_frame() {
     area.queue_draw();
     pump("handoff", &|| visible.borrow().frame.meta[2] == 8);
     assert!(!showing());
-    pump("parent pixels", &|| pixel(28) == super::PAPER);
-    assert_eq!(pixel(68), super::INK);
+    pump("parent pixels", &|| pixel(28) == super::GROUND);
+    assert_eq!(pixel(68), super::CURSOR);
     assert_eq!(full_paints.get(), 1, "replacement needs a fresh paint");
 
     first.meta[2] = 5;
@@ -855,18 +875,18 @@ fn gtk_wayland_preview_hands_back_to_a_newer_complete_frame() {
     available.store(true, Ordering::Relaxed);
     submit(&first);
     assert_eq!(buffer(), original);
-    assert_eq!(pixel(44), super::INK);
-    assert_eq!(pixel(28), super::PAPER);
-    assert_eq!(pixel(68), super::PAPER);
-    assert_eq!(pixel(12), super::PAPER);
+    assert_eq!(pixel(44), super::CURSOR);
+    assert_eq!(pixel(28), super::GROUND);
+    assert_eq!(pixel(68), super::GROUND);
+    assert_eq!(pixel(12), super::GROUND);
     area.queue_draw();
     pump("identical handoff", &|| latest.lock().unwrap().is_none());
     assert!(!showing());
     assert_eq!(full_paints.get(), 1, "identical frame painted twice");
     pump("parent marker", &|| pixel(12) == [255, 0, 0]);
-    assert_eq!(pixel(44), super::INK);
-    assert_eq!(pixel(28), super::PAPER);
-    assert_eq!(pixel(68), super::PAPER);
+    assert_eq!(pixel(44), super::CURSOR);
+    assert_eq!(pixel(28), super::GROUND);
+    assert_eq!(pixel(68), super::GROUND);
 
     // Let one blank row and its cursor finish rasterizing and copying,
     // then expire before submission. GTK alone should present this cut.
@@ -899,10 +919,10 @@ fn gtk_wayland_preview_hands_back_to_a_newer_complete_frame() {
     first.meta[2] = 6;
     late(&first);
     assert_eq!(visible.borrow().frame.meta[2], 5);
-    assert_eq!(pixel(52), super::PAPER);
+    assert_eq!(pixel(52), super::GROUND);
     let before = Instant::now();
     area.queue_draw();
-    pump("late handoff", &|| pixel(52) == super::INK);
+    pump("late handoff", &|| pixel(52) == super::CURSOR);
     assert_eq!(full_paints.get(), 1, "late frame painted twice");
     assert!(layer.borrow().last_draw >= before);
 
@@ -911,8 +931,8 @@ fn gtk_wayland_preview_hands_back_to_a_newer_complete_frame() {
     first.meta[2] = 9;
     assert!(latest.lock().unwrap().replace(first.clone()).is_some());
     area.queue_draw();
-    pump("replacement of late frame", &|| pixel(76) == super::INK);
-    assert_eq!(pixel(60), super::PAPER);
+    pump("replacement of late frame", &|| pixel(76) == super::CURSOR);
+    assert_eq!(pixel(60), super::GROUND);
     assert_eq!(full_paints.get(), 2);
 
     first.meta[2] = 7;
@@ -922,7 +942,7 @@ fn gtk_wayland_preview_hands_back_to_a_newer_complete_frame() {
     pump("selection over late frame", &|| {
         pixel(28) == [0x17, 0x46, 0x9e]
     });
-    assert_eq!(pixel(60), super::INK);
+    assert_eq!(pixel(60), super::CURSOR);
     assert_eq!(full_paints.get(), 3);
     visible.borrow_mut().selection = None;
 
@@ -946,7 +966,7 @@ fn gtk_wayland_preview_hands_back_to_a_newer_complete_frame() {
     dense.rows.resize(10, row.clone());
     *latest.lock().unwrap() = Some(dense.clone());
     area.queue_draw();
-    pump("scheduled dense frame", &|| pixel(68) == super::INK);
+    pump("scheduled dense frame", &|| pixel(68) == super::CURSOR);
     assert!(!showing());
     assert_eq!(full_paints.get(), 3);
     visible.borrow_mut().selection = Some(((0, 3), (0, 4)));

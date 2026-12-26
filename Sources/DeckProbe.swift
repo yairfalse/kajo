@@ -1,4 +1,6 @@
 import AppKit
+import Metal
+import os
 import SwiftTerm
 
 /// `kajo --deck-probe`: what the window does with the core's deck that the
@@ -6,10 +8,14 @@ import SwiftTerm
 /// pane, a split or Next Attention moves focus; a pane that sets a title and
 /// exits stays ended; a saved layout leaves ended panes out and keeps a live
 /// split; Return names each pane's place in a split; the workspace picker
-/// lists live workspaces most recent first. Never activates Kajo.
+/// lists live workspaces most recent first; a hidden tab gives back its
+/// drawing buffers; the Dock icon counts the tabs that wait. Never activates
+/// Kajo: it posts the notifications AppKit sends when you leave and return.
 extension KajoApp {
     @MainActor
     func runDeckProbe(_ window: NSWindow) {
+        // SwiftTerm draws nothing in a covered window, and one check needs a frame.
+        window.level = .floating
         window.orderFrontRegardless()
         Task { @MainActor in
             var result: Int32 = 0
@@ -41,7 +47,10 @@ extension KajoApp {
         func waitFor(_ description: String, _ condition: () -> Bool) async throws {
             let deadline = ContinuousClock.now.advanced(by: .seconds(8))
             while !condition() {
-                guard ContinuousClock.now < deadline else { throw KajoError("Timed out waiting for \(description).") }
+                guard ContinuousClock.now < deadline else {
+                    let visible = window.occlusionState.contains(.visible)
+                    throw KajoError("Timed out waiting for \(description).\(visible ? "" : " The window is off screen.")")
+                }
                 try await Task.sleep(for: .milliseconds(5))
             }
         }
@@ -93,6 +102,13 @@ extension KajoApp {
             try await waitFor("a shell to end") { session.finished }
         }
 
+        func dockCount(_ expected: String?, _ when: String) throws {
+            let shown = NSApp.dockTile.badgeLabel
+            guard shown == expected else {
+                throw KajoError("The Dock icon said \(shown ?? "nothing"), not \(expected ?? "nothing"), \(when).")
+            }
+        }
+
         guard let first = deck.active else { throw KajoError("The probe shell did not open.") }
         try await started(first)
 
@@ -127,7 +143,9 @@ extension KajoApp {
 #endif
         let rows = first.probeRows
         asking.probeType("'\(cli)' attention 'Deck probe'\r")
+        try dockCount(nil, "before anything asked")
         try await waitFor("the other pane's kajo attention to mark it") { asking.pending == "Deck probe" }
+        try dockCount("1", "after a tool asked")
         // Lay the window out now, so anything the request adds has already moved the panes.
         window.contentView?.layoutSubtreeIfNeeded()
 #if KAJO_NATIVE
@@ -142,7 +160,122 @@ extension KajoApp {
               !first.probeSelectionActive else {
             throw KajoError("Next Attention did not focus the pane, close Find and clear the match.")
         }
+        try dockCount(nil, "after Next Attention")
         print("PASS Kajo.app: Next Attention focuses the pane that asked, closes Find and clears the old match.")
+
+#if !KAJO_NATIVE
+        /// Ring a real bell. SwiftTerm drops one that comes within 100 ms of the terminal's last.
+        func ring(_ session: TerminalSession, then command: String = ":") async throws {
+            try await Task.sleep(for: .milliseconds(150))
+            session.probeType("printf '\\a'; \(command)\r")
+        }
+        // A real bell marks a tab out of sight and moves nothing; going there clears it.
+        guard let elsewhere = deck.sessions.first(where: { deck.tabID(for: $0) != deck.tabID(for: asking) }) else {
+            throw KajoError("No second tab to ring from.")
+        }
+        /// Whether the tab strip draws an attention square, whatever the model says.
+        func stripShowsMark() -> Bool {
+            guard let content = window.contentView,
+                  let image = content.bitmapImageRepForCachingDisplay(in: content.bounds),
+                  let signal = InstrumentStyle.attention.usingColorSpace(.sRGB) else { return false }
+            content.cacheDisplay(in: content.bounds, to: image)
+            // The picture is in the display's colours, so compare loosely; the focus line is yellow.
+            let scale = image.pixelsHigh / max(1, Int(content.bounds.height))
+            var found = 0
+            for y in 0..<(40 * scale) {
+                for x in 0..<image.pixelsWide {
+                    guard let color = image.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { continue }
+                    if abs(color.redComponent - signal.redComponent) < 0.15,
+                       abs(color.greenComponent - signal.greenComponent) < 0.15,
+                       abs(color.blueComponent - signal.blueComponent) < 0.15 { found += 1 }
+                }
+            }
+            return found >= 20 * scale * scale // most of a 6-point square
+        }
+        guard !stripShowsMark() else { throw KajoError("The tab strip drew a mark before anything rang.") }
+        try await ring(elsewhere)
+        try await waitFor("a bell to mark the tab out of sight") { elsewhere.pending != nil }
+        try await waitFor("the tab strip to draw the mark") { stripShowsMark() }
+        guard deck.active === asking, asking.pending == nil, elsewhere.attentionReceipt == nil,
+              deck.attention(tabOf: elsewhere) == "Terminal bell", deck.attention(tabOf: asking) == nil else {
+            throw KajoError("A bell moved focus, marked another tab or claimed a saved request.")
+        }
+        try press("n", code: 45, [.command, .shift])
+        guard deck.active === elsewhere, elsewhere.pending == nil else {
+            throw KajoError("Next Attention did not go to the tab that rang and clear its mark.")
+        }
+        try await waitFor("the tab strip to drop the mark") { !stripShowsMark() }
+        // The tab on screen rings, then the second pane of a split out of sight: only
+        // the split is marked, and its tab shows it.
+        try await ring(elsewhere, then: "print -n RANG_$((40+2))")
+        try await waitFor("the visible tab to ring") { elsewhere.probeOutput.contains("RANG_42") }
+        try await ring(asking)
+        try await waitFor("the next bell out of sight") { asking.pending != nil }
+        guard elsewhere.pending == nil else { throw KajoError("A bell marked the tab on screen.") }
+        guard deck.attention(tabOf: first) == "Terminal bell" else {
+            throw KajoError("The tab does not say why its second pane needs attention.")
+        }
+        try await waitFor("the tab strip to draw a split pane's mark") { stripShowsMark() }
+        deck.activate(first)
+        guard asking.pending == nil else { throw KajoError("Going to a tab that rang left its mark.") }
+        try await waitFor("the tab strip to drop the split pane's mark") { !stripShowsMark() }
+        print("PASS Kajo.app: a bell marks only a tab that is not showing, either pane of it, and clears when you go there.")
+
+        // With another app in front, the open tab waits for you too. The Dock icon counts
+        // tabs, not panes or bells, and coming back clears only the tab you then see.
+        try dockCount(nil, "before you left")
+        // The probe is never in front, so this is a launch behind another app.
+        readPresence()
+        try await ring(first)
+        try await waitFor("the open tab's bell while you are away") { first.pending != nil }
+        try dockCount("1", "after the open tab rang")
+        try await ring(asking)
+        try await waitFor("the open tab's second pane to ring") { asking.pending != nil }
+        try dockCount("1", "after both panes of one tab rang")
+        try await ring(elsewhere)
+        try await waitFor("a hidden tab's bell while you are away") { elsewhere.pending != nil }
+        try dockCount("2", "after a second tab rang")
+        guard deck.active === first else { throw KajoError("A bell moved focus while you were away.") }
+        NotificationCenter.default.post(name: NSApplication.didBecomeActiveNotification, object: NSApp)
+        guard first.pending == nil, asking.pending == nil, elsewhere.pending != nil else {
+            throw KajoError("Coming back did not clear the open tab's bells alone.")
+        }
+        try dockCount("1", "after you came back")
+        NotificationCenter.default.post(name: NSApplication.didResignActiveNotification, object: NSApp)
+        try await ring(first)
+        try await waitFor("the open tab's bell after you left again") { first.pending != nil }
+        try dockCount("2", "after you left again")
+        NotificationCenter.default.post(name: NSApplication.didBecomeActiveNotification, object: NSApp)
+        try dockCount("1", "after you came back again")
+        deck.activate(elsewhere)
+        try dockCount(nil, "after you saw every tab")
+        deck.activate(first)
+
+        // Nobody sees a minimized window, whichever app is in front.
+        window.miniaturize(nil)
+        try await waitFor("the window to minimize") { window.isMiniaturized }
+        try await ring(first)
+        try await waitFor("the open tab's bell in a minimized window") { first.pending != nil }
+        NotificationCenter.default.post(name: NSApplication.didBecomeActiveNotification, object: NSApp)
+        try dockCount("1", "after you came back to a minimized window")
+        window.deminiaturize(nil)
+        try await waitFor("the window's return to clear the bell") { !window.isMiniaturized && first.pending == nil }
+        try dockCount(nil, "after the window came back")
+
+        // Next Attention brings the window back: you asked to see the tab.
+        window.miniaturize(nil)
+        try await waitFor("the window to minimize again") { window.isMiniaturized }
+        try await ring(elsewhere)
+        try await waitFor("a hidden tab's bell in a minimized window") { elsewhere.pending != nil }
+        try press("n", code: 45, [.command, .shift])
+        try await waitFor("Next Attention to bring the window back") { !window.isMiniaturized }
+        guard deck.active === elsewhere, elsewhere.pending == nil else {
+            throw KajoError("Next Attention brought the window back without the tab that rang.")
+        }
+        deck.activate(first)
+        window.orderFrontRegardless()
+        print("PASS Kajo.app: the Dock icon counts the tabs that wait, the open one too while another app is in front or the window is minimized.")
+#endif
 
         // A pane that sets a title and exits stays ended, whichever news arrives last.
         let ending = try openShell(try folder("ending"), workspace: try folder("ending"))
@@ -216,5 +349,55 @@ extension KajoApp {
             throw KajoError("The picker did not follow focus or listed an ended workspace: \(deck.liveWorkspaceRoots).")
         }
         print("PASS Kajo.app: Return names first and second panes, and the picker lists live workspaces by recent use.")
+
+#if !KAJO_NATIVE
+        // A tab out of sight keeps its renderer for a moment, then holds no window-sized
+        // buffers. Its shell runs on, and shown again it draws with the same renderer.
+        let behind = try openShell(try folder("behind"), workspace: try folder("behind"))
+        try await started(behind)
+        let fast = ProcessInfo.processInfo.environment["KAJO_RENDERER"] != "cpu" && MTLCreateSystemDefaultDevice() != nil
+        try await waitFor("a new tab to draw") {
+            behind.terminal.isUsingMetalRenderer == fast && behind.terminal.layer?.contents != nil
+        }
+        let usual = MountedTerminal.releaseDelay
+        MountedTerminal.releaseDelay = 0.5
+        defer { MountedTerminal.releaseDelay = usual }
+        let front = try openShell(try folder("front"), workspace: try folder("front"))
+        try await waitFor("the tab to be hidden") { behind.terminal.window == nil }
+        // Look while it is still hidden: a renderer released and rebuilt looks the same later.
+        try await Task.sleep(for: .milliseconds(150))
+        guard behind.terminal.window == nil, behind.terminal.isUsingMetalRenderer == fast,
+              behind.terminal.layer?.contents != nil else {
+            throw KajoError("A tab gave back its renderer or bitmap as soon as it was hidden.")
+        }
+        deck.activate(behind)
+        try await waitFor("the tab to be shown") { behind.terminal.window != nil }
+        try await Task.sleep(for: .milliseconds(700))
+        guard behind.terminal.isUsingMetalRenderer == fast, behind.terminal.layer?.contents != nil else {
+            throw KajoError("A tab hidden only for a moment gave back its renderer or bitmap.")
+        }
+        deck.activate(front)
+        try await waitFor("the hidden tab to give back its renderer and bitmap") {
+            behind.terminal.window == nil && !behind.terminal.isUsingMetalRenderer && behind.terminal.layer?.contents == nil
+        }
+        behind.probeType("echo hidden$((40+2))\r")
+        try await waitFor("output in the hidden tab") { output(behind).contains("hidden42") }
+        deck.activate(behind)
+        try await waitFor("the hidden tab's renderer to return") {
+            behind.terminal.window != nil && behind.terminal.isUsingMetalRenderer == fast && behind.terminal.layer?.contents != nil
+        }
+        // Core Graphics draws on the main thread; SwiftTerm's Metal frames complete off it.
+        // With a steady cursor and the return's own frames over, only new output draws one.
+        behind.terminal.setCursorStyle(.steadyBlock)
+        try await Task.sleep(for: .milliseconds(300))
+        let drawn = OSAllocatedUnfairLock(initialState: false)
+        TerminalView.onFramePresented = { if !(fast && Thread.isMainThread) { drawn.withLock { $0 = true } } }
+        defer { TerminalView.onFramePresented = nil }
+        behind.probeType("echo shown$((40+2))\r")
+        try await waitFor("a frame of new output in the tab shown again") {
+            output(behind).contains("shown42") && drawn.withLock { $0 }
+        }
+        print("PASS Kajo.app: a tab that stays hidden gives back its drawing buffers, keeps running, and draws again when shown.")
+#endif
     }
 }

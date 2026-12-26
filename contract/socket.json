@@ -2,6 +2,17 @@
   "about": "Local publication socket, protocol version 1. Each case sends one raw frame and expects one reply line. See docs/protocol.md.",
   "cases": [
     {
+      "case": "a log is native plain text, not JSON or a command",
+      "send": "{\"version\":1,\"kind\":\"log\",\"value\":\"step 3\\nerror: missing file\\n\"}",
+      "reply": {"version":1},
+      "view": {"title":"Log","text":"step 3\nerror: missing file\n","tree":null}
+    },
+    {
+      "case": "a log cannot select a directory",
+      "send": "{\"version\":1,\"kind\":\"log\",\"value\":\"text\",\"directory\":\"/tmp\"}",
+      "reply": {"version":1,"error":"A log does not take a directory."}
+    },
+    {
       "case": "a JSON publication installs a tree and replies with the version alone",
       "send": "{\"version\":1,\"kind\":\"json\",\"value\":\"{\\\"runs\\\":[1,2]}\"}",
       "reply": {"version": 1},
