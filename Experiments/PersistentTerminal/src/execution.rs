@@ -967,7 +967,16 @@ fn flood_stages() -> Result<()> {
                 }
             }
             rate("whole path", bytes, start.elapsed());
-            assert_eq!(bytes, text.len(), "part of the output is missing");
+            // macOS repeats a carriage return when its buffer fills just after one, so
+            // more bytes can arrive than were written. The end has to look the same.
+            assert!(bytes >= text.len(), "part of the output is missing");
+            let mut expected = Surface::default();
+            expected.refresh(&mut term)?;
+            assert_eq!(
+                shell.snapshot()?,
+                expected.grid,
+                "another end of the output"
+            );
             let status = loop {
                 match shell.status()? {
                     Some(status) => break status,

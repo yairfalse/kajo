@@ -571,7 +571,8 @@ first four are from the ignored test `projection_stages`, the rest from `make sc
 
 The engine has about 2 of 660 µs. At the 95th percentile its two steps take 2 µs for a
 typed key and 70 µs when every row changes, so on a quiet terminal no change to it can
-save 1 ms. Sockets, thread hand-overs and the display are not in the table and would only
+take 1 ms off this work. Whether a picture makes the next display refresh can still turn
+on less, and that is not measured. Sockets, thread hand-overs and the display are not in the table and would only
 make its share smaller. Reading only changed rows through the public API already took
 that step from 66 µs to 2.
 
