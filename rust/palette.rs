@@ -77,6 +77,7 @@ pub enum Mode {
     Commands,
     Plugins,
     Repositories,
+    #[cfg(feature = "ghostty-pane")]
     LastingShells,
 }
 
@@ -86,6 +87,7 @@ impl Mode {
             Self::Commands => "Run a command",
             Self::Plugins => "Search plugin commands",
             Self::Repositories => "Git Graph · choose a repository",
+            #[cfg(feature = "ghostty-pane")]
             Self::LastingShells => "Open a lasting shell",
         }
     }
