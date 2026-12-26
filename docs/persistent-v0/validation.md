@@ -489,10 +489,11 @@ SIGSTOP after a second and never read again.
 | A line a second, one viewer | 1696 → 2624 → 2624 | 8.7 ms | 59 |
 | A line a second, stalled viewer | 1664 → 2496 → 2496 | 2.8 ms | 59 |
 
-Six wakeups a minute are the ten-second wait above; nothing else wakes an idle
-owner. Under output it wakes once a line. The footprint of the two busy owners
-grew for 20 minutes and then stayed the same for the other 55, with the stalled
-viewer too. Afterwards each stop took 22 to 41 ms and each remove 12 to 17 ms.
+Wakeups are the counter `ri_interrupt_wkups`. Six a minute for an idle owner fits
+the ten-second wait above, and 59 fits one for each line; the counter does not say
+what caused any of them. The footprint of the two busy owners grew for 20 minutes
+and then stayed within 16 KiB for the other 55, with the stalled viewer too.
+Afterwards each stop took 22 to 41 ms and each remove 12 to 17 ms.
 
 Rates leave out the first minute. Resident size is in the samples but moves with
 what else the machine does. The run does not show days, a full history (the busy
