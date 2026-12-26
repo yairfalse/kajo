@@ -1991,9 +1991,11 @@ mod tests {
             };
             let rung = (true, Some(kajo::deck::BELL.into()));
 
-            let mut tabs = vec![("vte", start(Engine::Vte, "vte"))];
-            #[cfg(feature = "ghostty-pane")]
-            tabs.push(("ghostty", start(Engine::Ghostty, "ghostty")));
+            let tabs = [
+                ("vte", start(Engine::Vte, "vte")),
+                #[cfg(feature = "ghostty-pane")]
+                ("ghostty", start(Engine::Ghostty, "ghostty")),
+            ];
             let here = start(Engine::Vte, "here");
             for (name, id) in &tabs {
                 wait("the title", &|| titled(*id, &format!("ready {name}")));

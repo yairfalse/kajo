@@ -2751,7 +2751,10 @@ fn a_text_plugin_gets_its_commands_arguments_and_only_the_variables_it_names() {
     );
     // Any other failure is an error.
     let failed = run(&[("CODE", "3")]);
-    assert!(stderr_text(&failed).starts_with("kajo: Say exited with exit status: 3"));
+    assert_eq!(
+        stderr_text(&failed).trim_end(),
+        "kajo: Say exited with exit status: 3."
+    );
 }
 
 #[test]
