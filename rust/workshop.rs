@@ -17,17 +17,20 @@ use crate::workshop_panel::{refresh_projects, refresh_worktrees, Panel};
 use crate::workspace_navigation::Navigator;
 use crate::workspace_state::State;
 use gtk::{gio, glib, prelude::*};
+use kajo::deck::PaneId;
 use kajo::preferences::Preferences;
+use kajo::side::{Open, Side};
 use kajo::workbench::{preview_file, work_sessions};
 use kajo::{
     context, inspect, resolve_worktree, transport::Server, worktree_changes, Error, Request,
-    Selection,
+    Result, Selection, ViewData,
 };
 use std::{
     cell::{Cell, RefCell},
     ops::Deref,
     path::{Path, PathBuf},
     rc::Rc,
+    sync::Arc,
     thread,
 };
 
@@ -59,6 +62,9 @@ pub(crate) struct Inner {
     sender: EventSender,
     running: Running,
     returns: Returns,
+    side: RefCell<Side<Arc<ViewData>>>,
+    /// The opening the inspector shows, so its tree stays as you left it.
+    drawn: Cell<u64>,
 }
 
 /// The handles every Workshop action needs. Cloning is cheap.
@@ -223,7 +229,12 @@ fn chrome(
 
 /// Open the Workshop window for this profile: `server` already owns its
 /// publication socket, `path` is its workspace file and `data` its folder.
-pub(crate) fn open(app: &gtk::Application, server: Server, path: PathBuf, data: PathBuf) {
+pub(crate) fn open(
+    app: &gtk::Application,
+    server: Server,
+    path: PathBuf,
+    data: PathBuf,
+) -> PluginHost {
     let window = gtk::ApplicationWindow::builder()
         .application(app)
         .title("Kajo")
@@ -251,6 +262,8 @@ pub(crate) fn open(app: &gtk::Application, server: Server, path: PathBuf, data: 
             instrument: Instrument::new(&chrome.return_button),
             opened: RefCell::default(),
         },
+        side: RefCell::default(),
+        drawn: Cell::default(),
     }));
     bench.deck.on_pane_focus({
         let (bar, pane_bar) = (Rc::downgrade(&chrome.find_bar), chrome.pane_bar.clone());
@@ -331,6 +344,7 @@ pub(crate) fn open(app: &gtk::Application, server: Server, path: PathBuf, data: 
     }
     #[cfg(feature = "ghostty-pane")]
     bench.mention_lasting_shells();
+    host
 }
 
 impl Workshop {
@@ -457,22 +471,21 @@ impl Workshop {
             Event::ReviewOrigin(signal, receipt, ack) => {
                 let _ = ack.send(self.deck.attention_route(&signal, &receipt));
             }
-            Event::Present(view, pane, ack) => {
-                panel.layout.set_visible(true);
-                let origin = pane
+            Event::Publish(view, pane, ack) => {
+                let title = view.title.clone();
+                let message = self.deck.ask(|deck| {
+                    let mut side = self.side.borrow_mut();
+                    side.publish(deck, view, &title, pane.as_deref())
+                });
+                self.draw(Some(message));
+                let route = pane
                     .as_deref()
-                    .and_then(|token| self.deck.pane(token))
-                    .or_else(|| self.deck.active());
-                panel.inspector.present(&view, origin.as_ref());
-                self.status(&format!("Inspecting {}.", view.title));
-                if let Some(ack) = ack {
-                    let route = pane
-                        .as_deref()
-                        .and_then(|token| self.deck.publication_source(token));
-                    let _ = ack.send((route, view));
-                } else {
-                    panel.inspect.set_sensitive(true);
-                }
+                    .and_then(|token| self.deck.publication_source(token));
+                let _ = ack.send(route);
+            }
+            Event::Show(view, pane) => {
+                self.show(view, pane);
+                panel.inspect.set_sensitive(true);
             }
             Event::Worktree(id, result) => {
                 let result = result.and_then(|root| {
@@ -503,15 +516,74 @@ impl Workshop {
         }
     }
 
+    /// Draw what is open beside the terminals. The panel holds both
+    /// Workshop's controls and the last result.
+    fn draw(&self, message: Option<String>) {
+        let (open, result) = {
+            let side = self.side.borrow();
+            let new = self.drawn.replace(side.opening()) != side.opening();
+            let result = match side.open() {
+                Some(Open::Result { result, .. }) if new => Some(result.clone()),
+                _ => None,
+            };
+            (side.open().is_some(), result)
+        };
+        if let Some(result) = result {
+            self.panel.inspector.present(&result);
+        }
+        self.panel.layout.set_visible(open);
+        if let Some(message) = message {
+            self.status(&message);
+        }
+    }
+
+    /// Show a view the person asked for, opened from `pane`.
+    fn show(&self, view: Arc<ViewData>, pane: Option<PaneId>) {
+        let title = view.title.clone();
+        let message = self.side.borrow_mut().show(view, &title, pane);
+        self.draw(Some(message));
+    }
+
+    /// Show a finished view, or say why there is none.
+    fn show_result(&self, result: thread::Result<Result<ViewData>>, pane: Option<PaneId>) {
+        match result {
+            Ok(Ok(view)) => self.show(view.into(), pane),
+            Ok(Err(error)) => self.status(&error.to_string()),
+            Err(_) => self.status("The command could not finish."),
+        }
+    }
+
+    /// Published results wait while `window`, a view in a window of its own, is open.
+    pub(crate) fn hold_results_for(&self, window: &gtk::Window) {
+        self.side.borrow_mut().window_opened();
+        let bench = self.clone();
+        window.connect_destroy(move |_| {
+            let message = bench.side.borrow_mut().window_closed();
+            if bench.window().is_some() {
+                bench.draw(message);
+            }
+        });
+    }
+
+    /// Close what is open beside the terminals and go back to its pane. A
+    /// result that waited takes its place.
     fn dismiss(&self) {
-        self.panel.dismiss(&self.deck);
+        let closed = self.deck.ask(|deck| self.side.borrow_mut().close(deck));
+        self.draw(closed.message);
+        if !closed
+            .back
+            .is_some_and(|pane| self.deck.activate_pane(pane))
+        {
+            self.deck.focus();
+        }
     }
 
     fn toggle_workshop(&self) {
-        if self.panel.layout.is_visible() {
+        if self.side.borrow().open().is_some() {
             self.dismiss();
         } else {
-            self.panel.layout.set_visible(true);
+            self.side.borrow_mut().open_workshop();
+            self.draw(None);
             self.deck.focus();
         }
     }
@@ -837,7 +909,8 @@ impl Workshop {
             if let Some(directory) = directory {
                 let result = gio::spawn_blocking(move || worktree_changes(&directory)).await;
                 if bench.deck.active() == terminal {
-                    bench.panel.show(result, terminal.as_ref());
+                    let pane = terminal.and_then(|terminal| bench.deck.pane_id(&terminal));
+                    bench.show_result(result, pane);
                 }
             }
             bench.deck.focus();
@@ -880,18 +953,7 @@ impl Workshop {
                     Request::new(Selection::Commit, selected.hash, Some(selected.worktree));
                 let result = gio::spawn_blocking(move || inspect(&request)).await;
                 if deck.is_active(&selected.terminal) {
-                    match result {
-                        Ok(Ok(view)) => {
-                            bench.panel.layout.set_visible(true);
-                            bench
-                                .panel
-                                .inspector
-                                .present(&view, Some(&selected.terminal));
-                            bench.status(&format!("Inspecting {}.", view.title));
-                        }
-                        Ok(Err(error)) => bench.status(&error.to_string()),
-                        Err(_) => bench.panel.status.set_text("Inspection failed."),
-                    }
+                    bench.show_result(result, deck.pane_id(&selected.terminal));
                 }
             }
             if deck.is_active(&selected.terminal) {
@@ -912,18 +974,21 @@ impl Workshop {
             Some(2) => Selection::Json,
             _ => Selection::Commit,
         };
-        let mut request = Request::new(
+        let request = Request::new(
             selection,
             panel.entry.text().to_string(),
             panel.repo.active_id().map(|id| id.to_string()),
         );
-        request.pane = self.deck.pane_token();
+        let pane = self
+            .deck
+            .active()
+            .and_then(|terminal| self.deck.pane_id(&terminal));
         let sender = self.sender.clone();
         panel.status.set_text("Inspecting…");
         panel.inspect.set_sensitive(false);
         thread::spawn(move || {
             let result = match inspect(&request) {
-                Ok(view) => Event::Present(view, request.pane, None),
+                Ok(view) => Event::Show(view.into(), pane),
                 Err(error) => Event::Status(error.to_string()),
             };
             let _ = sender.send(result);
@@ -957,7 +1022,8 @@ impl Workshop {
         glib::spawn_future_local(async move {
             if let Some(path) = choose_path(&window, false).await {
                 let result = gio::spawn_blocking(move || preview_file(&path, None)).await;
-                bench.panel.show(result, origin.as_ref());
+                let pane = origin.and_then(|terminal| bench.deck.pane_id(&terminal));
+                bench.show_result(result, pane);
             }
             bench.deck.focus();
         });
@@ -999,7 +1065,7 @@ impl Workshop {
                     gio::spawn_blocking(move || preview_file(Path::new(&root), Some(&reference)))
                         .await;
                 if bench.deck.is_active(&terminal) {
-                    bench.panel.show(result, Some(&terminal));
+                    bench.show_result(result, bench.deck.pane_id(&terminal));
                 }
             }
             bench.deck.focus();
@@ -1088,18 +1154,23 @@ impl Workshop {
                 .set_text("Open a terminal to review its workspace in Return.");
             return;
         };
-        if let Some((root, previous)) = self.returns.opened.borrow().as_ref() {
-            if let Some(previous) = previous.upgrade() {
-                if root == &workspace {
-                    previous.present();
-                    return;
-                }
-                previous.close();
+        let previous = self
+            .returns
+            .opened
+            .take()
+            .and_then(|(root, window)| Some((root, window.upgrade()?)));
+        if let Some((root, window)) = &previous {
+            if root == &workspace {
+                window.present();
+                self.returns
+                    .opened
+                    .replace(Some((workspace, window.downgrade())));
+                return;
             }
         }
         let (close_deck, close_origin) = (deck.clone(), origin.downgrade());
         let close_workspace = workspace.clone();
-        let evidence_origin = origin.downgrade();
+        let evidence_origin = deck.pane_id(&origin);
         let evidence = self.clone();
         let live_deck = deck.clone();
         let live_workspace = workspace.clone();
@@ -1110,14 +1181,7 @@ impl Workshop {
             &window,
             self.data.clone(),
             workspace.clone(),
-            move |view| {
-                let origin = evidence_origin
-                    .upgrade()
-                    .filter(|terminal| terminal.parent().is_some());
-                evidence.panel.inspector.present(&view, origin.as_ref());
-                evidence.panel.layout.set_visible(true);
-                evidence.status(&format!("Opened {} from Return.", view.title));
-            },
+            move |view| evidence.show(view.into(), evidence_origin),
             move || {
                 live_deck
                     .live_workspace_panes(&live_workspace)
@@ -1161,9 +1225,14 @@ impl Workshop {
         );
         return_window.add_css_class("kajo-instrument");
         self.returns.instrument.track(&return_window);
+        self.hold_results_for(&return_window);
         self.returns
             .opened
             .replace(Some((workspace, return_window.downgrade())));
+        // Only now, so a waiting result does not appear between the two.
+        if let Some((_, previous)) = previous {
+            previous.close();
+        }
     }
 
     /// The built-in commands this desktop implements, for the palette and
@@ -1324,10 +1393,154 @@ fn command_table() -> Vec<(&'static str, Run)> {
 
 #[cfg(test)]
 mod tests {
-    use super::command_table;
+    use super::{command_table, open};
+    use crate::plugin_host::open_plugin;
+    use crate::terminal::WorkspaceLayout;
     use crate::workspace_navigation::Navigator;
+    use gtk::{gio, glib, prelude::*};
     use kajo::commands::BUILTINS;
-    use std::collections::BTreeSet;
+    use kajo::navigation::{Entry, Tab};
+    use kajo::plugin::{text_manifest, Context};
+    use kajo::transport::{self, Server};
+    use kajo::{Request, Selection};
+    use std::{
+        collections::BTreeSet,
+        fs,
+        os::unix::fs::DirBuilderExt,
+        thread,
+        time::{Duration, Instant},
+    };
+
+    #[test]
+    fn a_published_result_waits_for_a_view_you_opened_and_appears_when_it_closes() {
+        const WAITS: &str = "Path received. Close the current view to see it.";
+        gtk::test_synced(|| {
+            let data = std::env::temp_dir().join(format!("kajo-side-{}", std::process::id()));
+            fs::DirBuilder::new().mode(0o700).create(&data).unwrap();
+            let data = data.canonicalize().unwrap();
+            let app = gtk::Application::new(None::<&str>, gio::ApplicationFlags::NON_UNIQUE);
+            app.register(None::<&gio::Cancellable>).unwrap();
+            let server = Server::bind(&data).unwrap();
+            let host = open(&app, server, data.join("workspace.json"), data.clone());
+            let bench = &host.bench;
+            let window = bench.window().unwrap();
+            let context = glib::MainContext::default();
+            let wait = |what: &str, ready: &dyn Fn() -> bool| {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !ready() {
+                    assert!(Instant::now() < deadline, "timed out: {what}");
+                    if !context.iteration(false) {
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                }
+            };
+            let settle = || {
+                let until = Instant::now() + Duration::from_millis(150);
+                wait("settling", &|| Instant::now() >= until);
+            };
+            // Over the real socket, which answers once the window has the result.
+            let publish = |name: &str| {
+                fs::write(data.join(name), "").unwrap();
+                let directory = data.to_str().map(str::to_owned);
+                let request = Request::new(Selection::Path, name.into(), directory);
+                let data = data.clone();
+                let sent = thread::spawn(move || transport::publish(&data, &request));
+                wait("the publication", &|| sent.is_finished());
+                sent.join().unwrap().unwrap();
+            };
+            let status = || bench.panel.status.text().to_string();
+            let beside = || bench.panel.layout.is_visible();
+            let shown = || bench.panel.inspector.shown();
+            let views = || -> Vec<gtk::Window> {
+                gtk::Window::list_toplevels()
+                    .into_iter()
+                    .filter_map(|widget| widget.downcast::<gtk::Window>().ok())
+                    .filter(|view| view.transient_for().as_ref() == Some(window.upcast_ref()))
+                    .collect()
+            };
+            wait("a shell", &|| bench.deck.active_workspace().is_some());
+
+            publish("at once");
+            assert!(beside() && shown().contains("at once"), "{}", shown());
+            assert_eq!(status(), "Inspecting Path.");
+            bench.dismiss();
+            assert!(!beside());
+
+            // Return and plugin views are windows of their own here.
+            let plugin = || {
+                let echo = vec!["hello".into()];
+                let manifest = text_manifest(
+                    "probe",
+                    "Probe",
+                    "/bin/echo".into(),
+                    echo,
+                    Context::None,
+                    false,
+                );
+                let command = manifest.commands[0].clone();
+                open_plugin(&host, manifest, command);
+            };
+            let opens: [(&str, &dyn Fn()); 2] =
+                [("Return", &|| bench.open_return()), ("a plugin", &plugin)];
+            for (view, open_view) in opens {
+                open_view();
+                wait(view, &|| views().len() == 1);
+                publish(&format!("behind {view}"));
+                assert!(!beside(), "a result took over {view}");
+                assert_eq!(status(), WAITS);
+                views()[0].close();
+                wait("the waiting result", &beside);
+                assert!(shown().contains(&format!("behind {view}")), "{}", shown());
+                assert_eq!(status(), "Inspecting Path.");
+                bench.dismiss();
+                assert!(!beside());
+            }
+
+            // Return for another workspace replaces the window, not the wait.
+            bench.open_return();
+            publish("behind both");
+            let other = data.join("other");
+            fs::create_dir(&other).unwrap();
+            let entry = Entry {
+                root: other.to_str().unwrap().into(),
+                name: None,
+                tabs: vec![Tab {
+                    title: None,
+                    directory: other.to_str().unwrap().into(),
+                    split_directory: None,
+                    stacked: false,
+                }],
+            };
+            let layout = WorkspaceLayout::prepare(entry).unwrap();
+            bench
+                .deck
+                .restore_workspace(&window, layout, &bench.panel.status)
+                .unwrap();
+            bench.open_return();
+            wait("one Return window", &|| views().len() == 1);
+            settle();
+            assert!(!beside(), "the result appeared between two Return windows");
+            views()[0].close();
+            wait("the waiting result", &beside);
+            assert!(shown().contains("behind both"), "{}", shown());
+            bench.dismiss();
+
+            // Workshop shares its panel with the result: it stays, and shows it.
+            bench.toggle_workshop();
+            publish("behind Workshop");
+            assert!(beside() && !shown().contains("behind Workshop"));
+            assert_eq!(status(), WAITS);
+            bench.toggle_workshop();
+            assert!(beside() && shown().contains("behind Workshop"));
+            bench.toggle_workshop();
+            assert!(!beside());
+
+            bench.deck.stop_observing_exits();
+            window.destroy();
+            settle();
+            fs::remove_dir_all(&data).unwrap();
+        });
+    }
 
     #[test]
     fn linux_runs_every_registry_command_once_by_its_id() {

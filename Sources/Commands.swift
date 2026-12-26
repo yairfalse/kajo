@@ -25,9 +25,7 @@ extension Workshop {
             "builtin.focus-other-pane": deck.focusOtherPane,
             "builtin.widen-pane": { deck.resizePane(48) },
             "builtin.narrow-pane": { deck.resizePane(-48) },
-            "builtin.back-to-terminal": { [self] in
-                if returnTarget != nil { closeReturn() } else if pluginVisible { closePlugin() } else { hideResult() }
-            },
+            "builtin.back-to-terminal": backToTerminal,
             "builtin.return": toggleReturn,
             "builtin.workspaces": showWorkspaces,
             "builtin.save-workspace": saveCurrentWorkspace,

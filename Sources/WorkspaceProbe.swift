@@ -186,7 +186,7 @@ extension KajoApp {
         guard model.returnTarget?.workspace == alternate else {
             throw KajoError("Return did not follow the newly chosen workspace.")
         }
-        model.closeReturn()
+        model.backToTerminal()
         guard deck.active === other else {
             throw KajoError("Closing Return switched back to the previous workspace.")
         }

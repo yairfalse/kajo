@@ -1825,6 +1825,47 @@ fn bridge_drives_the_deck_and_returns_the_tab_strip_with_every_reply() {
     deck(json!({"action": "close_all"}));
 }
 
+#[test]
+fn bridge_says_what_is_open_beside_the_terminals_with_every_reply() {
+    use crate::bridge::{dispatch, respond};
+    use serde_json::{json, Value};
+    let call = |action: Value| {
+        let request = json!({"operation": "side", "side": action});
+        respond(request.to_string().as_bytes(), dispatch)
+    };
+    let side = |action: Value| {
+        let reply = call(action);
+        assert!(reply.get("error").is_none(), "{reply}");
+        reply["value"].clone()
+    };
+    let plugin = side(json!({"action": "open_plugin", "pane": null}));
+    assert_eq!(plugin["open"], json!({"kind": "plugin", "origin": null}));
+    let waits =
+        side(json!({"action": "publish", "result": 7, "title": "JSON", "pane_token": null}));
+    assert_eq!(waits["open"], plugin["open"]);
+    assert_eq!(waits["opening"], plugin["opening"]);
+    assert_eq!(waits["waiting"], 7);
+    assert_eq!(
+        waits["message"],
+        "JSON received. Close the current view to see it."
+    );
+    let shown = side(json!({"action": "close"}));
+    assert_eq!(shown["open"]["kind"], "result");
+    assert_eq!(shown["open"]["result"], 7);
+    assert_eq!(shown["waiting"], Value::Null);
+    assert_eq!(shown["back"], Value::Null);
+    assert_eq!(shown["message"], "Inspecting JSON.");
+    let workshop = side(json!({"action": "open_workshop"}));
+    assert_eq!(workshop["open"], json!({"kind": "workshop"}));
+    // No such pane: there is nowhere to go back to.
+    side(json!({"action": "show", "result": 8, "title": "File", "pane": 9_000_000}));
+    let closed = side(json!({"action": "close"}));
+    assert_eq!(closed["open"], Value::Null);
+    assert_eq!(closed["back"], Value::Null);
+    let reply = call(json!({"action": "close", "panee": 1}));
+    assert!(reply["error"].as_str().unwrap().contains("unknown field"));
+}
+
 /// Points the core at a scratch data directory for one test at a time. No
 /// other in-process test resolves locations, so the variable is safe while
 /// the guards take turns.
