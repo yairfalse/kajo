@@ -214,8 +214,7 @@ stealing focus. **Next Attention** jumps to the tab when you ask.
 A terminal bell marks a tab too, while another tab is showing. Going to the
 tab clears it. Hover over the mark, or on macOS the tab, to see what set it.
 Any program can ring, so **Next Attention** goes to every tool's request
-first. On macOS the bell makes no sound, and the opt-in Ghostty build does not
-report bells from its shells.
+first. On macOS the bell makes no sound.
 
 On macOS the Dock icon counts the tabs that wait for you. While another app is
 in front or the window is minimized, a bell in the open tab counts too, until
